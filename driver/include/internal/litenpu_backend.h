@@ -297,6 +297,22 @@ typedef struct litenpu_backend_registration {
         const litenpu_backend_ops_t *ops);
 } litenpu_backend_registration_t;
 
+/*
+ * Optional link-time backend sync-capability hints (separate section so the
+ * frozen `litenpu_backend_ops_t` v1 layout stays unchanged). A backend whose
+ * `mem_sync64` falls back to whole-cache maintenance (no range primitives)
+ * advertises the affected direction(s) so a sync plan can coalesce many range
+ * requests into one whole-cache operation.
+ */
+#define LITENPU_SYNC_CAP_TO_FULL_CACHE    (1u << 0)
+#define LITENPU_SYNC_CAP_FROM_FULL_CACHE  (1u << 1)
+#define LITENPU_BACKEND_SYNC_CAPS_SECTION "litenpu_reg_backend_sync_caps"
+
+typedef struct litenpu_backend_sync_caps_registration {
+    const litenpu_backend_ops_t *ops;
+    uint32_t                     sync_caps;
+} litenpu_backend_sync_caps_registration_t;
+
 /* Explicit platform-layer hooks: pull/register Linux backend objects and resolve policy. */
 int litenpu_platform_register_defaults(void);
 const litenpu_platform_policy_t *litenpu_get_platform_policy(void);

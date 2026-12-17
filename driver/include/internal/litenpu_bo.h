@@ -87,6 +87,7 @@ struct litenpu_bo {
     uint8_t            in_use;      /* `1` while slot is active */
     uint8_t            is_imported; /* `1` if external zero-copy BO via `litenpu_bo_import_external` */
     uint8_t            reserved;
+    struct litenpu_device *owner_dev; /* Owning device pointer for O(1) scheduler ownership checks */
 };
 
 #ifndef LITENPU_BO_T_DEFINED

@@ -50,6 +50,11 @@ int sched_acquire_slot_pin_set_locked(
     litenpu_device_t              *dev,
     const litenpu_binding_table_t *bindings,
     int32_t                       *pin_set_idx_out);
+int sched_acquire_pin_set_uniq_locked(
+    litenpu_device_t *dev,
+    litenpu_bo_t    **uniq,
+    uint32_t          n_uniq,
+    int32_t          *pin_set_idx_out);
 void sched_retire_slot_locked(
     litenpu_device_t         *dev,
     litenpu_core_state_t     *core,

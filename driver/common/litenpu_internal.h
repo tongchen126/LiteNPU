@@ -672,6 +672,22 @@ static inline int litenpu_drv_v6_load_for_device(
 #define LITENPU_SCHED_PIN_SETS        64u
 #endif
 
+#define LITENPU_SCHED_PIN_SET_WORDS \
+    ((((uint32_t)LITENPU_SCHED_PIN_SETS) + 31u) / 32u)
+
+/* Bounded inline free-slot bitmaps (fallback linear scan when pool exceeds capacity). */
+#ifndef LITENPU_BO_FREE_BITMAP_SLOTS
+#define LITENPU_BO_FREE_BITMAP_SLOTS  256u
+#endif
+#define LITENPU_BO_FREE_BITMAP_WORDS \
+    ((((uint32_t)LITENPU_BO_FREE_BITMAP_SLOTS) + 31u) / 32u)
+
+#ifndef LITENPU_JOB_ACTIVE_BITMAP_SLOTS
+#define LITENPU_JOB_ACTIVE_BITMAP_SLOTS 256u
+#endif
+#define LITENPU_JOB_ACTIVE_BITMAP_WORDS \
+    ((((uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS) + 31u) / 32u)
+
 /* Job Slot Internal Dispatch State (`litenpu_sched_job_slot_t.reserved[0]`) -------------------- */
 
 #define LITENPU_JOB_SLOT_DISPATCHED   0u
@@ -874,12 +890,19 @@ struct litenpu_device {
 
     litenpu_bo_t                *bo_slots;
     uint32_t                     bo_slot_cap;
+    uint64_t                     bo_used_bytes;
+    /* Free-slot bitmap for the primary BO pool (bit set = slot free). */
+    uint32_t                     bo_free_bitmap[LITENPU_BO_FREE_BITMAP_WORDS];
 
     /* Fixed in-flight BO pin-set table; a set is free when `pin_set_refs[i][0] == NULL`. */
     litenpu_bo_t                *pin_set_refs[LITENPU_SCHED_PIN_SETS][LITENPU_NUM_BINDABLE_SPACES];
+    /* Free pin-set bitmap (bit set = set free). */
+    uint32_t                     pin_set_free_bitmap[LITENPU_SCHED_PIN_SET_WORDS];
 
     litenpu_sched_job_slot_t    *job_slots;
     uint32_t                     job_slot_cap;
+    /* Pending job-slot bitmap (bit set = `in_use && status_rc == LITENPU_POLL_PENDING`). */
+    uint32_t                     job_active_bitmap[LITENPU_JOB_ACTIVE_BITMAP_WORDS];
 
     litenpu_hw_tile_desc_t      *deferred_descs;
     uint32_t                     deferred_desc_cap;
@@ -961,6 +984,74 @@ static inline void litenpu_job_slot_set_pin_set(litenpu_sched_job_slot_t *slot, 
     uint32_t enc = (pin_set_idx < 0) ? 0u : ((uint32_t)pin_set_idx + 1u);
     litenpu_drv_memcpy(&slot->reserved[2], &enc, sizeof(enc));
 }
+
+/* Bounded scheduler bitmaps (pin sets + pending job slots) ------------------------------------- */
+
+static inline void litenpu_sched_pin_bitmap_init(litenpu_device_t *dev)
+{
+    uint32_t w;
+    if (dev == NULL) {
+        return;
+    }
+    for (w = 0u; w < (uint32_t)LITENPU_SCHED_PIN_SET_WORDS; ++w) {
+        dev->pin_set_free_bitmap[w] = 0xFFFFFFFFu;
+    }
+    if ((((uint32_t)LITENPU_SCHED_PIN_SETS) & 31u) != 0u) {
+        dev->pin_set_free_bitmap[(uint32_t)LITENPU_SCHED_PIN_SET_WORDS - 1u] =
+            (1u << (((uint32_t)LITENPU_SCHED_PIN_SETS) & 31u)) - 1u;
+    }
+}
+
+static inline void litenpu_sched_active_bit_set(litenpu_device_t *dev, uint32_t slot_idx)
+{
+    if (dev != NULL && slot_idx < (uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS) {
+        dev->job_active_bitmap[slot_idx >> 5] |= (1u << (slot_idx & 31u));
+    }
+}
+
+static inline void litenpu_sched_active_bit_clear(litenpu_device_t *dev, uint32_t slot_idx)
+{
+    if (dev != NULL && slot_idx < (uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS) {
+        dev->job_active_bitmap[slot_idx >> 5] &= ~(1u << (slot_idx & 31u));
+    }
+}
+
+static inline uint32_t litenpu_sched_active_bit_next(
+    const litenpu_device_t *dev,
+    uint32_t                start_idx)
+{
+    uint32_t cap = dev->job_slot_cap;
+    uint32_t idx;
+    uint32_t w;
+    uint32_t bits;
+
+    if (start_idx >= cap || cap > (uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS) {
+        return cap;
+    }
+    w    = start_idx >> 5;
+    idx  = w << 5;
+    bits = dev->job_active_bitmap[w] & (0xFFFFFFFFu << (start_idx & 31u));
+    for (;;) {
+        if (bits != 0u) {
+            while ((bits & 1u) == 0u) {
+                bits >>= 1;
+                idx += 1u;
+            }
+            return (idx < cap) ? idx : cap;
+        }
+        w += 1u;
+        if (w >= (uint32_t)LITENPU_JOB_ACTIVE_BITMAP_WORDS) {
+            return cap;
+        }
+        idx  = w << 5;
+        bits = dev->job_active_bitmap[w];
+    }
+}
+
+/* Query optional link-time backend sync-capability flags (0 when unknown/exact-range). */
+uint32_t litenpu_drv_backend_sync_caps(const litenpu_backend_ops_t *ops);
+/* Mark a BO metadata slot free in the device bitmap (used on free / on-chip reclaim). */
+void litenpu_bo_mark_freed_locked(litenpu_device_t *dev, litenpu_bo_t *bo);
 
 /* Cross-Unit Internal Driver / Scheduler Hooks ------------------------------------------------- */
 

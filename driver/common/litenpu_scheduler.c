@@ -331,6 +331,11 @@ static int sched_sync_ring_range_locked(
     if (rc != LITENPU_OK) {
         return rc;
     }
+    if ((litenpu_drv_backend_sync_caps(dev->ops) &
+         LITENPU_SYNC_CAP_TO_FULL_CACHE) != 0u) {
+        /* First call already performed whole-cache maintenance covering both spans. */
+        return LITENPU_OK;
+    }
 
     return dev->ops->mem_sync64(
         dev->bctx,
@@ -1003,6 +1008,27 @@ static void sched_retire_completed_slots_locked(
         return;
     }
 
+    if (dev->job_slot_cap <= (uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS) {
+        i = litenpu_sched_active_bit_next(dev, 0u);
+        while (i < dev->job_slot_cap) {
+            litenpu_sched_job_slot_t *slot = &dev->job_slots[i];
+            if (slot->in_use != 0u &&
+                slot->core_id == core_id &&
+                slot->status_rc == LITENPU_POLL_PENDING &&
+                slot->reserved[0] == LITENPU_JOB_SLOT_DISPATCHED &&
+                slot->reset_epoch == core->reset_epoch) {
+                if (sched_seq_reached(hw_seq, slot->target_seq)) {
+                    sched_retire_slot_locked(dev, core, slot, i, LITENPU_POLL_DONE);
+                    if (core->active_jobs == 0u) {
+                        break;
+                    }
+                }
+            }
+            i = litenpu_sched_active_bit_next(dev, i + 1u);
+        }
+        return;
+    }
+
     for (i = 0u; i < dev->job_slot_cap; ++i) {
         litenpu_sched_job_slot_t *slot = &dev->job_slots[i];
         if (slot->in_use != 0u &&
@@ -1037,7 +1063,6 @@ int sched_refresh_core_locked(litenpu_device_t *dev, uint32_t core_id)
     uint32_t cmdq_status;
     uint32_t hw_rptr;
     uint32_t hw_seq;
-    uint32_t perf_cyc;
     bool has_fault;
 
     status     = rd(bctx, core_id, LITENPU_REG_STATUS);
@@ -1049,25 +1074,25 @@ int sched_refresh_core_locked(litenpu_device_t *dev, uint32_t core_id)
     cmdq_status = rd(bctx, core_id, LITENPU_REG_CMDQ_STATUS);
     hw_rptr     = rd(bctx, core_id, LITENPU_REG_CMDQ_RPTR);
     hw_seq      = rd(bctx, core_id, LITENPU_REG_CMDQ_COMPLETED_SEQ);
-    perf_cyc    = rd(bctx, core_id, LITENPU_REG_PERF_CYCLES);
 
     core->hw_rptr                = hw_rptr;
     core->hw_completed_seq       = hw_seq;
     core->stats.last_cmdq_status = cmdq_status;
     sched_update_inflight_locked(core);
 
-    if (hw_rptr != core->wd_last_rptr ||
-        perf_cyc != core->wd_last_perf_cyc ||
-        core->active_jobs == 0u) {
-        core->wd_last_rptr        = hw_rptr;
-        core->wd_last_perf_cyc    = perf_cyc;
-        core->wd_last_progress_us = dev->ops->now_us(bctx);
-    }
+    {
+        bool progress_updated = false;
+        if (hw_rptr != core->wd_last_rptr || core->active_jobs == 0u) {
+            core->wd_last_rptr        = hw_rptr;
+            core->wd_last_progress_us = dev->ops->now_us(bctx);
+            progress_updated          = true;
+        }
 
-    /* First retire any earlier jobs whose `IRQ_FENCE` completed prior to any subsequent fault. */
-    sched_retire_completed_slots_locked(dev, core_id, hw_seq);
-    if (core->active_jobs == 0u) {
-        core->wd_last_progress_us = dev->ops->now_us(bctx);
+        /* First retire any earlier jobs whose `IRQ_FENCE` completed prior to any subsequent fault. */
+        sched_retire_completed_slots_locked(dev, core_id, hw_seq);
+        if (core->active_jobs == 0u && !progress_updated) {
+            core->wd_last_progress_us = dev->ops->now_us(bctx);
+        }
     }
 
     has_fault = ((status & LITENPU_STATUS_ERR_MASK) != 0u) ||
@@ -1129,13 +1154,11 @@ int sched_refresh_core_locked(litenpu_device_t *dev, uint32_t core_id)
         }
         hw_rptr  = rd(bctx, core_id, LITENPU_REG_CMDQ_RPTR);
         hw_seq   = rd(bctx, core_id, LITENPU_REG_CMDQ_COMPLETED_SEQ);
-        perf_cyc = rd(bctx, core_id, LITENPU_REG_PERF_CYCLES);
         core->hw_rptr          = hw_rptr;
         core->hw_completed_seq = hw_seq;
         sched_update_inflight_locked(core);
-        if (hw_rptr != core->wd_last_rptr || perf_cyc != core->wd_last_perf_cyc) {
+        if (hw_rptr != core->wd_last_rptr) {
             core->wd_last_rptr        = hw_rptr;
-            core->wd_last_perf_cyc    = perf_cyc;
             core->wd_last_progress_us = dev->ops->now_us(bctx);
         }
         sched_retire_completed_slots_locked(dev, core_id, hw_seq);
@@ -1148,13 +1171,11 @@ int sched_refresh_core_locked(litenpu_device_t *dev, uint32_t core_id)
         /* Re-sample `rptr` / `completed_seq` in case synchronous mock executed drained jobs. */
         hw_rptr  = rd(bctx, core_id, LITENPU_REG_CMDQ_RPTR);
         hw_seq   = rd(bctx, core_id, LITENPU_REG_CMDQ_COMPLETED_SEQ);
-        perf_cyc = rd(bctx, core_id, LITENPU_REG_PERF_CYCLES);
         core->hw_rptr          = hw_rptr;
         core->hw_completed_seq = hw_seq;
         sched_update_inflight_locked(core);
-        if (hw_rptr != core->wd_last_rptr || perf_cyc != core->wd_last_perf_cyc) {
+        if (hw_rptr != core->wd_last_rptr) {
             core->wd_last_rptr        = hw_rptr;
-            core->wd_last_perf_cyc    = perf_cyc;
             core->wd_last_progress_us = dev->ops->now_us(bctx);
         }
         sched_retire_completed_slots_locked(dev, core_id, hw_seq);
@@ -1341,13 +1362,25 @@ void litenpu_sched_shutdown_device(litenpu_device_t *dev)
     /* Release every pending job's BO pins and clear all pin sets (no orphan pins on close). */
     if (dev->job_slots != NULL) {
         uint32_t si;
-        for (si = 0u; si < dev->job_slot_cap; ++si) {
-            litenpu_sched_job_slot_t *slot = &dev->job_slots[si];
-            if (slot->in_use != 0u && slot->status_rc == LITENPU_POLL_PENDING) {
-                sched_release_slot_pin_set_locked(dev, slot);
+        if (dev->job_slot_cap <= (uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS) {
+            si = litenpu_sched_active_bit_next(dev, 0u);
+            while (si < dev->job_slot_cap) {
+                litenpu_sched_job_slot_t *slot = &dev->job_slots[si];
+                if (slot->in_use != 0u && slot->status_rc == LITENPU_POLL_PENDING) {
+                    sched_release_slot_pin_set_locked(dev, slot);
+                }
+                si = litenpu_sched_active_bit_next(dev, si + 1u);
+            }
+        } else {
+            for (si = 0u; si < dev->job_slot_cap; ++si) {
+                litenpu_sched_job_slot_t *slot = &dev->job_slots[si];
+                if (slot->in_use != 0u && slot->status_rc == LITENPU_POLL_PENDING) {
+                    sched_release_slot_pin_set_locked(dev, slot);
+                }
             }
         }
     }
+    litenpu_drv_memzero(dev->job_active_bitmap, sizeof(dev->job_active_bitmap));
     {
         uint32_t ps;
         for (ps = 0u; ps < (uint32_t)LITENPU_SCHED_PIN_SETS; ++ps) {
@@ -1416,6 +1449,7 @@ static void sched_reclaim_onchip_core_locked(litenpu_device_t *dev, uint32_t cor
                     litenpu_drv_memzero(bo, sizeof(*bo));
                     bo->slot_index = saved_idx;
                     bo->generation = saved_gen;
+                    litenpu_bo_mark_freed_locked(dev, bo);
                 }
             }
             chunk = chunk->next;
@@ -1431,6 +1465,7 @@ static void sched_reclaim_onchip_core_locked(litenpu_device_t *dev, uint32_t cor
                 litenpu_drv_memzero(bo, sizeof(*bo));
                 bo->slot_index = saved_idx;
                 bo->generation = saved_gen;
+                litenpu_bo_mark_freed_locked(dev, bo);
             }
         }
     }
@@ -1460,7 +1495,9 @@ int litenpu_sched_reset_core_locked(
 
     /* 1. Identify which dispatched/streaming pending job slot on `core_id` owns `fault_wptr`. */
     if (has_fault_wptr && dev->job_slots != NULL) {
-        for (i = 0u; i < dev->job_slot_cap; ++i) {
+        bool use_bitmap = (dev->job_slot_cap <= (uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS);
+        i = use_bitmap ? litenpu_sched_active_bit_next(dev, 0u) : 0u;
+        while (i < dev->job_slot_cap) {
             const litenpu_sched_job_slot_t *slot = &dev->job_slots[i];
             if (slot->in_use != 0u &&
                 slot->core_id == core_id &&
@@ -1474,12 +1511,18 @@ int litenpu_sched_reset_core_locked(
                     break;
                 }
             }
+            if (use_bitmap) {
+                i = litenpu_sched_active_bit_next(dev, i + 1u);
+            } else {
+                i += 1u;
+            }
         }
 
         /* Fallback: if `fault_wptr` was masked or outside range, pick oldest dispatched/streaming slot. */
         if (primary_slot_idx < 0) {
             uint64_t oldest_id = ~(uint64_t)0ULL;
-            for (i = 0u; i < dev->job_slot_cap; ++i) {
+            i = use_bitmap ? litenpu_sched_active_bit_next(dev, 0u) : 0u;
+            while (i < dev->job_slot_cap) {
                 const litenpu_sched_job_slot_t *slot = &dev->job_slots[i];
                 if (slot->in_use != 0u &&
                     slot->core_id == core_id &&
@@ -1489,6 +1532,11 @@ int litenpu_sched_reset_core_locked(
                     slot->job_id < oldest_id) {
                     oldest_id        = slot->job_id;
                     primary_slot_idx = (int32_t)i;
+                }
+                if (use_bitmap) {
+                    i = litenpu_sched_active_bit_next(dev, i + 1u);
+                } else {
+                    i += 1u;
                 }
             }
         }
@@ -1509,7 +1557,9 @@ int litenpu_sched_reset_core_locked(
     /* 3. Mark all pending (in-flight & queued) job slots on `core_id` as failed. */
     if (dev->job_slots != NULL) {
         bool kernel_owned = (litenpu_get_kernel_backend_ops(dev->ops) != NULL);
-        for (i = 0u; i < dev->job_slot_cap; ++i) {
+        bool use_bitmap = (dev->job_slot_cap <= (uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS);
+        i = use_bitmap ? litenpu_sched_active_bit_next(dev, 0u) : 0u;
+        while (i < dev->job_slot_cap) {
             litenpu_sched_job_slot_t *slot = &dev->job_slots[i];
             if (slot->in_use != 0u &&
                 slot->core_id == core_id &&
@@ -1522,6 +1572,11 @@ int litenpu_sched_reset_core_locked(
                     /* Kernel fence entries own client-visible results; recycle slots promptly. */
                     sched_observe_slot_locked(dev, slot);
                 }
+            }
+            if (use_bitmap) {
+                i = litenpu_sched_active_bit_next(dev, i + 1u);
+            } else {
+                i += 1u;
             }
         }
     }
@@ -1688,9 +1743,12 @@ static int sched_validate_bindings_locked(
     litenpu_device_t               *dev,
     const litenpu_binding_table_t  *bindings,
     bool                           *has_onchip_out,
-    uint32_t                       *onchip_core_out)
+    uint32_t                       *onchip_core_out,
+    litenpu_bo_t                  **uniq_out,
+    uint32_t                       *n_uniq_out)
 {
     uint32_t s;
+    uint32_t n_uniq = 0u;
     bool     has_onchip = false;
     uint32_t onchip_core = 0u;
 
@@ -1699,6 +1757,9 @@ static int sched_validate_bindings_locked(
     }
     if (onchip_core_out != NULL) {
         *onchip_core_out = 0u;
+    }
+    if (n_uniq_out != NULL) {
+        *n_uniq_out = 0u;
     }
     if (bindings == NULL) {
         return LITENPU_OK;
@@ -1750,9 +1811,7 @@ static int sched_validate_bindings_locked(
             }
             has_onchip  = true;
             onchip_core = bo->owner_core;
-            continue;
-        }
-        if (bo != NULL) {
+        } else if (bo != NULL) {
             if (bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
                 return LITENPU_ERR_INVALID_ARG;
             }
@@ -1764,6 +1823,22 @@ static int sched_validate_bindings_locked(
                  bo->parent->in_use == 0u)) {
                 return LITENPU_ERR_INVALID_ARG;
             }
+        } else {
+            continue;
+        }
+
+        /* Gather unique BOs once during validation; submit pins them without rescanning. */
+        if (bo != NULL && uniq_out != NULL) {
+            uint32_t j;
+            for (j = 0u; j < n_uniq; ++j) {
+                if (uniq_out[j] == bo) {
+                    break;
+                }
+            }
+            if (j == n_uniq) {
+                uniq_out[n_uniq] = bo;
+                n_uniq += 1u;
+            }
         }
     }
     if (has_onchip_out != NULL) {
@@ -1771,6 +1846,9 @@ static int sched_validate_bindings_locked(
     }
     if (onchip_core_out != NULL) {
         *onchip_core_out = onchip_core;
+    }
+    if (n_uniq_out != NULL) {
+        *n_uniq_out = n_uniq;
     }
     return LITENPU_OK;
 }
@@ -1921,6 +1999,8 @@ static int sched_submit_common(
     uint32_t max_ring_usable;
     uint32_t free_slots;
     uint64_t job_id;
+    litenpu_bo_t *pin_uniq[LITENPU_NUM_BINDABLE_SPACES];
+    uint32_t pin_n_uniq = 0u;
     int32_t pin_set_idx = -1;
     int rc;
 
@@ -1947,7 +2027,8 @@ static int sched_submit_common(
     {
         bool     has_onchip = false;
         uint32_t onchip_core = 0u;
-        rc = sched_validate_bindings_locked(dev, bindings, &has_onchip, &onchip_core);
+        rc = sched_validate_bindings_locked(dev, bindings, &has_onchip, &onchip_core,
+                                            pin_uniq, &pin_n_uniq);
         if (rc != LITENPU_OK) {
             litenpu_dev_unlock(dev);
             return rc;
@@ -2023,10 +2104,10 @@ static int sched_submit_common(
     }
 
     /*
-     * Pin unique BO refs from `bindings` before committing any job-slot mutation. On any
+     * Pin already-validated unique BO refs before committing any job-slot mutation. On any
      * subsequent allocation/emit failure, rollback releases the pin set and frees the slot.
      */
-    rc = sched_acquire_slot_pin_set_locked(dev, bindings, &pin_set_idx);
+    rc = sched_acquire_pin_set_uniq_locked(dev, pin_uniq, pin_n_uniq, &pin_set_idx);
     if (rc != LITENPU_OK) {
         litenpu_dev_unlock(dev);
         return rc;
@@ -2059,6 +2140,7 @@ static int sched_submit_common(
     slot->priority       = (uint8_t)eff_opts.priority;
     slot->in_use         = 1u;
     litenpu_job_slot_set_pin_set(slot, pin_set_idx);
+    litenpu_sched_active_bit_set(dev, slot_idx);
 
     if (core->active_jobs == 0u) {
         core->wd_last_rptr        = core->hw_rptr;
@@ -2273,16 +2355,17 @@ void sched_kernel_retire_fence(
 
     litenpu_dev_lock(dev);
     if (dev->job_slots != NULL) {
-        for (i = 0u; i < dev->job_slot_cap; ++i) {
-            litenpu_sched_job_slot_t *slot = &dev->job_slots[i];
-            if (slot->in_use != 0u &&
-                slot->status_rc == LITENPU_POLL_PENDING &&
-                slot->job_id == fence->job_id) {
+        litenpu_sched_job_slot_t *slot =
+            sched_find_job_slot_locked(dev, fence->job_id, fence->reserved);
+        if (slot != NULL && slot->in_use != 0u &&
+            slot->status_rc == LITENPU_POLL_PENDING &&
+            slot->job_id == fence->job_id) {
+            i = (uint32_t)(slot - dev->job_slots);
+            if (i < dev->job_slot_cap) {
                 uint32_t cid = (slot->core_id < dev->num_cores) ? slot->core_id : 0u;
                 sched_retire_slot_locked(dev, &dev->cores[cid], slot, i, new_rc);
                 /* Kernel poll/wait already returned this outcome to the caller: recyclable. */
                 sched_observe_slot_locked(dev, slot);
-                break;
             }
         }
     }
@@ -2308,15 +2391,31 @@ static void sched_kernel_track_fence(
         litenpu_fence_t pending[32];
         uint32_t npend = 0u;
         uint32_t i;
-        for (i = 0u; i < dev->job_slot_cap && npend < 32u; ++i) {
-            const litenpu_sched_job_slot_t *s = &dev->job_slots[i];
-            if (s->in_use != 0u && s->status_rc == LITENPU_POLL_PENDING) {
-                litenpu_drv_memzero(&pending[npend], sizeof(pending[npend]));
-                pending[npend].core_id     = s->core_id;
-                pending[npend].target_seq  = s->target_seq;
-                pending[npend].job_id      = s->job_id;
-                pending[npend].reset_epoch = s->reset_epoch;
-                npend += 1u;
+        if (dev->job_slot_cap <= (uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS) {
+            i = litenpu_sched_active_bit_next(dev, 0u);
+            while (i < dev->job_slot_cap && npend < 32u) {
+                const litenpu_sched_job_slot_t *s = &dev->job_slots[i];
+                if (s->in_use != 0u && s->status_rc == LITENPU_POLL_PENDING) {
+                    litenpu_drv_memzero(&pending[npend], sizeof(pending[npend]));
+                    pending[npend].core_id     = s->core_id;
+                    pending[npend].target_seq  = s->target_seq;
+                    pending[npend].job_id      = s->job_id;
+                    pending[npend].reset_epoch = s->reset_epoch;
+                    npend += 1u;
+                }
+                i = litenpu_sched_active_bit_next(dev, i + 1u);
+            }
+        } else {
+            for (i = 0u; i < dev->job_slot_cap && npend < 32u; ++i) {
+                const litenpu_sched_job_slot_t *s = &dev->job_slots[i];
+                if (s->in_use != 0u && s->status_rc == LITENPU_POLL_PENDING) {
+                    litenpu_drv_memzero(&pending[npend], sizeof(pending[npend]));
+                    pending[npend].core_id     = s->core_id;
+                    pending[npend].target_seq  = s->target_seq;
+                    pending[npend].job_id      = s->job_id;
+                    pending[npend].reset_epoch = s->reset_epoch;
+                    npend += 1u;
+                }
             }
         }
         litenpu_dev_unlock(dev);
@@ -2338,6 +2437,7 @@ static void sched_kernel_track_fence(
         slot->reset_epoch = fence.reset_epoch;
         slot->status_rc   = LITENPU_POLL_PENDING;
         slot->in_use      = 1u;
+        litenpu_sched_active_bit_set(dev, slot_idx);
         dev->cores[cid].active_jobs += 1u;
     }
     litenpu_dev_unlock(dev);

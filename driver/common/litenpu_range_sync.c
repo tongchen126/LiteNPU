@@ -407,16 +407,47 @@ int litenpu_range_sync_plan_execute(
     if (rc != LITENPU_OK) {
         return plan_execute_finish(metrics_out, &metrics, rc);
     }
-    for (i = 0u; i < plan->count; ++i) {
-        const litenpu_range_sync_range_t *r = &plan->ranges[i];
+    {
+        uint32_t backend_caps = litenpu_drv_backend_sync_caps(plan->dev->ops);
+        for (i = 0u; i < plan->count; ++i) {
+            const litenpu_range_sync_range_t *r = &plan->ranges[i];
+            uint32_t run_end = i + 1u;
+            uint32_t dir_cap = (r->dir == LITENPU_SYNC_TO_DEV)
+                ? (uint32_t)LITENPU_SYNC_CAP_TO_FULL_CACHE
+                : ((r->dir == LITENPU_SYNC_FROM_DEV)
+                    ? (uint32_t)LITENPU_SYNC_CAP_FROM_FULL_CACHE : 0u);
 
-        metrics.bo_sync_calls += 1ULL;
-        rc = litenpu_bo_sync_range(plan->dev, r->bo, r->offset_bytes,
-                                   r->size_bytes, r->dir);
-        if (rc != LITENPU_OK) {
-            return plan_execute_finish(metrics_out, &metrics, rc);
+            if (i + 1u < plan->count && dir_cap != 0u &&
+                (backend_caps & dir_cap) != 0u) {
+                while (run_end < plan->count &&
+                       plan->ranges[run_end].dir == r->dir) {
+                    run_end += 1u;
+                }
+            }
+
+            if (run_end > (i + 1u)) {
+                /* Whole-cache fallback: one maintenance call covers every range in this run. */
+                metrics.bo_sync_calls += 1ULL;
+                rc = litenpu_bo_sync_range(plan->dev, r->bo, r->offset_bytes,
+                                           r->size_bytes, r->dir);
+                if (rc != LITENPU_OK) {
+                    return plan_execute_finish(metrics_out, &metrics, rc);
+                }
+                while (i < run_end) {
+                    metrics.bytes_synced += plan->ranges[i].size_bytes;
+                    i += 1u;
+                }
+                i -= 1u;
+            } else {
+                metrics.bo_sync_calls += 1ULL;
+                rc = litenpu_bo_sync_range(plan->dev, r->bo, r->offset_bytes,
+                                           r->size_bytes, r->dir);
+                if (rc != LITENPU_OK) {
+                    return plan_execute_finish(metrics_out, &metrics, rc);
+                }
+                metrics.bytes_synced += r->size_bytes;
+            }
         }
-        metrics.bytes_synced += r->size_bytes;
     }
     return plan_execute_finish(metrics_out, &metrics, LITENPU_OK);
 }
