@@ -52,7 +52,7 @@ static litenpu_hw_tile_desc_t litenpu_pool_default_runner_stream_descs
     [LITENPU_RUNNER_STATIC_MAX_SLOTS][LITENPU_RUNNER_STATIC_STREAM_CAP];
 static uint64_t litenpu_pool_default_runner_scratch
     [LITENPU_RUNNER_STATIC_MAX_SLOTS]
-    [LITENPU_POOL_WORDS((size_t)LITENPU_RUNNER_STATIC_DESC_CAP * (size_t)LP_HW_TILE_DESC_BYTES)];
+    [LITENPU_POOL_WORDS((size_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES)];
 #endif /* !LITENPU_CFG_KERNEL_BUILD */
 
 static litenpu_pool_t litenpu_pool_default_state = {
@@ -100,7 +100,7 @@ static litenpu_pool_t litenpu_pool_default_state = {
           (size_t)LITENPU_RUNNER_STATIC_STREAM_CAP * sizeof(litenpu_hw_tile_desc_t),
           (uint32_t)LITENPU_RUNNER_STATIC_MAX_SLOTS, 0u },
         { (uint8_t *)litenpu_pool_default_runner_scratch,
-          (size_t)LITENPU_RUNNER_STATIC_DESC_CAP * (size_t)LP_HW_TILE_DESC_BYTES,
+          (size_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES,
           (uint32_t)LITENPU_RUNNER_STATIC_MAX_SLOTS, 0u },
         { (uint8_t *)litenpu_pool_default_model_plan_caches,
           (size_t)LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES,

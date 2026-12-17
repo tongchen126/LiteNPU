@@ -133,6 +133,8 @@ typedef struct {
 
 LITENPU_API void litenpu_session_cfg_init_default(litenpu_session_cfg_t *cfg);
 
+uint64_t litenpu_session_workspace_available_bytes(const litenpu_session_t *sess);
+
 LITENPU_API int  litenpu_session_create(
     const litenpu_model_t       *model,
     const litenpu_session_cfg_t *cfg,

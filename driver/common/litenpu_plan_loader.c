@@ -1127,7 +1127,6 @@ static int lp_ld_harden_loaded(lp_loaded_package_t *v, lp_load_diag_t *d)
     uint32_t tensors_off = 0u;
     uint32_t templates_off = 0u;
     uint32_t i;
-    uint32_t j;
     uint64_t model_bytes = 0ULL;
     uint64_t workspace_bytes = 0ULL;
     uint32_t sec_count;
@@ -1233,80 +1232,12 @@ static int lp_ld_harden_loaded(lp_loaded_package_t *v, lp_load_diag_t *d)
             return rc;
         }
     }
-    for (i = 0u; i < v->step_count; ++i) {
-        lp_step_t step;
-        uint64_t  lo_i;
-        uint64_t  hi_i;
-        lp_load_unpack_step(v->steps_raw + (size_t)i * LP_STEP_BYTES, &step);
-        if (step.kind != (uint8_t)LP_STEP_COMPUTE_HW &&
-            (step.template_size != 0u || step.template_offset != 0u)) {
-            return lp_ld_fail(d, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
-                              i, LP_LOAD_INDEX_NONE,
-                              (uint32_t)(v->steps_raw - v->pkg) + i * LP_STEP_BYTES +
-                                  LP_STEP_OFFSET_TEMPLATE_SIZE,
-                              0u, step.template_size);
-        }
-        if (step.kind != (uint8_t)LP_STEP_COMPUTE_HW &&
-            step.payload_kind == (uint8_t)LP_PAYLOAD_GEMM) {
-            return lp_ld_fail(d, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
-                              i, LP_LOAD_INDEX_NONE,
-                              (uint32_t)(v->steps_raw - v->pkg) + i * LP_STEP_BYTES +
-                                  LP_STEP_OFFSET_PAYLOAD_KIND,
-                              (uint64_t)LP_PAYLOAD_NONE, step.payload_kind);
-        }
-        if (step.template_size == 0u) {
-            continue;
-        }
-        lo_i = (uint64_t)step.template_offset;
-        hi_i = lo_i + (uint64_t)step.template_size;
-        for (j = 0u; j < i; ++j) {
-            lp_step_t other;
-            uint64_t  lo_j;
-            uint64_t  hi_j;
-            lp_load_unpack_step(v->steps_raw + (size_t)j * LP_STEP_BYTES, &other);
-            if (other.template_size == 0u) {
-                continue;
-            }
-            lo_j = (uint64_t)other.template_offset;
-            hi_j = lo_j + (uint64_t)other.template_size;
-            if (lo_i < hi_j && lo_j < hi_i) {
-                return lp_ld_fail(d, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
-                                  i, LP_LOAD_INDEX_NONE,
-                                  (uint32_t)(v->steps_raw - v->pkg) +
-                                      i * LP_STEP_BYTES +
-                                      LP_STEP_OFFSET_TEMPLATE_OFFSET,
-                                  lo_j, lo_i);
-            }
-        }
-    }
-    if (v->templates_bytes % LP_HWD_BYTES != 0u) {
-        return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_TEMPLATES,
-                          LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
-                          (uint64_t)LP_HWD_BYTES, v->templates_bytes);
-    }
-    for (i = 0u; i < v->templates_bytes / LP_HWD_BYTES; ++i) {
-        const uint8_t *desc = v->templates_raw + (size_t)i * LP_HWD_BYTES;
-        uint32_t w15 = lp_hwd_load_le32(desc + LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
-        uint32_t opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
-        if (opcode > (uint32_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE) {
-            return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_TEMPLATES,
-                              LP_LOAD_INDEX_NONE, i,
-                              templates_off + (i * LP_HWD_BYTES) +
-                                  LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET,
-                              (uint64_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE, opcode);
-        }
-        if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
-            uint32_t space_id = lp_hwd_get_addr_space_cfg_op_space_id(w15);
-            if (space_id > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
-                return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
-                                  LP_SECTION_ID_TEMPLATES, LP_LOAD_INDEX_NONE, i,
-                                  templates_off + (i * LP_HWD_BYTES) +
-                                      LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET,
-                                  (uint64_t)LP_HWD_MAX_SET_BASE_SPACE_ID,
-                                  space_id);
-            }
-        }
-    }
+    /*
+     * Step/template structural checks, template-range overlap, opcode/OP_SET_BASE
+     * constraints were already enforced by `lp_plan_validate_v6_package_ctx()`
+     * (always run before view building); do not repeat O(step^2)/template scans.
+     */
+    (void)templates_off;
     v->model_resident_bytes = model_bytes;
     v->workspace_bytes = workspace_bytes;
     v->onchip_required_bytes = v->plan.total_onchip_bytes;
@@ -1848,10 +1779,14 @@ int lp_binding_apply_relocs(
                 return LITENPU_ERR_BAD_PACKAGE;
             }
         }
-        /* Ownership check. */
+        /* Ownership check (uses the immutable decoded plan cache when attached). */
         for (j = 0u; j < pkg->step_count; ++j) {
             lp_step_t step;
-            lp_load_unpack_step(pkg->steps_raw + (size_t)j * LP_STEP_BYTES, &step);
+            int src = lp_load_read_step(pkg, j, &step);
+            if (src != LITENPU_OK) {
+                d->code = src;
+                return src;
+            }
             if (step.template_size > 0u) {
                 uint64_t lo = (uint64_t)step.template_offset;
                 uint64_t hi = lo + (uint64_t)step.template_size;

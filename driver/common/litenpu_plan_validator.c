@@ -76,40 +76,72 @@ static void lp_pv_wr64(uint8_t *p, uint64_t v)
     lp_pv_wr32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFULL));
 }
 
-static uint32_t lp_pv_crc32(const uint8_t *data, size_t len)
-{
-    static const uint32_t nibble_tbl[16] = {
-        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
-        0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
-        0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
-        0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu
-    };
-    uint32_t crc = 0xFFFFFFFFu;
-    size_t   i;
-
-    if (data == NULL || len == 0u) {
-        return 0u;
-    }
-    for (i = 0u; i < len; ++i) {
-        uint8_t b = data[i];
-        crc = (crc >> 4) ^ nibble_tbl[(crc ^ b) & 0x0Fu];
-        crc = (crc >> 4) ^ nibble_tbl[(crc ^ (uint32_t)(b >> 4)) & 0x0Fu];
-    }
-    return ~crc;
-}
-
-static uint64_t lp_pv_fnv1a64(const uint8_t *data, size_t len)
-{
-    uint64_t h = LP_HW_GEOMETRY_HASH_FNV1A64_OFFSET_BASIS;
-    uint64_t prime = LP_HW_GEOMETRY_HASH_FNV1A64_PRIME;
-    size_t   i;
-
-    for (i = 0u; i < len; ++i) {
-        h ^= (uint64_t)data[i];
-        h *= prime;
-    }
-    return h;
-}
+static const uint32_t lp_pv_crc32_table[256] = {
+        0x00000000u, 0x77073096u, 0xEE0E612Cu, 0x990951BAu,
+        0x076DC419u, 0x706AF48Fu, 0xE963A535u, 0x9E6495A3u,
+        0x0EDB8832u, 0x79DCB8A4u, 0xE0D5E91Eu, 0x97D2D988u,
+        0x09B64C2Bu, 0x7EB17CBDu, 0xE7B82D07u, 0x90BF1D91u,
+        0x1DB71064u, 0x6AB020F2u, 0xF3B97148u, 0x84BE41DEu,
+        0x1ADAD47Du, 0x6DDDE4EBu, 0xF4D4B551u, 0x83D385C7u,
+        0x136C9856u, 0x646BA8C0u, 0xFD62F97Au, 0x8A65C9ECu,
+        0x14015C4Fu, 0x63066CD9u, 0xFA0F3D63u, 0x8D080DF5u,
+        0x3B6E20C8u, 0x4C69105Eu, 0xD56041E4u, 0xA2677172u,
+        0x3C03E4D1u, 0x4B04D447u, 0xD20D85FDu, 0xA50AB56Bu,
+        0x35B5A8FAu, 0x42B2986Cu, 0xDBBBC9D6u, 0xACBCF940u,
+        0x32D86CE3u, 0x45DF5C75u, 0xDCD60DCFu, 0xABD13D59u,
+        0x26D930ACu, 0x51DE003Au, 0xC8D75180u, 0xBFD06116u,
+        0x21B4F4B5u, 0x56B3C423u, 0xCFBA9599u, 0xB8BDA50Fu,
+        0x2802B89Eu, 0x5F058808u, 0xC60CD9B2u, 0xB10BE924u,
+        0x2F6F7C87u, 0x58684C11u, 0xC1611DABu, 0xB6662D3Du,
+        0x76DC4190u, 0x01DB7106u, 0x98D220BCu, 0xEFD5102Au,
+        0x71B18589u, 0x06B6B51Fu, 0x9FBFE4A5u, 0xE8B8D433u,
+        0x7807C9A2u, 0x0F00F934u, 0x9609A88Eu, 0xE10E9818u,
+        0x7F6A0DBBu, 0x086D3D2Du, 0x91646C97u, 0xE6635C01u,
+        0x6B6B51F4u, 0x1C6C6162u, 0x856530D8u, 0xF262004Eu,
+        0x6C0695EDu, 0x1B01A57Bu, 0x8208F4C1u, 0xF50FC457u,
+        0x65B0D9C6u, 0x12B7E950u, 0x8BBEB8EAu, 0xFCB9887Cu,
+        0x62DD1DDFu, 0x15DA2D49u, 0x8CD37CF3u, 0xFBD44C65u,
+        0x4DB26158u, 0x3AB551CEu, 0xA3BC0074u, 0xD4BB30E2u,
+        0x4ADFA541u, 0x3DD895D7u, 0xA4D1C46Du, 0xD3D6F4FBu,
+        0x4369E96Au, 0x346ED9FCu, 0xAD678846u, 0xDA60B8D0u,
+        0x44042D73u, 0x33031DE5u, 0xAA0A4C5Fu, 0xDD0D7CC9u,
+        0x5005713Cu, 0x270241AAu, 0xBE0B1010u, 0xC90C2086u,
+        0x5768B525u, 0x206F85B3u, 0xB966D409u, 0xCE61E49Fu,
+        0x5EDEF90Eu, 0x29D9C998u, 0xB0D09822u, 0xC7D7A8B4u,
+        0x59B33D17u, 0x2EB40D81u, 0xB7BD5C3Bu, 0xC0BA6CADu,
+        0xEDB88320u, 0x9ABFB3B6u, 0x03B6E20Cu, 0x74B1D29Au,
+        0xEAD54739u, 0x9DD277AFu, 0x04DB2615u, 0x73DC1683u,
+        0xE3630B12u, 0x94643B84u, 0x0D6D6A3Eu, 0x7A6A5AA8u,
+        0xE40ECF0Bu, 0x9309FF9Du, 0x0A00AE27u, 0x7D079EB1u,
+        0xF00F9344u, 0x8708A3D2u, 0x1E01F268u, 0x6906C2FEu,
+        0xF762575Du, 0x806567CBu, 0x196C3671u, 0x6E6B06E7u,
+        0xFED41B76u, 0x89D32BE0u, 0x10DA7A5Au, 0x67DD4ACCu,
+        0xF9B9DF6Fu, 0x8EBEEFF9u, 0x17B7BE43u, 0x60B08ED5u,
+        0xD6D6A3E8u, 0xA1D1937Eu, 0x38D8C2C4u, 0x4FDFF252u,
+        0xD1BB67F1u, 0xA6BC5767u, 0x3FB506DDu, 0x48B2364Bu,
+        0xD80D2BDAu, 0xAF0A1B4Cu, 0x36034AF6u, 0x41047A60u,
+        0xDF60EFC3u, 0xA867DF55u, 0x316E8EEFu, 0x4669BE79u,
+        0xCB61B38Cu, 0xBC66831Au, 0x256FD2A0u, 0x5268E236u,
+        0xCC0C7795u, 0xBB0B4703u, 0x220216B9u, 0x5505262Fu,
+        0xC5BA3BBEu, 0xB2BD0B28u, 0x2BB45A92u, 0x5CB36A04u,
+        0xC2D7FFA7u, 0xB5D0CF31u, 0x2CD99E8Bu, 0x5BDEAE1Du,
+        0x9B64C2B0u, 0xEC63F226u, 0x756AA39Cu, 0x026D930Au,
+        0x9C0906A9u, 0xEB0E363Fu, 0x72076785u, 0x05005713u,
+        0x95BF4A82u, 0xE2B87A14u, 0x7BB12BAEu, 0x0CB61B38u,
+        0x92D28E9Bu, 0xE5D5BE0Du, 0x7CDCEFB7u, 0x0BDBDF21u,
+        0x86D3D2D4u, 0xF1D4E242u, 0x68DDB3F8u, 0x1FDA836Eu,
+        0x81BE16CDu, 0xF6B9265Bu, 0x6FB077E1u, 0x18B74777u,
+        0x88085AE6u, 0xFF0F6A70u, 0x66063BCAu, 0x11010B5Cu,
+        0x8F659EFFu, 0xF862AE69u, 0x616BFFD3u, 0x166CCF45u,
+        0xA00AE278u, 0xD70DD2EEu, 0x4E048354u, 0x3903B3C2u,
+        0xA7672661u, 0xD06016F7u, 0x4969474Du, 0x3E6E77DBu,
+        0xAED16A4Au, 0xD9D65ADCu, 0x40DF0B66u, 0x37D83BF0u,
+        0xA9BCAE53u, 0xDEBB9EC5u, 0x47B2CF7Fu, 0x30B5FFE9u,
+        0xBDBDF21Cu, 0xCABAC28Au, 0x53B39330u, 0x24B4A3A6u,
+        0xBAD03605u, 0xCDD70693u, 0x54DE5729u, 0x23D967BFu,
+        0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u,
+        0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du,
+};
 
 /* Small Bit Set Helpers for Prior-Step Ancestor Closure ---------------------------------------- */
 
@@ -1568,6 +1600,10 @@ static int lp_pv_validate_relocs_raw(
     if (any_template == 0 && reloc_count > 0u) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
+    {
+    int32_t  owner_hint = -1;
+    uint64_t hint_lo = 0ULL;
+    uint64_t hint_hi = 0ULL;
     for (i = 0u; i < reloc_count; ++i) {
         const uint8_t *p = relocs_raw + (size_t)i * LP_RELOC_BYTES;
         lp_reloc_t     rel;
@@ -1614,15 +1650,24 @@ static int lp_pv_validate_relocs_raw(
         rel.width = width;
         rel.kind = kind;
         rel.flags = flags;
-        for (j = 0u; j < step_count; ++j) {
-            lp_step_t s;
-            lp_pv_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES, &s);
-            if (s.template_size > 0u) {
-                uint64_t lo = (uint64_t)s.template_offset;
-                uint64_t hi = lo + (uint64_t)s.template_size;
-                if (lo <= (uint64_t)start && end <= hi) {
-                    owned = 1;
-                    break;
+        if (owner_hint >= 0 && hint_hi > hint_lo &&
+            hint_lo <= (uint64_t)start && end <= hint_hi) {
+            owned = 1;
+        }
+        if (owned == 0) {
+            for (j = 0u; j < step_count; ++j) {
+                lp_step_t s;
+                lp_pv_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES, &s);
+                if (s.template_size > 0u) {
+                    uint64_t lo = (uint64_t)s.template_offset;
+                    uint64_t hi = lo + (uint64_t)s.template_size;
+                    if (lo <= (uint64_t)start && end <= hi) {
+                        owned = 1;
+                        owner_hint = (int32_t)j;
+                        hint_lo = lo;
+                        hint_hi = hi;
+                        break;
+                    }
                 }
             }
         }
@@ -1637,18 +1682,72 @@ static int lp_pv_validate_relocs_raw(
             return trc;
         }
     }
-    for (i = 0u; i < reloc_count; ++i) {
-        const uint8_t *pi = relocs_raw + (size_t)i * LP_RELOC_BYTES;
-        uint64_t si = (uint64_t)lp_pv_rd32(pi + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
-        uint64_t ei = si + (uint64_t)((uint32_t)pi[LP_RELOC_OFFSET_WIDTH] / 8u);
-        for (j = i + 1u; j < reloc_count; ++j) {
-            const uint8_t *pj = relocs_raw + (size_t)j * LP_RELOC_BYTES;
-            uint64_t sj = (uint64_t)lp_pv_rd32(pj + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
-            uint64_t ej = sj + (uint64_t)((uint32_t)pj[LP_RELOC_OFFSET_WIDTH] / 8u);
-            if (si < ej && sj < ei) {
-                return LITENPU_ERR_BAD_PACKAGE;
+    /*
+     * Duplicate/overlap validation in O(reloc_count): valid relocation targets
+     * are one of six 4-byte descriptor field zones; width64 OP_SET_BASE spans
+     * the first two zones (in_base+weight_base). A 6-bit zone occupancy map per
+     * template descriptor catches every overlapping pair directly.
+     */
+    {
+        uint32_t template_count = templates_size / (uint32_t)LP_HWD_BYTES;
+        uint32_t zone_words = (template_count + 31u) / 32u;
+        uint32_t zones[6][(LP_MAX_TEMPLATES + 31u) / 32u];
+        uint32_t z;
+        if (template_count > (uint32_t)LP_MAX_TEMPLATES) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        for (z = 0u; z < 6u; ++z) {
+            uint32_t w;
+            for (w = 0u; w < zone_words; ++w) {
+                zones[z][w] = 0u;
             }
         }
+        for (i = 0u; i < reloc_count; ++i) {
+            const uint8_t *pi = relocs_raw + (size_t)i * LP_RELOC_BYTES;
+            uint32_t start = lp_pv_rd32(pi + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
+            uint8_t  width = pi[LP_RELOC_OFFSET_WIDTH];
+            uint32_t desc_index = start / (uint32_t)LP_HWD_BYTES;
+            uint32_t intra = start % (uint32_t)LP_HWD_BYTES;
+            uint32_t mask;
+            uint32_t w;
+            uint32_t bit;
+            if (desc_index >= template_count) {
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
+            if (width == (uint8_t)LP_RELOC_WIDTH_32) {
+                uint32_t zone;
+                if (intra == LP_HWD_FIELD_IN_BASE_OFFSET) {
+                    zone = 0u;
+                } else if (intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET) {
+                    zone = 1u;
+                } else if (intra == LP_HWD_FIELD_EPI_BASE_OFFSET) {
+                    zone = 2u;
+                } else if (intra == LP_HWD_FIELD_OUT_BASE_OFFSET) {
+                    zone = 3u;
+                } else if (intra == LP_HWD_FIELD_IN2_BASE_OFFSET) {
+                    zone = 4u;
+                } else if (intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET) {
+                    zone = 5u;
+                } else {
+                    return LITENPU_ERR_BAD_PACKAGE;
+                }
+                mask = (uint32_t)1u << zone;
+            } else {
+                mask = 0x3u; /* in_base [4,8) + weight_base [8,12) */
+            }
+            w = desc_index >> 5;
+            bit = (uint32_t)1u << (desc_index & 31u);
+            for (z = 0u; z < 6u; ++z) {
+                if ((mask & ((uint32_t)1u << z)) == 0u) {
+                    continue;
+                }
+                if ((zones[z][w] & bit) != 0u) {
+                    return LITENPU_ERR_BAD_PACKAGE;
+                }
+                zones[z][w] |= bit;
+            }
+        }
+    }
     }
     return LITENPU_OK;
 }
@@ -1913,18 +2012,88 @@ static int lp_pv_validate_v6_package_ctx(
             }
         }
     }
-    payload_crc = (uint64_t)lp_pv_crc32(pkg + header_size, (size_t)(total_size - header_size));
-    if ((uint32_t)payload_crc !=
-        lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32)) {
-        return LITENPU_ERR_CRC_MISMATCH;
-    }
-    for (i = 0u; i < section_count; ++i) {
-        const uint8_t *payload = pkg + sections[i].offset;
-        if (lp_pv_crc32(payload, (size_t)sections[i].size) != sections[i].crc32) {
+    {
+        /*
+         * Single pass over the payload: update the payload CRC (which also
+         * covers directory/padding gaps) and, while inside each section,
+         * simultaneously compute that section's CRC32 and FNV-1a64 hash.
+         * Error precedence (payload CRC first, then per-section CRC in
+         * directory order, then per-section hash) is identical to the
+         * multi-pass form.
+         */
+        uint32_t sec_crc[LP_MAX_SECTIONS];
+        uint64_t sec_hash[LP_MAX_SECTIONS];
+        uint32_t order[LP_MAX_SECTIONS];
+        uint32_t nonzero = 0u;
+        uint32_t pcrc = 0xFFFFFFFFu;
+        uint64_t prime = LP_HW_GEOMETRY_HASH_FNV1A64_PRIME;
+        size_t   cursor = (size_t)header_size;
+        size_t   payload_end = (size_t)total_size;
+        uint32_t a;
+        uint32_t b;
+
+        for (i = 0u; i < section_count; ++i) {
+            sec_crc[i] = 0u;
+            sec_hash[i] = LP_HW_GEOMETRY_HASH_FNV1A64_OFFSET_BASIS;
+            if (sections[i].size != 0u) {
+                order[nonzero++] = i;
+            }
+        }
+        for (a = 1u; a < nonzero; ++a) {
+            uint32_t key = order[a];
+            uint32_t key_off = sections[key].offset;
+            b = a;
+            while (b > 0u && sections[order[b - 1u]].offset > key_off) {
+                order[b] = order[b - 1u];
+                --b;
+            }
+            order[b] = key;
+        }
+        for (a = 0u; a < nonzero; ++a) {
+            uint32_t si = order[a];
+            size_t   s_off = (size_t)sections[si].offset;
+            size_t   s_len = (size_t)sections[si].size;
+            size_t   k;
+            uint32_t scrc = 0xFFFFFFFFu;
+            uint64_t sh = LP_HW_GEOMETRY_HASH_FNV1A64_OFFSET_BASIS;
+
+            if (s_off < cursor || s_off > payload_end ||
+                s_len > payload_end - s_off) {
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
+            for (k = cursor; k < s_off; ++k) {
+                pcrc = (pcrc >> 8) ^
+                       lp_pv_crc32_table[(pcrc ^ (uint32_t)pkg[k]) & 0xFFu];
+            }
+            for (k = 0u; k < s_len; ++k) {
+                uint8_t byte = pkg[s_off + k];
+                pcrc = (pcrc >> 8) ^
+                       lp_pv_crc32_table[(pcrc ^ (uint32_t)byte) & 0xFFu];
+                scrc = (scrc >> 8) ^
+                       lp_pv_crc32_table[(scrc ^ (uint32_t)byte) & 0xFFu];
+                sh ^= (uint64_t)byte;
+                sh *= prime;
+            }
+            sec_crc[si] = ~scrc;
+            sec_hash[si] = sh;
+            cursor = s_off + s_len;
+        }
+        for (; cursor < payload_end; ++cursor) {
+            pcrc = (pcrc >> 8) ^
+                   lp_pv_crc32_table[(pcrc ^ (uint32_t)pkg[cursor]) & 0xFFu];
+        }
+        payload_crc = (total_size > header_size) ? (uint64_t)(~pcrc) : 0ULL;
+        if ((uint32_t)payload_crc !=
+            lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32)) {
             return LITENPU_ERR_CRC_MISMATCH;
         }
-        if (lp_pv_fnv1a64(payload, (size_t)sections[i].size) != sections[i].hash) {
-            return LITENPU_ERR_BAD_PACKAGE;
+        for (i = 0u; i < section_count; ++i) {
+            if (sec_crc[i] != sections[i].crc32) {
+                return LITENPU_ERR_CRC_MISMATCH;
+            }
+            if (sec_hash[i] != sections[i].hash) {
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
         }
     }
     if (geom.hash != lp_hw_geometry_compute_hash(&geom)) {
@@ -2478,12 +2647,67 @@ static int lp_pv_validate_v6_package_ctx(
         }
     }
     if ((ctx->flags & LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG) != 0u) {
-        for (i = 0u; i < templates_size / (uint32_t)LP_HWD_BYTES; ++i) {
+        /*
+         * Descriptor config evaluation depends only on the immutable 64-byte
+         * descriptor and the fixed hardware validation context. Many plans emit
+         * repeated byte-identical descriptors; evaluate each unique descriptor
+         * once using a bounded stack hash table (fallback: evaluate all).
+         */
+        const uint32_t dedup_cap = 256u;
+        uint32_t dedup_idx[256];
+        uint32_t template_count = templates_size / (uint32_t)LP_HWD_BYTES;
+        uint32_t d;
+
+        for (d = 0u; d < dedup_cap; ++d) {
+            dedup_idx[d] = 0xFFFFFFFFu;
+        }
+        for (i = 0u; i < template_count; ++i) {
             const uint8_t *desc = templates_raw + (size_t)i * LP_HWD_BYTES;
-            int desc_rc = lp_ld_eval_desc_full_ctx(desc, ctx, NULL, NULL);
+            uint32_t h = 2166136261u;
+            uint32_t slot;
+            uint32_t k;
+            int duplicate = 0;
+            int inserted = 0;
+            int desc_rc;
+
+            for (k = 0u; k < 16u; ++k) {
+                h ^= lp_pv_rd32(desc + (size_t)k * 4u);
+                h *= 16777619u;
+            }
+            slot = h & (dedup_cap - 1u);
+            for (k = 0u; k < dedup_cap; ++k) {
+                uint32_t cand = dedup_idx[slot];
+                if (cand == 0xFFFFFFFFu) {
+                    dedup_idx[slot] = i;
+                    inserted = 1;
+                    break;
+                }
+                {
+                    const uint8_t *cd = templates_raw +
+                                        (size_t)cand * LP_HWD_BYTES;
+                    uint32_t b;
+                    int equal = 1;
+                    for (b = 0u; b < 64u; ++b) {
+                        if (cd[b] != desc[b]) {
+                            equal = 0;
+                            break;
+                        }
+                    }
+                    if (equal != 0) {
+                        duplicate = 1;
+                        break;
+                    }
+                }
+                slot = (slot + 1u) & (dedup_cap - 1u);
+            }
+            if (duplicate != 0) {
+                continue;
+            }
+            desc_rc = lp_ld_eval_desc_full_ctx(desc, ctx, NULL, NULL);
             if (desc_rc != LITENPU_OK) {
                 return desc_rc;
             }
+            (void)inserted;
         }
     }
     if (has_pipelined != 0) {
@@ -2500,6 +2724,36 @@ static int lp_pv_validate_v6_package_ctx(
     }
     (void)lp_pv_buffer_copies;
     return LITENPU_OK;
+}
+
+int lp_ld_eval_desc_full_ctx(
+    const uint8_t                      *desc,
+    const lp_plan_validation_context_t *ctx,
+    lp_hwd_eval_result_t               *res_out,
+    int                                *eval_rc_out)
+{
+    uint32_t                words[LP_HWD_FIELD_COUNT];
+    lp_hwd_eval_inputs_t    in;
+    lp_hwd_eval_result_t    local_res;
+    lp_hwd_eval_result_t   *res = (res_out != NULL) ? res_out : &local_res;
+    int                     rc;
+
+    lp_hwd_desc_unpack(desc, words);
+    in.tile_m       = ctx->hw_geometry.tile_m;
+    in.tile_n       = ctx->hw_geometry.tile_n;
+    in.tile_k       = ctx->hw_geometry.tile_k;
+    in.simd_k       = ctx->hw_geometry.simd_k;
+    in.lanes_n      = ctx->hw_geometry.lanes_n;
+    in.dma_bytes    = ctx->hw_geometry.dma_bus_width / 8u;
+    in.feature_mask = ctx->available_features;
+    in.dtype_mask   = ctx->dtype_mask;
+    in.onchip_bytes = ctx->onchip_bytes;
+    rc = lp_hwd_eval_desc_ex(words, &in, res, LP_HWD_EVAL_FLAG_CHECK_CONFIG);
+    if (eval_rc_out != NULL) {
+        *eval_rc_out = rc;
+    }
+    return lp_ld_map_hwd_eval_failure(rc, res->required_features,
+                                      ctx->available_features);
 }
 
 int lp_plan_validate_v6_package_ctx(

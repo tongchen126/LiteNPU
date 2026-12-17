@@ -536,6 +536,14 @@ static void sess_clear_async_slot(
     sess_clear_async_slot_ex(dev, slot, false);
 }
 
+uint64_t litenpu_session_workspace_available_bytes(const litenpu_session_t *sess)
+{
+    if (sess == NULL || sess->runner == NULL) {
+        return 0ULL;
+    }
+    return litenpu_runner_workspace_available_bytes(sess->runner);
+}
+
 void litenpu_session_destroy(litenpu_session_t *sess)
 {
     litenpu_device_t *dev;

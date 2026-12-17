@@ -98,35 +98,16 @@ static inline int lp_ld_map_hwd_eval_failure(
     return LITENPU_ERR_BAD_PACKAGE;
 }
 
-static inline int lp_ld_eval_desc_full_ctx(
+/*
+ * Single shared definition (in `litenpu_plan_validator.c`) so the generated
+ * descriptor rule tables/evaluator are linked once instead of duplicated by
+ * the diagnostic pass translation unit.
+ */
+int lp_ld_eval_desc_full_ctx(
     const uint8_t                      *desc,
     const lp_plan_validation_context_t *ctx,
     lp_hwd_eval_result_t               *res_out,
-    int                                *eval_rc_out)
-{
-    uint32_t                words[LP_HWD_FIELD_COUNT];
-    lp_hwd_eval_inputs_t    in;
-    lp_hwd_eval_result_t    local_res;
-    lp_hwd_eval_result_t   *res = (res_out != NULL) ? res_out : &local_res;
-    int                     rc;
-
-    lp_hwd_desc_unpack(desc, words);
-    in.tile_m       = ctx->hw_geometry.tile_m;
-    in.tile_n       = ctx->hw_geometry.tile_n;
-    in.tile_k       = ctx->hw_geometry.tile_k;
-    in.simd_k       = ctx->hw_geometry.simd_k;
-    in.lanes_n      = ctx->hw_geometry.lanes_n;
-    in.dma_bytes    = ctx->hw_geometry.dma_bus_width / 8u;
-    in.feature_mask = ctx->available_features;
-    in.dtype_mask   = ctx->dtype_mask;
-    in.onchip_bytes = ctx->onchip_bytes;
-    rc = lp_hwd_eval_desc_ex(words, &in, res, LP_HWD_EVAL_FLAG_CHECK_CONFIG);
-    if (eval_rc_out != NULL) {
-        *eval_rc_out = rc;
-    }
-    return lp_ld_map_hwd_eval_failure(rc, res->required_features,
-                                      ctx->available_features);
-}
+    int                                *eval_rc_out);
 
 /* Diagnostic pass mirroring frozen Phase 3A validator order (legacy structural wrapper). */
 int lp_ld_diag_pass(

@@ -191,6 +191,7 @@ typedef struct litenpu_rt_model {
     uint32_t                       slot_count;     /* All plan buffer slots (model + workspace) */
     uint64_t                       onchip_required_bytes;
     uint64_t                       model_bo_required_bytes; /* Sum of aligned model BOs */
+    uint64_t                       load_available_bytes;    /* Device free bytes at admission snapshot */
     litenpu_rt_slot_t              slots_static[LITENPU_RT_MAX_SLOTS];
     litenpu_rt_slot_t             *slots_dyn;
     bool                           slots_heap_allocated;

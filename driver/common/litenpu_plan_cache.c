@@ -422,6 +422,19 @@ static int pc_fill_cache(litenpu_rt_model_t *rt, litenpu_plan_cache_t *cache)
          segments == 1u && !has_prepass);
     cache->plan_info.first_segment_offset_bytes = first_off;
     cache->plan_info.first_segment_bytes        = first_len;
+    cache->flags = 0u;
+    for (i = 0u; i < loaded->reloc_count; ++i) {
+        lp_reloc_t rel;
+        litenpu_drv_memzero(&rel, sizeof(rel));
+        rc = lp_load_read_reloc(loaded, i, &rel);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        if (rel.width == (uint8_t)LP_RELOC_WIDTH_64) {
+            cache->flags |= LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC;
+            break;
+        }
+    }
     return LITENPU_OK;
 }
 

@@ -3392,7 +3392,7 @@ static inline uint64_t lp_hwd_eval_rpn(
         uint64_t c;
         switch (ins.op) {
         case LP_HWD_RPN_CONST:
-            stack[sp++] = ins.imm;
+            stack[sp++] = (uint64_t)ins.imm;
             break;
         case LP_HWD_RPN_VAR:
             stack[sp++] = vars[ins.a];
@@ -3645,42 +3645,7 @@ static inline int lp_hwd_eval_desc_ex(
     }
     lp_hwd_result_clear(out);
 
-    for (i = 0u; i < LP_HWD_VAR_COUNT; ++i) {
-        const lp_hwd_var_t *vd = &lp_hwd_vars[i];
-        uint64_t value = 0ULL;
-        switch (vd->kind) {
-        case LP_HWD_VAR_WORD:
-            value = (uint64_t)words[vd->word_idx];
-            break;
-        case LP_HWD_VAR_BITFIELD:
-            value = (uint64_t)((words[vd->word_idx] >> vd->shift) & vd->mask);
-            break;
-        case LP_HWD_VAR_INPUT:
-            switch (vd->input_idx) {
-            case LP_HWD_INPUT_TM: value = (uint64_t)in->tile_m; break;
-            case LP_HWD_INPUT_TN: value = (uint64_t)in->tile_n; break;
-            case LP_HWD_INPUT_TK: value = (uint64_t)in->tile_k; break;
-            case LP_HWD_INPUT_SIMD_K: value = (uint64_t)in->simd_k; break;
-            case LP_HWD_INPUT_LANES: value = (uint64_t)in->lanes_n; break;
-            case LP_HWD_INPUT_DMA_B: value = (uint64_t)in->dma_bytes; break;
-            case LP_HWD_INPUT_FEATURE_MASK: value = (uint64_t)in->feature_mask; break;
-            case LP_HWD_INPUT_DTYPE_MASK: value = (uint64_t)in->dtype_mask; break;
-            case LP_HWD_INPUT_ONCHIP_BYTES: value = (uint64_t)in->onchip_bytes; break;
-            default: value = 0ULL; break;
-            }
-            break;
-        case LP_HWD_VAR_CONST:
-            value = vd->value;
-            break;
-        case LP_HWD_VAR_DERIVED:
-            (void)lp_hwd_eval_rpn(lp_hwd_rpn_program, lp_hwd_derived_exprs[vd->expr_idx], vars, &value);
-            break;
-        default:
-            value = 0ULL;
-            break;
-        }
-        vars[i] = value;
-    }
+@@LP_HWD_VAR_INIT@@
 
     desc_code = lp_hwd_get_addr_space_cfg_opcode(words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD]);
     desc_rule = lp_hwd_find_desc_rule(desc_code);
@@ -4246,10 +4211,9 @@ def render_hw_desc_header(
         "/* Static Closed Rule / Expression Tables ------------------------------------------------------- */",
         "",
         "typedef struct {",
-        "    uint64_t imm;",
         "    uint16_t a;",
         "    uint8_t  op;",
-        "    uint8_t  reserved;",
+        "    uint8_t  imm;",
         "} lp_hwd_rpn_t;",
         "",
         "typedef struct {",
@@ -4379,9 +4343,13 @@ def render_hw_desc_header(
         "static const lp_hwd_rpn_t lp_hwd_rpn_program[] LP_HWD_UNUSED = {",
     ]
     for op_id, a, imm in rpn_program:
-        lines.append(f"    {{ 0x{imm:016X}ULL, {a}u, {op_id}u, 0u }},")
+        if a < 0 or a > 0xFFFF or imm < 0 or imm > 0xFF:
+            raise ValueError(
+                f"Descriptor RPN instruction out of compact range: op={op_id} a={a} imm={imm}."
+            )
+        lines.append(f"    {{ {a}u, {op_id}u, 0x{imm:02X}u }},")
     if not rpn_program:
-        lines.append("    { 0x0000000000000000ULL, 0u, 0u, 0u },")
+        lines.append("    { 0u, 0u, 0x00u },")
     lines += [
         "};",
         "",
@@ -4435,16 +4403,6 @@ def render_hw_desc_header(
     lines += [
         "};",
         "",
-        "static const lp_hwd_var_t lp_hwd_vars[] LP_HWD_UNUSED = {",
-    ]
-    for kind, word_idx, input_idx, reserved, shift, expr_idx, mask, value in var_entries:
-        lines.append(
-            f"    {{ {kind}u, {word_idx}u, {input_idx}u, {reserved}u, {shift}u, {expr_idx}u, "
-            f"0x{mask:08X}u, 0x{value:016X}ULL }},"
-        )
-    lines += [
-        "};",
-        "",
         "static const lp_hwd_rule_t lp_hwd_desc_rules[] LP_HWD_UNUSED = {",
     ]
     for code, chk, cfg, fea, opr in desc_rules:
@@ -4464,10 +4422,48 @@ def render_hw_desc_header(
             f"{chk[0]}u, {chk[1]}u, {cfg[0]}u, {cfg[1]}u, "
             f"{fea[0]}u, {fea[1]}u, {opr[0]}u, {opr[1]}u }},"
         )
+    # Expand per-variable initialization directly into the evaluator (removes
+    # the generic switch/table indirection and the 151-entry var descriptor
+    # table from .rodata while preserving exact dependency/topological order).
+    input_fields = (
+        "tile_m", "tile_n", "tile_k", "simd_k", "lanes_n",
+        "dma_bytes", "feature_mask", "dtype_mask", "onchip_bytes",
+    )
+    var_init_lines: list[str] = []
+    for idx, name in enumerate(var_order):
+        vd = model["var_defs"][name]
+        kind = vd["kind"]
+        if kind == "word":
+            expr = f"(uint64_t)words[{int(vd['word'])}]"
+        elif kind == "bitfield":
+            shift = int(vd["shift"])
+            mask = int(vd["mask"])
+            expr = (
+                f"(uint64_t)((words[{int(vd['word'])}] >> {shift}u) & "
+                f"0x{mask:X}u)"
+            )
+        elif kind == "input":
+            expr = f"(uint64_t)in->{input_fields[int(vd['index'])]}"
+        elif kind == "const":
+            expr = f"0x{int(vd['value']):016X}ULL"
+        else:
+            expr = None
+        if expr is not None:
+            var_init_lines.append(f"    vars[{idx}] = {expr};")
+        else:
+            var_init_lines.append(
+                f"    (void)lp_hwd_eval_rpn(lp_hwd_rpn_program, "
+                f"lp_hwd_derived_exprs[{int(vd['index'])}], vars, &vars[{idx}]);"
+            )
+    c_runtime = _HWD_C_RUNTIME.replace(
+        "@@LP_HWD_VAR_INIT@@\n", "\n".join(var_init_lines) + "\n"
+    )
+    assert "@@LP_HWD_VAR_INIT@@" not in c_runtime
+
     lines += [
         "};",
         "",
-        _HWD_C_RUNTIME,
+        c_runtime,
         "",
         "#undef LP_HWD_UNUSED",
         "",
