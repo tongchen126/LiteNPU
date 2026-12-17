@@ -34,10 +34,15 @@
  *     never merged (avoids widening a sync to bytes not requested in that
  *     direction).
  *   - Execution: merged ranges are synced with `litenpu_bo_sync_range()`
- *     (exact ranges, never whole-BO `litenpu_bo_sync()`). Merged ranges are
- *     pre-validated before the first backend call; the first failure aborts
- *     deterministically and is returned directly. Metrics reflect completed
- *     work plus the failing call, with no silent loss.
+ *     (exact ranges, never whole-BO `litenpu_bo_sync()`). On backends that
+ *     advertise the direction's `LITENPU_SYNC_CAP_*_FULL_CACHE` capability,
+ *     consecutive same-direction ranges are collapsed into one maintenance call
+ *     using the first range in the run with a non-NULL host pointer as carrier
+ *     (so a NULL-host/device-local leading range cannot skip cache maintenance
+ *     for host-backed peers); all logical range bytes remain accounted in
+ *     `bytes_synced`. Merged ranges are pre-validated before the first backend
+ *     call; the first failure aborts deterministically and is returned directly.
+ *     Metrics reflect completed work plus the failing call, with no silent loss.
  *
  * The plan is intentionally small and fixed-capacity so runner/session code
  * can embed it in caller-owned storage without allocator hooks.

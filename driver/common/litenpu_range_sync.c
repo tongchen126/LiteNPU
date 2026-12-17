@@ -501,10 +501,31 @@ int litenpu_range_sync_plan_execute(
             }
 
             if (run_end > (i + 1u)) {
-                /* Whole-cache fallback: one maintenance call covers every range in this run. */
+                uint32_t carrier = i;
+                uint32_t k;
+
+                /*
+                 * Whole-cache fallback: one maintenance call covers every range in this run.
+                 * Pick the first range in the run with a host pointer as the carrier so a
+                 * leading NULL-host range (for example a device-local imported BO) cannot
+                 * cause the backend to skip cache maintenance for following host-backed
+                 * ranges. If every range is NULL-host there is no host cache state to
+                 * maintain; still issue the single call so fences/ordering are preserved.
+                 */
+                for (k = i; k < run_end; ++k) {
+                    if (plan->ranges[k].bo->host_ptr != NULL) {
+                        carrier = k;
+                        break;
+                    }
+                }
                 metrics.bo_sync_calls += 1ULL;
-                rc = litenpu_bo_sync_range(plan->dev, r->bo, r->offset_bytes,
-                                           r->size_bytes, r->dir);
+                rc = litenpu_bo_sync_range(
+                    plan->dev,
+                    plan->ranges[carrier].bo,
+                    plan->ranges[carrier].offset_bytes,
+                    plan->ranges[carrier].size_bytes,
+                    r->dir
+                );
                 if (rc != LITENPU_OK) {
                     return plan_execute_finish(metrics_out, &metrics, rc);
                 }

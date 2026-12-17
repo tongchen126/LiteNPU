@@ -62,6 +62,10 @@ _RANGE_PLAN_PROFILES = {
         "soc": "#define CONFIG_CPU_HAS_DCACHE 1\n#define CONFIG_L2_SIZE 0x2000\n",
         "system": _RANGE_DECLS + _L2_FULL_DECLS,
     },
+    "nocache": {
+        "soc": "#define CONFIG_CPU_HAS_DCACHE 0\n#define CONFIG_L2_SIZE 0\n",
+        "system": "",
+    },
 }
 
 _PLAN_PRE_H = """\
@@ -150,6 +154,7 @@ int main(void)
     litenpu_device_t dev;
     litenpu_bo_t bo_a;
     litenpu_bo_t bo_b;
+    litenpu_bo_t bo_null;
     litenpu_range_sync_plan_t plan;
     litenpu_range_sync_metrics_t metrics;
     uint32_t caps;
@@ -166,6 +171,7 @@ int main(void)
     dev.ops = (litenpu_backend_ops_t *)ops;
     memset(&bo_a, 0, sizeof(bo_a));
     memset(&bo_b, 0, sizeof(bo_b));
+    memset(&bo_null, 0, sizeof(bo_null));
     bo_a.in_use = 1u;
     bo_a.space_id = (uint8_t)LITENPU_SPACE_ARENA;
     bo_a.dev_addr = 0x1000ULL;
@@ -178,6 +184,12 @@ int main(void)
     bo_b.host_ptr = host_b;
     bo_b.size_bytes = 256ULL;
     bo_b.owner_dev = &dev;
+    bo_null.in_use = 1u;
+    bo_null.space_id = (uint8_t)LITENPU_SPACE_ARENA;
+    bo_null.dev_addr = 0x3000ULL;
+    bo_null.host_ptr = NULL;
+    bo_null.size_bytes = 256ULL;
+    bo_null.owner_dev = &dev;
 
     litenpu_range_sync_plan_init(&plan, &dev, NULL, NULL);
     plan.ranges[0].bo = &bo_a;
@@ -234,6 +246,93 @@ int main(void)
         printf("FAIL BOTH\n");
         return 1;
     }
+
+    /* Negative-host first range must not suppress whole-cache maintenance (TO_DEV). */
+    litenpu_range_sync_plan_reset(&plan);
+    plan.ranges[0].bo = &bo_null;
+    plan.ranges[0].offset_bytes = 0ULL;
+    plan.ranges[0].size_bytes = 128ULL;
+    plan.ranges[0].dir = (uint32_t)LITENPU_SYNC_TO_DEV;
+    plan.ranges[0].slot = 0u;
+    plan.ranges[1].bo = &bo_b;
+    plan.ranges[1].offset_bytes = 0ULL;
+    plan.ranges[1].size_bytes = 64ULL;
+    plan.ranges[1].dir = (uint32_t)LITENPU_SYNC_TO_DEV;
+    plan.ranges[1].slot = 1u;
+    plan.range_count_before = 2ULL;
+    plan.count = 2u;
+    reset_counts();
+    rc = litenpu_range_sync_plan_execute(&plan, &metrics);
+    printf("NULLTO rc=%d calls=%llu bytes=%llu ranges=%llu dcache=%u clean=%u l2=%u fence=%u\n",
+           rc,
+           (unsigned long long)metrics.bo_sync_calls,
+           (unsigned long long)metrics.bytes_synced,
+           (unsigned long long)metrics.range_count_after,
+           (unsigned)g_flush_dcache, (unsigned)g_clean_range,
+           (unsigned)g_l2_flush, (unsigned)g_fence);
+    if (rc != LITENPU_OK || metrics.bytes_synced != 192ULL ||
+        metrics.range_count_after != 2ULL || g_fence == 0u) {
+        printf("FAIL NULLTO\n");
+        return 1;
+    }
+
+    /* Same for FROM_DEV direction with null-host first carrier. */
+    litenpu_range_sync_plan_reset(&plan);
+    plan.ranges[0].bo = &bo_null;
+    plan.ranges[0].offset_bytes = 0ULL;
+    plan.ranges[0].size_bytes = 128ULL;
+    plan.ranges[0].dir = (uint32_t)LITENPU_SYNC_FROM_DEV;
+    plan.ranges[0].slot = 0u;
+    plan.ranges[1].bo = &bo_b;
+    plan.ranges[1].offset_bytes = 0ULL;
+    plan.ranges[1].size_bytes = 64ULL;
+    plan.ranges[1].dir = (uint32_t)LITENPU_SYNC_FROM_DEV;
+    plan.ranges[1].slot = 1u;
+    plan.range_count_before = 2ULL;
+    plan.count = 2u;
+    reset_counts();
+    rc = litenpu_range_sync_plan_execute(&plan, &metrics);
+    printf("NULLFROM rc=%d calls=%llu bytes=%llu ranges=%llu dcache=%u invd=%u l2=%u fence=%u\n",
+           rc,
+           (unsigned long long)metrics.bo_sync_calls,
+           (unsigned long long)metrics.bytes_synced,
+           (unsigned long long)metrics.range_count_after,
+           (unsigned)g_flush_dcache, (unsigned)g_invd_range,
+           (unsigned)g_l2_flush, (unsigned)g_fence);
+    if (rc != LITENPU_OK || metrics.bytes_synced != 192ULL ||
+        metrics.range_count_after != 2ULL || g_fence == 0u) {
+        printf("FAIL NULLFROM\n");
+        return 1;
+    }
+
+    /* All-null-host run still issues one call/fence and skips cache maintenance. */
+    litenpu_range_sync_plan_reset(&plan);
+    plan.ranges[0].bo = &bo_null;
+    plan.ranges[0].offset_bytes = 0ULL;
+    plan.ranges[0].size_bytes = 128ULL;
+    plan.ranges[0].dir = (uint32_t)LITENPU_SYNC_TO_DEV;
+    plan.ranges[0].slot = 0u;
+    plan.ranges[1].bo = &bo_null;
+    plan.ranges[1].offset_bytes = 128ULL;
+    plan.ranges[1].size_bytes = 64ULL;
+    plan.ranges[1].dir = (uint32_t)LITENPU_SYNC_TO_DEV;
+    plan.ranges[1].slot = 1u;
+    plan.range_count_before = 2ULL;
+    plan.count = 2u;
+    reset_counts();
+    rc = litenpu_range_sync_plan_execute(&plan, &metrics);
+    printf("NULLONLY rc=%d calls=%llu bytes=%llu ranges=%llu dcache=%u clean=%u l2=%u fence=%u\n",
+           rc,
+           (unsigned long long)metrics.bo_sync_calls,
+           (unsigned long long)metrics.bytes_synced,
+           (unsigned long long)metrics.range_count_after,
+           (unsigned)g_flush_dcache, (unsigned)g_clean_range,
+           (unsigned)g_l2_flush, (unsigned)g_fence);
+    if (rc != LITENPU_OK || metrics.bytes_synced != 192ULL ||
+        metrics.range_count_after != 1ULL || g_fence == 0u) {
+        printf("FAIL NULLONLY\n");
+        return 1;
+    }
     printf("PASS\n");
     return 0;
 }
@@ -244,6 +343,20 @@ _TIMER_SOC_H = """\
 #define __GENERATED_SOC_H
 #define CONFIG_CLOCK_FREQUENCY 100000000u
 #endif
+"""
+
+_TIMER_CSR_ACCESSORS = """\
+#define CSR_ACCESSORS_DEFINED 1
+static inline uint32_t csr_read_simple(unsigned long addr)
+{
+    (void)addr;
+    return 0u;
+}
+static inline void csr_write_simple(uint32_t val, unsigned long addr)
+{
+    (void)val;
+    (void)addr;
+}
 """
 
 _TIMER_CSR_H = """\
@@ -259,6 +372,16 @@ void timer0_reload_write(uint32_t v);
 void timer0_load_write(uint32_t v);
 void timer0_update_value_write(uint32_t v);
 uint32_t timer0_value_read(void);
+""" + _TIMER_CSR_ACCESSORS + """\
+#endif
+"""
+
+_SW_TIMER_CSR_H = """\
+#ifndef __GENERATED_CSR_H
+#define __GENERATED_CSR_H
+#include <stdint.h>
+#define CSR_LITENPU_BASE 0xf0008000UL
+""" + _TIMER_CSR_ACCESSORS + """\
 #endif
 """
 
@@ -355,6 +478,221 @@ int main(void)
     printf("US %llu %llu\n", (unsigned long long)us1, (unsigned long long)us2);
     if (us1 != 100ULL || us2 != 250ULL || g_fences != 0u) {
         printf("FAIL us\n");
+        ops->close(bctx);
+        return 1;
+    }
+
+    /* IRQ notify/ack + zero-timeout fallback on the timer0 host shim. */
+    {
+        uint32_t ready = 0u;
+        litenpu_bm_notify_irq(1u);
+        rc = ops->wait_irq(bctx, 1u, &ready, 5u);
+        if (rc != LITENPU_OK || ready != 1u) {
+            printf("FAIL irq notify rc=%d ready=%u\n", rc, (unsigned)ready);
+            ops->close(bctx);
+            return 1;
+        }
+        ready = 0u;
+        rc = ops->wait_irq(bctx, 1u, &ready, 0u);
+        if (rc != LITENPU_ERR_HAL_TIMEOUT || ready != 0u) {
+            printf("FAIL irq timeout rc=%d ready=%u\n", rc, (unsigned)ready);
+            ops->close(bctx);
+            return 1;
+        }
+    }
+    ops->close(bctx);
+
+    /* Reopen at 33 MHz: exercise fixed-point rounding, fractional accumulation,
+     * config-once reset, and 32-bit counter wrap. */
+    bctx = NULL;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.arena_base = arena;
+    cfg.arena_bytes = sizeof(arena);
+    cfg.num_cores = 1u;
+    cfg.csr_bases[0] = 0xf0008000UL;
+    cfg.clock_hz = 33000000u;
+    g_en_reads = g_en_writes = g_reload_reads = g_reload_writes = 0u;
+    g_load_writes = g_update_writes = g_value_reads = 0u;
+    g_down_value = 0xFFFFFFFFu;
+    rc = ops->open("baremetal://0", &cfg, &bctx);
+    if (rc != LITENPU_OK || bctx == NULL) {
+        printf("FAIL reopen 33MHz rc=%d\n", rc);
+        return 1;
+    }
+    {
+        uint32_t i;
+        uint64_t prev = 0ULL;
+        uint64_t last_us = 0ULL;
+        for (i = 1u; i <= 1000u; ++i) {
+            g_down_value = 0xFFFFFFFFu - i;
+            last_us = ops->now_us(bctx);
+            if (last_us < prev) {
+                printf("FAIL monotonic i=%u\n", (unsigned)i);
+                ops->close(bctx);
+                return 1;
+            }
+            prev = last_us;
+        }
+        /* 1000 cycles @ 33 MHz = 30.303... us -> 30 with fraction retained. */
+        if (last_us != 30ULL || g_update_writes != 1000u || g_value_reads != 1000u ||
+            g_en_reads != 0u || g_en_writes != 2u || g_reload_writes != 1u ||
+            g_load_writes != 1u) {
+            printf("FAIL 33MHz accumulate us=%llu upd=%u val=%u en_w=%u\n",
+                   (unsigned long long)last_us, (unsigned)g_update_writes,
+                   (unsigned)g_value_reads, (unsigned)g_en_writes);
+            ops->close(bctx);
+            return 1;
+        }
+        /* Wrap: 0xFFFFFFF0 then 0x10 adds 32 cycles across the 32-bit boundary. */
+        g_down_value = 0xFFFFFFFFu - 0xFFFFFFF0u;
+        (void)ops->now_us(bctx);
+        g_down_value = 0xFFFFFFFFu - 0x10u;
+        last_us = ops->now_us(bctx);
+        /* Total cycles = 1000 (loop) + future delta; recompute exact expectation
+         * from the final timer count relative to zero. */
+        {
+            uint64_t total_cycles = (uint64_t)0xFFFFFFF0u + 0x20ULL;
+            uint64_t exact = (total_cycles * 1000000ULL) / 33000000ULL;
+            uint64_t diff = (last_us > exact) ? (last_us - exact) : (exact - last_us);
+            if (diff > 2ULL || last_us <= 30ULL) {
+                printf("FAIL 33MHz wrap us=%llu exact=%llu\n",
+                       (unsigned long long)last_us, (unsigned long long)exact);
+                ops->close(bctx);
+                return 1;
+            }
+        }
+    }
+    ops->close(bctx);
+    printf("PASS\n");
+    return 0;
+}
+"""
+
+_TIMEBASE_PROBE_C = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "litenpu_bm_timebase.h"
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        printf("FAIL line %d: %s\n", __LINE__, (msg)); \
+        return 1; \
+    } \
+} while (0)
+
+int main(void)
+{
+    static const uint32_t hzs[] = {
+        100000000u, 50000000u, 75000000u, 33000000u, 33333333u,
+        125000000u, 12000000u, 1000000u, 100000u, 1000000000u,
+        4294967295u, 1u, 10u, 0u
+    };
+    size_t i;
+    litenpu_bm_timebase_t tb;
+
+    memset(&tb, 0, sizeof(tb));
+    litenpu_bm_timebase_init(&tb, 100000000u);
+    CHECK(tb.us_mult > 0u && tb.us_mult <= 0xFFFFFFFFu && tb.us_shift <= 32u,
+          "init mult bounds");
+    CHECK(litenpu_bm_timebase_step(&tb, 10000u) == 100ULL, "100MHz 10000 cycles");
+    CHECK(litenpu_bm_timebase_step(&tb, 25000u) == 250ULL, "100MHz 25000 cycles");
+
+    memset(&tb, 0, sizeof(tb));
+    litenpu_bm_timebase_init(&tb, 33000000u);
+    {
+        uint32_t n;
+        uint64_t prev = 0ULL;
+        for (n = 1u; n <= 1000u; ++n) {
+            uint64_t v = litenpu_bm_timebase_step(&tb, n);
+            CHECK(v >= prev, "33MHz monotonic");
+            prev = v;
+        }
+        CHECK(prev == 30ULL, "33MHz 1000 one-cycle steps floor 30");
+    }
+
+    for (i = 0u; i < sizeof(hzs) / sizeof(hzs[0]); ++i) {
+        uint32_t hz = hzs[i];
+        uint32_t eff_hz = (hz != 0u) ? hz : 100000000u;
+        uint64_t total_cycles = (uint64_t)0xFFFFFFF0u + 0x20ULL;
+        uint64_t exact = (total_cycles * 1000000ULL) / (uint64_t)eff_hz;
+        uint64_t got;
+        uint64_t diff;
+
+        litenpu_bm_timebase_reset(&tb);
+        litenpu_bm_timebase_init(&tb, hz);
+        CHECK(tb.us_mult > 0u && tb.us_mult <= 0xFFFFFFFFu && tb.us_shift <= 32u,
+              "per-hz mult bounds");
+        (void)litenpu_bm_timebase_step(&tb, 0xFFFFFFF0u);
+        got = litenpu_bm_timebase_step(&tb, 0x10u);
+        diff = (got > exact) ? (got - exact) : (exact - got);
+        CHECK(diff <= 2ULL, "wrap conversion within 2us of exact floor");
+    }
+
+    CHECK(litenpu_bm_timebase_direct_us(1000u, 33000000u) == 30ULL,
+          "direct 33MHz 1000 cycles");
+    CHECK(litenpu_bm_timebase_direct_us(0xFFFFFFFFu, 100000000u) == 42949672ULL,
+          "direct 100MHz max count");
+    {
+        uint32_t rem = 0u;
+        uint64_t q = litenpu_bm_udivmod64_32(0x123456789ABCDEF0ULL, 100000000u, &rem);
+        CHECK(q == 0x123456789ABCDEF0ULL / 100000000u &&
+              rem == (uint32_t)(0x123456789ABCDEF0ULL % 100000000u),
+              "udivmod64_32 large numerator");
+    }
+    printf("PASS\n");
+    return 0;
+}
+"""
+
+_SW_TIMER_PROBE_C = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "litenpu_baremetal.h"
+
+int main(void)
+{
+    static uint8_t arena[4096] __attribute__((aligned(64)));
+    const litenpu_backend_ops_t *ops = litenpu_backend_baremetal_ops();
+    litenpu_baremetal_cfg_t cfg;
+    void *bctx = NULL;
+    uint32_t ready = 0u;
+    uint64_t us1, us2;
+    int rc;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.arena_base = arena;
+    cfg.arena_bytes = sizeof(arena);
+    cfg.num_cores = 1u;
+    cfg.csr_bases[0] = 0xf0008000UL;
+    cfg.clock_hz = 100000000u;
+    rc = ops->open("baremetal://0", &cfg, &bctx);
+    if (rc != LITENPU_OK || bctx == NULL) {
+        printf("FAIL open rc=%d\n", rc);
+        return 1;
+    }
+    us1 = ops->now_us(bctx);
+    us2 = ops->now_us(bctx);
+    if (us1 != 1ULL || us2 != 2ULL || ops->now_us(NULL) != 0ULL) {
+        printf("FAIL sw_tick us1=%llu us2=%llu\n",
+               (unsigned long long)us1, (unsigned long long)us2);
+        ops->close(bctx);
+        return 1;
+    }
+    litenpu_bm_notify_irq(1u);
+    rc = ops->wait_irq(bctx, 1u, &ready, 5u);
+    if (rc != LITENPU_OK || ready != 1u) {
+        printf("FAIL sw irq notify rc=%d ready=%u\n", rc, (unsigned)ready);
+        ops->close(bctx);
+        return 1;
+    }
+    ready = 0xFFFFFFFFu;
+    rc = ops->wait_irq(bctx, 1u, &ready, 1u);
+    if (rc != LITENPU_ERR_HAL_TIMEOUT || ready != 0u) {
+        printf("FAIL sw irq timeout rc=%d ready=%u\n", rc, (unsigned)ready);
         ops->close(bctx);
         return 1;
     }
@@ -522,6 +860,26 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
         self.assertEqual(both["calls"], "2")
         self.assertEqual(both["dcache"], "2")
         self.assertEqual(both["fence"], "2")
+        null_to = dict(x.split("=", 1) for x in lines["NULLTO"])
+        self.assertEqual(null_to["calls"], "1")
+        self.assertEqual(null_to["bytes"], "192")
+        self.assertEqual(null_to["dcache"], "1")
+        self.assertEqual(null_to["l2"], "0")
+        self.assertEqual(null_to["fence"], "1")
+        null_from = dict(x.split("=", 1) for x in lines["NULLFROM"])
+        self.assertEqual(null_from["calls"], "1")
+        self.assertEqual(null_from["bytes"], "192")
+        self.assertEqual(null_from["dcache"], "1")
+        self.assertEqual(null_from["invd"], "0")
+        self.assertEqual(null_from["l2"], "0")
+        self.assertEqual(null_from["fence"], "1")
+        null_only = dict(x.split("=", 1) for x in lines["NULLONLY"])
+        self.assertEqual(null_only["calls"], "1")
+        self.assertEqual(null_only["bytes"], "192")
+        self.assertEqual(null_only["ranges"], "1")
+        self.assertEqual(null_only["dcache"], "0")
+        self.assertEqual(null_only["l2"], "0")
+        self.assertEqual(null_only["fence"], "1")
 
         caps, lines = self._run_plan_profile("fallback_l2_on", _RANGE_PLAN_PROFILES["fallback_l2_on"])
         self.assertEqual(caps, 0x3)
@@ -531,6 +889,30 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
         self.assertEqual(to["l2"], "1")
         self.assertEqual(to["fence"], "1")
 
+        # Null-host leading range must not suppress maintenance for host-backed peer
+        # ranges in whole-cache fallback profiles.
+        null_to = dict(x.split("=", 1) for x in lines["NULLTO"])
+        self.assertEqual(null_to["calls"], "1")
+        self.assertEqual(null_to["bytes"], "192")
+        self.assertEqual(null_to["ranges"], "2")
+        self.assertEqual(null_to["dcache"], "1")
+        self.assertEqual(null_to["l2"], "1")
+        self.assertEqual(null_to["fence"], "1")
+        null_from = dict(x.split("=", 1) for x in lines["NULLFROM"])
+        self.assertEqual(null_from["calls"], "1")
+        self.assertEqual(null_from["bytes"], "192")
+        self.assertEqual(null_from["ranges"], "2")
+        self.assertEqual(null_from["dcache"], "1")
+        self.assertEqual(null_from["l2"], "1")
+        self.assertEqual(null_from["fence"], "1")
+        null_only = dict(x.split("=", 1) for x in lines["NULLONLY"])
+        self.assertEqual(null_only["calls"], "1")
+        self.assertEqual(null_only["bytes"], "192")
+        self.assertEqual(null_only["ranges"], "1")
+        self.assertEqual(null_only["dcache"], "0")
+        self.assertEqual(null_only["l2"], "0")
+        self.assertEqual(null_only["fence"], "1")
+
         caps, lines = self._run_plan_profile("range_l2_on", _RANGE_PLAN_PROFILES["range_l2_on"])
         self.assertEqual(caps, 0x0)
         to = dict(x.split("=", 1) for x in lines["TO"])
@@ -538,6 +920,36 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
         self.assertEqual(to["clean"], "2")
         self.assertEqual(to["l2"], "2")
         self.assertEqual(to["fence"], "2")
+        null_to = dict(x.split("=", 1) for x in lines["NULLTO"])
+        self.assertEqual(null_to["calls"], "2")
+        self.assertEqual(null_to["clean"], "1")
+        self.assertEqual(null_to["l2"], "1")
+        self.assertEqual(null_to["fence"], "2")
+        null_from = dict(x.split("=", 1) for x in lines["NULLFROM"])
+        self.assertEqual(null_from["calls"], "2")
+        self.assertEqual(null_from["invd"], "1")
+        self.assertEqual(null_from["l2"], "1")
+        self.assertEqual(null_from["fence"], "2")
+        null_only = dict(x.split("=", 1) for x in lines["NULLONLY"])
+        # Adjacent ranges on the same BO coalesce into one exact range first.
+        self.assertEqual(null_only["calls"], "1")
+        self.assertEqual(null_only["ranges"], "1")
+        self.assertEqual(null_only["clean"], "0")
+        self.assertEqual(null_only["l2"], "0")
+        self.assertEqual(null_only["fence"], "1")
+
+        caps, lines = self._run_plan_profile("nocache", _RANGE_PLAN_PROFILES["nocache"])
+        self.assertEqual(caps, 0x0)
+        null_to = dict(x.split("=", 1) for x in lines["NULLTO"])
+        self.assertEqual(null_to["calls"], "2")
+        self.assertEqual(null_to["dcache"], "0")
+        self.assertEqual(null_to["clean"], "0")
+        self.assertEqual(null_to["l2"], "0")
+        self.assertEqual(null_to["fence"], "2")
+        null_only = dict(x.split("=", 1) for x in lines["NULLONLY"])
+        self.assertEqual(null_only["calls"], "1")
+        self.assertEqual(null_only["dcache"], "0")
+        self.assertEqual(null_only["fence"], "1")
 
     def test_baremetal_timer_fast_path_csr_counts(self) -> None:
         root = self._root / "timer"
@@ -583,6 +995,139 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
         )
         self.assertIn("US 100 250", run.stdout)
         self.assertIn("PASS", run.stdout)
+
+    def _compile_and_run_host_probe(
+        self,
+        name: str,
+        probe_source: str,
+        *,
+        csr_h: str,
+        define_fence: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        root = self._root / name
+        shim = root / "shim"
+        gen = shim / "generated"
+        gen.mkdir(parents=True, exist_ok=True)
+        (gen / "soc.h").write_text(_TIMER_SOC_H, encoding="utf-8")
+        (gen / "mem.h").write_text(_GENERATED_MEM_H, encoding="utf-8")
+        (gen / "csr.h").write_text(csr_h, encoding="utf-8")
+        (shim / "system.h").write_text(_TIMER_SYSTEM_H, encoding="utf-8")
+        pre = shim / "pre.h"
+        pre.write_text(_TIMER_PRE_H, encoding="utf-8")
+        probe = root / "probe.c"
+        probe.write_text(probe_source, encoding="utf-8")
+        backend_flags = [
+            self._cc, "-std=c99", "-O1", "-Wall", "-Wextra", "-Werror",
+            "-DLITENPU_PROFILE_BAREMETAL=1",
+            *self._inc, f"-I{shim}",
+        ]
+        if define_fence:
+            backend_flags += [f"-include{pre}", "-DLITENPU_BM_MEMORY_FENCE()=test_record_fence()"]
+        jobs = [
+            (_BACKEND_SRC, root / "backend.o", backend_flags),
+            (probe, root / "probe.o", [
+                self._cc, "-std=c99", "-O1", "-Wall", "-Wextra", "-Werror",
+                "-DLITENPU_PROFILE_BAREMETAL=1", *self._inc, f"-I{shim}",
+            ]),
+        ]
+        objs = []
+        for src, obj, cmd in jobs:
+            proc = subprocess.run(
+                [*cmd, "-c", str(src), "-o", str(obj)],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            self.assertEqual(
+                proc.returncode, 0,
+                f"{name} compile failed for {src.name}:\n{proc.stdout}\n{proc.stderr}",
+            )
+            objs.append(str(obj))
+        binary = root / "probe"
+        link = subprocess.run(
+            [self._cc, *objs, "-o", str(binary)],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        self.assertEqual(link.returncode, 0, f"{name} link failed:\n{link.stdout}\n{link.stderr}")
+        run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(
+            run.returncode, 0,
+            f"{name} probe failed:\n{run.stdout}\n{run.stderr}",
+        )
+        self.assertIn("PASS", run.stdout)
+        return run
+
+    def test_baremetal_timebase_fixed_point_and_sw_fallback(self) -> None:
+        self._compile_and_run_host_probe(
+            "timebase_math", _TIMEBASE_PROBE_C, csr_h=_SW_TIMER_CSR_H,
+        )
+        self._compile_and_run_host_probe(
+            "sw_timer_fallback", _SW_TIMER_PROBE_C, csr_h=_SW_TIMER_CSR_H,
+        )
+
+    def test_baremetal_rv32_rdcycle_and_freestanding_timebase(self) -> None:
+        rv_gcc = shutil.which("riscv64-unknown-elf-gcc")
+        rv_nm = shutil.which("riscv64-unknown-elf-nm")
+        self.assertIsNotNone(rv_gcc, "riscv64-unknown-elf-gcc is required (no silent skip)")
+        self.assertIsNotNone(rv_nm, "riscv64-unknown-elf-nm is required (no silent skip)")
+        assert rv_gcc is not None and rv_nm is not None
+        inc_dir = Path(get_driver_include_dir())
+        int_dir = Path(get_driver_internal_include_dir())
+        com_dir = Path(get_driver_common_dir())
+        forbidden = {
+            "__udivdi3", "__umoddi3", "__divdi3", "__moddi3",
+            "malloc", "free", "calloc", "realloc",
+        }
+        for name, csr_h in (("timer_csr", _TIMER_CSR_H), ("no_timer0", _SW_TIMER_CSR_H)):
+            with self.subTest(profile=name):
+                root = self._root / f"rv32_rdcycle_{name}"
+                shim = root / "shim"
+                gen = shim / "generated"
+                gen.mkdir(parents=True, exist_ok=True)
+                (gen / "soc.h").write_text(_TIMER_SOC_H, encoding="utf-8")
+                (gen / "mem.h").write_text(_GENERATED_MEM_H, encoding="utf-8")
+                (gen / "csr.h").write_text(csr_h, encoding="utf-8")
+                (shim / "system.h").write_text(_TIMER_SYSTEM_H, encoding="utf-8")
+                common = [
+                    rv_gcc, "-std=c99", "-ffreestanding", "-fno-builtin",
+                    "-march=rv32im", "-mabi=ilp32", "-O2",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-DLITENPU_PROFILE_BAREMETAL=1", "-DLITENPU_FREESTANDING=1",
+                    f"-I{shim}", f"-I{inc_dir}", f"-I{int_dir}", f"-I{com_dir}",
+                ]
+                asm_path = root / "backend.s"
+                obj_path = root / "backend.o"
+                asm_proc = subprocess.run(
+                    [*common, "-S", str(_BACKEND_SRC), "-o", str(asm_path)],
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+                self.assertEqual(
+                    asm_proc.returncode, 0,
+                    f"RV32 {name} asm compile failed:\n{asm_proc.stdout}\n{asm_proc.stderr}",
+                )
+                asm_text = asm_path.read_text(encoding="utf-8")
+                self.assertIn("rdcycle", asm_text, f"RV32 {name} lacks rdcycle path")
+                comp = subprocess.run(
+                    [*common, "-c", str(_BACKEND_SRC), "-o", str(obj_path)],
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+                self.assertEqual(
+                    comp.returncode, 0,
+                    f"RV32 {name} object compile failed:\n{comp.stdout}\n{comp.stderr}",
+                )
+                nm_proc = subprocess.run(
+                    [rv_nm, "-u", str(obj_path)],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(nm_proc.returncode, 0, nm_proc.stderr)
+                undef = {
+                    line.split()[-1]
+                    for line in nm_proc.stdout.splitlines()
+                    if len(line.split()) >= 2 and line.split()[0] == "U"
+                }
+                self.assertEqual(sorted(undef & forbidden), [])
+                self.assertFalse(
+                    any(sym.startswith("timer0_") for sym in undef),
+                    f"RV32 __riscv path must prefer rdcycle over timer0: {sorted(undef)}",
+                )
 
 
 if __name__ == "__main__":

@@ -362,8 +362,12 @@ int litenpu_model_load_buffer_ex(
         sess_pub_diag_fill_from_internal(diag_out, &internal_diag, rc, dev);
         return rc;
     }
-    /* Optional model-owned shared baked template cache (static no-host). */
-    (void)litenpu_rt_model_attach_shared_templates(&m->rt);
+    /* Optional model-owned shared baked template cache (static no-host). Failure records
+     * `rt.shared_templates_state` and keeps per-runner descriptor/stream fallback usable. */
+    {
+        int attach_rc = litenpu_rt_model_attach_shared_templates(&m->rt);
+        (void)attach_rc;
+    }
     m->pkg_blob   = m->rt.pkg_blob;
     m->pkg_bytes  = m->rt.pkg_bytes;
     m->num_inputs = m->rt.num_inputs;

@@ -5,7 +5,7 @@ Reference for software APIs a LiteNPU deployment touches: the public C11 library
 adapters, and the package binary ABI shared with firmware and the production PCIe boot ROM.
 The production runtime lives in `driver/`; the former soft-core runtime was removed in the
 Phase 3B clean build (Phase 0/1/2/3A/3B committed at `899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`; Phase 5 committed at `0e4b5da`).
-**Phase 7 working-tree status (independently verified PASS — `V-STATIC-P7` `build/refactor/verify/P7/static/report.md` and split reports under `build/refactor/verify/P7/static/`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md` and split reports under `build/refactor/verify/P7/sim/`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites in `.contract`; host-only verification — no board/hardware test performed, ORCH post-P7 hardware test pending/separate, board timing remains Phase 8 `V-HW-FINAL`; no Phase 7 commit hash claimed):** Phase 0/1/2/3A/3B are committed (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`); Phase 5 is committed at `0e4b5da` and independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`); Phase 6 was independently verified PASS at its exit (`V-STATIC-P6` `build/refactor/verify/P6/static/report.md`, `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`: 48 suite-runs/47 distinct modules, 350 test-runs/344 distinct tests, 0 failures/errors/skips; no Phase 6 commit hash claimed). Phase 7 implementation in the uncommitted working tree adds: generator structural invariants and dynamic capability features from `spec/plan_contract.json` with `align_semantics: metadata_only` (hardcoded `_HWD_FEATURE_NAMES` removed; generated Python/C artifacts refreshed; templates/golden unchanged); loader Option A production context (`lp_plan_validate_v6_package_ctx()`/`lp_pkg_load_and_validate_ctx()`) evaluating every template with generated full-config rules and deterministic error mapping while legacy structural-only wrappers remain internal/non-production; compiler emitter final `evaluate_descriptor(check_config=True)` self-check (`EMITTED_DESCRIPTOR_CONTRACT`, emitted bytes unchanged) and read-only boot-ROM contract-parity tests; kernel table-driven generated full-config validator with the legacy lint exemption removed (`_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` empty; 107-case/307-row Python/C/kernel/mock parity matrix, 301 mock rows + 6 documented uint8-caps overflow skips); kernel UAPI ABI v3 + graph-create v2 structural relocs and address-free TILE/OP_SET_BASE/OP_NOP_FENCE binding (v1 remains TILE-only/zero-reloc reject), `NPU_BATCH_SPREAD` removed/reserved-rejected (`-EOPNOTSUPP`; unknown `-EINVAL`), `GROUP_WAIT` mapped to `NPU_BATCH_GROUP_FENCE`, kernel graph handle cache/lifecycle (warm create once, destroy/stale invalidation, 0 leaks); MF-22 kernel inline fence/allocation reduction + exact/coalesced range `BO_SYNC` + `wait_seq`/IRQ/10 ms wait slice preserved and bounded W=4 runtime kernel batch group submission (one `submit_batch_ext`/one group wait per chunk, in-place workspace root grow keeps 3 root BOs, warm heap/BO alloc 0, 5-item 4+1 chunks, bounded staged cold allocations 3 calls/1280 B, serial W=1 fallback without `submit_batch_ext`); MF-23 backend batch scratch reuse (warm alloc 0), hash BO lookup (2048 BOs ~1.16–1.21 probes/lookup), zero-size `BO_SYNC` skip, per-BO lifecycle unchanged at 3 ioctls + 1 mmap (`BO_MAP` retained for UAPI-safe mmap offset, disclosed), runtime/session metrics/rollback; MF-24 baremetal range-aware cache with full-flush fallback (reference LiteX VexRiscv exposes no range D-cache APIs) and optional L2 range/`flush_l2_cache`; MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate and multi-IO fixes. Measured host/mock §5.7 targets: pure 1-seg 3 sync runs 13 ioctl-class (1 graph create+3 submit+3 wait+6 sync; baseline 15), hybrid 3-seg 3 runs 39 (3+9+9+18; baseline 45), 3-item batch cold core 9 / warm 8; real-backend cold total 19 includes disclosed one-time workspace-slice grow (+10: 3 `BO_CREATE`+3 `BO_MAP`+3 `BO_DESTROY`+1 `QUERY_DEVICE`, 3 mmap; warm <=9) and one-time backend heap allocations (`backend_heap_alloc=6`: 5 `graph_create` temp arrays + 1 batch scratch; warm 0); model BOs 3 shared across contexts (delta 0), workspace 3 roots/context, 0 leaks, explicit range `BO_SYNC` (0 full-BO/zero-size sentinel); board timing remains Phase 8 `V-HW-FINAL`. The tree has **103 root `test/test_*.py` files** (13 new Phase 7 suites listed in `test/README.md`); `test/test_v4_mf01_runner_baking.py` has a minimal test-only correction for direct-BO binding-setup `OP_SET_BASE` mock cycles (0-ULP/stats assertions unchanged; fresh PASS in `V-SIM-P7` runtime-cache, superseding the earlier W6 log). Split-verification evidence registry: `build/refactor/P7/EVIDENCE_REGISTRY.md`. Per user directive, `doc/` was left untouched and excluded from this docs pass. Host-only verification performed no board/hardware test (ORCH post-P7 hardware test pending/separate).
+**Phase 7 working-tree status (independently verified PASS — `V-STATIC-P7` `build/refactor/verify/P7/static/report.md` and split reports under `build/refactor/verify/P7/static/`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md` and split reports under `build/refactor/verify/P7/sim/`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites in `.contract`; host-only verification — no board/hardware test performed, ORCH post-P7 hardware test pending/separate, board timing remains Phase 8 `V-HW-FINAL`; no Phase 7 commit hash claimed):** Phase 0/1/2/3A/3B are committed (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`); Phase 5 is committed at `0e4b5da` and independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`); Phase 6 was independently verified PASS at its exit (`V-STATIC-P6` `build/refactor/verify/P6/static/report.md`, `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`: 48 suite-runs/47 distinct modules, 350 test-runs/344 distinct tests, 0 failures/errors/skips; no Phase 6 commit hash claimed). Phase 7 implementation in the uncommitted working tree adds: generator structural invariants and dynamic capability features from `spec/plan_contract.json` with `align_semantics: metadata_only` (hardcoded `_HWD_FEATURE_NAMES` removed; generated Python/C artifacts refreshed; templates/golden unchanged); loader Option A production context (`lp_plan_validate_v6_package_ctx()`/`lp_pkg_load_and_validate_ctx()`) evaluating every template with generated full-config rules and deterministic error mapping while legacy structural-only wrappers remain internal/non-production; compiler emitter final `evaluate_descriptor(check_config=True)` self-check (`EMITTED_DESCRIPTOR_CONTRACT`, emitted bytes unchanged) and read-only boot-ROM contract-parity tests; kernel table-driven generated full-config validator with the legacy lint exemption removed (`_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` empty; 107-case/307-row Python/C/kernel/mock parity matrix, 301 mock rows + 6 documented uint8-caps overflow skips); kernel UAPI ABI v3 + graph-create v2 structural relocs and address-free TILE/OP_SET_BASE/OP_NOP_FENCE binding (v1 remains TILE-only/zero-reloc reject), `NPU_BATCH_SPREAD` removed/reserved-rejected (`-EOPNOTSUPP`; unknown `-EINVAL`), `GROUP_WAIT` mapped to `NPU_BATCH_GROUP_FENCE`, kernel graph handle cache/lifecycle (warm create once, destroy/stale invalidation, 0 leaks); MF-22 kernel inline fence/allocation reduction + exact/coalesced range `BO_SYNC` + `wait_seq`/IRQ/10 ms wait slice preserved and bounded W=4 runtime kernel batch group submission (one `submit_batch_ext`/one group wait per chunk, in-place workspace root grow keeps 3 root BOs, warm heap/BO alloc 0, 5-item 4+1 chunks, bounded staged cold allocations 3 calls/1280 B, serial W=1 fallback without `submit_batch_ext`); MF-23 backend batch scratch reuse (warm alloc 0), hash BO lookup (2048 BOs ~1.16–1.21 probes/lookup), zero-size `BO_SYNC` skip, per-BO lifecycle unchanged at 3 ioctls + 1 mmap (`BO_MAP` retained for UAPI-safe mmap offset, disclosed), runtime/session metrics/rollback; MF-24 baremetal range-aware cache with full-flush fallback (reference LiteX VexRiscv exposes no range D-cache APIs) and optional L2 range/`flush_l2_cache`; MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate and multi-IO fixes. Measured host/mock §5.7 targets: pure 1-seg 3 sync runs 13 ioctl-class (1 graph create+3 submit+3 wait+6 sync; baseline 15), hybrid 3-seg 3 runs 39 (3+9+9+18; baseline 45), 3-item batch cold core 9 / warm 8; real-backend cold total 19 includes disclosed one-time workspace-slice grow (+10: 3 `BO_CREATE`+3 `BO_MAP`+3 `BO_DESTROY`+1 `QUERY_DEVICE`, 3 mmap; warm <=9) and one-time backend heap allocations (`backend_heap_alloc=6`: 5 `graph_create` temp arrays + 1 batch scratch; warm 0); model BOs 3 shared across contexts (delta 0), workspace 3 roots/context, 0 leaks, explicit range `BO_SYNC` (0 full-BO/zero-size sentinel); board timing remains Phase 8 `V-HW-FINAL`. The tree has **112 root `test/test_*.py` files** (13 Phase 7 suites plus 9 later performance/hardening suites listed in `test/README.md`); `test/test_v4_mf01_runner_baking.py` has a minimal test-only correction for direct-BO binding-setup `OP_SET_BASE` mock cycles (0-ULP/stats assertions unchanged; fresh PASS in `V-SIM-P7` runtime-cache, superseding the earlier W6 log). Split-verification evidence registry: `build/refactor/P7/EVIDENCE_REGISTRY.md`. Per user directive, `doc/` was left untouched and excluded from this docs pass. Host-only verification performed no board/hardware test (ORCH post-P7 hardware test pending/separate).
 **Phase 5 historical baseline (committed at `0e4b5da`; independently verified PASS — `V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`):** Phase 5 implements the production v6 runtime execution path: the mechanical serial `ExecutionPlan` executor (`litenpu_executor.c`), runner sync/async/batch/baking/static-descriptor execution, the public `litenpu_context_*` execution context API, per-context workspace admission/isolation over immutable shared model-owned BOs, BO pin/free `LITENPU_ERR_BUSY` lifecycle, exact workspace range sync (`litenpu_range_sync.c`), fused FP32 input layout+quantization and output dequant+layout staging (approved pure layout modules `litenpu_layout.c`, `litenpu_layout_f32.c`, `litenpu_layout_runtime.c` plus helper `litenpu_layout_view.c` called from `litenpu_session_io.c`; all runtime layout/stride/tail/weight/tile/group transforms and geometry derivation are delegated to approved `lp_layout_*` helpers), public load diagnostics (`litenpu_load_diag_t`), explicit pool/config/registry interfaces (`litenpu_pool.c`, `litenpu_runtime_config.h`), per-core ONCHIP affinity/reservation/binding/reclaim plus BO metadata generation/binding `onchip_generation` reset isolation (`litenpu_runtime.c`, `litenpu_scheduler.c`; B-06), exact `DMA_COHERENT_IO` external-output publish-sync skip semantics, and scheduler deferred cancel/priority/cap/core reset/watchdog wiring. Local Phase 5 implementation/fix evidence remains under `build/refactor/P5/`. Phase 4 historical status (recorded for the Phase 4 tree): the v6-only compiler/loader implementation was independently verified at Phase 4 exit (`V-STATIC-P4`/`V-SIM-P4` reports under `build/refactor/verify/P4/`; full 41/41 3-tier sweep, 63 test files at that exit, one documented opt-in skip). The former Phase 4 execution boundary (all production execution APIs returning deterministic `-9 LITENPU_ERR_UNSUPPORTED_OP`) no longer applies: `-9` is now returned only for genuinely unsupported features or capability gates (for example `tile_loop.pipe_depth > 0`, `COMPACT_ROWS`, `LITENPU_BATCH_FLAG_SPREAD`, direct runner async on non-pure-HW plans, or unsupported layout/dtype cases), not for execution in general.
 
 Sources of truth used for this document (paths relative to the repository root):
@@ -79,7 +79,9 @@ What is shared across the three modes:
   HW segment boundaries (ADR-0007/0011/0013). On the kernel backend, per-segment graph handles
   are cached/reused per runner (created once warm; destroyed on teardown/stale invalidation) and
   `run_batch()` uses bounded W=4 chunks over grown-in-place workspace root slices with one
-  `submit_batch_ext` call + one group-fence wait per chunk; non-kernel/direct batch stays serial.
+  `submit_batch_ext` call + one group-fence wait per chunk; non-kernel/direct async/batch grows
+  bounded multi-slot workspace slice views lazily on supported paths (kernel graph-cache or
+  ONCHIP-constrained models deterministically fall back to depth-1/serial W=1).
   `tile_loop.pipe_depth > 0` is deterministically rejected with `LITENPU_ERR_UNSUPPORTED_OP` on
   frozen HW ABI v3 (no cross-tile pipelining claim).
 
@@ -196,8 +198,8 @@ Consolidated limits:
 | `CommandRing v2` order / default | 5..16 (`32 … 65536` descriptors), default 10 | `software/include/litenpu_abi.h:80-83` |
 | Fence wait timeout default | 5000 ms | `driver/common/litenpu_internal.h:82-83` |
 | Hardware DMA timeout default | `0x00100000` cycles | `software/include/litenpu_abi.h:50-51` |
-| Async slot bookkeeping capacity per session | 8 with host allocator; 4 without; 2 in bare-metal profile (context single-flight; public session async may have multiple in-flight requests across lazily grown arena slices up to capacity) | `driver/common/litenpu_session.c` |
-| Zero-malloc pools: models / sessions / delegates / contexts | 4 / 4 / 4 / 4 (bare-metal profile defaults 2 / 2 / 1; context pool 4) | `driver/common/litenpu_session.c`, `driver/common/litenpu_context.c` |
+| Async slot bookkeeping capacity per session | 8 with host allocator; 4 without; 2 in bare-metal profile. A context permits one active in-flight request; a session may hold multiple in-flight async requests across lazily grown runner arena slices up to its async-slot/runner-arena capacity (deterministic `LITENPU_ERR_BUSY` when exhausted; models with ONCHIP-layout slots or kernel graph-cache paths may remain depth-1/serial; ONCHIP workspaces may demote to DDR fallback when admitted with fallback enabled) | `driver/common/litenpu_session.c`, `driver/common/litenpu_runner.c` |
+| Zero-malloc pools: models / sessions / delegates / contexts / runners | 4 / 4 / 4 / 4 / 4 (bare-metal profile defaults 2 models / 4 sessions / 1 delegate / 4 contexts / 4 runners) | `driver/common/litenpu_session.c`, `driver/common/litenpu_context.c`, `driver/common/litenpu_runner.c` |
 | Static I/O arrays without a host allocator | 16 per model/session/context | `driver/common/litenpu_session.c`, `driver/common/litenpu_context.c` |
 
 Status codes (`litenpu.h:52-77`; strings from `litenpu_strerror()`, `driver/common/litenpu_bo.c:1230-1261`):
@@ -648,12 +650,16 @@ context (or any submit while an async request is still in flight) are rejected a
 `LITENPU_ERR_BUSY` before view resolution/device/queue mutation. There is no silent queueing, no
 implicit lock, and no explicit stream. `litenpu_session_t` is a single-context sugar API over
 one private session/runner; its `thread_safe` knob serializes session entry points when platform
-mutex hooks exist. Public `litenpu_session_run_async()` lazily grows bounded runner arena slices
-(up to `async_slot_cap`, capped at `LITENPU_RUNNER_MAX_ARENA_SLOTS`) on pure-HW single-segment
-plans, so multiple in-flight async requests can occupy distinct arena slots up to that capacity;
-a request beyond capacity returns `LITENPU_ERR_BUSY` before mutation. `litenpu_context_run_async()`
-remains single-flight per context (a second submit returns `LITENPU_ERR_BUSY`). Non-pure-HW plans
-still run synchronously inside the session/context async slot and return replayable handles.
+mutex hooks exist. Unlike a single context, a session tracks multiple async slots
+(`LITENPU_SESSION_MAX_ASYNC_SLOTS` / `async_slot_cap`) and can have multiple pure-HW
+single-segment requests in flight when the underlying runner has grown enough arena slices (lazy
+`litenpu_runner_ensure_arena_slots()` on supported non-kernel paths); requests beyond the achieved
+slot capacity return `LITENPU_ERR_BUSY` before mutation. `litenpu_context_run_async()` remains
+single-flight per context (a second submit returns `LITENPU_ERR_BUSY`). Kernel graph-cache and
+ONCHIP-layout-constrained models can remain single-slot/single-item and fall back to one
+in-flight request / serial batch behavior deterministically (ONCHIP workspaces may demote to DDR
+fallback when admitted with fallback enabled). Non-pure-HW plans still run synchronously inside
+the session/context async slot and return replayable handles.
 
 `litenpu_context_bind_io()` binds a named input or output from the model metadata. It validates
 exact name, dtype compatibility (including FP32 boundary views for INT8/UINT8 models), layout
@@ -741,14 +747,19 @@ prepass (with multi-layer segment split/sync and grouped per-group scratch, `pur
 Parsing/quant helpers are unchanged from the Phase 5 public API contract.
 
 **Async / poll / wait / cancel:** `run_async()` gives real asynchronous CommandRing execution
-for pure-HW single-segment plans. The runner starts with one workspace slice
+for pure-HW single-segment plans. The runner starts with one workspace root slot
 (`litenpu_runner_num_arena_slots() == 1`) and lazily grows synthetic per-slot slice views on
-demand (bounded by `LITENPU_RUNNER_ASYNC_MAX_SLOTS` / `async_slot_cap`; ONCHIP workspaces demote
-to DDR fallback on grow when fallback admission is enabled). Each context permits one active
-in-flight request (a second submit returns `LITENPU_ERR_BUSY` before mutation); public session
-`run_async()` can keep multiple requests in flight across distinct arena slots up to its bounded
-capacity. Non-pure-HW plans (hybrid or multi-segment) run synchronously inside the async slot and
-return a replayable handle whose `poll`/`wait` reports the completed result. `poll()` returns `LITENPU_POLL_DONE`,
+demand via `litenpu_runner_ensure_arena_slots()` on supported non-kernel paths (bounded by
+`LITENPU_RUNNER_ASYNC_MAX_SLOTS` / `async_slot_cap`; workspace root BO count unchanged; ONCHIP
+workspaces demote to DDR fallback on grow when fallback admission is enabled). Each context
+permits one active in-flight request (a second submit returns `LITENPU_ERR_BUSY` before
+mutation); public session `run_async()` can keep multiple pure-HW single-segment requests in
+flight across distinct arena slots up to its bounded capacity and the runner's achieved arena
+slots (verified slot isolation/0-ULP in `test/test_p6_baremetal_batch.py` and
+`test/test_context_concurrency.py`; kernel graph-cache and ONCHIP-layout-constrained models may
+remain depth-1/single-item deterministically). Non-pure-HW plans (hybrid or multi-segment) run
+synchronously inside the async slot and return a replayable handle whose `poll`/`wait` reports
+the completed result. `poll()` returns `LITENPU_POLL_DONE`,
 `LITENPU_POLL_PENDING`, the run's error code, or `LITENPU_ERR_JOB_NOT_FOUND` for unknown/stale
 handles; repeated poll after completion reports `DONE` until consumed. `wait()` consumes
 stats/output write-back once (also valid after `poll()` returned `DONE`); a wait timeout returns
@@ -1170,7 +1181,7 @@ allocation).
 | Registration entry point | `OrtStatus *RegisterCustomOps(OrtSessionOptions *, const OrtApiBase *)` |
 | Direct C kernel API | `litenpu_ort_custom_op_create/compute/destroy/last_error/num_inputs/num_outputs`, additive `litenpu_ort_custom_op_compute_batch()` (`litenpu_context_run_batch()` forwarding), `litenpu_ort_get_custom_op_descriptor()` |
 | Node attributes | `device_uri` (overrides `LITENPU_DEVICE_URI`), `fallback_policy` (`disabled` default, `auto_cpu`/`auto`, `force_cpu`; propagated to both model and context cfg; deterministic `LITENPU_ERR_HW_CAPS_MISMATCH` for disabled packages with genuine CPU-fallback layers) |
-| Context/threading model | One immutable shared `litenpu_model_t`; lazy mutex-protected pool of per-request `litenpu_context_t` slots (one context per active infer-request; sequential calls reuse the first free slot; retained idle slots bounded by `LITENPU_ORT_MAX_IDLE_SLOTS = 4` with excess trimmed on return and observable via `litenpu_ort_custom_op_idle_slots()`; mutex never held across execute; already-admitted active computes/pending trims are drained on destroy, callers must quiesce new calls first) |
+| Context/threading model | One immutable shared `litenpu_model_t`; lazy mutex-protected pool of per-request `litenpu_context_t` slots (one context per active infer-request; sequential calls reuse the first free slot; retained idle slots bounded by `LITENPU_ORT_MAX_IDLE_SLOTS = 4` with excess trimmed on return with waiter wakeup and observable via `litenpu_ort_custom_op_idle_slots()`; mutex never held across execute; already-admitted active computes/pending trims are drained on destroy, callers must quiesce new calls first) |
 | IO view buffers | Fixed stack view arrays (`LITENPU_ORT_STACK_IO = 16`) and slot-owned reusable arrays allocated only at slot setup when IO arity exceeds 16; no per-execute `calloc`/`free` |
 | Error accessor | `litenpu_ort_custom_op_last_error()` returns a per-thread snapshot copied under the kernel mutex (valid until the next call on that thread); early `KernelContext` API/NULL-context count errors and all compute failures record `last_error`, cleared on the next successful return |
 | Python partitioner | `adapters/onnxruntime/ep_partitioner.py` → `partition_onnx_for_litenpu(model, hw_config, fallback_policy="disabled", min_nodes=1, device_uri=None)` |
@@ -1191,7 +1202,7 @@ ORT nodes on the CPU execution provider.
 | ExecuTorch `BackendInterface` | `litenpu::executorch::LiteNPUETBackend`, registered by `litenpu_et_register_backend()` when built against ExecuTorch headers (`EXECUTORCH_HEADER_AVAILABLE`) |
 | Delegate payload | 16-byte `ETLT` header + `.pkg.bin`: `magic 0x544C5445`, `version 1`, `payload_len`, `flags` (bits `[23:16]` = fallback policy) |
 | Compile-spec keys | `device_uri`, `fallback_policy`, `timeout_ms`, `enable_hw_baking` (`preferred_core` is accepted but ignored) |
-| Context/threading model | One handle-owned device + immutable shared `litenpu_model_t`; primary `litenpu_context_t` created at `init()` for deterministic init-time validation (disabled CPU-fallback rejection, geometry mismatch, workspace admission); each calling thread lazily owns one private context via a fixed 16-entry POD TLS cache keyed by handle pointer + generation, registered handle-side and destroyed only by handle destroy; handle mutex guards error/stats/registry only (never held across execute) |
+| Context/threading model | One handle-owned device + immutable shared `litenpu_model_t`; primary `litenpu_context_t` created at `init()` for deterministic init-time validation (disabled CPU-fallback rejection, geometry mismatch, workspace admission); each calling thread lazily maps a handle to a private context via a fixed 16-entry POD TLS cache keyed by handle pointer + generation, while the handle retains at most `kMaxRetainedContexts = 8` contexts with token/lease-protected idle reuse and eviction (stale TLS tokens fall back to idle records, never dereference freed records); handle destroy drains/destroys retained contexts; handle mutex guards error/stats/registry only (never held across execute) |
 | IO view buffers | Fixed stack arrays `kMaxIoViews = 16` per side (32 total in the ET wrapper); models with >16 IO use context-owned `in_views`/`out_views` arrays allocated once at context setup (primary + lazy per-thread contexts) and reused across executes; no arbitrary 16-IO cap and no per-execute heap allocation |
 | Added context helpers | Standalone `execute_async` (args-span and split inputs/outputs), `poll`/`wait`/`cancel`, `execute_batch` (public `litenpu_batch_item_t`); async handle belongs to the calling thread's context. Each context record tracks the active async handle id and keeps async eviction protection until that matching request reaches a terminal outcome; wrong/stale-handle `poll`/`wait`/`cancel` (`JOB_NOT_FOUND`/`BUSY`) never clear protection, and timeout keeps it active. Handle `last_error()` returns a per-thread snapshot copied under the handle mutex; wrapper early argument/tensor errors record `last_error` and success clears it. Retained context pool is hard-bounded to `kMaxRetainedContexts = 8`; when all records are protected, >8 active callers fail deterministically with `LITENPU_ERR_POOL_EXHAUSTED` |
 | AOT export | `adapters/executorch/aot_partitioner.py`: `LiteNPUPartitioner`, `export_to_litenpu_pte(...)`, `compile_subgraph_to_delegate_blob`, `unpack_delegate_blob` |
@@ -1245,10 +1256,11 @@ FP32 remaps use the explicit `LITENPU_IO_LAYOUT_NHWC` marker; ET async handles
 are context-local (poll/wait/cancel on a different thread/context returns deterministic
 context-local job-not-found without clearing the owning context's active async protection,
 which is only released by a matching terminal outcome or successful cancel; timeouts keep it
-protected); the ET TLS cache holds 16 live handles per thread (cache eviction
-does not destroy contexts; handle destroy does); ET wrapper/standalone >16 IO uses context-owned
-view buffers instead of rejecting or carving a new arbitrary cap; ET/ORT `last_error()` returns
-a mutex-protected per-thread snapshot. Independent verification:
+protected); the ET TLS cache holds 16 slot mappings per thread while each handle retains at
+most `kMaxRetainedContexts = 8` private contexts with token/lease-protected idle
+reuse/eviction (TLS cache eviction does not destroy contexts; handle destroy does); ET
+wrapper/standalone >16 IO uses context-owned view buffers instead of rejecting or carving a new
+arbitrary cap; ET/ORT `last_error()` returns a mutex-protected per-thread snapshot. Independent verification:
 `V-STATIC-P6` PASS zero blocking defects, `V-SIM-P6` PASS 48 suite-runs across 47 distinct modules /
 350 test-runs (344 distinct tests), 0 failures/errors/skips (historical Phase 6 record; pre-existing
 RV32 `__udivdi3`/`__umoddi3`/`__divdi3` helpers in unchanged `litenpu_layout.o`/`litenpu_session_io.o`
@@ -1280,12 +1292,12 @@ were not introduced by Phase 6 and 3 Phase 6 suites carry conditional host-compi
 |---|---|
 | One context, several threads | **Not thread-safe**: operations must be caller-serialized; concurrent submit/overlapping in-flight submit returns `LITENPU_ERR_BUSY` atomically before device/queue mutation. |
 | ORT adapter | Kernel creates one shared immutable model and lazily pools per-request contexts under a mutex held only for checkout/return/shutdown/error; concurrent ORT compute calls run on distinct contexts; first context created at init. |
-| ExecuTorch adapter | Handle owns one device + shared immutable model; primary context created at init; per-thread private context in a fixed 16-entry TLS cache registered handle-side and destroyed at handle destroy; handle mutex never held across execute. |
+| ExecuTorch adapter | Handle owns one device + shared immutable model; primary context created at init; per-thread private contexts mapped through a fixed 16-entry POD TLS cache and bounded to `kMaxRetainedContexts = 8` handle-owned records with token/lease-based idle reuse/eviction; handle destroy drains/destroys all records; handle mutex never held across execute. |
 | Several contexts, one model | Concurrent-safe: each context owns isolated mutable workspace BOs/staging/in-flight state while sharing immutable model-owned weights/epilogue/constants BOs (no duplicate model BOs). |
-| One session, several threads | Session is 1-context sugar; `session_cfg.thread_safe` (default true when platform mutex hooks exist) serializes entry points, and overlapping submits/in-flight async still return `LITENPU_ERR_BUSY`. Use one context per worker for real concurrency. |
+| One session, several threads | Session is 1-context/1-runner sugar; `session_cfg.thread_safe` (default true when platform mutex hooks exist) serializes entry points; multiple async slots may be in flight up to the session/runner capacity, while requests beyond that capacity return deterministic `LITENPU_ERR_BUSY`. Use one context per worker for parallel synchronous compute. |
 | Several sessions, one device | Independent workspaces/in-flight state; sessions created from the same model share its immutable model BOs. Device lock serializes BO/scheduler metadata and the per-device admission lock serializes model/workspace BO allocation. |
 | Several processes | Kernel backend only: per-fd BO isolation, `per_fd_quota_bytes` sysfs knob, cleanup on exit/`SIGKILL`. |
-| Bare-metal | Single device open (`baremetal://` open returns `LITENPU_ERR_BUSY` if already open); explicit pool/default capacities are configured in `driver/include/internal/litenpu_runtime_config.h` and owned by `driver/common/litenpu_pool.c` (defaults 4 models / 4 sessions / 4 delegates / 4 contexts on hosted builds; bare-metal profile 2 models / 2 sessions / 1 delegate / 4 contexts, async slots 4 without a host allocator, 8 with one, 2 in bare-metal profile). No implicit eviction: admission failures return deterministic errors with rollback. |
+| Bare-metal | Single device open (`baremetal://` open returns `LITENPU_ERR_BUSY` if already open); explicit pool/default capacities are configured in `driver/include/internal/litenpu_runtime_config.h` and owned by `driver/common/litenpu_pool.c` (hosted defaults 4 devices / 4 models / 4 sessions / 4 delegates / 4 contexts / 4 runners; bare-metal profile 1 device / 2 models / 4 sessions / 1 delegate / 4 contexts / 4 runners, async slots 2 per session on bare-metal profile vs 4 without a host allocator and 8 with one). No implicit eviction: admission failures return deterministic errors with rollback. |
 
 ### 8.1.1 Bare-metal static capacity formula and worst-case worksheet (Phase 5)
 
@@ -1341,19 +1353,33 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
   bindings (no per-context full template duplication). Models with ONCHIP addresses, width-64 or
   other relocations, templates above 512 descriptors, or no free model-template slot fall back to
   per-runner descriptor/stream buffers (subject to the 512-descriptor static runner cap unless a
-  caller `static_desc_buf` is supplied).
+  caller `static_desc_buf` is supplied). Eligible attach failures (pool claim or relocation apply)
+  are recorded in `litenpu_rt_model_t.shared_templates_state` and returned by
+  `litenpu_rt_model_attach_shared_templates()` instead of reporting success; model load itself
+  keeps the deterministic per-runner fallback, and per-runner lazy pool-claim failures surface as
+  `LITENPU_ERR_POOL_EXHAUSTED` with rollback.
+- Plan decode cache: `LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES = 16,384 B` per model
+  (`2 * 16,384 = 32,768 B` pool block) holds the immutable decoded steps/accesses/OpRecords/
+  plan-summary cache; plans exceeding 16 KiB or models loaded with a custom pool lacking that
+  region deterministically fall back to wire decode (no load failure, cache-attach failure is
+  non-fatal).
 - Runner descriptor/scratch pools: baked `4 * 512 * 64 = 131,072 B`, stream
   `4 * 512 * 64 = 131,072 B`, scratch `4 * 20,480 = 81,920 B`. Static runner scratch now holds
   only per-runner IO/liveness/template metadata cache and multi-slot async state (compile-time
   checked in `litenpu_runner.c` against the worst-case aligned layout of 20,037 B <= 20,480 B:
   cache + 4 async slots x (slot state + 16 model slots + 32 IO inputs/outputs)); relocated
   templates are never staged at `scratch[0]`. Static IO arrays are 16 per
-  model/session/context and 32 active I/O per runner. Explicit default pool state
+  model/session/context and 32 active I/O per runner. Baking-enabled non-shared static runners
+  claim their descriptor block for baked templates and reserve the per-runner stream block lazily
+  only if a runtime stream-relocation fallback is actually used (non-baked runners claim the
+  stream block at create). Explicit default pool state
   (`litenpu_pool_default_state`: policy/region descriptors + used bitmaps) is `2,152 B`;
   backend/platform registration uses explicit link-time sections rather than a static registry
   array. The aggregate built-in bare-metal pool backing is `616,840 B` (`sizeof` sum including
-  pool state), compile-time guarded by `LITENPU_POOL_STATIC_BUDGET_BYTES = 655,360 B`; RV32
-  freestanding `litenpu_pool.o` `.bss` is `611,536 B`.
+  pool state, mirrored by compile-time tests with `sizeof(litenpu_pool_t)` and RV32
+  `.bss + .data` measurement), compile-time guarded by
+  `LITENPU_POOL_STATIC_BUDGET_BYTES = 655,360 B`; RV32 freestanding `litenpu_pool.o` is
+  `611,536 B` `.bss` + `2,032 B` `.data` (pool state).
 - Separate from these pools: the `baremetal://` backend default arena is a 256 KiB `.bss` arena
   when `MAIN_RAM_SIZE < 4 MiB` (high DRAM otherwise), and per-core CommandRing memory is
   `ring_bytes = 64 * 2^ring_order` allocated from the backend arena or a caller static ring
@@ -1408,6 +1434,19 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
     `required_onchip_bytes`/`available_onchip_bytes` (reconstructed post-rollback from model slot
     metadata and device availability; exact internal workspace diagnostics are not yet threaded
     through session/runner creation, so concurrent state changes are not snapshotted).
+  - **DDR fallback:** `litenpu_rt_workspace_cfg_t.allow_onchip_ddr_fallback` (runtime workspace
+    default `false`; runner/context/session paths enable it for public deployment) lets workspace
+    init pick a DDR-capable core and demote planned ONCHIP workspace slots to ARENA when per-core
+    ONCHIP capacity is exhausted. Fallback records `onchip_fallback_bytes`, `onchip_fallback_mask`,
+    `onchip_ddr_fallback`/`onchip_extra_skipped`, and a per-slot fallback flag; mixed fallback
+    reuses the slot-6 DDR arena sibling (or a dedicated ARENA subview) while strict mode keeps
+    deterministic `ARENA_TOO_SMALL`/`ONCHIP_OOM`. Model slot metadata stays ONCHIP while resolved
+    workspace bindings use ARENA (safe for pure-HW fallback workspaces; host/layout steps are
+    rejected/demoted by compiler rules). When `allow_onchip_ddr_fallback` is enabled, slice growth
+    demotes live ONCHIP workspace slots to DDR ARENA (and grows shared-root slice views for mixed
+    slot-4 ONCHIP / slot-6 DDR pairs with no-pin raw-address bindings); strict mode without
+    fallback keeps deterministic `LITENPU_ERR_UNSUPPORTED_OP` on grow. Shared templates are not
+    attached for ONCHIP-layout models, so they use per-runner descriptors.
   - **Affinity/binding/reclaim:** explicit context `preferred_core` is a hard ONCHIP affinity
     binding (no migration/fallback; insufficient capacity fails deterministically); `CORE_ANY`
     scans compatible cores deterministically from the model preference/chosen core for the first
@@ -1445,12 +1484,16 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
 **Workspace copies / `pipe_depth`.** `compiler/layout_normalize.py` emits `copies = 1` for every
 `lp_buffer_slot_t`; `compiler/plan_builder.py` emits `pipe_depth = 0` / `max_pipe_depth = 0`;
 the runtime validator/executor reject any active `tile_loop.pipe_depth > 0` with
-`LITENPU_ERR_UNSUPPORTED_OP` on frozen HW ABI v3; the runner initializes one workspace slice
-(`litenpu_runner_num_arena_slots() == 1`) and lazily grows bounded synthetic per-item/per-slot
-slice views over grown-in-place workspace root BOs. Phase 5 therefore executes workspace copies = 1
-(`workspace_req = sum PAD64(size_i)` over workspace slots). Phase 7's kernel batch path embeds
-bounded W=4 per-item workspace slice views (root BO count unchanged, warm heap/BO alloc 0;
-non-kernel batch remains serial W=1; session async lazy-grows slices up to bounded async capacity). A future schema-only
+`LITENPU_ERR_UNSUPPORTED_OP` on frozen HW ABI v3. Plan workspaces always execute `copies = 1`
+(`workspace_req = sum PAD64(size_i)` over workspace slots): the runner initializes one workspace
+slice (`litenpu_runner_num_arena_slots() == 1`) and lazily grows bounded synthetic per-item/per-slot
+slice views over grown-in-place workspace root BOs (root BO count unchanged; warm heap/BO alloc 0;
+bounded by `LITENPU_RUNNER_ASYNC_MAX_SLOTS` / session `async_slot_cap`, up to 4 concurrent async
+slots on supported non-kernel paths; ONCHIP workspaces demote to DDR ARENA fallback on grow when
+fallback admission is enabled, including mixed slot-4 ONCHIP / slot-6 DDR shared-root slices;
+kernel graph-cache and ONCHIP-constrained-strict models stay depth-1/single-item). Phase 7's
+kernel batch path embeds bounded W=4 per-item workspace slice views; non-kernel batch keeps its
+bounded multi-slot path when supported and otherwise streams serially. A future schema-only
 `copies = C` plan would charge `sum PAD64(size_i * C)`; ABI v3 rejects `pipe_depth > 0`, so
 multi-copy plan workspaces are not admissible/executable today.
 
@@ -1501,20 +1544,24 @@ buffers; 512 descriptors / 32,768 B fits the default per-step and static pools e
   plans (`litenpu_runner_is_pure_hw_single_seg()`); non-pure-HW plans execute synchronously inside
   the async slot and return a replayable handle whose `poll`/`wait` reports the result. Direct
   internal runner async APIs return `LITENPU_ERR_UNSUPPORTED_OP` for non-pure-HW single-seg plans.
-* The runner starts with one workspace slice (`litenpu_runner_num_arena_slots() == 1`) and lazily
-  grows bounded per-slot slice views (`ensure_arena_slots` / session async lazy grow) up to the
-  configured async capacity (max 8 slots). A context permits one in-flight single-item async
-  request (a second submit returns `LITENPU_ERR_BUSY`; use another context for concurrent
-  context requests), while public session `run_async()` can keep multiple pure-HW single-segment
-  requests in flight across distinct arena slots up to capacity. Workspaces whose planned ONCHIP
-  slot is demoted to DDR ARENA fallback (including mixed slot-4 ONCHIP / slot-6 DDR roots) grow
-  shared-root slice views with no-pin raw-address bindings; kernel batch slice views carry
-  synthetic `LITENPU_RUNNER_BO_TAG_SLICE` ownership. The kernel batch path uses bounded W=4
-  per-item slices over grown-in-place workspace roots (3 root BOs unchanged, warm heap/BO alloc 0;
-  one `submit_batch_ext` carrying all chunk items + one group-fence wait per chunk; 5 items ->
-  4+1 chunks).
-* Non-kernel/direct `run_batch()` streams frames serially through the single workspace root/slot;
-  it does not need `num_items <= 8`, and aggregated stats are reported on success. Kernel-path
+* The runner starts with one workspace root slot (`litenpu_runner_num_arena_slots() == 1`) and
+  grows bounded synthetic slice views lazily (`litenpu_runner_ensure_arena_slots()` / session
+  async lazy grow) on supported non-kernel paths up to `LITENPU_RUNNER_ASYNC_MAX_SLOTS` (4
+  in-flight async slots; bounded by runner scratch and session `async_slot_cap`). A context
+  permits one active in-flight single-item async request (second submit returns
+  `LITENPU_ERR_BUSY` before mutation); a session can have multiple in-flight pure-HW
+  single-segment requests up to its async-slot cap and the achieved runner arena slots
+  (exhaustion returns deterministic `LITENPU_ERR_BUSY`). Kernel graph-cache and ONCHIP-layout
+  constrained models may remain depth-1/single-item; workspaces whose planned ONCHIP slot is
+  demoted to DDR ARENA fallback (including mixed slot-4 ONCHIP / slot-6 DDR roots) grow
+  shared-root slice views with no-pin raw-address bindings when fallback admission is enabled.
+  Kernel batch slice views carry synthetic `LITENPU_RUNNER_BO_TAG_SLICE` ownership. The kernel
+  batch path uses bounded W=4 per-item slices over grown-in-place workspace roots (3 root BOs
+  unchanged, warm heap/BO alloc 0; one `submit_batch_ext` carrying all chunk items + one
+  group-fence wait per chunk; 5 items -> 4+1 chunks).
+* Non-kernel/direct `run_batch()` streams frames serially for non-pure/unsupported models or uses
+  the bounded multi-slot slice path when the runner supports it; it does not need
+  `num_items <= 8`, and aggregated stats are reported on success. Kernel-path
   `submit_batch_ext` batches up to `litenpu_runner_batch_capacity()` (4) items per chunk and falls
   back to deterministic serial W=1 when the backend lacks `submit_batch_ext`/`wait_fence_ext`.
 * Batch flags: `DMA_COHERENT_IO` skips **per-frame external output-BO publish sync
@@ -1558,9 +1605,15 @@ buffers; 512 descriptors / 32,768 B fits the default per-step and static pools e
   (true range APIs when `<system.h>` advertises `HAS_*_CPU_DCACHE_RANGE`; otherwise full
   `flush_cpu_dcache()` fallback), optional L2 maintenance (`CONFIG_L2_SIZE > 0`;
   `flush_l2_cache_range()` when advertised else `flush_l2_cache()`), then the memory fence;
-  `NULL`/zero-size performs no cache call. The reference LiteX VexRiscv exposes no range D-cache
-  APIs, so full-flush fallback remains on those builds. Use BO syncs rather than flushing inside
-  tile loops.
+  a `NULL`/zero-size call performs no cache call but still fences. The reference LiteX VexRiscv
+  exposes no range D-cache APIs, so full-flush fallback remains on those builds. When the backend
+  advertises `LITENPU_SYNC_CAP_*_FULL_CACHE`, `litenpu_range_sync_plan_execute()` collapses
+  consecutive same-direction ranges into one maintenance call using the first range with a
+  non-NULL host pointer as carrier; a leading NULL-host/device-local BO therefore never suppresses
+  maintenance for host-backed peers, all logical range bytes remain accounted in metrics, and
+  mixed-direction fences/order are preserved. Range-capable profiles keep exact per-range
+  calls and skip only NULL-host/zero-size spans. Use BO syncs rather than flushing inside tile
+  loops.
 * Kernel backend range sync (Phase 7 MF-22/23): exact `min_space_bytes + max_reloc_delta` ranges
   with same-BO coalescing (0 full-BO sync), `NO_SYNC`/non-access skip, and a VexRiscv shared-flush
   fast path; backend `mem_sync64` skips zero-size syncs before any `BO_SYNC` ioctl after
@@ -1570,6 +1623,13 @@ buffers; 512 descriptors / 32,768 B fits the default per-step and static pools e
   segment boundaries and never issues whole-workspace/whole-weights syncs.
 * Native-port DMA bypasses both the VexRiscv D-Cache and the LiteX L2, which is why the L2 flush is
   part of backend sync when `CONFIG_L2_SIZE` exists.
+* Bare-metal timebase (`driver/include/internal/litenpu_bm_timebase.h`): RV32/RV64 `rdcycle` uses
+  the precomputed nearest-rounded fixed-point reciprocal (`us_mult / 2^us_shift`, bounded to
+  32-bit multiplier with retained fractional accumulator and wrap-safe 32-bit delta); non-RISC-V
+  builds with generated `CSR_TIMER0_BASE` use the same fixed-point path with config-once timer0,
+  and builds without either fall back to the monotonic software tick. RV32 object builds contain
+  no 64-bit software division symbols; host probes cover rounding, fractional accumulation,
+  32-bit counter wrap, timer0/software-tick fallback, and `wait_irq` notify/timeout behavior.
 
 ### 8.5 Timeouts and watchdog
 
@@ -1584,7 +1644,7 @@ buffers; 512 descriptors / 32,768 B fits the default per-step and static pools e
 | `timeout_ms` | model/session/context cfg | Overrides the device default for that model/session/context. |
 | `timeout_ms` argument | `litenpu_session_wait()` / `litenpu_context_wait()` | `0` = use session/context timeout. |
 | `dma_timeout_cycles` | device cfg, `0x00100000` | Hardware DMA timeout CSR value (with `override_dma_timeout`). |
-| `watchdog_stall_ms` | device cfg, `0` | No-progress window; when the ring read pointer **and** `PERF_CYCLES` both stall for this long, the core is declared hung, `watchdog_resets`/`dma_timeout_count` increment, the core is reset, and the waiter gets `LITENPU_ERR_HAL_TIMEOUT` (`driver/common/litenpu_scheduler.c`). `0` means "same as the wait timeout". |
+| `watchdog_stall_ms` | device cfg, `0` | No-progress window; when the ring read pointer **and** `PERF_CYCLES` both stall against the last-seen watchdog baseline for this long, the core is declared hung, `watchdog_resets`/`dma_timeout_count` increment, the core is reset, and the waiter gets `LITENPU_ERR_HAL_TIMEOUT` (`driver/common/litenpu_scheduler.c`, `litenpu_scheduler_wait.c`). Steady-state polls keep the reduced CSR set; `wd_last_perf_cyc` refreshes on ring progress and each timeout check updates the baseline/progress timestamp, so a job that progresses once and then stalls is still reset on the next check. `0` means "same as the wait timeout". |
 
 A timed-out wait leaves the async slot retryable if the core is still progressing: it returns
 `LITENPU_ERR_HAL_TIMEOUT` and sets `litenpu_session_last_error()` to `"Async wait timed out"` while

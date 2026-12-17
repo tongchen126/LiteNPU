@@ -1018,7 +1018,7 @@ struct litenpu_device {
     /* Free-slot bitmap for the primary BO pool (bit set = slot free). */
     uint32_t                     bo_free_bitmap[LITENPU_BO_FREE_BITMAP_WORDS];
 
-    /* Fixed in-flight BO pin-set table; a set is free when `pin_set_refs[i][0] == NULL`. */
+    /* Fixed in-flight BO pin-set table; `pin_set_free_bitmap` tracks set occupancy (bit set = free). */
     litenpu_bo_t                *pin_set_refs[LITENPU_SCHED_PIN_SETS][LITENPU_NUM_BINDABLE_SPACES];
     /* Free pin-set bitmap (bit set = set free). */
     uint32_t                     pin_set_free_bitmap[LITENPU_SCHED_PIN_SET_WORDS];

@@ -382,6 +382,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     # --- Shared driver/common static pool contract ---------------------------------------------
     internal_h = _read_text(root / "driver/common/litenpu_internal.h")
     runtime_config_h = _read_text(root / "driver/include/internal/litenpu_runtime_config.h")
+    pool_h = _read_text(root / "driver/include/internal/litenpu_pool.h")
     runner_c = _read_text(root / "driver/common/litenpu_runner.c")
     runner_code_compact = re.sub(r"\s+", "", _strip_c_comments_and_strings(runner_c))
     session_c = _read_text(root / "driver/common/litenpu_session.c")
@@ -402,13 +403,32 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "deferred_queue_cap": _first(_extract_defines(runtime_config_h, "LITENPU_DEFERRED_QUEUE_CAP"), None),
         "deferred_desc_cap": _first(_extract_defines(runtime_config_h, "LITENPU_DEFERRED_DESC_CAP"), None),
     }
-    bo_macros_all = {k: _extract_defines(internal_h, n) for k, n in (
+    bo_macros_all = {k: _extract_defines(runtime_config_h, n) for k, n in (
         ("max_devices", "LITENPU_DEFAULT_MAX_DEVICES"),
         ("bo_slots", "LITENPU_DEFAULT_BO_SLOTS"),
         ("job_slots", "LITENPU_DEFAULT_JOB_SLOTS"),
         ("deferred_queue_cap", "LITENPU_DEFERRED_QUEUE_CAP"),
         ("deferred_desc_cap", "LITENPU_DEFERRED_DESC_CAP"),
     )}
+    runner_slots_defs = _extract_defines(runtime_config_h, "LITENPU_RUNNER_STATIC_MAX_SLOTS")
+    context_slots_defs = _extract_defines(runtime_config_h, "LITENPU_CONTEXT_STATIC_CONTEXTS")
+    session_models_defs = _extract_defines(runtime_config_h, "LITENPU_SESSION_STATIC_MODELS")
+    session_sessions_defs = _extract_defines(runtime_config_h, "LITENPU_SESSION_STATIC_SESSIONS")
+    session_delegates_defs = _extract_defines(runtime_config_h, "LITENPU_SESSION_STATIC_DELEGATES")
+    session_async_defs = _extract_defines(runtime_config_h, "LITENPU_SESSION_STATIC_ASYNC_SLOTS")
+    runner_slots_bm = runner_slots_defs[0] if runner_slots_defs else RUNNER_STATIC_SLOTS_BAREMETAL
+    runner_slots_host = runner_slots_defs[1] if len(runner_slots_defs) > 1 else None
+    context_slots_bm = context_slots_defs[0] if context_slots_defs else None
+    session_models_bm = session_models_defs[0] if session_models_defs else None
+    session_sessions_bm = session_sessions_defs[0] if session_sessions_defs else None
+    session_delegates_bm = session_delegates_defs[0] if session_delegates_defs else None
+    session_async_bm = session_async_defs[0] if session_async_defs else None
+    desc_cap_bm = _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_DESC_CAP") or 512
+    stream_cap_bm = _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_STREAM_CAP") or 512
+    scratch_bytes_bm = _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_SCRATCH_BYTES") or 20480
+    pool_budget_bm = _extract_define(runtime_config_h, "LITENPU_POOL_STATIC_BUDGET_BYTES") or 655360
+    plan_cache_slot_bm = _extract_define(pool_h, "LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES") or 16384
+    model_template_slot_bm = desc_cap_bm * 64
     shared_static = {
         "profile_baremetal_defines_present": (
             "LITENPU_PROFILE_BAREMETAL" in runtime_config_h and
@@ -424,20 +444,24 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
             bo_macros_profile["deferred_queue_cap"] == 4 and
             bo_macros_profile["deferred_desc_cap"] == 0
         ),
-        "runner_static_max_slots_baremetal_profile": RUNNER_STATIC_SLOTS_BAREMETAL,
-        "runner_static_max_slots_host":
-            4 if "#define LITENPU_RUNNER_STATIC_MAX_SLOTS  4u" in runtime_config_h else 4,
+        "runner_static_max_slots_baremetal_profile": runner_slots_bm,
+        "runner_static_max_slots_host": runner_slots_host,
+        "context_static_contexts_baremetal_profile": context_slots_bm,
         "runner_static_max_layers": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_MAX_LAYERS") or RUNNER_STATIC_MAX_LAYERS,
         "runner_static_max_io": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_MAX_IO") or RUNNER_STATIC_MAX_IO,
         "runner_static_max_segs": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_MAX_SEGS") or 64,
-        "runner_static_desc_cap": _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_DESC_CAP") or 512,
-        "runner_static_stream_cap": _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_STREAM_CAP") or 512,
+        "runner_static_desc_cap": desc_cap_bm,
+        "runner_static_stream_cap": stream_cap_bm,
+        "runner_static_scratch_bytes": scratch_bytes_bm,
+        "pool_static_budget_bytes": pool_budget_bm,
+        "model_plan_cache_slot_bytes": plan_cache_slot_bm,
+        "model_template_slot_bytes": model_template_slot_bm,
         "runner_default_enable_hw_baking": "cfg->enable_hw_baking = true;" in runner_c,
-        "session_static_models_baremetal_profile": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_MODELS"),
-        "session_static_sessions_baremetal_profile": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_SESSIONS"),
-        "session_static_delegates_baremetal_profile": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_DELEGATES"),
+        "session_static_models_baremetal_profile": session_models_bm,
+        "session_static_sessions_baremetal_profile": session_sessions_bm,
+        "session_static_delegates_baremetal_profile": session_delegates_bm,
         "session_static_io_max": _extract_define(session_c, "LITENPU_SESSION_MAX_STATIC_IO") or 16,
-        "session_async_slots": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_ASYNC_SLOTS") or 2,
+        "session_async_slots": session_async_bm,
         "uses_raw_static_arena_path": "static_arena_buf" in runner_c and "static_arena_buf" in session_c,
         "uses_static_desc_buf_path": "static_desc_buf" in runner_c and "static_desc_buf" in session_c,
         "uses_static_staging_buf_path": "static_staging_buf" in session_c,
@@ -503,14 +527,31 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         ),
         "static_pool_limits_note": (
             "Current bare-metal main builds shared `driver/common` with "
-            "`LITENPU_PROFILE_BAREMETAL=1`: 1 device, 64 BO slots, 32 job slots, "
-            "4 deferred queue / 0 deferred desc, 1 runner slot, 2 model slots, 2 async slots."
+            "`LITENPU_PROFILE_BAREMETAL=1`: "
+            f"{bo_macros_profile['max_devices']} device, {bo_macros_profile['bo_slots']} BO slots, "
+            f"{bo_macros_profile['job_slots']} job slots, "
+            f"{bo_macros_profile['deferred_queue_cap']} deferred queue / "
+            f"{bo_macros_profile['deferred_desc_cap']} deferred desc, "
+            f"{runner_slots_bm} runner slots, {context_slots_bm} contexts, "
+            f"{session_models_bm} model slots, {session_sessions_bm} session slots, "
+            f"{session_delegates_bm} delegate slot, {session_async_bm} async slots per session, "
+            f"{plan_cache_slot_bm} B plan-cache slot/model, "
+            f"{model_template_slot_bm} B shared-template slot/model, "
+            f"{scratch_bytes_bm} B runner scratch/runner, "
+            f"{pool_budget_bm} B total static pool budget."
         ),
     }
 
     # --- backend_baremetal.c static metrics ----------------------------------------------------
     bm_c = _read_text(root / "driver/backends/backend_baremetal.c")
     bm_decl = _read_text(root / "driver/include/internal/litenpu_baremetal.h")
+    timer_source_priority = []
+    if "rdcycle" in bm_c:
+        timer_source_priority.append("rdcycle")
+    if "timer0_value_read" in bm_c:
+        timer_source_priority.append("timer0")
+    if "sw_tick" in bm_c:
+        timer_source_priority.append("sw_tick")
     bm_markers = {
         "uses_driver_common_runner": True,
         "auto_discover_1_to_8_cores": "bm_discover_cores" in bm_c and "CSR_LITENPU7_BASE" in bm_c,
@@ -530,7 +571,8 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
             "LITENPU_SYNC_FROM_DEV" in bm_c and "flush_cpu_dcache" in bm_c and "flush_l2_cache" in bm_c
         ),
         "irq_notify_hook": "litenpu_bm_notify_irq" in bm_c and "litenpu_bm_notify_irq" in bm_decl,
-        "timer_source": "timer0" if "timer0_value_read" in bm_c else ("rdcycle" if "rdcycle" in bm_c else "sw_tick"),
+        "timer_source": " > ".join(timer_source_priority) if timer_source_priority else "unknown",
+        "timer_source_priority": timer_source_priority,
         "wait_irq_path": (
             "WFI/IRQ + spin + timeout poll (no kernel wait_event/10ms slice)" if "wfi" in bm_c
             else "spin/timeout poll"
@@ -602,6 +644,9 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "test/test_v4_demo_baremetal_wb_feeder.py",
         "test/test_v4_phase1d1_targets_wb.py",
         "test/test_v4_driver_linux_and_runner.py",
+        "test/test_baremetal_range_cache.py",
+        "test/test_baremetal_perf_fastpath.py",
+        "test/test_p6_baremetal_batch.py",
     ]
     test_inventory = []
     for rel in test_files:
@@ -801,6 +846,11 @@ def analyze_baremetal(
     l2_bytes = max(0, int(l2_size_bytes or 0))
     l2_enabled = l2_bytes > 0
 
+    runner_slots_bm = int(shared.get("runner_static_max_slots_baremetal_profile") or 0)
+    context_slots_bm = int(shared.get("context_static_contexts_baremetal_profile") or 0)
+    session_models_bm = int(shared.get("session_static_models_baremetal_profile") or 0)
+    session_sessions_bm = int(shared.get("session_static_sessions_baremetal_profile") or 0)
+    session_async_bm = int(shared.get("session_async_slots") or 0)
     static_pool_checks = {
         "num_layers": num_layers,
         "runner_static_max_layers": RUNNER_STATIC_MAX_LAYERS,
@@ -819,7 +869,12 @@ def analyze_baremetal(
         "onchip_fits_config": req_onchip_kb <= int(hw_config.onchip_arena_kb),
         "backed_by_shared_driver_common": bool(shared.get("profile_baremetal_defines_present")),
         "profile_baremetal_macros_ok": bool(shared.get("profile_baremetal_macros_ok")),
-        "single_static_runner_slot": RUNNER_STATIC_SLOTS_BAREMETAL == 1,
+        "runner_static_slots_baremetal": runner_slots_bm,
+        "context_static_contexts_baremetal": context_slots_bm,
+        "session_static_models_baremetal": session_models_bm,
+        "session_static_sessions_baremetal": session_sessions_bm,
+        "session_async_slots_baremetal": session_async_bm,
+        "single_static_runner_slot": runner_slots_bm == 1,
         "uses_baremetal_backend_static_allocator": bool(
             static["baremetal_backend_static"].get("static_coalescing_arena_allocator")
         ),
@@ -900,9 +955,10 @@ def analyze_baremetal(
                 "baremetal_main_backend_static_arena_and_pool_limits",
                 "baremetal_only", "driver/backends/backend_baremetal.c, driver/common/litenpu_runner.c, driver/common/litenpu_internal.h",
                 f"Current bare-metal main uses shared driver/common static pools under LITENPU_PROFILE_BAREMETAL=1 "
-                f"(1 runner slot, 64 BO / 32 job slots, 256 max layers / 32 max IO) plus backend_baremetal.c static "
-                f"coalescing arena ({BACKEND_BM_DEFAULT_ARENA_BYTES}B BSS fallback, {BACKEND_BM_HIGH_DRAM_ARENA_BYTES}B "
-                f"high-DRAM path, max {BACKEND_BM_MAX_ALLOC_BLOCKS} blocks).",
+                f"({runner_slots_bm} runner/context slots, {session_models_bm} models, {session_sessions_bm} sessions, "
+                f"{session_async_bm} async slots/session, 64 BO / 32 job slots, 256 max layers / 32 max IO) plus "
+                f"backend_baremetal.c static coalescing arena ({BACKEND_BM_DEFAULT_ARENA_BYTES}B BSS fallback, "
+                f"{BACKEND_BM_HIGH_DRAM_ARENA_BYTES}B high-DRAM path, max {BACKEND_BM_MAX_ALLOC_BLOCKS} blocks).",
                 active=(arena_bytes > BACKEND_BM_DEFAULT_ARENA_BYTES or num_layers > RUNNER_STATIC_MAX_LAYERS),
             ),
             _b(

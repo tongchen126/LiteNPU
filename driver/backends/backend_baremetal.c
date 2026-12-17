@@ -50,6 +50,7 @@
 #endif
 
 #include "litenpu_baremetal.h"
+#include "litenpu_bm_timebase.h"
 
 /* Cache Maintenance Compile-Time Capability Matrix ----------------------------------------------
  *
@@ -59,7 +60,8 @@
  *     -> fence only). True range APIs are used when the CPU `<system.h>` advertises them with
  *     `HAS_CLEAN_CPU_DCACHE_RANGE` / `HAS_FLUSH_CPU_DCACHE_RANGE` / `HAS_INVD_CPU_DCACHE_RANGE`.
  *     If range APIs are absent (for example standard VexRiscv), fall back to whole-cache
- *     `flush_cpu_dcache()`; null/zero-size ranges skip cache calls and still issue the fence.
+ *     `flush_cpu_dcache()`; null/zero-size calls skip cache calls and still issue the fence
+ *     (the sync plan selects a non-NULL host range as whole-cache carrier for a coalesced run).
  *   - L2 cache: enabled only when `CONFIG_L2_SIZE` is defined and > 0 (absent/`0` = no L2, never
  *     call `flush_l2_cache()`). LiteX upstream exposes only whole-cache `flush_l2_cache()`; a SoC
  *     with a range L2 primitive may define `HAS_FLUSH_L2_CACHE_RANGE` and provide
@@ -180,80 +182,12 @@ typedef struct {
     size_t             arena_bytes;
     litenpu_bm_block_t blocks[LITENPU_BM_MAX_ALLOC_BLOCKS];
     uint32_t           num_blocks;
-    uint32_t           timer_last32;
-    uint64_t           timer_acc_us;
-    uint64_t           timer_frac;
-    uint32_t           us_mult;
-    uint8_t            us_shift;
-    uint8_t            timer0_ready;
+    litenpu_bm_timebase_t timebase;
     uint64_t           sw_tick;
 } litenpu_bm_ctx_t;
 
 static litenpu_bm_ctx_t g_bm_ctx;
 static volatile uint32_t g_bm_irq_events = 0u;
-
-#if defined(__riscv) || (defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE))
-static uint64_t bm_udivmod64_32(uint64_t num, uint32_t den, uint32_t *rem_out)
-{
-    if ((num >> 32) == 0ULL) {
-        uint32_t n32 = (uint32_t)num;
-        if (rem_out != NULL) {
-            *rem_out = n32 % den;
-        }
-        return (uint64_t)(n32 / den);
-    } else {
-        uint64_t quot = 0ULL;
-        uint64_t rem  = 0ULL;
-        int bit;
-        for (bit = 63; bit >= 0; --bit) {
-            rem = (rem << 1) | ((num >> (uint32_t)bit) & 1ULL);
-            if (rem >= (uint64_t)den) {
-                rem  -= (uint64_t)den;
-                quot |= (1ULL << (uint32_t)bit);
-            }
-        }
-        if (rem_out != NULL) {
-            *rem_out = (uint32_t)rem;
-        }
-        return quot;
-    }
-}
-#endif
-
-#if defined(__riscv) || (defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE))
-/* Precompute fixed-point cycles->microseconds reciprocal once per open (no divisor per poll). */
-static void bm_timebase_init(litenpu_bm_ctx_t *ctx)
-{
-    uint32_t hz;
-    int shift;
-
-    if (ctx == NULL) {
-        return;
-    }
-    hz = (ctx->clock_hz != 0u) ? ctx->clock_hz : 100000000u;
-    ctx->timer_last32 = 0u;
-    ctx->timer_acc_us = 0ULL;
-    ctx->timer_frac   = 0ULL;
-    ctx->timer0_ready = 0u;
-    ctx->us_mult      = 0u;
-    ctx->us_shift     = 0u;
-    for (shift = 32; shift >= 0; --shift) {
-        uint64_t scaled = (uint64_t)1000000ULL << (uint32_t)shift;
-        uint32_t rem    = 0u;
-        uint64_t mult   = bm_udivmod64_32(scaled, hz, &rem);
-        if ((uint64_t)rem * 2ULL >= (uint64_t)hz) {
-            mult += 1ULL;
-        }
-        if (mult <= 0xFFFFFFFFULL) {
-            ctx->us_mult  = (uint32_t)mult;
-            ctx->us_shift = (uint8_t)shift;
-            return;
-        }
-    }
-    ctx->us_mult = 1u;
-    ctx->us_shift = 0u;
-}
-#endif
 
 void litenpu_bm_notify_irq(uint32_t core_mask)
 {
@@ -406,10 +340,7 @@ static int bm_open(const char *uri, const void *backend_cfg, void **bctx_out)
     }
 
     ctx->in_use          = 1u;
-    ctx->timer_last32    = 0u;
-    ctx->timer_acc_us    = 0ULL;
-    ctx->timer_frac      = 0ULL;
-    ctx->timer0_ready    = 0u;
+    litenpu_bm_timebase_reset(&ctx->timebase);
     ctx->sw_tick         = 0ULL;
     g_bm_irq_events      = 0u;
     ctx->clock_hz        = (uint32_t)CONFIG_CLOCK_FREQUENCY;
@@ -435,7 +366,7 @@ static int bm_open(const char *uri, const void *backend_cfg, void **bctx_out)
         ctx->clock_hz = 100000000u;
     }
 #if defined(__riscv) || (defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE))
-    bm_timebase_init(ctx);
+    litenpu_bm_timebase_init(&ctx->timebase, ctx->clock_hz);
 #endif
 
     if (cfg != NULL && cfg->arena_base != NULL && cfg->arena_bytes >= LITENPU_ALIGN_BYTES) {
@@ -712,8 +643,9 @@ static int bm_mem_sync64(
 static uint64_t bm_now_us_rv64(uint64_t cyc, uint32_t hz)
 {
     uint32_t rem = 0u;
-    uint64_t sec = bm_udivmod64_32(cyc, hz, &rem);
-    return sec * 1000000ULL + bm_udivmod64_32((uint64_t)rem * 1000000ULL, hz, NULL);
+    uint64_t sec = litenpu_bm_udivmod64_32(cyc, hz, &rem);
+    return sec * 1000000ULL +
+           litenpu_bm_udivmod64_32((uint64_t)rem * 1000000ULL, hz, NULL);
 }
 #endif
 
@@ -721,28 +653,10 @@ static uint64_t bm_now_us_rv64(uint64_t cyc, uint32_t hz)
     !(defined(__riscv_xlen) && (__riscv_xlen >= 64))
 static uint64_t bm_now_us_acc(litenpu_bm_ctx_t *ctx, uint32_t cur32, uint32_t hz)
 {
-    uint32_t delta32;
-    uint64_t frac;
-    uint64_t mask;
-
     if (ctx == NULL) {
-        uint32_t rem = 0u;
-        uint64_t cyc = (uint64_t)cur32;
-        uint64_t sec = bm_udivmod64_32(cyc, hz, &rem);
-        return sec * 1000000ULL + bm_udivmod64_32((uint64_t)rem * 1000000ULL, hz, NULL);
+        return litenpu_bm_timebase_direct_us(cur32, hz);
     }
-    delta32           = (uint32_t)(cur32 - ctx->timer_last32);
-    ctx->timer_last32 = cur32;
-    frac = (uint64_t)delta32 * (uint64_t)ctx->us_mult + ctx->timer_frac;
-    if (ctx->us_shift == 0u) {
-        ctx->timer_acc_us += frac;
-        ctx->timer_frac    = 0ULL;
-    } else {
-        ctx->timer_acc_us += (frac >> ctx->us_shift);
-        mask               = (1ULL << ctx->us_shift) - 1ULL;
-        ctx->timer_frac    = frac & mask;
-    }
-    return ctx->timer_acc_us;
+    return litenpu_bm_timebase_step(&ctx->timebase, cur32);
 }
 #endif
 
@@ -762,14 +676,14 @@ static uint64_t bm_now_us(void *bctx)
 #elif defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE)
     uint32_t cur32;
 
-    if (ctx == NULL || ctx->timer0_ready == 0u) {
+    if (ctx == NULL || ctx->timebase.timer0_ready == 0u) {
         timer0_en_write(0u);
         timer0_reload_write(0xFFFFFFFFu);
         timer0_load_write(0xFFFFFFFFu);
         timer0_en_write(1u);
         if (ctx != NULL) {
-            ctx->timer_last32 = 0u;
-            ctx->timer0_ready = 1u;
+            ctx->timebase.timer_last32 = 0u;
+            ctx->timebase.timer0_ready = 1u;
         }
     }
     timer0_update_value_write(1u);

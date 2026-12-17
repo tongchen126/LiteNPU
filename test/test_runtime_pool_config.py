@@ -180,6 +180,7 @@ def _compile_jobs(
 
 _STATIC_BUDGET_C = r"""
 #include "litenpu_internal.h"
+#include "litenpu_pool_impl.h"
 
 #define POOL_STATIC_BUDGET_BYTES 16384u
 
@@ -199,9 +200,9 @@ LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_STREAM_CAP == 512u, pool_bm_stream_c
 LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_SCRATCH_BYTES == 20480u, pool_bm_scratch);
 LITENPU_STATIC_ASSERT(LITENPU_MODEL_TEMPLATE_SLOT_BYTES == 32768u, pool_bm_model_tpl);
 LITENPU_STATIC_ASSERT(
-    sizeof(struct litenpu_device) +
-        (size_t)LITENPU_DEFAULT_BO_SLOTS * sizeof(litenpu_bo_t) +
-        (size_t)LITENPU_DEFAULT_JOB_SLOTS * sizeof(litenpu_sched_job_slot_t) +
+    (size_t)LITENPU_DEFAULT_MAX_DEVICES * sizeof(struct litenpu_device) +
+        (size_t)LITENPU_DEFAULT_MAX_DEVICES * (size_t)LITENPU_DEFAULT_BO_SLOTS * sizeof(litenpu_bo_t) +
+        (size_t)LITENPU_DEFAULT_MAX_DEVICES * (size_t)LITENPU_DEFAULT_JOB_SLOTS * sizeof(litenpu_sched_job_slot_t) +
         (size_t)LITENPU_CONTEXT_STATIC_CONTEXTS * (size_t)LITENPU_POOL_CONTEXT_SLOT_BYTES +
         (size_t)LITENPU_SESSION_STATIC_SESSIONS * (size_t)LITENPU_POOL_SESSION_SLOT_BYTES +
         (size_t)LITENPU_SESSION_STATIC_MODELS * (size_t)LITENPU_POOL_MODEL_SLOT_BYTES +
@@ -211,9 +212,15 @@ LITENPU_STATIC_ASSERT(
         (size_t)LITENPU_RUNNER_STATIC_MAX_SLOTS * (size_t)LITENPU_POOL_RUNNER_SLOT_BYTES +
         (size_t)LITENPU_RUNNER_STATIC_MAX_SLOTS * (size_t)LITENPU_RUNNER_STATIC_DESC_CAP * (size_t)LP_HW_TILE_DESC_BYTES +
         (size_t)LITENPU_RUNNER_STATIC_MAX_SLOTS * (size_t)LITENPU_RUNNER_STATIC_STREAM_CAP * (size_t)LP_HW_TILE_DESC_BYTES +
-        (size_t)LITENPU_RUNNER_STATIC_MAX_SLOTS * (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES <=
+        (size_t)LITENPU_RUNNER_STATIC_MAX_SLOTS * (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES +
+        sizeof(litenpu_pool_t) /* mirrors production sizeof(litenpu_pool_default_state) */ <=
         LITENPU_POOL_STATIC_BUDGET_BYTES,
     pool_bm_backing_budget
+);
+LITENPU_STATIC_ASSERT(
+    LITENPU_POOL_DEFAULT_BACKING_BYTES + sizeof(litenpu_pool_default_state) <=
+        LITENPU_POOL_STATIC_BUDGET_BYTES,
+    pool_bm_production_backing_budget_mirror
 );
 LITENPU_STATIC_ASSERT(
     sizeof(struct litenpu_device) +
@@ -239,6 +246,7 @@ _PROBE_C = r"""
 #include <string.h>
 
 #include "litenpu_internal.h"
+#include "litenpu_runtime.h"
 #include "litenpu_runner.h"
 #include "litenpu_session.h"
 #include "litenpu_context.h"
@@ -520,6 +528,19 @@ static int test_runtime_custom_pool(const char *pkg_path)
           used == 1u, "model slot used");
     CHECK(litenpu_model_get_info(model, &minfo) == LITENPU_OK && minfo.num_inputs >= 1u,
           "model info");
+    {
+        litenpu_rt_model_t *rt = litenpu_model_get_rt_model(model);
+        CHECK(rt != NULL, "runtime model pointer");
+        CHECK(rt->shared_templates == NULL &&
+              rt->shared_templates_state == LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED,
+              "missing template pool recorded as attach failure");
+        CHECK(litenpu_rt_model_attach_shared_templates(rt) == LITENPU_ERR_POOL_EXHAUSTED,
+              "shared template attach reports pool exhaustion");
+        CHECK(rt->shared_templates_state == LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED,
+              "attach failure state stable");
+        CHECK(litenpu_rt_model_get_loaded(rt)->plan_cache == NULL,
+              "absent plan-cache pool region falls back to wire decode");
+    }
 
     litenpu_context_cfg_init_default(&ccfg);
     ccfg.enable_shape_cache = true;
@@ -534,7 +555,8 @@ static int test_runtime_custom_pool(const char *pkg_path)
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER_DESCS, &cap, &used) == LITENPU_OK &&
           used == 1u, "runner desc slot used");
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER_STREAM_DESCS, &cap, &used) ==
-          LITENPU_OK && used == 1u, "runner stream slot used");
+          LITENPU_OK && used == 0u,
+          "baking-enabled static runner claims stream slot lazily");
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER_SCRATCH, &cap, &used) == LITENPU_OK &&
           used == 1u, "runner scratch slot used");
 
@@ -549,7 +571,7 @@ static int test_runtime_custom_pool(const char *pkg_path)
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER_DESCS, &cap, &used) == LITENPU_OK &&
           used == 0u, "runner desc slot released");
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER_STREAM_DESCS, &cap, &used) ==
-          LITENPU_OK && used == 0u, "runner stream slot released");
+          LITENPU_OK && used == 0u, "runner stream slot remains unclaimed/released");
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER_SCRATCH, &cap, &used) == LITENPU_OK &&
           used == 0u, "runner scratch slot released");
 

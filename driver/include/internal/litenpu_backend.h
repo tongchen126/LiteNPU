@@ -302,7 +302,10 @@ typedef struct litenpu_backend_registration {
  * frozen `litenpu_backend_ops_t` v1 layout stays unchanged). A backend whose
  * `mem_sync64` falls back to whole-cache maintenance (no range primitives)
  * advertises the affected direction(s) so a sync plan can coalesce many range
- * requests into one whole-cache operation.
+ * requests into one whole-cache operation. For a coalesced run the plan passes
+ * the first range with a non-NULL host pointer (when one exists) as carrier;
+ * NULL-host/zero-size calls still issue the ordering fence without cache
+ * maintenance on backends that require a host span.
  */
 #define LITENPU_SYNC_CAP_TO_FULL_CACHE    (1u << 0)
 #define LITENPU_SYNC_CAP_FROM_FULL_CACHE  (1u << 1)

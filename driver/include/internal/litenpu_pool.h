@@ -15,6 +15,7 @@
 #define LITENPU_DRV_POOL_H
 
 #include "litenpu_types.h"
+#include "litenpu_runtime_config.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,9 +47,7 @@ typedef enum {
 #ifndef LITENPU_POOL_CONTEXT_SLOT_BYTES
 #define LITENPU_POOL_CONTEXT_SLOT_BYTES        5184u
 #endif
-#ifndef LITENPU_POOL_SESSION_SLOT_BYTES
-#define LITENPU_POOL_SESSION_SLOT_BYTES        32832u
-#endif
+/* `LITENPU_POOL_SESSION_SLOT_BYTES` is profile-selected in `litenpu_runtime_config.h`. */
 #ifndef LITENPU_POOL_MODEL_SLOT_BYTES
 #define LITENPU_POOL_MODEL_SLOT_BYTES          3840u
 #endif

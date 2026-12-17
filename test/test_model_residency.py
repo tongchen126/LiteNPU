@@ -988,20 +988,35 @@ class TestModelResidency(unittest.TestCase):
             check=False,
         )
         self.assertEqual(sz.returncode, 0, f"RV32 size failed:\n{sz.stderr}")
-        bss_bytes = None
+        bss_bytes = 0
+        data_bytes = 0
+        saw_bss = False
         for line in sz.stdout.splitlines():
             parts = line.split()
-            if len(parts) >= 2 and parts[0] == ".bss":
-                bss_bytes = int(parts[1], 0)
-                break
-        self.assertIsNotNone(bss_bytes, f"missing .bss in size output:\n{sz.stdout}")
-        assert bss_bytes is not None
+            if len(parts) < 2:
+                continue
+            name = parts[0]
+            try:
+                size = int(parts[1], 0)
+            except ValueError:
+                continue
+            if name in (".bss", ".sbss"):
+                bss_bytes += size
+                saw_bss = True
+            elif name in (".data", ".sdata") or name.startswith(".data."):
+                data_bytes += size
+        self.assertTrue(saw_bss, f"missing .bss in size output:\n{sz.stdout}")
+        total_static = bss_bytes + data_bytes
+        # Production assert includes `sizeof(litenpu_pool_default_state)` (in .data).
         self.assertLessEqual(
-            bss_bytes,
+            total_static,
             655360,
-            f"RV32 static pool .bss={bss_bytes} exceeds 640 KiB budget",
+            f"RV32 static pool backing .bss={bss_bytes} + .data={data_bytes}="
+            f"{total_static} exceeds 640 KiB budget",
         )
-        self.assertGreater(bss_bytes, 500000, f"unexpectedly small static pool .bss={bss_bytes}")
+        self.assertGreater(
+            bss_bytes, 500000, f"unexpectedly small static pool .bss={bss_bytes}"
+        )
         # Compile the changed runner/context/session_model/runtime units freestanding RV32 too.
         for stem in ("litenpu_runner", "litenpu_context", "litenpu_session_model",
                      "litenpu_runtime"):
@@ -1067,6 +1082,24 @@ LITENPU_STATIC_ASSERT(
         (size_t)LITENPU_DEFAULT_JOB_SLOTS * sizeof(litenpu_sched_job_slot_t) <=
         PROBE_STATIC_POOL_BUDGET_BYTES,
     probe_bm_static_budget
+);
+LITENPU_STATIC_ASSERT(
+    (size_t)LITENPU_DEFAULT_MAX_DEVICES * sizeof(struct litenpu_device) +
+        (size_t)LITENPU_DEFAULT_MAX_DEVICES * (size_t)LITENPU_DEFAULT_BO_SLOTS * sizeof(litenpu_bo_t) +
+        (size_t)LITENPU_DEFAULT_MAX_DEVICES * (size_t)LITENPU_DEFAULT_JOB_SLOTS * sizeof(litenpu_sched_job_slot_t) +
+        (size_t)LITENPU_CONTEXT_STATIC_CONTEXTS * (size_t)LITENPU_POOL_CONTEXT_SLOT_BYTES +
+        (size_t)LITENPU_SESSION_STATIC_SESSIONS * (size_t)LITENPU_POOL_SESSION_SLOT_BYTES +
+        (size_t)LITENPU_SESSION_STATIC_MODELS * (size_t)LITENPU_POOL_MODEL_SLOT_BYTES +
+        (size_t)LITENPU_SESSION_STATIC_MODELS * (size_t)LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES +
+        (size_t)LITENPU_SESSION_STATIC_MODELS * (size_t)LITENPU_MODEL_TEMPLATE_SLOT_BYTES +
+        (size_t)LITENPU_SESSION_STATIC_DELEGATES * (size_t)LITENPU_POOL_DELEGATE_SLOT_BYTES +
+        (size_t)LITENPU_RUNNER_STATIC_MAX_SLOTS * (size_t)LITENPU_POOL_RUNNER_SLOT_BYTES +
+        (size_t)LITENPU_RUNNER_STATIC_MAX_SLOTS * (size_t)LITENPU_RUNNER_STATIC_DESC_CAP * (size_t)LP_HW_TILE_DESC_BYTES +
+        (size_t)LITENPU_RUNNER_STATIC_MAX_SLOTS * (size_t)LITENPU_RUNNER_STATIC_STREAM_CAP * (size_t)LP_HW_TILE_DESC_BYTES +
+        (size_t)LITENPU_RUNNER_STATIC_MAX_SLOTS * (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES +
+        sizeof(litenpu_pool_t) /* mirrors production sizeof(litenpu_pool_default_state) */ <=
+        LITENPU_POOL_STATIC_BUDGET_BYTES,
+    probe_bm_full_pool_backing_budget
 );
 LITENPU_STATIC_ASSERT(LITENPU_RT_MAX_SLOTS >= 6u, probe_rt_slots_cover_canonical_six);
 
