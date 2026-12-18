@@ -93,7 +93,7 @@
     "package_abi_version": 6,
     "refreeze_command": "python3 test/golden/freeze_corpus.py --refreeze",
     "source_path": "compiler/emulator.py",
-    "source_sha256": "44a003d47e1aad69b5e742af30dab2f219128abb9b68c36af608fb85e6becdf4"
+    "source_sha256": "1ebb6ee500022d2dc4e9fe0a16c09c04cc39fc637e256b9a931d6912c616de68"
   },
   "schema": "litenpu_golden_corpus",
   "schema_version": 1

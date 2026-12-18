@@ -350,7 +350,10 @@ python3 tools/plan_budget.py --models micro_gemm_odd_m1 \
   `python3 test/golden/freeze_corpus.py --refreeze` in a dedicated commit. Phase 4 historically
   re-froze provenance (`package_abi_version=6`, new oracle source SHA); Phase 6 intentionally
   changed `compiler/emulator.py` for grouped `IM2COL_NEEDED` support and explicitly refroze only
-  `oracle.source_sha256` (`44a003d4…`) with frozen `.bin` bytes unchanged; fresh `V-SIM-P6`
+  `oracle.source_sha256` (`44a003d4…`) with frozen `.bin` bytes unchanged. Later post-Phase-7
+  hardening intentionally updated the clean-room oracle for mixed ONCHIP/DDR slot-6 handling and
+  padded `FLATTEN_RESHAPE` identity-view compaction and again explicitly refroze only
+  `oracle.source_sha256` (`1ebb6ee5…`) with frozen `.bin` bytes unchanged; fresh
   `test_golden_corpus`/`test_oracle_independence` runs PASS (14/14).
 - Boundary lint rules live in `tools/check_layers.py`
   (`legacy_hardware_template_marker`, `phase3a_dynamic_hook_dispatch`,
