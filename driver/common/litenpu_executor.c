@@ -201,13 +201,12 @@ int litenpu_exec_inspect_plan(
             return rc;
         }
         litenpu_drv_memzero(&oprec, sizeof(oprec));
-        rc = litenpu_plan_validate_step_impl(&model->loaded, i, &step,
-                                             templates_len, NULL,
-                                             &oprec, &have_op);
-        if (rc != LITENPU_OK) {
-            return rc;
-        }
-        if (have_op) {
+        if (step.kind != (uint8_t)LP_STEP_SYNC_RANGE) {
+            rc = lp_decode_step_op_record(&model->loaded, i, &oprec);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+            have_op = true;
             litenpu_plan_accum_ops(&oprec, &logical_ops, &padded_ops);
         }
         if (step.kind == (uint8_t)LP_STEP_COMPUTE_HW) {
@@ -602,9 +601,6 @@ static int exec_input_last_writer_is_hw(
             if (rc != LITENPU_OK) {
                 return rc;
             }
-            if (acc->mode > (uint8_t)LP_ACCESS_RW) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
             if (acc->mode != (uint8_t)LP_ACCESS_WRITE &&
                 acc->mode != (uint8_t)LP_ACCESS_RW) {
                 continue;
@@ -873,9 +869,6 @@ static int exec_cpu_boundary_overlap(
             if (rc != LITENPU_OK) {
                 return rc;
             }
-            if (access->mode > (uint8_t)LP_ACCESS_RW) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
             if (before) {
                 mode_match = (access->mode == (uint8_t)LP_ACCESS_WRITE ||
                               access->mode == (uint8_t)LP_ACCESS_RW);
@@ -987,9 +980,6 @@ static int exec_cpu_boundary_add_spans(
                                        &access, &access_scratch);
             if (rc != LITENPU_OK) {
                 return rc;
-            }
-            if (access->mode > (uint8_t)LP_ACCESS_RW) {
-                return LITENPU_ERR_BAD_PLAN;
             }
             if (before) {
                 mode_match = (access->mode == (uint8_t)LP_ACCESS_WRITE ||
@@ -1245,9 +1235,6 @@ static int exec_trk_resolve_access(
 
     LITENPU_TEST_EXEC_SYNC_INC(litenpu_test_exec_trk_resolve_access_calls);
     litenpu_drv_memzero(out, sizeof(*out));
-    if (access->mode > (uint8_t)LP_ACCESS_RW) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
     slot = (uint32_t)access->buffer_slot;
     if (slot >= model->slot_count) {
         return LITENPU_ERR_BOUNDS;
@@ -1819,9 +1806,6 @@ static int exec_fallback_cpu_writes_to_dev(
             if (rc != LITENPU_OK) {
                 return rc;
             }
-            if (access->mode > (uint8_t)LP_ACCESS_RW) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
             if (access->mode != (uint8_t)LP_ACCESS_WRITE &&
                 access->mode != (uint8_t)LP_ACCESS_RW) {
                 continue;
@@ -2225,9 +2209,6 @@ static bool exec_sync_pure_hw_precheck(
             if (rc != LITENPU_OK) {
                 return false;
             }
-            if (access->mode > (uint8_t)LP_ACCESS_RW) {
-                return false;
-            }
             slot = (uint32_t)access->buffer_slot;
             if (slot >= model->slot_count) {
                 return false;
@@ -2333,9 +2314,6 @@ static int exec_sync_pure_hw_run(
                                        &access, &access_scratch);
             if (rc != LITENPU_OK) {
                 return rc;
-            }
-            if (access->mode > (uint8_t)LP_ACCESS_RW) {
-                return LITENPU_ERR_BAD_PLAN;
             }
             slot = (uint32_t)access->buffer_slot;
             if (slot >= model->slot_count) {
@@ -2694,13 +2672,6 @@ static int exec_sync_workspace_steps_impl(
                         exec_sync_cache_abort(&rec);
                     }
                     return exec_sync_finish(metrics_out, &acc, rc);
-                }
-                if (access->mode > (uint8_t)LP_ACCESS_RW) {
-                    if (cache_build) {
-                        exec_sync_cache_abort(&rec);
-                    }
-                    return exec_sync_finish(metrics_out, &acc,
-                                            LITENPU_ERR_BAD_PLAN);
                 }
                 slot = (uint32_t)access->buffer_slot;
                 if (slot >= model->slot_count) {

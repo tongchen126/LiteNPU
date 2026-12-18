@@ -61,7 +61,6 @@ def _compile_v6_loader_probe(work_dir: Path) -> Path:
     inc_dir = _REPO_ROOT / "driver" / "include" / "internal"
     sources = (
         ("litenpu_plan_loader.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"),
-        ("litenpu_plan_loader_diag.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader_diag.c"),
         ("litenpu_plan_validator.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"),
         ("v6_loader_probe.o", _REPO_ROOT / "test" / "c_fixtures" / "v6_loader_probe.c"),
     )
@@ -76,7 +75,7 @@ def _compile_v6_loader_probe(work_dir: Path) -> Path:
     probe_bin = probe_dir / "v6_loader_probe"
     link = subprocess.run(
         [cc, str(probe_dir / "v6_loader_probe.o"), str(probe_dir / "litenpu_plan_loader.o"),
-         str(probe_dir / "litenpu_plan_loader_diag.o"), str(probe_dir / "litenpu_plan_validator.o"),
+         str(probe_dir / "litenpu_plan_validator.o"),
          "-o", str(probe_bin)],
         capture_output=True, text=True, timeout=120, check=False,
     )

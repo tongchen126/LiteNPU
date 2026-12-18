@@ -1335,6 +1335,31 @@ class _CBufferSlot(ctypes.Structure):
     ]
 
 
+class _CHwGeometry(ctypes.Structure):
+    _fields_ = [
+        ("tile_m", ctypes.c_uint32),
+        ("tile_n", ctypes.c_uint32),
+        ("tile_k", ctypes.c_uint32),
+        ("simd_k", ctypes.c_uint32),
+        ("lanes_n", ctypes.c_uint32),
+        ("dma_bus_width", ctypes.c_uint32),
+        ("onchip_arena_bytes", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("hash", ctypes.c_uint64),
+    ]
+
+
+class _CValidationContext(ctypes.Structure):
+    _fields_ = [
+        ("hw_geometry", _CHwGeometry),
+        ("available_features", ctypes.c_uint32),
+        ("dtype_mask", ctypes.c_uint32),
+        ("onchip_bytes", ctypes.c_uint64),
+        ("flags", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+    ]
+
+
 class TileLoopCValidatorParityTests(_PlanErrorAssertions, unittest.TestCase):
     _lib = None
 
@@ -1396,13 +1421,12 @@ class TileLoopCValidatorParityTests(_PlanErrorAssertions, unittest.TestCase):
             ctypes.c_uint32,
         ]
         lib.lp_plan_validate_tile_loop.restype = ctypes.c_int
-        lib.lp_plan_validate_v6_package.argtypes = [
+        lib.lp_plan_validate_v6_package_ctx.argtypes = [
             ctypes.c_void_p,
             ctypes.c_uint32,
             ctypes.c_void_p,
-            ctypes.c_uint32,
         ]
-        lib.lp_plan_validate_v6_package.restype = ctypes.c_int
+        lib.lp_plan_validate_v6_package_ctx.restype = ctypes.c_int
         cls._lib = lib
 
     @staticmethod
@@ -1491,12 +1515,14 @@ class TileLoopCValidatorParityTests(_PlanErrorAssertions, unittest.TestCase):
 
     def _c_package_rc(self, pkg_bytes: bytes) -> int:
         buf = (ctypes.c_char * len(pkg_bytes)).from_buffer_copy(pkg_bytes)
+        ctx = _CValidationContext()
+        # Structural-only compatibility path (ignore geometry, no desc config gate).
+        ctx.flags = 1 << 1
         return int(
-            self._lib.lp_plan_validate_v6_package(
+            self._lib.lp_plan_validate_v6_package_ctx(
                 ctypes.cast(buf, ctypes.c_void_p),
                 len(pkg_bytes),
-                None,
-                0,
+                ctypes.byref(ctx),
             )
         )
 

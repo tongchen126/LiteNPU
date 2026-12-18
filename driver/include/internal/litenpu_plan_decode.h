@@ -4,7 +4,7 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Phase 5 zero-allocation v6 CONSTANTS wire decoders and validators:
+ * Phase 5 zero-allocation v6 CONSTANTS wire decoders (pure unpackers):
  *   - 64-byte LCP2 CONSTANTS header (`lp_constants_header_t`),
  *   - 128-byte OpRecord (`lp_op_record_t`, magic "LOP1", version 1),
  *   - 128-byte GemmParams (`lp_gemm_params_t`, version 1),
@@ -15,10 +15,10 @@
  * All wire bytes are decoded through unaligned little-endian byte loads; no wire
  * byte is accessed via an unaligned struct cast.
  *
- * These decoders are intentionally separate from `litenpu_plan_loader.c` (which
- * remains the authoritative package/section/plan loader) and only decode/validate
- * the frozen records stored in the CONSTANTS section for the Phase 5 CPU step
- * mapper.
+ * The package validator (`litenpu_plan_validator.c`) performs all load-time
+ * LCP2/OpRecord/ComputePayload/GemmParams validation. These decoders only
+ * unpack already-validated wire records and keep defensive pointer/bounds
+ * checks so malformed/truncated inputs never read out of bounds.
  */
 
 #ifndef LITENPU_DRV_PLAN_DECODE_H
@@ -99,7 +99,7 @@ LITENPU_STATIC_ASSERT(sizeof(lp_constants_header_t) == LP_DEC_CONSTANTS_HEADER_B
 /*
  * Decoded 128-byte "LOP1" OpRecord host representation.
  * Field names/order/semantics match compiler `plan_payload.OpRecord`; the
- * trailing 44 reserved wire bytes are validated as zero by the decoder.
+ * trailing 44 reserved wire bytes are validated as zero by the validator.
  */
 typedef struct {
     uint32_t magic;
@@ -215,15 +215,188 @@ LITENPU_STATIC_ASSERT(offsetof(lp_gemm_params_t, weight_offset) == 80u,
 LITENPU_STATIC_ASSERT(offsetof(lp_gemm_params_t, out_scale_ref) == 124u,
                       lp_gemm_params_off_out_scale_ref);
 
+/* Shared Inline Pure Wire Unpackers ------------------------------------------------------------ */
+
+static inline uint16_t lp_dec_rd16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline uint32_t lp_dec_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static inline int32_t lp_dec_rd_i32(const uint8_t *p)
+{
+    uint32_t u = lp_dec_rd32(p);
+    if (u <= 0x7FFFFFFFu) {
+        return (int32_t)u;
+    }
+    return -(int32_t)(~u) - 1;
+}
+
+static inline int16_t lp_dec_rd_i16(const uint8_t *p)
+{
+    uint16_t u = lp_dec_rd16(p);
+    if (u <= 0x7FFFu) {
+        return (int16_t)u;
+    }
+    return (int16_t)(-(int32_t)(~u & 0xFFFFu) - 1);
+}
+
+static inline int8_t lp_dec_rd_i8(uint8_t u)
+{
+    if (u <= 0x7Fu) {
+        return (int8_t)u;
+    }
+    return (int8_t)(-(int32_t)(~u & 0xFFu) - 1);
+}
+
+static inline void lp_dec_zero_bytes(void *dst, size_t n)
+{
+    uint8_t *p = (uint8_t *)dst;
+    size_t   i;
+
+    for (i = 0u; i < n; ++i) {
+        p[i] = 0u;
+    }
+}
+
+/* Unpack raw little-endian fields (caller guarantees >= record byte length). */
+static inline void lp_dec_unpack_constants_header(
+    const uint8_t        *raw,
+    lp_constants_header_t *out)
+{
+    lp_dec_zero_bytes(out, sizeof(*out));
+    out->magic             = lp_dec_rd32(raw + 0u);
+    out->version           = lp_dec_rd32(raw + 4u);
+    out->record_count      = lp_dec_rd32(raw + 8u);
+    out->weights_offset    = lp_dec_rd32(raw + 12u);
+    out->weights_size      = lp_dec_rd32(raw + 16u);
+    out->epilogue_offset   = lp_dec_rd32(raw + 20u);
+    out->epilogue_size     = lp_dec_rd32(raw + 24u);
+    out->params_offset     = lp_dec_rd32(raw + 28u);
+    out->params_size       = lp_dec_rd32(raw + 32u);
+    out->aux_offset        = lp_dec_rd32(raw + 36u);
+    out->aux_size          = lp_dec_rd32(raw + 40u);
+    out->op_records_offset = lp_dec_rd32(raw + 44u);
+    out->op_records_size   = lp_dec_rd32(raw + 48u);
+    out->io_records_offset = lp_dec_rd32(raw + 52u);
+    out->io_records_size   = lp_dec_rd32(raw + 56u);
+    out->total_size        = lp_dec_rd32(raw + 60u);
+}
+
+static inline void lp_dec_unpack_op_record(
+    const uint8_t  *raw,
+    lp_op_record_t *out)
+{
+    uint32_t i;
+
+    lp_dec_zero_bytes(out, sizeof(*out));
+    out->magic            = lp_dec_rd32(raw + 0u);
+    out->version          = lp_dec_rd16(raw + 4u);
+    out->op_type          = raw[6];
+    out->act_type         = raw[7];
+    out->in_dtype         = raw[8];
+    out->w_dtype          = raw[9];
+    out->out_dtype        = lp_dec_rd16(raw + 10u);
+    out->layer_flags      = lp_dec_rd16(raw + 12u);
+    out->reserved_u16     = lp_dec_rd16(raw + 14u);
+    out->in_h             = lp_dec_rd16(raw + 16u);
+    out->in_w             = lp_dec_rd16(raw + 18u);
+    out->in_c             = lp_dec_rd16(raw + 20u);
+    out->out_h            = lp_dec_rd16(raw + 22u);
+    out->out_w            = lp_dec_rd16(raw + 24u);
+    out->out_c            = lp_dec_rd16(raw + 26u);
+    out->m_padded         = lp_dec_rd16(raw + 28u);
+    out->n_padded         = lp_dec_rd16(raw + 30u);
+    out->k_padded         = lp_dec_rd16(raw + 32u);
+    out->kernel_packed    = lp_dec_rd16(raw + 34u);
+    out->input_slot       = lp_dec_rd16(raw + 36u);
+    out->input2_slot      = lp_dec_rd16(raw + 38u);
+    out->output_slot      = lp_dec_rd16(raw + 40u);
+    out->weight_slot      = lp_dec_rd16(raw + 42u);
+    out->epilogue_slot    = lp_dec_rd16(raw + 44u);
+    out->reserved_slot    = lp_dec_rd16(raw + 46u);
+    out->in_arena_off     = lp_dec_rd32(raw + 48u);
+    out->in2_arena_off    = lp_dec_rd32(raw + 52u);
+    out->out_arena_off    = lp_dec_rd32(raw + 56u);
+    out->weight_pkg_off   = lp_dec_rd32(raw + 60u);
+    out->epilogue_pkg_off = lp_dec_rd32(raw + 64u);
+    out->pads_packed      = lp_dec_rd32(raw + 68u);
+    out->clamp_min        = lp_dec_rd_i16(raw + 72u);
+    out->clamp_max        = lp_dec_rd_i16(raw + 74u);
+    out->in_zp            = lp_dec_rd_i8(raw[76]);
+    out->out_zp           = lp_dec_rd_i8(raw[77]);
+    out->param0           = raw[78];
+    out->param1           = raw[79];
+    out->param2           = raw[80];
+    out->param3           = raw[81];
+    out->param4           = raw[82];
+    out->param5           = raw[83];
+    for (i = 0u; i < (uint32_t)LP_DEC_OP_RECORD_TAIL_BYTES; ++i) {
+        out->reserved_tail[i] = raw[LP_DEC_OP_RECORD_USED_BYTES + i];
+    }
+}
+
+static inline void lp_dec_unpack_gemm_params(
+    const uint8_t    *raw,
+    lp_gemm_params_t *out)
+{
+    lp_dec_zero_bytes(out, sizeof(*out));
+    out->version                 = lp_dec_rd32(raw + 0u);
+    out->m                       = lp_dec_rd32(raw + 4u);
+    out->n                       = lp_dec_rd32(raw + 8u);
+    out->k                       = lp_dec_rd32(raw + 12u);
+    out->m_padded                = lp_dec_rd32(raw + 16u);
+    out->n_padded                = lp_dec_rd32(raw + 20u);
+    out->k_padded                = lp_dec_rd32(raw + 24u);
+    out->m_tiles                 = lp_dec_rd32(raw + 28u);
+    out->n_tiles                 = lp_dec_rd32(raw + 32u);
+    out->k_tiles                 = lp_dec_rd32(raw + 36u);
+    out->tile_count              = lp_dec_rd32(raw + 40u);
+    out->tile_m                  = lp_dec_rd16(raw + 44u);
+    out->tile_n                  = lp_dec_rd16(raw + 46u);
+    out->tile_k                  = lp_dec_rd16(raw + 48u);
+    out->simd_k                  = lp_dec_rd16(raw + 50u);
+    out->flags                   = lp_dec_rd16(raw + 52u);
+    out->reserved_u16            = lp_dec_rd16(raw + 54u);
+    out->in_dtype                = raw[56];
+    out->w_dtype                 = raw[57];
+    out->out_dtype               = raw[58];
+    out->act_type                = raw[59];
+    out->reserved_u8_0           = raw[60];
+    out->reserved_u8_1           = raw[61];
+    out->reserved_u8_2           = raw[62];
+    out->reserved_u8_3           = raw[63];
+    out->in_zp                   = lp_dec_rd_i32(raw + 64u);
+    out->out_zp                  = lp_dec_rd_i32(raw + 68u);
+    out->clamp_min               = lp_dec_rd_i32(raw + 72u);
+    out->clamp_max               = lp_dec_rd_i32(raw + 76u);
+    out->weight_offset           = lp_dec_rd32(raw + 80u);
+    out->weight_bytes            = lp_dec_rd32(raw + 84u);
+    out->weight_row_stride_bytes = lp_dec_rd32(raw + 88u);
+    out->epilogue_offset         = lp_dec_rd32(raw + 92u);
+    out->epilogue_count          = lp_dec_rd32(raw + 96u);
+    out->epilogue_record_bytes   = lp_dec_rd32(raw + 100u);
+    out->weight_scale_ref        = lp_dec_rd32(raw + 104u);
+    out->weight_scale_count      = lp_dec_rd32(raw + 108u);
+    out->weight_zp_ref           = lp_dec_rd32(raw + 112u);
+    out->weight_zp_count         = lp_dec_rd32(raw + 116u);
+    out->in_scale_ref            = lp_dec_rd32(raw + 120u);
+    out->out_scale_ref           = lp_dec_rd32(raw + 124u);
+}
+
 /* Safe Unaligned Little-Endian Wire Decoders --------------------------------------------------- */
 
 /*
- * Decode and validate one 64-byte LCP2 CONSTANTS header from `raw[0..raw_bytes)`.
- * `raw_bytes` must equal the header `total_size`, which must be 64-byte aligned
- * and >= 64. All six regions must be 64-byte aligned, bounded by `total_size`,
- * and non-overlapping; `op_records_size == record_count * 128` and
- * `io_records_size` must be a multiple of 64.
- * Returns LITENPU_OK or NULL_PTR / BAD_PACKAGE.
+ * Pure unpack of one 64-byte LCP2 CONSTANTS header from `raw[0..raw_bytes)`.
+ * Semantic header/region validation lives in `litenpu_plan_validator.c`.
+ * Returns LITENPU_OK, NULL_PTR, or BAD_PACKAGE (short buffer).
  */
 int lp_decode_constants_header(
     const uint8_t        *raw,
@@ -231,31 +404,22 @@ int lp_decode_constants_header(
     lp_constants_header_t *out);
 
 /*
- * Decode the LCP2 header of a validated `lp_loaded_package_t` and additionally
- * check `record_count == plan.step_count` and
- * `io_records_size / 64 == plan.num_io` (compiler package contract).
+ * Pure unpack of the LCP2 header of a validated `lp_loaded_package_t`.
+ * Returns LITENPU_OK, NULL_PTR, or BAD_PACKAGE (missing/short SECTION).
  */
 int lp_decode_constants_for_package(
     const lp_loaded_package_t *loaded,
     lp_constants_header_t     *out);
 
 /*
- * Decode one 128-byte OpRecord ("LOP1", version 1) from `raw[0..raw_bytes)`.
- * Validates magic/version/zero reserved tail plus frozen field ranges: known
- * closed `op_type`, valid activation/weight/output dtype codes, `reserved_slot ==
- * 0`, canonical slots in 0..6 (slot 6 is the optional DDR arena sibling when
- * slot 4 is ONCHIP), `input2_slot` in {0..6, 0xFFFF}, `reserved_u16 ==
- * 0`, and reserved `out_dtype` bits [12:11] zero.
- * Returns LITENPU_OK, NULL_PTR, BAD_PACKAGE (wire/header/type errors), or
- * BAD_PLAN (slot/reserved field errors).
+ * Pure unpack of one 128-byte OpRecord ("LOP1", version 1) from
+ * `raw[0..raw_bytes)`. Field/header/range validation lives in the validator.
+ * Returns LITENPU_OK, NULL_PTR, or BAD_PACKAGE (short buffer).
  */
 int lp_decode_op_record(
     const uint8_t  *raw,
     uint32_t        raw_bytes,
     lp_op_record_t *out);
-
-/* Validate an already-decoded OpRecord (same range checks as the decoder). */
-int lp_validate_op_record(const lp_op_record_t *rec);
 
 /* Read `OpRecord[index]` from the package CONSTANTS `op_records` region. */
 int lp_decode_op_record_at(
@@ -264,12 +428,8 @@ int lp_decode_op_record_at(
     lp_op_record_t            *out);
 
 /*
- * Read the plan step's OpRecord and verify the compiler contract for
- * `payload_kind == LP_PAYLOAD_NONE` steps: `payload_size == 128` and
- * `payload_offset == op_records_offset + step_index * 128`. For
- * `payload_kind == LP_PAYLOAD_GEMM` steps the step payload points at the
- * ComputePayload while `OpRecord[step_index]` still exists in the table; it is
- * decoded from `OpRecord[step_index]`.
+ * Read the plan step's `OpRecord[step_index]` from the CONSTANTS table (pure
+ * unpack; step-payload mapping/field validation lives in the validator).
  */
 int lp_decode_step_op_record(
     const lp_loaded_package_t *loaded,
@@ -279,7 +439,7 @@ int lp_decode_step_op_record(
 /*
  * Header-reusing variant of `lp_decode_step_op_record`: `hdr` must be the
  * validated LCP2 header for `loaded` (avoids re-decoding constants metadata per
- * step during cache build/full validation).
+ * step during cache build).
  */
 int lp_decode_step_op_record_hdr(
     const lp_loaded_package_t   *loaded,
@@ -287,45 +447,25 @@ int lp_decode_step_op_record_hdr(
     uint32_t                     step_index,
     lp_op_record_t              *out);
 
-/* 32-byte ComputePayload (`lp_compute_payload_t`) decoder/validator. */
+/* Pure unpack of 32-byte ComputePayload (`lp_compute_payload_t`). */
 int lp_decode_compute_payload(
     const uint8_t         *raw,
     uint32_t               raw_bytes,
     lp_compute_payload_t  *out);
 
-/*
- * Validate a decoded ComputePayload: op_kind == GEMM, reserved fields zero,
- * flags reserved bits zero, tensor refs are NONE or < tensor_count, and the
- * frozen params range (128B GemmParams) lies inside `constants_bytes`.
- */
-int lp_validate_compute_payload(
-    const lp_compute_payload_t *payload,
-    uint32_t                    constants_bytes,
-    uint32_t                    tensor_count);
-
-/* Decode + validate the ComputePayload referenced by a GEMM step. */
+/* Pure decode of the ComputePayload referenced by a GEMM step (defensive range checks). */
 int lp_decode_step_compute_payload(
     const lp_loaded_package_t *loaded,
     uint32_t                   step_index,
     lp_compute_payload_t      *out);
 
-/* Decode and validate one 128-byte GemmParams record. */
+/* Pure unpack of one 128-byte GemmParams record. */
 int lp_decode_gemm_params(
     const uint8_t      *raw,
     uint32_t            raw_bytes,
     lp_gemm_params_t   *out);
 
-/*
- * Validate GemmParams: version 1, positive logical/padded dims and tile counts,
- * padded dims/tile_count consistent with tile dims, allowed/required flags,
- * epilogue record size 12 and count >= n, weight row stride/bytes consistency,
- * and frozen weight/epilogue (plus scale/zp ref) ranges within CONSTANTS.
- */
-int lp_validate_gemm_params(
-    const lp_gemm_params_t *params,
-    uint32_t                constants_bytes);
-
-/* Decode + validate the GemmParams referenced by a GEMM-payload plan step. */
+/* Pure decode of the GemmParams referenced by a GEMM-payload plan step. */
 int lp_decode_step_gemm_params(
     const lp_loaded_package_t *loaded,
     uint32_t                   step_index,

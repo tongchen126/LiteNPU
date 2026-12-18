@@ -63,7 +63,6 @@ _BUILD_DIR = get_build_dir("refactor", "P4", "RT2")
 _EXEC_BUILD_DIR = get_build_dir("refactor", "P5", "TEST_EXECUTOR")
 _PROBE_SRC = _REPO_ROOT / "test" / "c_fixtures" / "v6_mock_ring_probe.c"
 _LOADER_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"
-_LOADER_DIAG_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader_diag.c"
 _VALIDATOR_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
 _BACKEND_MOCK_SRC = _REPO_ROOT / "driver" / "backends" / "backend_mock.c"
 _MOCK_TILE_SRC = _REPO_ROOT / "driver" / "backends" / "mock_tile_exec.c"
@@ -127,11 +126,6 @@ def compile_v6_mock_ring_probe() -> Path:
         (
             _LOADER_SRC,
             _BUILD_DIR / "litenpu_plan_loader.o",
-            [*strict_c99, "-I", str(_INTERNAL_INC)],
-        ),
-        (
-            _LOADER_DIAG_SRC,
-            _BUILD_DIR / "litenpu_plan_loader_diag.o",
             [*strict_c99, "-I", str(_INTERNAL_INC)],
         ),
         (

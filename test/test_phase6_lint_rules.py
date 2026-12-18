@@ -376,7 +376,6 @@ class TestPhase6LintRules(unittest.TestCase):
         for rel in (
             "driver/common/" + "litenpu_plan_validator" + ".c",
             "driver/common/" + "litenpu_plan_loader" + ".c",
-            "driver/common/" + "litenpu_plan_loader_diag" + ".c",
             "driver/common/" + "litenpu_runtime" + ".c",
             "driver/common/" + "litenpu_diag_core" + ".c",
             "driver/common/" + "litenpu_scheduler" + ".c",

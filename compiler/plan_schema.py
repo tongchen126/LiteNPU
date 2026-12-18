@@ -3259,7 +3259,7 @@ _PACKED4_DTYPES = frozenset({
 
 
 def _validate_tensor_quant(idx: int, tensor: TensorDesc, constants_len: int) -> None:
-    """Mirror RT1 loader tensor quant/dtype hardening (C `lp_ld_check_tensor_quant`)."""
+    """Mirror RT1 validator tensor quant/dtype hardening (C `lp_ldi_check_tensor_quant`)."""
     quant = tensor.quant
     dtype = int(tensor.dtype)
     ndim = int(tensor.ndim)

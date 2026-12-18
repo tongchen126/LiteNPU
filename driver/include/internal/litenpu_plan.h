@@ -495,23 +495,6 @@ int lp_plan_validate_v6_package_ctx(
     uint32_t                           pkg_bytes,
     const lp_plan_validation_context_t *ctx);
 
-/*
- * Low-level structural-only compatibility entry point (INTERNAL / NON-PRODUCTION).
- *
- * Keeps the frozen Phase 3A schema/relocation/template-opcode/geometry/features
- * validation and intentionally does NOT run the generated full-config
- * HWTileDesc rule evaluator over template descriptors (low-level fixtures rely
- * on this structural behavior). Production runtime model loading MUST use
- * `lp_plan_validate_v6_package_ctx()` (and `lp_pkg_load_and_validate_ctx()`)
- * with `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG` and real device caps.
- * Returns deterministic `LITENPU_OK` or negative `LITENPU_ERR_*`.
- */
-int lp_plan_validate_v6_package(
-    const void             *pkg_data,
-    uint32_t                pkg_bytes,
-    const lp_hw_geometry_t *expected_hw_geometry,
-    uint32_t                available_features);
-
 /* Validate exactly one EXEC_PLAN section (`count != 1` -> LITENPU_ERR_PLAN_COUNT). */
 int lp_plan_validate_cardinality(uint32_t exec_plan_section_count);
 

@@ -6,18 +6,17 @@
  *
  * Immutable decoded v6 plan cache shared by a model's contexts/runners.
  *
- * The cache is built once at model load/validation time and attached to the
- * immutable `lp_loaded_package_t` owned by `litenpu_rt_model_t`. It stores:
+ * The cache is built once at model load time after package validation and
+ * attached to the immutable `lp_loaded_package_t` owned by `litenpu_rt_model_t`. It stores:
  *   - the validated `litenpu_exec_plan_info_t` summary,
  *   - the decoded LCP2 CONSTANTS header,
  *   - decoded `lp_step_t[step_count]`, `lp_access_t[access_count]`, and
  *     `lp_op_record_t[step_count]` arrays.
  *
  * Warm execution reads immutable cached records directly instead of repeatedly
- * unpacking wire bytes, decoding constants headers, or re-validating steps.
- * Malformed packages (cache build validation failure) and allocation pressure
- * leave the cache detached; all existing wire decoders/validators remain the
- * deterministic fallback.
+ * unpacking wire bytes or decoding constants headers. Allocation pressure
+ * leaves the cache detached; the pure wire decoders remain the deterministic
+ * fallback.
  *
  * Freestanding C99: no allocation, no POSIX/libc I/O, no mutable global state
  * (the model owns either a host-hook allocation or a static pool slot), and no
@@ -99,32 +98,18 @@ struct litenpu_rt_model;
 
 /*
  * Build and attach the immutable plan cache to `rt->loaded.plan_cache`.
- * Runs full step/OpRecord/GEMM validation once and copies decoded arrays.
+ * Decodes immutable step/access/OpRecord arrays once and accumulates plan
+ * statistics (the package was fully validated at load).
  * Allocation is via `dev->hooks.host_alloc` when configured, otherwise via
  * the device's explicit static pool (`LITENPU_POOL_MODEL_PLAN_CACHE`).
- * Returns LITENPU_OK when the cache is attached, or a negative validation /
+ * Returns LITENPU_OK when the cache is attached, or a negative decode /
  * allocation status when it remains detached (callers keep the wire fallback
  * and do not fail model load because of optional cache results).
  */
 int  litenpu_plan_cache_attach(struct litenpu_rt_model *rt);
 void litenpu_plan_cache_release(struct litenpu_rt_model *rt);
 
-/* Shared Full-Validation / Plan-Statistics Helpers --------------------------------------------- */
-
-/*
- * Validate one decoded step + its OpRecord/GEMM payload (the canonical plan
- * validation used by both cache build and `litenpu_exec_inspect_plan` fallback).
- * `hdr` may carry an already-decoded LCP2 header to avoid re-decoding it per
- * step; NULL uses the standard decoder.
- */
-int  litenpu_plan_validate_step_impl(
-    const lp_loaded_package_t  *loaded,
-    uint32_t                    step_index,
-    const lp_step_t            *step,
-    uint32_t                    templates_len,
-    const lp_constants_header_t *hdr,
-    lp_op_record_t             *op_record_out,
-    bool                       *have_op_record_out);
+/* Shared Plan-Statistics Helpers ---------------------------------------------------------------- */
 
 /* Accumulate deterministic logical/padded operation statistics from one OpRecord. */
 void litenpu_plan_accum_ops(
@@ -132,7 +117,7 @@ void litenpu_plan_accum_ops(
     uint64_t             *logical_ops,
     uint64_t             *padded_ops);
 
-/* Validate IM2COL prepass flag combination and report whether host prepass is needed. */
+/* Report whether the validated OpRecord requests a host IM2COL prepass. */
 int  litenpu_exec_hw_prepass_needed(
     const lp_op_record_t *rec,
     bool                 *needed_out);

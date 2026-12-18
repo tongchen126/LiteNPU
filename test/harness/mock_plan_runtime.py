@@ -5233,6 +5233,10 @@ def build_synthetic_gemm_package(
         for slot, owner in buffer_roles
     )
     arena_bytes = int(buffer_sizes[slot_arena])
+    for _io_rec in io_records:
+        _io_end = int(_io_rec.arena_offset) + int(_io_rec.byte_size)
+        if _io_end > arena_bytes:
+            arena_bytes = _align_up_int(_io_end, 64)
     plan = ps.Plan(
         tensors=tuple(tensors),
         steps=steps,

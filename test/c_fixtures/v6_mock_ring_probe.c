@@ -10,7 +10,7 @@
  *
  * This fixture is NOT a production executor: it reads the test-side LCP2 constants
  * header and plan tensor spans only to populate mock memory slabs, calls the
- * package loader/binder `lp_pkg_load_and_validate`/`lp_binding_apply_relocs`, copies
+ * package loader/binder `lp_pkg_load_and_validate_ctx`/`lp_binding_apply_relocs`, copies
  * the patched 64-byte `HWTileDesc` templates into a mock CommandRing slab in declared
  * order, writes `CMDQ_RING_BASE_LO/HI/ORDER/WPTR` CSRs through the mock backend ops,
  * reads the output tensor span, and compares bytes against the expected file.
@@ -674,9 +674,18 @@ static int probe_run(const probe_args_t *a)
     printf("geom_present=%d\n", a->have_geom ? 1 : 0);
     printf("features=0x%x\n", (unsigned)a->features);
 
-    load_rc = lp_pkg_load_and_validate(
-        pkg_bytes, pkg_len, a->have_geom ? &a->geom : NULL,
-        a->features, &loaded, &diag);
+    {
+        lp_plan_validation_context_t vctx;
+        memset(&vctx, 0, sizeof(vctx));
+        vctx.available_features = a->features;
+        if (a->have_geom) {
+            vctx.hw_geometry = a->geom;
+        } else {
+            vctx.flags = LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH;
+        }
+        load_rc = lp_pkg_load_and_validate_ctx(
+            pkg_bytes, pkg_len, &vctx, &loaded, &diag);
+    }
     printf("load_rc=%d\n", load_rc);
     probe_print_diag("diag", &diag);
     if (load_rc != diag.code) {

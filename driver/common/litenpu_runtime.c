@@ -1142,26 +1142,10 @@ int litenpu_rt_model_init(
         goto fail_cleanup;
     }
     io_cnt = cmeta.io_records_size / LITENPU_V6_IO_RECORD_BYTES;
-    if (io_cnt == 0u) {
-        if (loaded.plan.num_inputs != 0u || loaded.plan.num_outputs != 0u) {
-            rt_diag_reset(&diag);
-            diag.code = LITENPU_ERR_BAD_PACKAGE;
-            rc = LITENPU_ERR_BAD_PACKAGE;
-            rt->load_diag = diag;
-            goto fail_cleanup;
-        }
-    }
-    /* Size the IO arrays from the validated plan counts, then parse every
-     * V6IoRecord exactly once while filling them. */
+    /* Size the IO arrays from the validator-checked plan counts, then unpack
+     * every V6IoRecord exactly once while filling them. */
     n_in  = loaded.plan.num_inputs;
     n_out = loaded.plan.num_outputs;
-    if (n_in > (uint32_t)LP_MAX_IO || n_out > (uint32_t)LP_MAX_IO) {
-        rt_diag_reset(&diag);
-        diag.code = LITENPU_ERR_BAD_PLAN;
-        rc = LITENPU_ERR_BAD_PLAN;
-        rt->load_diag = diag;
-        goto fail_cleanup;
-    }
 
     if (eff_cfg.copy_pkg_blob) {
         void *copy = dev->hooks.host_alloc(dev->hooks.user_ctx,
@@ -1253,55 +1237,20 @@ int litenpu_rt_model_init(
                 goto fail_cleanup;
             }
             if (rec.direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
-                if (in_idx >= n_in) {
-                    rt_diag_reset(&diag);
-                    diag.code = LITENPU_ERR_BAD_PACKAGE;
-                    rc = LITENPU_ERR_BAD_PACKAGE;
-                    rt->load_diag = diag;
-                    goto fail_cleanup;
-                }
                 rt_io_info_from_v6(&rec, &rt->inputs[in_idx++]);
             } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
-                if (out_idx >= n_out) {
-                    rt_diag_reset(&diag);
-                    diag.code = LITENPU_ERR_BAD_PACKAGE;
-                    rc = LITENPU_ERR_BAD_PACKAGE;
-                    rt->load_diag = diag;
-                    goto fail_cleanup;
-                }
-                rt_io_info_from_v6(&rec, &rt->outputs[out_idx++]);
-            } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-                if (in_idx >= n_in || out_idx >= n_out) {
-                    rt_diag_reset(&diag);
-                    diag.code = LITENPU_ERR_BAD_PACKAGE;
-                    rc = LITENPU_ERR_BAD_PACKAGE;
-                    rt->load_diag = diag;
-                    goto fail_cleanup;
-                }
-                rt_io_info_from_v6(&rec, &rt->inputs[in_idx++]);
                 rt_io_info_from_v6(&rec, &rt->outputs[out_idx++]);
             } else {
-                rt_diag_reset(&diag);
-                diag.code = LITENPU_ERR_BAD_PACKAGE;
-                rc = LITENPU_ERR_BAD_PACKAGE;
-                rt->load_diag = diag;
-                goto fail_cleanup;
+                rt_io_info_from_v6(&rec, &rt->inputs[in_idx++]);
+                rt_io_info_from_v6(&rec, &rt->outputs[out_idx++]);
             }
-        }
-        if (in_idx != n_in || out_idx != n_out) {
-            rt_diag_reset(&diag);
-            diag.code = LITENPU_ERR_BAD_PACKAGE;
-            rc = LITENPU_ERR_BAD_PACKAGE;
-            rt->load_diag = diag;
-            goto fail_cleanup;
         }
     }
 
     /* Optional immutable decoded plan cache: attach before slot/layout mapping so
      * load-time slot mapping and later inspect/warm paths reuse decoded records.
-     * On validation/allocation failure the model still loads and inspect/warm
-     * paths use the deterministic wire fallback (preserving existing
-     * malformed-package error timing). */
+     * On allocation failure the model still loads and inspect/warm paths use the
+     * pure wire-decoder fallback. */
     (void)litenpu_plan_cache_attach(rt);
     rc = rt_model_setup_slots(rt);
     if (rc != LITENPU_OK) {

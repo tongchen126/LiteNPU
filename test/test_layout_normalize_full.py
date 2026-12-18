@@ -169,7 +169,7 @@ def _load_proxy_modules_for_test() -> tuple[dict[str, tuple], dict[str, object]]
 
 
 def _assert_loader_tensor_hardening(testcase: unittest.TestCase, plan) -> None:
-    """Mirror driver/common/litenpu_plan_loader.c tensor hardening checks."""
+    """Mirror driver/common/litenpu_plan_validator.c tensor hardening checks."""
     constants = plan.constants
     constants_size = len(constants)
     testcase.assertEqual(len(plan.tensors) <= int(ps.LP_MAX_TENSORS), True)

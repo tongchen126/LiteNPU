@@ -799,20 +799,6 @@ static int lv_access_iter_next(
 
 /* Step / Op Family Classification -------------------------------------------------------------- */
 
-static int lv_step_validate(const lp_step_t *step)
-{
-    if (step->kind > (uint8_t)LP_STEP_SYNC_RANGE) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if (step->engine_id > (uint8_t)LP_ENGINE_SYNC) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if (step->payload_kind > (uint8_t)LP_PAYLOAD_GEMM) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    return LITENPU_OK;
-}
-
 static uint8_t lv_step_family(
     const lp_loaded_package_t *loaded,
     uint32_t                   step_index,
@@ -835,35 +821,15 @@ static uint8_t lv_step_family(
         return (uint8_t)LITENPU_LIVENESS_FAMILY_LAYOUT;
     }
     rc = lp_decode_step_op_record(loaded, step_index, &rec);
-    if (rc == LITENPU_OK) {
-        *op_type_out = rec.op_type;
-        if (step->kind == (uint8_t)LP_STEP_COMPUTE_CPU &&
-            rec.op_type == (uint8_t)LITENPU_OP_NOP) {
-            return (uint8_t)LITENPU_LIVENESS_FAMILY_CPU_FALLBACK;
-        }
-        return lv_family_from_op_type(rec.op_type);
-    }
-    if (step->kind == (uint8_t)LP_STEP_COMPUTE_CPU) {
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_CPU_FALLBACK;
-    }
-    switch ((lp_engine_id_t)step->engine_id) {
-    case LP_ENGINE_TILE:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_GEMM_CONV;
-    case LP_ENGINE_DMA2D:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_DATA_MOVE;
-    case LP_ENGINE_NORM_REDUCE:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_NORM;
-    case LP_ENGINE_POINTWISE:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_POINTWISE;
-    case LP_ENGINE_TRANSPOSE:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_TRANSPOSE;
-    case LP_ENGINE_CPU:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_CPU_FALLBACK;
-    case LP_ENGINE_SYNC:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_SYNC;
-    default:
+    if (rc != LITENPU_OK) {
         return (uint8_t)LITENPU_LIVENESS_FAMILY_UNKNOWN;
     }
+    *op_type_out = rec.op_type;
+    if (step->kind == (uint8_t)LP_STEP_COMPUTE_CPU &&
+        rec.op_type == (uint8_t)LITENPU_OP_NOP) {
+        return (uint8_t)LITENPU_LIVENESS_FAMILY_CPU_FALLBACK;
+    }
+    return lv_family_from_op_type(rec.op_type);
 }
 
 /* Tensor Row Layout Validation ----------------------------------------------------------------- */
@@ -1022,9 +988,6 @@ static int lv_access_interval(
     uint64_t a0;
     uint64_t a1;
 
-    if (access->mode > (uint8_t)LP_ACCESS_RW) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
     a0 = (uint64_t)access->byte_offset;
     if (!lv_add_u64(a0, (uint64_t)access->byte_len, &a1)) {
         return LITENPU_ERR_BAD_PLAN;
@@ -1129,13 +1092,6 @@ static void lv_analyze_input(
             plan_reason = (int)LITENPU_LIVENESS_REASON_IO_RECORD_READ_FAILED;
             break;
         }
-        rc = lv_step_validate(&step);
-        if (rc != LITENPU_OK) {
-            plan_reason = (step.kind > (uint8_t)LP_STEP_SYNC_RANGE)
-                ? (int)LITENPU_LIVENESS_REASON_STEP_KIND
-                : (int)LITENPU_LIVENESS_REASON_STEP_ENGINE;
-            break;
-        }
 
         /* Pass 1: reads consume the current value and observe prior writes. */
         rc = lv_access_iter_init(loaded, &step, &it);
@@ -1151,9 +1107,7 @@ static void lv_analyze_input(
             rc = lv_access_interval(&access, target_slot, buffer_size,
                                     &a0, &a1, &is_target_slot);
             if (rc != LITENPU_OK) {
-                plan_reason = (access.mode > (uint8_t)LP_ACCESS_RW)
-                    ? (int)LITENPU_LIVENESS_REASON_ACCESS_MODE
-                    : (int)LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
+                plan_reason = (int)LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
                 break;
             }
             if (!is_target_slot) {
@@ -1209,9 +1163,7 @@ static void lv_analyze_input(
             rc = lv_access_interval(&access, target_slot, buffer_size,
                                     &a0, &a1, &is_target_slot);
             if (rc != LITENPU_OK) {
-                plan_reason = (access.mode > (uint8_t)LP_ACCESS_RW)
-                    ? (int)LITENPU_LIVENESS_REASON_ACCESS_MODE
-                    : (int)LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
+                plan_reason = (int)LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
                 break;
             }
             if (!is_target_slot) {
@@ -1348,13 +1300,6 @@ static void lv_analyze_output(
             plan_reason = (int)LITENPU_LIVENESS_REASON_IO_RECORD_READ_FAILED;
             break;
         }
-        rc = lv_step_validate(&step);
-        if (rc != LITENPU_OK) {
-            plan_reason = (step.kind > (uint8_t)LP_STEP_SYNC_RANGE)
-                ? (int)LITENPU_LIVENESS_REASON_STEP_KIND
-                : (int)LITENPU_LIVENESS_REASON_STEP_ENGINE;
-            break;
-        }
 
         /* Pass 1: reads must observe a defined value (no read-before-write). */
         rc = lv_access_iter_init(loaded, &step, &it);
@@ -1370,9 +1315,7 @@ static void lv_analyze_output(
             rc = lv_access_interval(&access, target_slot, buffer_size,
                                     &a0, &a1, &is_target_slot);
             if (rc != LITENPU_OK) {
-                plan_reason = (access.mode > (uint8_t)LP_ACCESS_RW)
-                    ? (int)LITENPU_LIVENESS_REASON_ACCESS_MODE
-                    : (int)LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
+                plan_reason = (int)LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
                 break;
             }
             if (!is_target_slot) {
@@ -1426,9 +1369,7 @@ static void lv_analyze_output(
             rc = lv_access_interval(&access, target_slot, buffer_size,
                                     &a0, &a1, &is_target_slot);
             if (rc != LITENPU_OK) {
-                plan_reason = (access.mode > (uint8_t)LP_ACCESS_RW)
-                    ? (int)LITENPU_LIVENESS_REASON_ACCESS_MODE
-                    : (int)LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
+                plan_reason = (int)LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
                 break;
             }
             if (!is_target_slot) {

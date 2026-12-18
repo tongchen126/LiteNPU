@@ -39,7 +39,7 @@ import unittest
 import numpy as np
 
 from litenpu.common import HWFeature, HardwareConfig, get_build_dir, get_tool_env
-from litenpu.compiler import GoldenTileEmulator, plan_builder as pb, plan_schema as ps
+from litenpu.compiler import GoldenTileEmulator, plan_builder as pb, plan_payload as pp, plan_schema as ps
 from litenpu.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
@@ -250,8 +250,18 @@ def _derive_synthetic_package(
             cpu_idx += 1
         new_steps.append(replace(tmpl, access=tuple(accesses), waits_on=()))
     waits = ps.derive_waits_from_access(new_steps)
+    chdr = pp.unpack_constants_header(base_parsed.constants)
+    op_records_offset = int(chdr.op_records_offset)
     finalized = tuple(
-        replace(step, waits_on=tuple(int(w) for w in waits[i]))
+        replace(
+            step,
+            waits_on=tuple(int(w) for w in waits[i]),
+            payload_offset=(
+                op_records_offset + i * int(pp.OP_RECORD_BYTES)
+                if int(step.payload_kind) == int(ps.PayloadKind.NONE)
+                else int(step.payload_offset)
+            ),
+        )
         for i, step in enumerate(new_steps)
     )
     owned_ranges = [

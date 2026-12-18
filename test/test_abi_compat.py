@@ -10,7 +10,7 @@ Fast host-only tests (no board access):
   * backend ops v1 vtable contract, profile no-op/enabled semantics, and clean-tree
     rejection of removed legacy URI aliases (`npu_dev://`, `soc://`, `litex://`);
   * v6-only package acceptance (`compile_onnx_to_package`/`build_v6_package_from_onnx`
-    -> `parse_package`/`plan_schema`/`GoldenTileEmulator`/compiler CLI/`lp_pkg_load_and_validate`
+    -> `parse_package`/`plan_schema`/`GoldenTileEmulator`/compiler CLI/`lp_pkg_load_and_validate_ctx`
     /mock driver) and deterministic clean rejects (`BAD_MAGIC`/`BAD_ABI`/`PKG_TRUNCATED`/
     `CRC_MISMATCH`/`PLAN_COUNT`/`BAD_PLAN`) for legacy v4/v5/unknown ABI and corrupted
     v6 fixtures (no v4/v5 acceptance fixtures remain; E-09 clean-build);
@@ -146,7 +146,6 @@ def _compile_v6_loader_probe(work: Path, cc: str, env: dict[str, str]) -> Path:
     inc_dir = _REPO_ROOT / "driver" / "include" / "internal"
     sources = (
         ("litenpu_plan_loader.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"),
-        ("litenpu_plan_loader_diag.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader_diag.c"),
         ("litenpu_plan_validator.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"),
         ("v6_loader_probe.o", _REPO_ROOT / "test" / "c_fixtures" / "v6_loader_probe.c"),
     )
@@ -163,7 +162,7 @@ def _compile_v6_loader_probe(work: Path, cc: str, env: dict[str, str]) -> Path:
     probe_bin = build_dir / "v6_loader_probe"
     link = subprocess.run(
         [cc, str(build_dir / "v6_loader_probe.o"), str(build_dir / "litenpu_plan_loader.o"),
-         str(build_dir / "litenpu_plan_loader_diag.o"), str(build_dir / "litenpu_plan_validator.o"),
+         str(build_dir / "litenpu_plan_validator.o"),
          "-o", str(probe_bin)],
         cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=120, check=False,
     )
@@ -1109,7 +1108,7 @@ int main(void)
         for name, blob, _ in fixtures:
             (pkg_dir / name).write_bytes(blob)
 
-        # C loader (`lp_pkg_load_and_validate`) accepts the v6 positive fixture + geometry/features.
+        # C loader (`lp_pkg_load_and_validate_ctx`) accepts the v6 positive fixture + geometry/features.
         probe = _compile_v6_loader_probe(self.work, cc, self.env)
         valid_fields = _run_v6_loader_probe(
             probe, valid_v6, expect_rc=int(ps.LP_ERR_OK),

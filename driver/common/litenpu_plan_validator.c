@@ -22,6 +22,8 @@
 #include "litenpu_hw_desc_contract_gen.h"
 #include "litenpu_hw_regs.h"
 #include "litenpu_plan_loader_internal.h"
+#include "litenpu_plan_decode.h"
+#include "litenpu_cpu_step.h"
 
 /* Real HWTileDesc layout/relocation field offsets must match the generated contract constants. */
 LITENPU_STATIC_ASSERT(sizeof(litenpu_hw_tile_desc_t) == LP_HWD_BYTES,
@@ -41,129 +43,9 @@ LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, in2_stride) ==
 LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, addr_space_cfg) ==
                       LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET, lp_hw_tile_w15_off);
 
-/* Freestanding Little-Endian / Hash Helpers ---------------------------------------------------- */
-
-static uint16_t lp_pv_rd16(const uint8_t *p)
-{
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static uint32_t lp_pv_rd32(const uint8_t *p)
-{
-    return (uint32_t)p[0] |
-           ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
-}
-
-static uint64_t lp_pv_rd64(const uint8_t *p)
-{
-    return (uint64_t)lp_pv_rd32(p) |
-           ((uint64_t)lp_pv_rd32(p + 4) << 32);
-}
-
-static void lp_pv_wr32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu);
-    p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-
-static void lp_pv_wr64(uint8_t *p, uint64_t v)
-{
-    lp_pv_wr32(p, (uint32_t)(v & 0xFFFFFFFFULL));
-    lp_pv_wr32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFULL));
-}
-
-static const uint32_t lp_pv_crc32_table[256] = {
-        0x00000000u, 0x77073096u, 0xEE0E612Cu, 0x990951BAu,
-        0x076DC419u, 0x706AF48Fu, 0xE963A535u, 0x9E6495A3u,
-        0x0EDB8832u, 0x79DCB8A4u, 0xE0D5E91Eu, 0x97D2D988u,
-        0x09B64C2Bu, 0x7EB17CBDu, 0xE7B82D07u, 0x90BF1D91u,
-        0x1DB71064u, 0x6AB020F2u, 0xF3B97148u, 0x84BE41DEu,
-        0x1ADAD47Du, 0x6DDDE4EBu, 0xF4D4B551u, 0x83D385C7u,
-        0x136C9856u, 0x646BA8C0u, 0xFD62F97Au, 0x8A65C9ECu,
-        0x14015C4Fu, 0x63066CD9u, 0xFA0F3D63u, 0x8D080DF5u,
-        0x3B6E20C8u, 0x4C69105Eu, 0xD56041E4u, 0xA2677172u,
-        0x3C03E4D1u, 0x4B04D447u, 0xD20D85FDu, 0xA50AB56Bu,
-        0x35B5A8FAu, 0x42B2986Cu, 0xDBBBC9D6u, 0xACBCF940u,
-        0x32D86CE3u, 0x45DF5C75u, 0xDCD60DCFu, 0xABD13D59u,
-        0x26D930ACu, 0x51DE003Au, 0xC8D75180u, 0xBFD06116u,
-        0x21B4F4B5u, 0x56B3C423u, 0xCFBA9599u, 0xB8BDA50Fu,
-        0x2802B89Eu, 0x5F058808u, 0xC60CD9B2u, 0xB10BE924u,
-        0x2F6F7C87u, 0x58684C11u, 0xC1611DABu, 0xB6662D3Du,
-        0x76DC4190u, 0x01DB7106u, 0x98D220BCu, 0xEFD5102Au,
-        0x71B18589u, 0x06B6B51Fu, 0x9FBFE4A5u, 0xE8B8D433u,
-        0x7807C9A2u, 0x0F00F934u, 0x9609A88Eu, 0xE10E9818u,
-        0x7F6A0DBBu, 0x086D3D2Du, 0x91646C97u, 0xE6635C01u,
-        0x6B6B51F4u, 0x1C6C6162u, 0x856530D8u, 0xF262004Eu,
-        0x6C0695EDu, 0x1B01A57Bu, 0x8208F4C1u, 0xF50FC457u,
-        0x65B0D9C6u, 0x12B7E950u, 0x8BBEB8EAu, 0xFCB9887Cu,
-        0x62DD1DDFu, 0x15DA2D49u, 0x8CD37CF3u, 0xFBD44C65u,
-        0x4DB26158u, 0x3AB551CEu, 0xA3BC0074u, 0xD4BB30E2u,
-        0x4ADFA541u, 0x3DD895D7u, 0xA4D1C46Du, 0xD3D6F4FBu,
-        0x4369E96Au, 0x346ED9FCu, 0xAD678846u, 0xDA60B8D0u,
-        0x44042D73u, 0x33031DE5u, 0xAA0A4C5Fu, 0xDD0D7CC9u,
-        0x5005713Cu, 0x270241AAu, 0xBE0B1010u, 0xC90C2086u,
-        0x5768B525u, 0x206F85B3u, 0xB966D409u, 0xCE61E49Fu,
-        0x5EDEF90Eu, 0x29D9C998u, 0xB0D09822u, 0xC7D7A8B4u,
-        0x59B33D17u, 0x2EB40D81u, 0xB7BD5C3Bu, 0xC0BA6CADu,
-        0xEDB88320u, 0x9ABFB3B6u, 0x03B6E20Cu, 0x74B1D29Au,
-        0xEAD54739u, 0x9DD277AFu, 0x04DB2615u, 0x73DC1683u,
-        0xE3630B12u, 0x94643B84u, 0x0D6D6A3Eu, 0x7A6A5AA8u,
-        0xE40ECF0Bu, 0x9309FF9Du, 0x0A00AE27u, 0x7D079EB1u,
-        0xF00F9344u, 0x8708A3D2u, 0x1E01F268u, 0x6906C2FEu,
-        0xF762575Du, 0x806567CBu, 0x196C3671u, 0x6E6B06E7u,
-        0xFED41B76u, 0x89D32BE0u, 0x10DA7A5Au, 0x67DD4ACCu,
-        0xF9B9DF6Fu, 0x8EBEEFF9u, 0x17B7BE43u, 0x60B08ED5u,
-        0xD6D6A3E8u, 0xA1D1937Eu, 0x38D8C2C4u, 0x4FDFF252u,
-        0xD1BB67F1u, 0xA6BC5767u, 0x3FB506DDu, 0x48B2364Bu,
-        0xD80D2BDAu, 0xAF0A1B4Cu, 0x36034AF6u, 0x41047A60u,
-        0xDF60EFC3u, 0xA867DF55u, 0x316E8EEFu, 0x4669BE79u,
-        0xCB61B38Cu, 0xBC66831Au, 0x256FD2A0u, 0x5268E236u,
-        0xCC0C7795u, 0xBB0B4703u, 0x220216B9u, 0x5505262Fu,
-        0xC5BA3BBEu, 0xB2BD0B28u, 0x2BB45A92u, 0x5CB36A04u,
-        0xC2D7FFA7u, 0xB5D0CF31u, 0x2CD99E8Bu, 0x5BDEAE1Du,
-        0x9B64C2B0u, 0xEC63F226u, 0x756AA39Cu, 0x026D930Au,
-        0x9C0906A9u, 0xEB0E363Fu, 0x72076785u, 0x05005713u,
-        0x95BF4A82u, 0xE2B87A14u, 0x7BB12BAEu, 0x0CB61B38u,
-        0x92D28E9Bu, 0xE5D5BE0Du, 0x7CDCEFB7u, 0x0BDBDF21u,
-        0x86D3D2D4u, 0xF1D4E242u, 0x68DDB3F8u, 0x1FDA836Eu,
-        0x81BE16CDu, 0xF6B9265Bu, 0x6FB077E1u, 0x18B74777u,
-        0x88085AE6u, 0xFF0F6A70u, 0x66063BCAu, 0x11010B5Cu,
-        0x8F659EFFu, 0xF862AE69u, 0x616BFFD3u, 0x166CCF45u,
-        0xA00AE278u, 0xD70DD2EEu, 0x4E048354u, 0x3903B3C2u,
-        0xA7672661u, 0xD06016F7u, 0x4969474Du, 0x3E6E77DBu,
-        0xAED16A4Au, 0xD9D65ADCu, 0x40DF0B66u, 0x37D83BF0u,
-        0xA9BCAE53u, 0xDEBB9EC5u, 0x47B2CF7Fu, 0x30B5FFE9u,
-        0xBDBDF21Cu, 0xCABAC28Au, 0x53B39330u, 0x24B4A3A6u,
-        0xBAD03605u, 0xCDD70693u, 0x54DE5729u, 0x23D967BFu,
-        0xB3667A2Eu, 0xC4614AB8u, 0x5D681B02u, 0x2A6F2B94u,
-        0xB40BBE37u, 0xC30C8EA1u, 0x5A05DF1Bu, 0x2D02EF8Du,
-};
-
-/* Small Bit Set Helpers for Prior-Step Ancestor Closure ---------------------------------------- */
+/* Prior-Step Ancestor Closure Bitset Width --------------------------------------------------- */
 
 #define LP_PV_CLOSURE_WORDS ((LP_MAX_STEPS + 31u) / 32u)
-
-static void lp_pv_bits_clear(uint32_t *bits, uint32_t words)
-{
-    uint32_t i;
-    for (i = 0u; i < words; ++i) {
-        bits[i] = 0u;
-    }
-}
-
-static void lp_pv_bits_set(uint32_t *bits, uint32_t idx)
-{
-    bits[idx >> 5] |= (uint32_t)(1u << (idx & 31u));
-}
-
-static int lp_pv_bits_test(const uint32_t *bits, uint32_t idx)
-{
-    return ((bits[idx >> 5] >> (idx & 31u)) & 1u) != 0u;
-}
 
 /* Array-Based Waits / Effective Dependencies / Conflict Helpers -------------------------------- */
 
@@ -230,7 +112,7 @@ static int lp_pv_compute_closure_array(
     uint32_t words = (step_count + 31u) / 32u;
     int      rc;
 
-    lp_pv_bits_clear(bits, words);
+    lp_ldi_bits_clear(bits, words);
     rc = lp_pv_step_effective_deps_array(&steps[target], target, waits_pool,
                                          waits_count, deps, &ndeps);
     if (rc != LITENPU_OK) {
@@ -238,14 +120,14 @@ static int lp_pv_compute_closure_array(
     }
     for (k = 0u; k < ndeps; ++k) {
         if (deps[k] < target) {
-            lp_pv_bits_set(bits, deps[k]);
+            lp_ldi_bits_set(bits, deps[k]);
         }
     }
     if (target > 0u) {
         k = target;
         while (k > 0u) {
             uint32_t idx = k - 1u;
-            if (lp_pv_bits_test(bits, idx) != 0) {
+            if (lp_ldi_bits_test(bits, idx) != 0) {
                 rc = lp_pv_step_effective_deps_array(&steps[idx], idx,
                                                      waits_pool, waits_count,
                                                      deps, &ndeps);
@@ -256,7 +138,7 @@ static int lp_pv_compute_closure_array(
                     uint32_t d;
                     for (d = 0u; d < ndeps; ++d) {
                         if (deps[d] < idx) {
-                            lp_pv_bits_set(bits, deps[d]);
+                            lp_ldi_bits_set(bits, deps[d]);
                         }
                     }
                 }
@@ -368,12 +250,6 @@ int lp_plan_step_effective_deps(
     return LITENPU_OK;
 }
 
-static uint32_t lp_pv_access_copy_index(const lp_access_t *access)
-{
-    return (((uint32_t)access->flags >> LP_ACCESS_FLAG_COPY_INDEX_SHIFT) &
-            LP_ACCESS_FLAG_COPY_INDEX_MASK);
-}
-
 static int lp_pv_validate_access_entry(
     const lp_access_t      *access,
     const lp_buffer_slot_t *buffers,
@@ -401,7 +277,7 @@ static int lp_pv_validate_access_entry(
             return LITENPU_ERR_BAD_PLAN;
         }
     } else {
-        copy_index = lp_pv_access_copy_index(access);
+        copy_index = lp_ldi_access_copy_index(access);
     }
     if (buffers != NULL) {
         if ((uint32_t)access->buffer_slot >= buffer_count) {
@@ -420,49 +296,6 @@ static int lp_pv_validate_access_entry(
         }
     }
     return LITENPU_OK;
-}
-
-static int lp_pv_access_conflict(
-    const lp_access_t *a,
-    const lp_access_t *b,
-    uint64_t          *ov_start,
-    uint64_t          *ov_end)
-{
-    int      a_write;
-    int      b_write;
-    uint64_t a_start;
-    uint64_t a_end;
-    uint64_t b_start;
-    uint64_t b_end;
-    uint64_t start;
-    uint64_t end;
-
-    if (a->buffer_slot != b->buffer_slot) {
-        return 0;
-    }
-    a_write = (a->mode == (uint8_t)LP_ACCESS_WRITE ||
-               a->mode == (uint8_t)LP_ACCESS_RW);
-    b_write = (b->mode == (uint8_t)LP_ACCESS_WRITE ||
-               b->mode == (uint8_t)LP_ACCESS_RW);
-    if (a_write == 0 && b_write == 0) {
-        return 0;
-    }
-    a_start = (uint64_t)a->byte_offset;
-    a_end   = a_start + (uint64_t)a->byte_len;
-    b_start = (uint64_t)b->byte_offset;
-    b_end   = b_start + (uint64_t)b->byte_len;
-    start = (a_start > b_start) ? a_start : b_start;
-    end   = (a_end < b_end) ? a_end : b_end;
-    if (start < end) {
-        if (ov_start != NULL) {
-            *ov_start = start;
-        }
-        if (ov_end != NULL) {
-            *ov_end = end;
-        }
-        return 1;
-    }
-    return 0;
 }
 
 int lp_plan_validate_access_conflicts(
@@ -526,14 +359,14 @@ int lp_plan_validate_access_conflicts(
             uint32_t aj;
             const lp_step_t *si = &steps[i];
             const lp_step_t *sj = &steps[j];
-            if (lp_pv_bits_test(bits, i) != 0) {
+            if (lp_ldi_bits_test(bits, i) != 0) {
                 continue;
             }
             for (ai = 0u; ai < si->access_count; ++ai) {
                 const lp_access_t *a = &access_pool[si->access_offset + ai];
                 for (aj = 0u; aj < sj->access_count; ++aj) {
                     const lp_access_t *b = &access_pool[sj->access_offset + aj];
-                    if (lp_pv_access_conflict(a, b, NULL, NULL) != 0) {
+                    if (lp_ldi_access_conflict(a, b, NULL, NULL) != 0) {
                         return LITENPU_ERR_BAD_PLAN;
                     }
                 }
@@ -656,7 +489,7 @@ static int lp_pv_validate_tile_loop_array_schema(
             if (acc->mode == (uint8_t)LP_ACCESS_WRITE ||
                 acc->mode == (uint8_t)LP_ACCESS_RW) {
                 if ((uint32_t)acc->buffer_slot < (uint32_t)LP_MAX_BUFFERS) {
-                    lp_pv_bits_set(written, (uint32_t)acc->buffer_slot);
+                    lp_ldi_bits_set(written, (uint32_t)acc->buffer_slot);
                 }
             }
         }
@@ -667,7 +500,7 @@ static int lp_pv_validate_tile_loop_array_schema(
     if (pipe_depth > 0u && buffers != NULL) {
         uint32_t slot;
         for (slot = 0u; slot < buffer_count && slot < (uint32_t)LP_MAX_BUFFERS; ++slot) {
-            if (lp_pv_bits_test(written, slot) != 0) {
+            if (lp_ldi_bits_test(written, slot) != 0) {
                 if ((uint32_t)buffers[slot].copies < pipe_depth) {
                     return LITENPU_ERR_BAD_PLAN;
                 }
@@ -692,14 +525,14 @@ static int lp_pv_validate_tile_loop_array_schema(
             }
             for (ai = 0u; ai < si->access_count; ++ai) {
                 const lp_access_t *a = &access_pool[si->access_offset + ai];
-                uint32_t           copy_a = lp_pv_access_copy_index(a);
+                uint32_t           copy_a = lp_ldi_access_copy_index(a);
                 for (aj = 0u; aj < sj->access_count; ++aj) {
                     const lp_access_t *b = &access_pool[sj->access_offset + aj];
-                    uint32_t           copy_b = lp_pv_access_copy_index(b);
+                    uint32_t           copy_b = lp_ldi_access_copy_index(b);
                     if (copy_a != copy_b) {
                         continue;
                     }
-                    if (lp_pv_access_conflict(a, b, NULL, NULL) != 0) {
+                    if (lp_ldi_access_conflict(a, b, NULL, NULL) != 0) {
                         return LITENPU_ERR_BAD_PLAN;
                     }
                 }
@@ -1056,7 +889,7 @@ int lp_reloc_apply(
             lp_hwd_store_le32(template_copy + r->template_byte_offset,
                               (uint32_t)value);
         } else if (r->width == (uint8_t)LP_RELOC_WIDTH_64) {
-            lp_pv_wr64(template_copy + r->template_byte_offset, value);
+            lp_ldi_wr64(template_copy + r->template_byte_offset, value);
         } else {
             return LITENPU_ERR_BAD_PACKAGE;
         }
@@ -1067,161 +900,52 @@ int lp_reloc_apply(
 
 /* Raw v6 Wire Unpack Helpers ------------------------------------------------------------------- */
 
-typedef struct {
-    uint16_t section_id;
-    uint16_t flags;
-    uint32_t offset;
-    uint32_t size;
-    uint32_t alignment;
-    uint32_t crc32;
-    uint32_t reserved;
-    uint64_t hash;
-} lp_pv_section_t;
-
-static void lp_pv_unpack_plan_header(const uint8_t *p, lp_plan_header_t *h)
-{
-    h->schema_version         = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_SCHEMA_VERSION);
-    h->flags                  = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_FLAGS);
-    h->tensor_count           = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_TENSOR_COUNT);
-    h->step_count             = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_STEP_COUNT);
-    h->buffer_count           = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_BUFFER_COUNT);
-    h->template_count         = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_TEMPLATE_COUNT);
-    h->reloc_count            = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_RELOC_COUNT);
-    h->name_count             = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_NAME_COUNT);
-    h->waits_count            = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_WAITS_COUNT);
-    h->access_count           = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_ACCESS_COUNT);
-    h->stage_count            = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_STAGE_COUNT);
-    h->num_io                 = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_NUM_IO);
-    h->tensor_section_id      = lp_pv_rd16(p + LP_PLAN_HEADER_OFFSET_TENSOR_SECTION_ID);
-    h->step_section_id        = lp_pv_rd16(p + LP_PLAN_HEADER_OFFSET_STEP_SECTION_ID);
-    h->buffer_section_id      = lp_pv_rd16(p + LP_PLAN_HEADER_OFFSET_BUFFER_SECTION_ID);
-    h->template_section_id    = lp_pv_rd16(p + LP_PLAN_HEADER_OFFSET_TEMPLATE_SECTION_ID);
-    h->reloc_section_id       = lp_pv_rd16(p + LP_PLAN_HEADER_OFFSET_RELOC_SECTION_ID);
-    h->name_section_id        = lp_pv_rd16(p + LP_PLAN_HEADER_OFFSET_NAME_SECTION_ID);
-    h->constant_section_id    = lp_pv_rd16(p + LP_PLAN_HEADER_OFFSET_CONSTANT_SECTION_ID);
-    h->exec_plan_section_id   = lp_pv_rd16(p + LP_PLAN_HEADER_OFFSET_EXEC_PLAN_SECTION_ID);
-    h->num_inputs             = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_NUM_INPUTS);
-    h->num_outputs            = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_NUM_OUTPUTS);
-    h->total_arena_bytes      = lp_pv_rd64(p + LP_PLAN_HEADER_OFFSET_TOTAL_ARENA_BYTES);
-    h->total_onchip_bytes     = lp_pv_rd64(p + LP_PLAN_HEADER_OFFSET_TOTAL_ONCHIP_BYTES);
-    h->constant_bytes         = lp_pv_rd64(p + LP_PLAN_HEADER_OFFSET_CONSTANT_BYTES);
-    h->workspace_bytes        = lp_pv_rd64(p + LP_PLAN_HEADER_OFFSET_WORKSPACE_BYTES);
-    h->max_pipe_depth         = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_MAX_PIPE_DEPTH);
-    h->tile_count_total       = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_TILE_COUNT_TOTAL);
-    h->diagnostics_flags      = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_DIAGNOSTICS_FLAGS);
-    h->source_op_count        = lp_pv_rd32(p + LP_PLAN_HEADER_OFFSET_SOURCE_OP_COUNT);
-    h->reserved               = lp_pv_rd64(p + LP_PLAN_HEADER_OFFSET_RESERVED);
-}
-
-static void lp_pv_unpack_step(const uint8_t *p, lp_step_t *s)
-{
-    s->kind             = p[LP_STEP_OFFSET_KIND];
-    s->engine_id        = p[LP_STEP_OFFSET_ENGINE_ID];
-    s->flags            = p[LP_STEP_OFFSET_FLAGS];
-    s->payload_kind     = p[LP_STEP_OFFSET_PAYLOAD_KIND];
-    s->source_op_index  = lp_pv_rd16(p + LP_STEP_OFFSET_SOURCE_OP_INDEX);
-    s->name_ref         = lp_pv_rd16(p + LP_STEP_OFFSET_NAME_REF);
-    s->waits_offset     = lp_pv_rd32(p + LP_STEP_OFFSET_WAITS_OFFSET);
-    s->waits_count      = lp_pv_rd32(p + LP_STEP_OFFSET_WAITS_COUNT);
-    s->access_offset    = lp_pv_rd32(p + LP_STEP_OFFSET_ACCESS_OFFSET);
-    s->access_count     = lp_pv_rd32(p + LP_STEP_OFFSET_ACCESS_COUNT);
-    s->payload_offset   = lp_pv_rd32(p + LP_STEP_OFFSET_PAYLOAD_OFFSET);
-    s->payload_size     = lp_pv_rd32(p + LP_STEP_OFFSET_PAYLOAD_SIZE);
-    s->template_offset  = lp_pv_rd32(p + LP_STEP_OFFSET_TEMPLATE_OFFSET);
-    s->template_size    = lp_pv_rd32(p + LP_STEP_OFFSET_TEMPLATE_SIZE);
-    s->tile_loop.tile_count = lp_pv_rd32(p + LP_STEP_OFFSET_TILE_LOOP + LP_TILE_LOOP_OFFSET_TILE_COUNT);
-    s->tile_loop.pipe_depth = p[LP_STEP_OFFSET_TILE_LOOP + LP_TILE_LOOP_OFFSET_PIPE_DEPTH];
-    s->tile_loop.reserved0  = p[LP_STEP_OFFSET_TILE_LOOP + LP_TILE_LOOP_OFFSET_RESERVED0];
-    s->tile_loop.stage_offset = lp_pv_rd16(p + LP_STEP_OFFSET_TILE_LOOP + LP_TILE_LOOP_OFFSET_STAGE_OFFSET);
-    s->tile_loop.stage_count  = lp_pv_rd16(p + LP_STEP_OFFSET_TILE_LOOP + LP_TILE_LOOP_OFFSET_STAGE_COUNT);
-    s->tile_loop.reserved1    = lp_pv_rd16(p + LP_STEP_OFFSET_TILE_LOOP + LP_TILE_LOOP_OFFSET_RESERVED1);
-    s->reserved         = lp_pv_rd32(p + LP_STEP_OFFSET_RESERVED);
-}
-
-static void lp_pv_unpack_access(const uint8_t *p, lp_access_t *a)
-{
-    a->buffer_slot = lp_pv_rd16(p + LP_ACCESS_OFFSET_BUFFER_SLOT);
-    a->mode        = p[LP_ACCESS_OFFSET_MODE];
-    a->flags       = p[LP_ACCESS_OFFSET_FLAGS];
-    a->byte_offset = lp_pv_rd32(p + LP_ACCESS_OFFSET_BYTE_OFFSET);
-    a->byte_len    = lp_pv_rd32(p + LP_ACCESS_OFFSET_BYTE_LEN);
-    a->reserved    = lp_pv_rd32(p + LP_ACCESS_OFFSET_RESERVED);
-}
-
-static void lp_pv_unpack_stage(const uint8_t *p, lp_tile_stage_t *s)
-{
-    s->engine_id     = p[LP_TILE_STAGE_OFFSET_ENGINE_ID];
-    s->lag           = p[LP_TILE_STAGE_OFFSET_LAG];
-    s->reserved0     = lp_pv_rd16(p + LP_TILE_STAGE_OFFSET_RESERVED0);
-    s->access_offset = lp_pv_rd32(p + LP_TILE_STAGE_OFFSET_ACCESS_OFFSET);
-    s->access_count  = lp_pv_rd32(p + LP_TILE_STAGE_OFFSET_ACCESS_COUNT);
-    s->reserved1     = lp_pv_rd32(p + LP_TILE_STAGE_OFFSET_RESERVED1);
-}
-
 /* Raw Waits / Conflict / Tile Loop / Reloc Validation Helpers ---------------------------------- */
 
-static int lp_pv_raw_effective_deps(
-    const lp_step_t *step,
-    uint32_t         step_index,
-    const uint8_t   *waits_raw,
-    uint32_t         waits_pool_count,
-    uint32_t        *deps,
-    uint32_t        *ndeps)
-{
-    uint32_t i;
-    if (step->waits_count > 0u) {
-        if ((uint64_t)step->waits_offset + (uint64_t)step->waits_count >
-            (uint64_t)waits_pool_count) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-    } else if (step->waits_offset > waits_pool_count) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if ((step->flags & LP_STEP_FLAG_EXPLICIT_DEPS) != 0u) {
-        *ndeps = step->waits_count;
-        for (i = 0u; i < step->waits_count; ++i) {
-            deps[i] = lp_pv_rd32(waits_raw + (size_t)(step->waits_offset + i) * 4u);
-        }
-    } else if (step->waits_count > 0u) {
-        *ndeps = step->waits_count;
-        for (i = 0u; i < step->waits_count; ++i) {
-            deps[i] = lp_pv_rd32(waits_raw + (size_t)(step->waits_offset + i) * 4u);
-        }
-    } else if (step_index > 0u) {
-        deps[0] = step_index - 1u;
-        *ndeps = 1u;
-    } else {
-        *ndeps = 0u;
-    }
-    return LITENPU_OK;
-}
-
 static int lp_pv_validate_waits_raw(
-    const uint8_t *steps_raw,
-    uint32_t       step_count,
-    const uint8_t *waits_raw,
-    uint32_t       waits_count)
+    const uint8_t  *steps_raw,
+    uint32_t        step_count,
+    const uint8_t  *waits_raw,
+    uint32_t        waits_count,
+    uint32_t        steps_off,
+    lp_load_diag_t *diag)
 {
     uint32_t idx;
     for (idx = 0u; idx < step_count; ++idx) {
         lp_step_t step;
         uint32_t  w;
-        lp_pv_unpack_step(steps_raw + (size_t)idx * LP_STEP_BYTES, &step);
+        uint32_t  pos = steps_off + idx * LP_STEP_BYTES;
+        lp_ldi_unpack_step(steps_raw + (size_t)idx * LP_STEP_BYTES, &step);
         if ((step.flags & LP_STEP_FLAGS_RESERVED_MASK) != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               idx, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_FLAGS,
+                               (uint64_t)LP_STEP_FLAGS_MASK, step.flags);
         }
         if (step.waits_count > (uint32_t)LP_MAX_WAITS_PER_STEP) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               idx, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_WAITS_COUNT,
+                               (uint64_t)LP_MAX_WAITS_PER_STEP, step.waits_count);
         }
         if ((uint64_t)step.waits_offset + (uint64_t)step.waits_count >
             (uint64_t)waits_count) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               idx, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_WAITS_OFFSET,
+                               waits_count,
+                               (uint64_t)step.waits_offset + step.waits_count);
         }
         for (w = 0u; w < step.waits_count; ++w) {
-            uint32_t target = lp_pv_rd32(waits_raw +
+            uint32_t target = lp_ldi_rd32(waits_raw +
                                          (size_t)(step.waits_offset + w) * 4u);
             if (target >= step_count || target >= idx) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                                   idx, LP_LOAD_INDEX_NONE,
+                                   steps_off +
+                                       (uint32_t)(step_count * LP_STEP_BYTES) +
+                                       (step.waits_offset + w) * 4u,
+                                   idx, target);
             }
         }
     }
@@ -1229,14 +953,16 @@ static int lp_pv_validate_waits_raw(
 }
 
 static int lp_pv_validate_access_conflicts_raw(
-    const uint8_t *steps_raw,
-    uint32_t       step_count,
-    const uint8_t *waits_raw,
-    uint32_t       waits_count,
-    const uint8_t *access_raw,
-    uint32_t       access_count,
-    const uint8_t *buffers_raw,
-    uint32_t       buffer_count)
+    const uint8_t  *steps_raw,
+    uint32_t        step_count,
+    const uint8_t  *waits_raw,
+    uint32_t        waits_count,
+    const uint8_t  *access_raw,
+    uint32_t        access_count,
+    const uint8_t  *buffers_raw,
+    uint32_t        buffer_count,
+    uint32_t        steps_off,
+    lp_load_diag_t *diag)
 {
     uint32_t bits[LP_PV_CLOSURE_WORDS];
     uint32_t words = (step_count + 31u) / 32u;
@@ -1248,36 +974,38 @@ static int lp_pv_validate_access_conflicts_raw(
         uint32_t  ndeps = 0u;
         uint32_t  k;
         int       rc;
-        lp_pv_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES, &sj);
-        lp_pv_bits_clear(bits, words);
-        rc = lp_pv_raw_effective_deps(&sj, j, waits_raw, waits_count, deps, &ndeps);
+        lp_ldi_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES, &sj);
+        lp_ldi_bits_clear(bits, words);
+        rc = lp_ldi_step_effective_deps_raw(&sj, j, waits_raw, waits_count, deps, &ndeps);
         if (rc != LITENPU_OK) {
-            return rc;
+            return lp_ldi_fail(diag, rc, LP_SECTION_ID_STEPS, j,
+                               LP_LOAD_INDEX_NONE, steps_off, 0u, 0u);
         }
         for (k = 0u; k < ndeps; ++k) {
             if (deps[k] < j) {
-                lp_pv_bits_set(bits, deps[k]);
+                lp_ldi_bits_set(bits, deps[k]);
             }
         }
         if (j > 0u) {
             k = j;
             while (k > 0u) {
                 uint32_t idx = k - 1u;
-                if (lp_pv_bits_test(bits, idx) != 0) {
+                if (lp_ldi_bits_test(bits, idx) != 0) {
                     lp_step_t sk;
                     uint32_t  dk_deps[LP_MAX_WAITS_PER_STEP];
                     uint32_t  dk_n = 0u;
-                    lp_pv_unpack_step(steps_raw + (size_t)idx * LP_STEP_BYTES, &sk);
-                    rc = lp_pv_raw_effective_deps(&sk, idx, waits_raw, waits_count,
-                                                  dk_deps, &dk_n);
+                    lp_ldi_unpack_step(steps_raw + (size_t)idx * LP_STEP_BYTES, &sk);
+                    rc = lp_ldi_step_effective_deps_raw(&sk, idx, waits_raw, waits_count,
+                                                        dk_deps, &dk_n);
                     if (rc != LITENPU_OK) {
-                        return rc;
+                        return lp_ldi_fail(diag, rc, LP_SECTION_ID_STEPS, idx,
+                                           LP_LOAD_INDEX_NONE, steps_off, 0u, 0u);
                     }
                     {
                         uint32_t d;
                         for (d = 0u; d < dk_n; ++d) {
                             if (dk_deps[d] < idx) {
-                                lp_pv_bits_set(bits, dk_deps[d]);
+                                lp_ldi_bits_set(bits, dk_deps[d]);
                             }
                         }
                     }
@@ -1289,26 +1017,32 @@ static int lp_pv_validate_access_conflicts_raw(
             lp_step_t si;
             uint32_t  ai;
             uint32_t  aj;
-            if (lp_pv_bits_test(bits, k) != 0) {
+            if (lp_ldi_bits_test(bits, k) != 0) {
                 continue;
             }
-            lp_pv_unpack_step(steps_raw + (size_t)k * LP_STEP_BYTES, &si);
+            lp_ldi_unpack_step(steps_raw + (size_t)k * LP_STEP_BYTES, &si);
             for (ai = 0u; ai < si.access_count; ++ai) {
                 lp_access_t a;
                 if ((uint64_t)si.access_offset + ai >= (uint64_t)access_count) {
-                    return LITENPU_ERR_BAD_PLAN;
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                                       j, LP_LOAD_INDEX_NONE, steps_off, 0u, 0u);
                 }
-                lp_pv_unpack_access(access_raw +
+                lp_ldi_unpack_access(access_raw +
                     (size_t)(si.access_offset + ai) * LP_ACCESS_BYTES, &a);
                 for (aj = 0u; aj < sj.access_count; ++aj) {
                     lp_access_t b;
                     if ((uint64_t)sj.access_offset + aj >= (uint64_t)access_count) {
-                        return LITENPU_ERR_BAD_PLAN;
+                        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                           LP_SECTION_ID_STEPS, j,
+                                           LP_LOAD_INDEX_NONE, steps_off, 0u, 0u);
                     }
-                    lp_pv_unpack_access(access_raw +
+                    lp_ldi_unpack_access(access_raw +
                         (size_t)(sj.access_offset + aj) * LP_ACCESS_BYTES, &b);
-                    if (lp_pv_access_conflict(&a, &b, NULL, NULL) != 0) {
-                        return LITENPU_ERR_BAD_PLAN;
+                    if (lp_ldi_access_conflict(&a, &b, NULL, NULL) != 0) {
+                        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                           LP_SECTION_ID_STEPS, j,
+                                           LP_LOAD_INDEX_NONE,
+                                           steps_off + j * LP_STEP_BYTES, k, j);
                     }
                 }
             }
@@ -1321,13 +1055,16 @@ static int lp_pv_validate_access_conflicts_raw(
 
 static int lp_pv_validate_tile_loop_raw(
     const lp_step_t *step,
+    uint32_t         step_index,
     const uint8_t   *stage_raw,
     uint32_t         total_stages,
     const uint8_t   *access_raw,
     uint32_t         total_access,
     const uint8_t   *buffers_raw,
     uint32_t         buffer_count,
-    int              have_buffers)
+    int              have_buffers,
+    uint32_t         steps_off,
+    lp_load_diag_t  *diag)
 {
     uint32_t tile_count = step->tile_loop.tile_count;
     uint32_t pipe_depth = (uint32_t)step->tile_loop.pipe_depth;
@@ -1338,21 +1075,34 @@ static int lp_pv_validate_tile_loop_raw(
     int      has_tile_lag0 = 0;
     uint32_t written[(LP_MAX_BUFFERS + 31u) / 32u];
     uint32_t i;
+    uint32_t step_field = steps_off + step_index * LP_STEP_BYTES +
+                          LP_STEP_OFFSET_TILE_LOOP;
 
     if (tile_count == 0u && pipe_depth == 0u && nstages == 0u) {
         return LITENPU_OK;
     }
     if (step->kind != (uint8_t)LP_STEP_COMPUTE_HW) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                           step_index, LP_LOAD_INDEX_NONE, step_field,
+                           (uint64_t)LP_STEP_COMPUTE_HW, step->kind);
     }
     if (step->tile_loop.reserved0 != 0u || step->tile_loop.reserved1 != 0u) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                           step_index, LP_LOAD_INDEX_NONE,
+                           step_field + LP_TILE_LOOP_OFFSET_RESERVED0, 0u,
+                           (uint64_t)step->tile_loop.reserved0);
     }
     if (tile_count < 1u) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                           step_index, LP_LOAD_INDEX_NONE,
+                           step_field + LP_TILE_LOOP_OFFSET_TILE_COUNT, 1u,
+                           tile_count);
     }
     if (pipe_depth > (uint32_t)LP_MAX_PIPE_DEPTH) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                           step_index, LP_LOAD_INDEX_NONE,
+                           step_field + LP_TILE_LOOP_OFFSET_PIPE_DEPTH,
+                           (uint64_t)LP_MAX_PIPE_DEPTH, pipe_depth);
     }
     /*
      * An active COMPUTE_HW tile_loop requires at least one stage and a TILE
@@ -1360,13 +1110,22 @@ static int lp_pv_validate_tile_loop_raw(
      * remain future/simulator-only schema constructs.
      */
     if (nstages == 0u) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                           step_index, LP_LOAD_INDEX_NONE,
+                           step_field + LP_TILE_LOOP_OFFSET_STAGE_COUNT, 1u, 0u);
     }
     if (nstages > (uint32_t)LP_MAX_TILE_STAGES) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                           step_index, LP_LOAD_INDEX_NONE,
+                           step_field + LP_TILE_LOOP_OFFSET_STAGE_COUNT,
+                           (uint64_t)LP_MAX_TILE_STAGES, nstages);
     }
     if ((uint64_t)stage_offset + (uint64_t)nstages > (uint64_t)total_stages) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                           step_index, LP_LOAD_INDEX_NONE,
+                           step_field + LP_TILE_LOOP_OFFSET_STAGE_OFFSET,
+                           (uint64_t)total_stages,
+                           (uint64_t)stage_offset + nstages);
     }
     for (i = 0u; i < (uint32_t)((LP_MAX_BUFFERS + 31u) / 32u); ++i) {
         written[i] = 0u;
@@ -1375,22 +1134,33 @@ static int lp_pv_validate_tile_loop_raw(
         lp_tile_stage_t st;
         uint32_t        lag;
         uint32_t        a;
-        lp_pv_unpack_stage(stage_raw + (size_t)(stage_offset + i) * LP_TILE_STAGE_BYTES, &st);
+        lp_ldi_unpack_stage(stage_raw + (size_t)(stage_offset + i) * LP_TILE_STAGE_BYTES, &st);
         lag = (uint32_t)st.lag;
         if (st.engine_id > (uint8_t)LP_ENGINE_SYNC) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               step_index, LP_LOAD_INDEX_NONE, step_field,
+                               (uint64_t)LP_ENGINE_SYNC, st.engine_id);
         }
         if (st.reserved0 != 0u || st.reserved1 != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               step_index, LP_LOAD_INDEX_NONE, step_field, 0u,
+                               (uint64_t)(st.reserved0 != 0u ?
+                                              st.reserved0 : st.reserved1));
         }
         if (have_prev != 0 && lag < prev_lag) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               step_index, LP_LOAD_INDEX_NONE, step_field,
+                               prev_lag, lag);
         }
         if (pipe_depth == 0u && lag != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               step_index, LP_LOAD_INDEX_NONE, step_field,
+                               0u, lag);
         }
         if (lag > pipe_depth) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               step_index, LP_LOAD_INDEX_NONE, step_field,
+                               pipe_depth, lag);
         }
         if (st.engine_id == (uint8_t)LP_ENGINE_ID_TILE && lag == 0u) {
             has_tile_lag0 = 1;
@@ -1398,67 +1168,92 @@ static int lp_pv_validate_tile_loop_raw(
         prev_lag = lag;
         have_prev = 1;
         if (st.access_count > (uint32_t)LP_MAX_STAGE_ACCESS) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               step_index, LP_LOAD_INDEX_NONE, step_field,
+                               (uint64_t)LP_MAX_STAGE_ACCESS, st.access_count);
         }
         if ((uint64_t)st.access_offset + (uint64_t)st.access_count >
             (uint64_t)total_access) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               step_index, LP_LOAD_INDEX_NONE, step_field,
+                               (uint64_t)total_access,
+                               (uint64_t)st.access_offset + st.access_count);
         }
         for (a = 0u; a < st.access_count; ++a) {
             lp_access_t acc;
-            lp_pv_unpack_access(access_raw +
+            lp_ldi_unpack_access(access_raw +
                 (size_t)(st.access_offset + a) * LP_ACCESS_BYTES, &acc);
             if (acc.mode > (uint8_t)LP_ACCESS_RW) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                                   step_index, LP_LOAD_INDEX_NONE, step_field,
+                                   (uint64_t)LP_ACCESS_RW, acc.mode);
             }
             if (acc.reserved != 0u) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                                   step_index, LP_LOAD_INDEX_NONE, step_field,
+                                   0u, acc.reserved);
             }
             if ((acc.flags & (uint8_t)LP_ACCESS_FLAGS_RESERVED_MASK) != 0u) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                                   step_index, LP_LOAD_INDEX_NONE, step_field,
+                                   (uint64_t)LP_ACCESS_FLAGS_RESERVED_MASK,
+                                   acc.flags);
             }
             if (have_buffers != 0) {
                 uint64_t end;
                 uint32_t copies;
                 uint32_t copy_index;
                 if ((uint32_t)acc.buffer_slot >= buffer_count) {
-                    return LITENPU_ERR_BAD_PLAN;
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                       LP_SECTION_ID_STEPS, step_index,
+                                       LP_LOAD_INDEX_NONE, step_field,
+                                       (uint64_t)buffer_count, acc.buffer_slot);
                 }
                 copies = (uint32_t)buffers_raw[
                     (size_t)acc.buffer_slot * LP_BUFFER_SLOT_BYTES +
                     LP_BUFFER_SLOT_OFFSET_COPIES];
-                copy_index = ((uint32_t)acc.flags >> LP_ACCESS_FLAG_COPY_INDEX_SHIFT) &
-                             LP_ACCESS_FLAG_COPY_INDEX_MASK;
+                copy_index = lp_ldi_access_copy_index(&acc);
                 if (copies < 1u || copy_index >= copies) {
-                    return LITENPU_ERR_BAD_PLAN;
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                       LP_SECTION_ID_STEPS, step_index,
+                                       LP_LOAD_INDEX_NONE, step_field,
+                                       (uint64_t)copies, copy_index);
                 }
                 end = (uint64_t)acc.byte_offset + (uint64_t)acc.byte_len;
-                if (end > lp_pv_rd64(buffers_raw +
-                                     (size_t)acc.buffer_slot * LP_BUFFER_SLOT_BYTES +
-                                     LP_BUFFER_SLOT_OFFSET_SIZE)) {
-                    return LITENPU_ERR_BAD_PLAN;
+                if (end > lp_ldi_buffer_size(buffers_raw, (uint32_t)acc.buffer_slot)) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                       LP_SECTION_ID_STEPS, step_index,
+                                       LP_LOAD_INDEX_NONE, step_field,
+                                       lp_ldi_buffer_size(buffers_raw,
+                                                          (uint32_t)acc.buffer_slot),
+                                       end);
                 }
             }
             if (acc.mode == (uint8_t)LP_ACCESS_WRITE ||
                 acc.mode == (uint8_t)LP_ACCESS_RW) {
                 if ((uint32_t)acc.buffer_slot < (uint32_t)LP_MAX_BUFFERS) {
-                    lp_pv_bits_set(written, (uint32_t)acc.buffer_slot);
+                    lp_ldi_bits_set(written, (uint32_t)acc.buffer_slot);
                 }
             }
         }
     }
     if (has_tile_lag0 == 0) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                           step_index, LP_LOAD_INDEX_NONE, step_field,
+                           (uint64_t)LP_ENGINE_ID_TILE, (uint64_t)LP_ENGINE_SYNC);
     }
     if (pipe_depth > 0u && have_buffers != 0) {
         uint32_t slot;
         for (slot = 0u; slot < buffer_count && slot < (uint32_t)LP_MAX_BUFFERS; ++slot) {
-            if (lp_pv_bits_test(written, slot) != 0) {
+            if (lp_ldi_bits_test(written, slot) != 0) {
                 const uint8_t *bp = buffers_raw +
                     (size_t)slot * LP_BUFFER_SLOT_BYTES;
                 uint32_t copies = (uint32_t)bp[LP_BUFFER_SLOT_OFFSET_COPIES];
                 if (copies < pipe_depth) {
-                    return LITENPU_ERR_BAD_PLAN;
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                       LP_SECTION_ID_STEPS, step_index,
+                                       LP_LOAD_INDEX_NONE, step_field,
+                                       (uint64_t)pipe_depth, copies);
                 }
             }
         }
@@ -1468,87 +1263,49 @@ static int lp_pv_validate_tile_loop_raw(
         lp_tile_stage_t si;
         uint32_t        lag_i;
         uint32_t        j;
-        lp_pv_unpack_stage(stage_raw + (size_t)(stage_offset + i) * LP_TILE_STAGE_BYTES, &si);
+        lp_ldi_unpack_stage(stage_raw + (size_t)(stage_offset + i) * LP_TILE_STAGE_BYTES, &si);
         lag_i = (uint32_t)si.lag;
         for (j = i + 1u; j < nstages; ++j) {
             lp_tile_stage_t sj;
             uint32_t        lag_j;
             uint32_t        ai;
             uint32_t        aj;
-            lp_pv_unpack_stage(stage_raw + (size_t)(stage_offset + j) * LP_TILE_STAGE_BYTES, &sj);
+            lp_ldi_unpack_stage(stage_raw + (size_t)(stage_offset + j) * LP_TILE_STAGE_BYTES, &sj);
             lag_j = (uint32_t)sj.lag;
             if (lp_pv_stage_windows_overlap(lag_i, lag_j, tile_count) == 0) {
                 continue;
             }
             if (si.engine_id == sj.engine_id) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                                   step_index, LP_LOAD_INDEX_NONE, step_field,
+                                   (uint64_t)si.engine_id, (uint64_t)sj.engine_id);
             }
             for (ai = 0u; ai < si.access_count; ++ai) {
                 lp_access_t a;
                 uint32_t    copy_a;
-                lp_pv_unpack_access(access_raw +
+                lp_ldi_unpack_access(access_raw +
                     (size_t)(si.access_offset + ai) * LP_ACCESS_BYTES, &a);
-                copy_a = ((uint32_t)a.flags >> LP_ACCESS_FLAG_COPY_INDEX_SHIFT) &
-                         LP_ACCESS_FLAG_COPY_INDEX_MASK;
+                copy_a = lp_ldi_access_copy_index(&a);
                 for (aj = 0u; aj < sj.access_count; ++aj) {
                     lp_access_t b;
                     uint32_t    copy_b;
-                    lp_pv_unpack_access(access_raw +
+                    lp_ldi_unpack_access(access_raw +
                         (size_t)(sj.access_offset + aj) * LP_ACCESS_BYTES, &b);
-                    copy_b = ((uint32_t)b.flags >> LP_ACCESS_FLAG_COPY_INDEX_SHIFT) &
-                             LP_ACCESS_FLAG_COPY_INDEX_MASK;
+                    copy_b = lp_ldi_access_copy_index(&b);
                     if (copy_a != copy_b) {
                         continue;
                     }
-                    if (lp_pv_access_conflict(&a, &b, NULL, NULL) != 0) {
-                        return LITENPU_ERR_BAD_PLAN;
+                    if (lp_ldi_access_conflict(&a, &b, NULL, NULL) != 0) {
+                        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                           LP_SECTION_ID_STEPS, step_index,
+                                           LP_LOAD_INDEX_NONE, step_field,
+                                           0u, a.buffer_slot);
                     }
                 }
             }
         }
     }
     return LITENPU_OK;
-}
-
-static int lp_pv_validate_utf8(const uint8_t *s, uint32_t len)
-{
-    uint32_t i = 0u;
-    while (i < len) {
-        uint8_t b = s[i];
-        uint32_t need;
-        uint32_t j;
-        if (b == 0u) {
-            return 0;
-        }
-        if (b < 0x80u) {
-            i += 1u;
-            continue;
-        } else if ((b & 0xE0u) == 0xC0u) {
-            if (b < 0xC2u) {
-                return 0;
-            }
-            need = 1u;
-        } else if ((b & 0xF0u) == 0xE0u) {
-            need = 2u;
-        } else if ((b & 0xF8u) == 0xF0u) {
-            if (b > 0xF4u) {
-                return 0;
-            }
-            need = 3u;
-        } else {
-            return 0;
-        }
-        if (i + need >= len) {
-            return 0;
-        }
-        for (j = 1u; j <= need; ++j) {
-            if ((s[i + j] & 0xC0u) != 0x80u) {
-                return 0;
-            }
-        }
-        i += 1u + need;
-    }
-    return 1;
 }
 
 static int lp_pv_validate_source_op(uint32_t value, uint32_t source_op_count)
@@ -1576,230 +1333,1550 @@ static int lp_pv_validate_name_ref(uint32_t value, uint32_t name_count)
     return LITENPU_OK;
 }
 
-static int lp_pv_validate_relocs_raw(
-    const uint8_t *relocs_raw,
-    uint32_t       reloc_count,
+static int lp_pv_reloc_zone_for_intra(uint32_t intra)
+{
+    if (intra == (uint32_t)LP_HWD_FIELD_IN_BASE_OFFSET) {
+        return 0;
+    }
+    if (intra == (uint32_t)LP_HWD_FIELD_WEIGHT_BASE_OFFSET) {
+        return 1;
+    }
+    if (intra == (uint32_t)LP_HWD_FIELD_EPI_BASE_OFFSET) {
+        return 2;
+    }
+    if (intra == (uint32_t)LP_HWD_FIELD_OUT_BASE_OFFSET) {
+        return 3;
+    }
+    if (intra == (uint32_t)LP_HWD_FIELD_IN2_BASE_OFFSET) {
+        return 4;
+    }
+    if (intra == (uint32_t)LP_HWD_FIELD_IN2_STRIDE_OFFSET) {
+        return 5;
+    }
+    return -1;
+}
+
+static int lp_pv_reloc_covers_zone(
+    const uint8_t *reloc_raw,
+    uint32_t       zone,
+    uint32_t      *desc_out)
+{
+    uint64_t start = (uint64_t)lp_ldi_rd32(
+        reloc_raw + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
+    uint8_t width = reloc_raw[LP_RELOC_OFFSET_WIDTH];
+    uint32_t desc_index = (uint32_t)(start / (uint64_t)LP_HWD_BYTES);
+    uint32_t intra = (uint32_t)(start % (uint64_t)LP_HWD_BYTES);
+
+    if (width == (uint8_t)LP_RELOC_WIDTH_32) {
+        int z = lp_pv_reloc_zone_for_intra(intra);
+        if (z < 0 || (uint32_t)z != zone) {
+            return 0;
+        }
+    } else if (width == (uint8_t)LP_RELOC_WIDTH_64) {
+        if (zone > 1u) {
+            return 0;
+        }
+    } else {
+        return 0;
+    }
+    *desc_out = desc_index;
+    return 1;
+}
+
+static uint32_t lp_pv_reloc_owner_step(
     const uint8_t *steps_raw,
     uint32_t       step_count,
-    uint32_t       buffer_count,
-    const uint8_t *templates_raw,
-    uint32_t       templates_size)
+    uint32_t       start,
+    uint64_t       end)
+{
+    uint32_t j;
+    for (j = 0u; j < step_count; ++j) {
+        lp_step_t s;
+        lp_ldi_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES, &s);
+        if (s.template_size > 0u) {
+            uint64_t lo = (uint64_t)s.template_offset;
+            uint64_t hi = lo + (uint64_t)s.template_size;
+            if (lo <= (uint64_t)start && end <= hi) {
+                return j;
+            }
+        }
+    }
+    return LP_LOAD_INDEX_NONE;
+}
+
+static int lp_pv_validate_relocs_raw(
+    const uint8_t  *relocs_raw,
+    uint32_t        reloc_count,
+    const uint8_t  *steps_raw,
+    uint32_t        step_count,
+    uint32_t        buffer_count,
+    const uint8_t  *templates_raw,
+    uint32_t        templates_size,
+    uint32_t        steps_off,
+    uint32_t        relocs_off,
+    lp_load_diag_t *diag)
 {
     uint32_t i;
     uint32_t j;
     int      any_template = 0;
 
+    (void)steps_off;
     for (i = 0u; i < step_count; ++i) {
         lp_step_t s;
-        lp_pv_unpack_step(steps_raw + (size_t)i * LP_STEP_BYTES, &s);
+        lp_ldi_unpack_step(steps_raw + (size_t)i * LP_STEP_BYTES, &s);
         if (s.template_size > 0u) {
             any_template = 1;
             break;
         }
     }
     if (any_template == 0 && reloc_count > 0u) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_RELOCS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, relocs_off,
+                           0u, reloc_count);
     }
     {
-    int32_t  owner_hint = -1;
-    uint64_t hint_lo = 0ULL;
-    uint64_t hint_hi = 0ULL;
-    for (i = 0u; i < reloc_count; ++i) {
-        const uint8_t *p = relocs_raw + (size_t)i * LP_RELOC_BYTES;
-        lp_reloc_t     rel;
-        uint32_t       start;
-        uint32_t       slot;
-        uint8_t        width;
-        uint8_t        kind;
-        uint16_t       flags;
-        uint32_t       nbytes;
-        uint64_t       end;
-        int            owned = 0;
-        int            trc;
-        if (p[LP_RELOC_OFFSET_BO_BYTE_OFFSET - 2u] != 0u ||
-            p[LP_RELOC_OFFSET_BO_BYTE_OFFSET - 1u] != 0u) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        start = lp_pv_rd32(p + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
-        slot  = (uint32_t)lp_pv_rd16(p + LP_RELOC_OFFSET_BO_SLOT);
-        width = p[LP_RELOC_OFFSET_WIDTH];
-        kind  = p[LP_RELOC_OFFSET_KIND];
-        flags = lp_pv_rd16(p + LP_RELOC_OFFSET_FLAGS);
-        if (width != (uint8_t)LP_RELOC_WIDTH_32 &&
-            width != (uint8_t)LP_RELOC_WIDTH_64) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        if (kind != (uint8_t)LP_RELOC_KIND_ABS_BASE &&
-            kind != (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        if (flags != 0u) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        if (slot >= buffer_count) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        nbytes = (uint32_t)width / 8u;
-        end = (uint64_t)start + (uint64_t)nbytes;
-        if (end > (uint64_t)templates_size) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        rel.template_byte_offset = start;
-        rel.bo_slot = (uint16_t)slot;
-        rel.bo_byte_offset = lp_pv_rd32(p + LP_RELOC_OFFSET_BO_BYTE_OFFSET);
-        rel.width = width;
-        rel.kind = kind;
-        rel.flags = flags;
-        if (owner_hint >= 0 && hint_hi > hint_lo &&
-            hint_lo <= (uint64_t)start && end <= hint_hi) {
-            owned = 1;
-        }
-        if (owned == 0) {
-            for (j = 0u; j < step_count; ++j) {
-                lp_step_t s;
-                lp_pv_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES, &s);
-                if (s.template_size > 0u) {
-                    uint64_t lo = (uint64_t)s.template_offset;
-                    uint64_t hi = lo + (uint64_t)s.template_size;
-                    if (lo <= (uint64_t)start && end <= hi) {
-                        owned = 1;
-                        owner_hint = (int32_t)j;
-                        hint_lo = lo;
-                        hint_hi = hi;
-                        break;
+        int32_t  owner_hint = -1;
+        uint32_t owner_hint_step = LP_LOAD_INDEX_NONE;
+        uint64_t hint_lo = 0ULL;
+        uint64_t hint_hi = 0ULL;
+        for (i = 0u; i < reloc_count; ++i) {
+            const uint8_t *p = relocs_raw + (size_t)i * LP_RELOC_BYTES;
+            uint32_t       pos = relocs_off + i * LP_RELOC_BYTES;
+            uint32_t       start;
+            uint32_t       slot;
+            uint8_t        width;
+            uint8_t        kind;
+            uint16_t       flags;
+            uint32_t       nbytes;
+            uint64_t       end;
+            int            owned = 0;
+            uint32_t       owner_step = LP_LOAD_INDEX_NONE;
+            uint32_t       tile_index;
+            uint64_t       desc_start;
+            uint32_t       intra;
+            uint32_t       w15;
+            uint32_t       opcode;
+
+            if (p[LP_RELOC_OFFSET_BO_BYTE_OFFSET - 2u] != 0u ||
+                p[LP_RELOC_OFFSET_BO_BYTE_OFFSET - 1u] != 0u) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   pos + LP_RELOC_OFFSET_BO_SLOT, 0u, 1u);
+            }
+            width = p[LP_RELOC_OFFSET_WIDTH];
+            kind  = p[LP_RELOC_OFFSET_KIND];
+            if (width != (uint8_t)LP_RELOC_WIDTH_32 &&
+                width != (uint8_t)LP_RELOC_WIDTH_64) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   pos + LP_RELOC_OFFSET_WIDTH,
+                                   (uint64_t)LP_RELOC_WIDTH_32, width);
+            }
+            if (kind != (uint8_t)LP_RELOC_KIND_ABS_BASE &&
+                kind != (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   pos + LP_RELOC_OFFSET_KIND,
+                                   (uint64_t)LP_RELOC_KIND_ABS_BASE, kind);
+            }
+            flags = lp_ldi_rd16(p + LP_RELOC_OFFSET_FLAGS);
+            if (flags != 0u) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   pos + LP_RELOC_OFFSET_FLAGS, 0u, flags);
+            }
+            start = lp_ldi_rd32(p + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
+            slot  = (uint32_t)lp_ldi_rd16(p + LP_RELOC_OFFSET_BO_SLOT);
+            if (slot >= buffer_count) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   pos + LP_RELOC_OFFSET_BO_SLOT,
+                                   (uint64_t)buffer_count, slot);
+            }
+            nbytes = (uint32_t)width / 8u;
+            end = (uint64_t)start + (uint64_t)nbytes;
+            if (end > (uint64_t)templates_size) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                                   start / (uint32_t)LP_HWD_BYTES,
+                                   pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
+                                   templates_size, end);
+            }
+            if (owner_hint >= 0 && hint_hi > hint_lo &&
+                hint_lo <= (uint64_t)start && end <= hint_hi) {
+                owned = 1;
+                owner_step = owner_hint_step;
+            }
+            if (owned == 0) {
+                for (j = 0u; j < step_count; ++j) {
+                    lp_step_t s;
+                    lp_ldi_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES, &s);
+                    if (s.template_size > 0u) {
+                        uint64_t lo = (uint64_t)s.template_offset;
+                        uint64_t hi = lo + (uint64_t)s.template_size;
+                        if (lo <= (uint64_t)start && end <= hi) {
+                            owned = 1;
+                            owner_hint = (int32_t)j;
+                            owner_hint_step = j;
+                            owner_step = j;
+                            hint_lo = lo;
+                            hint_hi = hi;
+                            break;
+                        }
                     }
                 }
             }
-        }
-        if (owned == 0) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        if (templates_raw == NULL) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        trc = lp_pv_reloc_validate_template_target(&rel, templates_raw, templates_size);
-        if (trc != LITENPU_OK) {
-            return trc;
-        }
-    }
-    /*
-     * Duplicate/overlap validation in O(reloc_count): valid relocation targets
-     * are one of six 4-byte descriptor field zones; width64 OP_SET_BASE spans
-     * the first two zones (in_base+weight_base). Check one zone at a time with
-     * a single 512-byte template bitset so the freestanding stack footprint
-     * stays bounded (previously 6 x 128 uint32_t = 3,072 bytes).
-     */
-    {
-        uint32_t template_count = templates_size / (uint32_t)LP_HWD_BYTES;
-        uint32_t zone_words = (template_count + 31u) / 32u;
-        uint32_t zone_bits[(LP_MAX_TEMPLATES + 31u) / 32u];
-        uint32_t z;
-        if (template_count > (uint32_t)LP_MAX_TEMPLATES) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        for (z = 0u; z < 6u; ++z) {
-            uint32_t w;
-            for (w = 0u; w < zone_words; ++w) {
-                zone_bits[w] = 0u;
+            if (owned == 0) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                                   start / (uint32_t)LP_HWD_BYTES,
+                                   pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
+                                   0u, start);
             }
-            for (i = 0u; i < reloc_count; ++i) {
-                const uint8_t *pi = relocs_raw + (size_t)i * LP_RELOC_BYTES;
-                uint32_t start = lp_pv_rd32(pi + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
-                uint8_t  width = pi[LP_RELOC_OFFSET_WIDTH];
-                uint32_t desc_index = start / (uint32_t)LP_HWD_BYTES;
-                uint32_t intra = start % (uint32_t)LP_HWD_BYTES;
-                uint32_t mask;
-                uint32_t bit;
-                if (desc_index >= template_count) {
-                    return LITENPU_ERR_BAD_PACKAGE;
+            if (templates_raw == NULL) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, owner_step,
+                                   start / (uint32_t)LP_HWD_BYTES,
+                                   pos, 0u, 0u);
+            }
+            tile_index = start / (uint32_t)LP_HWD_BYTES;
+            desc_start = (uint64_t)tile_index * (uint64_t)LP_HWD_BYTES;
+            if (end > desc_start + (uint64_t)LP_HWD_BYTES) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, owner_step,
+                                   tile_index,
+                                   pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
+                                   desc_start + LP_HWD_BYTES, end);
+            }
+            intra = (uint32_t)((uint64_t)start - desc_start);
+            w15 = lp_hwd_load_le32(templates_raw + (size_t)desc_start +
+                                   LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+            opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
+            if (width == (uint8_t)LP_RELOC_WIDTH_32) {
+                int allowed = (intra == LP_HWD_FIELD_IN_BASE_OFFSET ||
+                               intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET ||
+                               intra == LP_HWD_FIELD_EPI_BASE_OFFSET ||
+                               intra == LP_HWD_FIELD_OUT_BASE_OFFSET ||
+                               intra == LP_HWD_FIELD_IN2_BASE_OFFSET ||
+                               intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET);
+                if ((intra % 4u) != 0u || allowed == 0) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                       LP_SECTION_ID_RELOCS, owner_step,
+                                       tile_index,
+                                       pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
+                                       0u, intra);
                 }
-                if (width == (uint8_t)LP_RELOC_WIDTH_32) {
-                    uint32_t zone;
-                    if (intra == LP_HWD_FIELD_IN_BASE_OFFSET) {
-                        zone = 0u;
-                    } else if (intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET) {
-                        zone = 1u;
-                    } else if (intra == LP_HWD_FIELD_EPI_BASE_OFFSET) {
-                        zone = 2u;
-                    } else if (intra == LP_HWD_FIELD_OUT_BASE_OFFSET) {
-                        zone = 3u;
-                    } else if (intra == LP_HWD_FIELD_IN2_BASE_OFFSET) {
-                        zone = 4u;
-                    } else if (intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET) {
-                        zone = 5u;
+                if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_TILE) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                       LP_SECTION_ID_RELOCS, owner_step,
+                                       tile_index,
+                                       pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
+                                       (uint64_t)LP_HWD_DESC_OPCODE_TILE,
+                                       opcode);
+                }
+            } else {
+                uint32_t space_id;
+                if (intra != (uint32_t)LP_HWD_FIELD_IN_BASE_OFFSET) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                       LP_SECTION_ID_RELOCS, owner_step,
+                                       tile_index,
+                                       pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
+                                       (uint64_t)LP_HWD_FIELD_IN_BASE_OFFSET,
+                                       intra);
+                }
+                if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                       LP_SECTION_ID_RELOCS, owner_step,
+                                       tile_index,
+                                       pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
+                                       (uint64_t)LP_HWD_DESC_OPCODE_OP_SET_BASE,
+                                       opcode);
+                }
+                space_id = lp_hwd_get_addr_space_cfg_op_space_id(w15);
+                if (space_id > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                       LP_SECTION_ID_RELOCS, owner_step,
+                                       tile_index,
+                                       pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
+                                       (uint64_t)LP_HWD_MAX_SET_BASE_SPACE_ID,
+                                       space_id);
+                }
+            }
+        }
+        /*
+         * Duplicate/overlap validation preserves the legacy diagnostic pair
+         * ordering (earliest earlier reloc i, then earliest later reloc j).
+         * Valid packages run O(6 * reloc_count) zone scans with one bounded
+         * template bitset; a match then localizes the earliest overlapping
+         * later reloc with one extra O(reloc_count) scan per zone.
+         */
+        {
+            uint32_t template_count = templates_size / (uint32_t)LP_HWD_BYTES;
+            uint32_t zone_words = (template_count + 31u) / 32u;
+            uint32_t zone_bits[(LP_MAX_TEMPLATES + 31u) / 32u];
+            uint32_t z;
+            uint32_t best_h = LP_LOAD_INDEX_NONE;
+            uint32_t best_j = LP_LOAD_INDEX_NONE;
+            if (template_count > (uint32_t)LP_MAX_TEMPLATES) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE, relocs_off,
+                                   (uint64_t)LP_MAX_TEMPLATES, template_count);
+            }
+            for (z = 0u; z < 6u; ++z) {
+                uint32_t idx;
+                uint32_t cand_h = LP_LOAD_INDEX_NONE;
+                uint32_t desc_h = 0u;
+                uint32_t w;
+                for (w = 0u; w < zone_words; ++w) {
+                    zone_bits[w] = 0u;
+                }
+                for (idx = reloc_count; idx > 0u; --idx) {
+                    uint32_t desc_index = 0u;
+                    if (lp_pv_reloc_covers_zone(
+                            relocs_raw + (size_t)(idx - 1u) * LP_RELOC_BYTES,
+                            z, &desc_index) == 0) {
+                        continue;
+                    }
+                    if (desc_index >= template_count) {
+                        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                           LP_SECTION_ID_RELOCS,
+                                           LP_LOAD_INDEX_NONE, desc_index,
+                                           relocs_off +
+                                               (idx - 1u) * LP_RELOC_BYTES,
+                                           (uint64_t)template_count,
+                                           desc_index);
+                    }
+                    if (lp_ldi_bits_test(zone_bits, desc_index) != 0) {
+                        cand_h = idx - 1u;
+                        desc_h = desc_index;
                     } else {
-                        return LITENPU_ERR_BAD_PACKAGE;
+                        lp_ldi_bits_set(zone_bits, desc_index);
                     }
-                    mask = (uint32_t)1u << zone;
-                } else {
-                    mask = 0x3u; /* in_base [4,8) + weight_base [8,12) */
                 }
-                if ((mask & ((uint32_t)1u << z)) == 0u) {
-                    continue;
+                if (cand_h != LP_LOAD_INDEX_NONE) {
+                    uint32_t cand_j = LP_LOAD_INDEX_NONE;
+                    for (j = cand_h + 1u; j < reloc_count; ++j) {
+                        uint32_t desc_j = 0u;
+                        if (lp_pv_reloc_covers_zone(
+                                relocs_raw + (size_t)j * LP_RELOC_BYTES,
+                                z, &desc_j) != 0 &&
+                            desc_j == desc_h) {
+                            cand_j = j;
+                            break;
+                        }
+                    }
+                    if (cand_j != LP_LOAD_INDEX_NONE &&
+                        (best_h == LP_LOAD_INDEX_NONE ||
+                         cand_h < best_h ||
+                         (cand_h == best_h && cand_j < best_j))) {
+                        best_h = cand_h;
+                        best_j = cand_j;
+                    }
                 }
-                w = desc_index >> 5;
-                bit = (uint32_t)1u << (desc_index & 31u);
-                if ((zone_bits[w] & bit) != 0u) {
-                    return LITENPU_ERR_BAD_PACKAGE;
-                }
-                zone_bits[w] |= bit;
+            }
+            if (best_h != LP_LOAD_INDEX_NONE) {
+                const uint8_t *ph = relocs_raw +
+                                    (size_t)best_h * LP_RELOC_BYTES;
+                const uint8_t *pj = relocs_raw +
+                                    (size_t)best_j * LP_RELOC_BYTES;
+                uint32_t start_h = lp_ldi_rd32(
+                    ph + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
+                uint8_t width_h = ph[LP_RELOC_OFFSET_WIDTH];
+                uint64_t end_h = (uint64_t)start_h +
+                                 (uint64_t)((uint32_t)width_h / 8u);
+                uint32_t start_j = lp_ldi_rd32(
+                    pj + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
+                uint32_t owner = lp_pv_reloc_owner_step(steps_raw, step_count,
+                                                       start_h, end_h);
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, owner,
+                                   start_h / (uint32_t)LP_HWD_BYTES,
+                                   relocs_off + best_j * LP_RELOC_BYTES,
+                                   end_h, start_j);
             }
         }
-    }
     }
     return LITENPU_OK;
 }
 
-static const uint8_t *lp_pv_section_payload(
-    const uint8_t          *pkg,
-    const lp_pv_section_t  *sections,
-    uint32_t                section_count,
-    uint16_t                section_id,
-    uint32_t               *size_out)
+static uint32_t lp_pv_owner_step_for_template(
+    const uint8_t *steps_raw,
+    uint32_t       step_count,
+    uint32_t       template_off)
 {
     uint32_t i;
-    for (i = 0u; i < section_count; ++i) {
-        if (sections[i].section_id == section_id) {
-            if (size_out != NULL) {
-                *size_out = sections[i].size;
-            }
-            return pkg + sections[i].offset;
+    if (steps_raw == NULL) {
+        return LP_LOAD_INDEX_NONE;
+    }
+    for (i = 0u; i < step_count; ++i) {
+        lp_step_t step;
+        uint64_t  lo;
+        uint64_t  hi;
+        lp_ldi_unpack_step(steps_raw + (size_t)i * LP_STEP_BYTES, &step);
+        if (step.template_size == 0u) {
+            continue;
+        }
+        lo = (uint64_t)step.template_offset;
+        hi = lo + (uint64_t)step.template_size;
+        if (lo <= (uint64_t)template_off &&
+            (uint64_t)template_off + (uint64_t)LP_HWD_BYTES <= hi) {
+            return i;
         }
     }
-    if (size_out != NULL) {
-        *size_out = 0u;
+    return LP_LOAD_INDEX_NONE;
+}
+
+/*
+ * Load-time view hardening moved from the loader's former second validation pass.
+ * Runs only after the base/quant/step/reloc/template/descriptor/geometry/feature
+ * gates succeed, preserving the previous validator-then-loader rejection order
+ * and exact diagnostic fields for non-duplicate buffer accounting and tensor
+ * dimensions/tails/strides checks (base duplicate checks stayed in the single
+ * validator pass and were removed from the loader).
+ */
+
+static int lp_pv_validate_tensor_view_hardening(
+    const lp_tensor_desc_t *t,
+    uint32_t                tp_off,
+    lp_load_diag_t         *diag)
+{
+    uint32_t bits;
+    uint32_t elem_bytes;
+    int      packed4;
+    uint32_t i;
+    uint32_t ndim = (uint32_t)t->ndim;
+    uint64_t count;
+    uint64_t trailing;
+    uint64_t row_logical;
+    int      rc;
+
+    rc = lp_ldi_dtype_info(t->dtype, &bits, &elem_bytes, &packed4);
+    (void)bits;
+    if (rc != LITENPU_OK) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           tp_off + LP_TENSOR_DESC_OFFSET_DTYPE,
+                           (uint64_t)LP_LD_DTYPE_INT8, t->dtype);
     }
-    return NULL;
+    for (i = ndim; i < (uint32_t)LP_MAX_DIMS; ++i) {
+        if (t->dims[i] != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_DIMS + i * 4u,
+                               0u, t->dims[i]);
+        }
+        if (t->elem_strides[i] != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_ELEM_STRIDES +
+                                   i * 4u,
+                               0u, t->elem_strides[i]);
+        }
+        if (t->byte_strides[i] != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_BYTE_STRIDES +
+                                   i * 4u,
+                               0u, t->byte_strides[i]);
+        }
+    }
+    count = 1ULL;
+    for (i = 0u; i < ndim; ++i) {
+        if (t->dims[i] != 0u &&
+            count > (UINT64_MAX / (uint64_t)t->dims[i])) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_DIMS + i * 4u,
+                               UINT64_MAX, count);
+        }
+        count *= (uint64_t)t->dims[i];
+    }
+    if (ndim >= 1u && t->valid_m != 0u && t->valid_m > t->dims[0]) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           tp_off + LP_TENSOR_DESC_OFFSET_VALID_M,
+                           (uint64_t)t->dims[0], (uint64_t)t->valid_m);
+    }
+    if (ndim >= 2u) {
+        if (t->valid_n != 0u) {
+            if (t->valid_n > t->dims[1]) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   tp_off + LP_TENSOR_DESC_OFFSET_VALID_N,
+                                   (uint64_t)t->dims[1],
+                                   (uint64_t)t->valid_n);
+            }
+        } else if (ndim == 2u && t->valid_k != 0u &&
+                   t->valid_k > t->dims[1]) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_VALID_K,
+                               (uint64_t)t->dims[1], (uint64_t)t->valid_k);
+        }
+    } else if (ndim == 1u) {
+        if (t->valid_n != 0u || t->valid_k != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_VALID_N, 0u,
+                               (uint64_t)(t->valid_n != 0u ?
+                                              t->valid_n : t->valid_k));
+        }
+    }
+    if (ndim >= 3u && t->valid_k != 0u && t->valid_k > t->dims[2]) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           tp_off + LP_TENSOR_DESC_OFFSET_VALID_K,
+                           (uint64_t)t->dims[2], (uint64_t)t->valid_k);
+    }
+    trailing = 1ULL;
+    if (ndim >= 2u) {
+        for (i = 1u; i < ndim; ++i) {
+            if (t->dims[i] != 0u &&
+                trailing > (UINT64_MAX / (uint64_t)t->dims[i])) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   tp_off + LP_TENSOR_DESC_OFFSET_DIMS +
+                                       i * 4u,
+                                   UINT64_MAX, trailing);
+            }
+            trailing *= (uint64_t)t->dims[i];
+        }
+    }
+    if (packed4 != 0) {
+        if (trailing > (UINT64_MAX - 1ULL)) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_DIMS,
+                               UINT64_MAX, trailing);
+        }
+        row_logical = (trailing + 1ULL) / 2ULL;
+    } else {
+        if (trailing > (UINT64_MAX / (uint64_t)elem_bytes)) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_DIMS,
+                               UINT64_MAX, trailing);
+        }
+        row_logical = trailing * (uint64_t)elem_bytes;
+    }
+    if (t->layout_kind != (uint8_t)LP_LAYOUT_TILED_BLOCKED && ndim >= 2u) {
+        if (row_logical > 0xFFFFFFFFULL) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_ROW_STRIDE_BYTES,
+                               0xFFFFFFFFULL, row_logical);
+        }
+        if (t->row_stride_bytes != 0u &&
+            (uint64_t)t->row_stride_bytes < row_logical) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_ROW_STRIDE_BYTES,
+                               row_logical, (uint64_t)t->row_stride_bytes);
+        }
+        if (t->row_stride_bytes != 0u && t->byte_strides[0] != 0u &&
+            t->byte_strides[0] != t->row_stride_bytes) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               tp_off + LP_TENSOR_DESC_OFFSET_BYTE_STRIDES,
+                               (uint64_t)t->row_stride_bytes,
+                               (uint64_t)t->byte_strides[0]);
+        }
+    }
+    if (t->layout_kind != (uint8_t)LP_LAYOUT_TILED_BLOCKED && packed4 == 0) {
+        uint64_t dense_elem = 1ULL;
+        for (i = ndim; i > 0u; --i) {
+            uint32_t idx = i - 1u;
+            if (t->elem_strides[idx] != 0u &&
+                (uint64_t)t->elem_strides[idx] != dense_elem) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_TENSORS,
+                                   LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                                   tp_off + LP_TENSOR_DESC_OFFSET_ELEM_STRIDES +
+                                       idx * 4u,
+                                   dense_elem,
+                                   (uint64_t)t->elem_strides[idx]);
+            }
+            dense_elem *= (uint64_t)t->dims[idx];
+        }
+        for (i = 0u; i < ndim; ++i) {
+            if (t->elem_strides[i] != 0u) {
+                uint64_t bs = (uint64_t)t->elem_strides[i] *
+                              (uint64_t)elem_bytes;
+                if (bs > 0xFFFFFFFFULL) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                       LP_SECTION_ID_TENSORS,
+                                       LP_LOAD_INDEX_NONE,
+                                       LP_LOAD_INDEX_NONE,
+                                       tp_off +
+                                           LP_TENSOR_DESC_OFFSET_ELEM_STRIDES +
+                                           i * 4u,
+                                       0xFFFFFFFFULL, bs);
+                }
+                if (t->byte_strides[i] != 0u &&
+                    (uint64_t)t->byte_strides[i] < bs) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                       LP_SECTION_ID_TENSORS,
+                                       LP_LOAD_INDEX_NONE,
+                                       LP_LOAD_INDEX_NONE,
+                                       tp_off +
+                                           LP_TENSOR_DESC_OFFSET_BYTE_STRIDES +
+                                           i * 4u,
+                                       bs, (uint64_t)t->byte_strides[i]);
+                } else if (i > 0u && t->byte_strides[i] != 0u &&
+                           (uint64_t)t->byte_strides[i] != bs) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                       LP_SECTION_ID_TENSORS,
+                                       LP_LOAD_INDEX_NONE,
+                                       LP_LOAD_INDEX_NONE,
+                                       tp_off +
+                                           LP_TENSOR_DESC_OFFSET_BYTE_STRIDES +
+                                           i * 4u,
+                                       bs, (uint64_t)t->byte_strides[i]);
+                }
+            }
+        }
+    }
+    return LITENPU_OK;
 }
 
-static uint64_t lp_pv_buffer_size(
+static int lp_pv_validate_load_hardening(
     const uint8_t *buffers_raw,
-    uint32_t       slot)
+    uint32_t       buffer_count,
+    uint32_t       buffers_off,
+    uint32_t       templates_size,
+    uint32_t       reloc_count,
+    const uint8_t *tensors_raw,
+    uint32_t       tensor_count,
+    uint32_t       tensors_off,
+    lp_load_diag_t *diag)
 {
-    return lp_pv_rd64(buffers_raw +
-                      (size_t)slot * LP_BUFFER_SLOT_BYTES +
-                      LP_BUFFER_SLOT_OFFSET_SIZE);
+    uint32_t i;
+    uint64_t model_bytes = 0ULL;
+    uint64_t workspace_bytes = 0ULL;
+
+    for (i = 0u; i < buffer_count; ++i) {
+        lp_buffer_slot_t b;
+        uint64_t slot_bytes;
+        uint32_t pos = buffers_off + i * LP_BUFFER_SLOT_BYTES;
+        lp_ldi_unpack_buffer(buffers_raw + (size_t)i * LP_BUFFER_SLOT_BYTES,
+                             &b);
+        if (b.size > UINT64_MAX / (uint64_t)b.copies) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_BUFFERS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               pos + LP_BUFFER_SLOT_OFFSET_SIZE,
+                               UINT64_MAX, b.size);
+        }
+        slot_bytes = b.size * (uint64_t)b.copies;
+        if (b.owner_class == (uint8_t)LP_BUF_OWNER_WEIGHTS ||
+            b.owner_class == (uint8_t)LP_BUF_OWNER_CONSTANT) {
+            if (model_bytes > UINT64_MAX - slot_bytes) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_BUFFERS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE, pos,
+                                   UINT64_MAX, model_bytes);
+            }
+            model_bytes += slot_bytes;
+        } else {
+            if (workspace_bytes > UINT64_MAX - slot_bytes) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_BUFFERS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE, pos,
+                                   UINT64_MAX, workspace_bytes);
+            }
+            workspace_bytes += slot_bytes;
+        }
+    }
+    if (model_bytes > UINT64_MAX - (uint64_t)templates_size) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                           LP_SECTION_ID_TEMPLATES, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, 0u,
+                           UINT64_MAX, model_bytes);
+    }
+    model_bytes += (uint64_t)templates_size;
+    if (model_bytes > UINT64_MAX - (uint64_t)reloc_count * (uint64_t)LP_RELOC_BYTES) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                           LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, 0u,
+                           UINT64_MAX, model_bytes);
+    }
+    for (i = 0u; i < tensor_count; ++i) {
+        const uint8_t *tp = tensors_raw + (size_t)i * LP_TENSOR_DESC_BYTES;
+        lp_tensor_desc_t t;
+        int rc;
+        lp_ldi_unpack_tensor(tp, &t);
+        rc = lp_pv_validate_tensor_view_hardening(
+            &t, tensors_off + i * LP_TENSOR_DESC_BYTES, diag);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+    }
+    return LITENPU_OK;
 }
 
-static uint8_t lp_pv_buffer_copies(
-    const uint8_t *buffers_raw,
-    uint32_t       slot)
+
+/*
+ * Load-time LCP2 CONSTANTS/OpRecord/ComputePayload/GemmParams/V6IoRecord
+ * validation moved from runtime decoders and lazy execution paths. Runs in the
+ * single validator pass after all legacy schema/dependency/descriptor/geometry
+ * gates so previous rejection order and diagnostics remain unchanged.
+ */
+
+static int lp_pv_op_type_known(uint8_t op_type)
 {
-    return buffers_raw[(size_t)slot * LP_BUFFER_SLOT_BYTES +
-                       LP_BUFFER_SLOT_OFFSET_COPIES];
+    switch (op_type) {
+    case 0x00u: case 0x01u: case 0x02u: case 0x03u: case 0x04u: case 0x05u:
+    case 0x10u: case 0x11u: case 0x12u: case 0x13u: case 0x14u: case 0x15u:
+    case 0x16u: case 0x17u: case 0x18u: case 0x19u: case 0x1Au: case 0x1Bu:
+    case 0x1Cu: case 0x1Du: case 0x1Eu: case 0x1Fu: case 0x20u: case 0x21u:
+    case 0x22u: case 0x23u: case 0x24u: case 0x25u: case 0x26u: case 0x27u:
+    case 0x28u: case 0x29u:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
-/* Full v6 Package Validation ------------------------------------------------------------------- */
+static int lp_pv_op_dtype_valid(uint8_t dt)
+{
+    return (dt == (uint8_t)LITENPU_DTYPE_INT8 ||
+            dt == (uint8_t)LITENPU_DTYPE_UINT8 ||
+            dt == (uint8_t)LITENPU_DTYPE_INT4 ||
+            dt == (uint8_t)LITENPU_DTYPE_UINT4 ||
+            dt == (uint8_t)LITENPU_DTYPE_INT32) ? 1 : 0;
+}
 
-static int lp_pv_validate_v6_package_ctx(
+static int lp_pv_act_dtype_valid(uint8_t dt)
+{
+    return (dt == (uint8_t)LITENPU_DTYPE_INT8 ||
+            dt == (uint8_t)LITENPU_DTYPE_UINT8) ? 1 : 0;
+}
+
+static int lp_pv_w_dtype_valid(uint8_t dt)
+{
+    return (dt == (uint8_t)LITENPU_DTYPE_INT8 ||
+            dt == (uint8_t)LITENPU_DTYPE_UINT8 ||
+            dt == (uint8_t)LITENPU_DTYPE_INT4 ||
+            dt == (uint8_t)LITENPU_DTYPE_UINT4) ? 1 : 0;
+}
+
+static int lp_pv_constants_fail(
+    lp_load_diag_t *diag,
+    int             code,
+    uint32_t        field_off,
+    uint64_t        expected,
+    uint64_t        actual)
+{
+    return lp_ldi_fail(diag, code, LP_SECTION_ID_CONSTANTS,
+                       LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                       field_off, expected, actual);
+}
+
+static int lp_pv_validate_step_kind_template(
+    const lp_step_t *step,
+    uint32_t         step_index,
+    uint32_t         step_pos,
+    uint32_t         templates_size,
+    lp_load_diag_t  *diag)
+{
+    if (step->kind == (uint8_t)LP_STEP_COMPACT_ROWS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_UNSUPPORTED_OP,
+            LP_SECTION_ID_STEPS, step_index, LP_LOAD_INDEX_NONE,
+            step_pos + LP_STEP_OFFSET_KIND, 0u, step->kind);
+    }
+    if (step->kind == (uint8_t)LP_STEP_COMPUTE_HW) {
+        if (step->template_size == 0u ||
+            (step->template_size % (uint32_t)LP_HWD_BYTES) != 0u ||
+            (step->template_offset % (uint32_t)LP_HWD_BYTES) != 0u ||
+            (uint64_t)step->template_offset + (uint64_t)step->template_size >
+                (uint64_t)templates_size) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                LP_SECTION_ID_STEPS, step_index, LP_LOAD_INDEX_NONE,
+                step_pos + LP_STEP_OFFSET_TEMPLATE_SIZE,
+                (uint64_t)LP_HWD_BYTES, step->template_size);
+        }
+    }
+    return LITENPU_OK;
+}
+
+static int lp_pv_validate_gemm_record(
+    const lp_gemm_params_t *gp,
+    uint32_t                constants_size,
+    uint32_t                params_abs_off,
+    lp_load_diag_t         *diag)
+{
+    uint32_t min_row_stride;
+    uint64_t epi_bytes;
+    uint64_t weight_rows;
+
+    if (gp->version != LP_DEC_GEMM_PARAMS_VERSION) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, version),
+            (uint64_t)LP_DEC_GEMM_PARAMS_VERSION, gp->version);
+    }
+    if (gp->m == 0u || gp->n == 0u || gp->k == 0u ||
+        gp->m_padded == 0u || gp->n_padded == 0u || gp->k_padded == 0u ||
+        gp->m_tiles == 0u || gp->n_tiles == 0u || gp->k_tiles == 0u ||
+        gp->tile_count == 0u ||
+        gp->tile_m == 0u || gp->tile_n == 0u || gp->tile_k == 0u ||
+        gp->simd_k == 0u) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, m),
+            1u, (uint64_t)gp->m);
+    }
+    if ((uint64_t)gp->m_tiles * (uint64_t)gp->tile_m != (uint64_t)gp->m_padded ||
+        (uint64_t)gp->n_tiles * (uint64_t)gp->tile_n != (uint64_t)gp->n_padded ||
+        (uint64_t)gp->k_tiles * (uint64_t)gp->tile_k != (uint64_t)gp->k_padded ||
+        (uint64_t)gp->m_tiles * (uint64_t)gp->n_tiles != (uint64_t)gp->tile_count) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, m_padded),
+            (uint64_t)gp->m_tiles * (uint64_t)gp->tile_m, gp->m_padded);
+    }
+    if (gp->m_padded < gp->m || gp->n_padded < gp->n || gp->k_padded < gp->k) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, m_padded),
+            gp->m, gp->m_padded);
+    }
+    if ((gp->flags & (uint16_t)(~LP_DEC_GEMM_FLAG_ALL_MASK)) != 0u) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, flags),
+            (uint64_t)LP_DEC_GEMM_FLAG_ALL_MASK, gp->flags);
+    }
+    if ((gp->flags & LP_DEC_GEMM_FLAG_PER_CHANNEL) == 0u ||
+        (gp->flags & LP_DEC_GEMM_FLAG_CANONICAL_ROW_MAJOR) == 0u) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, flags),
+            (uint64_t)(LP_DEC_GEMM_FLAG_PER_CHANNEL |
+                       LP_DEC_GEMM_FLAG_CANONICAL_ROW_MAJOR), gp->flags);
+    }
+    if (gp->reserved_u16 != 0u || gp->reserved_u8_0 != 0u ||
+        gp->reserved_u8_1 != 0u || gp->reserved_u8_2 != 0u ||
+        gp->reserved_u8_3 != 0u) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, reserved_u16),
+            0u, (uint64_t)gp->reserved_u16);
+    }
+    if (lp_pv_act_dtype_valid(gp->in_dtype) == 0 ||
+        lp_pv_act_dtype_valid(gp->out_dtype) == 0 ||
+        lp_pv_w_dtype_valid(gp->w_dtype) == 0 ||
+        gp->act_type > (uint8_t)LITENPU_ACT_CLAMP) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, in_dtype),
+            1u, gp->in_dtype);
+    }
+    if (gp->epilogue_record_bytes != LP_DEC_EPILOGUE_RECORD_BYTES) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, epilogue_record_bytes),
+            (uint64_t)LP_DEC_EPILOGUE_RECORD_BYTES, gp->epilogue_record_bytes);
+    }
+    if (gp->epilogue_count < gp->n) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, epilogue_count),
+            gp->n, gp->epilogue_count);
+    }
+    if (gp->w_dtype == (uint8_t)LITENPU_DTYPE_INT4 ||
+        gp->w_dtype == (uint8_t)LITENPU_DTYPE_UINT4) {
+        min_row_stride = (gp->k >> 1) + (gp->k & 1u);
+    } else {
+        min_row_stride = gp->k;
+    }
+    if (gp->weight_row_stride_bytes < min_row_stride) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, weight_row_stride_bytes),
+            min_row_stride, gp->weight_row_stride_bytes);
+    }
+    weight_rows = (uint64_t)gp->n * (uint64_t)gp->weight_row_stride_bytes;
+    if ((uint64_t)gp->weight_bytes < weight_rows) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, weight_bytes),
+            weight_rows, gp->weight_bytes);
+    }
+    if ((uint64_t)gp->weight_offset + (uint64_t)gp->weight_bytes >
+        (uint64_t)constants_size) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, weight_offset),
+            constants_size,
+            (uint64_t)gp->weight_offset + gp->weight_bytes);
+    }
+    epi_bytes = (uint64_t)gp->epilogue_count *
+                (uint64_t)LP_DEC_EPILOGUE_RECORD_BYTES;
+    if ((uint64_t)gp->epilogue_offset + epi_bytes >
+        (uint64_t)constants_size) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, epilogue_offset),
+            constants_size,
+            (uint64_t)gp->epilogue_offset + epi_bytes);
+    }
+    if (gp->weight_scale_count > 0u &&
+        (uint64_t)gp->weight_scale_ref +
+            ((uint64_t)gp->weight_scale_count << 2) >
+            (uint64_t)constants_size) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, weight_scale_ref),
+            constants_size,
+            (uint64_t)gp->weight_scale_ref +
+                ((uint64_t)gp->weight_scale_count << 2));
+    }
+    if (gp->weight_zp_count > 0u &&
+        (uint64_t)gp->weight_zp_ref + (uint64_t)gp->weight_zp_count >
+            (uint64_t)constants_size) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, weight_zp_ref),
+            constants_size,
+            (uint64_t)gp->weight_zp_ref + gp->weight_zp_count);
+    }
+    if (gp->in_scale_ref != 0u &&
+        (uint64_t)gp->in_scale_ref + 4ULL > (uint64_t)constants_size) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, in_scale_ref),
+            constants_size, (uint64_t)gp->in_scale_ref + 4ULL);
+    }
+    if (gp->out_scale_ref != 0u &&
+        (uint64_t)gp->out_scale_ref + 4ULL > (uint64_t)constants_size) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+            params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, out_scale_ref),
+            constants_size, (uint64_t)gp->out_scale_ref + 4ULL);
+    }
+    return LITENPU_OK;
+}
+
+static int lp_pv_io_prepack_invalid(
+    uint32_t        ndim,
+    const uint32_t *shape,
+    uint8_t         dtype,
+    uint8_t         layout,
+    uint32_t        row_stride_bytes,
+    uint32_t        byte_size,
+    uint32_t       *rows_out,
+    uint32_t       *ch_out)
+{
+    uint32_t ch = 0u;
+    uint64_t rows = 1ULL;
+    uint64_t need;
+    uint32_t i;
+
+    if (rows_out != NULL) {
+        *rows_out = 0u;
+    }
+    if (ch_out != NULL) {
+        *ch_out = 0u;
+    }
+    if (dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+        dtype != (uint8_t)LITENPU_DTYPE_UINT8) {
+        return 1;
+    }
+    if ((layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW ||
+         layout == (uint8_t)LITENPU_IO_LAYOUT_NCL) && ndim >= 2u) {
+        ch = shape[1];
+    } else {
+        ch = shape[ndim - 1u];
+    }
+    if (layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW && ndim >= 4u) {
+        rows = (uint64_t)shape[0] * (uint64_t)shape[2] * (uint64_t)shape[3];
+    } else if (layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW && ndim == 3u) {
+        rows = (uint64_t)shape[0] * (uint64_t)shape[2];
+    } else if (layout == (uint8_t)LITENPU_IO_LAYOUT_NCL && ndim >= 3u) {
+        rows = (uint64_t)shape[0] * (uint64_t)shape[2];
+    } else {
+        for (i = 0u; i + 1u < ndim; ++i) {
+            if (shape[i] != 0u && rows > UINT64_MAX / (uint64_t)shape[i]) {
+                return 1;
+            }
+            rows *= (uint64_t)shape[i];
+        }
+    }
+    if (rows == 0ULL || rows > 0xFFFFFFFFULL || ch == 0u) {
+        return 1;
+    }
+    if (row_stride_bytes < ch) {
+        return 1;
+    }
+    if ((uint64_t)rows * (uint64_t)ch != (uint64_t)byte_size) {
+        return 1;
+    }
+    need = rows * (uint64_t)row_stride_bytes;
+    if (need > 0xFFFFFFFFULL) {
+        return 1;
+    }
+    if (rows_out != NULL) {
+        *rows_out = (uint32_t)rows;
+    }
+    if (ch_out != NULL) {
+        *ch_out = ch;
+    }
+    return 0;
+}
+
+static int lp_pv_validate_constants_payload(
+    const uint8_t       *constants_raw,
+    uint32_t             constants_size,
+    uint32_t             constants_off,
+    const lp_plan_header_t *ph,
+    const uint8_t       *steps_raw,
+    uint32_t             step_count,
+    uint32_t             steps_off,
+    const uint8_t       *buffers_raw,
+    uint32_t             buffer_count,
+    uint32_t             templates_size,
+    lp_load_diag_t      *diag)
+{
+    lp_constants_header_t ch;
+    uint32_t roff[6];
+    uint32_t rsize[6];
+    uint32_t i;
+    uint32_t j;
+    uint32_t io_count;
+    uint32_t seen_in = 0u;
+    uint32_t seen_out = 0u;
+
+    if (constants_size == 0u) {
+        if (ph->num_io != 0u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                constants_off, 0u, (uint64_t)ph->num_io);
+        }
+        if (ph->num_inputs != 0u || ph->num_outputs != 0u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                constants_off, 0u,
+                (uint64_t)ph->num_inputs + (uint64_t)ph->num_outputs);
+        }
+        /* Zero-CONSTANTS structural packages still carry steps/templates:
+         * enforce the step-kind/template contract unconditionally. */
+        for (i = 0u; i < step_count; ++i) {
+            lp_step_t step;
+            uint32_t  step_pos = steps_off + i * LP_STEP_BYTES;
+            int       src;
+
+            lp_ldi_unpack_step(steps_raw + (size_t)i * LP_STEP_BYTES, &step);
+            src = lp_pv_validate_step_kind_template(
+                &step, i, step_pos, templates_size, diag);
+            if (src != LITENPU_OK) {
+                return src;
+            }
+        }
+        return LITENPU_OK;
+    }
+    if (constants_raw == NULL ||
+        constants_size < LP_DEC_CONSTANTS_HEADER_BYTES) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off, (uint64_t)LP_DEC_CONSTANTS_HEADER_BYTES,
+            constants_size);
+    }
+    lp_dec_unpack_constants_header(constants_raw, &ch);
+    if (ch.magic != LP_DEC_CONSTANTS_MAGIC) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off + 0u, (uint64_t)LP_DEC_CONSTANTS_MAGIC, ch.magic);
+    }
+    if (ch.version != LP_DEC_CONSTANTS_VERSION) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off + 4u, (uint64_t)LP_DEC_CONSTANTS_VERSION, ch.version);
+    }
+    if (ch.total_size != constants_size ||
+        ch.total_size < LP_DEC_CONSTANTS_HEADER_BYTES ||
+        (ch.total_size & (LP_DEC_CONSTANTS_ALIGNMENT - 1u)) != 0u) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off + 60u, constants_size, ch.total_size);
+    }
+    roff[0]  = ch.weights_offset;    rsize[0] = ch.weights_size;
+    roff[1]  = ch.epilogue_offset;   rsize[1] = ch.epilogue_size;
+    roff[2]  = ch.params_offset;     rsize[2] = ch.params_size;
+    roff[3]  = ch.aux_offset;        rsize[3] = ch.aux_size;
+    roff[4]  = ch.op_records_offset; rsize[4] = ch.op_records_size;
+    roff[5]  = ch.io_records_offset; rsize[5] = ch.io_records_size;
+    for (i = 0u; i < 6u; ++i) {
+        uint32_t foff = constants_off + 12u + i * 8u;
+        if (roff[i] < LP_DEC_CONSTANTS_HEADER_BYTES ||
+            (roff[i] & (LP_DEC_CONSTANTS_ALIGNMENT - 1u)) != 0u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                foff, (uint64_t)LP_DEC_CONSTANTS_HEADER_BYTES, roff[i]);
+        }
+        if ((rsize[i] & (LP_DEC_CONSTANTS_ALIGNMENT - 1u)) != 0u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                foff + 4u, 0u,
+                rsize[i] & (LP_DEC_CONSTANTS_ALIGNMENT - 1u));
+        }
+        if ((uint64_t)roff[i] + (uint64_t)rsize[i] >
+            (uint64_t)ch.total_size) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                foff + 4u, ch.total_size,
+                (uint64_t)roff[i] + (uint64_t)rsize[i]);
+        }
+    }
+    for (i = 0u; i < 6u; ++i) {
+        uint64_t si;
+        uint64_t ei;
+        if (rsize[i] == 0u) {
+            continue;
+        }
+        si = (uint64_t)roff[i];
+        ei = si + (uint64_t)rsize[i];
+        for (j = i + 1u; j < 6u; ++j) {
+            uint64_t sj;
+            uint64_t ej;
+            if (rsize[j] == 0u) {
+                continue;
+            }
+            sj = (uint64_t)roff[j];
+            ej = sj + (uint64_t)rsize[j];
+            if (si < ej && sj < ei) {
+                return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                    constants_off + 12u + i * 8u, ei, sj);
+            }
+        }
+    }
+    if (((uint64_t)ch.record_count << 7) != (uint64_t)ch.op_records_size) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off + 48u, (uint64_t)ch.record_count << 7,
+            ch.op_records_size);
+    }
+    if (ch.record_count != step_count) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off + 8u, step_count, ch.record_count);
+    }
+    if ((ch.io_records_size & 63u) != 0u) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off + 56u, 0u, ch.io_records_size & 63u);
+    }
+    io_count = ch.io_records_size >> 6;
+    if (io_count != ph->num_io) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off + 56u, (uint64_t)ph->num_io << 6,
+            ch.io_records_size);
+    }
+
+    /* OpRecord table + per-step payload contract + GEMM params/GemmParams. */
+    for (i = 0u; i < step_count; ++i) {
+        const uint8_t *rec_raw = constants_raw +
+            (size_t)ch.op_records_offset + (size_t)i * LP_DEC_OP_RECORD_BYTES;
+        uint32_t rec_abs = constants_off + ch.op_records_offset +
+            i * LP_DEC_OP_RECORD_BYTES;
+        lp_op_record_t rec;
+        lp_step_t      step;
+        uint32_t       step_pos = steps_off + i * LP_STEP_BYTES;
+        uint32_t       k;
+
+        for (k = 0u; k < (uint32_t)LP_DEC_OP_RECORD_TAIL_BYTES; ++k) {
+            if (rec_raw[LP_DEC_OP_RECORD_USED_BYTES + k] != 0u) {
+                return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                    rec_abs + LP_DEC_OP_RECORD_USED_BYTES + k, 0u,
+                    rec_raw[LP_DEC_OP_RECORD_USED_BYTES + k]);
+            }
+        }
+        lp_dec_unpack_op_record(rec_raw, &rec);
+        if (rec.magic != LP_DEC_OP_RECORD_MAGIC) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, magic),
+                (uint64_t)LP_DEC_OP_RECORD_MAGIC, rec.magic);
+        }
+        if (rec.version != LP_DEC_OP_RECORD_VERSION) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, version),
+                (uint64_t)LP_DEC_OP_RECORD_VERSION, rec.version);
+        }
+        if (lp_pv_op_type_known(rec.op_type) == 0) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, op_type),
+                0x29u, rec.op_type);
+        }
+        if (lp_pv_op_dtype_valid(rec.in_dtype) == 0) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, in_dtype),
+                (uint64_t)LITENPU_DTYPE_INT8, rec.in_dtype);
+        }
+        if (lp_pv_op_dtype_valid(rec.w_dtype) == 0) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, w_dtype),
+                (uint64_t)LITENPU_DTYPE_INT8, rec.w_dtype);
+        }
+        if (lp_pv_op_dtype_valid((uint8_t)(rec.out_dtype & 0xFFu)) == 0) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, out_dtype),
+                (uint64_t)LITENPU_DTYPE_INT8, rec.out_dtype & 0xFFu);
+        }
+        if ((rec.out_dtype & 0x1800u) != 0u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, out_dtype),
+                0u, rec.out_dtype & 0x1800u);
+        }
+        if (((uint32_t)(rec.out_dtype >> 8) & 0x07u) > 4u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, out_dtype),
+                4u, (uint32_t)(rec.out_dtype >> 8) & 0x07u);
+        }
+        if (rec.reserved_u16 != 0u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, reserved_u16),
+                0u, rec.reserved_u16);
+        }
+        if (rec.reserved_slot != 0u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, reserved_slot),
+                0u, rec.reserved_slot);
+        }
+        if (rec.input_slot > LP_DEC_OP_RECORD_SLOT_MAX) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, input_slot),
+                LP_DEC_OP_RECORD_SLOT_MAX, rec.input_slot);
+        }
+        if (rec.input2_slot != LP_DEC_OP_RECORD_SLOT_NONE &&
+            rec.input2_slot > LP_DEC_OP_RECORD_SLOT_MAX) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, input2_slot),
+                LP_DEC_OP_RECORD_SLOT_MAX, rec.input2_slot);
+        }
+        if (rec.output_slot > LP_DEC_OP_RECORD_SLOT_MAX) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, output_slot),
+                LP_DEC_OP_RECORD_SLOT_MAX, rec.output_slot);
+        }
+        if (rec.weight_slot > LP_DEC_OP_RECORD_SLOT_MAX) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, weight_slot),
+                LP_DEC_OP_RECORD_SLOT_MAX, rec.weight_slot);
+        }
+        if (rec.epilogue_slot > LP_DEC_OP_RECORD_SLOT_MAX) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, epilogue_slot),
+                LP_DEC_OP_RECORD_SLOT_MAX, rec.epilogue_slot);
+        }
+        if ((uint32_t)rec.input_slot >= buffer_count) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, input_slot),
+                buffer_count, rec.input_slot);
+        }
+        if (rec.input2_slot != LP_DEC_OP_RECORD_SLOT_NONE &&
+            (uint32_t)rec.input2_slot >= buffer_count) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, input2_slot),
+                buffer_count, rec.input2_slot);
+        }
+        if ((uint32_t)rec.output_slot >= buffer_count) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, output_slot),
+                buffer_count, rec.output_slot);
+        }
+        if ((uint32_t)rec.weight_slot >= buffer_count) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, weight_slot),
+                buffer_count, rec.weight_slot);
+        }
+        if ((uint32_t)rec.epilogue_slot >= buffer_count) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, epilogue_slot),
+                buffer_count, rec.epilogue_slot);
+        }
+        if ((uint64_t)rec.in_arena_off >
+            lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.input_slot)) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, in_arena_off),
+                lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.input_slot),
+                rec.in_arena_off);
+        }
+        if (rec.input2_slot != LP_DEC_OP_RECORD_SLOT_NONE &&
+            (uint64_t)rec.in2_arena_off >
+                lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.input2_slot)) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, in2_arena_off),
+                lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.input2_slot),
+                rec.in2_arena_off);
+        }
+        if ((uint64_t)rec.out_arena_off >
+            lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.output_slot)) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, out_arena_off),
+                lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.output_slot),
+                rec.out_arena_off);
+        }
+        if ((uint64_t)rec.weight_pkg_off >
+            lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.weight_slot)) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, weight_pkg_off),
+                lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.weight_slot),
+                rec.weight_pkg_off);
+        }
+        if ((uint64_t)rec.epilogue_pkg_off >
+            lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.epilogue_slot)) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                rec_abs + (uint32_t)offsetof(lp_op_record_t, epilogue_pkg_off),
+                lp_ldi_buffer_size(buffers_raw, (uint32_t)rec.epilogue_slot),
+                rec.epilogue_pkg_off);
+        }
+
+        lp_ldi_unpack_step(steps_raw + (size_t)i * LP_STEP_BYTES, &step);
+        {
+            int src = lp_pv_validate_step_kind_template(
+                &step, i, step_pos, templates_size, diag);
+            if (src != LITENPU_OK) {
+                return src;
+            }
+        }
+        if (step.kind == (uint8_t)LP_STEP_COMPUTE_HW &&
+            (rec.layer_flags &
+             (uint16_t)LITENPU_LAYER_FLAG_IM2COL_NEEDED) != 0u) {
+            if ((rec.op_type != (uint8_t)LITENPU_OP_CONV2D &&
+                 rec.op_type != (uint8_t)LITENPU_OP_GEMM) ||
+                (rec.layer_flags &
+                 (uint16_t)LITENPU_LAYER_FLAG_SPATIAL_IM2COL) != 0u) {
+                return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
+                    rec_abs + (uint32_t)offsetof(lp_op_record_t, layer_flags),
+                    (uint64_t)LITENPU_LAYER_FLAG_IM2COL_NEEDED,
+                    rec.layer_flags);
+            }
+        }
+        if (step.payload_kind == (uint8_t)LP_PAYLOAD_NONE) {
+            uint64_t expected_off = (uint64_t)ch.op_records_offset +
+                                    ((uint64_t)i << 7);
+            if (step.payload_size != LP_DEC_OP_RECORD_BYTES ||
+                (uint64_t)step.payload_offset != expected_off) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                    LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                    step_pos + LP_STEP_OFFSET_PAYLOAD_OFFSET,
+                    expected_off, step.payload_offset);
+            }
+        } else if (step.payload_kind == (uint8_t)LP_PAYLOAD_GEMM) {
+            lp_compute_payload_t cp;
+            lp_gemm_params_t     gp;
+            uint32_t             cp_abs = constants_off + step.payload_offset;
+            const uint8_t       *cp_raw = constants_raw + step.payload_offset;
+
+            lp_ldi_unpack_compute_payload(cp_raw, &cp);
+            if (cp.op_kind != (uint16_t)LP_DEC_PAYLOAD_OP_KIND_GEMM) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                    LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                    cp_abs + LP_COMPUTE_PAYLOAD_OFFSET_OP_KIND,
+                    LP_DEC_PAYLOAD_OP_KIND_GEMM, cp.op_kind);
+            }
+            if ((cp.flags & (uint16_t)(~LP_DEC_PAYLOAD_FLAG_ALL_MASK)) != 0u) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                    LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                    cp_abs + LP_COMPUTE_PAYLOAD_OFFSET_FLAGS,
+                    LP_DEC_PAYLOAD_FLAG_ALL_MASK, cp.flags);
+            }
+            if (((uint32_t)(cp.flags >> LP_DEC_PAYLOAD_ACT_TYPE_SHIFT) &
+                 LP_DEC_PAYLOAD_ACT_TYPE_MASK) >
+                (uint32_t)LITENPU_ACT_CLAMP) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                    LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                    cp_abs + LP_COMPUTE_PAYLOAD_OFFSET_FLAGS,
+                    (uint64_t)LITENPU_ACT_CLAMP,
+                    (uint32_t)(cp.flags >> LP_DEC_PAYLOAD_ACT_TYPE_SHIFT) &
+                        LP_DEC_PAYLOAD_ACT_TYPE_MASK);
+            }
+            if (cp.params_size != LP_DEC_GEMM_PARAMS_BYTES) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                    LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                    cp_abs + LP_COMPUTE_PAYLOAD_OFFSET_PARAMS_SIZE,
+                    (uint64_t)LP_DEC_GEMM_PARAMS_BYTES, cp.params_size);
+            }
+            if ((uint64_t)cp.params_offset +
+                    (uint64_t)cp.params_size >
+                (uint64_t)constants_size) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                    LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                    cp_abs + LP_COMPUTE_PAYLOAD_OFFSET_PARAMS_OFFSET,
+                    constants_size,
+                    (uint64_t)cp.params_offset + cp.params_size);
+            }
+            lp_dec_unpack_gemm_params(
+                constants_raw + cp.params_offset, &gp);
+            {
+                int grc = lp_pv_validate_gemm_record(
+                    &gp, constants_size,
+                    constants_off + cp.params_offset, diag);
+                if (grc != LITENPU_OK) {
+                    return grc;
+                }
+            }
+        }
+    }
+
+    /* V6IoRecord validation + plan direction cardinality. */
+    for (i = 0u; i < io_count; ++i) {
+        const uint8_t *raw = constants_raw + (size_t)ch.io_records_offset +
+                             (size_t)i * 64u;
+        uint32_t rec_abs = constants_off + ch.io_records_offset +
+                           i * 64u;
+        uint8_t  direction = raw[0];
+        uint8_t  dtype = raw[1];
+        uint8_t  ndim = raw[3];
+        uint32_t arena_offset = lp_ldi_rd32(raw + 4u);
+        uint32_t byte_size = lp_ldi_rd32(raw + 8u);
+        uint32_t row_stride_bytes = lp_ldi_rd32(raw + 12u);
+        uint32_t scale_bits = lp_ldi_rd32(raw + 16u);
+        uint32_t shape[4];
+        uint32_t name_len = 0u;
+        uint32_t d;
+        uint8_t  layout = raw[60];
+        uint8_t  prepack_kind = raw[61];
+        int      seen_nul = 0;
+        uint64_t count = 1ULL;
+        uint64_t expected_bytes;
+        uint64_t row_elems;
+        uint64_t row_bytes;
+        uint32_t elem_bytes = 1u;
+        int      packed4 = 0;
+
+        if (direction > (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + 0u, LITENPU_IO_DIR_STATE_INOUT, direction);
+        }
+        if (dtype < (uint8_t)LITENPU_DTYPE_INT8 ||
+            dtype > (uint8_t)LITENPU_DTYPE_FP32) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + 1u, LITENPU_DTYPE_FP32, dtype);
+        }
+        if (ndim == 0u || ndim > 4u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + 3u, 4u, ndim);
+        }
+        for (d = 0u; d < 24u; ++d) {
+            uint8_t c = raw[36u + d];
+            if (seen_nul != 0) {
+                if (c != 0u) {
+                    return lp_pv_constants_fail(diag,
+                        LITENPU_ERR_BAD_PACKAGE,
+                        rec_abs + 36u + d, 0u, c);
+                }
+            } else if (c == 0u) {
+                seen_nul = 1;
+                name_len = d;
+            }
+        }
+        if (seen_nul == 0) {
+            name_len = 24u;
+        }
+        if (lp_ldi_validate_utf8(raw + 36u, name_len) == 0) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + 36u, 0u, name_len);
+        }
+        if (layout > (uint8_t)LITENPU_IO_LAYOUT_LOGICAL) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + 60u, LITENPU_IO_LAYOUT_LOGICAL, layout);
+        }
+        if (scale_bits == 0u ||
+            (scale_bits & 0x80000000u) != 0u ||
+            (scale_bits & 0x7F800000u) == 0x7F800000u) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + 16u, 1u, scale_bits);
+        }
+        for (d = 0u; d < 4u; ++d) {
+            shape[d] = lp_ldi_rd32(raw + 20u + d * 4u);
+        }
+        for (d = 0u; d < (uint32_t)ndim; ++d) {
+            if (shape[d] == 0u) {
+                return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                    rec_abs + 20u + d * 4u, 1u, shape[d]);
+            }
+            if (count > UINT64_MAX / (uint64_t)shape[d]) {
+                return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                    rec_abs + 20u + d * 4u, UINT64_MAX, count);
+            }
+            count *= (uint64_t)shape[d];
+        }
+        if (dtype == (uint8_t)LITENPU_DTYPE_INT4 ||
+            dtype == (uint8_t)LITENPU_DTYPE_UINT4) {
+            packed4 = 1;
+            expected_bytes = (count + 1ULL) >> 1;
+        } else {
+            if (dtype == (uint8_t)LITENPU_DTYPE_INT16 ||
+                dtype == (uint8_t)LITENPU_DTYPE_FP16 ||
+                dtype == (uint8_t)LITENPU_DTYPE_BF16) {
+                elem_bytes = 2u;
+            } else if (dtype == (uint8_t)LITENPU_DTYPE_INT32 ||
+                       dtype == (uint8_t)LITENPU_DTYPE_FP32) {
+                elem_bytes = 4u;
+            }
+            if (count > UINT64_MAX / (uint64_t)elem_bytes) {
+                return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                    rec_abs + 8u, UINT64_MAX, count);
+            }
+            expected_bytes = count * (uint64_t)elem_bytes;
+        }
+        if (expected_bytes > 0xFFFFFFFFULL ||
+            (uint64_t)byte_size != expected_bytes) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                rec_abs + 8u, expected_bytes, byte_size);
+        }
+        if ((layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW ||
+             layout == (uint8_t)LITENPU_IO_LAYOUT_NCL) && ndim >= 2u) {
+            row_elems = (uint64_t)shape[1];
+        } else {
+            row_elems = (uint64_t)shape[ndim - 1u];
+        }
+        if (packed4 == 0) {
+            row_bytes = row_elems * (uint64_t)elem_bytes;
+            if (row_stride_bytes != 0u &&
+                (uint64_t)row_stride_bytes < row_bytes) {
+                return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                    rec_abs + 12u, row_bytes, row_stride_bytes);
+            }
+        }
+        if (prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE) {
+            if (prepack_kind != (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC ||
+                lp_pv_io_prepack_invalid(ndim, shape, dtype, layout,
+                    row_stride_bytes, byte_size, NULL, NULL) != 0) {
+                return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                    rec_abs + 61u,
+                    (uint64_t)LITENPU_IO_PREPACK_CH_PAD_NHWC,
+                    prepack_kind);
+            }
+        }
+        if ((uint64_t)arena_offset + (uint64_t)byte_size >
+            (uint64_t)ph->total_arena_bytes) {
+            return lp_pv_constants_fail(diag, LITENPU_ERR_BOUNDS,
+                rec_abs + 4u, ph->total_arena_bytes,
+                (uint64_t)arena_offset + byte_size);
+        }
+        if (direction == (uint8_t)LITENPU_IO_DIR_INPUT ||
+            direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            seen_in += 1u;
+        }
+        if (direction == (uint8_t)LITENPU_IO_DIR_OUTPUT ||
+            direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            seen_out += 1u;
+        }
+    }
+    if (seen_in != ph->num_inputs) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off + 52u, ph->num_inputs, seen_in);
+    }
+    if (seen_out != ph->num_outputs) {
+        return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+            constants_off + 52u, ph->num_outputs, seen_out);
+    }
+    return LITENPU_OK;
+}
+
+/* Full v6 Package Validation (single pass, optional structured diagnostic) --------------------- */
+
+static int lp_pv_validate_v6_package_ctx_diag(
     const void                        *pkg_data,
     uint32_t                           pkg_bytes,
-    const lp_plan_validation_context_t *ctx)
+    const lp_plan_validation_context_t *ctx,
+    lp_load_diag_t                    *diag)
 {
     const uint8_t  *pkg = (const uint8_t *)pkg_data;
     const lp_hw_geometry_t *expected_hw_geometry;
     uint32_t        available_features;
-    lp_pv_section_t sections[LP_MAX_SECTIONS];
+    lp_ld_section_t sections[LP_MAX_SECTIONS];
     lp_hw_geometry_t geom;
     lp_plan_header_t ph;
     uint32_t        section_count;
@@ -1816,20 +2893,28 @@ static int lp_pv_validate_v6_package_ctx(
     uint32_t        seen_mask = 0u;
     const uint8_t  *exec_payload;
     uint32_t        exec_size;
+    uint32_t        exec_off = 0u;
     const uint8_t  *tensors_raw;
     uint32_t        tensors_size;
+    uint32_t        tensors_off = 0u;
     const uint8_t  *steps_raw;
     uint32_t        steps_size;
+    uint32_t        steps_off = 0u;
     const uint8_t  *buffers_raw;
     uint32_t        buffers_size;
+    uint32_t        buffers_off = 0u;
     const uint8_t  *templates_raw;
     uint32_t        templates_size;
+    uint32_t        templates_off = 0u;
     const uint8_t  *relocs_raw;
     uint32_t        relocs_size;
+    uint32_t        relocs_off = 0u;
     const uint8_t  *names_raw;
     uint32_t        names_size;
+    uint32_t        names_off = 0u;
     const uint8_t  *constants_raw;
     uint32_t        constants_size;
+    uint32_t        constants_off = 0u;
     uint32_t        waits_count;
     uint32_t        access_count;
     uint32_t        stage_count;
@@ -1844,134 +2929,189 @@ static int lp_pv_validate_v6_package_ctx(
     uint64_t        expected_steps_size;
     uint32_t        source_op_count;
     int             has_pipelined = 0;
+    uint32_t        piped_step = LP_LOAD_INDEX_NONE;
+    uint32_t        piped_depth = 0u;
     int             rc;
 
+    lp_ldi_diag_reset(diag);
     if (pkg == NULL || ctx == NULL) {
-        return LITENPU_ERR_NULL_PTR;
+        return lp_ldi_fail(diag, LITENPU_ERR_NULL_PTR, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, 0u, 0u, 0u);
     }
     if ((ctx->flags & ~(uint32_t)LP_PLAN_VALIDATION_FLAGS_KNOWN) != 0u) {
-        return LITENPU_ERR_INVALID_ARG;
+        return lp_ldi_fail(diag, LITENPU_ERR_INVALID_ARG, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, 0u,
+                           (uint64_t)LP_PLAN_VALIDATION_FLAGS_KNOWN,
+                           (uint64_t)ctx->flags);
     }
     expected_hw_geometry = ((ctx->flags & LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH) != 0u)
                                ? NULL
                                : &ctx->hw_geometry;
     available_features = ctx->available_features;
     if (pkg_bytes < 8u) {
-        return LITENPU_ERR_PKG_TRUNCATED;
+        return lp_ldi_fail(diag, LITENPU_ERR_PKG_TRUNCATED, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, 0u, 8u, pkg_bytes);
     }
-    if (lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_MAGIC) != LP_PKG_V6_MAGIC) {
-        return LITENPU_ERR_BAD_MAGIC;
+    if (lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_MAGIC) != LP_PKG_V6_MAGIC) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_MAGIC, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, LP_PKG_V6_HEADER_OFFSET_MAGIC,
+                           (uint64_t)LP_PKG_V6_MAGIC,
+                           lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_MAGIC));
     }
-    if (lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_ABI_VERSION) != LP_PKG_V6_ABI_VERSION) {
-        return LITENPU_ERR_BAD_ABI;
+    if (lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_ABI_VERSION) != LP_PKG_V6_ABI_VERSION) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_ABI, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, LP_PKG_V6_HEADER_OFFSET_ABI_VERSION,
+                           (uint64_t)LP_PKG_V6_ABI_VERSION,
+                           lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_ABI_VERSION));
     }
     if (pkg_bytes < (uint32_t)LP_PKG_V6_HEADER_BYTES) {
-        return LITENPU_ERR_PKG_TRUNCATED;
+        return lp_ldi_fail(diag, LITENPU_ERR_PKG_TRUNCATED, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, 0u,
+                           (uint64_t)LP_PKG_V6_HEADER_BYTES, pkg_bytes);
     }
-    header_size = lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_HEADER_SIZE);
-    total_size  = lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_TOTAL_SIZE);
-    section_count = lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_SECTION_COUNT);
-    required_features = lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_REQUIRED_FEATURES);
-    dir_offset  = lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_DIRECTORY_OFFSET);
-    entry_size  = lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_DIRECTORY_ENTRY_SIZE);
+    header_size = lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_HEADER_SIZE);
+    total_size  = lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_TOTAL_SIZE);
+    section_count = lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_SECTION_COUNT);
+    required_features = lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_REQUIRED_FEATURES);
+    dir_offset  = lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_DIRECTORY_OFFSET);
+    entry_size  = lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_DIRECTORY_ENTRY_SIZE);
     if (header_size != (uint32_t)LP_PKG_V6_HEADER_BYTES) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, LP_PKG_V6_HEADER_OFFSET_HEADER_SIZE,
+                           (uint64_t)LP_PKG_V6_HEADER_BYTES, header_size);
     }
     if (dir_offset != (uint32_t)LP_PKG_V6_DIRECTORY_OFFSET) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, LP_PKG_V6_HEADER_OFFSET_DIRECTORY_OFFSET,
+                           (uint64_t)LP_PKG_V6_DIRECTORY_OFFSET, dir_offset);
     }
     if (entry_size != (uint32_t)LP_SECTION_ENTRY_BYTES) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    if (lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_FLAGS) != 0u) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    for (i = 0u; i < 12u; ++i) {
-        if (lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_RESERVED + i * 4u) != 0u) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE,
+                           LP_PKG_V6_HEADER_OFFSET_DIRECTORY_ENTRY_SIZE,
+                           (uint64_t)LP_SECTION_ENTRY_BYTES, entry_size);
     }
     {
-        const uint8_t *gp = pkg + LP_PKG_V6_HEADER_OFFSET_HW_GEOMETRY;
-        geom.tile_m             = lp_pv_rd32(gp + LP_HW_GEOMETRY_OFFSET_TILE_M);
-        geom.tile_n             = lp_pv_rd32(gp + LP_HW_GEOMETRY_OFFSET_TILE_N);
-        geom.tile_k             = lp_pv_rd32(gp + LP_HW_GEOMETRY_OFFSET_TILE_K);
-        geom.simd_k             = lp_pv_rd32(gp + LP_HW_GEOMETRY_OFFSET_SIMD_K);
-        geom.lanes_n            = lp_pv_rd32(gp + LP_HW_GEOMETRY_OFFSET_LANES_N);
-        geom.dma_bus_width      = lp_pv_rd32(gp + LP_HW_GEOMETRY_OFFSET_DMA_BUS_WIDTH);
-        geom.onchip_arena_bytes = lp_pv_rd32(gp + LP_HW_GEOMETRY_OFFSET_ONCHIP_ARENA_BYTES);
-        geom.reserved           = lp_pv_rd32(gp + LP_HW_GEOMETRY_OFFSET_RESERVED);
-        geom.hash               = lp_pv_rd64(gp + LP_HW_GEOMETRY_OFFSET_HASH);
+        uint32_t hflags = lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_FLAGS);
+        if (hflags != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               LP_PKG_V6_HEADER_OFFSET_FLAGS, 0u, hflags);
+        }
     }
+    for (i = 0u; i < 12u; ++i) {
+        uint32_t r = lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_RESERVED + i * 4u);
+        if (r != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               LP_PKG_V6_HEADER_OFFSET_RESERVED + i * 4u, 0u, r);
+        }
+    }
+    (void)lp_ldi_unpack_geometry(pkg + LP_PKG_V6_HEADER_OFFSET_HW_GEOMETRY, &geom);
     if (geom.reserved != 0u) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE,
+                           LP_PKG_V6_HEADER_OFFSET_HW_GEOMETRY +
+                               LP_HW_GEOMETRY_OFFSET_RESERVED,
+                           0u, geom.reserved);
     }
-    if (section_count > LP_MAX_SECTIONS) {
-        return LITENPU_ERR_BAD_PACKAGE;
+    if (section_count > (uint32_t)LP_MAX_SECTIONS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, LP_PKG_V6_HEADER_OFFSET_SECTION_COUNT,
+                           (uint64_t)LP_MAX_SECTIONS, section_count);
     }
     if (total_size < (uint32_t)LP_PKG_V6_HEADER_BYTES) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, LP_PKG_V6_HEADER_OFFSET_TOTAL_SIZE,
+                           (uint64_t)LP_PKG_V6_HEADER_BYTES, total_size);
     }
     if (pkg_bytes < total_size) {
-        return LITENPU_ERR_PKG_TRUNCATED;
+        return lp_ldi_fail(diag, LITENPU_ERR_PKG_TRUNCATED, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, LP_PKG_V6_HEADER_OFFSET_TOTAL_SIZE,
+                           (uint64_t)total_size, pkg_bytes);
     }
     if (pkg_bytes != total_size) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE, LP_PKG_V6_HEADER_OFFSET_TOTAL_SIZE,
+                           (uint64_t)total_size, pkg_bytes);
     }
     dir_end = (uint64_t)dir_offset +
               (uint64_t)section_count * (uint64_t)entry_size;
     if (dir_end > (uint64_t)total_size) {
-        return LITENPU_ERR_BOUNDS;
+        return lp_ldi_fail(diag, LITENPU_ERR_BOUNDS, 0u, LP_LOAD_INDEX_NONE,
+                           LP_LOAD_INDEX_NONE,
+                           LP_PKG_V6_HEADER_OFFSET_DIRECTORY_OFFSET,
+                           (uint64_t)total_size, dir_end);
     }
     for (i = 0u; i < section_count; ++i) {
         const uint8_t *ep = pkg + dir_offset + (size_t)i * entry_size;
-        lp_pv_section_t *e = &sections[i];
+        lp_ld_section_t *e = &sections[i];
         uint32_t align;
         uint64_t end;
-        e->section_id = lp_pv_rd16(ep + LP_SECTION_ENTRY_OFFSET_SECTION_ID);
-        e->flags      = lp_pv_rd16(ep + LP_SECTION_ENTRY_OFFSET_FLAGS);
-        e->offset     = lp_pv_rd32(ep + LP_SECTION_ENTRY_OFFSET_OFFSET);
-        e->size       = lp_pv_rd32(ep + LP_SECTION_ENTRY_OFFSET_SIZE);
-        e->alignment  = lp_pv_rd32(ep + LP_SECTION_ENTRY_OFFSET_ALIGNMENT);
-        e->crc32      = lp_pv_rd32(ep + LP_SECTION_ENTRY_OFFSET_CRC32);
-        e->reserved   = lp_pv_rd32(ep + LP_SECTION_ENTRY_OFFSET_RESERVED);
-        e->hash       = lp_pv_rd64(ep + LP_SECTION_ENTRY_OFFSET_HASH);
+        uint32_t entry_pos = dir_offset + i * entry_size;
+        lp_ldi_unpack_section(ep, e);
         if (e->reserved != 0u) {
-            return LITENPU_ERR_BAD_PACKAGE;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, e->section_id,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               entry_pos + LP_SECTION_ENTRY_OFFSET_RESERVED,
+                               0u, e->reserved);
         }
         if ((e->flags & (uint16_t)~LP_SECTION_FLAGS_MASK) != 0u) {
-            return LITENPU_ERR_BAD_PACKAGE;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, e->section_id,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               entry_pos + LP_SECTION_ENTRY_OFFSET_FLAGS,
+                               (uint64_t)LP_SECTION_FLAGS_MASK, e->flags);
         }
         align = e->alignment;
         if (align == 0u || (align & (align - 1u)) != 0u ||
             align > (uint32_t)LP_PKG_ALIGNMENT) {
-            return LITENPU_ERR_BAD_PACKAGE;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, e->section_id,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               entry_pos + LP_SECTION_ENTRY_OFFSET_ALIGNMENT,
+                               (uint64_t)LP_PKG_ALIGNMENT, align);
         }
         if ((uint64_t)e->offset < dir_end) {
-            return LITENPU_ERR_BOUNDS;
+            return lp_ldi_fail(diag, LITENPU_ERR_BOUNDS, e->section_id,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               entry_pos + LP_SECTION_ENTRY_OFFSET_OFFSET,
+                               dir_end, e->offset);
         }
         if ((e->offset % align) != 0u) {
-            return LITENPU_ERR_BAD_PACKAGE;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, e->section_id,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               entry_pos + LP_SECTION_ENTRY_OFFSET_OFFSET,
+                               0u, e->offset % align);
         }
         end = (uint64_t)e->offset + (uint64_t)e->size;
         if (end > (uint64_t)total_size) {
-            return LITENPU_ERR_BOUNDS;
+            return lp_ldi_fail(diag, LITENPU_ERR_BOUNDS, e->section_id,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               entry_pos + LP_SECTION_ENTRY_OFFSET_SIZE,
+                               (uint64_t)total_size, end);
         }
         if (e->section_id < LP_SECTION_ID_EXEC_PLAN ||
             e->section_id > LP_SECTION_ID_CONSTANTS) {
-            return LITENPU_ERR_BAD_PACKAGE;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, e->section_id,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               entry_pos + LP_SECTION_ENTRY_OFFSET_SECTION_ID,
+                               (uint64_t)LP_SECTION_ID_EXEC_PLAN, e->section_id);
         }
         if (e->section_id == LP_SECTION_ID_EXEC_PLAN) {
             exec_plan_count += 1;
         }
     }
     if (exec_plan_count != 1) {
-        return LITENPU_ERR_PLAN_COUNT;
+        return lp_ldi_fail(diag, LITENPU_ERR_PLAN_COUNT, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           dir_offset, 1u, (uint64_t)exec_plan_count);
     }
     for (i = 0u; i < section_count; ++i) {
         uint32_t bit = (uint32_t)1u << (sections[i].section_id - 1u);
         if ((seen_mask & bit) != 0u) {
-            return LITENPU_ERR_BAD_PACKAGE;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                               sections[i].section_id, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE, 0u, 0u,
+                               sections[i].section_id);
         }
         seen_mask |= bit;
     }
@@ -1985,11 +3125,12 @@ static int lp_pv_validate_v6_package_ctx(
         required_mask |= (uint32_t)1u << (LP_SECTION_ID_RELOCS - 1u);
         required_mask |= (uint32_t)1u << (LP_SECTION_ID_CONSTANTS - 1u);
         if ((seen_mask & required_mask) != required_mask) {
-            return LITENPU_ERR_BAD_PACKAGE;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                               (uint64_t)required_mask, (uint64_t)seen_mask);
         }
     }
     for (i = 0u; i < section_count; ++i) {
-        uint32_t j;
         if (sections[i].size == 0u) {
             continue;
         }
@@ -2006,19 +3147,14 @@ static int lp_pv_validate_v6_package_ctx(
             sj = (uint64_t)sections[j].offset;
             ej = sj + (uint64_t)sections[j].size;
             if (si < ej && sj < ei) {
-                return LITENPU_ERR_BAD_PACKAGE;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   sections[j].section_id,
+                                   LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                                   sections[j].offset, ei, sj);
             }
         }
     }
     {
-        /*
-         * Single pass over the payload: update the payload CRC (which also
-         * covers directory/padding gaps) and, while inside each section,
-         * simultaneously compute that section's CRC32 and FNV-1a64 hash.
-         * Error precedence (payload CRC first, then per-section CRC in
-         * directory order, then per-section hash) is identical to the
-         * multi-pass form.
-         */
         uint32_t sec_crc[LP_MAX_SECTIONS];
         uint64_t sec_hash[LP_MAX_SECTIONS];
         uint32_t order[LP_MAX_SECTIONS];
@@ -2057,18 +3193,17 @@ static int lp_pv_validate_v6_package_ctx(
 
             if (s_off < cursor || s_off > payload_end ||
                 s_len > payload_end - s_off) {
-                return LITENPU_ERR_BAD_PACKAGE;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u,
+                                   LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                                   sections[si].offset, payload_end, s_off);
             }
             for (k = cursor; k < s_off; ++k) {
-                pcrc = (pcrc >> 8) ^
-                       lp_pv_crc32_table[(pcrc ^ (uint32_t)pkg[k]) & 0xFFu];
+                pcrc = lp_ldi_crc32_update(pcrc, pkg[k]);
             }
             for (k = 0u; k < s_len; ++k) {
                 uint8_t byte = pkg[s_off + k];
-                pcrc = (pcrc >> 8) ^
-                       lp_pv_crc32_table[(pcrc ^ (uint32_t)byte) & 0xFFu];
-                scrc = (scrc >> 8) ^
-                       lp_pv_crc32_table[(scrc ^ (uint32_t)byte) & 0xFFu];
+                pcrc = lp_ldi_crc32_update(pcrc, byte);
+                scrc = lp_ldi_crc32_update(scrc, byte);
                 sh ^= (uint64_t)byte;
                 sh *= prime;
             }
@@ -2077,119 +3212,283 @@ static int lp_pv_validate_v6_package_ctx(
             cursor = s_off + s_len;
         }
         for (; cursor < payload_end; ++cursor) {
-            pcrc = (pcrc >> 8) ^
-                   lp_pv_crc32_table[(pcrc ^ (uint32_t)pkg[cursor]) & 0xFFu];
+            pcrc = lp_ldi_crc32_update(pcrc, pkg[cursor]);
         }
         payload_crc = (total_size > header_size) ? (uint64_t)(~pcrc) : 0ULL;
         if ((uint32_t)payload_crc !=
-            lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32)) {
-            return LITENPU_ERR_CRC_MISMATCH;
+            lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32)) {
+            return lp_ldi_fail(diag, LITENPU_ERR_CRC_MISMATCH, 0u,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32,
+                               lp_ldi_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32),
+                               payload_crc);
         }
         for (i = 0u; i < section_count; ++i) {
             if (sec_crc[i] != sections[i].crc32) {
-                return LITENPU_ERR_CRC_MISMATCH;
+                return lp_ldi_fail(diag, LITENPU_ERR_CRC_MISMATCH,
+                                   sections[i].section_id,
+                                   LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                                   dir_offset + i * entry_size +
+                                       LP_SECTION_ENTRY_OFFSET_CRC32,
+                                   sections[i].crc32, sec_crc[i]);
             }
             if (sec_hash[i] != sections[i].hash) {
-                return LITENPU_ERR_BAD_PACKAGE;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   sections[i].section_id,
+                                   LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                                   dir_offset + i * entry_size +
+                                       LP_SECTION_ENTRY_OFFSET_HASH,
+                                   sections[i].hash, sec_hash[i]);
             }
         }
     }
-    if (geom.hash != lp_hw_geometry_compute_hash(&geom)) {
-        return LITENPU_ERR_BAD_PACKAGE;
+    {
+        uint64_t computed = lp_hw_geometry_compute_hash(&geom);
+        if (geom.hash != computed) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               LP_PKG_V6_HEADER_OFFSET_HW_GEOMETRY +
+                                   LP_HW_GEOMETRY_OFFSET_HASH,
+                               geom.hash, computed);
+        }
     }
 
-    exec_payload = lp_pv_section_payload(pkg, sections, section_count,
-                                         LP_SECTION_ID_EXEC_PLAN, &exec_size);
+    exec_payload = lp_ldi_locate_section(pkg, sections, section_count,
+                                         LP_SECTION_ID_EXEC_PLAN, &exec_size,
+                                         &exec_off);
     if (exec_payload == NULL || exec_size != (uint32_t)LP_PLAN_HEADER_BYTES) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                           (uint64_t)LP_PLAN_HEADER_BYTES, exec_size);
     }
-    lp_pv_unpack_plan_header(exec_payload, &ph);
+    (void)lp_ldi_unpack_plan_header(exec_payload, &ph);
     if (ph.schema_version != (uint32_t)LP_PLAN_SCHEMA_VERSION) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_SCHEMA_VERSION,
+                           (uint64_t)LP_PLAN_SCHEMA_VERSION, ph.schema_version);
     }
     if (ph.flags != 0u) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_FLAGS,
+                           0u, ph.flags);
     }
-    if (ph.tensor_section_id != LP_SECTION_ID_TENSORS ||
-        ph.step_section_id != LP_SECTION_ID_STEPS ||
-        ph.buffer_section_id != LP_SECTION_ID_BUFFERS ||
-        ph.template_section_id != LP_SECTION_ID_TEMPLATES ||
-        ph.reloc_section_id != LP_SECTION_ID_RELOCS ||
-        ph.name_section_id != LP_SECTION_ID_NAMES ||
-        ph.constant_section_id != LP_SECTION_ID_CONSTANTS ||
-        ph.exec_plan_section_id != LP_SECTION_ID_EXEC_PLAN) {
-        return LITENPU_ERR_BAD_PACKAGE;
+    if (ph.tensor_section_id != LP_SECTION_ID_TENSORS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_TENSOR_SECTION_ID,
+                           LP_SECTION_ID_TENSORS, ph.tensor_section_id);
     }
-    if (ph.tensor_count > LP_MAX_TENSORS ||
-        ph.step_count > LP_MAX_STEPS ||
-        ph.buffer_count > LP_MAX_BUFFERS ||
-        ph.template_count > LP_MAX_TEMPLATES ||
-        ph.reloc_count > LP_MAX_RELOCS ||
-        ph.name_count > LP_MAX_NAME_COUNT ||
-        ph.waits_count > LP_MAX_STEPS * LP_MAX_WAITS_PER_STEP ||
-        ph.access_count > LP_MAX_STEPS * (LP_MAX_ACCESS_PER_STEP +
-                                          LP_MAX_TILE_STAGES * LP_MAX_STAGE_ACCESS) ||
-        ph.stage_count > LP_MAX_STEPS * LP_MAX_TILE_STAGES) {
-        return LITENPU_ERR_BAD_PACKAGE;
+    if (ph.step_section_id != LP_SECTION_ID_STEPS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_STEP_SECTION_ID,
+                           LP_SECTION_ID_STEPS, ph.step_section_id);
     }
-    tensors_raw = lp_pv_section_payload(pkg, sections, section_count,
-                                        LP_SECTION_ID_TENSORS, &tensors_size);
-    steps_raw = lp_pv_section_payload(pkg, sections, section_count,
-                                      LP_SECTION_ID_STEPS, &steps_size);
-    buffers_raw = lp_pv_section_payload(pkg, sections, section_count,
-                                        LP_SECTION_ID_BUFFERS, &buffers_size);
-    templates_raw = lp_pv_section_payload(pkg, sections, section_count,
-                                          LP_SECTION_ID_TEMPLATES, &templates_size);
-    relocs_raw = lp_pv_section_payload(pkg, sections, section_count,
-                                       LP_SECTION_ID_RELOCS, &relocs_size);
-    names_raw = lp_pv_section_payload(pkg, sections, section_count,
-                                      LP_SECTION_ID_NAMES, &names_size);
-    constants_raw = lp_pv_section_payload(pkg, sections, section_count,
-                                          LP_SECTION_ID_CONSTANTS, &constants_size);
-    if (templates_size > LP_MAX_TEMPLATES_BYTES ||
-        constants_size > LP_MAX_CONSTANTS_BYTES ||
-        names_size > LP_MAX_NAMES_BYTES) {
-        return LITENPU_ERR_BAD_PACKAGE;
+    if (ph.buffer_section_id != LP_SECTION_ID_BUFFERS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_BUFFER_SECTION_ID,
+                           LP_SECTION_ID_BUFFERS, ph.buffer_section_id);
+    }
+    if (ph.template_section_id != LP_SECTION_ID_TEMPLATES) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_TEMPLATE_SECTION_ID,
+                           LP_SECTION_ID_TEMPLATES, ph.template_section_id);
+    }
+    if (ph.reloc_section_id != LP_SECTION_ID_RELOCS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_RELOC_SECTION_ID,
+                           LP_SECTION_ID_RELOCS, ph.reloc_section_id);
+    }
+    if (ph.name_section_id != LP_SECTION_ID_NAMES) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_NAME_SECTION_ID,
+                           LP_SECTION_ID_NAMES, ph.name_section_id);
+    }
+    if (ph.constant_section_id != LP_SECTION_ID_CONSTANTS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_CONSTANT_SECTION_ID,
+                           LP_SECTION_ID_CONSTANTS, ph.constant_section_id);
+    }
+    if (ph.exec_plan_section_id != LP_SECTION_ID_EXEC_PLAN) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_EXEC_PLAN_SECTION_ID,
+                           LP_SECTION_ID_EXEC_PLAN, ph.exec_plan_section_id);
+    }
+    if (ph.tensor_count > LP_MAX_TENSORS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_TENSOR_COUNT,
+                           (uint64_t)LP_MAX_TENSORS, ph.tensor_count);
+    }
+    if (ph.step_count > LP_MAX_STEPS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_STEP_COUNT,
+                           (uint64_t)LP_MAX_STEPS, ph.step_count);
+    }
+    if (ph.buffer_count > LP_MAX_BUFFERS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_BUFFER_COUNT,
+                           (uint64_t)LP_MAX_BUFFERS, ph.buffer_count);
+    }
+    if (ph.template_count > LP_MAX_TEMPLATES) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_TEMPLATE_COUNT,
+                           (uint64_t)LP_MAX_TEMPLATES, ph.template_count);
+    }
+    if (ph.reloc_count > LP_MAX_RELOCS) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_RELOC_COUNT,
+                           (uint64_t)LP_MAX_RELOCS, ph.reloc_count);
+    }
+    if (ph.name_count > LP_MAX_NAME_COUNT) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_NAME_COUNT,
+                           (uint64_t)LP_MAX_NAME_COUNT, ph.name_count);
+    }
+    if (ph.waits_count > (uint32_t)LP_MAX_STEPS * LP_MAX_WAITS_PER_STEP) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_WAITS_COUNT,
+                           (uint64_t)LP_MAX_STEPS * LP_MAX_WAITS_PER_STEP,
+                           ph.waits_count);
+    }
+    if (ph.access_count >
+        (uint32_t)LP_MAX_STEPS *
+            ((uint32_t)LP_MAX_ACCESS_PER_STEP +
+             (uint32_t)LP_MAX_TILE_STAGES * (uint32_t)LP_MAX_STAGE_ACCESS)) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_ACCESS_COUNT,
+                           0xFFFFFFFFULL, ph.access_count);
+    }
+    if (ph.stage_count > (uint32_t)LP_MAX_STEPS * LP_MAX_TILE_STAGES) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_STAGE_COUNT,
+                           (uint64_t)LP_MAX_STEPS * LP_MAX_TILE_STAGES,
+                           ph.stage_count);
+    }
+    tensors_raw = lp_ldi_locate_section(pkg, sections, section_count,
+                                        LP_SECTION_ID_TENSORS, &tensors_size,
+                                        &tensors_off);
+    steps_raw = lp_ldi_locate_section(pkg, sections, section_count,
+                                      LP_SECTION_ID_STEPS, &steps_size,
+                                      &steps_off);
+    buffers_raw = lp_ldi_locate_section(pkg, sections, section_count,
+                                        LP_SECTION_ID_BUFFERS, &buffers_size,
+                                        &buffers_off);
+    templates_raw = lp_ldi_locate_section(pkg, sections, section_count,
+                                          LP_SECTION_ID_TEMPLATES,
+                                          &templates_size, &templates_off);
+    relocs_raw = lp_ldi_locate_section(pkg, sections, section_count,
+                                       LP_SECTION_ID_RELOCS, &relocs_size,
+                                       &relocs_off);
+    names_raw = lp_ldi_locate_section(pkg, sections, section_count,
+                                      LP_SECTION_ID_NAMES, &names_size,
+                                      &names_off);
+    constants_raw = lp_ldi_locate_section(pkg, sections, section_count,
+                                          LP_SECTION_ID_CONSTANTS,
+                                          &constants_size, &constants_off);
+    if (templates_size > LP_MAX_TEMPLATES_BYTES) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_TEMPLATES,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                           (uint64_t)LP_MAX_TEMPLATES_BYTES, templates_size);
+    }
+    if (constants_size > LP_MAX_CONSTANTS_BYTES) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_CONSTANTS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                           (uint64_t)LP_MAX_CONSTANTS_BYTES, constants_size);
+    }
+    if (names_size > LP_MAX_NAMES_BYTES) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_NAMES,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                           (uint64_t)LP_MAX_NAMES_BYTES, names_size);
     }
     tensor_count = ph.tensor_count;
-    step_count   = ph.step_count;
+    step_count = ph.step_count;
     buffer_count = ph.buffer_count;
-    reloc_count  = ph.reloc_count;
-    name_count   = ph.name_count;
-    waits_count  = ph.waits_count;
+    reloc_count = ph.reloc_count;
+    name_count = ph.name_count;
+    waits_count = ph.waits_count;
     access_count = ph.access_count;
-    stage_count  = ph.stage_count;
-    if ((uint64_t)tensor_count * LP_TENSOR_DESC_BYTES != (uint64_t)tensors_size ||
-        (uint64_t)buffer_count * LP_BUFFER_SLOT_BYTES != (uint64_t)buffers_size ||
-        (uint64_t)reloc_count * LP_RELOC_BYTES != (uint64_t)relocs_size) {
-        return LITENPU_ERR_BAD_PACKAGE;
+    stage_count = ph.stage_count;
+    if ((uint64_t)tensor_count * (uint64_t)LP_TENSOR_DESC_BYTES !=
+        (uint64_t)tensors_size) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_TENSORS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                           (uint64_t)tensor_count * LP_TENSOR_DESC_BYTES,
+                           tensors_size);
+    }
+    if ((uint64_t)buffer_count * (uint64_t)LP_BUFFER_SLOT_BYTES !=
+        (uint64_t)buffers_size) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_BUFFERS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                           (uint64_t)buffer_count * LP_BUFFER_SLOT_BYTES,
+                           buffers_size);
+    }
+    if ((uint64_t)reloc_count * (uint64_t)LP_RELOC_BYTES !=
+        (uint64_t)relocs_size) {
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_RELOCS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                           (uint64_t)reloc_count * LP_RELOC_BYTES, relocs_size);
     }
     waits_off = (uint64_t)step_count * LP_STEP_BYTES;
     access_off = waits_off + (uint64_t)waits_count * 4ULL;
     stage_off = access_off + (uint64_t)access_count * LP_ACCESS_BYTES;
     expected_steps_size = stage_off + (uint64_t)stage_count * LP_TILE_STAGE_BYTES;
     if (expected_steps_size != (uint64_t)steps_size) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_STEPS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                           expected_steps_size, steps_size);
     }
     if (ph.constant_bytes != (uint64_t)constants_size) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_CONSTANTS,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u,
+                           ph.constant_bytes, constants_size);
     }
     if (ph.num_io > LP_MAX_IO) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_NUM_IO,
+                           (uint64_t)LP_MAX_IO, ph.num_io);
     }
     if ((uint64_t)ph.num_inputs + (uint64_t)ph.num_outputs > LP_MAX_IO) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_NUM_INPUTS,
+                           (uint64_t)LP_MAX_IO,
+                           (uint64_t)ph.num_inputs + (uint64_t)ph.num_outputs);
     }
     if (ph.source_op_count > (uint32_t)LP_MAX_SOURCE_OPS + 1u) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_SOURCE_OP_COUNT,
+                           (uint64_t)LP_MAX_SOURCE_OPS + 1u, ph.source_op_count);
     }
     if (ph.reserved != 0ULL) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_EXEC_PLAN,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           exec_off + LP_PLAN_HEADER_OFFSET_RESERVED,
+                           0u, ph.reserved);
     }
     source_op_count = ph.source_op_count;
     if (tensors_raw == NULL || steps_raw == NULL || buffers_raw == NULL ||
         templates_raw == NULL || relocs_raw == NULL || constants_raw == NULL) {
-        return LITENPU_ERR_BAD_PACKAGE;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE, 0u,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, 0u, 0u, 0u);
     }
 
     /* Names section parse (optional/empty allowed). */
@@ -2199,362 +3498,484 @@ static int lp_pv_validate_v6_package_ctx(
             uint32_t length;
             if (names_raw == NULL || off > names_size ||
                 names_size - off < 4u) {
-                return LITENPU_ERR_BAD_PACKAGE;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_NAMES, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE, names_off + off,
+                                   (uint64_t)names_size, off);
             }
-            length = lp_pv_rd32(names_raw + off);
+            length = lp_ldi_rd32(names_raw + off);
             off += 4u;
             if (length > (uint32_t)LP_MAX_NAME_BYTES) {
-                return LITENPU_ERR_BAD_PACKAGE;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_NAMES, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE, names_off + off - 4u,
+                                   (uint64_t)LP_MAX_NAME_BYTES, length);
             }
             if (length > names_size - off) {
-                return LITENPU_ERR_BAD_PACKAGE;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_NAMES, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE, names_off + off,
+                                   (uint64_t)(names_size - off), length);
             }
-            if (lp_pv_validate_utf8(names_raw + off, length) == 0) {
-                return LITENPU_ERR_BAD_PACKAGE;
+            if (lp_ldi_validate_utf8(names_raw + off, length) == 0) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_NAMES, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE, names_off + off,
+                                   0u, length);
             }
             off += length;
         }
         if (names_raw == NULL) {
             if (name_count != 0u) {
-                return LITENPU_ERR_BAD_PACKAGE;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_NAMES, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE, 0u, 0u, name_count);
             }
         } else if (off != names_size) {
-            return LITENPU_ERR_BAD_PACKAGE;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                               LP_SECTION_ID_NAMES, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE, names_off + off,
+                               names_size, off);
         }
     }
 
     /* Buffers validation. */
     for (i = 0u; i < buffer_count; ++i) {
-        const uint8_t *bp = buffers_raw + (size_t)i * LP_BUFFER_SLOT_BYTES;
-        uint16_t slot = lp_pv_rd16(bp + LP_BUFFER_SLOT_OFFSET_SLOT);
-        uint16_t bflags = lp_pv_rd16(bp + LP_BUFFER_SLOT_OFFSET_FLAGS);
-        uint8_t copies = bp[LP_BUFFER_SLOT_OFFSET_COPIES];
-        uint8_t owner = bp[LP_BUFFER_SLOT_OFFSET_OWNER_CLASS];
-        uint16_t res0 = lp_pv_rd16(bp + LP_BUFFER_SLOT_OFFSET_RESERVED0);
-        uint32_t align = lp_pv_rd32(bp + LP_BUFFER_SLOT_OFFSET_ALIGNMENT);
-        uint32_t res1 = lp_pv_rd32(bp + LP_BUFFER_SLOT_OFFSET_RESERVED1);
-        if (bflags != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+        lp_buffer_slot_t b;
+        uint32_t         pos = buffers_off + i * LP_BUFFER_SLOT_BYTES;
+        lp_ldi_unpack_buffer(buffers_raw + (size_t)i * LP_BUFFER_SLOT_BYTES, &b);
+        if (b.flags != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_BUFFERS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_BUFFER_SLOT_OFFSET_FLAGS, 0u, b.flags);
         }
-        if ((uint32_t)slot != i) {
-            return LITENPU_ERR_BAD_PLAN;
+        if ((uint32_t)b.slot != i) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_BUFFERS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_BUFFER_SLOT_OFFSET_SLOT, i, b.slot);
         }
-        if (copies < 1u) {
-            return LITENPU_ERR_BAD_PLAN;
+        if (b.copies < 1u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_BUFFERS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_BUFFER_SLOT_OFFSET_COPIES, 1u, b.copies);
         }
-        if (owner > (uint8_t)LP_BUF_OWNER_SCRATCH) {
-            return LITENPU_ERR_BAD_PLAN;
+        if (b.owner_class > (uint8_t)LP_BUF_OWNER_SCRATCH) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_BUFFERS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_BUFFER_SLOT_OFFSET_OWNER_CLASS,
+                               (uint64_t)LP_BUF_OWNER_SCRATCH, b.owner_class);
         }
-        if (align != 0u && (align & (align - 1u)) != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+        if (b.alignment != 0u && (b.alignment & (b.alignment - 1u)) != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_BUFFERS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_BUFFER_SLOT_OFFSET_ALIGNMENT, 0u,
+                               b.alignment);
         }
-        if (res0 != 0u || res1 != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+        if (b.reserved0 != 0u || b.reserved1 != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_BUFFERS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_BUFFER_SLOT_OFFSET_RESERVED0, 0u,
+                               (uint64_t)(b.reserved0 != 0u ?
+                                              b.reserved0 : b.reserved1));
         }
     }
 
     /* Tensors validation. */
     for (i = 0u; i < tensor_count; ++i) {
         const uint8_t *tp = tensors_raw + (size_t)i * LP_TENSOR_DESC_BYTES;
-        uint8_t ndim = tp[LP_TENSOR_DESC_OFFSET_NDIM];
-        uint8_t dtype = tp[LP_TENSOR_DESC_OFFSET_DTYPE];
-        uint8_t layout = tp[LP_TENSOR_DESC_OFFSET_LAYOUT_KIND];
-        uint8_t span_count = tp[LP_TENSOR_DESC_OFFSET_SPAN_COUNT];
-        uint32_t t_flags = lp_pv_rd32(tp + LP_TENSOR_DESC_OFFSET_FLAGS);
-        const uint8_t *qp = tp + LP_TENSOR_DESC_OFFSET_QUANT;
-        uint8_t  q_mode = qp[LP_QUANT_DESC_OFFSET_MODE];
-        uint8_t  q_flags = qp[LP_QUANT_DESC_OFFSET_FLAGS];
-        uint16_t q_res0 = lp_pv_rd16(qp + LP_QUANT_DESC_OFFSET_RESERVED0);
-        int32_t  zero_point = (int32_t)lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_ZERO_POINT);
-        uint32_t scale_ref = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_SCALE_REF);
-        uint32_t scale_count = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_SCALE_COUNT);
-        uint32_t channel_offset = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_CHANNEL_OFFSET);
-        uint32_t group_size = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_GROUP_SIZE);
-        uint32_t group_ref = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_GROUP_SCALE_REF);
-        uint32_t zp_ref = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_ZP_REF);
-        uint32_t source_op = (uint32_t)lp_pv_rd16(tp + LP_TENSOR_DESC_OFFSET_SOURCE_OP_INDEX);
-        uint32_t name_ref = (uint32_t)lp_pv_rd16(tp + LP_TENSOR_DESC_OFFSET_NAME_REF);
+        uint32_t pos = tensors_off + i * LP_TENSOR_DESC_BYTES;
+        lp_tensor_desc_t t;
         uint32_t s;
-        if (ndim > LP_MAX_DIMS) {
-            return LITENPU_ERR_BAD_PLAN;
+        lp_ldi_unpack_tensor(tp, &t);
+        if (t.ndim > LP_MAX_DIMS) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_NDIM,
+                               (uint64_t)LP_MAX_DIMS, t.ndim);
         }
-        if (t_flags != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+        if (t.flags != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_FLAGS, 0u, t.flags);
         }
-        if (layout > (uint8_t)LP_LAYOUT_ONCHIP) {
-            return LITENPU_ERR_BAD_PLAN;
+        if (t.layout_kind > (uint8_t)LP_LAYOUT_ONCHIP) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_LAYOUT_KIND,
+                               (uint64_t)LP_LAYOUT_ONCHIP, t.layout_kind);
         }
-        if (dtype < (uint8_t)LITENPU_DTYPE_INT8 ||
-            dtype > (uint8_t)LITENPU_DTYPE_FP32) {
-            return LITENPU_ERR_BAD_PLAN;
+        if (t.dtype < (uint8_t)LP_LD_DTYPE_INT8 ||
+            t.dtype > (uint8_t)LP_LD_DTYPE_FP32) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_DTYPE,
+                               (uint64_t)LP_LD_DTYPE_FP32, t.dtype);
         }
-        if (span_count > LP_MAX_SPANS) {
-            return LITENPU_ERR_BAD_PLAN;
+        if (t.span_count > LP_MAX_SPANS) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_SPAN_COUNT,
+                               (uint64_t)LP_MAX_SPANS, t.span_count);
         }
-        for (s = 0u; s < (uint32_t)span_count; ++s) {
+        for (s = 0u; s < (uint32_t)t.span_count; ++s) {
             const uint8_t *sp = tp + LP_TENSOR_DESC_OFFSET_SPANS +
                                 (size_t)s * LP_MEMORY_SPAN_BYTES;
-            uint32_t slot = (uint32_t)lp_pv_rd16(sp + LP_MEMORY_SPAN_OFFSET_BUFFER_SLOT);
-            uint16_t sflags = lp_pv_rd16(sp + LP_MEMORY_SPAN_OFFSET_FLAGS);
-            uint32_t off = lp_pv_rd32(sp + LP_MEMORY_SPAN_OFFSET_BYTE_OFFSET);
-            uint32_t len = lp_pv_rd32(sp + LP_MEMORY_SPAN_OFFSET_BYTE_LEN);
-            uint32_t res = lp_pv_rd32(sp + LP_MEMORY_SPAN_OFFSET_RESERVED);
+            uint32_t slot = (uint32_t)lp_ldi_rd16(
+                sp + LP_MEMORY_SPAN_OFFSET_BUFFER_SLOT);
+            uint16_t sflags = lp_ldi_rd16(sp + LP_MEMORY_SPAN_OFFSET_FLAGS);
+            uint32_t off = lp_ldi_rd32(sp + LP_MEMORY_SPAN_OFFSET_BYTE_OFFSET);
+            uint32_t len = lp_ldi_rd32(sp + LP_MEMORY_SPAN_OFFSET_BYTE_LEN);
+            uint32_t res = lp_ldi_rd32(sp + LP_MEMORY_SPAN_OFFSET_RESERVED);
+            uint32_t span_pos = pos + LP_TENSOR_DESC_OFFSET_SPANS +
+                                s * LP_MEMORY_SPAN_BYTES;
             if (sflags != 0u) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   span_pos + LP_MEMORY_SPAN_OFFSET_FLAGS,
+                                   0u, sflags);
             }
             if (res != 0u) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   span_pos + LP_MEMORY_SPAN_OFFSET_RESERVED,
+                                   0u, res);
             }
             if (slot >= buffer_count) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   span_pos + LP_MEMORY_SPAN_OFFSET_BUFFER_SLOT,
+                                   (uint64_t)buffer_count, slot);
             }
-            if ((uint64_t)off + (uint64_t)len > lp_pv_buffer_size(buffers_raw, slot)) {
-                return LITENPU_ERR_BAD_PLAN;
+            if ((uint64_t)off + (uint64_t)len >
+                lp_ldi_buffer_size(buffers_raw, slot)) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   span_pos + LP_MEMORY_SPAN_OFFSET_BYTE_LEN,
+                                   lp_ldi_buffer_size(buffers_raw, slot),
+                                   (uint64_t)off + (uint64_t)len);
             }
-            if ((uint64_t)lp_pv_rd32(tp + LP_TENSOR_DESC_OFFSET_OFFSET_BYTES) >
-                lp_pv_buffer_size(buffers_raw, slot)) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
-        }
-        if (layout == (uint8_t)LP_LAYOUT_ONCHIP && span_count == 0u) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        if (q_flags != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        if (q_res0 != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        if (q_mode > (uint8_t)LP_QUANT_GROUP_SYM) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        if (group_size != 0u && !(group_size == 16u || group_size == 32u ||
-                                  group_size == 64u || group_size == 128u)) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        if (q_mode == (uint8_t)LP_QUANT_NONE) {
-            if (scale_ref != 0u || scale_count != 0u || group_size != 0u ||
-                group_ref != 0u || zp_ref != 0u || zero_point != 0) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
-        } else {
-            if (dtype == (uint8_t)LITENPU_DTYPE_FP16 ||
-                dtype == (uint8_t)LITENPU_DTYPE_BF16 ||
-                dtype == (uint8_t)LITENPU_DTYPE_FP32) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
-            if (scale_count == 0u) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
-            if ((uint64_t)scale_ref + 4ULL * (uint64_t)scale_count >
-                (uint64_t)constants_size) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
-            if (q_mode == (uint8_t)LP_QUANT_GROUP_SYM) {
-                if (group_size == 0u) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
-                if (dtype != (uint8_t)LITENPU_DTYPE_INT4 &&
-                    dtype != (uint8_t)LITENPU_DTYPE_UINT4) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
-                if ((uint64_t)group_ref + 4ULL > (uint64_t)constants_size) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
-            } else {
-                if (group_size != 0u || group_ref != 0u) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
-                if ((q_mode == (uint8_t)LP_QUANT_PER_TENSOR_AFFINE ||
-                     q_mode == (uint8_t)LP_QUANT_PER_TENSOR_SYM) &&
-                    scale_count != 1u) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
-                if (q_mode == (uint8_t)LP_QUANT_PER_CHANNEL_SYM &&
-                    ndim >= 1u && ndim <= (uint8_t)LP_MAX_DIMS) {
-                    uint32_t dim0 = lp_pv_rd32(tp + LP_TENSOR_DESC_OFFSET_DIMS);
-                    if (dim0 > 0u &&
-                        (channel_offset > dim0 ||
-                         scale_count > dim0 - channel_offset)) {
-                        return LITENPU_ERR_BAD_PLAN;
-                    }
-                }
-                if ((q_mode == (uint8_t)LP_QUANT_PER_TENSOR_SYM ||
-                     q_mode == (uint8_t)LP_QUANT_PER_CHANNEL_SYM) &&
-                    zero_point != 0) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
-            }
-            if (zp_ref >= constants_size) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
-            if (q_mode != (uint8_t)LP_QUANT_GROUP_SYM &&
-                (uint64_t)zp_ref + (uint64_t)scale_count >
-                    (uint64_t)constants_size) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
-            if (dtype == (uint8_t)LITENPU_DTYPE_INT8) {
-                if (zero_point < -128 || zero_point > 127) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
-            } else if (dtype == (uint8_t)LITENPU_DTYPE_UINT8) {
-                if (zero_point < 0 || zero_point > 255) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
-            } else if (dtype == (uint8_t)LITENPU_DTYPE_INT4) {
-                if (zero_point < -8 || zero_point > 7) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
-            } else if (dtype == (uint8_t)LITENPU_DTYPE_UINT4) {
-                if (zero_point < 0 || zero_point > 15) {
-                    return LITENPU_ERR_BAD_PLAN;
-                }
+            if ((uint64_t)t.offset_bytes >
+                lp_ldi_buffer_size(buffers_raw, slot)) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   pos + LP_TENSOR_DESC_OFFSET_OFFSET_BYTES,
+                                   lp_ldi_buffer_size(buffers_raw, slot),
+                                   (uint64_t)t.offset_bytes);
             }
         }
-        rc = lp_pv_validate_source_op(source_op, source_op_count);
+        if (t.layout_kind == (uint8_t)LP_LAYOUT_ONCHIP && t.span_count == 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_SPAN_COUNT, 1u, 0u);
+        }
+        if (t.quant.reserved0 != 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_QUANT +
+                                   LP_QUANT_DESC_OFFSET_RESERVED0,
+                               0u, t.quant.reserved0);
+        }
+        if (t.quant.mode > (uint8_t)LP_QUANT_GROUP_SYM) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_QUANT +
+                                   LP_QUANT_DESC_OFFSET_MODE,
+                               (uint64_t)LP_QUANT_GROUP_SYM, t.quant.mode);
+        }
+        if (t.quant.group_size != 0u &&
+            !(t.quant.group_size == 16u || t.quant.group_size == 32u ||
+              t.quant.group_size == 64u || t.quant.group_size == 128u)) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_QUANT +
+                                   LP_QUANT_DESC_OFFSET_GROUP_SIZE,
+                               0u, t.quant.group_size);
+        }
+        if (t.quant.mode == (uint8_t)LP_QUANT_GROUP_SYM &&
+            t.quant.group_size == 0u) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_QUANT +
+                                   LP_QUANT_DESC_OFFSET_GROUP_SIZE, 16u, 0u);
+        }
+        if (t.quant.scale_count > 0u) {
+            uint64_t end = (uint64_t)t.quant.scale_ref +
+                           4ULL * (uint64_t)t.quant.scale_count;
+            if (end > (uint64_t)constants_size) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   pos + LP_TENSOR_DESC_OFFSET_QUANT +
+                                       LP_QUANT_DESC_OFFSET_SCALE_REF,
+                                   constants_size, end);
+            }
+        } else if (t.quant.scale_ref > constants_size) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                               LP_SECTION_ID_TENSORS, LP_LOAD_INDEX_NONE,
+                               LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_QUANT +
+                                   LP_QUANT_DESC_OFFSET_SCALE_REF,
+                               constants_size, t.quant.scale_ref);
+        }
+        if (t.quant.group_scale_ref > constants_size ||
+            t.quant.zp_ref > constants_size) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_QUANT +
+                                   LP_QUANT_DESC_OFFSET_ZP_REF,
+                               constants_size,
+                               t.quant.zp_ref > constants_size ?
+                                   t.quant.zp_ref : t.quant.group_scale_ref);
+        }
+        rc = lp_ldi_check_tensor_quant(&t, pos, constants_size, diag);
         if (rc != LITENPU_OK) {
             return rc;
         }
-        rc = lp_pv_validate_name_ref(name_ref, name_count);
+        rc = lp_pv_validate_source_op((uint32_t)t.source_op_index, source_op_count);
         if (rc != LITENPU_OK) {
-            return rc;
+            return lp_ldi_fail(diag, rc, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_SOURCE_OP_INDEX,
+                               source_op_count, t.source_op_index);
+        }
+        rc = lp_pv_validate_name_ref((uint32_t)t.name_ref, name_count);
+        if (rc != LITENPU_OK) {
+            return lp_ldi_fail(diag, rc, LP_SECTION_ID_TENSORS,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               pos + LP_TENSOR_DESC_OFFSET_NAME_REF,
+                               name_count, t.name_ref);
         }
     }
 
     /* Steps validation. */
     for (i = 0u; i < step_count; ++i) {
         lp_step_t step;
+        uint32_t  pos = steps_off + i * LP_STEP_BYTES;
         uint32_t  a;
-        lp_pv_unpack_step(steps_raw + (size_t)i * LP_STEP_BYTES, &step);
+        lp_ldi_unpack_step(steps_raw + (size_t)i * LP_STEP_BYTES, &step);
         if (step.kind > (uint8_t)LP_STEP_SYNC_RANGE) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_KIND,
+                               (uint64_t)LP_STEP_SYNC_RANGE, step.kind);
         }
         if (step.engine_id > (uint8_t)LP_ENGINE_SYNC) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_ENGINE_ID,
+                               (uint64_t)LP_ENGINE_SYNC, step.engine_id);
         }
         if (step.payload_kind > (uint8_t)LP_PAYLOAD_GEMM) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_PAYLOAD_KIND,
+                               (uint64_t)LP_PAYLOAD_GEMM, step.payload_kind);
         }
         if (step.kind != (uint8_t)LP_STEP_COMPUTE_HW &&
             (step.template_size != 0u || step.template_offset != 0u)) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_TEMPLATE_SIZE,
+                               0u, step.template_size);
         }
         if (step.kind != (uint8_t)LP_STEP_COMPUTE_HW &&
             step.payload_kind == (uint8_t)LP_PAYLOAD_GEMM) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_PAYLOAD_KIND,
+                               (uint64_t)LP_PAYLOAD_NONE, step.payload_kind);
         }
         if ((step.flags & LP_STEP_FLAGS_RESERVED_MASK) != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_FLAGS,
+                               (uint64_t)LP_STEP_FLAGS_MASK, step.flags);
         }
         if (step.reserved != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_RESERVED,
+                               0u, step.reserved);
         }
-        rc = lp_pv_validate_source_op(step.source_op_index, source_op_count);
+        rc = lp_pv_validate_source_op((uint32_t)step.source_op_index,
+                                      source_op_count);
         if (rc != LITENPU_OK) {
-            return rc;
+            return lp_ldi_fail(diag, rc, LP_SECTION_ID_STEPS, i,
+                               LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_SOURCE_OP_INDEX,
+                               source_op_count, step.source_op_index);
         }
-        rc = lp_pv_validate_name_ref(step.name_ref, name_count);
+        rc = lp_pv_validate_name_ref((uint32_t)step.name_ref, name_count);
         if (rc != LITENPU_OK) {
-            return rc;
+            return lp_ldi_fail(diag, rc, LP_SECTION_ID_STEPS, i,
+                               LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_NAME_REF,
+                               name_count, step.name_ref);
         }
         if (step.waits_count > (uint32_t)LP_MAX_WAITS_PER_STEP) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_WAITS_COUNT,
+                               (uint64_t)LP_MAX_WAITS_PER_STEP, step.waits_count);
         }
         if (step.access_count > (uint32_t)LP_MAX_ACCESS_PER_STEP) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_ACCESS_COUNT,
+                               (uint64_t)LP_MAX_ACCESS_PER_STEP, step.access_count);
         }
-        if ((uint64_t)step.waits_offset + (uint64_t)step.waits_count > (uint64_t)waits_count ||
-            (uint64_t)step.access_offset + (uint64_t)step.access_count > (uint64_t)access_count ||
+        if ((uint64_t)step.waits_offset + (uint64_t)step.waits_count >
+                (uint64_t)waits_count ||
+            (uint64_t)step.access_offset + (uint64_t)step.access_count >
+                (uint64_t)access_count ||
             (uint64_t)step.tile_loop.stage_offset +
-                (uint64_t)step.tile_loop.stage_count > (uint64_t)stage_count) {
-            return LITENPU_ERR_BAD_PLAN;
+                    (uint64_t)step.tile_loop.stage_count >
+                (uint64_t)stage_count) {
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_WAITS_OFFSET, 0u, 0u);
         }
         for (a = 0u; a < step.access_count; ++a) {
             lp_access_t acc;
-            lp_pv_unpack_access(steps_raw + access_off +
-                                ((size_t)(step.access_offset + a) * LP_ACCESS_BYTES), &acc);
+            uint32_t    field_off = steps_off + (uint32_t)access_off +
+                                    (step.access_offset + a) * LP_ACCESS_BYTES;
+            lp_ldi_unpack_access(steps_raw + access_off +
+                                 (size_t)(step.access_offset + a) * LP_ACCESS_BYTES,
+                                 &acc);
             if (acc.mode > (uint8_t)LP_ACCESS_RW) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   field_off + LP_ACCESS_OFFSET_MODE,
+                                   (uint64_t)LP_ACCESS_RW, acc.mode);
             }
             if (acc.reserved != 0u) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   field_off + LP_ACCESS_OFFSET_RESERVED,
+                                   0u, acc.reserved);
             }
             if (acc.flags != 0u) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   field_off + LP_ACCESS_OFFSET_FLAGS,
+                                   0u, acc.flags);
             }
             if ((uint32_t)acc.buffer_slot >= buffer_count) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   field_off + LP_ACCESS_OFFSET_BUFFER_SLOT,
+                                   (uint64_t)buffer_count, acc.buffer_slot);
             }
             if ((uint64_t)acc.byte_offset + (uint64_t)acc.byte_len >
-                lp_pv_buffer_size(buffers_raw, (uint32_t)acc.buffer_slot)) {
-                return LITENPU_ERR_BAD_PLAN;
+                lp_ldi_buffer_size(buffers_raw, (uint32_t)acc.buffer_slot)) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   field_off + LP_ACCESS_OFFSET_BYTE_LEN,
+                                   lp_ldi_buffer_size(buffers_raw,
+                                                      (uint32_t)acc.buffer_slot),
+                                   (uint64_t)acc.byte_offset +
+                                       (uint64_t)acc.byte_len);
             }
         }
         if (step.payload_size > 0u) {
             if ((uint64_t)step.payload_offset + (uint64_t)step.payload_size >
                 (uint64_t)constants_size) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   pos + LP_STEP_OFFSET_PAYLOAD_OFFSET,
+                                   constants_size,
+                                   (uint64_t)step.payload_offset +
+                                       step.payload_size);
             }
         } else if (step.payload_offset > constants_size) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_PAYLOAD_OFFSET,
+                               constants_size, step.payload_offset);
         }
         if (step.payload_kind == (uint8_t)LP_PAYLOAD_GEMM) {
             const uint8_t *cp;
-            uint32_t params_off;
-            uint32_t params_size;
-            uint16_t input_ref;
-            uint16_t input2_ref;
-            uint16_t weight_ref;
-            uint16_t output_ref;
-            uint16_t epi_ref;
-            uint16_t lut_ref;
+            lp_compute_payload_t pl;
+            uint16_t refs[6];
+            uint32_t r;
             if (step.payload_size != (uint32_t)LP_COMPUTE_PAYLOAD_BYTES) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   pos + LP_STEP_OFFSET_PAYLOAD_SIZE,
+                                   (uint64_t)LP_COMPUTE_PAYLOAD_BYTES,
+                                   step.payload_size);
             }
             cp = constants_raw + step.payload_offset;
-            input_ref = lp_pv_rd16(cp + LP_COMPUTE_PAYLOAD_OFFSET_INPUT_TENSOR);
-            input2_ref = lp_pv_rd16(cp + LP_COMPUTE_PAYLOAD_OFFSET_INPUT2_TENSOR);
-            weight_ref = lp_pv_rd16(cp + LP_COMPUTE_PAYLOAD_OFFSET_WEIGHT_TENSOR);
-            output_ref = lp_pv_rd16(cp + LP_COMPUTE_PAYLOAD_OFFSET_OUTPUT_TENSOR);
-            epi_ref = lp_pv_rd16(cp + LP_COMPUTE_PAYLOAD_OFFSET_EPILOGUE_TENSOR);
-            lut_ref = lp_pv_rd16(cp + LP_COMPUTE_PAYLOAD_OFFSET_LUT_TENSOR);
-            params_off = lp_pv_rd32(cp + LP_COMPUTE_PAYLOAD_OFFSET_PARAMS_OFFSET);
-            params_size = lp_pv_rd32(cp + LP_COMPUTE_PAYLOAD_OFFSET_PARAMS_SIZE);
-            if ((input_ref != (uint16_t)LP_GEMM_TENSOR_REF_NONE &&
-                 (uint32_t)input_ref >= tensor_count) ||
-                (input2_ref != (uint16_t)LP_GEMM_TENSOR_REF_NONE &&
-                 (uint32_t)input2_ref >= tensor_count) ||
-                (weight_ref != (uint16_t)LP_GEMM_TENSOR_REF_NONE &&
-                 (uint32_t)weight_ref >= tensor_count) ||
-                (output_ref != (uint16_t)LP_GEMM_TENSOR_REF_NONE &&
-                 (uint32_t)output_ref >= tensor_count) ||
-                (epi_ref != (uint16_t)LP_GEMM_TENSOR_REF_NONE &&
-                 (uint32_t)epi_ref >= tensor_count) ||
-                (lut_ref != (uint16_t)LP_GEMM_TENSOR_REF_NONE &&
-                 (uint32_t)lut_ref >= tensor_count)) {
-                return LITENPU_ERR_BAD_PLAN;
+            (void)lp_ldi_unpack_compute_payload(cp, &pl);
+            refs[0] = pl.input_tensor;
+            refs[1] = pl.input2_tensor;
+            refs[2] = pl.weight_tensor;
+            refs[3] = pl.output_tensor;
+            refs[4] = pl.epilogue_tensor;
+            refs[5] = pl.lut_tensor;
+            for (r = 0u; r < 6u; ++r) {
+                if (refs[r] != (uint16_t)LP_GEMM_TENSOR_REF_NONE &&
+                    (uint32_t)refs[r] >= tensor_count) {
+                    return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                       LP_SECTION_ID_STEPS, i,
+                                       LP_LOAD_INDEX_NONE,
+                                       constants_off + step.payload_offset +
+                                           (4u + r * 2u),
+                                       tensor_count, refs[r]);
+                }
             }
-            if (params_size > 0u &&
-                (uint64_t)params_off + (uint64_t)params_size >
-                (uint64_t)constants_size) {
-                return LITENPU_ERR_BAD_PLAN;
+            if (pl.params_size > 0u &&
+                (uint64_t)pl.params_offset + (uint64_t)pl.params_size >
+                    (uint64_t)constants_size) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   pos + LP_STEP_OFFSET_PAYLOAD_OFFSET,
+                                   constants_size,
+                                   (uint64_t)pl.params_offset + pl.params_size);
             }
-            if (lp_pv_rd32(cp + LP_COMPUTE_PAYLOAD_OFFSET_RESERVED0) != 0u ||
-                lp_pv_rd32(cp + LP_COMPUTE_PAYLOAD_OFFSET_RESERVED1) != 0u) {
-                return LITENPU_ERR_BAD_PLAN;
+            if (pl.reserved0 != 0u || pl.reserved1 != 0u) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   constants_off + step.payload_offset,
+                                   0u,
+                                   pl.reserved0 != 0u ?
+                                       pl.reserved0 : pl.reserved1);
             }
         }
         if (step.template_size > LP_MAX_TEMPLATE_BYTES) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_TEMPLATE_SIZE,
+                               (uint64_t)LP_MAX_TEMPLATE_BYTES,
+                               step.template_size);
         }
         if (step.template_size > 0u) {
             if ((uint64_t)step.template_offset + (uint64_t)step.template_size >
                 (uint64_t)templates_size) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   pos + LP_STEP_OFFSET_TEMPLATE_OFFSET,
+                                   templates_size,
+                                   (uint64_t)step.template_offset +
+                                       step.template_size);
             }
-            if ((step.template_offset % (uint32_t)LP_HWD_BYTES) != 0u ||
-                (step.template_size % (uint32_t)LP_HWD_BYTES) != 0u) {
-                return LITENPU_ERR_BAD_PLAN;
+            if ((step.template_size % (uint32_t)LP_HWD_BYTES) != 0u ||
+                (step.template_offset % (uint32_t)LP_HWD_BYTES) != 0u) {
+                int size_misaligned =
+                    (step.template_size % (uint32_t)LP_HWD_BYTES) != 0u;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   pos + (size_misaligned ?
+                                       LP_STEP_OFFSET_TEMPLATE_SIZE :
+                                       LP_STEP_OFFSET_TEMPLATE_OFFSET),
+                                   (uint64_t)LP_HWD_BYTES,
+                                   size_misaligned ? step.template_size :
+                                                     step.template_offset);
             }
             {
                 uint64_t lo_i = (uint64_t)step.template_offset;
@@ -2563,32 +3984,42 @@ static int lp_pv_validate_v6_package_ctx(
                     lp_step_t other;
                     uint64_t  lo_j;
                     uint64_t  hi_j;
-                    lp_pv_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES, &other);
+                    lp_ldi_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES,
+                                       &other);
                     if (other.template_size == 0u) {
                         continue;
                     }
                     lo_j = (uint64_t)other.template_offset;
                     hi_j = lo_j + (uint64_t)other.template_size;
                     if (lo_i < hi_j && lo_j < hi_i) {
-                        return LITENPU_ERR_BAD_PLAN;
+                        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                           LP_SECTION_ID_STEPS, i,
+                                           LP_LOAD_INDEX_NONE,
+                                           pos + LP_STEP_OFFSET_TEMPLATE_OFFSET,
+                                           lo_j, lo_i);
                     }
                 }
             }
         } else if (step.template_offset > templates_size) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_TEMPLATE_OFFSET,
+                               templates_size, step.template_offset);
         }
         if (step.tile_loop.reserved0 != 0u || step.tile_loop.reserved1 != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
+                               i, LP_LOAD_INDEX_NONE,
+                               pos + LP_STEP_OFFSET_TILE_LOOP +
+                                   LP_TILE_LOOP_OFFSET_RESERVED0,
+                               0u,
+                               step.tile_loop.reserved0 != 0u ?
+                                   step.tile_loop.reserved0 :
+                                   step.tile_loop.reserved1);
         }
         rc = lp_pv_validate_tile_loop_raw(
-            &step,
-            steps_raw + stage_off,
-            stage_count,
-            steps_raw + access_off,
-            access_count,
-            buffers_raw,
-            buffer_count,
-            1);
+            &step, i, steps_raw + stage_off, stage_count,
+            steps_raw + access_off, access_count,
+            buffers_raw, buffer_count, 1, steps_off, diag);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -2599,19 +4030,32 @@ static int lp_pv_validate_v6_package_ctx(
                 (uint64_t)step.template_size !=
                     (uint64_t)step.tile_loop.tile_count *
                         (uint64_t)LP_HWD_BYTES) {
-                return LITENPU_ERR_BAD_PLAN;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN,
+                                   LP_SECTION_ID_STEPS, i, LP_LOAD_INDEX_NONE,
+                                   pos + LP_STEP_OFFSET_TEMPLATE_SIZE,
+                                   (uint64_t)step.tile_loop.tile_count *
+                                       LP_HWD_BYTES,
+                                   step.template_size);
             }
             if (step.tile_loop.pipe_depth > 0u) {
                 has_pipelined = 1;
+                if (piped_step == LP_LOAD_INDEX_NONE) {
+                    piped_step = i;
+                    piped_depth = (uint32_t)step.tile_loop.pipe_depth;
+                }
             }
         }
     }
     if ((templates_size % (uint32_t)LP_HWD_BYTES) != 0u ||
         ph.template_count != templates_size / (uint32_t)LP_HWD_BYTES) {
-        return LITENPU_ERR_BAD_PLAN;
+        return lp_ldi_fail(diag, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TEMPLATES,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           templates_off, (uint64_t)ph.template_count,
+                           templates_size / (uint32_t)LP_HWD_BYTES);
     }
     rc = lp_pv_validate_waits_raw(steps_raw, step_count,
-                                  steps_raw + waits_off, waits_count);
+                                  steps_raw + waits_off, waits_count,
+                                  steps_off, diag);
     if (rc != LITENPU_OK) {
         return rc;
     }
@@ -2619,38 +4063,45 @@ static int lp_pv_validate_v6_package_ctx(
         steps_raw, step_count,
         steps_raw + waits_off, waits_count,
         steps_raw + access_off, access_count,
-        buffers_raw, buffer_count);
+        buffers_raw, buffer_count, steps_off, diag);
     if (rc != LITENPU_OK) {
         return rc;
     }
     rc = lp_pv_validate_relocs_raw(relocs_raw, reloc_count,
                                    steps_raw, step_count,
                                    buffer_count,
-                                   templates_raw, templates_size);
+                                   templates_raw, templates_size,
+                                   steps_off, relocs_off, diag);
     if (rc != LITENPU_OK) {
         return rc;
     }
     for (i = 0u; i < templates_size / (uint32_t)LP_HWD_BYTES; ++i) {
         const uint8_t *desc = templates_raw + (size_t)i * LP_HWD_BYTES;
-        uint32_t w15 = lp_hwd_load_le32(desc + LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+        uint32_t w15 = lp_hwd_load_le32(desc +
+                                        LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
         uint32_t opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
         if (opcode > (uint32_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE) {
-            return LITENPU_ERR_BAD_PACKAGE;
+            return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                               LP_SECTION_ID_TEMPLATES, LP_LOAD_INDEX_NONE, i,
+                               templates_off + (i * LP_HWD_BYTES) +
+                                   LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET,
+                               (uint64_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE,
+                               opcode);
         }
         if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
             uint32_t space_id = lp_hwd_get_addr_space_cfg_op_space_id(w15);
             if (space_id > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
-                return LITENPU_ERR_BAD_PACKAGE;
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_TEMPLATES,
+                                   LP_LOAD_INDEX_NONE, i,
+                                   templates_off + (i * LP_HWD_BYTES) +
+                                       LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET,
+                                   (uint64_t)LP_HWD_MAX_SET_BASE_SPACE_ID,
+                                   space_id);
             }
         }
     }
     if ((ctx->flags & LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG) != 0u) {
-        /*
-         * Descriptor config evaluation depends only on the immutable 64-byte
-         * descriptor and the fixed hardware validation context. Many plans emit
-         * repeated byte-identical descriptors; evaluate each unique descriptor
-         * once using a bounded stack hash table (fallback: evaluate all).
-         */
         const uint32_t dedup_cap = 256u;
         uint32_t dedup_idx[256];
         uint32_t template_count = templates_size / (uint32_t)LP_HWD_BYTES;
@@ -2667,9 +4118,11 @@ static int lp_pv_validate_v6_package_ctx(
             int duplicate = 0;
             int inserted = 0;
             int desc_rc;
+            lp_hwd_eval_result_t eres;
+            int eval_rc = LP_HWD_RULE_ERR_EINVAL;
 
             for (k = 0u; k < 16u; ++k) {
-                h ^= lp_pv_rd32(desc + (size_t)k * 4u);
+                h ^= lp_ldi_rd32(desc + (size_t)k * 4u);
                 h *= 16777619u;
             }
             slot = h & (dedup_cap - 1u);
@@ -2701,26 +4154,100 @@ static int lp_pv_validate_v6_package_ctx(
             if (duplicate != 0) {
                 continue;
             }
-            desc_rc = lp_ld_eval_desc_full_ctx(desc, ctx, NULL, NULL);
+            desc_rc = lp_ld_eval_desc_full_ctx(desc, ctx, &eres, &eval_rc);
             if (desc_rc != LITENPU_OK) {
-                return desc_rc;
+                uint32_t owner = lp_pv_owner_step_for_template(
+                    steps_raw, step_count, i * (uint32_t)LP_HWD_BYTES);
+                uint64_t exp_val = 0ULL;
+                uint64_t act_val = (uint64_t)eval_rc;
+                if (desc_rc == LITENPU_ERR_HW_CAPS_MISMATCH) {
+                    exp_val = (uint64_t)eres.required_features;
+                    act_val = (uint64_t)ctx->available_features;
+                }
+                return lp_ldi_fail(diag, desc_rc, LP_SECTION_ID_TEMPLATES,
+                                   owner, i,
+                                   templates_off + (i * (uint32_t)LP_HWD_BYTES),
+                                   exp_val, act_val);
             }
             (void)inserted;
         }
     }
     if (has_pipelined != 0) {
-        return LITENPU_ERR_UNSUPPORTED_OP;
+        return lp_ldi_fail(diag, LITENPU_ERR_UNSUPPORTED_OP, LP_SECTION_ID_STEPS,
+                           piped_step, LP_LOAD_INDEX_NONE,
+                           steps_off + piped_step * LP_STEP_BYTES +
+                               LP_STEP_OFFSET_TILE_LOOP +
+                               LP_TILE_LOOP_OFFSET_PIPE_DEPTH,
+                           0u, piped_depth);
     }
     if (expected_hw_geometry != NULL) {
-        rc = lp_hw_geometry_validate(&geom, expected_hw_geometry);
-        if (rc != LITENPU_OK) {
-            return rc;
+        uint32_t field_off = 0u;
+        uint64_t exp_val = 0ULL;
+        uint64_t act_val = 0ULL;
+        int mismatch = 0;
+        if (expected_hw_geometry->tile_m != geom.tile_m) {
+            field_off = LP_HW_GEOMETRY_OFFSET_TILE_M;
+            exp_val = expected_hw_geometry->tile_m;
+            act_val = geom.tile_m;
+            mismatch = 1;
+        } else if (expected_hw_geometry->tile_n != geom.tile_n) {
+            field_off = LP_HW_GEOMETRY_OFFSET_TILE_N;
+            exp_val = expected_hw_geometry->tile_n;
+            act_val = geom.tile_n;
+            mismatch = 1;
+        } else if (expected_hw_geometry->tile_k != geom.tile_k) {
+            field_off = LP_HW_GEOMETRY_OFFSET_TILE_K;
+            exp_val = expected_hw_geometry->tile_k;
+            act_val = geom.tile_k;
+            mismatch = 1;
+        } else if (expected_hw_geometry->simd_k != geom.simd_k) {
+            field_off = LP_HW_GEOMETRY_OFFSET_SIMD_K;
+            exp_val = expected_hw_geometry->simd_k;
+            act_val = geom.simd_k;
+            mismatch = 1;
+        } else if (expected_hw_geometry->lanes_n != geom.lanes_n) {
+            field_off = LP_HW_GEOMETRY_OFFSET_LANES_N;
+            exp_val = expected_hw_geometry->lanes_n;
+            act_val = geom.lanes_n;
+            mismatch = 1;
+        } else if (expected_hw_geometry->dma_bus_width != geom.dma_bus_width) {
+            field_off = LP_HW_GEOMETRY_OFFSET_DMA_BUS_WIDTH;
+            exp_val = expected_hw_geometry->dma_bus_width;
+            act_val = geom.dma_bus_width;
+            mismatch = 1;
+        } else if (expected_hw_geometry->onchip_arena_bytes !=
+                   geom.onchip_arena_bytes) {
+            field_off = LP_HW_GEOMETRY_OFFSET_ONCHIP_ARENA_BYTES;
+            exp_val = expected_hw_geometry->onchip_arena_bytes;
+            act_val = geom.onchip_arena_bytes;
+            mismatch = 1;
+        }
+        if (mismatch != 0) {
+            return lp_ldi_fail(diag, LITENPU_ERR_HW_CAPS_MISMATCH, 0u,
+                               LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                               LP_PKG_V6_HEADER_OFFSET_HW_GEOMETRY + field_off,
+                               exp_val, act_val);
         }
     }
     if ((required_features & ~available_features) != 0u) {
-        return LITENPU_ERR_HW_CAPS_MISMATCH;
+        return lp_ldi_fail(diag, LITENPU_ERR_HW_CAPS_MISMATCH, 0u,
+                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE,
+                           LP_PKG_V6_HEADER_OFFSET_REQUIRED_FEATURES,
+                           required_features, available_features);
     }
-    (void)lp_pv_buffer_copies;
+    rc = lp_pv_validate_load_hardening(
+        buffers_raw, buffer_count, buffers_off, templates_size, reloc_count,
+        tensors_raw, tensor_count, tensors_off, diag);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    rc = lp_pv_validate_constants_payload(
+        constants_raw, constants_size, constants_off, &ph,
+        steps_raw, step_count, steps_off, buffers_raw, buffer_count,
+        templates_size, diag);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
     return LITENPU_OK;
 }
 
@@ -2759,29 +4286,14 @@ int lp_plan_validate_v6_package_ctx(
     uint32_t                           pkg_bytes,
     const lp_plan_validation_context_t *ctx)
 {
-    return lp_pv_validate_v6_package_ctx(pkg_data, pkg_bytes, ctx);
+    return lp_pv_validate_v6_package_ctx_diag(pkg_data, pkg_bytes, ctx, NULL);
 }
 
-int lp_plan_validate_v6_package(
-    const void             *pkg_data,
-    uint32_t                pkg_bytes,
-    const lp_hw_geometry_t *expected_hw_geometry,
-    uint32_t                available_features)
+int lp_plan_validate_v6_package_ctx_diag(
+    const void                        *pkg_data,
+    uint32_t                           pkg_bytes,
+    const lp_plan_validation_context_t *ctx,
+    lp_load_diag_t                    *diag)
 {
-    lp_plan_validation_context_t ctx;
-
-    {
-        uint8_t *p = (uint8_t *)&ctx;
-        size_t   n;
-        for (n = 0u; n < sizeof(ctx); ++n) {
-            p[n] = 0u;
-        }
-    }
-    ctx.available_features = available_features;
-    if (expected_hw_geometry != NULL) {
-        ctx.hw_geometry = *expected_hw_geometry;
-    } else {
-        ctx.flags |= LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH;
-    }
-    return lp_pv_validate_v6_package_ctx(pkg_data, pkg_bytes, &ctx);
+    return lp_pv_validate_v6_package_ctx_diag(pkg_data, pkg_bytes, ctx, diag);
 }

@@ -55,7 +55,6 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUILD_DIR = get_build_dir("refactor", "P4", "SCHEMA")
 _PROBE_SRC = _REPO_ROOT / "test" / "c_fixtures" / "v6_loader_probe.c"
 _LOADER_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"
-_LOADER_DIAG_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader_diag.c"
 _VALIDATOR_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
 _INCLUDE_DIR = _REPO_ROOT / "driver" / "include" / "internal"
 
@@ -136,14 +135,12 @@ def _compile_probe() -> Path:
     cc = _find_cc()
     _BUILD_DIR.mkdir(parents=True, exist_ok=True)
     loader_obj = _BUILD_DIR / "litenpu_plan_loader.o"
-    loader_diag_obj = _BUILD_DIR / "litenpu_plan_loader_diag.o"
     validator_obj = _BUILD_DIR / "litenpu_plan_validator.o"
     probe_obj = _BUILD_DIR / "v6_loader_probe.o"
     probe_bin = _BUILD_DIR / "v6_loader_probe"
     cflags = ["-std=c99", "-Wall", "-Wextra", "-Werror", "-I", str(_INCLUDE_DIR)]
     compile_steps = (
         (loader_obj, _LOADER_SRC),
-        (loader_diag_obj, _LOADER_DIAG_SRC),
         (validator_obj, _VALIDATOR_SRC),
         (probe_obj, _PROBE_SRC),
     )
@@ -154,7 +151,7 @@ def _compile_probe() -> Path:
             raise AssertionError(
                 f"strict C99 compile failed for {src.name}:\n{proc.stdout}{proc.stderr}"
             )
-    link = [*cc, str(probe_obj), str(loader_obj), str(loader_diag_obj),
+    link = [*cc, str(probe_obj), str(loader_obj),
             str(validator_obj), "-o", str(probe_bin)]
     proc = subprocess.run(link, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:

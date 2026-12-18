@@ -169,31 +169,21 @@ static inline void litenpu_v6_rebase_views(
 }
 
 /*
- * Validate and decode the v6 LCP2 CONSTANTS directory (contract schema v2) and
- * expose the V6IoRecord array location. An empty CONSTANTS section is accepted
- * only when the plan declares zero IO records (minimal schema-only packages).
+ * Decode the v6 LCP2 CONSTANTS directory (contract schema v2) and expose the
+ * V6IoRecord array location. Pure unpack/defensive reader: full LCP2 header
+ * validation happens once at load time in `litenpu_plan_validator.c`.
  */
 static inline int litenpu_v6_parse_constants_header(
     const lp_loaded_package_t      *pkg,
     litenpu_v6_constants_header_t  *out)
 {
     const uint8_t *raw;
-    uint32_t       total;
-    uint64_t       op_size;
-    uint64_t       io_count;
-    uint32_t       offs[6];
-    uint32_t       sizes[6];
-    uint32_t       i;
-    uint32_t       j;
 
     if (pkg == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
     litenpu_drv_memzero(out, sizeof(*out));
     if (pkg->constants_bytes == 0u) {
-        if (pkg->plan.num_io != 0u) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
         return LITENPU_OK;
     }
     raw = pkg->constants_raw;
@@ -216,105 +206,7 @@ static inline int litenpu_v6_parse_constants_header(
     out->io_records_offset = litenpu_v6_rd32(raw + 52u);
     out->io_records_size  = litenpu_v6_rd32(raw + 56u);
     out->total_size       = litenpu_v6_rd32(raw + 60u);
-
-    if (out->magic != LITENPU_V6_LCP2_MAGIC ||
-        out->version != LITENPU_V6_LCP2_VERSION) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    total = out->total_size;
-    if (total != pkg->constants_bytes ||
-        total < LITENPU_V6_LCP2_HEADER_BYTES ||
-        (total % (uint32_t)LP_PKG_ALIGNMENT) != 0u) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    offs[0]  = out->weights_offset;   sizes[0] = out->weights_size;
-    offs[1]  = out->epilogue_offset;  sizes[1] = out->epilogue_size;
-    offs[2]  = out->params_offset;    sizes[2] = out->params_size;
-    offs[3]  = out->aux_offset;       sizes[3] = out->aux_size;
-    offs[4]  = out->op_records_offset; sizes[4] = out->op_records_size;
-    offs[5]  = out->io_records_offset; sizes[5] = out->io_records_size;
-    for (i = 0u; i < 6u; ++i) {
-        if (offs[i] < LITENPU_V6_LCP2_HEADER_BYTES ||
-            (offs[i] % (uint32_t)LP_PKG_ALIGNMENT) != 0u ||
-            (sizes[i] % (uint32_t)LP_PKG_ALIGNMENT) != 0u ||
-            (uint64_t)offs[i] + (uint64_t)sizes[i] > (uint64_t)total) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-    }
-    for (i = 0u; i < 6u; ++i) {
-        if (sizes[i] == 0u) {
-            continue;
-        }
-        for (j = i + 1u; j < 6u; ++j) {
-            uint64_t si;
-            uint64_t ei;
-            uint64_t sj;
-            uint64_t ej;
-            if (sizes[j] == 0u) {
-                continue;
-            }
-            si = (uint64_t)offs[i];
-            ei = si + (uint64_t)sizes[i];
-            sj = (uint64_t)offs[j];
-            ej = sj + (uint64_t)sizes[j];
-            if (si < ej && sj < ei) {
-                return LITENPU_ERR_BAD_PACKAGE;
-            }
-        }
-    }
-    op_size = (uint64_t)out->record_count * (uint64_t)LITENPU_V6_OP_RECORD_BYTES;
-    if (op_size != (uint64_t)out->op_records_size) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    if (out->record_count != pkg->plan.step_count) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    if ((out->io_records_size % LITENPU_V6_IO_RECORD_BYTES) != 0u) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    io_count = (uint64_t)(out->io_records_size / LITENPU_V6_IO_RECORD_BYTES);
-    if (io_count != (uint64_t)pkg->plan.num_io) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
     return LITENPU_OK;
-}
-
-static inline int litenpu_v6_validate_utf8(const uint8_t *s, uint32_t len)
-{
-    uint32_t i = 0u;
-    while (i < len) {
-        uint8_t  b = s[i];
-        uint32_t need;
-        uint32_t j;
-        if (b < 0x80u) {
-            i += 1u;
-            continue;
-        } else if ((b & 0xE0u) == 0xC0u) {
-            if (b < 0xC2u) {
-                return 0;
-            }
-            need = 1u;
-        } else if ((b & 0xF0u) == 0xE0u) {
-            need = 2u;
-        } else if ((b & 0xF8u) == 0xF0u) {
-            if (b > 0xF4u) {
-                return 0;
-            }
-            need = 3u;
-        } else {
-            return 0;
-        }
-        if (i + need >= len) {
-            return 0;
-        }
-        for (j = 1u; j <= need; ++j) {
-            if ((s[i + j] & 0xC0u) != 0x80u) {
-                return 0;
-            }
-        }
-        i += 1u + need;
-    }
-    return 1;
 }
 
 /* Decode one 64-byte v6 V6IoRecord from the LCP2 io_records region. */
@@ -328,7 +220,6 @@ static inline int litenpu_v6_read_io_record(
     uint64_t       off;
     uint32_t       io_count;
     uint32_t       i;
-    bool           seen_nul = false;
 
     if (pkg == NULL || ch == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -365,45 +256,12 @@ static inline int litenpu_v6_read_io_record(
     out->prepack_kind      = raw[61];
     out->prepack_pad_value = raw[62];
     out->prepack_flags     = raw[63];
-
-    if (out->direction > (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    if (out->dtype < (uint8_t)LITENPU_DTYPE_INT8 ||
-        out->dtype > (uint8_t)LITENPU_DTYPE_FP32) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    if (out->ndim == 0u || out->ndim > 4u) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    for (i = 0u; i < 24u; ++i) {
-        if (seen_nul) {
-            if (out->name[i] != '\0') {
-                return LITENPU_ERR_BAD_PACKAGE;
-            }
-        } else if (out->name[i] == '\0') {
-            seen_nul = true;
-        }
-    }
-    {
-        uint32_t name_len = 0u;
-        while (name_len < 24u && out->name[name_len] != '\0') {
-            ++name_len;
-        }
-        if (litenpu_v6_validate_utf8((const uint8_t *)out->name, name_len) == 0) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-    }
     if (out->dtype == (uint8_t)LITENPU_DTYPE_UINT8 ||
         out->dtype == (uint8_t)LITENPU_DTYPE_UINT4) {
         out->zp = (int8_t)(uint8_t)raw[2];
     } else {
         int z = (raw[2] >= 128u) ? ((int)raw[2] - 256) : (int)raw[2];
         out->zp = (int8_t)z;
-    }
-    if ((uint64_t)out->arena_offset + (uint64_t)out->byte_size >
-        (uint64_t)pkg->plan.total_arena_bytes) {
-        return LITENPU_ERR_BOUNDS;
     }
     return LITENPU_OK;
 }

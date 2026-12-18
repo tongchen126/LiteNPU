@@ -14,41 +14,21 @@
  * `litenpu_plan_contract_gen.h` via `litenpu_plan.h` / `litenpu_reloc.h`.
  *
  * Validation composition:
- *   - `lp_pkg_load_and_validate_ctx()` is the production runtime path: it passes
- *     an explicit device validation context (`lp_plan_validation_context_t`) to
- *     `lp_plan_validate_v6_package_ctx()`, which additionally validates every
- *     64-byte template descriptor through the generated full-config contract
- *     evaluator (`lp_hwd_eval_desc_ex(..., LP_HWD_EVAL_FLAG_CHECK_CONFIG)`) using
- *     the device geometry, effective feature mask, dtype mask, and on-chip
- *     capacity. The legacy `lp_pkg_load_and_validate()` wrapper keeps the frozen
- *     structural-only low-level fixture behavior (non-production).
- *   - Both loader entry points use the frozen Phase 3A schema / directory / CRC /
- *     plan / geometry / feature gate as the authoritative base, then fill typed
- *     views and apply additional hardening checks that do not break valid R1 /
- *     padded-row R1 packages:
- *       * reserved/undefined flags must be zero: package header, plan header,
- *         buffers, tensors, quant descriptors, memory spans;
- *       * tensor dimensions/tails/strides: nontrailing dims/elem_strides/
- *         byte_strides zero; valid_m/n/k within dims; product overflow check;
- *         dense logical elem_strides consistency (non-packed4); row_stride_bytes
- *         >= dense trailing-row bytes; explicit elem/byte stride bounds; outer
- *         byte stride may exceed dense bytes for row padding; offset_bytes within
- *         referenced buffer slot size;
- *       * layout kinds: TILED_BLOCKED accepted per the frozen contract (packed
- *         non-dense layouts skip dense stride checks while enforcing structural
- *         span/bounds/reserved checks); ONCHIP requires at least one span;
- *         RAW/PADDED_ROW/ONCHIP share generic dense stride checks;
- *       * quantization: NONE has scale/group/zp refs and zero_point cleared;
- *         nonzero modes require integer/quantized dtype, positive scale_count,
- *         scale range/group_scale_ref+4/zp_ref(+scale_count) bounds inside
- *         CONSTANTS, PER_TENSOR_* scale_count==1, PER_CHANNEL_SYM
- *         channel_offset+scale_count <= dims[0], GROUP_SYM requires 4-bit
- *         INT4/UINT4, symmetric modes zero_point==0, dtype-aware zero_point
- *         range for 8/4-bit dtypes;
- *       * steps/templates: non-COMPUTE_HW steps own no templates and no GEMM
- *         payload; per-step template ranges disjoint; every 64B template
- *         opcode in {TILE, OP_SET_BASE, OP_NOP_FENCE} and OP_SET_BASE space_id
- *         <= 6 (ONCHIP/7 rejected).
+ *   - `lp_pkg_load_and_validate_ctx()` is the production runtime path: it calls
+ *     the single-pass validator `lp_plan_validate_v6_package_ctx_diag()` with
+ *     the explicit device validation context (`lp_plan_validation_context_t`),
+ *     receiving the return code and structured diagnostics from one scan. That
+ *     validator enforces the schema / directory / CRC / plan / geometry /
+ *     feature gate plus all view-hardening checks (reserved flags, buffers
+ *     accounting, tensor dimensions/tails/strides, layout kinds, quantization,
+ *     steps/templates) and, when requested, every 64-byte template descriptor
+ *     through the generated full-config contract evaluator
+ *     (`lp_hwd_eval_desc_ex(..., LP_HWD_EVAL_FLAG_CHECK_CONFIG)`).
+ *   - On success the loader only builds typed views into the validated package
+ *     blob and computes model-resident/workspace accounting bytes; it never
+ *     repeats validation checks. Low-level callers can select structural-only
+ *     validation with a context whose `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG`
+ *     bit is clear.
  *   - Binding/relocation application is pure binding-time work: it validates
  *     `bo_slot -> {space_id, base_addr64, window_offset}` against template
  *     operand `AddrSpaceID`/`OP_SET_BASE` space metadata, enforces deterministic
@@ -195,9 +175,11 @@ int lp_load_read_compute_payload(
  * Validate and load a v6 package with an explicit device validation context
  * (production runtime model-load path). The context must be non-NULL; geometry,
  * available features, dtype mask, on-chip capacity, and the
- * `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG` flag are passed to
- * `lp_plan_validate_v6_package_ctx()`. Generated descriptor evaluator errors map
- * deterministically (see `lp_plan_validation_context_t`):
+ * `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG` flag drive the single-pass
+ * validator `lp_plan_validate_v6_package_ctx_diag()` (including view-hardening
+ * and optional full-config descriptor validation). Generated descriptor
+ * evaluator errors map deterministically (see
+ * `lp_plan_validation_context_t`):
  *   - EACCES / on-chip capacity -> LITENPU_ERR_ARENA_TOO_SMALL;
  *   - missing descriptor-required feature -> LITENPU_ERR_HW_CAPS_MISMATCH;
  *   - other EINVAL descriptor/config/span/dtype failures -> LITENPU_ERR_BAD_PACKAGE.
@@ -211,32 +193,6 @@ int lp_pkg_load_and_validate_ctx(
     const lp_plan_validation_context_t *ctx,
     lp_loaded_package_t               *out,
     lp_load_diag_t                    *diag);
-
-/*
- * Low-level structural-only compatibility wrapper (INTERNAL / NON-PRODUCTION).
- * Keeps the frozen Phase 3A schema/relocation/template-opcode/geometry/features
- * behavior and does NOT invoke the generated full-config descriptor evaluator;
- * low-level fixtures rely on this structural-only path. Production callers must
- * use `lp_pkg_load_and_validate_ctx()`.
- *   - v4/v5/unknown ABI -> LITENPU_ERR_BAD_ABI before payload parsing;
- *     bad magic -> LITENPU_ERR_BAD_MAGIC; truncation -> LITENPU_ERR_PKG_TRUNCATED;
- *     directory/CRC/FNV/hash/plan/schema/reloc/geometry/feature failures retain
- *     frozen Phase 3A error codes; malformed tensor/layout/quant/step/template
- *     hardening violations are rejected deterministically (BAD_PLAN/BAD_PACKAGE;
- *     TILED_BLOCKED is accepted with structural span/bounds/reserved checks).
- *   - `expected_geometry` may be NULL to skip device geometry matching.
- *   - `available_features` is the target capability bitmask; missing required
- *     feature bits -> LITENPU_ERR_HW_CAPS_MISMATCH.
- *   - `out` receives zeroed views on failure and populated views on success.
- *   - `diag` is optional and initialized on every call.
- */
-int lp_pkg_load_and_validate(
-    const void             *pkg,
-    uint32_t                pkg_bytes,
-    const lp_hw_geometry_t *expected_geometry,
-    uint32_t                available_features,
-    lp_loaded_package_t    *out,
-    lp_load_diag_t         *diag);
 
 /*
  * Pure zero-allocation admission check:

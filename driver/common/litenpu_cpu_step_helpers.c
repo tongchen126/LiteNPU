@@ -296,9 +296,6 @@ static int cs_step_access_span_len(
         if (rc != LITENPU_OK) {
             return rc;
         }
-        if (acc.mode > (uint8_t)LP_ACCESS_RW) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
         if (acc.buffer_slot == slot && acc.byte_offset == byte_offset &&
             (acc.mode == required_mode || acc.mode == (uint8_t)LP_ACCESS_RW)) {
             *len_out = acc.byte_len;
@@ -408,9 +405,6 @@ static int cs_step_require_access(
         rc = lp_load_read_access(ctx->loaded, step->access_offset + i, &acc);
         if (rc != LITENPU_OK) {
             return rc;
-        }
-        if (acc.mode > (uint8_t)LP_ACCESS_RW) {
-            return LITENPU_ERR_BAD_PLAN;
         }
         if (acc.buffer_slot != slot || acc.byte_offset != byte_offset ||
             (span_len != 0u && acc.byte_len != span_len)) {

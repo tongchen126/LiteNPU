@@ -16,10 +16,9 @@ Covers the explicit internal ``lp_plan_validation_context_t`` API:
     ``HW_CAPS_MISMATCH``, on-chip capacity -> ``ARENA_TOO_SMALL``, other
     descriptor/config/span/dtype failures -> ``BAD_PACKAGE``;
   * structured diagnostics report the offending template section/tile/owner step;
-  * valid compiler packages pass both the legacy structural loader API and the
-    new context API (with/without ONCHIP layouts);
-  * the legacy ``lp_pkg_load_and_validate`` / ``lp_plan_validate_v6_package``
-    entry points remain intentionally structural-only for low-level fixtures.
+  * valid compiler packages pass both the structural-only context path
+    (``LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG`` clear) and the full context
+    API (with/without ONCHIP layouts).
 """
 
 from __future__ import annotations
@@ -54,10 +53,6 @@ _WORK = Path(get_build_dir("refactor", "P7", "W0_B", "test_loader_validation_con
 _INCLUDE_DIR = _REPO_ROOT / "driver" / "include" / "internal"
 _SOURCES = (
     ("litenpu_plan_loader", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"),
-    (
-        "litenpu_plan_loader_diag",
-        _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader_diag.c",
-    ),
     ("litenpu_plan_validator", _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"),
 )
 
@@ -159,11 +154,12 @@ int main(void)
     ctx.onchip_bytes = h.onchip_bytes;
     ctx.flags = h.flags;
     if (h.mode == 0u) {
-        rc = lp_pkg_load_and_validate(
-            pkg, h.pkg_len,
-            (h.geom_present != 0u) ? &geom : NULL,
-            h.available_features,
-            &loaded, &diag);
+        /* Structural-only context path: CHECK_DESC_CONFIG clear. */
+        if (h.geom_present == 0u) {
+            ctx.flags |= LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH;
+        }
+        rc = lp_pkg_load_and_validate_ctx(
+            pkg, h.pkg_len, &ctx, &loaded, &diag);
     } else if (h.mode == 1u) {
         rc = lp_pkg_load_and_validate_ctx(
             pkg, h.pkg_len, &ctx, &loaded, &diag);
@@ -372,8 +368,8 @@ class TestLoaderValidationContext(unittest.TestCase):
             if "=" in line
         )
 
-    def test_01_valid_compiler_packages_pass_context_and_legacy(self) -> None:
-        # Legacy structural-only loader (CORE_BASE feature mask 0).
+    def test_01_valid_compiler_packages_pass_context_and_structural(self) -> None:
+        # Structural-only context loader (CORE_BASE feature mask 0).
         r0 = self._run_probe(
             self.core_pkg, mode=0,
             geometry=self.core_geom,
@@ -473,7 +469,7 @@ class TestLoaderValidationContext(unittest.TestCase):
         self.assertEqual(int(r["diag_section"]), int(ps.SECTION_ID_TEMPLATES))
         self.assertEqual(int(r["diag_tile"]), 0)
         self.assertEqual(int(r["diag_step"]), 0)
-        # Legacy structural-only API keeps accepting (documented non-production).
+        # Structural-only context path (CHECK_DESC_CONFIG clear) keeps accepting.
         r_legacy = self._run_probe(
             self.core_pkg, mode=0,
             geometry=self.core_geom,
@@ -532,7 +528,7 @@ class TestLoaderValidationContext(unittest.TestCase):
         )
         self.assertEqual(int(r2["rc"]), int(ps.LP_ERR_HW_CAPS_MISMATCH), r2)
 
-        # Legacy structural-only loader accepts the same mutated package.
+        # Structural-only context loader accepts the same mutated package.
         r_legacy = self._run_probe(
             mutated, mode=0,
             geometry=self.core_geom,

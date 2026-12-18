@@ -222,8 +222,18 @@ int main(int argc, char **argv)
     }
 
     memset(&loaded, 0, sizeof(loaded));
-    load_rc = lp_pkg_load_and_validate(
-        pkg, pkg_len, geom_ptr, available_features, &loaded, &diag);
+    {
+        lp_plan_validation_context_t ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.available_features = available_features;
+        if (geom_ptr != NULL) {
+            ctx.hw_geometry = *geom_ptr;
+        } else {
+            ctx.flags = LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH;
+        }
+        load_rc = lp_pkg_load_and_validate_ctx(
+            pkg, pkg_len, &ctx, &loaded, &diag);
+    }
 
     printf("load_rc=%d\n", load_rc);
     probe_print_diag("diag", &diag);

@@ -9,7 +9,7 @@
 Consolidates deterministic accept and reject behavior across the compiler packer
 (`compile_onnx_to_package`/`build_v6_package_from_onnx`/`parse_package`), CLI,
 `plan_schema` validator, clean-room `GoldenTileEmulator` oracle, and the C
-`lp_pkg_load_and_validate` loader probe:
+`lp_pkg_load_and_validate_ctx` loader probe:
 
   * valid v6 package positive accept through Python parser/schema/oracle/CLI/C loader;
   * v4/v5/unknown ABI (minimal and full mutated v6 package with corrupted payload)

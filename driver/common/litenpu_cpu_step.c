@@ -99,10 +99,6 @@ static int cs_build_desc_impl(
     if (rec == NULL || ctx == NULL || out_desc == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    rc = lp_validate_op_record(rec);
-    if (rc != LITENPU_OK) {
-        return rc;
-    }
     cs_zero(out_desc, sizeof(*out_desc));
     out_desc->op_type = (litenpu_op_t)rec->op_type;
     out_desc->caps    = ctx->caps;
@@ -2221,10 +2217,6 @@ int litenpu_cpu_step_exec(
 
     if (rec == NULL || ctx == NULL) {
         return LITENPU_ERR_NULL_PTR;
-    }
-    rc = lp_validate_op_record(rec);
-    if (rc != LITENPU_OK) {
-        return rc;
     }
     if (rec->op_type == (uint8_t)LITENPU_OP_NOP) {
         return LITENPU_OK;

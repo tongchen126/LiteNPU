@@ -155,143 +155,11 @@ int litenpu_exec_hw_prepass_needed(
     const lp_op_record_t *rec,
     bool                 *needed_out)
 {
-    bool im2col;
-
     if (rec == NULL || needed_out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    *needed_out = false;
-    im2col = ((rec->layer_flags &
-               (uint16_t)LITENPU_LAYER_FLAG_IM2COL_NEEDED) != 0u);
-    if (!im2col) {
-        return LITENPU_OK;
-    }
-    if (rec->op_type != (uint8_t)LITENPU_OP_CONV2D &&
-        rec->op_type != (uint8_t)LITENPU_OP_GEMM) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if ((rec->layer_flags &
-         (uint16_t)LITENPU_LAYER_FLAG_SPATIAL_IM2COL) != 0u) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    *needed_out = true;
-    return LITENPU_OK;
-}
-
-/* Step Validation & Decode ---------------------------------------------------------------------- */
-
-int litenpu_plan_validate_step_impl(
-    const lp_loaded_package_t   *loaded,
-    uint32_t                     step_index,
-    const lp_step_t             *step,
-    uint32_t                     templates_len,
-    const lp_constants_header_t *hdr,
-    lp_op_record_t              *op_record_out,
-    bool                        *have_op_record_out)
-{
-    int rc;
-
-    if (loaded == NULL || step == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (have_op_record_out != NULL) {
-        *have_op_record_out = false;
-    }
-    if (step->kind > (uint8_t)LP_STEP_SYNC_RANGE) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if (step->engine_id > (uint8_t)LP_ENGINE_SYNC) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if (step->payload_kind > (uint8_t)LP_PAYLOAD_GEMM) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if (step->tile_loop.pipe_depth > 0u) {
-        return LITENPU_ERR_UNSUPPORTED_OP;
-    }
-    if (step->kind != (uint8_t)LP_STEP_COMPUTE_HW &&
-        (step->tile_loop.tile_count != 0u ||
-         step->tile_loop.stage_count != 0u ||
-         step->tile_loop.pipe_depth != 0u)) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if (step->kind == (uint8_t)LP_STEP_COMPUTE_HW) {
-        uint64_t tend;
-        if (step->template_size == 0u ||
-            (step->template_size % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u ||
-            (step->template_offset % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        tend = (uint64_t)step->template_offset + (uint64_t)step->template_size;
-        if (tend > (uint64_t)templates_len) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        if ((step->tile_loop.tile_count != 0u ||
-             step->tile_loop.stage_count != 0u ||
-             step->tile_loop.pipe_depth != 0u)) {
-            if ((uint64_t)step->tile_loop.tile_count *
-                    (uint64_t)LP_HW_TILE_DESC_BYTES !=
-                (uint64_t)step->template_size) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
-            if (step->tile_loop.stage_count == 0u) {
-                return LITENPU_ERR_BAD_PLAN;
-            }
-        }
-        if (op_record_out != NULL) {
-            if (hdr != NULL) {
-                rc = lp_decode_step_op_record_hdr(loaded, hdr, step_index,
-                                                  op_record_out);
-            } else {
-                rc = lp_decode_step_op_record(loaded, step_index,
-                                              op_record_out);
-            }
-            if (rc != LITENPU_OK) {
-                return rc;
-            }
-        }
-        if (step->payload_kind == (uint8_t)LP_PAYLOAD_GEMM) {
-            lp_gemm_params_t gp;
-            rc = lp_decode_step_gemm_params(loaded, step_index, &gp);
-            if (rc != LITENPU_OK) {
-                return rc;
-            }
-        } else if (step->payload_kind != (uint8_t)LP_PAYLOAD_NONE) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        if (have_op_record_out != NULL) {
-            *have_op_record_out = true;
-        }
-        return LITENPU_OK;
-    }
-    if (step->template_size != 0u || step->template_offset != 0u) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if (step->payload_kind != (uint8_t)LP_PAYLOAD_NONE) {
-        return LITENPU_ERR_BAD_PLAN;
-    }
-    if (step->kind == (uint8_t)LP_STEP_SYNC_RANGE) {
-        /* Serial barrier: HW segments are already waited/synced in declared order. */
-        return LITENPU_OK;
-    }
-    if (step->kind == (uint8_t)LP_STEP_COMPACT_ROWS) {
-        /* Frozen v6 compiler never emits COMPACT_ROWS; no frozen transform payload exists. */
-        return LITENPU_ERR_UNSUPPORTED_OP;
-    }
-    if (op_record_out != NULL) {
-        if (hdr != NULL) {
-            rc = lp_decode_step_op_record_hdr(loaded, hdr, step_index,
-                                              op_record_out);
-        } else {
-            rc = lp_decode_step_op_record(loaded, step_index, op_record_out);
-        }
-        if (rc != LITENPU_OK) {
-            return rc;
-        }
-    }
-    if (have_op_record_out != NULL) {
-        *have_op_record_out = true;
-    }
+    *needed_out = ((rec->layer_flags &
+                    (uint16_t)LITENPU_LAYER_FLAG_IM2COL_NEEDED) != 0u);
     return LITENPU_OK;
 }
 
@@ -318,7 +186,6 @@ static void pc_free_block(litenpu_rt_model_t *rt, void *mem, int32_t pool_slot,
 static int pc_fill_cache(litenpu_rt_model_t *rt, litenpu_plan_cache_t *cache)
 {
     const lp_loaded_package_t *loaded = &rt->loaded;
-    uint32_t                   templates_len;
     uint32_t                   hw_layers = 0u;
     uint32_t                   cpu_layers = 0u;
     uint32_t                   layout_layers = 0u;
@@ -333,10 +200,6 @@ static int pc_fill_cache(litenpu_rt_model_t *rt, litenpu_plan_cache_t *cache)
     uint32_t                   i;
     int                        rc;
 
-    templates_len = loaded->templates_bytes;
-    if (templates_len > 0u && loaded->templates_raw == NULL) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
     rc = lp_decode_constants_for_package(loaded, &cache->constants_header);
     if (rc != LITENPU_OK) {
         return rc;
@@ -360,13 +223,13 @@ static int pc_fill_cache(litenpu_rt_model_t *rt, litenpu_plan_cache_t *cache)
         if (rc != LITENPU_OK) {
             return rc;
         }
-        rc = litenpu_plan_validate_step_impl(loaded, i, step, templates_len,
-                                             &cache->constants_header,
-                                             oprec, &have_op);
-        if (rc != LITENPU_OK) {
-            return rc;
-        }
-        if (have_op) {
+        if (step->kind != (uint8_t)LP_STEP_SYNC_RANGE) {
+            rc = lp_decode_step_op_record_hdr(loaded, &cache->constants_header,
+                                              i, oprec);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+            have_op = true;
             litenpu_plan_accum_ops(oprec, &logical_ops, &padded_ops);
         }
         if (step->kind == (uint8_t)LP_STEP_COMPUTE_HW) {
