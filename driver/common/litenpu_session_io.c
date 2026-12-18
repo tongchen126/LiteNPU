@@ -1319,15 +1319,12 @@ static bool sess_cache_key_matches(
     uint8_t                         is_output,
     uint8_t                         io_idx,
     uint8_t                         layout_xform,
+    bool                            want_native,
     const litenpu_io_info_t        *info,
     const litenpu_tensor_view_t    *view)
 {
     uint32_t d;
-    bool     want_native;
 
-    want_native = (!is_output &&
-                   sess_view_native_prepack_check(view, info, NULL) > 0)
-                      ? true : false;
     if (!e->valid || e->is_output != is_output || e->io_idx != io_idx ||
         e->dtype != view->dtype || e->layout != view->layout || e->ndim != view->ndim ||
         e->layout_xform != layout_xform ||
@@ -1509,10 +1506,15 @@ int sess_acquire_io_spec(
     size_t   need_staging = 0u;
     sess_shape_cache_entry_t *e = NULL;
     bool     cached_hit   = false;
+    bool     want_native  = false;
     int rc;
 
     litenpu_drv_memzero(res_out, sizeof(*res_out));
     res_out->view = *view;
+    if (!is_output && view != NULL && info != NULL &&
+        info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE) {
+        want_native = (sess_view_native_prepack_check(view, info, NULL) > 0);
+    }
 
     /*
      * Warm shape-cache fast path: look up the analyzed view descriptor before
@@ -1545,7 +1547,7 @@ int sess_acquire_io_spec(
             for (i = 0u; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
                 const sess_shape_cache_entry_t *ce = &sess->shape_cache[i];
                 if (sess_cache_key_matches(ce, is_output, io_idx, probe_xform,
-                                           info, view)) {
+                                           want_native, info, view)) {
                     hit = (int32_t)i;
                     break;
                 }
@@ -1585,7 +1587,7 @@ int sess_acquire_io_spec(
             for (i = 0u; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
                 const sess_shape_cache_entry_t *ce = &sess->shape_cache[i];
                 if (sess_cache_key_matches(ce, is_output, io_idx, layout_xform,
-                                           info, view)) {
+                                           want_native, info, view)) {
                     hit = (int32_t)i;
                     break;
                 }
@@ -1618,10 +1620,7 @@ int sess_acquire_io_spec(
                     e->info_dtype    = info->dtype;
                     e->info_layout   = info->layout;
                     e->prepack_kind  = info->prepack_kind;
-                    e->prepack_storage =
-                        (!is_output &&
-                         sess_view_native_prepack_check(view, info, NULL) > 0)
-                            ? true : false;
+                    e->prepack_storage = want_native;
                     e->ndim          = view->ndim;
                     e->is_contiguous = is_contig;
                     e->needs_quant   = needs_quant;

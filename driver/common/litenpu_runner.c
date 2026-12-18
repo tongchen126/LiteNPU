@@ -207,6 +207,20 @@ struct litenpu_runner {
     uint32_t                        batch_requested_slices;
     uint8_t                         async_state_ready;
     uint8_t                         has_width64_reloc;
+    /* Immutable batch-layout admission result cached once at init (avoids
+     * rescanning every relocation on each batch-state lookup). */
+    size_t                          batch_state_bytes_cached;
+    uint8_t                         batch_supported_cached;
+    uint8_t                         batch_support_ready;
+    /* Cached static workspace-binding template signature (invalidated by
+     * workspace mutation generation / device BO epoch changes). */
+    uint64_t                        baked_sig_cached;
+    uint32_t                        baked_sig_mutation;
+    uint32_t                        baked_sig_bo_epoch;
+    uint8_t                         baked_sig_valid;
+    /* Direct hot-path anchors into the runner workspace scratch. */
+    void                           *cache_fast;
+    void                           *batch_state_fast;
 };
 
 LITENPU_STATIC_ASSERT(sizeof(struct litenpu_runner) <= LITENPU_POOL_RUNNER_SLOT_BYTES,
@@ -300,6 +314,9 @@ typedef struct {
     uint8_t                   *desc_base;
     uint32_t                   in_stride;
     uint32_t                   out_stride;
+    uint32_t                   slice_dev_epoch;
+    uint8_t                    slice_epoch_valid;
+    uint8_t                    slice_pad[3];
     runner_batch_slice_sig_t   slice_sig;
     litenpu_bo_t               slice_bos[LITENPU_RUNNER_BATCH_MAX_ITEMS][LITENPU_RT_MAX_SLOTS];
     litenpu_runner_batch_item_t items[LITENPU_RUNNER_BATCH_MAX_ITEMS];
@@ -510,13 +527,16 @@ static int runner_template_sig_bindings(
     h = runner_sig_mix(h, (uint64_t)r->rt_model->loaded.templates_bytes);
     h = runner_sig_mix(h, (uint64_t)r->rt_model->loaded.reloc_count);
     h = runner_sig_mix(h, (uint64_t)r->has_width64_reloc);
+    if (!litenpu_rt_workspace_sync_begin(r->ws)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
     for (i = 0u; i < r->rt_model->slot_count; ++i) {
         lp_slot_binding_t b;
         int rc;
 
         litenpu_drv_memzero(&b, sizeof(b));
-        rc = litenpu_rt_workspace_get_slot_binding_ex(r->rt_model, r->ws, i,
-                                                      overrides, &b);
+        rc = litenpu_rt_workspace_get_slot_binding_ex_checked(
+            r->rt_model, r->ws, i, overrides, true, &b);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -538,7 +558,7 @@ static int runner_template_sig_bindings(
  * signature so stale baked descriptors are never reused. Caller-supplied
  * `static_desc_buf` is externally mutable, so its key is never cache-trusted.
  */
-static int runner_template_sig_baked(
+static int runner_template_sig_baked_compute(
     const litenpu_runner_t *r,
     uint64_t               *sig_out)
 {
@@ -552,6 +572,41 @@ static int runner_template_sig_baked(
     seed = runner_sig_mix(seed, (uint64_t)(uintptr_t)r->desc_buf);
     seed = runner_sig_mix(seed, (uint64_t)r->rt_model->loaded.templates_bytes);
     return runner_template_sig_bindings(r, NULL, seed, sig_out);
+}
+
+static int runner_template_sig_baked(
+    const litenpu_runner_t *r,
+    uint64_t               *sig_out)
+{
+    uint32_t mutation;
+    uint32_t bo_epoch;
+
+    if (r == NULL || r->rt_model == NULL || r->ws == NULL ||
+        r->dev == NULL || sig_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    mutation = litenpu_rt_workspace_mutation_generation(r->ws);
+    bo_epoch = r->dev->bo_epoch;
+    if (r->baked_sig_valid != 0u &&
+        r->baked_sig_mutation == mutation &&
+        r->baked_sig_bo_epoch == bo_epoch &&
+        litenpu_rt_workspace_sync_begin(r->ws)) {
+        *sig_out = r->baked_sig_cached;
+        return LITENPU_OK;
+    }
+    {
+        litenpu_runner_t *mr = (litenpu_runner_t *)(uintptr_t)r;
+        int rc = runner_template_sig_baked_compute(r, sig_out);
+        if (rc != LITENPU_OK) {
+            mr->baked_sig_valid = 0u;
+            return rc;
+        }
+        mr->baked_sig_cached = *sig_out;
+        mr->baked_sig_mutation = mutation;
+        mr->baked_sig_bo_epoch = bo_epoch;
+        mr->baked_sig_valid = 1u;
+    }
+    return LITENPU_OK;
 }
 
 static int runner_template_sig_stream(
@@ -589,19 +644,22 @@ static int runner_range_sync_add_slot(
     uint32_t                   slot,
     uint64_t                   offset_bytes,
     uint64_t                   size_bytes,
-    uint32_t                   dir)
+    uint32_t                   dir,
+    bool                       ws_validated)
 {
     int rc;
 
-    rc = litenpu_range_sync_plan_add_slot(plan, slot, offset_bytes,
-                                          size_bytes, dir);
+    rc = litenpu_range_sync_plan_add_slot_checked(plan, slot, offset_bytes,
+                                                  size_bytes, dir,
+                                                  ws_validated);
     if (rc == LITENPU_ERR_POOL_EXHAUSTED) {
         rc = runner_range_sync_flush(plan);
         if (rc != LITENPU_OK) {
             return rc;
         }
-        rc = litenpu_range_sync_plan_add_slot(plan, slot, offset_bytes,
-                                              size_bytes, dir);
+        rc = litenpu_range_sync_plan_add_slot_checked(plan, slot, offset_bytes,
+                                                      size_bytes, dir,
+                                                      ws_validated);
     }
     return rc;
 }
@@ -697,9 +755,11 @@ static int runner_validate_io(
         uint32_t storage_b = logical_b;
         bool     prepack = false;
 
-        if (ltr_prepack_meta_cached(info, runner_io_cache_in(runner, i),
-                                    &prepack, &storage_b, NULL, NULL) != 0) {
-            return LITENPU_ERR_BAD_PACKAGE;
+        if (info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE) {
+            if (ltr_prepack_meta_cached(info, runner_io_cache_in(runner, i),
+                                        &prepack, &storage_b, NULL, NULL) != 0) {
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
         }
         if (inputs[i].byte_size != logical_b &&
             !(prepack && inputs[i].byte_size == storage_b)) {
@@ -803,7 +863,11 @@ static int runner_ws_slot_view_ex(
     if (ms == NULL) {
         return LITENPU_ERR_BAD_PLAN;
     }
-    bo = litenpu_rt_slot_bo_ex(runner->rt_model, runner->ws, slot, overrides);
+    if (!litenpu_rt_workspace_sync_begin(runner->ws)) {
+        return LITENPU_ERR_BAD_PLAN;
+    }
+    bo = litenpu_rt_slot_bo_ex_checked(runner->rt_model, runner->ws, slot,
+                                       overrides, true);
     if (bo == NULL || bo->host_ptr == NULL ||
         bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
         return LITENPU_ERR_BAD_PLAN;
@@ -846,11 +910,12 @@ static bool runner_bo_root_is_imported(const litenpu_bo_t *bo)
  * eligibility/template relocation).
  */
 #define LITENPU_RUNNER_CACHE_MAGIC      0x4E505552u
-#define LITENPU_RUNNER_CACHE_VERSION    2u
+#define LITENPU_RUNNER_CACHE_VERSION    3u
 #define LITENPU_RUNNER_CACHE_SLACK      128u
 #define LITENPU_RUNNER_PLAN_CACHE_SLOTS 4u
-#define LITENPU_RUNNER_LIVE_CACHE_SLOTS 4u
-#define LITENPU_RUNNER_DIRECT_CACHE_SLOTS 4u
+#define LITENPU_RUNNER_LIVE_CACHE_SLOTS 2u
+#define LITENPU_RUNNER_DIRECT_CACHE_SLOTS 8u
+#define LITENPU_RUNNER_BINDING_CACHE_SLOTS 4u
 
 typedef struct {
     const litenpu_bo_t *bo;
@@ -927,12 +992,13 @@ typedef struct {
 } runner_cache_plan_entry_t;
 
 typedef struct {
-    uint8_t                 is_output;
-    uint32_t                io_idx;
-    runner_cache_req_key_t  req;
-    runner_cache_view_key_t view;
-    litenpu_io_info_t       info;
-    runner_cache_bo_key_t   bo;
+    uint8_t                    is_output;
+    uint32_t                   io_idx;
+    runner_cache_req_key_t     req;
+    runner_cache_view_key_t    view;
+    litenpu_io_info_t          info;
+    const litenpu_io_info_t   *info_ptr;
+    runner_cache_bo_key_t      bo;
 } runner_cache_live_key_t;
 
 typedef struct {
@@ -943,19 +1009,24 @@ typedef struct {
 } runner_cache_live_entry_t;
 
 typedef struct {
-    uint8_t               is_output;
-    uint8_t               native_prepack;
-    uint32_t              io_idx;
-    const void           *desc_data;
-    litenpu_io_info_t     info;
-    runner_cache_bo_key_t bo;
+    uint64_t                 sig;
+    litenpu_binding_table_t  bt;
+} runner_cache_binding_entry_t;
+
+typedef struct {
+    uint8_t                  is_output;
+    uint8_t                  native_prepack;
+    uint32_t                 io_idx;
+    const void              *desc_data;
+    const litenpu_io_info_t *info_ptr;
+    litenpu_io_info_t        info;
+    runner_cache_bo_key_t    bo;
 } runner_cache_direct_key_t;
 
 typedef struct {
     uint8_t                   valid;
     uint8_t                   eligible;
     runner_cache_direct_key_t key;
-    litenpu_liveness_result_t lv;
 } runner_cache_direct_entry_t;
 
 typedef struct {
@@ -1000,6 +1071,8 @@ typedef struct {
     const litenpu_device_t       *dev;
     uint32_t                      slot_count;
     uint32_t                      num_cores;
+    uint32_t                      ws_mutation_generation;
+    uint32_t                      dev_bo_epoch;
     uint8_t                       initialized;
     uint8_t                       reserved[3];
     const litenpu_bo_t           *slot_bo[LITENPU_RT_MAX_SLOTS];
@@ -1045,9 +1118,12 @@ typedef struct {
     uint64_t                tpl_cap[LITENPU_RUNNER_ASYNC_MAX_SLOTS];
     uint64_t                tpl_sig[LITENPU_RUNNER_ASYNC_MAX_SLOTS];
     uint32_t                tpl_len[LITENPU_RUNNER_ASYNC_MAX_SLOTS];
+    uint32_t                    binding_rr;
+    uint32_t                    reserved3;
     runner_cache_plan_entry_t   plan_cache[LITENPU_RUNNER_PLAN_CACHE_SLOTS];
     runner_cache_live_entry_t   live_cache[LITENPU_RUNNER_LIVE_CACHE_SLOTS];
     runner_cache_direct_entry_t direct_cache[LITENPU_RUNNER_DIRECT_CACHE_SLOTS];
+    runner_cache_binding_entry_t binding_cache[LITENPU_RUNNER_BINDING_CACHE_SLOTS];
 } runner_io_cache_t;
 
 #define LITENPU_RUNNER_CEIL64(n) ((((size_t)(n)) + 63u) & ~((size_t)63u))
@@ -1066,26 +1142,6 @@ LITENPU_STATIC_ASSERT(
                                    sizeof(litenpu_runner_out_t))) <=
         (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES,
     runner_static_scratch_fits_budget);
-
-static bool runner_cache_bytes_eq(const void *a, const void *b, size_t n)
-{
-    const uint8_t *pa = (const uint8_t *)a;
-    const uint8_t *pb = (const uint8_t *)b;
-    size_t         i;
-
-    if (a == b || n == 0u) {
-        return true;
-    }
-    if (a == NULL || b == NULL) {
-        return false;
-    }
-    for (i = 0u; i < n; ++i) {
-        if (pa[i] != pb[i]) {
-            return false;
-        }
-    }
-    return true;
-}
 
 static void runner_cache_bo_key_build(
     const litenpu_bo_t      *bo,
@@ -1123,6 +1179,106 @@ static void runner_cache_bo_key_build(
         out->root_space_id    = root->space_id;
         out->root_is_imported = root->is_imported;
     }
+}
+
+static bool runner_cache_bo_key_matches(
+    const runner_cache_bo_key_t *key,
+    const litenpu_bo_t          *bo)
+{
+    const litenpu_bo_t *root;
+
+    if (key == NULL || key->bo != bo) {
+        return false;
+    }
+    if (bo == NULL) {
+        return (key->root == NULL && key->parent == NULL &&
+                key->dev_addr == 0ULL && key->size_bytes == 0ULL &&
+                key->generation == 0u && key->in_use == 0u);
+    }
+    root = runner_bo_root(bo);
+    if (key->parent != bo->parent ||
+        key->dev_addr != bo->dev_addr ||
+        key->size_bytes != bo->size_bytes ||
+        key->sub_offset != bo->sub_offset ||
+        key->host_ptr != (uintptr_t)bo->host_ptr ||
+        key->generation != bo->generation ||
+        key->slot_index != (uint32_t)bo->slot_index ||
+        key->in_use != bo->in_use ||
+        key->space_id != bo->space_id ||
+        key->partition != bo->partition ||
+        key->is_subview != bo->is_subview ||
+        key->is_imported != bo->is_imported ||
+        key->root != root) {
+        return false;
+    }
+    if (root == NULL) {
+        return true;
+    }
+    return (key->root_dev_addr == root->dev_addr &&
+            key->root_size_bytes == root->size_bytes &&
+            key->root_sub_offset == root->sub_offset &&
+            key->root_host_ptr == (uintptr_t)root->host_ptr &&
+            key->root_generation == root->generation &&
+            key->root_slot_index == (uint32_t)root->slot_index &&
+            key->root_in_use == root->in_use &&
+            key->root_space_id == root->space_id &&
+            key->root_is_imported == root->is_imported);
+}
+
+static bool runner_cache_view_matches(
+    const litenpu_tensor_view_t  *view,
+    const runner_cache_view_key_t *key)
+{
+    uint32_t i;
+
+    if (view == NULL || key == NULL) {
+        return false;
+    }
+    if (key->data != view->data || key->bo != view->bo ||
+        key->phys_addr != view->phys_addr ||
+        key->bo_offset != view->bo_offset ||
+        key->scale != view->scale ||
+        key->zero_point != view->zero_point ||
+        key->dtype != view->dtype || key->layout != view->layout ||
+        key->ndim != view->ndim) {
+        return false;
+    }
+    for (i = 0u; i < (uint32_t)LITENPU_TENSOR_MAX_DIMS; ++i) {
+        if (key->shape[i] != view->shape[i] ||
+            key->byte_strides[i] != view->byte_strides[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool runner_cache_req_matches(
+    const litenpu_liveness_view_req_t *req,
+    const runner_cache_req_key_t      *key)
+{
+    return (key->view_dtype == req->view_info.view_dtype &&
+            key->info_dtype == req->view_info.info_dtype &&
+            key->view_layout == req->view_info.view_layout &&
+            key->info_layout == req->view_info.info_layout &&
+            key->layout_xform == req->view_info.layout_xform &&
+            key->dtype_matches_info == (req->view_info.dtype_matches_info ? 1u : 0u) &&
+            key->fp32_boundary_quant == (req->view_info.fp32_boundary_quant ? 1u : 0u) &&
+            key->needs_quant == (req->view_info.needs_quant ? 1u : 0u) &&
+            key->packed4 == (req->view_info.packed4 ? 1u : 0u) &&
+            key->is_contiguous == (req->view_info.is_contiguous ? 1u : 0u) &&
+            key->phys_addr_valid == (req->view_info.phys_addr_valid ? 1u : 0u) &&
+            key->has_bo == (req->view_info.has_bo ? 1u : 0u) &&
+            key->elem_count == req->view_info.elem_count &&
+            key->elem_bytes == req->view_info.elem_bytes &&
+            key->model_byte_size == req->view_info.model_byte_size &&
+            key->bo_offset == req->view_info.bo_offset &&
+            key->phys_addr == req->view_info.phys_addr &&
+            key->view_span_bytes == req->view_info.view_span_bytes &&
+            key->required_align_bytes == req->required_align_bytes &&
+            key->has_view_info == (req->has_view_info ? 1u : 0u) &&
+            key->require_ext_phys == (req->require_ext_phys ? 1u : 0u) &&
+            key->allow_padded_canonicalize ==
+                (req->allow_padded_canonicalize ? 1u : 0u));
 }
 
 static void runner_cache_view_key_build(
@@ -1257,6 +1413,9 @@ static runner_io_cache_t *runner_cache_ptr(const litenpu_runner_t *runner)
     if (runner == NULL || runner->rt_model == NULL || runner->ws == NULL) {
         return NULL;
     }
+    if (runner->cache_fast != NULL) {
+        return (runner_io_cache_t *)runner->cache_fast;
+    }
     ws = runner->ws;
     if (ws->scratch == NULL || !ws->initialized) {
         return NULL;
@@ -1297,6 +1456,7 @@ static void runner_cache_init(litenpu_runner_t *runner)
     c->version = (uint32_t)LITENPU_RUNNER_CACHE_VERSION;
     runner_cache_model_key_build(runner->rt_model, &c->model_key);
     c->model_key_valid = 1u;
+    runner->cache_fast = (void *)c;
 }
 
 /* Non-Kernel Multi-Slot Async State Layout in Scratch Tail ------------------------------- */
@@ -1934,18 +2094,108 @@ static runner_io_cache_t *runner_cache_prepare(const litenpu_runner_t *runner)
     if (c == NULL) {
         return NULL;
     }
-    runner_cache_model_key_build(runner->rt_model, &mk);
-    if (c->magic != (uint32_t)LITENPU_RUNNER_CACHE_MAGIC ||
-        c->version != (uint32_t)LITENPU_RUNNER_CACHE_VERSION ||
-        c->model_key_valid == 0u ||
-        !runner_cache_bytes_eq(&c->model_key, &mk, sizeof(mk))) {
-        litenpu_drv_memzero(c, sizeof(*c));
-        c->magic   = (uint32_t)LITENPU_RUNNER_CACHE_MAGIC;
-        c->version = (uint32_t)LITENPU_RUNNER_CACHE_VERSION;
-        c->model_key = mk;
-        c->model_key_valid = 1u;
+    /* The runner cache is bound to one immutable runtime model for its
+     * lifetime; pointer-identity plus magic/version are sufficient once
+     * initialized (no per-call full key rebuild). */
+    if (c->magic == (uint32_t)LITENPU_RUNNER_CACHE_MAGIC &&
+        c->version == (uint32_t)LITENPU_RUNNER_CACHE_VERSION &&
+        c->model_key_valid != 0u &&
+        c->model_key.model == runner->rt_model) {
+        return c;
     }
+    runner_cache_model_key_build(runner->rt_model, &mk);
+    litenpu_drv_memzero(c, sizeof(*c));
+    c->magic   = (uint32_t)LITENPU_RUNNER_CACHE_MAGIC;
+    c->version = (uint32_t)LITENPU_RUNNER_CACHE_VERSION;
+    c->model_key = mk;
+    c->model_key_valid = 1u;
     return c;
+}
+
+static uint64_t runner_binding_overrides_sig(
+    const litenpu_runner_t            *runner,
+    const litenpu_rt_slot_overrides_t *overrides)
+{
+    uint64_t h = LITENPU_RUNNER_SIG_SEED;
+    uint32_t i;
+
+    if (runner == NULL || runner->rt_model == NULL) {
+        return 1ULL;
+    }
+    h = runner_sig_mix(h, (runner->ws != NULL)
+        ? (uint64_t)runner->ws->mutation_generation : 0ULL);
+    h = runner_sig_mix(h, (runner->ws != NULL)
+        ? (uint64_t)runner->ws->sync_bind_version : 0ULL);
+    h = runner_sig_mix(h, (runner->dev != NULL)
+        ? (uint64_t)runner->dev->bo_epoch : 0ULL);
+    if (overrides == NULL) {
+        h = runner_sig_mix(h, 0ULL);
+    } else {
+        for (i = 0u; i < runner->rt_model->slot_count &&
+                     i < (uint32_t)LITENPU_RT_MAX_SLOTS; ++i) {
+            const litenpu_bo_t *bo = overrides->slot_bos[i];
+            h = runner_sig_mix(h, (uint64_t)i + 1ULL);
+            h = runner_sig_mix(h, (uint64_t)((overrides->no_pin_mask >> i) & 1u));
+            if (bo == NULL) {
+                h = runner_sig_mix(h, 0ULL);
+                continue;
+            }
+            h = runner_sig_mix(h, (uint64_t)(uintptr_t)bo);
+            h = runner_sig_mix(h, (uint64_t)bo->generation);
+            h = runner_sig_mix(h, (uint64_t)bo->in_use);
+            h = runner_sig_mix(h, (uint64_t)bo->space_id);
+            h = runner_sig_mix(h, (uint64_t)bo->is_subview);
+            h = runner_sig_mix(h, (uint64_t)bo->reserved);
+            h = runner_sig_mix(h, (uint64_t)(uintptr_t)bo->parent);
+            h = runner_sig_mix(h, bo->dev_addr);
+            h = runner_sig_mix(h, bo->size_bytes);
+            h = runner_sig_mix(h, bo->sub_offset);
+            h = runner_sig_mix(h, (uint64_t)bo->slot_index);
+            h = runner_sig_mix(h, (uint64_t)bo->partition);
+            h = runner_sig_mix(h, overrides->slot_offsets[i]);
+        }
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+static int runner_get_binding_table_cached(
+    litenpu_runner_t                 *runner,
+    const litenpu_rt_slot_overrides_t *overrides,
+    litenpu_binding_table_t          *bt_out)
+{
+    runner_io_cache_t *c;
+    uint64_t           sig;
+    uint32_t           i;
+    int                rc;
+
+    if (runner == NULL || runner->rt_model == NULL || bt_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (!litenpu_rt_workspace_sync_begin(runner->ws)) {
+        return litenpu_rt_workspace_build_binding_table_ex(
+            runner->rt_model, runner->ws, overrides, bt_out);
+    }
+    sig = runner_binding_overrides_sig(runner, overrides);
+    c = runner_cache_prepare(runner);
+    if (c != NULL) {
+        for (i = 0u; i < (uint32_t)LITENPU_RUNNER_BINDING_CACHE_SLOTS; ++i) {
+            if (c->binding_cache[i].sig == sig) {
+                *bt_out = c->binding_cache[i].bt;
+                return LITENPU_OK;
+            }
+        }
+    }
+    rc = litenpu_rt_workspace_build_binding_table_ex(
+        runner->rt_model, runner->ws, overrides, bt_out);
+    if (rc == LITENPU_OK && c != NULL) {
+        uint32_t use = c->binding_rr &
+                       ((uint32_t)LITENPU_RUNNER_BINDING_CACHE_SLOTS - 1u);
+        c->binding_rr = (use + 1u) &
+                        ((uint32_t)LITENPU_RUNNER_BINDING_CACHE_SLOTS - 1u);
+        c->binding_cache[use].sig = sig;
+        c->binding_cache[use].bt  = *bt_out;
+    }
+    return rc;
 }
 
 static void runner_cache_invalidate_ws_dependent(runner_io_cache_t *c)
@@ -1957,7 +2207,9 @@ static void runner_cache_invalidate_ws_dependent(runner_io_cache_t *c)
     litenpu_drv_memzero(c->tpl_valid, sizeof(c->tpl_valid));
     litenpu_drv_memzero(&c->override_cache, sizeof(c->override_cache));
     litenpu_drv_memzero(c->direct_cache, sizeof(c->direct_cache));
+    litenpu_drv_memzero(c->binding_cache, sizeof(c->binding_cache));
     c->direct_rr = 0u;
+    c->binding_rr = 0u;
 }
 
 #define RUNNER_CACHE_SET(dst, val) \
@@ -2006,12 +2258,25 @@ static bool runner_cache_ws_sync(
         c->ws_usable = 0u;
         return false;
     }
+    if (c->ws_key_valid != 0u && c->ws_usable != 0u &&
+        c->ws_key.model == model && c->ws_key.ws == ws &&
+        c->ws_key.dev == dev &&
+        c->ws_key.slot_count == ws->slot_count &&
+        c->ws_key.num_cores == num_cores &&
+        c->ws_key.initialized == (uint8_t)(ws->initialized ? 1u : 0u) &&
+        c->ws_key.ws_mutation_generation == ws->mutation_generation &&
+        c->ws_key.dev_bo_epoch == ((dev != NULL) ? dev->bo_epoch : 0u)) {
+        return true;
+    }
 
     RUNNER_CACHE_SET(c->ws_key.model, model);
     RUNNER_CACHE_SET(c->ws_key.ws, ws);
     RUNNER_CACHE_SET(c->ws_key.dev, dev);
     RUNNER_CACHE_SET(c->ws_key.slot_count, ws->slot_count);
     RUNNER_CACHE_SET(c->ws_key.num_cores, num_cores);
+    RUNNER_CACHE_SET(c->ws_key.ws_mutation_generation, ws->mutation_generation);
+    RUNNER_CACHE_SET(c->ws_key.dev_bo_epoch,
+                     (dev != NULL) ? dev->bo_epoch : 0u);
     RUNNER_CACHE_SET(c->ws_key.initialized, (uint8_t)(ws->initialized ? 1u : 0u));
     RUNNER_CACHE_SET(c->ws_key.reserved[0], 0u);
     RUNNER_CACHE_SET(c->ws_key.reserved[1], 0u);
@@ -2496,27 +2761,25 @@ static bool runner_cache_live_key_matches(
     const litenpu_io_info_t             *info,
     const litenpu_liveness_view_req_t   *req)
 {
-    runner_cache_view_key_t vk;
-    runner_cache_req_key_t  rk;
-    runner_cache_bo_key_t   bk;
-
     if (e->valid == 0u || e->key.is_output != is_output ||
         e->key.io_idx != io_idx) {
         return false;
     }
-    if (!runner_cache_info_eq(&e->key.info, info)) {
+    if (e->key.info_ptr != info &&
+        !runner_cache_info_eq(&e->key.info, info)) {
         return false;
     }
-    runner_cache_view_key_build(view, &vk);
-    if (!runner_cache_bytes_eq(&e->key.view, &vk, sizeof(vk))) {
+    if (e->key.view.bo != view->bo || e->key.view.data != view->data ||
+        e->key.bo.bo != view->bo) {
         return false;
     }
-    runner_cache_req_key_build(req, &rk);
-    if (!runner_cache_bytes_eq(&e->key.req, &rk, sizeof(rk))) {
+    if (!runner_cache_view_matches(view, &e->key.view)) {
         return false;
     }
-    runner_cache_bo_key_build(view->bo, &bk);
-    return runner_cache_bytes_eq(&e->key.bo, &bk, sizeof(bk));
+    if (!runner_cache_req_matches(req, &e->key.req)) {
+        return false;
+    }
+    return runner_cache_bo_key_matches(&e->key.bo, view->bo);
 }
 
 static void runner_cache_live_store(
@@ -2556,6 +2819,7 @@ static void runner_cache_live_store(
     e->key.is_output  = is_output;
     e->key.io_idx     = io_idx;
     e->key.info       = *info;
+    e->key.info_ptr   = info;
     runner_cache_view_key_build(view, &e->key.view);
     runner_cache_req_key_build(req, &e->key.req);
     runner_cache_bo_key_build(view->bo, &e->key.bo);
@@ -2620,18 +2884,19 @@ static bool runner_cache_direct_key_matches(
     const litenpu_bo_t                *bo,
     const void                        *desc_data)
 {
-    runner_cache_bo_key_t bk;
-
     if (e->valid == 0u || e->key.is_output != is_output ||
         e->key.native_prepack != native_prepack ||
         e->key.io_idx != io_idx || e->key.desc_data != desc_data) {
         return false;
     }
-    if (!runner_cache_info_eq(&e->key.info, info)) {
+    if (e->key.bo.bo != bo) {
         return false;
     }
-    runner_cache_bo_key_build(bo, &bk);
-    return runner_cache_bytes_eq(&e->key.bo, &bk, sizeof(bk));
+    if (e->key.info_ptr != info &&
+        !runner_cache_info_eq(&e->key.info, info)) {
+        return false;
+    }
+    return runner_cache_bo_key_matches(&e->key.bo, bo);
 }
 
 static void runner_cache_direct_store(
@@ -2642,8 +2907,7 @@ static void runner_cache_direct_store(
     const litenpu_io_info_t           *info,
     const litenpu_bo_t                *bo,
     const void                        *desc_data,
-    bool                               eligible,
-    const litenpu_liveness_result_t   *lv)
+    bool                               eligible)
 {
     uint32_t i;
     uint32_t use = 0u;
@@ -2674,11 +2938,9 @@ static void runner_cache_direct_store(
     e->key.native_prepack = native_prepack;
     e->key.io_idx      = io_idx;
     e->key.desc_data   = desc_data;
+    e->key.info_ptr    = info;
     e->key.info        = *info;
     runner_cache_bo_key_build(bo, &e->key.bo);
-    if (lv != NULL) {
-        e->lv = *lv;
-    }
 }
 
 static bool runner_cache_override_lookup(
@@ -2689,9 +2951,6 @@ static bool runner_cache_override_lookup(
     bool                               *direct_in_out,
     bool                               *direct_out_out)
 {
-    runner_cache_bo_key_t in_key;
-    runner_cache_bo_key_t out_key;
-
     if (c == NULL || c->override_cache.valid == 0u || in == NULL ||
         out == NULL) {
         return false;
@@ -2701,14 +2960,12 @@ static bool runner_cache_override_lookup(
         c->override_cache.input_flags != in_flags) {
         return false;
     }
-    runner_cache_bo_key_build(in->bo_opt, &in_key);
-    if (!runner_cache_bytes_eq(&c->override_cache.input_bo, &in_key,
-                               sizeof(in_key))) {
+    if (!runner_cache_bo_key_matches(&c->override_cache.input_bo,
+                                     in->bo_opt)) {
         return false;
     }
-    runner_cache_bo_key_build(out->bo_opt, &out_key);
-    if (!runner_cache_bytes_eq(&c->override_cache.output_bo, &out_key,
-                               sizeof(out_key))) {
+    if (!runner_cache_bo_key_matches(&c->override_cache.output_bo,
+                                     out->bo_opt)) {
         return false;
     }
     if (direct_in_out != NULL) {
@@ -3216,7 +3473,9 @@ static bool runner_direct_io_eligible(
         return false;
     }
     litenpu_drv_memzero(&lv, sizeof(lv));
-    c = runner_cache_prepare(runner);
+    if (lv_out == NULL) {
+        c = runner_cache_prepare(runner);
+    }
     if (c != NULL) {
         cache_usable = runner_cache_ws_sync(runner, c);
         if (cache_usable) {
@@ -3225,9 +3484,6 @@ static bool runner_direct_io_eligible(
                 if (runner_cache_direct_key_matches(
                         e, (uint8_t)(is_output ? 1u : 0u), native_flag, io_idx,
                         info, bo, desc_data)) {
-                    if (lv_out != NULL && e->eligible != 0u) {
-                        *lv_out = e->lv;
-                    }
                     return (e->eligible != 0u);
                 }
             }
@@ -3239,8 +3495,7 @@ static bool runner_direct_io_eligible(
     if (c != NULL && cache_usable) {
         runner_cache_direct_store(c, (uint8_t)(is_output ? 1u : 0u),
                                   native_flag, io_idx,
-                                  info, bo, desc_data, eligible,
-                                  eligible ? &lv : NULL);
+                                  info, bo, desc_data, eligible);
     }
     if (eligible && lv_out != NULL) {
         *lv_out = lv;
@@ -3619,6 +3874,7 @@ static int runner_copy_inputs_to_workspace(
     litenpu_bo_t *slot_bo = NULL;
     litenpu_range_sync_plan_t sync_plan;
     bool          all_synced = (num_inputs > 0u);
+    bool          ws_ok = false;
     uint32_t      i;
     int           rc;
 
@@ -3637,6 +3893,10 @@ static int runner_copy_inputs_to_workspace(
         return rc;
     }
     (void)slot_bo;
+    ws_ok = litenpu_rt_workspace_sync_begin(runner->ws);
+    if (!ws_ok) {
+        return LITENPU_ERR_BAD_PLAN;
+    }
     if (sync_to_dev) {
         if (overrides != NULL) {
             litenpu_range_sync_plan_init_ex(&sync_plan, runner->dev,
@@ -3769,7 +4029,7 @@ static int runner_copy_inputs_to_workspace(
                 rc = runner_range_sync_add_slot(&sync_plan,
                                                 LITENPU_RUNNER_SLOT_INPUT,
                                                 off, written_bytes,
-                                                LITENPU_SYNC_TO_DEV);
+                                                LITENPU_SYNC_TO_DEV, ws_ok);
                 if (rc != LITENPU_OK) {
                     return rc;
                 }
@@ -4093,24 +4353,70 @@ static bool runner_overrides_template_compatible(
     if (overrides == NULL) {
         return true;
     }
-    if (runner == NULL || runner->rt_model == NULL ||
+    if (runner == NULL || runner->rt_model == NULL || runner->ws == NULL ||
         runner->has_width64_reloc != 0u) {
         return false;
     }
+    if (!litenpu_rt_workspace_sync_begin(runner->ws)) {
+        return false;
+    }
+    /* Width-32 relocated templates are address-free apart from per-slot space
+     * ids and window offsets. Reuse the baked (NULL-override) template copy
+     * whenever every overridden slot resolves to the same effective workspace
+     * binding space/window; only genuinely shifted shared-root windows (mixed
+     * slot4/6 fallback slices) need per-item stream templates. */
     for (i = 0u; i < runner->rt_model->slot_count; ++i) {
         const litenpu_rt_slot_t *ms;
-        const litenpu_bo_t      *bo;
+        const litenpu_rt_slot_t *wss;
+        const litenpu_bo_t      *ws_bo;
+        const litenpu_bo_t      *ov_bo;
+        uint64_t                 static_win = 0ULL;
+        uint64_t                 override_win = 0ULL;
+
         if (i >= (uint32_t)LITENPU_RT_MAX_SLOTS ||
             overrides->slot_bos[i] == NULL) {
             continue;
         }
         ms = litenpu_rt_model_get_slot(runner->rt_model, i);
-        bo = overrides->slot_bos[i];
         if (ms == NULL ||
-            litenpu_rt_owner_is_model_owned(ms->owner_class) ||
-            ms->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP ||
-            ms->layout_onchip != 0u ||
-            bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+            return false;
+        }
+        wss = litenpu_rt_workspace_get_slot(runner->ws, i);
+        if (wss == NULL ||
+            wss->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            return false;
+        }
+        ws_bo = litenpu_rt_workspace_slot_bo_checked(runner->ws, i);
+        if (ws_bo == NULL || ws_bo->in_use == 0u ||
+            ws_bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            return false;
+        }
+        ov_bo = overrides->slot_bos[i];
+        if (ov_bo->in_use == 0u ||
+            ov_bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            return false;
+        }
+        if (wss->reserved1 != 0u && ws_bo->is_subview != 0u &&
+            ws_bo->parent != NULL) {
+            if (ws_bo->dev_addr < ws_bo->parent->dev_addr) {
+                return false;
+            }
+            static_win = ws_bo->dev_addr - ws_bo->parent->dev_addr;
+        }
+        if (ov_bo->reserved == (uint8_t)LITENPU_RUNNER_BO_TAG_SLICE &&
+            ov_bo->is_subview != 0u && ov_bo->parent != NULL) {
+            if (ov_bo->dev_addr < ov_bo->parent->dev_addr) {
+                return false;
+            }
+            override_win = ov_bo->dev_addr - ov_bo->parent->dev_addr;
+        } else {
+            if (ov_bo->dev_addr < overrides->slot_offsets[i]) {
+                return false;
+            }
+            override_win = 0ULL;
+        }
+        if (static_win != override_win) {
             return false;
         }
     }
@@ -4357,7 +4663,7 @@ static size_t runner_batch_align_up(size_t v, size_t align)
     return (v + (align - 1u)) & ~(align - 1u);
 }
 
-static bool runner_batch_supported_model(const litenpu_runner_t *r)
+static bool runner_batch_supported_model_raw(const litenpu_runner_t *r)
 {
     uint32_t i;
 
@@ -4400,7 +4706,18 @@ static bool runner_batch_supported_model(const litenpu_runner_t *r)
     return true;
 }
 
-static size_t runner_batch_state_bytes(const litenpu_runner_t *r)
+static bool runner_batch_supported_model(const litenpu_runner_t *r)
+{
+    if (r == NULL) {
+        return false;
+    }
+    if (r->batch_support_ready != 0u) {
+        return r->batch_supported_cached != 0u;
+    }
+    return runner_batch_supported_model_raw(r);
+}
+
+static size_t runner_batch_state_bytes_raw(const litenpu_runner_t *r)
 {
     size_t in_bytes;
     size_t out_bytes;
@@ -4408,7 +4725,7 @@ static size_t runner_batch_state_bytes(const litenpu_runner_t *r)
     size_t out_stride;
     size_t total;
 
-    if (!runner_batch_supported_model(r)) {
+    if (!runner_batch_supported_model_raw(r)) {
         return 0u;
     }
     if (r->num_inputs >
@@ -4438,19 +4755,37 @@ static size_t runner_batch_state_bytes(const litenpu_runner_t *r)
     return total;
 }
 
+static size_t runner_batch_state_bytes(const litenpu_runner_t *r)
+{
+    if (r == NULL) {
+        return 0u;
+    }
+    if (r->batch_support_ready != 0u) {
+        return r->batch_state_bytes_cached;
+    }
+    return runner_batch_state_bytes_raw(r);
+}
+
 static litenpu_runner_batch_state_t *runner_batch_state_get(litenpu_runner_t *r)
 {
     uint8_t  *p;
     uintptr_t mis;
     size_t    off;
 
-    if (r == NULL || r->kg_cache == NULL || runner_batch_state_bytes(r) == 0u) {
+    if (r == NULL || r->kg_cache == NULL) {
+        return NULL;
+    }
+    if (r->batch_state_fast != NULL) {
+        return (litenpu_runner_batch_state_t *)r->batch_state_fast;
+    }
+    if (runner_batch_state_bytes(r) == 0u) {
         return NULL;
     }
     p = (uint8_t *)(void *)(r->kg_cache + runner_kg_capacity(r));
     mis = (uintptr_t)p & 63u;
     off = (mis == 0u) ? 0u : (size_t)(64u - mis);
-    return (litenpu_runner_batch_state_t *)(void *)(p + off);
+    r->batch_state_fast = (void *)(p + off);
+    return (litenpu_runner_batch_state_t *)r->batch_state_fast;
 }
 
 static int runner_batch_state_desc_init(
@@ -4660,16 +4995,45 @@ static bool runner_batch_slices_signature_valid(
     const litenpu_runner_t             *r,
     const litenpu_runner_batch_state_t *bs)
 {
-    runner_batch_slice_sig_t cur;
+    const litenpu_rt_workspace_t *ws;
+    runner_batch_slice_sig_t      cur;
 
     if (r == NULL || bs == NULL || bs->slices_ready == 0u ||
         bs->slices_achieved == 0u || bs->slice_sig.valid == 0u) {
         return false;
     }
+    ws = r->ws;
+    /* Fast path: workspace roots/windows only change on slice growth/demotion
+     * (mutation generation) or BO reincarnation (device bo_epoch). Avoid a
+     * full per-slot geometry snapshot rebuild on every warm batch item. */
+    if (r->dev != NULL && ws != NULL && r->rt_model != NULL &&
+        bs->slice_epoch_valid != 0u &&
+        bs->slice_dev_epoch == r->dev->bo_epoch &&
+        bs->slice_sig.model == r->rt_model &&
+        bs->slice_sig.ws == ws &&
+        bs->slice_sig.ws_mutation_generation ==
+            litenpu_rt_workspace_mutation_generation(ws) &&
+        bs->slice_sig.slot_count == r->rt_model->slot_count &&
+        bs->slice_sig.onchip_fallback_mask == ws->onchip_fallback_mask &&
+        bs->slice_sig.onchip_fallback_slot_bytes == ws->onchip_fallback_slot_bytes &&
+        bs->slice_sig.onchip_fallback_bytes == ws->onchip_fallback_bytes &&
+        bs->slice_sig.onchip_ddr_fallback == ws->onchip_ddr_fallback &&
+        bs->slice_sig.allow_onchip_ddr_fallback == ws->allow_onchip_ddr_fallback) {
+        return true;
+    }
     if (runner_batch_slice_sig_build(r, &cur) != LITENPU_OK) {
         return false;
     }
-    return runner_batch_slice_sig_eq(&cur, &bs->slice_sig);
+    if (!runner_batch_slice_sig_eq(&cur, &bs->slice_sig)) {
+        return false;
+    }
+    {
+        litenpu_runner_batch_state_t *mbs =
+            (litenpu_runner_batch_state_t *)(uintptr_t)bs;
+        mbs->slice_dev_epoch = r->dev->bo_epoch;
+        mbs->slice_epoch_valid = (r->dev != NULL) ? 1u : 0u;
+    }
+    return true;
 }
 
 static void runner_batch_slice_state_reset(litenpu_runner_batch_state_t *bs)
@@ -4679,6 +5043,8 @@ static void runner_batch_slice_state_reset(litenpu_runner_batch_state_t *bs)
     }
     bs->slices_ready    = 0u;
     bs->slices_achieved = 0u;
+    bs->slice_dev_epoch = 0u;
+    bs->slice_epoch_valid = 0u;
     litenpu_drv_memzero(&bs->slice_sig, sizeof(bs->slice_sig));
     litenpu_drv_memzero(bs->slice_bos, sizeof(bs->slice_bos));
 }
@@ -4854,6 +5220,8 @@ static int runner_batch_build_slice_views(
     if (rc != LITENPU_OK) {
         goto fail;
     }
+    bs->slice_dev_epoch = (r->dev != NULL) ? r->dev->bo_epoch : 0u;
+    bs->slice_epoch_valid = (r->dev != NULL) ? 1u : 0u;
     bs->slices_achieved = want_slices;
     bs->slices_ready    = 1u;
     return LITENPU_OK;
@@ -5888,6 +6256,12 @@ static int runner_init_common(
                        rt->shared_templates_bytes == tbytes &&
                        tbytes <= (uint32_t)LITENPU_MODEL_TEMPLATE_SLOT_BYTES);
 
+    r->batch_supported_cached =
+        runner_batch_supported_model_raw(r) ? 1u : 0u;
+    r->batch_state_bytes_cached = (r->batch_supported_cached != 0u)
+        ? runner_batch_state_bytes_raw(r) : 0u;
+    r->batch_support_ready = 1u;
+
     if (runner_has_kernel_ops(dev) && has_host && r->plan_info.hw_layers > 0u) {
         uint32_t prepared_cap = r->plan_info.pure_hw_single_seg
             ? (uint32_t)LITENPU_RUNNER_ASYNC_MAX_SLOTS : 0u;
@@ -5922,6 +6296,11 @@ static int runner_init_common(
      * workspace to DDR ARENA when all compatible cores lack per-core ONCHIP
      * capacity; direct runtime workspace init stays strict by default. */
     wcfg.allow_onchip_ddr_fallback = true;
+    /* FORCE_CPU executes every declared step on the host CPU through slot host
+     * pointers; map planned ONCHIP workspace slots to host-visible DDR ARENA
+     * up front instead of allocating a host-pointer-less ONCHIP BO. */
+    wcfg.force_ddr_workspace =
+        (eff_cfg.fallback_policy == LITENPU_FALLBACK_FORCE_CPU);
     {
         size_t   async_total = 0u;
         uint64_t need;
@@ -6582,10 +6961,8 @@ static int runner_run_multi_impl(
         return rc;
     }
     if (direct_active) {
-        rc = litenpu_rt_workspace_build_binding_table_ex(runner->rt_model,
-                                                         runner->ws,
-                                                         &overrides,
-                                                         &run_bindings);
+        rc = runner_get_binding_table_cached(runner, &overrides,
+                                             &run_bindings);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -6912,10 +7289,8 @@ static int runner_prepare_async_single(
         return rc;
     }
     if (direct_active) {
-        rc = litenpu_rt_workspace_build_binding_table_ex(runner->rt_model,
-                                                         runner->ws,
-                                                         &overrides,
-                                                         &effective_bindings);
+        rc = runner_get_binding_table_cached(runner, &overrides,
+                                             &effective_bindings);
     } else {
         effective_bindings = runner->bindings;
         rc = LITENPU_OK;
@@ -7025,8 +7400,8 @@ static void runner_batch_item_unpin(
 uint32_t litenpu_runner_batch_capacity(const litenpu_runner_t *runner)
 {
     if (runner == NULL || runner->kg_cache == NULL ||
-        runner_batch_state_bytes(runner) == 0u ||
-        !runner_batch_supported_model(runner)) {
+        !runner_batch_supported_model(runner) ||
+        runner_batch_state_bytes(runner) == 0u) {
         return 1u;
     }
     {
@@ -7197,9 +7572,8 @@ int ltr_runner_prepare_batch_item_ex(
     if (rc != LITENPU_OK) {
         goto fail;
     }
-    rc = litenpu_rt_workspace_build_binding_table_ex(runner->rt_model, runner->ws,
-                                                     &it->overrides,
-                                                     &it->bindings);
+    rc = runner_get_binding_table_cached(runner, &it->overrides,
+                                         &it->bindings);
     if (rc != LITENPU_OK) {
         goto fail;
     }
@@ -7931,10 +8305,7 @@ static int runner_prepare_async_multi(
         goto fail;
     }
     if (litenpu_rt_slot_overrides_any(&merged)) {
-        rc = litenpu_rt_workspace_build_binding_table_ex(runner->rt_model,
-                                                         runner->ws,
-                                                         &merged,
-                                                         &st->bindings);
+        rc = runner_get_binding_table_cached(runner, &merged, &st->bindings);
         if (rc != LITENPU_OK) {
             goto fail;
         }

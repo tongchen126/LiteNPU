@@ -32,6 +32,20 @@ uint64_t ltr_udiv64(uint64_t num, uint64_t den)
     if (den > (1ULL << LITENPU_U64_HIGH_BIT)) {
         return (num >= den) ? 1ULL : 0ULL;
     }
+    if ((num >> 32) == 0ULL && (den >> 32) == 0ULL) {
+        uint32_t n32 = (uint32_t)num;
+        uint32_t d32 = (uint32_t)den;
+        uint32_t q32 = 0u;
+        uint32_t r32 = 0u;
+        for (i = 31; i >= 0; --i) {
+            r32 = (r32 << 1) | ((n32 >> (uint32_t)i) & 1u);
+            if (r32 >= d32) {
+                r32 -= d32;
+                q32 |= (1u << (uint32_t)i);
+            }
+        }
+        return (uint64_t)q32;
+    }
     for (i = (int)LITENPU_U64_HIGH_BIT; i >= 0; --i) {
         r = (r << 1) | ((num >> (uint32_t)i) & 1ULL);
         if (r >= den) {
