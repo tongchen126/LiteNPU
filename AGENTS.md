@@ -128,11 +128,11 @@ LiteNPU/                                    # Package root (`import litenpu`)
 │   ├── README.md                           # `bench/` subpackage guide, Level 1–3 model zoo & CLI commands
 │   ├── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`: validate bundle manifest/artifacts/golden records/caps, optional SRAM `--load` preflight & GOPS
 │   ├── analyze_bottlenecks.py              # Offline Level 1–3 emulator model benchmark & analytical roofline/bottleneck analysis
-│   ├── workloads.py                        # Synthetic & ONNX benchmark workload generators
+│   ├── workloads.py                        # Synthetic microbenchmark workload generators
 │   ├── fixtures/
 │   │   └── mnist/                          # [U0] Self-contained MNIST training -> FP32 & INT8 QDQ ONNX + golden vectors
 │   ├── profiler/                           # Generic cycle-share decomposition, analytical Roofline & XADC helpers
-│   ├── bottlenecks/                        # Operator microbenchmarks, W4A8 scaling, CommandRing A/B & ablation suites
+│   ├── bottlenecks/                        # Preset microbenchmark exports & static workload profile helpers
 │   ├── models/                             # Cached Level 1–3 real trained models & datasets (`build/bench_cache`)
 │   └── runners/                            # Unified `emulator` runner (`python3 bench/runners/cli.py`)
 ├── doc/                                    # Architecture & operator extensibility documentation

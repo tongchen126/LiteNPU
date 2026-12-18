@@ -23,7 +23,7 @@
 #include <time.h>
 #endif
 
-#include "../common/litenpu_internal.h"
+#include "litenpu_internal.h"
 #include "mock_tile_exec.h"
 #include "litenpu_hw_desc_contract_gen.h"
 

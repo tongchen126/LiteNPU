@@ -10,7 +10,7 @@
 
 Usage:
     python3 tools/plan_budget.py --models micro_gemm_odd_m1 \\
-        --out-json build/refactor/P4/BENCH/plan_budget.json
+        --out-json build/plan_budget.json
 
 All requested models are compiled with the Phase 4 full v6 plan builder
 (`compiler.plan_builder.compile_onnx_to_v6_package`) and report exact serialized
@@ -33,7 +33,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from litenpu.common import HWFeature, HardwareConfig  # noqa: E402
+from litenpu.common import HWFeature, HardwareConfig, get_build_dir  # noqa: E402
 from litenpu.compiler.plan_builder import (  # noqa: E402
     compile_onnx_to_v6_package,
     plan_budget_breakdown,
@@ -58,7 +58,7 @@ def _resolve_model(name: str) -> dict[str, Any] | None:
     if name in harness:
         spec = harness[name]
         cfg = HardwareConfig(features=spec.primary_features)
-        proto = spec.build_fn(Path("build/refactor/P4/BENCH/plan_budget_tmp"))
+        proto = spec.build_fn(get_build_dir("tmp", "plan_budget"))
         return {
             "name": name,
             "source": "harness_model_catalog",
@@ -90,9 +90,7 @@ def _supported_entry(resolved: dict[str, Any], v6_result: Any) -> dict[str, Any]
     budget = plan_budget_breakdown(v6_result)
     stats_dict = stats.to_dict()
     overlap = dict(stats.overlap_stats)
-    overlap_potential_ratio = float(
-        getattr(stats, "overlap_potential_ratio", stats.overlap_ratio)
-    )
+    overlap_potential_ratio = float(stats.overlap_potential_ratio)
     return {
         "name": resolved["name"],
         "supported": True,
@@ -108,7 +106,6 @@ def _supported_entry(resolved: dict[str, Any], v6_result: Any) -> dict[str, Any]
             "buffers": int(stats.buffer_count),
             "templates": int(stats.template_count),  # total 64B HWTileDesc templates
             "template_step_count": int(stats.template_step_count),
-            "tile_templates": int(stats.tile_template_count),  # back-compat alias (total templates)
             "template_bytes": int(stats.template_bytes),
             "relocs": int(stats.reloc_count),
             "reloc_bytes": int(stats.reloc_bytes),
@@ -118,7 +115,6 @@ def _supported_entry(resolved: dict[str, Any], v6_result: Any) -> dict[str, Any]
             "stages": int(stats.stage_count),
         },
         "overlap_potential_ratio": float(overlap_potential_ratio),
-        "overlap_ratio": float(overlap_potential_ratio),  # backward-compatible alias
         "tile_loop": {
             "tile_loop_steps": int(stats.tile_loop_steps),
             "tile_count_total": int(stats.tile_count_total),
@@ -184,7 +180,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--out-json",
         default=None,
         type=Path,
-        help="Optional JSON output path (relative paths are recommended under build/).",
+        help=(
+            "Optional JSON output path (relative paths resolve against the repository "
+            "root; relative paths under build/ are recommended)."
+        ),
     )
     return p
 
@@ -200,8 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     for entry in report["models"]:
         c = entry["counts"]
         t = entry["tile_loop"]
-        o = entry["overlap_stats"]
-        overlap_ratio = float(o.get("overlap_potential_ratio", o.get("overlap_ratio", 0.0)))
+        overlap_potential_ratio = float(entry["overlap_potential_ratio"])
         print(
             f"{entry['name']}: supported=true plan_bytes={entry['plan_bytes']} "
             f"sections={len(entry.get('sections', {}))} steps={c['steps']} tensors={c['tensors']} "
@@ -209,10 +207,12 @@ def main(argv: list[str] | None = None) -> int:
             f"template_steps={c['template_step_count']} template_bytes={c['template_bytes']} "
             f"relocs={c['relocs']} waits={c['waits']} accesses={c['accesses']} "
             f"tiles={t['tile_count_total']} pipe_depth={t['pipe_depth']} "
-            f"overlap_potential_ratio={overlap_ratio:.6f}"
+            f"overlap_potential_ratio={overlap_potential_ratio:.6f}"
         )
     if args.out_json is not None:
         out_p = Path(args.out_json)
+        if not out_p.is_absolute():
+            out_p = _REPO_ROOT / out_p
         if out_p.parent and str(out_p.parent) not in ("", "."):
             out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")

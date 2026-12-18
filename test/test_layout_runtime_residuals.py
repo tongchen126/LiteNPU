@@ -157,7 +157,7 @@ class TestLayoutRuntimeResiduals(unittest.TestCase):
         )
         self.assertTrue(rogue_c)
         self.assertEqual(
-            rogue_c[0].rule, "layout_primitive_ownership"
+            rogue_c[0].rule, cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
         )
         rogue_h = cl.scan_layout_primitive_ownership(
             "driver/include/internal/litenpu_layout_rogue.h",
@@ -165,7 +165,7 @@ class TestLayoutRuntimeResiduals(unittest.TestCase):
         )
         self.assertTrue(rogue_h)
         self.assertTrue(
-            all(v.rule == "layout_primitive_ownership" for v in rogue_h)
+            all(v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP for v in rogue_h)
         )
         # Runtime module headers carry declarations/types only, never function bodies.
         for rel in (

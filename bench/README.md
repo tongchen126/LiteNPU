@@ -13,12 +13,12 @@ bench/
 ├── README.md                   # Architecture & CLI reference (this file)
 ├── run_hw_test.py              # [File 3] Deployment bundle preflight, GoldenTileEmulator checks & cycle/GOPS report
 ├── analyze_bottlenecks.py      # Level 1–3 model benchmark and offline roofline/bottleneck CLI
-├── workloads.py                # Parametric synthetic `.pkg.bin` & ONNX microbenchmark builders
+├── workloads.py                # Parametric synthetic `.pkg.bin` microbenchmark builders
 ├── profiler/                   # Generic cycle-share decomposition, analytical Roofline & XADC helpers
 │   ├── log_parser.py           # Generic cycle-share decomposition helper (`decompose_job_cycle_shares`, dual-clock `sys`/`npu` split)
 │   └── roofline.py             # Analytical `TileEngine` + `CommandRing` cycle model (`npu_clk_freq`) & K-sweep regression
-├── bottlenecks/                # Operator microbenchmarks, W4A8 scaling, CommandRing A/B & HWFeature ablation
-│   └── suites.py               # Reusable cross-backend bottleneck & CommandRing ON-vs-OFF A/B helpers
+├── bottlenecks/                # Preset microbenchmark suite exports & static workload profile helpers
+│   └── suites.py               # Static analytical workload profile & preset suite re-exports
 ├── models/                     # Multi-Level Real Model & Real Dataset Zoo (cached in `build/bench_cache`)
 │   ├── datasets.py             # Offline-resilient MNIST 28x28, Natural-Scene RGB 16x16x3 & Token-Motif datasets
 │   ├── trainers.py             # Pure-NumPy trainers, percentile QDQ calibrators, W4A8/MatMulNBits exporters

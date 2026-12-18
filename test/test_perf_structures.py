@@ -66,25 +66,25 @@ class TestPerfStructures(unittest.TestCase):
             (
                 "driver/layer_probe.py",
                 "from litenpu.test import harness\n",
-                "production_test_import",
+                cl.RULE_PRODUCTION_TEST_IMPORT,
                 cl.scan_python_source,
             ),
             (
                 "targets/layer_probe.py",
                 "from litenpu.compiler import x\n",
-                "targets_dependency",
+                cl.RULE_TARGETS_DEPENDENCY,
                 cl.scan_python_source,
             ),
             (
                 "driver/common/probe.c",
                 "__attribute__((weak)) int hook(void);\n#if defined(__linux__)\n#endif\n",
-                "driver_common_weak_symbol",
+                cl.RULE_DRIVER_COMMON_WEAK_SYMBOL,
                 cl.scan_driver_common_source,
             ),
             (
                 "driver/kernel/core/probe.c",
                 '#include "../../common/litenpu_runner.c"\n',
-                "kernel_core_userspace_include",
+                cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
                 lambda rel, text: cl.scan_c_source(rel, text),
             ),
         )
@@ -96,7 +96,7 @@ class TestPerfStructures(unittest.TestCase):
                 self.assertTrue(non_baselined, f"{rule} probe was unexpectedly baselined")
         abs_probe = "/" + "workspace" + "/foo"
         abs_hits = cl.find_absolute_paths_in_text(f'p = "{abs_probe}"\n', "deploy/probe.py")
-        self.assertEqual([v.rule for v in abs_hits], ["absolute_path"])
+        self.assertEqual([v.rule for v in abs_hits], [cl.RULE_ABSOLUTE_PATH])
 
     def test_04_baseline_contains_no_absolute_paths(self):
         path = cl.REPO_ROOT / cl.BASELINE_REL

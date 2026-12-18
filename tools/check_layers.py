@@ -133,6 +133,105 @@ BASELINE_REL_POSIX = BASELINE_REL.as_posix()
 # Canonical shared build source manifest; excluded from source-list duplication reporting.
 CANONICAL_SOURCE_MANIFEST_RELS = frozenset({"driver/sources.mk"})
 
+# Canonical Rule Names -----------------------------------------------------------------------------
+# Single source of truth for architecture checker rule identifiers. Downstream guard tests import
+# these constants/collections instead of duplicating literal rule names.
+
+RULE_COMPILER_RUNTIME_IMPORT = "compiler_runtime_import"
+RULE_TARGETS_DEPENDENCY = "targets_dependency"
+RULE_TARGETS_IMPORT_BOUNDARY = "targets_import_boundary"
+RULE_PRODUCTION_TEST_IMPORT = "production_test_import"
+RULE_ORACLE_INDEPENDENCE_IMPORT = "oracle_independence_import"
+RULE_PYTHON_SYNTAX_ERROR = "python_syntax_error"
+RULE_ADAPTER_INTERNAL_INCLUDE = "adapter_internal_include"
+RULE_DRIVER_COMMON_POSIX_INCLUDE = "driver_common_posix_include"
+RULE_DRIVER_COMMON_BOUNDARY_INCLUDE = "driver_common_boundary_include"
+RULE_DRIVER_COMMON_WEAK_SYMBOL = "driver_common_weak_symbol"
+RULE_DRIVER_COMMON_PLATFORM_MACRO = "driver_common_platform_macro"
+RULE_DRIVER_COMMON_FORBIDDEN_API = "driver_common_forbidden_api"
+RULE_KERNEL_CORE_USERSPACE_INCLUDE = "kernel_core_userspace_include"
+RULE_KERNEL_BUS_USERSPACE_INCLUDE = "kernel_bus_userspace_include"
+RULE_PRODUCTION_LEGACY_LXSL_REFERENCE = "production_legacy_lxsl_reference"
+RULE_PRODUCTION_LEGACY_URI_ALIAS = "production_legacy_uri_alias"
+RULE_LEGACY_PATH_REINTRODUCED = "legacy_path_reintroduced"
+RULE_CORE_RTL_ONNX_REFERENCE = "core_rtl_onnx_reference"
+RULE_LEGACY_HARDWARE_TEMPLATE_MARKER = "legacy_hardware_template_marker"
+RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH = "phase3a_dynamic_hook_dispatch"
+RULE_LAYOUT_PRIMITIVE_OWNERSHIP = "layout_primitive_ownership"
+RULE_VALIDATOR_LAYOUT_DERIVATION = "validator_layout_derivation"
+RULE_LOADER_LAYOUT_DERIVATION = "loader_layout_derivation"
+RULE_MOCK_HARDWARE_OVERLAP_CLAIM = "mock_hardware_overlap_claim"
+RULE_LEGACY_PKG_ABI_VERSION_MIN = "legacy_pkg_abi_version_min"
+RULE_LEGACY_V5_PACKAGE_SURFACE = "legacy_v5_package_surface"
+RULE_SOURCE_LIST_DUPLICATE = "source_list_duplicate"
+RULE_ABSOLUTE_PATH = "absolute_path"
+RULE_DESCRIPTOR_EMITTER_REINTRODUCTION = "descriptor_emitter_reintroduction"
+RULE_DESCRIPTOR_BITFIELD_MIRROR = "descriptor_bitfield_mirror"
+RULE_KERNEL_HANDWRITTEN_OP_BRANCH = "kernel_handwritten_op_branch"
+
+# Backward-compatible canonical aliases used by existing Phase 6 tests/importers.
+DESC_EMITTER_RULE = RULE_DESCRIPTOR_EMITTER_REINTRODUCTION
+DESC_MIRROR_RULE = RULE_DESCRIPTOR_BITFIELD_MIRROR
+KERNEL_OP_BRANCH_RULE = RULE_KERNEL_HANDWRITTEN_OP_BRANCH
+
+PHASE3A_RULES = (
+    RULE_LEGACY_HARDWARE_TEMPLATE_MARKER,
+    RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH,
+    RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
+    RULE_VALIDATOR_LAYOUT_DERIVATION,
+    RULE_MOCK_HARDWARE_OVERLAP_CLAIM,
+)
+PHASE3B_RULES = (
+    RULE_PRODUCTION_LEGACY_URI_ALIAS,
+    RULE_LEGACY_PATH_REINTRODUCED,
+)
+PHASE4_RULES = (
+    RULE_LOADER_LAYOUT_DERIVATION,
+    RULE_ORACLE_INDEPENDENCE_IMPORT,
+    RULE_LEGACY_PKG_ABI_VERSION_MIN,
+    RULE_LEGACY_V5_PACKAGE_SURFACE,
+)
+PHASE6_RULES = (
+    DESC_EMITTER_RULE,
+    DESC_MIRROR_RULE,
+    KERNEL_OP_BRANCH_RULE,
+)
+LEGACY_BAN_RULES = (
+    RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
+    *PHASE3B_RULES,
+)
+# Explicit aliases grouped by phase for guard-test reuse.
+RULES_PHASE3A = PHASE3A_RULES
+RULES_PHASE3B = PHASE3B_RULES
+RULES_PHASE4 = PHASE4_RULES
+RULES_PHASE6 = PHASE6_RULES
+RULES_LEGACY_BAN = LEGACY_BAN_RULES
+RULE_NAMES = frozenset({
+    RULE_COMPILER_RUNTIME_IMPORT,
+    RULE_TARGETS_DEPENDENCY,
+    RULE_TARGETS_IMPORT_BOUNDARY,
+    RULE_PRODUCTION_TEST_IMPORT,
+    RULE_ORACLE_INDEPENDENCE_IMPORT,
+    RULE_PYTHON_SYNTAX_ERROR,
+    RULE_ADAPTER_INTERNAL_INCLUDE,
+    RULE_DRIVER_COMMON_POSIX_INCLUDE,
+    RULE_DRIVER_COMMON_BOUNDARY_INCLUDE,
+    RULE_DRIVER_COMMON_WEAK_SYMBOL,
+    RULE_DRIVER_COMMON_PLATFORM_MACRO,
+    RULE_DRIVER_COMMON_FORBIDDEN_API,
+    RULE_KERNEL_CORE_USERSPACE_INCLUDE,
+    RULE_KERNEL_BUS_USERSPACE_INCLUDE,
+    RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
+    RULE_PRODUCTION_LEGACY_URI_ALIAS,
+    RULE_LEGACY_PATH_REINTRODUCED,
+    RULE_CORE_RTL_ONNX_REFERENCE,
+    *PHASE3A_RULES,
+    *PHASE4_RULES,
+    RULE_SOURCE_LIST_DUPLICATE,
+    RULE_ABSOLUTE_PATH,
+    *PHASE6_RULES,
+})
+
 TOP_LEVEL_PACKAGES = frozenset({
     "compiler", "core", "soc", "software", "driver", "frontend", "adapters",
     "targets", "deploy", "bench", "test", "demo", "tools",
@@ -528,6 +627,13 @@ PHASE4_LOADER_NO_LAYOUT_DERIVATION_RELS = frozenset({
 })
 PHASE3A_MOCK_PLAN_RUNTIME_REL = "test/harness/mock_plan_runtime.py"
 PHASE3A_PYTHON_LAYOUT_OWNER_RELS = frozenset({"compiler/layout_normalize.py"})
+# Default prefix rules for compiler layout/plan modules. New pass/plan/layout modules are
+# scanned without needing an explicit allowlist entry in PHASE3A_APPROVED_PYTHON_RELS.
+PHASE3A_APPROVED_PYTHON_PACKAGE_PREFIXES = ("compiler/passes/",)
+PHASE3A_APPROVED_PYTHON_BASENAME_PREFIXES = ("plan_", "_plan_", "layout_")
+# Layout-like module filename prefixes are reserved for the approved layout owners/modules.
+PHASE3A_LAYOUT_C_MODULE_NAME_PREFIXES = ("litenpu_layout", "lp_layout", "layout_")
+PHASE3A_LAYOUT_PYTHON_MODULE_NAME_PREFIXES = ("layout", "lp_layout")
 
 _PHASE3A_SOURCE_SCAN_PREFIXES = (
     "compiler/", "core/", "soc/", "software/", "driver/", "frontend/",
@@ -592,24 +698,33 @@ _C_LAYOUT_ANY_DEF_RE = re.compile(
     r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*\{",
     re.DOTALL,
 )
+_C_LAYOUT_HELPER_NAME_RE = (
+    r"lp_(?:"
+    r"ld16|ld32|st16|st32|"
+    r"dtype_[A-Za-z0-9_]+|quant_[A-Za-z0-9_]+|desc_[A-Za-z0-9_]+|"
+    r"prod_dims|view_[A-Za-z0-9_]+|fill_row_padding|"
+    r"stride_[A-Za-z0-9_]+|strides_[A-Za-z0-9_]+|tail_[A-Za-z0-9_]+|"
+    r"geom_[A-Za-z0-9_]+|geometry_[A-Za-z0-9_]+|span_[A-Za-z0-9_]+|"
+    r"row_[A-Za-z0-9_]+|pad_tail_[A-Za-z0-9_]+|"
+    r"quantize_[A-Za-z0-9_]+|dequantize_[A-Za-z0-9_]+|"
+    r"transpose_[A-Za-z0-9_]+|compact_rows_[A-Za-z0-9_]+|"
+    r"matrix_[A-Za-z0-9_]+|tile_[A-Za-z0-9_]+|group_[A-Za-z0-9_]+|"
+    r"epi_[A-Za-z0-9_]+|wrow_[A-Za-z0-9_]+"
+    r")"
+)
 _C_LAYOUT_HELPER_DEF_RE = re.compile(
-    r"\b(lp_(?:ld16|ld32|st16|st32|dtype_[A-Za-z0-9_]+|"
-    r"quant_[A-Za-z0-9_]+|desc_[A-Za-z0-9_]+|prod_dims|"
-    r"view_[A-Za-z0-9_]+|fill_row_padding))\s*\([^;{}]*\)\s*\{",
+    r"\b(" + _C_LAYOUT_HELPER_NAME_RE + r")\s*\([^;{}]*\)\s*\{",
     re.DOTALL,
 )
 _C_LAYOUT_HELPER_DECL_RE = re.compile(
-    r"\b(lp_(?:ld16|ld32|st16|st32|dtype_[A-Za-z0-9_]+|"
-    r"quant_[A-Za-z0-9_]+|desc_[A-Za-z0-9_]+|prod_dims|"
-    r"view_[A-Za-z0-9_]+|fill_row_padding))\s*\([^;{}]*\)\s*;",
+    r"\b(" + _C_LAYOUT_HELPER_NAME_RE + r")\s*\([^;{}]*\)\s*;",
     re.DOTALL,
 )
 _PY_LAYOUT_HELPER_DEF_RE = re.compile(
     r"^\s*(?:async\s+)?def\s+("
     r"lp_layout_[A-Za-z0-9_]+|"
-    r"_?layout_(?:normalize(?:_graph)?|validate_desc|copy_strided|pad_tail|"
-    r"transpose|compact_rows|quantize|dequantize|im2col|pad)|"
-    r"normalize_layout"
+    r"_?layout[A-Za-z0-9_]*|"
+    r"normalize_layout[A-Za-z0-9_]*"
     r")\s*\("
 )
 
@@ -706,7 +821,7 @@ class CheckResult:
         return not self.non_baselined
 
     def source_list_duplicates(self) -> list[Violation]:
-        return [v for v in self.findings if v.rule == "source_list_duplicate"]
+        return [v for v in self.findings if v.rule == RULE_SOURCE_LIST_DUPLICATE]
 
     def summary(self) -> dict[str, Any]:
         by_rule_all: dict[str, int] = {}
@@ -921,7 +1036,7 @@ def _scan_python_import_rules(rel_path: str, line: int, raw_target: str, canon_t
         matched = _module_matches_prefix(canon_target, COMPILER_FORBIDDEN_PREFIXES)
         if matched:
             out.append(Violation(
-                rule="compiler_runtime_import",
+                rule=RULE_COMPILER_RUNTIME_IMPORT,
                 path=rel_path,
                 line=line,
                 symbol=canon_target,
@@ -932,7 +1047,7 @@ def _scan_python_import_rules(rel_path: str, line: int, raw_target: str, canon_t
         matched = _module_matches_prefix(canon_target, TARGETS_FORBIDDEN_DEPENDENCY_PREFIXES)
         if matched:
             out.append(Violation(
-                rule="targets_dependency",
+                rule=RULE_TARGETS_DEPENDENCY,
                 path=rel_path,
                 line=line,
                 symbol=canon_target,
@@ -945,7 +1060,7 @@ def _scan_python_import_rules(rel_path: str, line: int, raw_target: str, canon_t
     if top in TARGETS_SCAN_DIRS or len(parts) == 1:
         if _module_matches_prefix(canon_target, ("litenpu.targets",)):
             out.append(Violation(
-                rule="targets_import_boundary",
+                rule=RULE_TARGETS_IMPORT_BOUNDARY,
                 path=rel_path,
                 line=line,
                 symbol=canon_target,
@@ -955,7 +1070,7 @@ def _scan_python_import_rules(rel_path: str, line: int, raw_target: str, canon_t
     if top in PRODUCTION_DIRS or (len(parts) == 1 and Path(rel_path).suffix == ".py"):
         if _module_matches_prefix(canon_target, ("litenpu.test",)):
             out.append(Violation(
-                rule="production_test_import",
+                rule=RULE_PRODUCTION_TEST_IMPORT,
                 path=rel_path,
                 line=line,
                 symbol=canon_target,
@@ -966,7 +1081,7 @@ def _scan_python_import_rules(rel_path: str, line: int, raw_target: str, canon_t
         matched_oracle = _module_matches_prefix(canon_target, ORACLE_FORBIDDEN_PREFIXES)
         if matched_oracle:
             out.append(Violation(
-                rule="oracle_independence_import",
+                rule=RULE_ORACLE_INDEPENDENCE_IMPORT,
                 path=rel_path,
                 line=line,
                 symbol=canon_target,
@@ -988,7 +1103,7 @@ def scan_python_source(
             tree = ast.parse(text, filename=rel_path)
         except SyntaxError as exc:
             return [Violation(
-                rule="python_syntax_error",
+                rule=RULE_PYTHON_SYNTAX_ERROR,
                 path=rel_path,
                 line=int(exc.lineno or 1),
                 symbol="syntax",
@@ -1128,7 +1243,7 @@ def scan_adapter_c_source(
         inc = match.group(1).strip()
         if _is_adapter_forbidden_include(inc, rel_path, forbidden_headers):
             findings.append(Violation(
-                rule="adapter_internal_include",
+                rule=RULE_ADAPTER_INTERNAL_INCLUDE,
                 path=rel_path,
                 line=lineno,
                 symbol=inc,
@@ -1158,7 +1273,7 @@ def scan_driver_common_source(rel_path: str, text: str) -> list[Violation]:
             )
             if forbidden_include:
                 findings.append(Violation(
-                    rule="driver_common_posix_include",
+                    rule=RULE_DRIVER_COMMON_POSIX_INCLUDE,
                     path=rel_path,
                     line=lineno,
                     symbol=inc,
@@ -1189,7 +1304,7 @@ def scan_driver_common_source(rel_path: str, text: str) -> list[Violation]:
                     boundary_reason = "compiler header"
                 if boundary_reason is not None:
                     findings.append(Violation(
-                        rule="driver_common_boundary_include",
+                        rule=RULE_DRIVER_COMMON_BOUNDARY_INCLUDE,
                         path=rel_path,
                         line=lineno,
                         symbol=inc,
@@ -1207,7 +1322,7 @@ def scan_driver_common_source(rel_path: str, text: str) -> list[Violation]:
             weak_tokens.add((symbol, token))
         for symbol, token in sorted(weak_tokens):
             findings.append(Violation(
-                rule="driver_common_weak_symbol",
+                rule=RULE_DRIVER_COMMON_WEAK_SYMBOL,
                 path=rel_path,
                 line=lineno,
                 symbol=symbol,
@@ -1219,7 +1334,7 @@ def scan_driver_common_source(rel_path: str, text: str) -> list[Violation]:
         }
         for macro in sorted(macro_symbols):
             findings.append(Violation(
-                rule="driver_common_platform_macro",
+                rule=RULE_DRIVER_COMMON_PLATFORM_MACRO,
                 path=rel_path,
                 line=lineno,
                 symbol=macro,
@@ -1229,7 +1344,7 @@ def scan_driver_common_source(rel_path: str, text: str) -> list[Violation]:
         for api_match in DRIVER_COMMON_FORBIDDEN_API_RE.finditer(line):
             api = api_match.group(0).split("(", 1)[0].strip()
             findings.append(Violation(
-                rule="driver_common_forbidden_api",
+                rule=RULE_DRIVER_COMMON_FORBIDDEN_API,
                 path=rel_path,
                 line=lineno,
                 symbol=api,
@@ -1267,7 +1382,7 @@ def scan_kernel_core_source(rel_path: str, text: str) -> list[Violation]:
         )
         if bad_path or bad_header:
             findings.append(Violation(
-                rule="kernel_core_userspace_include",
+                rule=RULE_KERNEL_CORE_USERSPACE_INCLUDE,
                 path=rel_path,
                 line=lineno,
                 symbol=inc,
@@ -1306,7 +1421,7 @@ def scan_kernel_bus_source(rel_path: str, text: str) -> list[Violation]:
         )
         if bad_path or bad_header:
             findings.append(Violation(
-                rule="kernel_bus_userspace_include",
+                rule=RULE_KERNEL_BUS_USERSPACE_INCLUDE,
                 path=rel_path,
                 line=lineno,
                 symbol=inc,
@@ -1340,7 +1455,7 @@ def scan_legacy_lxsl_references(rel_path: str, text: str) -> list[Violation]:
             symbols.add(match.group(0))
         for symbol in sorted(symbols):
             findings.append(Violation(
-                rule="production_legacy_lxsl_reference",
+                rule=RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
                 path=rel_path,
                 line=lineno,
                 symbol=symbol,
@@ -1359,7 +1474,7 @@ def scan_legacy_uri_alias_references(rel_path: str, text: str) -> list[Violation
         for match in _LEGACY_URI_ALIAS_RE.finditer(line):
             alias = match.group(1)
             findings.append(Violation(
-                rule="production_legacy_uri_alias",
+                rule=RULE_PRODUCTION_LEGACY_URI_ALIAS,
                 path=rel_path,
                 line=lineno,
                 symbol=alias,
@@ -1388,7 +1503,7 @@ def scan_removed_legacy_path(rel_path: str) -> list[Violation]:
     if matched is None:
         return []
     return [Violation(
-        rule="legacy_path_reintroduced",
+        rule=RULE_LEGACY_PATH_REINTRODUCED,
         path=rel_path,
         line=1,
         symbol=matched,
@@ -1401,7 +1516,7 @@ def scan_core_rtl_source(rel_path: str, text: str) -> list[Violation]:
     for lineno, line in enumerate(text.splitlines(), 1):
         for match in CORE_RTL_FORBIDDEN_RE.finditer(line):
             findings.append(Violation(
-                rule="core_rtl_onnx_reference",
+                rule=RULE_CORE_RTL_ONNX_REFERENCE,
                 path=rel_path,
                 line=lineno,
                 symbol=match.group(0),
@@ -1413,7 +1528,11 @@ def scan_core_rtl_source(rel_path: str, text: str) -> list[Violation]:
 # Phase 3A Layout/Plan Boundary Scanners ----------------------------------------------------------
 
 def is_phase3a_source_scan_target(rel_path: str) -> bool:
-    """Return True for production/harness/tool source paths covered by Phase 3A lint."""
+    """Return True for production/harness/tool source paths covered by Phase 3A lint.
+
+    `compiler/` (including `compiler/passes/**` and `compiler/plan_*.py`) is covered by
+    prefix, so new modules cannot bypass marker/overlap checks via an allowlist gap.
+    """
     if rel_path in _PHASE3A_ROOT_SOURCE_FILES:
         return True
     if not rel_path.startswith(_PHASE3A_SOURCE_SCAN_PREFIXES):
@@ -1422,9 +1541,31 @@ def is_phase3a_source_scan_target(rel_path: str) -> bool:
     return path.suffix in _PHASE3A_SOURCE_SCAN_SUFFIXES or path.name == "Makefile"
 
 
+def _is_phase3a_plan_or_layout_python_path(rel_path: str) -> bool:
+    """Return True for compiler pass/plan/layout Python modules scanned by default."""
+    if not rel_path.endswith(".py"):
+        return False
+    if rel_path.startswith(PHASE3A_APPROVED_PYTHON_PACKAGE_PREFIXES):
+        return True
+    if not rel_path.startswith("compiler/"):
+        return False
+    top_level_name = rel_path[len("compiler/"):]
+    if "/" in top_level_name:
+        return False
+    return top_level_name.startswith(PHASE3A_APPROVED_PYTHON_BASENAME_PREFIXES)
+
+
 def is_phase3a_approved_layout_plan_module(rel_path: str) -> bool:
-    """Return True for the approved Phase 3A layout/plan contract surfaces."""
-    return rel_path in PHASE3A_APPROVED_LAYOUT_PLAN_RELS
+    """Return True for approved Phase 3A layout/plan surfaces and default-scanned modules.
+
+    Explicit C/header contract files stay allowlist-pinned, while compiler passes, plan
+    modules, and layout modules are matched by prefix/path rules so newly added files are
+    covered by dynamic-dispatch checks automatically.
+    """
+    return (
+        rel_path in PHASE3A_APPROVED_LAYOUT_PLAN_RELS
+        or _is_phase3a_plan_or_layout_python_path(rel_path)
+    )
 
 
 def scan_legacy_hardware_template_markers(rel_path: str, text: str) -> list[Violation]:
@@ -1450,7 +1591,7 @@ def scan_legacy_hardware_template_markers(rel_path: str, text: str) -> list[Viol
             if symbol == "TILE_TEMPLATE_FMT" and is_canonical_alias_line:
                 continue
             findings.append(Violation(
-                rule="legacy_hardware_template_marker",
+                rule=RULE_LEGACY_HARDWARE_TEMPLATE_MARKER,
                 path=rel_path,
                 line=lineno,
                 symbol=symbol,
@@ -1559,7 +1700,7 @@ def _scan_phase3a_dynamic_python(
 
     def add(node: ast.AST, symbol: str, category: str) -> None:
         findings.append(Violation(
-            rule="phase3a_dynamic_hook_dispatch",
+            rule=RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH,
             path=rel_path,
             line=int(getattr(node, "lineno", 1) or 1),
             symbol=symbol,
@@ -1640,7 +1781,7 @@ def _scan_phase3a_dynamic_c(rel_path: str, text: str) -> list[Violation]:
         inc = _norm_include(match.group(1))
         if Path(inc).name.lower() in _PHASE3A_C_DYNAMIC_HEADERS:
             findings.append(Violation(
-                rule="phase3a_dynamic_hook_dispatch",
+                rule=RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH,
                 path=rel_path,
                 line=lineno,
                 symbol=inc,
@@ -1666,7 +1807,7 @@ def _scan_phase3a_dynamic_c(rel_path: str, text: str) -> list[Violation]:
             found.setdefault(symbol, "dynamic symbol/weak hook")
         for symbol, category in sorted(found.items()):
             findings.append(Violation(
-                rule="phase3a_dynamic_hook_dispatch",
+                rule=RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH,
                 path=rel_path,
                 line=lineno,
                 symbol=symbol,
@@ -1703,6 +1844,29 @@ def scan_phase3a_dynamic_dispatch(
     return []
 
 
+def _is_layout_like_c_module_path(rel_path: str) -> bool:
+    return Path(rel_path).name.startswith(PHASE3A_LAYOUT_C_MODULE_NAME_PREFIXES)
+
+
+def _is_unapproved_python_layout_module_path(rel_path: str) -> bool:
+    if rel_path in PHASE3A_PYTHON_LAYOUT_OWNER_RELS:
+        return False
+    path = Path(rel_path)
+    if path.suffix != ".py":
+        return False
+    if not path.name.startswith(PHASE3A_LAYOUT_PYTHON_MODULE_NAME_PREFIXES):
+        return False
+    # Explicit compiler pass modules may be named `layout_*.py` (e.g. the
+    # `compiler/passes/layout_normalize.py` prepare/validate pass); their function
+    # definitions remain subject to the helper-owner scan below.
+    if rel_path.startswith(PHASE3A_APPROVED_PYTHON_PACKAGE_PREFIXES):
+        return False
+    # Reject unapproved layout-like Python module paths under compiler/, plus any
+    # `lp_layout*` module anywhere; unrelated modules such as tools/layout_*.py are
+    # governed by the helper-definition rule below without a path-level violation.
+    return rel_path.startswith("compiler/") or path.name.startswith("lp_layout")
+
+
 def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]:
     """Enforce pure layout-primitive ownership and declaration-only headers.
 
@@ -1710,15 +1874,18 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
     primitive modules `driver/common/litenpu_layout.c`,
     `driver/common/litenpu_layout_f32.c`, and
     `driver/common/litenpu_layout_runtime.c` and are declared only in
-    `driver/include/internal/litenpu_layout.h`; unapproved
-    `litenpu_layout_*` source/header files are rejected outright; private
-    view/helper helpers live
-    only in the approved helper module `driver/common/litenpu_layout_view.c` and
-    are declared only in `driver/include/internal/litenpu_layout_view.h`. Both
-    layout headers must be declaration-only (logic-bearing function bodies and
-    `static inline` definitions are rejected). Layout modules may include only
-    freestanding layout contract headers. Python: canonical layout helpers live
-    only in `compiler/layout_normalize.py`.
+    `driver/include/internal/litenpu_layout.h`; unapproved layout-like
+    `litenpu_layout*`/`lp_layout*`/`layout_*` source/header files are rejected
+    outright; private view/helper helpers live only in the approved helper module
+    `driver/common/litenpu_layout_view.c` and are declared only in
+    `driver/include/internal/litenpu_layout_view.h`. Both layout headers must be
+    declaration-only (logic-bearing function bodies and `static inline` definitions
+    are rejected). Layout modules may include only freestanding layout contract
+    headers. Python: canonical layout helpers live only in
+    `compiler/layout_normalize.py`; helper definitions matching layout-like prefixes
+    are rejected in every other scanned Python module, and unapproved top-level
+    compiler layout modules (`compiler/layout*.py`, `compiler/lp_layout*.py`) are
+    rejected by path even when they define no matching helper symbol.
     """
     findings: list[Violation] = []
     suffix = Path(rel_path).suffix
@@ -1728,7 +1895,8 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
             rel_path in PHASE3A_LAYOUT_HEADER_RELS
             or (
                 suffix == ".h"
-                and rel_path.startswith("driver/include/internal/litenpu_layout")
+                and rel_path.startswith("driver/include/internal/")
+                and _is_layout_like_c_module_path(rel_path)
             )
         )
         if is_layout_header:
@@ -1738,7 +1906,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                 symbol = match.group(1)
                 line = stripped[:match.start()].count("\n") + 1
                 findings.append(Violation(
-                    rule="layout_primitive_ownership",
+                    rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                     path=rel_path,
                     line=line,
                     symbol=symbol,
@@ -1749,7 +1917,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                 ))
             if rel_path not in PHASE3A_LAYOUT_HEADER_RELS:
                 findings.append(Violation(
-                    rule="layout_primitive_ownership",
+                    rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                     path=rel_path,
                     line=1,
                     symbol=Path(rel_path).name,
@@ -1760,17 +1928,17 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                 ))
         else:
             if (
-                Path(rel_path).name.startswith("litenpu_layout")
+                _is_layout_like_c_module_path(rel_path)
                 and rel_path not in PHASE3A_LAYOUT_C_MODULES
             ):
                 findings.append(Violation(
-                    rule="layout_primitive_ownership",
+                    rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                     path=rel_path,
                     line=1,
                     symbol=Path(rel_path).name,
                     message=(
-                        "unapproved litenpu_layout_* implementation module; approved "
-                        f"layout modules are {', '.join(sorted(PHASE3A_LAYOUT_C_MODULES))}"
+                        "unapproved layout-like implementation module; approved layout "
+                        f"modules are {', '.join(sorted(PHASE3A_LAYOUT_C_MODULES))}"
                     ),
                 ))
             definitions: dict[str, list[int]] = {}
@@ -1782,7 +1950,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                 definitions.setdefault(symbol, []).append(line)
                 if rel_path not in PHASE3A_LAYOUT_PRIMITIVE_C_RELS:
                     findings.append(Violation(
-                        rule="layout_primitive_ownership",
+                        rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                         path=rel_path,
                         line=line,
                         symbol=symbol,
@@ -1797,7 +1965,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                 for symbol, lines in sorted(definitions.items()):
                     for duplicate_line in lines[1:]:
                         findings.append(Violation(
-                            rule="layout_primitive_ownership",
+                            rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                             path=rel_path,
                             line=duplicate_line,
                             symbol=symbol,
@@ -1812,7 +1980,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                 helper_definitions.setdefault(symbol, []).append(line)
                 if rel_path != PHASE3A_LAYOUT_HELPER_C_REL:
                     findings.append(Violation(
-                        rule="layout_primitive_ownership",
+                        rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                         path=rel_path,
                         line=line,
                         symbol=symbol,
@@ -1825,7 +1993,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                 for symbol, lines in sorted(helper_definitions.items()):
                     for duplicate_line in lines[1:]:
                         findings.append(Violation(
-                            rule="layout_primitive_ownership",
+                            rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                             path=rel_path,
                             line=duplicate_line,
                             symbol=symbol,
@@ -1841,7 +2009,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
             symbol = match.group(1)
             line = stripped[:match.start()].count("\n") + 1
             findings.append(Violation(
-                rule="layout_primitive_ownership",
+                rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                 path=rel_path,
                 line=line,
                 symbol=symbol,
@@ -1858,7 +2026,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
             symbol = match.group(1)
             line = stripped[:match.start()].count("\n") + 1
             findings.append(Violation(
-                rule="layout_primitive_ownership",
+                rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                 path=rel_path,
                 line=line,
                 symbol=symbol,
@@ -1876,7 +2044,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                 base = Path(inc).name
                 if base not in _LAYOUT_C_ALLOWED_INCLUDE_BASENAMES:
                     findings.append(Violation(
-                        rule="layout_primitive_ownership",
+                        rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                         path=rel_path,
                         line=lineno,
                         symbol=inc,
@@ -1890,13 +2058,25 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
         rel_path.startswith("compiler/") or is_phase3a_source_scan_target(rel_path)
     ):
         if rel_path not in PHASE3A_PYTHON_LAYOUT_OWNER_RELS:
+            if _is_unapproved_python_layout_module_path(rel_path):
+                findings.append(Violation(
+                    rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
+                    path=rel_path,
+                    line=1,
+                    symbol=Path(rel_path).name,
+                    message=(
+                        "unapproved Python layout module path; canonical Python layout "
+                        "helper/primitive code must live only in "
+                        "compiler/layout_normalize.py"
+                    ),
+                ))
             for lineno, line in enumerate(text.splitlines(), 1):
                 match = _PY_LAYOUT_HELPER_DEF_RE.match(line)
                 if not match:
                     continue
                 symbol = match.group(1)
                 findings.append(Violation(
-                    rule="layout_primitive_ownership",
+                    rule=RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
                     path=rel_path,
                     line=lineno,
                     symbol=symbol,
@@ -1972,7 +2152,7 @@ def scan_validator_no_layout_derivation(rel_path: str, text: str) -> list[Violat
     return _scan_no_layout_derivation(
         rel_path,
         text,
-        rule="validator_layout_derivation",
+        rule=RULE_VALIDATOR_LAYOUT_DERIVATION,
         subject="driver/common/litenpu_plan_validator.c",
     )
 
@@ -1984,7 +2164,7 @@ def scan_loader_no_layout_derivation(rel_path: str, text: str) -> list[Violation
     return _scan_no_layout_derivation(
         rel_path,
         text,
-        rule="loader_layout_derivation",
+        rule=RULE_LOADER_LAYOUT_DERIVATION,
         subject="v6 package loader",
     )
 
@@ -2039,7 +2219,7 @@ def scan_mock_hardware_overlap_claim(rel_path: str, text: str) -> list[Violation
         for lineno, line in enumerate(text.splitlines(), 1):
             for match in _OVERLAP_TRUE_RE.finditer(line):
                 findings.append(Violation(
-                    rule="mock_hardware_overlap_claim",
+                    rule=RULE_MOCK_HARDWARE_OVERLAP_CLAIM,
                     path=rel_path,
                     line=lineno,
                     symbol=_OVERLAP_MEASURED_NAME,
@@ -2051,7 +2231,7 @@ def scan_mock_hardware_overlap_claim(rel_path: str, text: str) -> list[Violation
     if rel_path == PHASE3A_MOCK_PLAN_RUNTIME_REL:
         if not _python_overlap_false_metadata_present(text):
             findings.append(Violation(
-                rule="mock_hardware_overlap_claim",
+                rule=RULE_MOCK_HARDWARE_OVERLAP_CLAIM,
                 path=rel_path,
                 line=1,
                 symbol=_OVERLAP_MEASURED_NAME,
@@ -2091,7 +2271,7 @@ def _phase4_v6_only_match_violations(
     for match in _LEGACY_VERSION_MIN_RE.finditer(text):
         symbol = match.group(0)
         findings.append(Violation(
-            rule="legacy_pkg_abi_version_min",
+            rule=RULE_LEGACY_PKG_ABI_VERSION_MIN,
             path=rel_path,
             line=line,
             symbol=symbol,
@@ -2103,7 +2283,7 @@ def _phase4_v6_only_match_violations(
     for match in _LEGACY_V5_PACKAGE_SURFACE_RE.finditer(text):
         symbol = match.group(0)
         findings.append(Violation(
-            rule="legacy_v5_package_surface",
+            rule=RULE_LEGACY_V5_PACKAGE_SURFACE,
             path=rel_path,
             line=line,
             symbol=symbol,
@@ -2176,9 +2356,19 @@ def _scan_phase4_v6_only_python(
             base_line = int(getattr(node, "lineno", 1) or 1)
             match_hits: list[tuple[int, str, str, str]] = []
             for match in _LEGACY_VERSION_MIN_RE.finditer(value):
-                match_hits.append(("legacy_pkg_abi_version_min", "version_min", match.group(0), value[:match.start()]))
+                match_hits.append((
+                    RULE_LEGACY_PKG_ABI_VERSION_MIN,
+                    "version_min",
+                    match.group(0),
+                    value[:match.start()],
+                ))
             for match in _LEGACY_V5_PACKAGE_SURFACE_RE.finditer(value):
-                match_hits.append(("legacy_v5_package_surface", "v5_surface", match.group(0), value[:match.start()]))
+                match_hits.append((
+                    RULE_LEGACY_V5_PACKAGE_SURFACE,
+                    "v5_surface",
+                    match.group(0),
+                    value[:match.start()],
+                ))
             for rule, kind, symbol, prefix_text in match_hits:
                 line = base_line + prefix_text.count("\n")
                 if kind == "version_min":
@@ -2277,10 +2467,8 @@ def scan_phase4_v6_only_references(
 
 
 # Phase 6 Single-Emitter / Descriptor-Contract Mirror / Kernel Guard Rules -------------------------
-
-DESC_EMITTER_RULE = "descriptor_emitter_reintroduction"
-DESC_MIRROR_RULE = "descriptor_bitfield_mirror"
-KERNEL_OP_BRANCH_RULE = "kernel_handwritten_op_branch"
+# Rule-name constants (`DESC_EMITTER_RULE`, `DESC_MIRROR_RULE`, `KERNEL_OP_BRANCH_RULE`) are
+# defined in the canonical Rule Names section at the top of this module.
 
 _DESC_EMITTER_OWNER_REL = "compiler/plan_emitter.py"
 _DESC_EMITTER_TOKEN_RE = re.compile(r"\blitenpu_emit_[A-Za-z0-9_]*\b")
@@ -3085,7 +3273,7 @@ def _makefile_source_list_findings(
     symbol = ",".join(names)
     first_line = min(matched.values())
     return [Violation(
-        rule="source_list_duplicate",
+        rule=RULE_SOURCE_LIST_DUPLICATE,
         path=rel_path,
         line=first_line,
         symbol=symbol,
@@ -3181,7 +3369,7 @@ def scan_source_list_python(
     names = sorted(matched)
     symbol = ",".join(names)
     return [Violation(
-        rule="source_list_duplicate",
+        rule=RULE_SOURCE_LIST_DUPLICATE,
         path=rel_path,
         line=min(matched.values()),
         symbol=symbol,
@@ -3229,7 +3417,7 @@ def find_absolute_paths_in_text(text: str, rel_path: str = "<memory>") -> list[V
             # absolute path literals, while matching remains per-file/per-token.
             symbol = token[1:] if token.startswith("/") else token
             findings.append(Violation(
-                rule="absolute_path",
+                rule=RULE_ABSOLUTE_PATH,
                 path=rel_path,
                 line=lineno,
                 symbol=symbol,
@@ -3366,7 +3554,7 @@ def check_repo(
                     parsed_tree = ast.parse(text, filename=rel)
                 except SyntaxError as exc:
                     parse_failed = Violation(
-                        rule="python_syntax_error",
+                        rule=RULE_PYTHON_SYNTAX_ERROR,
                         path=rel,
                         line=int(exc.lineno or 1),
                         symbol="syntax",

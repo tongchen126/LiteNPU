@@ -53,13 +53,13 @@ class TestArchitectureBoundaries(unittest.TestCase):
             [
                 v for v in result.findings
                 if v.rule in (
-                    "production_legacy_lxsl_reference",
-                    "production_legacy_uri_alias",
-                    "legacy_path_reintroduced",
-                    "loader_layout_derivation",
-                    "oracle_independence_import",
-                    "legacy_pkg_abi_version_min",
-                    "legacy_v5_package_surface",
+                    cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
+                    cl.RULE_PRODUCTION_LEGACY_URI_ALIAS,
+                    cl.RULE_LEGACY_PATH_REINTRODUCED,
+                    cl.RULE_LOADER_LAYOUT_DERIVATION,
+                    cl.RULE_ORACLE_INDEPENDENCE_IMPORT,
+                    cl.RULE_LEGACY_PKG_ABI_VERSION_MIN,
+                    cl.RULE_LEGACY_V5_PACKAGE_SURFACE,
                 )
             ],
             "clean repository must not contain removed legacy/v5 reference or boundary findings",
@@ -79,9 +79,9 @@ class TestArchitectureBoundaries(unittest.TestCase):
             "import test.harness\n",
         )
         rules = {(v.rule, v.symbol) for v in bad_compiler}
-        self.assertIn(("compiler_runtime_import", "litenpu.driver"), rules)
-        self.assertIn(("compiler_runtime_import", "litenpu.adapters.onnxruntime"), rules)
-        self.assertIn(("production_test_import", "litenpu.test.harness"), rules)
+        self.assertIn((cl.RULE_COMPILER_RUNTIME_IMPORT, "litenpu.driver"), rules)
+        self.assertIn((cl.RULE_COMPILER_RUNTIME_IMPORT, "litenpu.adapters.onnxruntime"), rules)
+        self.assertIn((cl.RULE_PRODUCTION_TEST_IMPORT, "litenpu.test.harness"), rules)
 
         for rel_path, source in (
             ("deploy/bad.py", "from litenpu.targets import xc7k70t_litenpu_baremetal\n"),
@@ -92,7 +92,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             with self.subTest(rel_path=rel_path):
                 hits = cl.scan_python_source(rel_path, source)
                 self.assertTrue(
-                    any(v.rule == "targets_import_boundary" for v in hits),
+                    any(v.rule == cl.RULE_TARGETS_IMPORT_BOUNDARY for v in hits),
                     f"expected targets_import_boundary for {rel_path}: {hits}",
                 )
 
@@ -104,7 +104,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             with self.subTest(rel_path=rel_path):
                 hits = cl.scan_python_source(rel_path, source)
                 self.assertTrue(
-                    any(v.rule == "production_test_import" for v in hits),
+                    any(v.rule == cl.RULE_PRODUCTION_TEST_IMPORT for v in hits),
                     f"expected production_test_import for {rel_path}: {hits}",
                 )
 
@@ -119,7 +119,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             with self.subTest(targets_source=source.strip()):
                 hits = cl.scan_python_source("targets/bad_target.py", source)
                 self.assertTrue(
-                    any(v.rule == "targets_dependency" for v in hits),
+                    any(v.rule == cl.RULE_TARGETS_DEPENDENCY for v in hits),
                     f"expected targets_dependency for {source!r}: {hits}",
                 )
         clean_target = cl.scan_python_source(
@@ -135,7 +135,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             '#include <uapi/litenpu.h>\n'
         )
         hits = cl.scan_adapter_c_source("adapters/onnxruntime/bad.c", adapter_text)
-        symbols = {v.symbol for v in hits if v.rule == "adapter_internal_include"}
+        symbols = {v.symbol for v in hits if v.rule == cl.RULE_ADAPTER_INTERNAL_INCLUDE}
         self.assertEqual(symbols, {"litenpu_hw_regs.h", "uapi/litenpu.h"})
 
         adapter_probes = (
@@ -146,7 +146,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
         )
         hits = cl.scan_adapter_c_source("adapters/onnxruntime/probe.c", adapter_probes)
         self.assertEqual(
-            {v.symbol for v in hits if v.rule == "adapter_internal_include"},
+            {v.symbol for v in hits if v.rule == cl.RULE_ADAPTER_INTERNAL_INCLUDE},
             {
                 "npu_drv.h",
                 "driver/kernel/core/npu_drv.h",
@@ -170,9 +170,9 @@ class TestArchitectureBoundaries(unittest.TestCase):
             "void f(void) { void *p = malloc(4); char *v = getenv(\"X\"); (void)p; (void)v; }\n"
         )
         hits = cl.scan_driver_common_source("driver/common/bad.c", common_text)
-        include_symbols = {v.symbol for v in hits if v.rule == "driver_common_posix_include"}
+        include_symbols = {v.symbol for v in hits if v.rule == cl.RULE_DRIVER_COMMON_POSIX_INCLUDE}
         self.assertEqual(include_symbols, {"unistd.h", "linux/types.h"})
-        api_symbols = {v.symbol for v in hits if v.rule == "driver_common_forbidden_api"}
+        api_symbols = {v.symbol for v in hits if v.rule == cl.RULE_DRIVER_COMMON_FORBIDDEN_API}
         self.assertEqual(api_symbols, {"malloc", "getenv"})
 
         boundary_common = (
@@ -183,7 +183,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
         )
         hits = cl.scan_driver_common_source("driver/common/boundary.c", boundary_common)
         self.assertEqual(
-            {v.symbol for v in hits if v.rule == "driver_common_boundary_include"},
+            {v.symbol for v in hits if v.rule == cl.RULE_DRIVER_COMMON_BOUNDARY_INCLUDE},
             {
                 "../adapters/onnxruntime/litenpu_ort_custom_op.h",
                 "../../kernel/include/uapi/litenpu.h",
@@ -205,10 +205,10 @@ class TestArchitectureBoundaries(unittest.TestCase):
         )
         hits = cl.scan_driver_common_source("driver/common/macros.c", macro_common)
         self.assertEqual(
-            {v.symbol for v in hits if v.rule == "driver_common_weak_symbol"},
+            {v.symbol for v in hits if v.rule == cl.RULE_DRIVER_COMMON_WEAK_SYMBOL},
             {"weak_entry", "weak_alias"},
         )
-        platform_symbols = {v.symbol for v in hits if v.rule == "driver_common_platform_macro"}
+        platform_symbols = {v.symbol for v in hits if v.rule == cl.RULE_DRIVER_COMMON_PLATFORM_MACRO}
         self.assertTrue(
             {"LITENPU_LINK_LINUX_BACKENDS", "LITENPU_PROFILE_BAREMETAL", "__linux__"}
             .issubset(platform_symbols),
@@ -228,7 +228,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             '#include "../backends/backend_mock.c"\n'
         )
         hits = cl.scan_kernel_bus_source("driver/kernel/bus/bad.c", bus_text)
-        bus_symbols = {v.symbol for v in hits if v.rule == "kernel_bus_userspace_include"}
+        bus_symbols = {v.symbol for v in hits if v.rule == cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE}
         self.assertEqual(bus_symbols, {"litenpu_backend.h", "../backends/backend_mock.c"})
 
         bus_common_probes = (
@@ -245,7 +245,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             "../common/litenpu_cpu_fallback.c,../../common/litenpu_internal.h"
         ).split(",")
         self.assertEqual(
-            {v.symbol for v in hits if v.rule == "kernel_bus_userspace_include"},
+            {v.symbol for v in hits if v.rule == cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE},
             set(expected_bus_bad),
         )
 
@@ -266,7 +266,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             "adapters/onnxruntime/litenpu_ort_custom_op.h,compiler/foo.h"
         ).split(",")
         self.assertEqual(
-            {v.symbol for v in hits if v.rule == "kernel_core_userspace_include"},
+            {v.symbol for v in hits if v.rule == cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE},
             set(expected_core_bad),
         )
         clean_core_probe = cl.scan_c_source(
@@ -281,7 +281,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
         self.assertEqual(clean_core_probe, [])
 
         core_hits = cl.scan_core_rtl_source("core/bad.py", 'MODEL = "net.onnx"\n')
-        self.assertTrue(any(v.rule == "core_rtl_onnx_reference" for v in core_hits))
+        self.assertTrue(any(v.rule == cl.RULE_CORE_RTL_ONNX_REFERENCE for v in core_hits))
         clean_core = cl.scan_core_rtl_source("core/ok.py", "from migen import Module\n")
         self.assertEqual(clean_core, [])
 
@@ -374,7 +374,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 self.assertTrue(hits, f"expected strict legacy detection for {source!r}")
                 self.assertIn(expected_symbol, {v.symbol for v in hits})
                 self.assertTrue(
-                    all(v.rule == "production_legacy_lxsl_reference" for v in hits),
+                    all(v.rule == cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE for v in hits),
                     hits,
                 )
                 self.assertEqual(hits, sorted(set(hits), key=lambda v: v.sort_key()))
@@ -449,7 +449,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
                     f'static const char *uri = "{alias}";\n',
                 )
                 self.assertEqual(len(hits), 1, hits)
-                self.assertEqual(hits[0].rule, "production_legacy_uri_alias")
+                self.assertEqual(hits[0].rule, cl.RULE_PRODUCTION_LEGACY_URI_ALIAS)
                 self.assertEqual(hits[0].symbol, alias)
 
         help_hits = cl.scan_legacy_uri_alias_references(
@@ -461,7 +461,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             {"npu_dev://", "soc://", "litex://"},
         )
         self.assertTrue(
-            all(v.rule == "production_legacy_uri_alias" for v in help_hits),
+            all(v.rule == cl.RULE_PRODUCTION_LEGACY_URI_ALIAS for v in help_hits),
             help_hits,
         )
         for canonical in (
@@ -506,7 +506,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 self.assertTrue(matched, f"expected removed path match for {rel}")
                 hits = cl.scan_removed_legacy_path(rel)
                 self.assertEqual(len(hits), 1, hits)
-                self.assertEqual(hits[0].rule, "legacy_path_reintroduced")
+                self.assertEqual(hits[0].rule, cl.RULE_LEGACY_PATH_REINTRODUCED)
                 self.assertEqual(hits[0].path, rel)
                 self.assertEqual(hits[0].symbol, matched)
 
@@ -538,7 +538,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
         )
         hits = cl.scan_source_lists_in_source("driver/Makefile", makefile_text, all_names)
         self.assertEqual(len(hits), 1)
-        self.assertEqual(hits[0].rule, "source_list_duplicate")
+        self.assertEqual(hits[0].rule, cl.RULE_SOURCE_LIST_DUPLICATE)
         self.assertIn("litenpu_bo.c", hits[0].symbol)
         self.assertIn("litenpu_scheduler.c", hits[0].symbol)
 
@@ -570,14 +570,14 @@ class TestArchitectureBoundaries(unittest.TestCase):
         abs_dev = "/" + "dev" + "/" + "ttyUSB0"
         hits = cl.find_absolute_paths_in_text(f'port = "{abs_dev}"\n', "deploy/fake.py")
         self.assertEqual(len(hits), 1)
-        self.assertEqual(hits[0].rule, "absolute_path")
+        self.assertEqual(hits[0].rule, cl.RULE_ABSOLUTE_PATH)
         self.assertEqual(hits[0].symbol, "dev/ttyUSB0")
 
         baselined, non_baselined = cl.classify_findings(
             hits,
             {
                 "exceptions": [{
-                    "rule": "absolute_path",
+                    "rule": cl.RULE_ABSOLUTE_PATH,
                     "path": "deploy/fake.py",
                     "matches": ["dev/ttyUSB0"],
                 }]
@@ -592,7 +592,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             new_hits,
             {
                 "exceptions": [{
-                    "rule": "absolute_path",
+                    "rule": cl.RULE_ABSOLUTE_PATH,
                     "path": "deploy/fake.py",
                     "matches": ["dev/ttyUSB0"],
                 }]
@@ -674,21 +674,21 @@ class TestArchitectureBoundaries(unittest.TestCase):
             result = cl.check_repo(root, baseline={"exceptions": []}, use_git=False)
             rules = {v.rule for v in result.non_baselined}
             expected = {
-                "compiler_runtime_import",
-                "targets_dependency",
-                "driver_common_posix_include",
-                "driver_common_forbidden_api",
-                "driver_common_weak_symbol",
-                "driver_common_platform_macro",
-                "production_legacy_lxsl_reference",
-                "production_legacy_uri_alias",
-                "legacy_path_reintroduced",
-                "kernel_core_userspace_include",
-                "adapter_internal_include",
-                "core_rtl_onnx_reference",
-                "targets_import_boundary",
-                "source_list_duplicate",
-                "absolute_path",
+                cl.RULE_COMPILER_RUNTIME_IMPORT,
+                cl.RULE_TARGETS_DEPENDENCY,
+                cl.RULE_DRIVER_COMMON_POSIX_INCLUDE,
+                cl.RULE_DRIVER_COMMON_FORBIDDEN_API,
+                cl.RULE_DRIVER_COMMON_WEAK_SYMBOL,
+                cl.RULE_DRIVER_COMMON_PLATFORM_MACRO,
+                cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
+                cl.RULE_PRODUCTION_LEGACY_URI_ALIAS,
+                cl.RULE_LEGACY_PATH_REINTRODUCED,
+                cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
+                cl.RULE_ADAPTER_INTERNAL_INCLUDE,
+                cl.RULE_CORE_RTL_ONNX_REFERENCE,
+                cl.RULE_TARGETS_IMPORT_BOUNDARY,
+                cl.RULE_SOURCE_LIST_DUPLICATE,
+                cl.RULE_ABSOLUTE_PATH,
             }
             self.assertTrue(
                 expected.issubset(rules),
@@ -763,6 +763,53 @@ class TestArchitectureBoundaries(unittest.TestCase):
             path = cl.REPO_ROOT / rel
             hits = cl.find_absolute_paths_in_text(path.read_text(encoding="utf-8"), rel)
             self.assertEqual(hits, [], f"{rel} contains hardcoded absolute path(s): {hits}")
+
+    def test_08_rule_constants_exported_for_guard_tests(self):
+        expected_rules = {
+            cl.RULE_COMPILER_RUNTIME_IMPORT,
+            cl.RULE_TARGETS_DEPENDENCY,
+            cl.RULE_TARGETS_IMPORT_BOUNDARY,
+            cl.RULE_PRODUCTION_TEST_IMPORT,
+            cl.RULE_ORACLE_INDEPENDENCE_IMPORT,
+            cl.RULE_PYTHON_SYNTAX_ERROR,
+            cl.RULE_ADAPTER_INTERNAL_INCLUDE,
+            cl.RULE_DRIVER_COMMON_POSIX_INCLUDE,
+            cl.RULE_DRIVER_COMMON_BOUNDARY_INCLUDE,
+            cl.RULE_DRIVER_COMMON_WEAK_SYMBOL,
+            cl.RULE_DRIVER_COMMON_PLATFORM_MACRO,
+            cl.RULE_DRIVER_COMMON_FORBIDDEN_API,
+            cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
+            cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE,
+            cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
+            cl.RULE_PRODUCTION_LEGACY_URI_ALIAS,
+            cl.RULE_LEGACY_PATH_REINTRODUCED,
+            cl.RULE_CORE_RTL_ONNX_REFERENCE,
+            cl.RULE_LEGACY_HARDWARE_TEMPLATE_MARKER,
+            cl.RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH,
+            cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP,
+            cl.RULE_VALIDATOR_LAYOUT_DERIVATION,
+            cl.RULE_LOADER_LAYOUT_DERIVATION,
+            cl.RULE_MOCK_HARDWARE_OVERLAP_CLAIM,
+            cl.RULE_LEGACY_PKG_ABI_VERSION_MIN,
+            cl.RULE_LEGACY_V5_PACKAGE_SURFACE,
+            cl.RULE_SOURCE_LIST_DUPLICATE,
+            cl.RULE_ABSOLUTE_PATH,
+            cl.RULE_DESCRIPTOR_EMITTER_REINTRODUCTION,
+            cl.RULE_DESCRIPTOR_BITFIELD_MIRROR,
+            cl.RULE_KERNEL_HANDWRITTEN_OP_BRANCH,
+        }
+        self.assertEqual(set(cl.RULE_NAMES), expected_rules)
+        for rules in (
+            cl.PHASE3A_RULES,
+            cl.PHASE3B_RULES,
+            cl.PHASE4_RULES,
+            cl.PHASE6_RULES,
+            cl.LEGACY_BAN_RULES,
+        ):
+            self.assertTrue(set(rules).issubset(cl.RULE_NAMES), rules)
+        self.assertEqual(cl.DESC_EMITTER_RULE, cl.RULE_DESCRIPTOR_EMITTER_REINTRODUCTION)
+        self.assertEqual(cl.DESC_MIRROR_RULE, cl.RULE_DESCRIPTOR_BITFIELD_MIRROR)
+        self.assertEqual(cl.KERNEL_OP_BRANCH_RULE, cl.RULE_KERNEL_HANDWRITTEN_OP_BRANCH)
 
 
 if __name__ == "__main__":

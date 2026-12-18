@@ -36,11 +36,7 @@ if str(_REPO_ROOT) not in sys.path:
 from tools import check_layers as cl
 
 
-_NEW_PHASE6_RULES = (
-    cl.DESC_EMITTER_RULE,
-    cl.DESC_MIRROR_RULE,
-    cl.KERNEL_OP_BRANCH_RULE,
-)
+_NEW_PHASE6_RULES = cl.PHASE6_RULES
 
 _LINT_TMP_ROOT = cl.REPO_ROOT / "build" / "refactor" / "P6" / "LINT_RULES" / "tmp"
 
@@ -829,7 +825,7 @@ class TestPhase6LintRules(unittest.TestCase):
             first.findings,
         )
         self.assertIn(
-            "python_syntax_error", {v.rule for v in first.findings}
+            cl.RULE_PYTHON_SYNTAX_ERROR, {v.rule for v in first.findings}
         )
 
 

@@ -72,22 +72,6 @@ def format_benchmark_markdown(report: dict[str, Any]) -> str:
                 f"{b_res.get('hw_roofline_util_pct', 0.0):.1f}% | {tput} |"
             )
 
-    ab_rows = report.get("cmd_ring_ab", [])
-    if ab_rows:
-        lines.extend([
-            "",
-            "## 3. Command-Ring (`P0-3`) ON vs Legacy Single-Tile CSR OFF Comparison",
-            "",
-            "| Workload / Model | Ring ON E2E (cyc) | Ring OFF E2E (cyc) | E2E Speedup | Ring ON MMIO% | Ring OFF MMIO% |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: |",
-        ])
-        for row in ab_rows:
-            lines.append(
-                f"| `{row['workload']}` | {row['ring_on_e2e_cycles']:.1f} | "
-                f"{row['ring_off_e2e_cycles']:.1f} | **{row['e2e_speedup_x']:.2f}x** | "
-                f"{row['ring_on_mmio_pct']:.1f}% | {row['ring_off_mmio_pct']:.1f}% |"
-            )
-
     lines.append("")
     return "\n".join(lines)
 

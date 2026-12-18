@@ -974,13 +974,13 @@ class TestKernelValidatorMatrixMetadata(unittest.TestCase):
             # (the single baselined exception is npu_queue.c's kernel-shared litenpu_internal.h).
             for v in cl.scan_c_source(rel, text, root=REPO_ROOT):
                 if (rel == "driver/kernel/core/npu_queue.c"
-                        and v.rule == "kernel_core_userspace_include"
+                        and v.rule == cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE
                         and v.symbol == "litenpu_internal.h"):
                     continue
                 self.assertNotIn(v.rule, (
-                    "kernel_core_userspace_include",
-                    "kernel_bus_userspace_include",
-                    "kernel_handwritten_op_branch",
+                    cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
+                    cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE,
+                    cl.KERNEL_OP_BRANCH_RULE,
                 ), f"{rel}:{v.line}: [{v.rule}] {v.message}")
         for tok in forbidden_tokens:
             with self.subTest(source_contains=tok):

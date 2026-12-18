@@ -21,33 +21,16 @@ if str(_REPO_ROOT) not in sys.path:
 from tools import check_layers as cl
 
 
-_NEW_PHASE3A_RULES = (
-    "legacy_hardware_template_marker",
-    "phase3a_dynamic_hook_dispatch",
-    "layout_primitive_ownership",
-    "validator_layout_derivation",
-    "mock_hardware_overlap_claim",
-)
-
-_NEW_PHASE3B_RULES = (
-    "production_legacy_uri_alias",
-    "legacy_path_reintroduced",
-)
-
-_NEW_PHASE4_RULES = (
-    "loader_layout_derivation",
-    "oracle_independence_import",
-    "legacy_pkg_abi_version_min",
-    "legacy_v5_package_surface",
-)
-
-_LEGACY_BAN_RULES = (
-    "production_legacy_lxsl_reference",
-    *_NEW_PHASE3B_RULES,
-)
+_NEW_PHASE3A_RULES = cl.PHASE3A_RULES
+_NEW_PHASE3B_RULES = cl.PHASE3B_RULES
+_NEW_PHASE4_RULES = cl.PHASE4_RULES
+_LEGACY_BAN_RULES = cl.LEGACY_BAN_RULES
 
 _LINT_TMP_ROOT = cl.REPO_ROOT / "build" / "refactor" / "P3B" / "tools_lint" / "lint_tests"
 _DUPLICATE_LAYOUT_C_REL = "driver/common/duplicate_layout.c"
+_LP_LAYOUT_EXTRA_C_REL = "driver/common/" + "lp_layout_extra.c"
+_LAYOUT_EXTRA_H_REL = "driver/include/internal/" + "litenpu_layout_extra.h"
+_STRIDE_PROBE_C_REL = "driver/common/" + "stride_probe.c"
 
 
 def _read_repo(rel: str) -> str:
@@ -124,7 +107,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         legacy_reference_findings = [
             v
             for v in result.findings
-            if v.rule == "production_legacy_lxsl_reference"
+            if v.rule == cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE
         ]
         self.assertEqual(
             legacy_reference_findings,
@@ -149,7 +132,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             f"{sorted(baseline_rules.intersection(_NEW_PHASE4_RULES))}",
         )
         self.assertNotIn(
-            "production_legacy_lxsl_reference",
+            cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
             baseline_rules,
             "stale LXSL target comments were cleaned; no legacy baseline entry remains",
         )
@@ -274,7 +257,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                     self.assertTrue(hits, f"{marker!r} not detected in {rel}")
                     self.assertTrue(
                         all(
-                            v.rule == "legacy_hardware_template_marker"
+                            v.rule == cl.RULE_LEGACY_HARDWARE_TEMPLATE_MARKER
                             for v in hits
                         ),
                         hits,
@@ -328,7 +311,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         )
         self.assertTrue(
             all(
-                v.rule == "legacy_hardware_template_marker"
+                v.rule == cl.RULE_LEGACY_HARDWARE_TEMPLATE_MARKER
                 for v in mutated_hits
             ),
             mutated_hits,
@@ -351,7 +334,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         marker_findings = [
             v
             for v in result.non_baselined
-            if v.rule == "legacy_hardware_template_marker"
+            if v.rule == cl.RULE_LEGACY_HARDWARE_TEMPLATE_MARKER
         ]
         flagged_paths = {v.path for v in marker_findings}
         self.assertEqual(
@@ -386,7 +369,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         )
         self.assertTrue(hits)
         self.assertTrue(
-            all(v.rule == "phase3a_dynamic_hook_dispatch" for v in hits),
+            all(v.rule == cl.RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH for v in hits),
             hits,
         )
         self._assert_deterministic(hits)
@@ -458,7 +441,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertTrue(c_hits)
         self.assertTrue(
             all(
-                v.rule == "phase3a_dynamic_hook_dispatch" for v in c_hits
+                v.rule == cl.RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH for v in c_hits
             ),
             c_hits,
         )
@@ -503,7 +486,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         dyn_findings = [
             v
             for v in result.non_baselined
-            if v.rule == "phase3a_dynamic_hook_dispatch"
+            if v.rule == cl.RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH
         ]
         self.assertEqual(
             {v.path for v in dyn_findings},
@@ -531,7 +514,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         dup_hits = cl.scan_layout_primitive_ownership(wrong_rel, c_def)
         self.assertTrue(dup_hits)
         self.assertTrue(
-            all(v.rule == "layout_primitive_ownership" for v in dup_hits),
+            all(v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP for v in dup_hits),
             dup_hits,
         )
         self.assertIn("lp_layout_copy_strided", {v.symbol for v in dup_hits})
@@ -543,7 +526,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         )
         self.assertEqual(len(layout_dup_hits), 1, layout_dup_hits)
         self.assertEqual(
-            layout_dup_hits[0].rule, "layout_primitive_ownership"
+            layout_dup_hits[0].rule, cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
         )
         self.assertEqual(layout_dup_hits[0].symbol, "lp_layout_copy_strided")
         self.assertGreater(layout_dup_hits[0].line, 1)
@@ -571,7 +554,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 self.assertTrue(decl_hits)
                 self.assertTrue(
                     all(
-                        v.rule == "layout_primitive_ownership"
+                        v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
                         for v in decl_hits
                     ),
                     decl_hits,
@@ -592,7 +575,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             {
                 v.symbol
                 for v in include_hits
-                if v.rule == "layout_primitive_ownership"
+                if v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
             },
             {"dlfcn.h", "litenpu_backend.h"},
         )
@@ -616,7 +599,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertTrue(wrong_helper_module)
         self.assertTrue(
             all(
-                v.rule == "layout_primitive_ownership"
+                v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
                 for v in wrong_helper_module
             ),
             wrong_helper_module,
@@ -654,7 +637,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                     {
                         v.symbol
                         for v in prim_include_hits
-                        if v.rule == "layout_primitive_ownership"
+                        if v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
                     },
                     {"dlfcn.h", "litenpu_backend.h"},
                 )
@@ -699,7 +682,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 self.assertTrue(header_hits)
                 self.assertTrue(
                     all(
-                        v.rule == "layout_primitive_ownership"
+                        v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
                         for v in header_hits
                     ),
                     header_hits,
@@ -732,7 +715,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             {
                 v.symbol
                 for v in helper_include_hits
-                if v.rule == "layout_primitive_ownership"
+                if v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
             },
             {"dlfcn.h", "litenpu_backend.h"},
         )
@@ -767,7 +750,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         )
         self.assertTrue(py_hits)
         self.assertTrue(
-            all(v.rule == "layout_primitive_ownership" for v in py_hits),
+            all(v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP for v in py_hits),
             py_hits,
         )
         self.assertEqual(
@@ -801,7 +784,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         ownership_findings = [
             v
             for v in result.non_baselined
-            if v.rule == "layout_primitive_ownership"
+            if v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
         ]
         self.assertEqual(
             {v.path for v in ownership_findings},
@@ -852,7 +835,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         hits = cl.scan_validator_no_layout_derivation(rel, probe)
         self.assertTrue(hits)
         self.assertTrue(
-            all(v.rule == "validator_layout_derivation" for v in hits),
+            all(v.rule == cl.RULE_VALIDATOR_LAYOUT_DERIVATION for v in hits),
             hits,
         )
         self._assert_deterministic(hits)
@@ -886,7 +869,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         val_findings = [
             v
             for v in result.non_baselined
-            if v.rule == "validator_layout_derivation"
+            if v.rule == cl.RULE_VALIDATOR_LAYOUT_DERIVATION
         ]
         self.assertTrue(val_findings)
         self.assertEqual(
@@ -914,7 +897,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             mock_rel, "META = {'mock_only': True}\n"
         )
         self.assertEqual(len(missing), 1, missing)
-        self.assertEqual(missing[0].rule, "mock_hardware_overlap_claim")
+        self.assertEqual(missing[0].rule, cl.RULE_MOCK_HARDWARE_OVERLAP_CLAIM)
         self.assertEqual(missing[0].symbol, "hardware_overlap_measured")
         self.assertEqual(missing[0].line, 1)
         self.assertIn("must emit", missing[0].message)
@@ -943,7 +926,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 self.assertTrue(hits)
                 self.assertTrue(
                     all(
-                        v.rule == "mock_hardware_overlap_claim" for v in hits
+                        v.rule == cl.RULE_MOCK_HARDWARE_OVERLAP_CLAIM for v in hits
                     ),
                     hits,
                 )
@@ -1008,7 +991,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertTrue(malformed)
         self.assertTrue(
             all(
-                v.rule == "mock_hardware_overlap_claim"
+                v.rule == cl.RULE_MOCK_HARDWARE_OVERLAP_CLAIM
                 and "must emit" in v.message
                 for v in malformed
             ),
@@ -1033,7 +1016,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         claim_findings = [
             v
             for v in result.non_baselined
-            if v.rule == "mock_hardware_overlap_claim"
+            if v.rule == cl.RULE_MOCK_HARDWARE_OVERLAP_CLAIM
         ]
         by_path = {v.path for v in claim_findings}
         self.assertEqual(
@@ -1226,7 +1209,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             sorted(set(first.findings), key=lambda v: v.sort_key()),
         )
         self.assertIn(
-            "python_syntax_error", {v.rule for v in first.findings}
+            cl.RULE_PYTHON_SYNTAX_ERROR, {v.rule for v in first.findings}
         )
 
         legacy_dup = cl.scan_legacy_lxsl_references(
@@ -1317,7 +1300,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 self.assertIn(expected_symbol, {v.symbol for v in hits})
                 self.assertTrue(
                     all(
-                        v.rule == "production_legacy_lxsl_reference"
+                        v.rule == cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE
                         for v in hits
                     ),
                     hits,
@@ -1434,7 +1417,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         legacy_findings = [
             v
             for v in result.non_baselined
-            if v.rule == "production_legacy_lxsl_reference"
+            if v.rule == cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE
         ]
         self.assertEqual(
             {v.path for v in legacy_findings},
@@ -1474,7 +1457,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                     f'static const char *u = "{alias}";\n',
                 )
                 self.assertEqual(len(hits), 1, hits)
-                self.assertEqual(hits[0].rule, "production_legacy_uri_alias")
+                self.assertEqual(hits[0].rule, cl.RULE_PRODUCTION_LEGACY_URI_ALIAS)
                 self.assertEqual(hits[0].symbol, alias)
                 self._assert_deterministic(hits)
 
@@ -1554,7 +1537,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         uri_findings = [
             v
             for v in result.non_baselined
-            if v.rule == "production_legacy_uri_alias"
+            if v.rule == cl.RULE_PRODUCTION_LEGACY_URI_ALIAS
         ]
         self.assertEqual(
             {v.path for v in uri_findings},
@@ -1610,7 +1593,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             with self.subTest(removed=rel):
                 hits = cl.scan_removed_legacy_path(rel)
                 self.assertEqual(len(hits), 1, hits)
-                self.assertEqual(hits[0].rule, "legacy_path_reintroduced")
+                self.assertEqual(hits[0].rule, cl.RULE_LEGACY_PATH_REINTRODUCED)
                 self.assertEqual(hits[0].path, rel)
                 self.assertEqual(hits[0].symbol, cl.removed_legacy_path_match(rel))
                 self.assertTrue(hits[0].symbol)
@@ -1671,7 +1654,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         path_findings = [
             v
             for v in result.non_baselined
-            if v.rule == "legacy_path_reintroduced"
+            if v.rule == cl.RULE_LEGACY_PATH_REINTRODUCED
         ]
         self.assertEqual(
             {v.path for v in path_findings},
@@ -1822,7 +1805,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 hits = cl.scan_phase4_v6_only_references(rel, source)
                 self.assertTrue(hits, source)
                 self.assertTrue(
-                    all(v.rule == "legacy_pkg_abi_version_min" for v in hits),
+                    all(v.rule == cl.RULE_LEGACY_PKG_ABI_VERSION_MIN for v in hits),
                     hits,
                 )
                 self.assertIn(expected_symbol, {v.symbol for v in hits})
@@ -1850,7 +1833,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                     self.assertTrue(hits, source)
                     self.assertTrue(
                         all(
-                            v.rule == "legacy_v5_package_surface" for v in hits
+                            v.rule == cl.RULE_LEGACY_V5_PACKAGE_SURFACE for v in hits
                         ),
                         hits,
                     )
@@ -1878,7 +1861,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                     self.assertTrue(hits, source)
                     self.assertTrue(
                         all(
-                            v.rule == "legacy_v5_package_surface" for v in hits
+                            v.rule == cl.RULE_LEGACY_V5_PACKAGE_SURFACE for v in hits
                         ),
                         hits,
                     )
@@ -1930,7 +1913,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "typedef struct { int x; } litenpu_layer_desc_t;\n",
         )
         self.assertIn(
-            ("legacy_v5_package_surface", "litenpu_layer_desc_t"),
+            (cl.RULE_LEGACY_V5_PACKAGE_SURFACE, "litenpu_layer_desc_t"),
             {(v.rule, v.symbol) for v in real_def_hits},
         )
         use_hits = cl.scan_phase4_v6_only_references(
@@ -1938,7 +1921,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "const litenpu_layer_desc_t *layer = 0;\n",
         )
         self.assertIn(
-            ("legacy_v5_package_surface", "litenpu_layer_desc_t"),
+            (cl.RULE_LEGACY_V5_PACKAGE_SURFACE, "litenpu_layer_desc_t"),
             {(v.rule, v.symbol) for v in use_hits},
         )
 
@@ -2053,7 +2036,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 hits = cl.scan_loader_no_layout_derivation(rel, probe)
                 self.assertTrue(hits)
                 self.assertTrue(
-                    all(v.rule == "loader_layout_derivation" for v in hits),
+                    all(v.rule == cl.RULE_LOADER_LAYOUT_DERIVATION for v in hits),
                     hits,
                 )
                 symbols = {v.symbol for v in hits}
@@ -2095,7 +2078,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertTrue(validator_hits)
         self.assertTrue(
             all(
-                v.rule == "validator_layout_derivation"
+                v.rule == cl.RULE_VALIDATOR_LAYOUT_DERIVATION
                 for v in validator_hits
             ),
             validator_hits,
@@ -2139,7 +2122,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             with self.subTest(oracle_source=source.strip()):
                 hits = cl.scan_python_source(emulator_rel, source)
                 oracle_hits = [
-                    v for v in hits if v.rule == "oracle_independence_import"
+                    v for v in hits if v.rule == cl.RULE_ORACLE_INDEPENDENCE_IMPORT
                 ]
                 self.assertTrue(oracle_hits, hits)
                 self.assertIn(expected_symbol, {v.symbol for v in oracle_hits})
@@ -2172,7 +2155,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             with self.subTest(compiler_runtime=target.strip()):
                 hits = cl.scan_python_source("compiler/bad.py", target)
                 self.assertTrue(
-                    any(v.rule == "compiler_runtime_import" for v in hits),
+                    any(v.rule == cl.RULE_COMPILER_RUNTIME_IMPORT for v in hits),
                     hits,
                 )
         for malformed in ("", "def broken(:\n"):
@@ -2188,6 +2171,195 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 ),
                 [],
             )
+
+    def test_15_compiler_passes_plan_modules_and_layout_prefix_default_scan(self):
+        default_scan_paths = (
+            "compiler/passes/new_pass.py",
+            "compiler/passes/nested/new_pass.py",
+            "compiler/plan_future.py",
+            "compiler/_plan_future.py",
+            "compiler/layout_future.py",
+        )
+        for rel in default_scan_paths:
+            with self.subTest(default_scan=rel):
+                self.assertTrue(cl.is_phase3a_source_scan_target(rel))
+                self.assertTrue(cl.is_phase3a_approved_layout_plan_module(rel))
+
+        py_dynamic_probe = (
+            "def register_hook():\n"
+            "    pass\n"
+            "value = eval('1')\n"
+        )
+        for rel in (*default_scan_paths, "compiler/passes/layout_normalize.py"):
+            with self.subTest(dynamic=rel):
+                hits = cl.scan_phase3a_dynamic_dispatch(rel, py_dynamic_probe)
+                self.assertTrue(hits, rel)
+                self.assertTrue(
+                    all(
+                        v.rule == cl.RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH
+                        for v in hits
+                    ),
+                    hits,
+                )
+                self._assert_deterministic(hits)
+        self.assertEqual(
+            cl.scan_phase3a_dynamic_dispatch(
+                "compiler/passes/new_pass.py",
+                "def ok(x):\n    return x\n",
+            ),
+            [],
+        )
+        self.assertTrue(
+            cl.is_phase3a_approved_layout_plan_module(
+                "compiler/layout_normalize.py"
+            )
+        )
+        self.assertFalse(
+            cl.is_phase3a_approved_layout_plan_module("compiler/lowering.py")
+        )
+
+        # Legacy hardware template markers are scanned for default pass/plan/layout modules.
+        for rel in default_scan_paths:
+            with self.subTest(marker=rel):
+                hits = cl.scan_legacy_hardware_template_markers(
+                    rel, "LPT1 = 0x3154504C\n"
+                )
+                self.assertTrue(hits, rel)
+                self.assertTrue(
+                    all(
+                        v.rule == cl.RULE_LEGACY_HARDWARE_TEMPLATE_MARKER
+                        for v in hits
+                    ),
+                    hits,
+                )
+
+        # Layout-helper ownership matches layout-like function prefixes and rejects
+        # unapproved layout-like module paths without an allowlist entry.
+        layout_cases = (
+            (
+                "compiler/passes/new_pass.py",
+                "def layout_future_helper():\n    return None\n",
+                {"layout_future_helper"},
+            ),
+            (
+                "compiler/passes/new_pass.py",
+                "def _layout_future_helper():\n    return None\n",
+                {"_layout_future_helper"},
+            ),
+            (
+                "compiler/passes/new_pass.py",
+                "def normalize_layout_future():\n    return None\n",
+                {"normalize_layout_future"},
+            ),
+            (
+                "compiler/layout_future.py",
+                "def helper():\n    return None\n",
+                {"layout_future.py"},
+            ),
+            (
+                "compiler/lp_layout_future.py",
+                "def helper():\n    return None\n",
+                {"lp_layout_future.py"},
+            ),
+            (
+                _LP_LAYOUT_EXTRA_C_REL,
+                "int helper(void);\n",
+                {"lp_layout_extra.c"},
+            ),
+            (
+                _LAYOUT_EXTRA_H_REL,
+                "int helper(void);\n",
+                {"litenpu_layout_extra.h"},
+            ),
+            (
+                _STRIDE_PROBE_C_REL,
+                "int lp_stride_probe(void)\n{\n    return 0;\n}\n",
+                {"lp_stride_probe"},
+            ),
+        )
+        for rel, source, expected_symbols in layout_cases:
+            with self.subTest(layout_prefix=rel, source=source.strip()):
+                hits = cl.scan_layout_primitive_ownership(rel, source)
+                self.assertTrue(hits, rel)
+                self.assertTrue(
+                    all(
+                        v.rule == cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP
+                        for v in hits
+                    ),
+                    hits,
+                )
+                self.assertTrue(
+                    expected_symbols.issubset({v.symbol for v in hits}),
+                    (expected_symbols, hits),
+                )
+                self._assert_deterministic(hits)
+
+        self.assertEqual(
+            cl.scan_layout_primitive_ownership(
+                "compiler/layout_normalize.py",
+                "def layout_normalize_full():\n    return None\n",
+            ),
+            [],
+        )
+        self.assertEqual(
+            cl.scan_layout_primitive_ownership(
+                "compiler/passes/layout_normalize.py",
+                "def validate_layout_prepare():\n    return None\n",
+            ),
+            [],
+        )
+
+        files = {
+            "compiler/passes/new_pass.py": (
+                "LPT1 = 0x3154504C\n"
+                "def register_hook():\n    pass\n"
+            ),
+            "compiler/plan_future.py": (
+                "def layout_future_helper():\n    return eval('1')\n"
+            ),
+            "compiler/layout_future.py": "def helper():\n    return None\n",
+            "compiler/passes/nested/new_pass.py": (
+                "def normalize_layout_future():\n    return None\n"
+            ),
+            "compiler/layout_normalize.py": (
+                "def layout_normalize_full():\n    return None\n"
+            ),
+            _LP_LAYOUT_EXTRA_C_REL: "int helper(void);\n",
+            _LAYOUT_EXTRA_H_REL: "int helper(void);\n",
+            _STRIDE_PROBE_C_REL: (
+                "int lp_stride_probe(void)\n{\n    return 0;\n}\n"
+            ),
+        }
+        with _synthetic_tree(files) as root:
+            result = cl.check_repo(
+                root, baseline={"exceptions": []}, use_git=False
+            )
+        by_rule: dict[str, set[str]] = {}
+        for v in result.non_baselined:
+            by_rule.setdefault(v.rule, set()).add(v.path)
+        self.assertEqual(
+            by_rule.get(cl.RULE_LEGACY_HARDWARE_TEMPLATE_MARKER),
+            {"compiler/passes/new_pass.py"},
+        )
+        self.assertEqual(
+            by_rule.get(cl.RULE_PHASE3A_DYNAMIC_HOOK_DISPATCH),
+            {"compiler/passes/new_pass.py", "compiler/plan_future.py"},
+        )
+        self.assertEqual(
+            by_rule.get(cl.RULE_LAYOUT_PRIMITIVE_OWNERSHIP),
+            {
+                "compiler/plan_future.py",
+                "compiler/layout_future.py",
+                "compiler/passes/nested/new_pass.py",
+                _LP_LAYOUT_EXTRA_C_REL,
+                _LAYOUT_EXTRA_H_REL,
+                _STRIDE_PROBE_C_REL,
+            },
+        )
+        self.assertNotIn(
+            "compiler/layout_normalize.py",
+            {v.path for v in result.non_baselined},
+        )
 
 
 if __name__ == "__main__":

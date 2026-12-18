@@ -1639,7 +1639,7 @@ class TestCapabilityMatrix(unittest.TestCase):
                             )
             hits = cl.scan_python_source(rel, source)
             self.assertEqual(
-                [v for v in hits if v.rule == "compiler_runtime_import"],
+                [v for v in hits if v.rule == cl.RULE_COMPILER_RUNTIME_IMPORT],
                 [],
                 f"{rel} has compiler runtime import violation: {hits}",
             )
