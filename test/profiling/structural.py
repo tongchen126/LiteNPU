@@ -762,8 +762,18 @@ def profile_structure(
     graph_ir: GraphIR = compiled.graph_ir
     lowered = compiled.lowered
     hdr = compiled.header
-    descs = lowered.layer_descs
+    descs = list(lowered.layer_descs)
     names = list(lowered.layer_names)
+    # `layout_normalize_full` is authoritative for the final canonical descriptor
+    # flags/geometry (e.g. `FLATTEN_RESHAPE` `IN_PLACE_ALIAS` is re-proven against the
+    # final tensor descriptors after lowering's conservative pre-normalization estimate).
+    # Mirror the emitted plan descriptors here so structural/runner-plan metrics match
+    # what the runtime actually executes instead of stale lowering hints.
+    normalized = getattr(compiled, "normalized_layout", None)
+    normalized_steps = tuple(getattr(normalized, "steps", ()) or ())
+    if normalized_steps and len(normalized_steps) == len(descs):
+        descs = [step.layer_desc for step in normalized_steps]
+        names = [str(step.name) for step in normalized_steps]
 
     ir_by_name: dict[str, LayerIR] = {}
     for ly in graph_ir.layers:

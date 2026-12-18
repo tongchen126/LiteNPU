@@ -404,8 +404,10 @@ unittest modules, 350 test-runs / 344 distinct tests, 0 failures/errors/skips; r
   retain 0-ULP, multi-core >4GB, fault-recovery, and >2500-descriptor ring-streaming coverage.
 * **Golden provenance** — only `test/golden/manifest.json` `oracle.source_sha256` was explicitly
   refrozen (`44a003d4…`) after the intentional grouped `IM2COL_NEEDED` support change in
-  `compiler/emulator.py`; frozen `.bin` files are unchanged and fresh `V-SIM-P6`
-  `test_golden_corpus`/`test_oracle_independence` runs PASS (14/14).
+  `compiler/emulator.py`; later post-Phase-7 hardening intentionally updated the oracle for mixed
+  ONCHIP/DDR slot-6 handling and padded `FLATTEN_RESHAPE` identity-view compaction and again
+  explicitly refroze only `oracle.source_sha256` (`1ebb6ee5…`), with frozen `.bin` files unchanged
+  and fresh `test_golden_corpus`/`test_oracle_independence` runs PASS (14/14).
 * **Structural/static checks** — independent `V-STATIC-P6` fresh checks report
   `python3 tools/gen_contracts.py --check` `Contract check OK` and `python3 tools/check_layers.py`
   `PASS: findings=103 baselined=103 non_baselined=0` with `tools/architecture_baseline.json`
