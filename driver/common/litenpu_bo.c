@@ -15,6 +15,11 @@
 
 #include "litenpu_internal.h"
 
+#ifdef LITENPU_TEST_BO_EPOCH_HOOKS
+void (*litenpu_test_bo_epoch_hook)(litenpu_device_t *dev, uint32_t new_epoch) = NULL;
+void (*litenpu_test_bo_epoch_snapshot_hook)(const litenpu_device_t *dev, uint32_t point) = NULL;
+#endif
+
 #if LITENPU_CFG_KERNEL_BUILD
 /* Kernel shared-subset build compiles only `litenpu_bo.c` (not `litenpu_pool.c`),
  * and always supplies platform allocator hooks instead of static fallback backing. */
@@ -957,7 +962,7 @@ static litenpu_bo_t *bo_slot_activate_locked(
     bo->generation = gen;
     bo->in_use     = 1u;
     bo->owner_dev  = dev;
-    (void)litenpu_dev_bo_epoch_bump(dev);
+    /* Publication bump is performed by the caller after all BO metadata/accounting writes. */
     return bo;
 }
 
@@ -1032,7 +1037,7 @@ static litenpu_bo_t *alloc_bo_slot_locked(litenpu_device_t *dev)
             slots[0].in_use     = 1u;
             slots[0].generation = 1u;
             slots[0].owner_dev  = dev;
-            (void)litenpu_dev_bo_epoch_bump(dev);
+            /* Caller completes slot initialization and publishes the epoch bump. */
             return &slots[0];
         }
         return NULL;
@@ -1129,6 +1134,7 @@ static int onchip_alloc_locked(
     bo->is_subview  = 0u;
 
     core->onchip_bump_off = aligned_off + alloc_bytes;
+    (void)litenpu_dev_bo_epoch_bump(dev);
     *bo_out = bo;
     return LITENPU_OK;
 }
@@ -1199,6 +1205,8 @@ int litenpu_bo_alloc_aligned(
         bo->in_use    = 0u;
         bo->owner_dev = NULL;
         litenpu_bo_mark_freed_locked(dev, bo);
+        /* Rollback restored the slot/bitmap; publish that state before unlock. */
+        (void)litenpu_dev_bo_epoch_bump(dev);
         litenpu_dev_unlock(dev);
         return rc;
     }
@@ -1218,6 +1226,7 @@ int litenpu_bo_alloc_aligned(
     if (space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
         dev->bo_used_bytes += alloc_bytes;
     }
+    (void)litenpu_dev_bo_epoch_bump(dev);
 
     *bo_out = bo;
     litenpu_dev_unlock(dev);
@@ -1291,6 +1300,7 @@ int litenpu_bo_subview(
     sub->partition   = parent->partition;
     sub->space_id    = parent->space_id;
     sub->is_subview  = 1u;
+    (void)litenpu_dev_bo_epoch_bump(dev);
 
     *sub_bo_out = sub;
     litenpu_dev_unlock(dev);
@@ -1343,6 +1353,7 @@ int litenpu_bo_import_external(
     bo->space_id    = space_id;
     bo->is_subview  = 0u;
     bo->is_imported = 1u;
+    (void)litenpu_dev_bo_epoch_bump(dev);
 
     *bo_out = bo;
     litenpu_dev_unlock(dev);
@@ -1523,7 +1534,6 @@ int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)
         bo->generation = saved_gen;
         litenpu_bo_mark_freed_locked(dev, bo);
     }
-    (void)litenpu_dev_bo_epoch_bump(dev);
 
     /* Rewind on-chip bump pointer only when the freed BO touched the high-water mark. */
     if (saved_space == (uint8_t)LITENPU_SPACE_ONCHIP && saved_core < dev->num_cores &&
@@ -1561,6 +1571,7 @@ int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)
         }
         dev->cores[saved_core].onchip_bump_off = max_end;
     }
+    (void)litenpu_dev_bo_epoch_bump(dev);
 
     litenpu_dev_unlock(dev);
     return LITENPU_OK;

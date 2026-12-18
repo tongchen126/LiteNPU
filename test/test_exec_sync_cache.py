@@ -115,6 +115,7 @@ def _compile_probe() -> Path:
         "-D_POSIX_C_SOURCE=200809L",
         "-DLITENPU_ENABLE_MOCK_BACKEND=1",
         "-DLITENPU_TEST_EXEC_SYNC_COUNTERS",
+        "-DLITENPU_TEST_BO_EPOCH_HOOKS",
         "-O1",
         "-Wall",
         "-Wextra",
@@ -332,8 +333,61 @@ class TestExecSyncScheduleCache(unittest.TestCase):
         self.assertEqual(f.get("warm_trk_from"), 0, f)
         self.assertEqual(f.get("warm_first_validation"), 0, f)
 
+    def test_05_epoch_snapshot_ordering_concurrent_bump_and_warm_invalidation(self) -> None:
+        f = _run_probe("epoch", str(_PURE_PKG))
+        self.assertEqual(f.get("load_rc"), 0, f)
+        self.assertEqual(f.get("rt_warm_rc"), 0, f)
+        self.assertEqual(f.get("rt_bump_rc"), 0, f)
+        self.assertEqual(f.get("rt_scan_inj"), 1, f)
+        self.assertEqual(f.get("rt_scan_seen"), f.get("rt_scan_pre"), f)
+        self.assertEqual(f.get("rt_scan_post"), f.get("rt_scan_pre", 0) + 1, f)
+        self.assertEqual(f.get("rt_scan_slot_ok"), 1, f)
+        self.assertEqual(f.get("rt_scan_seen_valid"), 1, f)
+        self.assertEqual(f.get("rt_next_scans"), 1, f)
+        self.assertEqual(f.get("rt_next_seen"), f.get("rt_next_cur"), f)
+        self.assertEqual(f.get("rt_next_slot_ok"), 1, f)
+        self.assertEqual(f.get("rt_sync_warm_rc"), 0, f)
+        self.assertEqual(f.get("rt_sync_rc"), 0, f)
+        self.assertEqual(f.get("rt_sync_inj"), 1, f)
+        self.assertEqual(f.get("rt_sync_p2"), 1, f)
+        self.assertEqual(f.get("rt_sync_seen"), f.get("rt_sync_base"), f)
+        self.assertEqual(f.get("rt_sync_post"), f.get("rt_sync_base", 0) + 1, f)
+        self.assertEqual(f.get("rt_sync_valid"), 1, f)
+        self.assertEqual(f.get("rt_sync_next_rc"), 0, f)
+        self.assertEqual(f.get("rt_sync_next_ok"), 1, f)
+        self.assertEqual(f.get("rt_warm_inv_rc"), 0, f)
+        self.assertEqual(f.get("rt_warm_inv_bump"), 0, f)
+        self.assertEqual(f.get("rt_warm_inv_seen_ok"), 1, f)
+        self.assertGreaterEqual(f.get("rt_warm_inv_scans", 0), 1, f)
+        self.assertEqual(f.get("rt_warm_inv2_rc"), 0, f)
+        self.assertEqual(f.get("rt_warm_inv2_scans"), 0, f)
+        self.assertEqual(f.get("rt_conc_err"), 0, f)
+        self.assertEqual(f.get("rt_conc_bad"), 0, f)
+        self.assertEqual(f.get("rt_conc_slot_ok"), 1, f)
+        self.assertEqual(f.get("rt_conc_stale"), 0, f)
+        self.assertEqual(f.get("rt_conc_valid"), 1, f)
+        self.assertEqual(f.get("rb_open_rc"), 0, f)
+        self.assertEqual(f.get("rb_create_rc"), 0, f)
+        self.assertEqual(f.get("rb_pure"), 1, f)
+        self.assertEqual(f.get("rb_prep_rc"), 0, f)
+        self.assertEqual(f.get("rb_build_inj"), 1, f)
+        self.assertEqual(f.get("rb_build_p5"), 1, f)
+        self.assertGreaterEqual(f.get("rb_cap1", 0), 1, f)
+        self.assertGreaterEqual(f.get("rb_build_next_p4", 0), 1, f)
+        self.assertGreaterEqual(f.get("rb_cap2", 0), 1, f)
+        self.assertEqual(f.get("rb_build_warm_p4"), 0, f)
+        self.assertEqual(f.get("rb_val_after"), f.get("rb_val_before", 0) + 1, f)
+        self.assertEqual(f.get("rb_val_inj"), 1, f)
+        self.assertEqual(f.get("rb_val_p4"), 1, f)
+        self.assertGreaterEqual(f.get("rb_cap3", 0), 1, f)
+        self.assertGreaterEqual(f.get("rb_val_next_p4", 0), 1, f)
+        self.assertGreaterEqual(f.get("rb_cap4", 0), 1, f)
+        self.assertEqual(f.get("rb_val_third_p4"), 0, f)
+        self.assertEqual(f.get("epoch_probe_done"), 1, f)
+
 
 _PROBE_C = r"""
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -347,6 +401,348 @@ _PROBE_C = r"""
 #include "litenpu_range_sync.h"
 
 static uint8_t g_scratch[262144];
+
+/* BO Epoch Snapshot Injection Probe ------------------------------------------------------------ */
+
+static uint32_t g_epoch_inject_point = 0u;
+static uint32_t g_epoch_inject_armed = 0u;
+static uint32_t g_epoch_inject_count = 0u;
+static uint32_t g_epoch_point_counts[8];
+
+static void probe_epoch_snapshot_cb(const litenpu_device_t *dev, uint32_t point)
+{
+    if (point < 8u) {
+        g_epoch_point_counts[point] += 1u;
+    }
+    if (g_epoch_inject_armed != 0u && point == g_epoch_inject_point && dev != NULL) {
+        g_epoch_inject_armed = 0u;
+        g_epoch_inject_count += 1u;
+        (void)litenpu_dev_bo_epoch_bump((litenpu_device_t *)(uintptr_t)dev);
+    }
+}
+
+static void probe_epoch_arm_inject(uint32_t point)
+{
+    g_epoch_inject_point = point;
+    g_epoch_inject_armed = 1u;
+    g_epoch_inject_count = 0u;
+}
+
+static void probe_epoch_reset_points(void)
+{
+    memset(g_epoch_point_counts, 0, sizeof(g_epoch_point_counts));
+}
+
+static uint32_t probe_epoch_point_count(uint32_t point)
+{
+    return (point < 8u) ? g_epoch_point_counts[point] : 0u;
+}
+
+typedef struct {
+    litenpu_device_t *dev;
+    uint32_t          iters;
+    int               err;
+} probe_epoch_writer_t;
+
+static void *probe_epoch_writer_fn(void *arg)
+{
+    probe_epoch_writer_t *wr = (probe_epoch_writer_t *)arg;
+    uint32_t i;
+
+    for (i = 0u; i < wr->iters; ++i) {
+        litenpu_bo_t *b = NULL;
+        if (litenpu_bo_alloc(wr->dev, LITENPU_BO_INPUT, 64u, &b) != LITENPU_OK ||
+            b == NULL) {
+            wr->err = 1;
+            break;
+        }
+        if (litenpu_bo_free(wr->dev, b) != LITENPU_OK) {
+            wr->err = 2;
+            break;
+        }
+    }
+    return NULL;
+}
+
+static int probe_epoch_bump_via_bo(litenpu_device_t *dev)
+{
+    litenpu_bo_t *b = NULL;
+    int rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, 64u, &b);
+    if (rc != LITENPU_OK || b == NULL) {
+        return -1;
+    }
+    return litenpu_bo_free(dev, b);
+}
+
+/* Runner Batch Kernel-Backend Wrapper Probe ---------------------------------------------------- */
+
+typedef struct {
+    void    *inner;
+    uint32_t next_handle;
+} probe_run_wrap_t;
+
+static const litenpu_backend_ops_t *g_probe_run_inner = NULL;
+
+static uint32_t probe_run_num_cores(void *bctx)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    return g_probe_run_inner->get_num_cores(w->inner);
+}
+
+static int probe_run_get_core_topology(void *bctx, uint32_t core_id,
+                                       litenpu_core_caps_t *out)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    return g_probe_run_inner->get_core_topology(w->inner, core_id, out);
+}
+
+static uint32_t probe_run_reg_read32(void *bctx, uint32_t core_id, uint32_t off)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    return g_probe_run_inner->reg_read32(w->inner, core_id, off);
+}
+
+static void probe_run_reg_write32(void *bctx, uint32_t core_id, uint32_t off,
+                                  uint32_t val)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    g_probe_run_inner->reg_write32(w->inner, core_id, off, val);
+}
+
+static int probe_run_mem_alloc64(void *bctx, uint64_t size, uint64_t align,
+                                 litenpu_dev_addr_t *dev_addr_out,
+                                 void **host_ptr_out)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    return g_probe_run_inner->mem_alloc64(w->inner, size, align,
+                                          dev_addr_out, host_ptr_out);
+}
+
+static void probe_run_mem_free64(void *bctx, litenpu_dev_addr_t dev_addr,
+                                 void *host_ptr, uint64_t size)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    g_probe_run_inner->mem_free64(w->inner, dev_addr, host_ptr, size);
+}
+
+static int probe_run_mem_sync64(void *bctx, litenpu_dev_addr_t dev_addr,
+                                void *host_ptr, uint64_t size, uint32_t dir)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    return g_probe_run_inner->mem_sync64(w->inner, dev_addr, host_ptr, size, dir);
+}
+
+static int probe_run_wait_irq(void *bctx, uint32_t core_mask,
+                              uint32_t *ready_mask_out, uint32_t timeout_ms)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    return g_probe_run_inner->wait_irq(w->inner, core_mask, ready_mask_out,
+                                       timeout_ms);
+}
+
+static uint64_t probe_run_now_us(void *bctx)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    return g_probe_run_inner->now_us(w->inner);
+}
+
+static const litenpu_backend_ops_t g_probe_run_wrap_ops = {
+    "probe-run-wrap",
+    NULL,
+    NULL,
+    probe_run_num_cores,
+    probe_run_get_core_topology,
+    probe_run_reg_read32,
+    probe_run_reg_write32,
+    probe_run_mem_alloc64,
+    probe_run_mem_free64,
+    probe_run_mem_sync64,
+    probe_run_wait_irq,
+    probe_run_now_us
+};
+
+static int probe_run_query_device_info(void *bctx, void *info_out)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    litenpu_device_info_t *info = (litenpu_device_info_t *)info_out;
+    litenpu_core_caps_t caps;
+    uint32_t ncores;
+
+    if (w == NULL || info_out == NULL || g_probe_run_inner == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(&caps, sizeof(caps));
+    ncores = g_probe_run_inner->get_num_cores(w->inner);
+    if (ncores == 0u ||
+        g_probe_run_inner->get_core_topology(w->inner, 0u, &caps) != LITENPU_OK) {
+        return LITENPU_ERR_BACKEND;
+    }
+    litenpu_drv_memzero(info, sizeof(*info));
+    info->abi_version = caps.abi_version;
+    info->drv_version = (uint32_t)LITENPU_DRV_VERSION;
+    info->num_cores = ncores;
+    info->tile_m = caps.tile_m;
+    info->tile_n = caps.tile_n;
+    info->tile_k = caps.tile_k;
+    info->simd_k = caps.simd_k;
+    info->lanes_n = caps.lanes_n;
+    info->dma_bytes = caps.dma_bytes;
+    info->feature_mask = caps.feature_mask;
+    info->feature_mask_any = caps.feature_mask;
+    info->dtype_mask = caps.dtype_mask;
+    info->mem_is_device_local = caps.mem_is_device_local;
+    info->phys_addr_bits = caps.phys_addr_bits;
+    info->mem_total_bytes = caps.vram_bytes;
+    info->mem_free_bytes = caps.vram_bytes;
+    info->onchip_total_bytes = caps.onchip_bytes;
+    snprintf(info->name, sizeof(info->name), "%s", "probe-run-wrap");
+    return LITENPU_OK;
+}
+
+static int probe_run_graph_create(void *bctx, const void *cmd_graph,
+                                  uint32_t *handle_out)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)bctx;
+    (void)cmd_graph;
+    if (w == NULL || handle_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    w->next_handle += 1u;
+    if (w->next_handle == 0u) {
+        w->next_handle = 1u;
+    }
+    *handle_out = w->next_handle;
+    return LITENPU_OK;
+}
+
+static void probe_run_graph_destroy(void *bctx, uint32_t handle)
+{
+    (void)bctx;
+    (void)handle;
+}
+
+static int probe_run_submit_graph_ext(void *bctx, uint32_t graph_handle,
+                                      const void *bindings,
+                                      const void *submit_opts,
+                                      void *fence_out)
+{
+    (void)bctx;
+    (void)graph_handle;
+    (void)bindings;
+    (void)submit_opts;
+    (void)fence_out;
+    return LITENPU_OK;
+}
+
+static int probe_run_wait_fence_ext(void *bctx, const void *fence,
+                                    uint32_t timeout_ms,
+                                    uint64_t *hw_cycles_out,
+                                    uint64_t *stall_cycles_out)
+{
+    (void)bctx;
+    (void)fence;
+    (void)timeout_ms;
+    if (hw_cycles_out != NULL) *hw_cycles_out = 0ULL;
+    if (stall_cycles_out != NULL) *stall_cycles_out = 0ULL;
+    return LITENPU_OK;
+}
+
+static const litenpu_kernel_backend_ops_t g_probe_run_kops = {
+    probe_run_query_device_info,
+    NULL,
+    probe_run_graph_create,
+    probe_run_graph_destroy,
+    probe_run_submit_graph_ext,
+    NULL,
+    NULL,
+    probe_run_wait_fence_ext
+};
+
+static const litenpu_kernel_backend_ops_t *probe_run_match_kops(
+    const litenpu_backend_ops_t *ops)
+{
+    return (ops == &g_probe_run_wrap_ops) ? &g_probe_run_kops : NULL;
+}
+
+static const litenpu_backend_ops_t *probe_run_wrap_ops_get(void)
+{
+    return &g_probe_run_wrap_ops;
+}
+
+static const litenpu_backend_registration_t g_probe_run_reg
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_REG_SECTION) = {
+        "probe_run_wrap", probe_run_wrap_ops_get, probe_run_match_kops
+    };
+
+static void *probe_run_host_alloc(void *user_ctx, size_t size, size_t align)
+{
+    void *p = NULL;
+    (void)user_ctx;
+    if (align < sizeof(void *)) {
+        align = sizeof(void *);
+    }
+    if (posix_memalign(&p, align, size > 0u ? size : 1u) != 0) {
+        return NULL;
+    }
+    return p;
+}
+
+static void probe_run_host_free(void *user_ctx, void *ptr)
+{
+    (void)user_ctx;
+    free(ptr);
+}
+
+static litenpu_device_t *probe_open_runner_batch_dev(void **inner_ctx_out)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)calloc(1u, sizeof(*w));
+    litenpu_device_cfg_t dcfg;
+    litenpu_device_t *dev = NULL;
+
+    if (inner_ctx_out != NULL) {
+        *inner_ctx_out = NULL;
+    }
+    if (w == NULL) {
+        return NULL;
+    }
+    g_probe_run_inner = litenpu_backend_mock_ops();
+    if (g_probe_run_inner == NULL ||
+        g_probe_run_inner->open("mock://?cores=1&features=0xf&onchip_kb=0",
+                                NULL, &w->inner) != LITENPU_OK) {
+        free(w);
+        return NULL;
+    }
+    litenpu_device_cfg_init_default(&dcfg);
+    dcfg.enable_irqs = false;
+    dcfg.platform_hooks.host_alloc = probe_run_host_alloc;
+    dcfg.platform_hooks.host_free = probe_run_host_free;
+    dcfg.platform_hooks.user_ctx = NULL;
+    if (litenpu_open_with_backend(&g_probe_run_wrap_ops, w, false,
+                                  &dcfg, &dev) != LITENPU_OK || dev == NULL) {
+        g_probe_run_inner->close(w->inner);
+        free(w);
+        return NULL;
+    }
+    if (inner_ctx_out != NULL) {
+        *inner_ctx_out = w;
+    }
+    return dev;
+}
+
+static void probe_close_runner_batch_dev(litenpu_device_t *dev, void *inner_ctx)
+{
+    probe_run_wrap_t *w = (probe_run_wrap_t *)inner_ctx;
+
+    if (dev != NULL) {
+        litenpu_close(dev);
+    }
+    if (w != NULL) {
+        if (g_probe_run_inner != NULL && w->inner != NULL) {
+            g_probe_run_inner->close(w->inner);
+        }
+        free(w);
+    }
+}
 
 static uint8_t *probe_read_file(const char *path, size_t *len_out)
 {
@@ -865,15 +1261,260 @@ static int probe_case_runner(const char *pkg_path)
     return 0;
 }
 
+static int probe_case_epoch(const char *pkg_path)
+{
+    litenpu_device_t *dev = NULL;
+    uint8_t *pkg = NULL;
+    litenpu_rt_model_t rt;
+    litenpu_rt_workspace_t ws;
+    litenpu_bo_t *slot0 = NULL;
+    pthread_t th;
+    probe_epoch_writer_t wr;
+    int rc_load;
+    int rc_sync;
+    int rc_sync2;
+    int rc_bump;
+    uint32_t epoch0;
+    uint32_t scan_pre;
+    uint32_t scan_post;
+    uint32_t next_scans;
+    uint32_t sync_base;
+    uint32_t sync_post;
+    uint32_t sync_next_ok;
+    uint32_t warm_base;
+    uint32_t warm_scans;
+    uint32_t warm_warm_scans;
+    uint32_t warm_seen_ok;
+    uint32_t conc_bad = 0u;
+    int conc_err = 0;
+    uint32_t i;
+
+    rc_load = probe_load_rt(pkg_path, &dev, &pkg, &rt, &ws);
+    printf("load_rc=%d\n", rc_load);
+    if (rc_load != LITENPU_OK) {
+        return 0;
+    }
+    litenpu_test_bo_epoch_hook = NULL;
+    litenpu_test_bo_epoch_snapshot_hook = probe_epoch_snapshot_cb;
+    g_epoch_inject_armed = 0u;
+    g_epoch_inject_count = 0u;
+
+    rc_sync = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
+    epoch0 = litenpu_dev_bo_epoch_load(dev);
+
+    /* Point 1: full stale scan; injected bump after scanning must not be stored. */
+    rc_bump = probe_epoch_bump_via_bo(dev);
+    scan_pre = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm_inject(1u);
+    slot0 = litenpu_rt_slot_bo(&rt, &ws, 0u);
+    scan_post = litenpu_dev_bo_epoch_load(dev);
+    printf("rt_warm_rc=%d rt_bump_rc=%d rt_epoch0=%u rt_scan_pre=%u "
+           "rt_scan_post=%u rt_scan_seen=%u rt_scan_inj=%u "
+           "rt_scan_slot_ok=%d rt_scan_seen_valid=%d\n",
+           rc_sync, rc_bump, epoch0, scan_pre, scan_post, ws.bo_epoch_seen,
+           g_epoch_inject_count, (slot0 != NULL) ? 1 : 0,
+           ws.bo_epoch_valid ? 1 : 0);
+    litenpu_test_runtime_stale_full_scans = 0u;
+    slot0 = litenpu_rt_slot_bo(&rt, &ws, 0u);
+    next_scans = litenpu_test_runtime_stale_full_scans;
+    printf("rt_next_scans=%u rt_next_seen=%u rt_next_cur=%u "
+           "rt_next_slot_ok=%d\n",
+           next_scans, ws.bo_epoch_seen, litenpu_dev_bo_epoch_load(dev),
+           (slot0 != NULL) ? 1 : 0);
+
+    /* Point 2: sync-bind rebuild; injected bump after rebuild must not be stored. */
+    rc_sync2 = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
+    sync_base = litenpu_dev_bo_epoch_load(dev);
+    ws.sync_bind_valid = false;
+    g_epoch_inject_armed = 0u;
+    probe_epoch_reset_points();
+    probe_epoch_arm_inject(2u);
+    rc_sync = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
+    sync_post = litenpu_dev_bo_epoch_load(dev);
+    printf("rt_sync_warm_rc=%d rt_sync_rc=%d rt_sync_base=%u rt_sync_post=%u "
+           "rt_sync_seen=%u rt_sync_inj=%u rt_sync_valid=%d rt_sync_p2=%u\n",
+           rc_sync2, rc_sync, sync_base, sync_post, ws.sync_bind_epoch_seen,
+           g_epoch_inject_count, ws.sync_bind_epoch_valid ? 1 : 0,
+           probe_epoch_point_count(2u));
+    rc_sync2 = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
+    sync_next_ok = (ws.sync_bind_epoch_seen == litenpu_dev_bo_epoch_load(dev) &&
+                    ws.bo_epoch_seen == litenpu_dev_bo_epoch_load(dev)) ? 1u : 0u;
+    printf("rt_sync_next_rc=%d rt_sync_next_ok=%u\n", rc_sync2, sync_next_ok);
+
+    /* Warm cache invalidation after a real BO alloc/free epoch bump. */
+    litenpu_test_runtime_stale_full_scans = 0u;
+    rc_bump = probe_epoch_bump_via_bo(dev);
+    warm_base = litenpu_dev_bo_epoch_load(dev);
+    rc_sync = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
+    warm_scans = litenpu_test_runtime_stale_full_scans;
+    warm_seen_ok = (ws.bo_epoch_seen == warm_base &&
+                    ws.sync_bind_epoch_seen == warm_base) ? 1u : 0u;
+    litenpu_test_runtime_stale_full_scans = 0u;
+    rc_sync2 = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
+    warm_warm_scans = litenpu_test_runtime_stale_full_scans;
+    printf("rt_warm_inv_rc=%d rt_warm_inv_bump=%d rt_warm_inv_base=%u "
+           "rt_warm_inv_seen_ok=%u rt_warm_inv_scans=%u "
+           "rt_warm_inv2_rc=%d rt_warm_inv2_scans=%u\n",
+           rc_sync, rc_bump, warm_base, warm_seen_ok, warm_scans,
+           rc_sync2, warm_warm_scans);
+
+    /* Concurrent real BO alloc/free bumps vs active stale-cache/sync_begin loop. */
+    memset(&wr, 0, sizeof(wr));
+    wr.dev = dev;
+    wr.iters = 400u;
+    wr.err = 0;
+    if (pthread_create(&th, NULL, probe_epoch_writer_fn, &wr) != 0) {
+        conc_err = -1;
+    } else {
+        for (i = 0u; i < 400u; ++i) {
+            if (litenpu_rt_slot_bo(&rt, &ws, 0u) == NULL) conc_bad += 1u;
+            if (!litenpu_rt_workspace_sync_begin(&ws)) conc_bad += 1u;
+        }
+        (void)pthread_join(th, NULL);
+        if (wr.err != 0) conc_err = wr.err;
+    }
+    slot0 = litenpu_rt_slot_bo(&rt, &ws, 0u);
+    printf("rt_conc_err=%d rt_conc_bad=%u rt_conc_slot_ok=%d "
+           "rt_conc_stale=%d rt_conc_valid=%d\n",
+           conc_err, conc_bad, (slot0 != NULL) ? 1 : 0,
+           ws.stale_latched ? 1 : 0, ws.bo_epoch_valid ? 1 : 0);
+
+    litenpu_test_bo_epoch_snapshot_hook = NULL;
+    probe_unload_rt(dev, pkg, &rt, &ws);
+    dev = NULL;
+    pkg = NULL;
+
+    /* Runner batch slice signature build/validate snapshot ordering. */
+    {
+        litenpu_device_t *rdev = NULL;
+        void *rctx = NULL;
+        uint8_t *rpkg = NULL;
+        size_t rlen = 0u;
+        litenpu_runner_cfg_t rcfg;
+        litenpu_runner_t *runner = NULL;
+        litenpu_io_info_t in_info;
+        litenpu_io_info_t out_info;
+        litenpu_runner_in_t rin;
+        litenpu_runner_out_t rout;
+        litenpu_runner_async_t req;
+        uint8_t *in_buf = NULL;
+        uint8_t *out_buf = NULL;
+        uint32_t pure = 0u;
+        int rc_open = 1;
+        int rc_create = -1;
+        int rc_prep = -1;
+        uint32_t build_inj = 0u;
+        uint32_t build_p5 = 0u;
+        uint32_t build_next_p4 = 0u;
+        uint32_t build_warm_p4 = 0u;
+        uint32_t val_inj = 0u;
+        uint32_t val_p4 = 0u;
+        uint32_t val_before = 0u;
+        uint32_t val_after = 0u;
+        uint32_t val_next_p4 = 0u;
+        uint32_t val_third_p4 = 0u;
+        uint32_t cap1 = 0u;
+        uint32_t cap2 = 0u;
+        uint32_t cap3 = 0u;
+        uint32_t cap4 = 0u;
+
+        rpkg = probe_read_file(pkg_path, &rlen);
+        rdev = (rpkg != NULL && rlen > 0u)
+            ? probe_open_runner_batch_dev(&rctx) : NULL;
+        if (rdev != NULL) {
+            rc_open = 0;
+            litenpu_runner_cfg_init_default(&rcfg);
+            rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+            rcfg.preferred_core = LITENPU_CORE_ANY;
+            rc_create = litenpu_runner_create(rdev, rpkg, rlen, &rcfg, &runner);
+            if (rc_create == LITENPU_OK && runner != NULL) {
+                pure = litenpu_runner_is_pure_hw_single_seg(runner) ? 1u : 0u;
+                if (litenpu_runner_get_input_info(runner, 0u, &in_info) != LITENPU_OK ||
+                    litenpu_runner_get_output_info(runner, 0u, &out_info) != LITENPU_OK) {
+                    rc_create = -1;
+                } else {
+                    in_buf = (uint8_t *)calloc(1u, in_info.byte_size ? in_info.byte_size : 1u);
+                    out_buf = (uint8_t *)calloc(1u, out_info.byte_size ? out_info.byte_size : 1u);
+                    if (in_buf == NULL || out_buf == NULL) {
+                        rc_create = -1;
+                    }
+                }
+            }
+        }
+        if (rc_create == LITENPU_OK && runner != NULL) {
+            litenpu_test_bo_epoch_hook = NULL;
+            litenpu_test_bo_epoch_snapshot_hook = probe_epoch_snapshot_cb;
+            memset(&rin, 0, sizeof(rin));
+            memset(&rout, 0, sizeof(rout));
+            memset(&req, 0, sizeof(req));
+            rin.data = in_buf;
+            rin.byte_size = in_info.byte_size;
+            rout.data = out_buf;
+            rout.byte_size = out_info.byte_size;
+            litenpu_runner_batch_request_slices(runner, 2u);
+            g_epoch_inject_armed = 0u;
+            probe_epoch_reset_points();
+            probe_epoch_arm_inject(5u);
+            rc_prep = litenpu_runner_prepare_batch_item(
+                runner, 0u, &rin, 1u, &rout, 1u, 0u, &req);
+            build_inj = g_epoch_inject_count;
+            build_p5 = probe_epoch_point_count(5u);
+            litenpu_runner_abort_batch_all(runner);
+            probe_epoch_reset_points();
+            cap1 = litenpu_runner_batch_capacity(runner);
+            build_next_p4 = probe_epoch_point_count(4u);
+            probe_epoch_reset_points();
+            cap2 = litenpu_runner_batch_capacity(runner);
+            build_warm_p4 = probe_epoch_point_count(4u);
+
+            (void)probe_epoch_bump_via_bo(rdev);
+            val_before = litenpu_dev_bo_epoch_load(rdev);
+            g_epoch_inject_armed = 0u;
+            probe_epoch_reset_points();
+            probe_epoch_arm_inject(4u);
+            cap3 = litenpu_runner_batch_capacity(runner);
+            val_inj = g_epoch_inject_count;
+            val_p4 = probe_epoch_point_count(4u);
+            val_after = litenpu_dev_bo_epoch_load(rdev);
+            probe_epoch_reset_points();
+            cap4 = litenpu_runner_batch_capacity(runner);
+            val_next_p4 = probe_epoch_point_count(4u);
+            probe_epoch_reset_points();
+            (void)litenpu_runner_batch_capacity(runner);
+            val_third_p4 = probe_epoch_point_count(4u);
+        }
+        printf("rb_open_rc=%d rb_create_rc=%d rb_pure=%u rb_prep_rc=%d "
+               "rb_build_inj=%u rb_build_p5=%u rb_cap1=%u rb_build_next_p4=%u "
+               "rb_cap2=%u rb_build_warm_p4=%u rb_val_before=%u "
+               "rb_val_after=%u rb_val_inj=%u rb_val_p4=%u rb_cap3=%u "
+               "rb_val_next_p4=%u rb_cap4=%u rb_val_third_p4=%u\n",
+               rc_open, rc_create, pure, rc_prep, build_inj, build_p5,
+               cap1, build_next_p4, cap2, build_warm_p4, val_before,
+               val_after, val_inj, val_p4, cap3, val_next_p4, cap4,
+               val_third_p4);
+        litenpu_test_bo_epoch_snapshot_hook = NULL;
+        if (runner != NULL) {
+            litenpu_runner_destroy(runner);
+        }
+        probe_close_runner_batch_dev(rdev, rctx);
+        free(in_buf);
+        free(out_buf);
+        free(rpkg);
+    }
+    printf("epoch_probe_done=1\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 3) {
-        fprintf(stderr, "usage: %s hybrid|pure|runner <pkg>\n", argv[0]);
+        fprintf(stderr, "usage: %s hybrid|pure|runner|epoch <pkg>\n", argv[0]);
         return 2;
     }
     if (strcmp(argv[1], "hybrid") == 0) return probe_case_hybrid(argv[2]);
     if (strcmp(argv[1], "pure") == 0) return probe_case_pure(argv[2]);
     if (strcmp(argv[1], "runner") == 0) return probe_case_runner(argv[2]);
+    if (strcmp(argv[1], "epoch") == 0) return probe_case_epoch(argv[2]);
     return 2;
 }
 """

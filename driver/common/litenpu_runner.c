@@ -2117,17 +2117,20 @@ static uint64_t runner_binding_overrides_sig(
     const litenpu_rt_slot_overrides_t *overrides)
 {
     uint64_t h = LITENPU_RUNNER_SIG_SEED;
+    uint32_t bo_epoch = 0u;
     uint32_t i;
 
     if (runner == NULL || runner->rt_model == NULL) {
         return 1ULL;
     }
+    if (runner->dev != NULL) {
+        bo_epoch = litenpu_dev_bo_epoch_load(runner->dev);
+    }
     h = runner_sig_mix(h, (runner->ws != NULL)
         ? (uint64_t)runner->ws->mutation_generation : 0ULL);
     h = runner_sig_mix(h, (runner->ws != NULL)
         ? (uint64_t)runner->ws->sync_bind_version : 0ULL);
-    h = runner_sig_mix(h, (runner->dev != NULL)
-        ? (uint64_t)litenpu_dev_bo_epoch_load(runner->dev) : 0ULL);
+    h = runner_sig_mix(h, (uint64_t)bo_epoch);
     if (overrides == NULL) {
         h = runner_sig_mix(h, 0ULL);
     } else {
@@ -2230,6 +2233,7 @@ static bool runner_cache_ws_sync(
     bool                          changed = false;
     bool                          stale   = false;
     bool                          usable;
+    uint32_t                      bo_epoch = 0u;
     uint32_t                      num_cores = 0u;
     uint32_t                      i;
 
@@ -2258,6 +2262,7 @@ static bool runner_cache_ws_sync(
         c->ws_usable = 0u;
         return false;
     }
+    bo_epoch = litenpu_dev_bo_epoch_load(dev);
     if (c->ws_key_valid != 0u && c->ws_usable != 0u &&
         c->ws_key.model == model && c->ws_key.ws == ws &&
         c->ws_key.dev == dev &&
@@ -2265,7 +2270,7 @@ static bool runner_cache_ws_sync(
         c->ws_key.num_cores == num_cores &&
         c->ws_key.initialized == (uint8_t)(ws->initialized ? 1u : 0u) &&
         c->ws_key.ws_mutation_generation == ws->mutation_generation &&
-        c->ws_key.dev_bo_epoch == litenpu_dev_bo_epoch_load(dev)) {
+        c->ws_key.dev_bo_epoch == bo_epoch) {
         return true;
     }
 
@@ -2275,8 +2280,7 @@ static bool runner_cache_ws_sync(
     RUNNER_CACHE_SET(c->ws_key.slot_count, ws->slot_count);
     RUNNER_CACHE_SET(c->ws_key.num_cores, num_cores);
     RUNNER_CACHE_SET(c->ws_key.ws_mutation_generation, ws->mutation_generation);
-    RUNNER_CACHE_SET(c->ws_key.dev_bo_epoch,
-                     litenpu_dev_bo_epoch_load(dev));
+    RUNNER_CACHE_SET(c->ws_key.dev_bo_epoch, bo_epoch);
     RUNNER_CACHE_SET(c->ws_key.initialized, (uint8_t)(ws->initialized ? 1u : 0u));
     RUNNER_CACHE_SET(c->ws_key.reserved[0], 0u);
     RUNNER_CACHE_SET(c->ws_key.reserved[1], 0u);
@@ -2385,6 +2389,9 @@ static bool runner_cache_ws_sync(
         RUNNER_CACHE_SET(c->ws_key.ring_dev_addr[i], raddr);
         RUNNER_CACHE_SET(c->ws_key.ring_alloc_bytes[i], rbytes);
     }
+    /* The key already holds the pre-scan epoch snapshot; a bump during this scan
+     * leaves it stale and forces the next caller to rebuild. */
+    LITENPU_TEST_BO_EPOCH_SNAPSHOT_HOOK(dev, 3u);
 
     if (changed) {
         runner_cache_invalidate_ws_dependent(c);
@@ -4997,18 +5004,22 @@ static bool runner_batch_slices_signature_valid(
 {
     const litenpu_rt_workspace_t *ws;
     runner_batch_slice_sig_t      cur;
+    uint32_t                      epoch_before = 0u;
 
     if (r == NULL || bs == NULL || bs->slices_ready == 0u ||
         bs->slices_achieved == 0u || bs->slice_sig.valid == 0u) {
         return false;
     }
     ws = r->ws;
+    if (r->dev != NULL) {
+        epoch_before = litenpu_dev_bo_epoch_load(r->dev);
+    }
     /* Fast path: workspace roots/windows only change on slice growth/demotion
      * (mutation generation) or BO reincarnation (device bo_epoch). Avoid a
      * full per-slot geometry snapshot rebuild on every warm batch item. */
     if (r->dev != NULL && ws != NULL && r->rt_model != NULL &&
         bs->slice_epoch_valid != 0u &&
-        bs->slice_dev_epoch == litenpu_dev_bo_epoch_load(r->dev) &&
+        bs->slice_dev_epoch == epoch_before &&
         bs->slice_sig.model == r->rt_model &&
         bs->slice_sig.ws == ws &&
         bs->slice_sig.ws_mutation_generation ==
@@ -5027,10 +5038,12 @@ static bool runner_batch_slices_signature_valid(
     if (!runner_batch_slice_sig_eq(&cur, &bs->slice_sig)) {
         return false;
     }
+    LITENPU_TEST_BO_EPOCH_SNAPSHOT_HOOK(r->dev, 4u);
     {
         litenpu_runner_batch_state_t *mbs =
             (litenpu_runner_batch_state_t *)(uintptr_t)bs;
-        mbs->slice_dev_epoch = litenpu_dev_bo_epoch_load(r->dev);
+        /* Publish the pre-build snapshot: a bump during validation forces rescan. */
+        mbs->slice_dev_epoch = epoch_before;
         mbs->slice_epoch_valid = (r->dev != NULL) ? 1u : 0u;
     }
     return true;
@@ -5098,6 +5111,7 @@ static int runner_batch_build_slice_views(
     litenpu_runner_batch_state_t *bs,
     uint32_t                      want_slices)
 {
+    uint32_t epoch_before = 0u;
     uint32_t i;
     uint32_t item;
     int      rc;
@@ -5131,6 +5145,10 @@ static int runner_batch_build_slice_views(
                                                   &r->bindings);
     if (rc != LITENPU_OK) {
         return rc;
+    }
+    /* Grow/binding setup above is complete; snapshot before scanning roots/views. */
+    if (r->dev != NULL) {
+        epoch_before = litenpu_dev_bo_epoch_load(r->dev);
     }
     for (i = 0u; i < r->rt_model->slot_count; ++i) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(r->rt_model, i);
@@ -5220,7 +5238,9 @@ static int runner_batch_build_slice_views(
     if (rc != LITENPU_OK) {
         goto fail;
     }
-    bs->slice_dev_epoch = litenpu_dev_bo_epoch_load(r->dev);
+    LITENPU_TEST_BO_EPOCH_SNAPSHOT_HOOK(r->dev, 5u);
+    /* Publish the pre-scan snapshot: a bump during build forces validation next call. */
+    bs->slice_dev_epoch = epoch_before;
     bs->slice_epoch_valid = (r->dev != NULL) ? 1u : 0u;
     bs->slices_achieved = want_slices;
     bs->slices_ready    = 1u;
