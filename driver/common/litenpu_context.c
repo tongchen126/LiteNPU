@@ -819,6 +819,7 @@ static bool ctx_ws_scratch_too_small(
 
 static uint32_t ctx_count_free_bo_slots(const litenpu_device_t *dev)
 {
+    litenpu_device_t *mdev = (litenpu_device_t *)(uintptr_t)dev;
     uint32_t used = 0u;
     uint32_t total = 0u;
     uint32_t i;
@@ -826,8 +827,10 @@ static uint32_t ctx_count_free_bo_slots(const litenpu_device_t *dev)
     if (dev == NULL) {
         return 0u;
     }
-    if (dev->bo_chunks != NULL) {
-        const litenpu_bo_chunk_t *chunk = dev->bo_chunks;
+    /* BO pool chunk/slot metadata is mutated under the device lock. */
+    litenpu_dev_lock(mdev);
+    if (mdev->bo_chunks != NULL) {
+        const litenpu_bo_chunk_t *chunk = mdev->bo_chunks;
         while (chunk != NULL) {
             total += chunk->cap;
             for (i = 0u; i < chunk->cap; ++i) {
@@ -837,14 +840,15 @@ static uint32_t ctx_count_free_bo_slots(const litenpu_device_t *dev)
             }
             chunk = chunk->next;
         }
-    } else if (dev->bo_slots != NULL) {
-        total = dev->bo_slot_cap;
-        for (i = 0u; i < dev->bo_slot_cap; ++i) {
-            if (dev->bo_slots[i].in_use != 0u) {
+    } else if (mdev->bo_slots != NULL) {
+        total = mdev->bo_slot_cap;
+        for (i = 0u; i < mdev->bo_slot_cap; ++i) {
+            if (mdev->bo_slots[i].in_use != 0u) {
                 ++used;
             }
         }
     }
+    litenpu_dev_unlock(mdev);
     return (total >= used) ? (total - used) : 0u;
 }
 
