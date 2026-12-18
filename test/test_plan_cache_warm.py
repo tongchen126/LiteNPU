@@ -17,9 +17,10 @@ production builds compile the counters out), and verifies:
   without traversing/unpacking steps or decoding OpRecords/constants;
 * repeated warm ``litenpu_session_run`` calls perform zero wire step/access
   unpack, zero constants-header/OpRecord decode, and zero ``inspect_plan``
-  traversals;
-* malformed packages still reject deterministically through the wire fallback
-  (no cache attached) rather than silently accepting bad OpRecords.
+  traversals.
+
+This probe covers only the valid cached-package warm path; malformed-package
+rejection is exercised by the loader/validator suites, not here.
 """
 
 from __future__ import annotations
