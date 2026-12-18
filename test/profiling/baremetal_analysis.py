@@ -230,7 +230,6 @@ def baremetal_topology() -> dict[str, Any]:
             ],
             "shared_common_library": [
                 "driver/common/litenpu_bo.c",
-                "driver/common/litenpu_weight_pack.c",
                 "driver/common/litenpu_cmd_builder.c",
                 "driver/common/litenpu_scheduler.c",
                 "driver/common/litenpu_cpu_fallback.c",
@@ -259,7 +258,6 @@ def baremetal_topology() -> dict[str, Any]:
             ],
             "shared_common_library": [
                 "driver/common/litenpu_bo.c",
-                "driver/common/litenpu_weight_pack.c",
                 "driver/common/litenpu_cmd_builder.c",
                 "driver/common/litenpu_scheduler.c",
                 "driver/common/litenpu_cpu_fallback.c",
@@ -426,7 +424,6 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     cmd_c = _read_text(root / "driver/common/litenpu_cmd_builder.c")
     sched_common_c = _read_text(root / "driver/common/litenpu_scheduler.c")
     cpu_c = _read_text(root / "driver/common/litenpu_cpu_fallback.c")
-    weight_pack_c = _read_text(root / "driver/common/litenpu_weight_pack.c")
     diag_c = _read_text(root / "driver/common/litenpu_diag_core.c")
 
     def _first(vals: list[int], default: int | None) -> int | None:
@@ -507,7 +504,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "uses_static_staging_buf_path": "static_staging_buf" in session_c,
         "shared_zero_malloc_scan_ok": not bool(
             _FORBIDDEN_HEAP_IDENT.search(
-                _strip_c_comments_and_strings(runner_c + session_c + bo_c + cmd_c + sched_common_c + cpu_c + weight_pack_c + diag_c)
+                _strip_c_comments_and_strings(runner_c + session_c + bo_c + cmd_c + sched_common_c + cpu_c + diag_c)
             )
         ),
         "descriptor_buf_baked_paths": {

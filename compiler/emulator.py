@@ -8,9 +8,10 @@
 
 The emulator decodes the v6 package wire format itself (PKG_V6 header/section directory,
 ExecutionPlan sections, LCP2 CONSTANTS directory, 128-byte OpRecord table, and 64-byte
-V6 IO records) using only the Python standard library, numpy, and shared `litenpu.common`
-numerical/descriptor constants.  It never imports compiler plan/layout/pass/emitter/packer
-modules or ONNX/GraphIR objects.
+V6 IO records) using only the Python standard library, numpy, pure shared constants/types
+from `litenpu.common`, and its private clean-room math helper module
+`litenpu.compiler.emulator_math`.  It never imports compiler plan/layout/pass/emitter/
+packer modules, ONNX/GraphIR objects, or shared numerical/packing/geometry helpers.
 """
 
 from dataclasses import dataclass
@@ -28,9 +29,6 @@ from litenpu.common import (
     IO_DIR_OUTPUT,
     IO_DIR_STATE_INOUT,
     LITENPU_ALIGN_BYTES,
-    prepack_io_bytes,
-    io_binding_requires_prepack,
-    io_binding_storage_bytes,
     LOWBIT_GROUP_SIZES,
     PAD_MODE_EDGE,
     PAD_MODE_REFLECT,
@@ -53,24 +51,27 @@ from litenpu.common import (
     HardwareConfig,
     LayerFlags,
     OpType,
+)
+from litenpu.compiler.emulator_math import (
     align_up,
     anti_conflict_row_stride,
+    eval_depth_to_space,
+    eval_groupnorm_integer,
     eval_layernorm_rows_from_params,
+    eval_prelu_integer,
+    eval_resize_bilinear_q16,
     eval_rmsnorm_rows_from_params,
     eval_softmax_rows_from_params,
     eval_w4_gemm_from_params,
+    eval_where_bytes,
+    io_binding_requires_prepack,
+    io_binding_storage_bytes,
     is_w4_double_k,
+    prepack_io_bytes,
     requantize_int32,
     unpack_int4_nibbles,
     unpack_weights_w4_from_tiles,
     w4_ntile_weight_bytes,
-)
-from litenpu.compiler.onnx_frontend.utils import (
-    eval_depth_to_space,
-    eval_groupnorm_integer,
-    eval_prelu_integer,
-    eval_resize_bilinear_q16,
-    eval_where_bytes,
 )
 
 # Clean-Room v6 Package Wire Reader ----------------------------------------------------------------

@@ -10,8 +10,10 @@ The golden corpus in `test/golden/` is frozen data generated from the v6
 compiler package format and consumed by the independent v6 package-only
 `GoldenTileEmulator`.  These tests:
 
-* verify the manifest schema/version, oracle provenance SHA-256, byte sizes,
-  and SHA-256 hashes of every frozen input/output file;
+* verify the manifest schema/version, composite oracle provenance SHA-256
+  (covering `compiler/emulator.py` + private `compiler/emulator_math.py`),
+  per-file oracle source hashes, byte sizes, and SHA-256 hashes of every
+  frozen input/output file;
 * re-run the current numpy oracle on the frozen inputs and require exact 0-ULP
   equality with the frozen output bytes;
 * prove tampering (byte changes, manifest hash/runtime-state drift, missing
@@ -56,6 +58,7 @@ _ORACLE_MODULE = "litenpu.compiler.emulator"
 _ORACLE_ENTRYPOINT = "GoldenTileEmulator"
 _ORACLE_PACKAGE_ABI = 6
 _ORACLE_SOURCE_REL = "compiler/emulator.py"
+_ORACLE_SOURCE_RELS = ("compiler/emulator.py", "compiler/emulator_math.py")
 
 
 class GoldenCorpusError(AssertionError):
@@ -68,6 +71,23 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _sha256_file(path: Path) -> str:
     return _sha256_bytes(path.read_bytes())
+
+
+def _oracle_source_fingerprint(
+    repo_root: Path,
+    source_rels: tuple[str, ...] = _ORACLE_SOURCE_RELS,
+) -> tuple[str, list[dict[str, str]]]:
+    """Recompute composite oracle SHA-256 + per-file hashes (mirrors freeze_corpus.py)."""
+    aggregate = hashlib.sha256()
+    source_files: list[dict[str, str]] = []
+    for rel in source_rels:
+        data = (repo_root / rel).read_bytes()
+        aggregate.update(rel.encode("utf-8"))
+        aggregate.update(b"\x00")
+        aggregate.update(data)
+        aggregate.update(b"\x00")
+        source_files.append({"path": rel, "sha256": _sha256_bytes(data)})
+    return aggregate.hexdigest(), source_files
 
 
 def _safe_corpus_member(corpus_dir: Path, rel: Any, *, label: str) -> Path:
@@ -147,10 +167,26 @@ def verify_golden_corpus(corpus_dir: Path | str = _GOLDEN_DIR) -> dict:
             raise GoldenCorpusError(
                 f"Golden oracle metadata {key!r}={oracle.get(key)!r} != expected {expected!r}."
             )
-    oracle_src = _REPO_ROOT / _ORACLE_SOURCE_REL
-    if not oracle_src.is_file():
-        raise GoldenCorpusError("Golden oracle source file is missing.")
-    current_src_sha = _sha256_file(oracle_src)
+    if oracle.get("source_paths") != list(_ORACLE_SOURCE_RELS):
+        raise GoldenCorpusError(
+            f"Golden oracle source_paths {oracle.get('source_paths')!r} != expected "
+            f"{list(_ORACLE_SOURCE_RELS)!r}."
+        )
+    source_files = oracle.get("source_files")
+    if not isinstance(source_files, list):
+        raise GoldenCorpusError("Manifest missing oracle source_files provenance list.")
+    current_src_sha, current_source_files = _oracle_source_fingerprint(_REPO_ROOT)
+    if [item.get("path") for item in source_files if isinstance(item, dict)] != list(_ORACLE_SOURCE_RELS):
+        raise GoldenCorpusError(
+            "Golden oracle source_files paths do not match required oracle source_paths."
+        )
+    for item, current in zip(source_files, current_source_files):
+        if item.get("sha256") != current["sha256"]:
+            raise GoldenCorpusError(
+                "Golden oracle source SHA-256 drift: manifest "
+                f"{current['path']} {item.get('sha256')!r} != current {current['sha256']!r}; "
+                "intentional oracle changes require explicit re-freeze."
+            )
     if oracle.get("source_sha256") != current_src_sha:
         raise GoldenCorpusError(
             "Golden oracle source SHA-256 drift: manifest "
@@ -258,6 +294,7 @@ def verify_golden_corpus(corpus_dir: Path | str = _GOLDEN_DIR) -> dict:
         "entries_verified": len(verified_entries),
         "checked_bytes": checked_total,
         "oracle_source_sha256": current_src_sha,
+        "oracle_source_files": current_source_files,
         "entries": verified_entries,
     }
 
@@ -297,9 +334,14 @@ class TestGoldenCorpus(unittest.TestCase):
         self.assertEqual(_ORACLE_PACKAGE_ABI, 6)
         self.assertEqual(int(LITENPU_PKG_ABI_VERSION), _ORACLE_PACKAGE_ABI)
         self.assertEqual(int(manifest["oracle"]["package_abi_version"]), _ORACLE_PACKAGE_ABI)
+        expected_sha, expected_files = _oracle_source_fingerprint(_REPO_ROOT)
+        self.assertEqual(manifest["oracle"]["source_paths"], list(_ORACLE_SOURCE_RELS))
+        self.assertEqual(manifest["oracle"]["source_files"], expected_files)
+        self.assertEqual(manifest["oracle"]["source_sha256"], expected_sha)
+        self.assertEqual(manifest["oracle"]["source_files"][0]["sha256"], _sha256_file(_REPO_ROOT / _ORACLE_SOURCE_REL))
         self.assertEqual(
-            manifest["oracle"]["source_sha256"],
-            _sha256_file(_REPO_ROOT / _ORACLE_SOURCE_REL),
+            manifest["oracle"]["source_files"][1]["path"],
+            "compiler/emulator_math.py",
         )
         self.assertIn("--refreeze", manifest["oracle"]["refreeze_command"])
         ids = {e["id"] for e in manifest["entries"]}
@@ -335,6 +377,26 @@ class TestGoldenCorpus(unittest.TestCase):
         with self.assertRaises(GoldenCorpusError) as cm:
             verify_golden_corpus(corpus)
         self.assertIn("0-ULP", str(cm.exception))
+
+    def test_tampered_oracle_helper_source_provenance_detected(self) -> None:
+        corpus = self._copy_corpus()
+        manifest_path = corpus / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["oracle"]["source_files"][1]["sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with self.assertRaises(GoldenCorpusError) as cm:
+            verify_golden_corpus(corpus)
+        self.assertIn("Golden oracle source SHA-256 drift", str(cm.exception))
+        self.assertIn("compiler/emulator_math.py", str(cm.exception))
+
+        corpus2 = self._copy_corpus()
+        manifest_path2 = corpus2 / "manifest.json"
+        manifest2 = json.loads(manifest_path2.read_text(encoding="utf-8"))
+        manifest2["oracle"]["source_paths"] = ["compiler/emulator.py"]
+        manifest_path2.write_text(json.dumps(manifest2, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with self.assertRaises(GoldenCorpusError) as cm2:
+            verify_golden_corpus(corpus2)
+        self.assertIn("source_paths", str(cm2.exception))
 
     def test_tampered_input_and_manifest_provenance_detected(self) -> None:
         corpus = self._copy_corpus()

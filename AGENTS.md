@@ -45,6 +45,10 @@
    - **Never** attach production tensor DMA solely to 32-bit Wishbone (`~40–80 MiB/s`). In DDR SoCs, allocate dedicated `LiteDRAMNativePort`s via `self.sdram.crossbar.get_port()` (`128-bit` on 32-bit DDR2 @ 100 MHz -> `~1.35 GiB/s` measured) with `fifo_depth >= 32` on `LiteDRAMDMAReader` and `fifo_buffered=False` on `LiteDRAMDMAWriter`.
    - **Native Port Base Offset**: CPU Wishbone sees `MAIN_RAM` at `0x40000000`, whereas `LiteDRAMNativePort` starts at byte offset `0x00000000` (`dram_offset = cpu_phys_addr - MAIN_RAM_BASE`). Wait for both command done AND write-FIFO drain (`~writer.fifo.source.valid`) before signaling tile `done`.
    - **Dual-Cache Coherency**: Native ports bypass both VexRiscv `D-Cache` and LiteX Wishbone `L2 Cache`. Software calls `flush_cpu_dcache()` + `flush_l2_cache()` **only at CPU<->HW graph/fallback boundaries**, never inside inner tile loops.
+5. **Frozen C CPU Fallback Surface (P3.S2)**:
+   - The four C CPU fallback/step modules (`driver/common/litenpu_cpu_fallback.c`, `litenpu_cpu_fallback_ops.c`, `litenpu_cpu_step.c`, `litenpu_cpu_step_helpers.c`) are frozen. Do not add new `litenpu_cpu_fallback*.c`/`litenpu_cpu_step*.c` files under `driver/`, do not add/remove/duplicate `LITENPU_OP_*` cases/branches/tokens in `cf_exec_op_with_layout` (30 cases), `cs_build_desc_impl` (27 cases / 30 op tokens / 52 token occurrences), or `cs_validate_operands` (28 cases / 34 token occurrences), and do not add top-level functions/static handlers or unregistered exports outside the explicit whitelists in `tools/check_layers.py` (`CPU_FALLBACK_FROZEN_*`). The complete frozen lists are in [`docs/operator_support.md`](docs/operator_support.md) §6.
+   - Static guards `cpu_fallback_op_case_set`, `cpu_fallback_op_branch_set`, `cpu_fallback_file_set`, `cpu_fallback_symbol_set` (grouped as `CPU_FALLBACK_FREEZE_RULES`; no baseline exceptions) run in `python3 tools/check_layers.py`; synthetic positive/negative probes live in `test/test_p3a_boundary_rules.py`.
+   - **Future operator intake**: implement parsing in `compiler/onnx_frontend/` and decompose/lower in `compiler/passes/*` into existing HW primitives/step kinds or existing frozen CPU ops; never extend the C CPU fallback surface as a drive-by. **Exceptions** require a separate ADR under `doc/adr/` plus explicit user approval, followed by an intentional update to the frozen whitelists in `tools/check_layers.py`, `docs/operator_support.md`, and guard tests (never a baseline exception).
 
 ---
 
@@ -79,6 +83,7 @@ LiteNPU/                                    # Package root (`import litenpu`)
 │   ├── diagnostics.py / compiler_diagnostics.py  # Schema v1 diagnostics, padded-op stats, constraints, `--strict-hw`
 │   ├── packer.py                           # v6-only compiler API, metadata, C header
 │   ├── emulator.py                         # Clean-room v6 package-only numpy oracle
+│   ├── emulator_math.py                    # Private clean-room oracle math helpers (independence-guarded)
 │   └── cli.py                              # Standalone compiler script (`python3 compiler/cli.py`)
 ├── core/                                   # [U4] `litenpu.core`: Modular Migen/LiteX compute datapath & sub-engines
 │   ├── __init__.py

@@ -58,8 +58,13 @@ class TestArchitectureBoundaries(unittest.TestCase):
                     cl.RULE_LEGACY_PATH_REINTRODUCED,
                     cl.RULE_LOADER_LAYOUT_DERIVATION,
                     cl.RULE_ORACLE_INDEPENDENCE_IMPORT,
+                    cl.RULE_ORACLE_SHARED_MATH_SYMBOL,
                     cl.RULE_LEGACY_PKG_ABI_VERSION_MIN,
                     cl.RULE_LEGACY_V5_PACKAGE_SURFACE,
+                    cl.RULE_CPU_FALLBACK_OP_CASE_SET,
+                    cl.RULE_CPU_FALLBACK_OP_BRANCH_SET,
+                    cl.RULE_CPU_FALLBACK_FILE_SET,
+                    cl.RULE_CPU_FALLBACK_SYMBOL_SET,
                 )
             ],
             "clean repository must not contain removed legacy/v5 reference or boundary findings",
@@ -771,6 +776,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             cl.RULE_TARGETS_IMPORT_BOUNDARY,
             cl.RULE_PRODUCTION_TEST_IMPORT,
             cl.RULE_ORACLE_INDEPENDENCE_IMPORT,
+            cl.RULE_ORACLE_SHARED_MATH_SYMBOL,
             cl.RULE_PYTHON_SYNTAX_ERROR,
             cl.RULE_ADAPTER_INTERNAL_INCLUDE,
             cl.RULE_DRIVER_COMMON_POSIX_INCLUDE,
@@ -797,6 +803,10 @@ class TestArchitectureBoundaries(unittest.TestCase):
             cl.RULE_DESCRIPTOR_EMITTER_REINTRODUCTION,
             cl.RULE_DESCRIPTOR_BITFIELD_MIRROR,
             cl.RULE_KERNEL_HANDWRITTEN_OP_BRANCH,
+            cl.RULE_CPU_FALLBACK_OP_CASE_SET,
+            cl.RULE_CPU_FALLBACK_OP_BRANCH_SET,
+            cl.RULE_CPU_FALLBACK_FILE_SET,
+            cl.RULE_CPU_FALLBACK_SYMBOL_SET,
         }
         self.assertEqual(set(cl.RULE_NAMES), expected_rules)
         for rules in (
@@ -804,6 +814,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             cl.PHASE3B_RULES,
             cl.PHASE4_RULES,
             cl.PHASE6_RULES,
+            cl.CPU_FALLBACK_FREEZE_RULES,
             cl.LEGACY_BAN_RULES,
         ):
             self.assertTrue(set(rules).issubset(cl.RULE_NAMES), rules)

@@ -9,10 +9,14 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -24,6 +28,7 @@ from tools import check_layers as cl
 _NEW_PHASE3A_RULES = cl.PHASE3A_RULES
 _NEW_PHASE3B_RULES = cl.PHASE3B_RULES
 _NEW_PHASE4_RULES = cl.PHASE4_RULES
+_CPU_FALLBACK_FREEZE_RULES = cl.CPU_FALLBACK_FREEZE_RULES
 _LEGACY_BAN_RULES = cl.LEGACY_BAN_RULES
 
 _LINT_TMP_ROOT = cl.REPO_ROOT / "build" / "refactor" / "P3B" / "tools_lint" / "lint_tests"
@@ -91,14 +96,22 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertLessEqual(len(baseline_entries), 50)
 
         summary = result.summary()
-        for rule in (*_NEW_PHASE3A_RULES, *_NEW_PHASE3B_RULES, *_NEW_PHASE4_RULES):
+        for rule in (
+            *_NEW_PHASE3A_RULES,
+            *_NEW_PHASE3B_RULES,
+            *_NEW_PHASE4_RULES,
+            *_CPU_FALLBACK_FREEZE_RULES,
+        ):
             self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)
         self.assertEqual(
             [
                 v.to_dict()
                 for v in result.findings
                 if v.rule in (
-                    *_NEW_PHASE3A_RULES, *_NEW_PHASE3B_RULES, *_NEW_PHASE4_RULES
+                    *_NEW_PHASE3A_RULES,
+                    *_NEW_PHASE3B_RULES,
+                    *_NEW_PHASE4_RULES,
+                    *_CPU_FALLBACK_FREEZE_RULES,
                 )
             ],
             [],
@@ -130,6 +143,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             baseline_rules.isdisjoint(_NEW_PHASE4_RULES),
             f"new Phase 4 rules must not be baselined: "
             f"{sorted(baseline_rules.intersection(_NEW_PHASE4_RULES))}",
+        )
+        self.assertTrue(
+            baseline_rules.isdisjoint(_CPU_FALLBACK_FREEZE_RULES),
+            f"CPU fallback freeze rules must not be baselined: "
+            f"{sorted(baseline_rules.intersection(_CPU_FALLBACK_FREEZE_RULES))}",
         )
         self.assertNotIn(
             cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
@@ -1064,6 +1082,9 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "compiler/emulator.py": (
                 "from litenpu.compiler import plan_schema\n"
             ),
+            "compiler/emulator_math.py": (
+                "from litenpu.common import requantize_int32\n"
+            ),
             "compiler/v5_probe.py": "PackageHeader = 1\n",
             "tools/abi_probe.py": "MIN = LITENPU_PKG_ABI_VERSION_MIN\n",
             "driver/include/internal/litenpu_reloc.h": (
@@ -1961,6 +1982,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "compiler/serialize_probe.py": "PackageHeader = None\n",
             "compiler/emulator.py": (
                 "from litenpu.compiler import plan_schema\n"
+                "from litenpu.common import requantize_int32\n"
             ),
             "compiler/abi_probe.py": "MIN = PKG_ABI_VERSION_MIN\n",
             "driver/common/litenpu_plan_loader.c": (
@@ -2085,9 +2107,13 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         )
 
         emulator_rel = cl.EMULATOR_REL
-        self.assertEqual(
-            cl.scan_python_source(emulator_rel, _read_repo(emulator_rel)), []
-        )
+        emulator_math_rel = cl.EMULATOR_MATH_REL
+        self.assertIn(emulator_rel, cl.ORACLE_MODULE_RELS)
+        self.assertIn(emulator_math_rel, cl.ORACLE_MODULE_RELS)
+        for rel in sorted(cl.ORACLE_MODULE_RELS):
+            self.assertEqual(
+                cl.scan_python_source(rel, _read_repo(rel)), [], rel
+            )
         oracle_cases = (
             (
                 "from litenpu.compiler import plan_schema\n",
@@ -2114,33 +2140,321 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 "litenpu.compiler.packer",
             ),
             (
+                "from litenpu.compiler.onnx_frontend.utils import eval_where_bytes\n",
+                "litenpu.compiler.onnx_frontend.utils",
+            ),
+            (
+                "import litenpu.compiler.onnx_frontend.utils\n",
+                "litenpu.compiler.onnx_frontend.utils",
+            ),
+            (
+                "import onnx\n",
+                "onnx",
+            ),
+            (
                 "from litenpu.driver import get_driver_dir\n",
                 "litenpu.driver",
             ),
         )
-        for source, expected_symbol in oracle_cases:
-            with self.subTest(oracle_source=source.strip()):
-                hits = cl.scan_python_source(emulator_rel, source)
-                oracle_hits = [
-                    v for v in hits if v.rule == cl.RULE_ORACLE_INDEPENDENCE_IMPORT
-                ]
-                self.assertTrue(oracle_hits, hits)
-                self.assertIn(expected_symbol, {v.symbol for v in oracle_hits})
-                self.assertTrue(
-                    all(v.path == emulator_rel for v in oracle_hits), hits
-                )
-                self._assert_deterministic(hits)
+        for rel in (emulator_rel, emulator_math_rel):
+            for source, expected_symbol in oracle_cases:
+                with self.subTest(oracle_rel=rel, oracle_source=source.strip()):
+                    hits = cl.scan_python_source(rel, source)
+                    oracle_hits = [
+                        v for v in hits if v.rule == cl.RULE_ORACLE_INDEPENDENCE_IMPORT
+                    ]
+                    self.assertTrue(oracle_hits, hits)
+                    self.assertIn(expected_symbol, {v.symbol for v in oracle_hits})
+                    self.assertTrue(
+                        all(v.path == rel for v in oracle_hits), hits
+                    )
+                    self._assert_deterministic(hits)
 
-        for source in (
-            "import numpy as np\n",
-            "from litenpu.common import DType, HWFeature\n",
-            "from litenpu.compiler.onnx_frontend.utils import quantize_scale\n",
-            "import dataclasses, struct, zlib\n",
-        ):
-            with self.subTest(oracle_benign=source.strip()):
-                self.assertEqual(
-                    cl.scan_python_source(emulator_rel, source), []
-                )
+        shared_symbol_cases = (
+            (
+                "from litenpu.common import requantize_int32\n",
+                "requantize_int32",
+            ),
+            (
+                "from litenpu.common import align_up, prepack_io_bytes\n",
+                "align_up",
+            ),
+            (
+                "from litenpu.common import *\n",
+                "*",
+            ),
+            (
+                "import litenpu.common as common\nx = common.eval_w4_gemm_from_params\n",
+                "eval_w4_gemm_from_params",
+            ),
+            (
+                "from litenpu.compiler.onnx_frontend.utils import eval_where_bytes\n",
+                "eval_where_bytes",
+            ),
+            (
+                "MATHS = 'requantize_int32'\n",
+                "requantize_int32",
+            ),
+        )
+        for rel in (emulator_rel, emulator_math_rel):
+            for source, expected_symbol in shared_symbol_cases:
+                with self.subTest(shared_rel=rel, shared_source=source.strip()):
+                    hits = cl.scan_python_source(rel, source)
+                    shared_hits = [
+                        v for v in hits
+                        if v.rule == cl.RULE_ORACLE_SHARED_MATH_SYMBOL
+                    ]
+                    self.assertTrue(shared_hits, hits)
+                    self.assertIn(expected_symbol, {v.symbol for v in shared_hits})
+                    self.assertTrue(
+                        all(v.path == rel for v in shared_hits), hits
+                    )
+                    self._assert_deterministic(hits)
+
+        alias_shared_cases = (
+            (
+                "import litenpu.common as common\nx = common.compute_group_quant_params\n",
+                "compute_group_quant_params",
+            ),
+            (
+                "from litenpu import common\nx = common.compute_w4_per_channel_params\n",
+                "compute_w4_per_channel_params",
+            ),
+            (
+                "import litenpu\nx = litenpu.common.pack_spatial_window_5b\n",
+                "pack_spatial_window_5b",
+            ),
+            (
+                "from litenpu import common as c\nx = c.pack_addr_space_cfg\n",
+                "pack_addr_space_cfg",
+            ),
+            (
+                "from ..common import pack_spatial_window_5b\n",
+                "pack_spatial_window_5b",
+            ),
+            (
+                "from .. import common\nx = common.compute_group_quant_params\n",
+                "compute_group_quant_params",
+            ),
+            (
+                "import litenpu.common\nx = litenpu.common.compute_w4_per_channel_params\n",
+                "compute_w4_per_channel_params",
+            ),
+            (
+                "from litenpu import compute_group_quant_params\n",
+                "compute_group_quant_params",
+            ),
+            (
+                "import litenpu\nx = litenpu.align_up\n",
+                "align_up",
+            ),
+            (
+                "from litenpu import common\nx = common\n",
+                "litenpu.common",
+            ),
+            (
+                "from litenpu import common\ny = getattr(common, 'compute_group_quant_params')\n",
+                "compute_group_quant_params",
+            ),
+        )
+        for rel in (emulator_rel, emulator_math_rel):
+            for source, expected_symbol in alias_shared_cases:
+                with self.subTest(alias_rel=rel, alias_source=source.strip()):
+                    hits = cl.scan_python_source(rel, source)
+                    shared_hits = [
+                        v for v in hits
+                        if v.rule == cl.RULE_ORACLE_SHARED_MATH_SYMBOL
+                    ]
+                    self.assertTrue(shared_hits, hits)
+                    self.assertTrue(
+                        any(
+                            expected_symbol in v.symbol or expected_symbol in v.message
+                            for v in shared_hits
+                        ),
+                        hits,
+                    )
+                    self.assertTrue(
+                        all(v.path == rel for v in shared_hits), hits
+                    )
+                    self._assert_deterministic(hits)
+
+        for rel in (emulator_rel, emulator_math_rel):
+            for source, expected_token in (
+                (
+                    "import litenpu.compiler.onnx_frontend as u\nx = u.some_attr\n",
+                    "onnx_frontend",
+                ),
+                (
+                    "from litenpu.compiler import onnx_frontend as u\nx = u.some_attr\n",
+                    "onnx_frontend",
+                ),
+                (
+                    "import litenpu.compiler.onnx_frontend as u\nx = u.eval_where_bytes\n",
+                    "onnx_frontend",
+                ),
+            ):
+                with self.subTest(forbidden_alias_rel=rel, forbidden_alias=source.strip()):
+                    hits = cl.scan_python_source(rel, source)
+                    oracle_hits = [
+                        v for v in hits
+                        if v.rule == cl.RULE_ORACLE_INDEPENDENCE_IMPORT
+                    ]
+                    self.assertTrue(oracle_hits, hits)
+                    self.assertTrue(
+                        any(
+                            expected_token in v.symbol or expected_token in v.message
+                            for v in oracle_hits
+                        ),
+                        hits,
+                    )
+                    self._assert_deterministic(hits)
+
+        parent_alias_negative_cases = (
+            (
+                "import litenpu.compiler as c\nx = c.onnx_frontend\n",
+                "onnx_frontend",
+            ),
+            (
+                "import litenpu.compiler as c\nx = c.plan_builder\n",
+                "plan_builder",
+            ),
+            (
+                "import litenpu.compiler as c\nx = c.geometry\n",
+                "geometry",
+            ),
+            (
+                "import litenpu.compiler as c\nx = c.whatever\n",
+                "whatever",
+            ),
+            (
+                "import litenpu.compiler as c\nx = getattr(c, 'onnx_frontend')\n",
+                "onnx_frontend",
+            ),
+            (
+                "import litenpu.compiler as c\nx = getattr(c, 'em' + 'ulator_math')\n",
+                "litenpu.compiler",
+            ),
+            (
+                "import litenpu.compiler as c\nm = c.onnx_frontend.utils\nf = getattr(m, 'eval_' + 'where_bytes')\n",
+                "onnx_frontend",
+            ),
+            (
+                "from litenpu import compiler as c\nx = c.onnx_frontend\n",
+                "onnx_frontend",
+            ),
+            (
+                "from litenpu import compiler as c\nx = getattr(c, 'plan_builder')\n",
+                "plan_builder",
+            ),
+            (
+                "from .. import compiler as c\nx = c.onnx_frontend\n",
+                "onnx_frontend",
+            ),
+            (
+                "import litenpu.compiler as c\nx = c\n",
+                "litenpu.compiler",
+            ),
+        )
+        for rel in (emulator_rel, emulator_math_rel):
+            for source, expected_token in parent_alias_negative_cases:
+                with self.subTest(parent_alias_rel=rel, parent_alias_source=source.strip()):
+                    hits = cl.scan_python_source(rel, source)
+                    self.assertTrue(hits, source)
+                    self.assertTrue(
+                        any(
+                            expected_token in v.symbol or expected_token in v.message
+                            for v in hits
+                        ),
+                        hits,
+                    )
+                    self._assert_deterministic(hits)
+
+        dynamic_exec_cases = (
+            (
+                'exec("from litenpu.common import requantize_int32")\n',
+                "exec",
+            ),
+            (
+                "eval(\"getattr(__import__('litenpu.common'), 'requantize_int32')\")\n",
+                "eval",
+            ),
+            (
+                'compile("1+1", "<s>", "eval")\n',
+                "compile",
+            ),
+            (
+                "m = __import__('litenpu.common')\nf = getattr(m, 'requant' + 'ize_int32')\n",
+                "__import__",
+            ),
+            (
+                "f = eval\nf('1')\n",
+                "eval",
+            ),
+            (
+                "import builtins\nx = builtins.eval('1')\n",
+                "eval",
+            ),
+            (
+                "import builtins as b\nx = b.exec('1')\n",
+                "exec",
+            ),
+            (
+                "import importlib\nm = importlib.import_module('litenpu.common')\n",
+                "import_module",
+            ),
+            (
+                "import importlib as il\nm = il.import_module('litenpu.common')\n",
+                "import_module",
+            ),
+            (
+                "from importlib import import_module\nm = import_module('litenpu.common')\n",
+                "import_module",
+            ),
+            (
+                "__builtins__['eval']('1')\n",
+                "__builtins__",
+            ),
+        )
+        for rel in (emulator_rel, emulator_math_rel):
+            for source, expected_token in dynamic_exec_cases:
+                with self.subTest(dynamic_exec_rel=rel, dynamic_exec_source=source.strip()):
+                    hits = cl.scan_python_source(rel, source)
+                    self.assertTrue(hits, source)
+                    self.assertTrue(
+                        any(
+                            expected_token in v.symbol or expected_token in v.message
+                            for v in hits
+                        ),
+                        hits,
+                    )
+                    self._assert_deterministic(hits)
+
+        for rel in (emulator_rel, emulator_math_rel):
+            for source in (
+                "import numpy as np\n",
+                "from litenpu.common import DType, HWFeature, HardwareConfig, LayerFlags, OpType, ChannelEpilogue\n",
+                "from litenpu.common import LITENPU_ALIGN_BYTES, LOWBIT_GROUP_SIZES, PAD_MODE_EDGE\n",
+                "from litenpu.compiler.emulator_math import align_up, requantize_int32\n",
+                "import litenpu.common as common\nx = common.IO_DIR_INPUT\ny = common.DType\nz = common.DType.INT8\n",
+                "from litenpu import common as c\nx = c.LITENPU_ALIGN_BYTES\n",
+                "from litenpu import common\nx = common.IO_DIR_INPUT\n",
+                "import litenpu\nx = litenpu.common.LOWBIT_GROUP_SIZES\n",
+                "from litenpu import DType\nx = DType.INT8\n",
+                "from ..common import DType, LITENPU_ALIGN_BYTES\nx = DType\n",
+                "import litenpu.compiler as c\nx = c.emulator_math\n",
+                "import litenpu.compiler as c\nx = c.emulator_math.align_up\n",
+                "from litenpu import compiler as c\nx = c.emulator_math\n",
+                "from litenpu import compiler as c\nx = c.emulator_math.align_up\n",
+                "from litenpu.compiler import emulator_math as em\nx = em.align_up\n",
+                "from .. import compiler as c\nx = c.emulator_math.align_up\n",
+                "from . import emulator_math as em\nx = em.align_up\n",
+                "import litenpu\nx = litenpu.compiler.emulator_math.align_up\n",
+                "import dataclasses, struct, zlib, math\n",
+            ):
+                with self.subTest(oracle_rel=rel, oracle_benign=source.strip()):
+                    self.assertEqual(
+                        cl.scan_python_source(rel, source), []
+                    )
         self.assertEqual(
             cl.scan_python_source(
                 "compiler/packer.py",
@@ -2171,6 +2485,69 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 ),
                 [],
             )
+
+    def test_17_violation_sort_key_total_order_and_hashseed_independence(self):
+        # sort_key must include every distinguishing field (including message) so
+        # findings sharing (path, line, rule, symbol) with different messages order
+        # deterministically regardless of PYTHONHASHSEED.
+        v_a = cl.Violation(
+            rule=cl.RULE_ORACLE_SHARED_MATH_SYMBOL,
+            path="compiler/emulator.py",
+            line=2,
+            symbol="demo_symbol",
+            message="message z",
+        )
+        v_b = cl.Violation(
+            rule=cl.RULE_ORACLE_SHARED_MATH_SYMBOL,
+            path="compiler/emulator.py",
+            line=2,
+            symbol="demo_symbol",
+            message="message a",
+        )
+        self.assertNotEqual(v_a.sort_key(), v_b.sort_key())
+        self.assertEqual(
+            sorted([v_a, v_b], key=lambda v: v.sort_key()),
+            [v_b, v_a],
+        )
+
+        # Trigger case: getattr on common alias with a forbidden literal must emit
+        # exactly one deterministic finding (no overlapping constant duplicate) and
+        # identical serialized ordering across fresh interpreter hash seeds.
+        probe = "\n".join([
+            "import json",
+            "from tools import check_layers as cl",
+            "src = \"from litenpu import common\\ny = getattr(common, 'compute_group_quant_params')\\n\"",
+            "hits = cl.scan_python_source('compiler/emulator.py', src)",
+            "print(json.dumps([",
+            "    {'rule': v.rule, 'path': v.path, 'line': v.line, 'symbol': v.symbol, 'message': v.message}",
+            "    for v in hits",
+            "]))",
+        ])
+        observed: list[str] = []
+        for seed in ("0", "1", "23", "47", "random"):
+            env = dict(os.environ, PYTHONHASHSEED=seed)
+            proc = subprocess.run(
+                [sys.executable, "-c", probe],
+                cwd=str(_REPO_ROOT),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"PYTHONHASHSEED={seed} probe failed:\n{proc.stderr}",
+            )
+            observed.append(proc.stdout.strip())
+            payload = json.loads(proc.stdout)
+            shared = [
+                v for v in payload
+                if v["rule"] == cl.RULE_ORACLE_SHARED_MATH_SYMBOL
+            ]
+            self.assertEqual(len(shared), 1, payload)
+            self.assertEqual(shared[0]["symbol"], "compute_group_quant_params")
+        self.assertEqual(len(set(observed)), 1, observed)
 
     def test_15_compiler_passes_plan_modules_and_layout_prefix_default_scan(self):
         default_scan_paths = (
@@ -2360,6 +2737,257 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "compiler/layout_normalize.py",
             {v.path for v in result.non_baselined},
         )
+
+    def test_16_cpu_fallback_freeze_rules_and_synthetic_negatives(self):
+        rels = cl.CPU_FALLBACK_FROZEN_FILES
+        self.assertEqual(len(rels), 4)
+        self.assertTrue(rels[0].endswith("litenpu_cpu_fallback.c"))
+        self.assertTrue(rels[1].endswith("litenpu_cpu_fallback_ops.c"))
+        self.assertTrue(rels[2].endswith("litenpu_cpu_step.c"))
+        self.assertTrue(rels[3].endswith("litenpu_cpu_step_helpers.c"))
+        self.assertEqual(len(cl.CPU_FALLBACK_FROZEN_CF_EXEC_CASES), 30)
+        self.assertEqual(
+            len(cl.CPU_FALLBACK_FROZEN_CS_BUILD_DESC_CASES), 27
+        )
+        self.assertEqual(
+            len(cl.CPU_FALLBACK_FROZEN_CS_BUILD_DESC_OP_COUNTS), 30
+        )
+        self.assertEqual(sum(
+            cl.CPU_FALLBACK_FROZEN_CS_BUILD_DESC_OP_COUNTS.values()
+        ), 52)
+        self.assertEqual(
+            len(cl.CPU_FALLBACK_FROZEN_CS_VALIDATE_CASES), 28
+        )
+        self.assertEqual(
+            len(cl.CPU_FALLBACK_FROZEN_CS_VALIDATE_OP_COUNTS), 28
+        )
+        self.assertEqual(sum(
+            cl.CPU_FALLBACK_FROZEN_CS_VALIDATE_OP_COUNTS.values()
+        ), 34)
+        for rel in rels:
+            self.assertTrue(cl.is_cpu_fallback_freeze_scan_target(rel))
+            self.assertEqual(
+                cl.scan_cpu_fallback_freeze(rel, _read_repo(rel)), [], rel
+            )
+        for rel in (
+            "driver/common/" + "litenpu_cpu_fallback_extra.c",
+            "driver/backends/" + "litenpu_cpu_step_extra.c",
+            "driver/kernel/core/" + "litenpu_cpu_fallback_probe.c",
+        ):
+            self.assertTrue(cl.is_cpu_fallback_freeze_scan_target(rel), rel)
+        for rel in (
+            "driver/common/" + "litenpu_cpu_fallback_ops.h",
+            "driver/common/" + "litenpu_cpu_step.h",
+            "driver/common/" + "litenpu_cpu_step_helpers.h",
+            "test/" + "test_cpu_fallback_probe.c",
+            "demo/" + "litenpu_cpu_step_demo.c",
+            "build/" + "litenpu_cpu_step_generated.c",
+        ):
+            self.assertFalse(cl.is_cpu_fallback_freeze_scan_target(rel), rel)
+
+        fallback_rel = rels[0]
+        step_rel = rels[2]
+        fallback_src = _read_repo(fallback_rel)
+        step_src = _read_repo(step_rel)
+
+        # (a) Adding a new LITENPU_OP_* case to cf_exec_op_with_layout fails;
+        # duplicates fail; an explicit whitelist update is the only way through.
+        switch_tail = (
+            "    default:\n"
+            "        return LITENPU_ERR_UNSUPPORTED_OP;\n"
+            "    }\n"
+            "}"
+        )
+        self.assertEqual(fallback_src.count(switch_tail), 1)
+        new_case_src = fallback_src.replace(
+            switch_tail,
+            "    case LITENPU_OP_QUANTIZE_INPUT:\n"
+            "        return LITENPU_OK;\n"
+            + switch_tail,
+        )
+        new_case_hits = cl.scan_cpu_fallback_freeze(
+            fallback_rel, new_case_src
+        )
+        self.assertEqual(
+            {v.rule for v in new_case_hits},
+            {cl.RULE_CPU_FALLBACK_OP_CASE_SET},
+        )
+        self.assertEqual(
+            {v.symbol for v in new_case_hits},
+            {"LITENPU_OP_QUANTIZE_INPUT"},
+        )
+        self._assert_deterministic(new_case_hits)
+        duplicate_case_src = fallback_src.replace(
+            switch_tail,
+            "    case LITENPU_OP_GEMM:\n"
+            "        return LITENPU_OK;\n"
+            + switch_tail,
+        )
+        duplicate_case_hits = cl.scan_cpu_fallback_freeze(
+            fallback_rel, duplicate_case_src
+        )
+        self.assertTrue(
+            any(
+                v.rule == cl.RULE_CPU_FALLBACK_OP_CASE_SET
+                and v.symbol == "LITENPU_OP_GEMM"
+                and "duplicate" in v.message
+                for v in duplicate_case_hits
+            ),
+            duplicate_case_hits,
+        )
+        with mock.patch.object(
+            cl,
+            "CPU_FALLBACK_FROZEN_CF_EXEC_CASES",
+            (*cl.CPU_FALLBACK_FROZEN_CF_EXEC_CASES,
+             "LITENPU_OP_QUANTIZE_INPUT"),
+        ):
+            self.assertEqual(
+                cl.scan_cpu_fallback_freeze(fallback_rel, new_case_src), []
+            )
+
+        # (b) Adding a new op branch to cs_build_desc_impl or cs_validate_operands
+        # fails, as does adding an extra branch reference to an existing op token.
+        build_anchor = (
+            "    case LITENPU_OP_PRELU:\n"
+            "        out_desc->prelu_slopes_q16 = "
+            "(const int32_t *)w_ptr;\n"
+            "        break;"
+        )
+        self.assertEqual(step_src.count(build_anchor), 1)
+        new_build_branch_src = step_src.replace(
+            build_anchor,
+            "    case LITENPU_OP_FLATTEN_RESHAPE:\n"
+            "        break;\n"
+            + build_anchor,
+        )
+        build_hits = cl.scan_cpu_fallback_freeze(
+            step_rel, new_build_branch_src
+        )
+        self.assertEqual(
+            {v.rule for v in build_hits},
+            {cl.RULE_CPU_FALLBACK_OP_BRANCH_SET},
+        )
+        self.assertEqual(
+            {v.symbol for v in build_hits}, {"LITENPU_OP_FLATTEN_RESHAPE"}
+        )
+        self._assert_deterministic(build_hits)
+
+        validate_anchor = "    case LITENPU_OP_PAD: {\n"
+        self.assertEqual(step_src.count(validate_anchor), 1)
+        new_validate_branch_src = step_src.replace(
+            validate_anchor,
+            "    case LITENPU_OP_SLICE:\n"
+            "        return LITENPU_OK;\n"
+            + validate_anchor,
+        )
+        validate_hits = cl.scan_cpu_fallback_freeze(
+            step_rel, new_validate_branch_src
+        )
+        self.assertEqual(
+            {v.rule for v in validate_hits},
+            {cl.RULE_CPU_FALLBACK_OP_BRANCH_SET},
+        )
+        self.assertEqual(
+            {v.symbol for v in validate_hits}, {"LITENPU_OP_SLICE"}
+        )
+        self._assert_deterministic(validate_hits)
+
+        nop_branch = (
+            "    if (rec->op_type == (uint8_t)LITENPU_OP_NOP) {\n"
+            "        return LITENPU_OK;\n"
+            "    }"
+        )
+        self.assertGreaterEqual(step_src.count(nop_branch), 1)
+        extra_branch_src = step_src.replace(
+            nop_branch,
+            "    if (rec->op_type == (uint8_t)LITENPU_OP_NOP ||\n"
+            "        rec->op_type == (uint8_t)LITENPU_OP_GEMM) {\n"
+            "        return LITENPU_OK;\n"
+            "    }",
+            1,
+        )
+        extra_branch_hits = cl.scan_cpu_fallback_freeze(
+            step_rel, extra_branch_src
+        )
+        self.assertTrue(
+            any(
+                v.rule == cl.RULE_CPU_FALLBACK_OP_BRANCH_SET
+                and v.symbol == "LITENPU_OP_GEMM"
+                and "extra" in v.message
+                for v in extra_branch_hits
+            ),
+            extra_branch_hits,
+        )
+
+        # (c) A new litenpu_cpu_fallback*.c / litenpu_cpu_step*.c file under
+        # driver/ fails the frozen file-set rule (real check_repo scan).
+        new_file_rel = "driver/common/" + "litenpu_cpu_fallback_extra.c"
+        with _synthetic_tree({
+            new_file_rel: "int cf_exec_extra(void) { return 0; }\n",
+        }) as root:
+            result = cl.check_repo(
+                root, baseline={"exceptions": []}, use_git=False
+            )
+        file_set_hits = [
+            v for v in result.non_baselined
+            if v.rule == cl.RULE_CPU_FALLBACK_FILE_SET
+        ]
+        self.assertTrue(file_set_hits)
+        self.assertEqual({v.path for v in file_set_hits}, {new_file_rel})
+        self.assertEqual(
+            {v.symbol for v in file_set_hits},
+            {"litenpu_cpu_fallback_extra.c"},
+        )
+        direct_new_file_hits = cl.scan_cpu_fallback_freeze(
+            "driver/backends/" + "litenpu_cpu_step_extra.c",
+            "int extra(void) { return 0; }\n",
+        )
+        self.assertEqual(
+            {v.rule for v in direct_new_file_hits},
+            {cl.RULE_CPU_FALLBACK_FILE_SET},
+        )
+        self._assert_deterministic(direct_new_file_hits)
+
+        # (d) New exported symbols and new static handlers fail the frozen
+        # per-file function/export whitelist.
+        new_export_src = fallback_src + (
+            "\nint cf_exec_synthetic_new_op("
+            "const litenpu_cpu_op_desc_t *op)\n"
+            "{\n"
+            "    return op == 0 ? 0 : 0;\n"
+            "}\n"
+        )
+        export_hits = cl.scan_cpu_fallback_freeze(
+            fallback_rel, new_export_src
+        )
+        self.assertEqual(
+            {v.rule for v in export_hits},
+            {cl.RULE_CPU_FALLBACK_SYMBOL_SET},
+        )
+        self.assertEqual(
+            {v.symbol for v in export_hits}, {"cf_exec_synthetic_new_op"}
+        )
+        self.assertTrue(
+            any("exported" in v.message for v in export_hits), export_hits
+        )
+        new_static_src = step_src + (
+            "\nstatic int cs_synthetic_handler(void)\n"
+            "{\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        static_hits = cl.scan_cpu_fallback_freeze(step_rel, new_static_src)
+        self.assertEqual(
+            {v.rule for v in static_hits},
+            {cl.RULE_CPU_FALLBACK_SYMBOL_SET},
+        )
+        self.assertEqual(
+            {v.symbol for v in static_hits}, {"cs_synthetic_handler"}
+        )
+        self.assertTrue(
+            any("static" in v.message for v in static_hits), static_hits
+        )
+        self._assert_deterministic(static_hits)
 
 
 if __name__ == "__main__":

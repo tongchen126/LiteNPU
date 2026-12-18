@@ -16,6 +16,7 @@ packer/lowering modules.
 from __future__ import annotations
 
 import ast
+import base64
 import importlib.util
 import inspect
 import json
@@ -81,12 +82,13 @@ _FORBIDDEN_SOURCE_IMPORTS = (
     "litenpu.compiler.lowering_passes",
     "litenpu.compiler.passes",
     "litenpu.compiler.compiler_diagnostics",
+    "litenpu.compiler.onnx_frontend",
     "test.harness.mock_plan_runtime",
     "test.harness.pipeline",
 )
 
-# Fresh-process import checks target oracle-owned forbidden compiler/runtime modules; the
-# allowed `onnx_frontend.utils` math dependency may itself import ONNX/TensorProto types.
+# Fresh-process import checks target oracle-owned forbidden compiler/runtime/ONNX modules;
+# the oracle must import/run with `onnx`/`onnxruntime` unavailable.
 _FORBIDDEN_FRESH_MODULES = (
     "litenpu.driver",
     "litenpu.adapters",
@@ -102,6 +104,11 @@ _FORBIDDEN_FRESH_MODULES = (
     "litenpu.compiler.lowering_passes",
     "litenpu.compiler.passes",
     "litenpu.compiler.compiler_diagnostics",
+    "litenpu.compiler.onnx_frontend",
+    "litenpu.compiler.frontend_onnx",
+    "litenpu.compiler.ir",
+    "onnx",
+    "onnxruntime",
     "test.harness.mock_plan_runtime",
     "test.harness.pipeline",
 )
@@ -575,30 +582,49 @@ class TestEmulatorV6(unittest.TestCase):
             self.assertEqual(got.view(np.uint8).tobytes(), raw_exp)
 
     def test_clean_room_oracle_import_and_pkg_bytes_only_api(self) -> None:
-        emulator_path = _REPO_ROOT / "compiler" / "emulator.py"
-        source = emulator_path.read_text(encoding="utf-8")
-        tree = ast.parse(source)
-        imported: set[str] = set()
-        for node in ast.walk(tree):
+        for rel in ("compiler/emulator.py", "compiler/emulator_math.py"):
+            source_path = _REPO_ROOT / rel
+            self.assertTrue(source_path.is_file(), f"missing oracle source {rel}")
+            source = source_path.read_text(encoding="utf-8")
+            tree = ast.parse(source)
+            imported: set[str] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imported.add(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        imported.add(node.module)
+            for bad in _FORBIDDEN_SOURCE_IMPORTS:
+                matches = [
+                    mod for mod in imported
+                    if mod == bad or mod.startswith(bad + ".")
+                ]
+                self.assertEqual(
+                    matches,
+                    [],
+                    f"{rel} imports forbidden module(s) {matches}",
+                )
+            self.assertNotIn("litenpu.compiler.onnx_frontend.utils", imported)
+            self.assertNotIn("onnx", imported)
+        emulator_tree = ast.parse((_REPO_ROOT / "compiler/emulator.py").read_text(encoding="utf-8"))
+        emulator_imported: set[str] = set()
+        for node in ast.walk(emulator_tree):
             if isinstance(node, ast.Import):
-                for alias in node.names:
-                    imported.add(alias.name)
-            elif isinstance(node, ast.ImportFrom):
-                if node.module:
-                    imported.add(node.module)
-        for bad in _FORBIDDEN_SOURCE_IMPORTS:
-            matches = [
-                mod for mod in imported
-                if mod == bad or mod.startswith(bad + ".")
-            ]
-            self.assertEqual(
-                matches,
-                [],
-                f"compiler/emulator.py imports forbidden module(s) {matches}",
-            )
+                emulator_imported.update(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                emulator_imported.add(node.module)
+        self.assertIn("litenpu.compiler.emulator_math", emulator_imported)
 
         probe = (
             "import json, sys\n"
+            "class _BlockOnnx:\n"
+            "    def find_spec(self, fullname, path=None, target=None):\n"
+            "        if fullname == 'onnx' or fullname.startswith('onnx.') or "
+            "fullname == 'onnxruntime' or fullname.startswith('onnxruntime.'):\n"
+            "            raise ImportError('onnx blocked for ONNX-free oracle test: ' + fullname)\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, _BlockOnnx())\n"
             "import litenpu.compiler.emulator as emulator\n"
             "print(json.dumps(sorted(sys.modules)))\n"
         )
@@ -616,6 +642,7 @@ class TestEmulatorV6(unittest.TestCase):
         )
         loaded = set(json.loads(completed.stdout.strip().splitlines()[-1]))
         self.assertIn("litenpu.compiler.emulator", loaded)
+        self.assertIn("litenpu.compiler.emulator_math", loaded)
         for forbidden in _FORBIDDEN_FRESH_MODULES:
             matches = sorted(
                 mod for mod in loaded
@@ -626,6 +653,73 @@ class TestEmulatorV6(unittest.TestCase):
                 [],
                 f"fresh emulator import loaded forbidden module(s) {matches}",
             )
+
+        # Execute the oracle on a frozen golden package/input in a subprocess where any
+        # attempted `onnx`/`onnxruntime` import fails, proving an ONNX-free run path.
+        result, _cfg = self.compiled["micro_gemm_odd_m1"]
+        golden_dir = _REPO_ROOT / "test" / "golden"
+        manifest = json.loads((golden_dir / "manifest.json").read_text(encoding="utf-8"))
+        entry = next(
+            e for e in manifest["entries"]
+            if e["id"] == "micro_gemm_odd_m1_uniform"
+        )
+        gold_in = (golden_dir / entry["input"]["file"]).read_bytes()
+        gold_exp = (golden_dir / entry["output"]["file"]).read_bytes()
+        run_probe = (
+            "import base64, json, sys\n"
+            "class _BlockOnnx:\n"
+            "    def find_spec(self, fullname, path=None, target=None):\n"
+            "        if fullname == 'onnx' or fullname.startswith('onnx.') or "
+            "fullname == 'onnxruntime' or fullname.startswith('onnxruntime.'):\n"
+            "            raise ImportError('onnx blocked for ONNX-free oracle test: ' + fullname)\n"
+            "        return None\n"
+            "sys.meta_path.insert(0, _BlockOnnx())\n"
+            "import numpy as np\n"
+            "import litenpu.compiler.emulator as emulator\n"
+            "payload = json.loads(sys.stdin.read())\n"
+            "pkg = base64.b64decode(payload['pkg'])\n"
+            "raw_in = base64.b64decode(payload['in'])\n"
+            "q_in = np.frombuffer(raw_in, dtype=np.int8).reshape(tuple(payload['shape'])).copy()\n"
+            "emu = emulator.GoldenTileEmulator(pkg)\n"
+            "out = np.asarray(emu.run(q_in), dtype=np.int8).reshape(-1)\n"
+            "print(json.dumps({\n"
+            "    'loaded': sorted(sys.modules),\n"
+            "    'out': base64.b64encode(out.view(np.uint8).tobytes()).decode(),\n"
+            "}))\n"
+        )
+        payload = json.dumps({
+            "pkg": base64.b64encode(result.pkg_bytes).decode(),
+            "in": base64.b64encode(gold_in).decode(),
+            "shape": entry["input"]["shape"],
+        })
+        run_completed = subprocess.run(
+            [sys.executable, "-c", run_probe],
+            cwd=str(_REPO_ROOT),
+            input=payload,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            run_completed.returncode,
+            0,
+            "ONNX-free emulator run failed:\n"
+            f"stdout:\n{run_completed.stdout}\nstderr:\n{run_completed.stderr}",
+        )
+        run_payload = json.loads(run_completed.stdout.strip().splitlines()[-1])
+        run_loaded = set(run_payload["loaded"])
+        self.assertIn("litenpu.compiler.emulator_math", run_loaded)
+        for forbidden in _FORBIDDEN_FRESH_MODULES:
+            matches = sorted(
+                mod for mod in run_loaded
+                if mod == forbidden or mod.startswith(forbidden + ".")
+            )
+            self.assertEqual(
+                matches,
+                [],
+                f"ONNX-free emulator run loaded forbidden module(s) {matches}",
+            )
+        self.assertEqual(base64.b64decode(run_payload["out"]), gold_exp)
 
         init_sig = list(inspect.signature(GoldenTileEmulator.__init__).parameters)
         self.assertEqual(init_sig, ["self", "pkg_bytes_or_path", "hw_config", "max_k_chunk"])

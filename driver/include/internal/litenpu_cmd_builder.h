@@ -5,8 +5,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Freestanding C99 runtime graph container / relocation-fixup infrastructure
- * (`litenpu_cmd_graph_t`, `litenpu_graph_reloc_t`), weight & epilogue packers,
- * and CPU fallback helpers. The sole op -> 64-byte `HWTileDesc` emitter is
+ * (`litenpu_cmd_graph_t`, `litenpu_graph_reloc_t`) and CPU fallback helpers.
+ * The sole op -> 64-byte `HWTileDesc` emitter is
  * `compiler/plan_emitter.py`; runtime only applies relocations/base bindings.
  */
 
@@ -22,127 +22,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Fixed-Point Requantization & Weight / Epilogue Table Packing APIs ---------------------------- */
-
-#ifndef __KERNEL__
-int litenpu_quantize_multiplier_f32(
-    float    real_multiplier,
-    int32_t *mult_out,
-    uint8_t *rshift_out);
-#endif
-
-uint64_t litenpu_packed_weights_i8_bytes(
-    const litenpu_core_caps_t *caps,
-    uint32_t                   n_channels,
-    uint32_t                   k_depth);
-
-uint64_t litenpu_packed_weights_u8_bytes(
-    const litenpu_core_caps_t *caps,
-    uint32_t                   n_channels,
-    uint32_t                   k_depth);
-
-uint64_t litenpu_packed_weights_w4_bytes(
-    const litenpu_core_caps_t *caps,
-    uint32_t                   n_channels,
-    uint32_t                   k_depth,
-    uint32_t                   group_size);
-
-uint64_t litenpu_packed_dwconv_weights_bytes(
-    const litenpu_core_caps_t *caps,
-    uint32_t                   channels,
-    uint32_t                   kh,
-    uint32_t                   kw);
-
-uint64_t litenpu_packed_epilogue_bytes(
-    const litenpu_core_caps_t *caps,
-    uint32_t                   n_channels,
-    bool                       per_channel);
-
-/*
- * Pack `[n_channels, k_depth]` row-major `INT8` weights into `TileEngine` N-tile / K-tile /
- * `(ks, n_group, lane, simd)` layout. If `col_sum_out != NULL`, writes `sum_k w[n, k]` per channel.
- */
-int litenpu_pack_weights_i8(
-    const litenpu_core_caps_t *caps,
-    const int8_t              *w_nk,
-    uint32_t                   n_channels,
-    uint32_t                   k_depth,
-    void                      *dst_packed,
-    uint64_t                   dst_cap,
-    int32_t                   *col_sum_out);
-
-/*
- * Pack `[n_channels, k_depth]` row-major raw `UINT8` weights into `TileEngine` tile layout without
- * shifting the stored bytes; padded K-tail columns store the raw `w_zp_u8` byte. Hardware, CPU
- * fallback, and emulator apply the `^ 0x80` signed shift when consuming UINT8 weights. If
- * `col_sum_shifted_out != NULL`, writes shifted column sums `sum_k (w_u8 - 128)` per channel.
- */
-int litenpu_pack_weights_u8(
-    const litenpu_core_caps_t *caps,
-    const uint8_t             *w_nk,
-    uint32_t                   n_channels,
-    uint32_t                   k_depth,
-    uint8_t                    w_zp_u8,
-    void                      *dst_packed,
-    uint64_t                   dst_cap,
-    int32_t                   *col_sum_shifted_out);
-
-/*
- * Pack `W4A8` (`INT4` / `UINT4`) weights into `WeightUnpacker` `1x-K` or `2x-K` (`128 MAC/cycle`)
- * nibble layout, with optional `GROUP_QUANT` (`group_size` in `{0, 16, 32, 64, 128}`) 16-bit LE
- * `(g_mult_u10 | (g_wzp_s6 << 10))` headers.
- * `group_params_ng` semantics:
- *   - `group_size > 0`: `[n_channels, num_groups]` packed 16-bit group headers.
- *   - `group_size == 0 && group_params_ng != NULL`: optional `[n_channels]` `uint16_t` per-channel
- *     raw weight zero-points (low nibble) for K-tail nibble padding, matching compiler
- *     `pack_weights_w4_to_tiles(..., w_zp_raw=...)`; `NULL` pads with neutral nibbles.
- * When `input_is_packed_nibbles == true`, `w_src` holds 2 nibbles/byte along K (low nibble = even K);
- * otherwise `w_src` holds 1 element/byte (`int8_t` in `[-8..7]` for INT4 or `uint8_t` in `[0..15]` for UINT4).
- */
-int litenpu_pack_weights_w4(
-    const litenpu_core_caps_t *caps,
-    const void                *w_src,
-    bool                       input_is_packed_nibbles,
-    bool                       is_uint4,
-    uint32_t                   n_channels,
-    uint32_t                   k_depth,
-    uint32_t                   group_size,
-    const uint16_t            *group_params_ng,
-    void                      *dst_packed,
-    uint64_t                   dst_cap);
-
-/*
- * Pack `[channels, kh, kw]` `INT8` depthwise weights into `TileEngine` tile layout, padding lanes
- * beyond `channels` with `w_zp_shifted`. Note: the compiler's `pack_depthwise_weights_to_tiles`
- * ignores `w_zp_raw` and zero-fills padded lanes, so exact packed bytes differ from this C packer;
- * functional output is unaffected because padded lanes are beyond `out_c` and padded epilogue
- * records yield `out_zp`.
- */
-int litenpu_pack_dwconv_weights_i8(
-    const litenpu_core_caps_t *caps,
-    const int8_t              *w_ckhkw,
-    uint32_t                   channels,
-    uint32_t                   kh,
-    uint32_t                   kw,
-    int8_t                     w_zp_shifted,
-    void                      *dst_packed,
-    uint64_t                   dst_cap);
-
-/*
- * Pack per-channel (`n_channels` padded up to `tile_n`) or per-tensor (`1` broadcast record padded
- * to DMA width) `litenpu_channel_epilogue_t` (`12B`) table. `effective_bias` and `w_zp` may be NULL (`0`).
- */
-int litenpu_pack_epilogue(
-    const litenpu_core_caps_t *caps,
-    const int32_t             *effective_bias,
-    const int32_t             *mult,
-    const uint8_t             *rshift,
-    const int8_t              *w_zp,
-    uint32_t                   n_channels,
-    bool                       per_channel,
-    void                      *dst_packed,
-    uint64_t                   dst_cap);
 
 /* Static Command Graph Container & Relocation Fixup Metadata (`litenpu_cmd_graph_t`) ------------- */
 

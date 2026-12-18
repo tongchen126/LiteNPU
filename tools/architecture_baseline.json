@@ -38,7 +38,7 @@
     {
       "rule": "source_list_duplicate",
       "path": "test/profiling/baremetal_analysis.py",
-      "match": "backend_npu_dev.c,linux_backends_init.c,linux_file_io.c,linux_platform.c,litenpu_bo.c,litenpu_cmd_builder.c,litenpu_cpu_fallback.c,litenpu_diag_core.c,litenpu_runner.c,litenpu_scheduler.c,litenpu_session.c,litenpu_weight_pack.c"
+      "match": "backend_npu_dev.c,linux_backends_init.c,linux_file_io.c,linux_platform.c,litenpu_bo.c,litenpu_cmd_builder.c,litenpu_cpu_fallback.c,litenpu_diag_core.c,litenpu_runner.c,litenpu_scheduler.c,litenpu_session.c"
     },
     {
       "rule": "source_list_duplicate",

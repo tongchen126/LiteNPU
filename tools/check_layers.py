@@ -86,8 +86,22 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
     `litenpu_pkg_io_binding_t`, `LITENPU_PKG_HEADER_BYTES`,
     `LITENPU_LAYER_DESC_BYTES`, `LITENPU_PKG_IO_BINDING_BYTES`); comments,
     docstrings, and the internal lowering `LayerDesc` dataclass name remain allowed;
-  - `compiler/emulator.py` remains a clean-room oracle with no imports of
-    plan/layout/pass/emitter/packer/diagnostics/driver modules.
+  - `compiler/emulator.py` and its private `compiler/emulator_math.py` helper remain a
+    clean-room oracle with no imports of plan/layout/pass/emitter/packer/diagnostics/
+    driver/onnx_frontend/ONNX modules and no shared consumer math/packing/geometry helper
+    symbols from `litenpu.common` beyond an explicit pure-constant/type allowlist.
+* Frozen C CPU fallback surface (P3.S2; production tree under `driver/`, no baseline):
+  - the frozen file set is exactly `driver/common/litenpu_cpu_fallback.c`,
+    `driver/common/litenpu_cpu_fallback_ops.c`, `driver/common/litenpu_cpu_step.c`, and
+    `driver/common/litenpu_cpu_step_helpers.c`; any new `litenpu_cpu_fallback*.c` or
+    `litenpu_cpu_step*.c` file under `driver/` is rejected;
+  - `cf_exec_op_with_layout` op cases (30) and `cs_build_desc_impl` /
+    `cs_validate_operands` op branch cases/token sets are frozen exactly (no added,
+    removed, or duplicated cases/branches/tokens);
+  - top-level function definitions and non-static exports in the four frozen files are
+    locked to the exact whitelist, so new op handlers, static helpers, and unregistered
+    exports are rejected. Exceptions require a separate ADR/user approval plus an
+    intentional whitelist update in this checker (never a baseline exception).
 * Phase 6 single-emitter / descriptor-contract / kernel guard rules:
   - `litenpu_emit_*` C op->`HWTileDesc` emitter definitions, declarations, and calls
     are forbidden outside the sole compiler emitter `compiler/plan_emitter.py`
@@ -115,6 +129,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import Counter
 from dataclasses import dataclass
 import io
 import json
@@ -142,6 +157,7 @@ RULE_TARGETS_DEPENDENCY = "targets_dependency"
 RULE_TARGETS_IMPORT_BOUNDARY = "targets_import_boundary"
 RULE_PRODUCTION_TEST_IMPORT = "production_test_import"
 RULE_ORACLE_INDEPENDENCE_IMPORT = "oracle_independence_import"
+RULE_ORACLE_SHARED_MATH_SYMBOL = "oracle_shared_math_symbol"
 RULE_PYTHON_SYNTAX_ERROR = "python_syntax_error"
 RULE_ADAPTER_INTERNAL_INCLUDE = "adapter_internal_include"
 RULE_DRIVER_COMMON_POSIX_INCLUDE = "driver_common_posix_include"
@@ -168,6 +184,10 @@ RULE_ABSOLUTE_PATH = "absolute_path"
 RULE_DESCRIPTOR_EMITTER_REINTRODUCTION = "descriptor_emitter_reintroduction"
 RULE_DESCRIPTOR_BITFIELD_MIRROR = "descriptor_bitfield_mirror"
 RULE_KERNEL_HANDWRITTEN_OP_BRANCH = "kernel_handwritten_op_branch"
+RULE_CPU_FALLBACK_OP_CASE_SET = "cpu_fallback_op_case_set"
+RULE_CPU_FALLBACK_OP_BRANCH_SET = "cpu_fallback_op_branch_set"
+RULE_CPU_FALLBACK_FILE_SET = "cpu_fallback_file_set"
+RULE_CPU_FALLBACK_SYMBOL_SET = "cpu_fallback_symbol_set"
 
 # Backward-compatible canonical aliases used by existing Phase 6 tests/importers.
 DESC_EMITTER_RULE = RULE_DESCRIPTOR_EMITTER_REINTRODUCTION
@@ -188,6 +208,7 @@ PHASE3B_RULES = (
 PHASE4_RULES = (
     RULE_LOADER_LAYOUT_DERIVATION,
     RULE_ORACLE_INDEPENDENCE_IMPORT,
+    RULE_ORACLE_SHARED_MATH_SYMBOL,
     RULE_LEGACY_PKG_ABI_VERSION_MIN,
     RULE_LEGACY_V5_PACKAGE_SURFACE,
 )
@@ -195,6 +216,12 @@ PHASE6_RULES = (
     DESC_EMITTER_RULE,
     DESC_MIRROR_RULE,
     KERNEL_OP_BRANCH_RULE,
+)
+CPU_FALLBACK_FREEZE_RULES = (
+    RULE_CPU_FALLBACK_OP_CASE_SET,
+    RULE_CPU_FALLBACK_OP_BRANCH_SET,
+    RULE_CPU_FALLBACK_FILE_SET,
+    RULE_CPU_FALLBACK_SYMBOL_SET,
 )
 LEGACY_BAN_RULES = (
     RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
@@ -205,6 +232,7 @@ RULES_PHASE3A = PHASE3A_RULES
 RULES_PHASE3B = PHASE3B_RULES
 RULES_PHASE4 = PHASE4_RULES
 RULES_PHASE6 = PHASE6_RULES
+RULES_CPU_FALLBACK_FREEZE = CPU_FALLBACK_FREEZE_RULES
 RULES_LEGACY_BAN = LEGACY_BAN_RULES
 RULE_NAMES = frozenset({
     RULE_COMPILER_RUNTIME_IMPORT,
@@ -230,6 +258,7 @@ RULE_NAMES = frozenset({
     RULE_SOURCE_LIST_DUPLICATE,
     RULE_ABSOLUTE_PATH,
     *PHASE6_RULES,
+    *CPU_FALLBACK_FREEZE_RULES,
 })
 
 TOP_LEVEL_PACKAGES = frozenset({
@@ -249,6 +278,8 @@ COMPILER_FORBIDDEN_PREFIXES = (
 )
 
 EMULATOR_REL = "compiler/emulator.py"
+EMULATOR_MATH_REL = "compiler/emulator_math.py"
+ORACLE_MODULE_RELS = frozenset({EMULATOR_REL, EMULATOR_MATH_REL})
 ORACLE_FORBIDDEN_PREFIXES = (
     "litenpu.driver",
     "litenpu.adapters",
@@ -268,7 +299,164 @@ ORACLE_FORBIDDEN_PREFIXES = (
     "litenpu.compiler.passes",
     "litenpu.compiler.packer",
     "litenpu.compiler.compiler_diagnostics",
+    "litenpu.compiler.onnx_frontend",
+    "litenpu.compiler.frontend_onnx",
+    "litenpu.compiler.ir",
+    "litenpu.compiler.geometry",
+    "litenpu.compiler.capabilities",
+    "onnx",
+    "onnxruntime",
+    "builtins",
+    "importlib",
 )
+
+# Dynamic execution/import identifiers forbidden in clean-room oracle modules.
+ORACLE_FORBIDDEN_DYNAMIC_NAMES = frozenset({
+    "eval",
+    "exec",
+    "compile",
+    "__import__",
+    "import_module",
+    "__builtins__",
+})
+
+ORACLE_ALLOWED_MODULE_PATHS = frozenset({
+    "litenpu",
+    "litenpu.common",
+    "litenpu.compiler",
+    "litenpu.compiler.emulator_math",
+})
+
+# Explicit pure-constant/enum/data-structure allowlist for `litenpu.common` imports in the
+# clean-room oracle modules.  Functions (math/packing/stride/quantization/geometry transforms)
+# are intentionally absent and must live in `compiler/emulator_math.py`.
+ORACLE_ALLOWED_COMMON_SYMBOLS = frozenset({
+    "D2S_FLAG_CRD",
+    "D2S_FLAG_S2D",
+    "GATHER_R0_CONST_INDICES",
+    "GATHER_R0_WEIGHT_TABLE",
+    "IO_DIR_INPUT",
+    "IO_DIR_OUTPUT",
+    "IO_DIR_STATE_INOUT",
+    "IO_LAYOUT_NCHW",
+    "IO_LAYOUT_NCL",
+    "IO_PREPACK_CH_PAD_NHWC",
+    "IO_PREPACK_NONE",
+    "LITENPU_ALIGN_BYTES",
+    "LITENPU_PAD64_CONFLICT_MOD",
+    "LITENPU_PAD64_EXTRA_BYTES",
+    "LITENPU_PAD64_MIN_STRIDE",
+    "LOWBIT_GROUP_ENTRY_BYTES",
+    "LOWBIT_GROUP_SIZES",
+    "PAD_MODE_EDGE",
+    "PAD_MODE_REFLECT",
+    "R0_PAD64_IN2",
+    "REDUCE_MODE_MAX",
+    "REDUCE_MODE_MIN",
+    "RESIZE_COORD_ALIGN_CORNERS",
+    "RESIZE_COORD_ASYMMETRIC",
+    "RESIZE_MODE_BILINEAR",
+    "SOFTMAX_R0_CAUSAL_MASK",
+    "SUBFLAG_AXIS_H",
+    "SUBFLAG_AXIS_W",
+    "SUBFLAG_DECONV_INTERLEAVE",
+    "SUBFLAG_IN2_UINT8",
+    "SUBFLAG_POOL_EXCLUDE_PAD",
+    "SUBFLAG_PRE_LUT_UINT8",
+    "SUBFLAG_STRIDED_IN2",
+    "TRANSPOSE_SUBOP_MAT2D",
+    "TRANSPOSE_SUBOP_SWAP_MID",
+    "ChannelEpilogue",
+    "DType",
+    "HWFeature",
+    "HardwareConfig",
+    "LayerFlags",
+    "OpType",
+})
+
+# Explicit shared function-level math/packing/stride/quantization/geometry helper symbols
+# forbidden in oracle modules (defense-in-depth alongside the pure-symbol allowlist above).
+# Covers every top-level function in `common.py` and `compiler/onnx_frontend/utils.py`.
+ORACLE_FORBIDDEN_SHARED_SYMBOLS = frozenset({
+    "_compute_clamp_bounds_for_dtype",
+    "_derive_dtypes_for_features",
+    "_dtype_from_np",
+    "_dtype_from_onnx_elem",
+    "_dtypes_from_mask",
+    "_eval_norm_rows_common",
+    "_extract_value_dtypes",
+    "_extract_value_shapes",
+    "_from_s8_for_dtype",
+    "_get_attr",
+    "_load_contract_gen",
+    "_load_hw_desc_contract_gen",
+    "_make_nonlinear_fn",
+    "_np_dtype_for",
+    "_onnx_shape_to_nhwc",
+    "_resize_coord_q16",
+    "_scalar_zp",
+    "_sdiv_round_half_away",
+    "_seq_logical_to_nhwc",
+    "_to_s8",
+    "_toposort_nodes",
+    "align_up",
+    "anti_conflict_row_stride",
+    "build_lut_256",
+    "compute_crc32",
+    "compute_group_quant_params",
+    "compute_layernorm_quantized",
+    "compute_norm_epilogue_params",
+    "compute_rmsnorm_quantized",
+    "compute_softmax_lut_quantized",
+    "compute_w4_per_channel_params",
+    "dequantize_output",
+    "dtype_element_bytes",
+    "eval_depth_to_space",
+    "eval_groupnorm_integer",
+    "eval_layernorm_rows_from_params",
+    "eval_prelu_integer",
+    "eval_reduce_integer",
+    "eval_resize_bilinear_q16",
+    "eval_rmsnorm_rows_from_params",
+    "eval_softmax_rows_from_params",
+    "eval_w4_gemm_from_params",
+    "eval_w4_group_gemm_from_params",
+    "eval_where_bytes",
+    "get_build_dir",
+    "get_tool_env",
+    "get_vivado_bin",
+    "io_binding_logical_channels",
+    "io_binding_logical_rows",
+    "io_binding_requires_prepack",
+    "io_binding_storage_bytes",
+    "is_w4_double_k",
+    "isqrt_u64",
+    "load_hw_config_from_dir",
+    "load_local_env",
+    "load_repo_env",
+    "needs_anti_conflict_pad64",
+    "pack_addr_space_cfg",
+    "pack_group_quant_header",
+    "pack_int4_nibbles",
+    "pack_norm_epilogue_records",
+    "pack_spatial_im2col_weights_w4_to_tiles",
+    "pack_spatial_window_5b",
+    "pack_topology_info",
+    "pack_w4_ktile_bytes",
+    "pack_weights_w4_to_tiles",
+    "prepack_io_bytes",
+    "quantize_input_nchw_to_nhwc",
+    "quantize_input_sequence",
+    "quantize_multiplier",
+    "read_board_constant",
+    "requantize_int32",
+    "resolve_jtag_cable",
+    "unpack_group_quant_header",
+    "unpack_int4_nibbles",
+    "unpack_w4_ktile_bytes",
+    "unpack_weights_w4_from_tiles",
+    "w4_ntile_weight_bytes",
+})
 
 TARGETS_FORBIDDEN_DEPENDENCY_PREFIXES = (
     "litenpu.compiler",
@@ -372,7 +560,6 @@ KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_cmd_builder.c",
     "litenpu_cmd_builder.h",
     "litenpu_diag_core.c",
-    "litenpu_weight_pack.c",
     "litenpu_backend.h",
     "litenpu_linux.h",
     "litenpu_baremetal.h",
@@ -390,7 +577,6 @@ KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_cmd_builder.c",
     "litenpu_cmd_builder.h",
     "litenpu_diag_core.c",
-    "litenpu_weight_pack.c",
     "litenpu_backend.h",
     "litenpu_linux.h",
     "litenpu_baremetal.h",
@@ -529,7 +715,6 @@ _KNOWN_COMMON_SRC = frozenset({
     "litenpu_runner.c",
     "litenpu_scheduler.c",
     "litenpu_session.c",
-    "litenpu_weight_pack.c",
 })
 _KNOWN_BACKEND_SRC = frozenset({
     "backend_baremetal.c",
@@ -788,6 +973,315 @@ _OPAQUE_LEGACY_LAYER_FWD_TYPEDEF_RE = re.compile(
     r"^\s*typedef\s+struct\s+[A-Za-z_][A-Za-z0-9_]*\s+litenpu_layer_desc_t\s*;\s*$"
 )
 
+# Frozen C CPU Fallback Surface (P3.S2) ------------------------------------------------------------
+# Exact whitelists for the four frozen CPU fallback/step modules.  These are intentionally
+# closed sets: adding an op case/branch/token, a new file matching the frozen prefixes under
+# `driver/`, or a new top-level function/export requires an explicit exception ADR/user
+# approval and an intentional update here (never a baseline exception).
+
+CPU_FALLBACK_FROZEN_FILES = (
+    "driver/common/litenpu_cpu_fallback.c",
+    "driver/common/litenpu_cpu_fallback_ops.c",
+    "driver/common/litenpu_cpu_step.c",
+    "driver/common/litenpu_cpu_step_helpers.c",
+)
+CPU_FALLBACK_FROZEN_FILE_SET = frozenset(CPU_FALLBACK_FROZEN_FILES)
+CPU_FALLBACK_FILE_PREFIXES = ("litenpu_cpu_fallback", "litenpu_cpu_step")
+
+CPU_FALLBACK_FROZEN_CF_EXEC_CASES = (
+    "LITENPU_OP_ARGMAX",
+    "LITENPU_OP_AVGPOOL2D",
+    "LITENPU_OP_BATCHED_MATMUL",
+    "LITENPU_OP_CONCAT",
+    "LITENPU_OP_CONV2D",
+    "LITENPU_OP_CONV_TRANSPOSE2D",
+    "LITENPU_OP_DEPTHWISE_CONV2D",
+    "LITENPU_OP_DEPTH_TO_SPACE",
+    "LITENPU_OP_ELEMWISE_ADD",
+    "LITENPU_OP_ELEMWISE_MUL",
+    "LITENPU_OP_FLATTEN_RESHAPE",
+    "LITENPU_OP_GATHER",
+    "LITENPU_OP_GEMM",
+    "LITENPU_OP_GLOBAL_AVGPOOL2D",
+    "LITENPU_OP_GLOBAL_MAXPOOL2D",
+    "LITENPU_OP_GROUPNORM",
+    "LITENPU_OP_LAYERNORM",
+    "LITENPU_OP_LUT_ACT",
+    "LITENPU_OP_MAXPOOL2D",
+    "LITENPU_OP_NOP",
+    "LITENPU_OP_PAD",
+    "LITENPU_OP_PRELU",
+    "LITENPU_OP_REDUCE_OP",
+    "LITENPU_OP_RESIZE_BILINEAR",
+    "LITENPU_OP_RESIZE_NEAREST",
+    "LITENPU_OP_RMSNORM",
+    "LITENPU_OP_SLICE",
+    "LITENPU_OP_SOFTMAX",
+    "LITENPU_OP_TRANSPOSE_2D",
+    "LITENPU_OP_WHERE_SELECT",
+)
+
+CPU_FALLBACK_FROZEN_CS_BUILD_DESC_CASES = (
+    "LITENPU_OP_AVGPOOL2D",
+    "LITENPU_OP_BATCHED_MATMUL",
+    "LITENPU_OP_CONCAT",
+    "LITENPU_OP_CONV2D",
+    "LITENPU_OP_CONV_TRANSPOSE2D",
+    "LITENPU_OP_DEPTHWISE_CONV2D",
+    "LITENPU_OP_DEPTH_TO_SPACE",
+    "LITENPU_OP_ELEMWISE_ADD",
+    "LITENPU_OP_ELEMWISE_MUL",
+    "LITENPU_OP_GATHER",
+    "LITENPU_OP_GEMM",
+    "LITENPU_OP_GLOBAL_AVGPOOL2D",
+    "LITENPU_OP_GLOBAL_MAXPOOL2D",
+    "LITENPU_OP_GROUPNORM",
+    "LITENPU_OP_LAYERNORM",
+    "LITENPU_OP_LUT_ACT",
+    "LITENPU_OP_MAXPOOL2D",
+    "LITENPU_OP_PAD",
+    "LITENPU_OP_PRELU",
+    "LITENPU_OP_REDUCE_OP",
+    "LITENPU_OP_RESIZE_BILINEAR",
+    "LITENPU_OP_RESIZE_NEAREST",
+    "LITENPU_OP_RMSNORM",
+    "LITENPU_OP_SLICE",
+    "LITENPU_OP_SOFTMAX",
+    "LITENPU_OP_TRANSPOSE_2D",
+    "LITENPU_OP_WHERE_SELECT",
+)
+
+# Exact per-token occurrence counts over the entire `cs_build_desc_impl` body (52 tokens,
+# 30 unique ops: the 27 switch cases plus NOP/QUANTIZE_INPUT/DEQUANTIZE_OUTPUT in the
+# pre-switch op-type chain and existing condition references).
+CPU_FALLBACK_FROZEN_CS_BUILD_DESC_OP_COUNTS = {
+    "LITENPU_OP_AVGPOOL2D": 1,
+    "LITENPU_OP_BATCHED_MATMUL": 3,
+    "LITENPU_OP_CONCAT": 1,
+    "LITENPU_OP_CONV2D": 8,
+    "LITENPU_OP_CONV_TRANSPOSE2D": 2,
+    "LITENPU_OP_DEPTHWISE_CONV2D": 1,
+    "LITENPU_OP_DEPTH_TO_SPACE": 1,
+    "LITENPU_OP_DEQUANTIZE_OUTPUT": 1,
+    "LITENPU_OP_ELEMWISE_ADD": 3,
+    "LITENPU_OP_ELEMWISE_MUL": 3,
+    "LITENPU_OP_GATHER": 2,
+    "LITENPU_OP_GEMM": 4,
+    "LITENPU_OP_GLOBAL_AVGPOOL2D": 1,
+    "LITENPU_OP_GLOBAL_MAXPOOL2D": 1,
+    "LITENPU_OP_GROUPNORM": 1,
+    "LITENPU_OP_LAYERNORM": 1,
+    "LITENPU_OP_LUT_ACT": 1,
+    "LITENPU_OP_MAXPOOL2D": 1,
+    "LITENPU_OP_NOP": 1,
+    "LITENPU_OP_PAD": 1,
+    "LITENPU_OP_PRELU": 1,
+    "LITENPU_OP_QUANTIZE_INPUT": 1,
+    "LITENPU_OP_REDUCE_OP": 1,
+    "LITENPU_OP_RESIZE_BILINEAR": 1,
+    "LITENPU_OP_RESIZE_NEAREST": 1,
+    "LITENPU_OP_RMSNORM": 1,
+    "LITENPU_OP_SLICE": 1,
+    "LITENPU_OP_SOFTMAX": 1,
+    "LITENPU_OP_TRANSPOSE_2D": 1,
+    "LITENPU_OP_WHERE_SELECT": 5,
+}
+
+CPU_FALLBACK_FROZEN_CS_VALIDATE_CASES = (
+    "LITENPU_OP_ARGMAX",
+    "LITENPU_OP_AVGPOOL2D",
+    "LITENPU_OP_BATCHED_MATMUL",
+    "LITENPU_OP_CONCAT",
+    "LITENPU_OP_CONV2D",
+    "LITENPU_OP_CONV_TRANSPOSE2D",
+    "LITENPU_OP_DEPTHWISE_CONV2D",
+    "LITENPU_OP_DEPTH_TO_SPACE",
+    "LITENPU_OP_ELEMWISE_ADD",
+    "LITENPU_OP_ELEMWISE_MUL",
+    "LITENPU_OP_GATHER",
+    "LITENPU_OP_GEMM",
+    "LITENPU_OP_GLOBAL_AVGPOOL2D",
+    "LITENPU_OP_GLOBAL_MAXPOOL2D",
+    "LITENPU_OP_GROUPNORM",
+    "LITENPU_OP_LAYERNORM",
+    "LITENPU_OP_LUT_ACT",
+    "LITENPU_OP_MAXPOOL2D",
+    "LITENPU_OP_NOP",
+    "LITENPU_OP_PAD",
+    "LITENPU_OP_PRELU",
+    "LITENPU_OP_REDUCE_OP",
+    "LITENPU_OP_RESIZE_BILINEAR",
+    "LITENPU_OP_RESIZE_NEAREST",
+    "LITENPU_OP_RMSNORM",
+    "LITENPU_OP_SOFTMAX",
+    "LITENPU_OP_TRANSPOSE_2D",
+    "LITENPU_OP_WHERE_SELECT",
+)
+
+# Exact per-token occurrence counts over the entire `cs_validate_operands` body (34 tokens,
+# 28 unique ops; condition references only repeat existing switch case tokens).
+CPU_FALLBACK_FROZEN_CS_VALIDATE_OP_COUNTS = {
+    "LITENPU_OP_ARGMAX": 1,
+    "LITENPU_OP_AVGPOOL2D": 1,
+    "LITENPU_OP_BATCHED_MATMUL": 1,
+    "LITENPU_OP_CONCAT": 1,
+    "LITENPU_OP_CONV2D": 3,
+    "LITENPU_OP_CONV_TRANSPOSE2D": 1,
+    "LITENPU_OP_DEPTHWISE_CONV2D": 1,
+    "LITENPU_OP_DEPTH_TO_SPACE": 1,
+    "LITENPU_OP_ELEMWISE_ADD": 1,
+    "LITENPU_OP_ELEMWISE_MUL": 2,
+    "LITENPU_OP_GATHER": 1,
+    "LITENPU_OP_GEMM": 2,
+    "LITENPU_OP_GLOBAL_AVGPOOL2D": 1,
+    "LITENPU_OP_GLOBAL_MAXPOOL2D": 2,
+    "LITENPU_OP_GROUPNORM": 1,
+    "LITENPU_OP_LAYERNORM": 1,
+    "LITENPU_OP_LUT_ACT": 1,
+    "LITENPU_OP_MAXPOOL2D": 2,
+    "LITENPU_OP_NOP": 1,
+    "LITENPU_OP_PAD": 1,
+    "LITENPU_OP_PRELU": 1,
+    "LITENPU_OP_REDUCE_OP": 1,
+    "LITENPU_OP_RESIZE_BILINEAR": 1,
+    "LITENPU_OP_RESIZE_NEAREST": 1,
+    "LITENPU_OP_RMSNORM": 1,
+    "LITENPU_OP_SOFTMAX": 1,
+    "LITENPU_OP_TRANSPOSE_2D": 1,
+    "LITENPU_OP_WHERE_SELECT": 1,
+}
+
+# Per-file allowed `LITENPU_OP_*` token sets outside the individually frozen dispatch bodies.
+CPU_FALLBACK_FROZEN_FILE_OPS = {
+    "driver/common/litenpu_cpu_fallback.c": frozenset(
+        CPU_FALLBACK_FROZEN_CF_EXEC_CASES
+    ),
+    "driver/common/litenpu_cpu_fallback_ops.c": frozenset(),
+    "driver/common/litenpu_cpu_step.c": frozenset(
+        (*CPU_FALLBACK_FROZEN_CF_EXEC_CASES,
+         "LITENPU_OP_QUANTIZE_INPUT",
+         "LITENPU_OP_DEQUANTIZE_OUTPUT")
+    ),
+    "driver/common/litenpu_cpu_step_helpers.c": frozenset({
+        "LITENPU_OP_AVGPOOL2D",
+        "LITENPU_OP_CONV2D",
+        "LITENPU_OP_DEPTHWISE_CONV2D",
+        "LITENPU_OP_FLATTEN_RESHAPE",
+        "LITENPU_OP_MAXPOOL2D",
+        "LITENPU_OP_SLICE",
+    }),
+}
+
+CPU_FALLBACK_FROZEN_EXPORTS = {
+    "driver/common/litenpu_cpu_fallback.c": frozenset({
+        "cf_decode_elem",
+        "cf_decode_group_param_u16",
+        "cf_decode_nibble_s4",
+        "cf_exec_op_with_layout",
+        "cf_get_epi",
+        "cf_is_valid_act_dtype",
+        "cf_is_valid_w_dtype",
+        "cf_is_w4_dtype",
+        "cf_isqrt_u64",
+        "cf_load_epilogue",
+        "cf_load_le32",
+        "cf_memcpy",
+        "cf_memset",
+        "cf_out_tail_byte",
+        "cf_requantize_scalar",
+        "cf_requantize_to_byte",
+        "cf_setup_out_quant",
+        "cf_store_le32",
+        "cf_udiv64",
+        "litenpu_cpu_compact_rows_inplace",
+        "litenpu_cpu_dequantize_f32",
+        "litenpu_cpu_exec_op",
+        "litenpu_cpu_pad_2d",
+        "litenpu_cpu_quantize_f32",
+    }),
+    "driver/common/litenpu_cpu_fallback_ops.c": frozenset({
+        "cf_effective_pre_dt",
+        "cf_exec_argmax",
+        "cf_exec_concat",
+        "cf_exec_conv_transpose2d",
+        "cf_exec_depth_to_space",
+        "cf_exec_flatten_reshape",
+        "cf_exec_groupnorm",
+        "cf_exec_norm",
+        "cf_exec_pad",
+        "cf_exec_prelu",
+        "cf_exec_reduce_op",
+        "cf_exec_resize_bilinear",
+        "cf_exec_resize_nearest",
+        "cf_exec_slice",
+        "cf_exec_softmax",
+        "cf_exec_where_select",
+    }),
+    "driver/common/litenpu_cpu_step.c": frozenset({
+        "litenpu_cpu_exec_prepare_layout",
+        "litenpu_cpu_step_build_desc",
+        "litenpu_cpu_step_exec",
+        "litenpu_cpu_step_flatten_in_place_identity",
+    }),
+    "driver/common/litenpu_cpu_step_helpers.c": frozenset({
+        "cs_check_epi_common",
+        "cs_check_rows",
+        "cs_check_span",
+        "cs_check_weights",
+        "cs_exec_flatten",
+        "cs_exec_quant_boundary",
+        "cs_exec_slice",
+        "cs_flatten_identity_view",
+        "cs_i8_from_u8",
+        "cs_lut_ptr",
+        "cs_mul_u32",
+        "cs_mul_u32_3",
+        "cs_ptr_at",
+        "cs_resolve_operand_layout",
+        "cs_unpack_kernel_5b",
+        "cs_zero",
+    }),
+}
+
+CPU_FALLBACK_FROZEN_STATIC_FUNCTIONS = {
+    "driver/common/litenpu_cpu_fallback.c": frozenset({
+        "cf_exec_avgpool2d",
+        "cf_exec_bmm",
+        "cf_exec_conv2d",
+        "cf_exec_dwconv2d",
+        "cf_exec_elemwise",
+        "cf_exec_gather",
+        "cf_exec_gemm",
+        "cf_exec_lut_act",
+        "cf_exec_maxpool2d",
+        "cf_exec_transpose2d",
+        "cf_load_le16",
+        "cf_read_packed_w_diff_and_mult",
+        "cf_read_raw_w_diff",
+        "cf_sdiv64",
+    }),
+    "driver/common/litenpu_cpu_fallback_ops.c": frozenset({
+        "cf_reflect_coord",
+        "cf_resize_coord_q16",
+        "cf_softmax_exp_q16",
+    }),
+    "driver/common/litenpu_cpu_step.c": frozenset({
+        "cs_bcast_rows_cols",
+        "cs_build_desc_impl",
+        "cs_validate_operands",
+    }),
+    "driver/common/litenpu_cpu_step_helpers.c": frozenset({
+        "cs_desc_shape_from_raw",
+        "cs_flatten_layouts_identical",
+        "cs_rd_le16",
+        "cs_rd_le32",
+        "cs_rd_le64",
+        "cs_slot_lookup",
+        "cs_step_access_span_len",
+        "cs_step_require_access",
+    }),
+}
+
 
 @dataclass(frozen=True)
 class Violation:
@@ -806,8 +1300,10 @@ class Violation:
             "message": self.message,
         }
 
-    def sort_key(self) -> tuple[str, int, str, str]:
-        return (self.path, self.line, self.rule, self.symbol)
+    def sort_key(self) -> tuple[str, int, str, str, str]:
+        # Total deterministic order: include message as a tiebreaker so distinct
+        # findings sharing (path, line, rule, symbol) never depend on set/hash order.
+        return (self.path, self.line, self.rule, self.symbol, self.message)
 
 
 @dataclass
@@ -1077,7 +1573,7 @@ def _scan_python_import_rules(rel_path: str, line: int, raw_target: str, canon_t
                 message=f"production package must not import test modules: {raw_target!r}",
             ))
 
-    if rel_path == EMULATOR_REL:
+    if rel_path in ORACLE_MODULE_RELS:
         matched_oracle = _module_matches_prefix(canon_target, ORACLE_FORBIDDEN_PREFIXES)
         if matched_oracle:
             out.append(Violation(
@@ -1086,12 +1582,497 @@ def _scan_python_import_rules(rel_path: str, line: int, raw_target: str, canon_t
                 line=line,
                 symbol=canon_target,
                 message=(
-                    "clean-room v6 oracle compiler/emulator.py must not import "
-                    f"plan/layout/pass/emitter/packer/diagnostics/runtime module "
+                    f"clean-room v6 oracle {rel_path} must not import "
+                    f"plan/layout/pass/emitter/packer/diagnostics/onnx/runtime module "
                     f"{raw_target!r} ({matched_oracle})"
                 ),
             ))
     return out
+
+
+def _oracle_import_from_base(rel_path: str, node: ast.ImportFrom) -> str:
+    """Resolve an ImportFrom node's canonical base module (handles absolute + relative)."""
+    resolved = _resolve_import_from_targets(rel_path, node)
+    return resolved[0][1] if resolved else ""
+
+
+def _oracle_is_tracked_module_path(path: str) -> bool:
+    """Return True for litenpu package/module paths and forbidden module prefixes."""
+    return (
+        path == "litenpu"
+        or path.startswith("litenpu.")
+        or _module_matches_prefix(path, ORACLE_FORBIDDEN_PREFIXES) is not None
+    )
+
+
+def _oracle_is_private_math_path(path: str) -> bool:
+    return path == "litenpu.compiler.emulator_math" or path.startswith(
+        "litenpu.compiler.emulator_math."
+    )
+
+
+def _oracle_module_bindings(rel_path: str, tree: ast.AST) -> dict[str, str]:
+    """Collect simple local names bound to module paths relevant to the oracle guard."""
+    bindings: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                canon = _canonical_module(alias.name)
+                if alias.asname:
+                    if _oracle_is_tracked_module_path(canon):
+                        bindings[alias.asname] = canon
+                else:
+                    root = alias.name.split(".", 1)[0]
+                    canon_root = _canonical_module(root)
+                    if _oracle_is_tracked_module_path(canon_root):
+                        bindings[root] = canon_root
+        elif isinstance(node, ast.ImportFrom):
+            base = _oracle_import_from_base(rel_path, node)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                local = alias.asname or alias.name
+                candidate = f"{base}.{alias.name}" if base else alias.name
+                if base in ("litenpu.common", "litenpu.compiler.emulator_math"):
+                    # Direct pure-symbol / private-helper imports are not module aliases.
+                    continue
+                if base == "litenpu":
+                    if alias.name in ("common", "compiler") or alias.name in TOP_LEVEL_PACKAGES:
+                        bindings[local] = candidate
+                    continue
+                if base == "litenpu.compiler":
+                    # emulator_math is allowed private module; all others tracked for rejection.
+                    bindings[local] = candidate
+                    continue
+                if base.startswith("litenpu."):
+                    bindings[local] = candidate
+                    continue
+                if _oracle_is_tracked_module_path(candidate):
+                    bindings[local] = candidate
+    return bindings
+
+
+def _oracle_attr_chain(node: ast.AST) -> tuple[str, list[str]] | None:
+    """Return `(root_name, [attrs...])` for a Name-rooted Attribute chain."""
+    attrs: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        attrs.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    attrs.reverse()
+    return cur.id, attrs
+
+
+def _oracle_is_getattr_call(node: ast.Call) -> bool:
+    func = node.func
+    return (
+        (isinstance(func, ast.Name) and func.id == "getattr")
+        or (isinstance(func, ast.Attribute) and func.attr == "getattr")
+    )
+
+
+def _oracle_alias_path(node: ast.AST, bindings: dict[str, str]) -> str | None:
+    """Resolve a module alias or attribute chain rooted at a bound module alias."""
+    if isinstance(node, ast.Name):
+        return bindings.get(node.id)
+    chain = _oracle_attr_chain(node)
+    if chain is None:
+        return None
+    root, attrs = chain
+    base = bindings.get(root)
+    if base is None:
+        return None
+    return ".".join([base, *attrs]) if attrs else base
+
+
+def _scan_oracle_shared_symbols(rel_path: str, tree: ast.AST) -> list[Violation]:
+    """Forbid shared math/forbidden-module/dynamic-execution shortcuts in clean-room oracle modules.
+
+    Enforces the pure-symbol allowlist for direct imports from `litenpu.common` /
+    `litenpu`, tracks ALL module aliases/chains rooted at `litenpu` package prefixes
+    (e.g. `litenpu.compiler`, `litenpu.common`, private `litenpu.compiler.emulator_math`)
+    and forbidden module prefixes, restricts alias attribute/bare/getattr access, and
+    rejects dynamic execution/import constructs (`eval`/`exec`/`compile`/`__import__`/
+    `import_module`/`importlib`/`builtins`).
+    """
+    findings: list[Violation] = []
+    bindings = _oracle_module_bindings(rel_path, tree)
+    parents: dict[ast.AST, ast.AST] = {}
+    for parent_node in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent_node):
+            parents[child] = parent_node
+
+    def emit(rule: str, line: int, symbol: str, message: str) -> None:
+        findings.append(Violation(
+            rule=rule,
+            path=rel_path,
+            line=int(line),
+            symbol=str(symbol),
+            message=message,
+        ))
+
+    common_or_litenpu = ("litenpu", "litenpu.common")
+
+    def chain_findings(line: int, base: str, attrs: list[str]) -> list[tuple[str, str, str]]:
+        out: list[tuple[str, str, str]] = []
+        # Any attribute access rooted at a non-allowed litenpu module or forbidden module fails.
+        if base.startswith("litenpu.") and (
+            base not in ORACLE_ALLOWED_MODULE_PATHS
+            and not _oracle_is_private_math_path(base)
+        ):
+            sym = f"{base}.{attrs[0]}" if attrs else base
+            out.append((
+                RULE_ORACLE_INDEPENDENCE_IMPORT,
+                sym,
+                f"clean-room v6 oracle {rel_path} must not access non-oracle litenpu "
+                f"module {base!r}",
+            ))
+            return out
+        matched_base = _module_matches_prefix(base, ORACLE_FORBIDDEN_PREFIXES)
+        if matched_base is not None:
+            sym = f"{base}.{attrs[0]}" if attrs else base
+            out.append((
+                RULE_ORACLE_INDEPENDENCE_IMPORT,
+                sym,
+                f"clean-room v6 oracle {rel_path} must not access forbidden module "
+                f"{base!r} ({matched_base})",
+            ))
+            return out
+        current = base
+        for attr in attrs:
+            next_path = f"{current}.{attr}" if current else attr
+            matched = _module_matches_prefix(next_path, ORACLE_FORBIDDEN_PREFIXES)
+            if matched:
+                out.append((
+                    RULE_ORACLE_INDEPENDENCE_IMPORT,
+                    next_path,
+                    f"clean-room v6 oracle {rel_path} must not access forbidden module "
+                    f"{next_path!r} ({matched})",
+                ))
+                return out
+            if current == "litenpu.common":
+                if attr not in ORACLE_ALLOWED_COMMON_SYMBOLS:
+                    out.append((
+                        RULE_ORACLE_SHARED_MATH_SYMBOL,
+                        attr,
+                        f"clean-room v6 oracle {rel_path} must not access non-whitelisted "
+                        f"litenpu.common symbol {attr!r} (only pure constants/enums/data "
+                        "structures are allowed)",
+                    ))
+                return out
+            if current == "litenpu":
+                if next_path == "litenpu.common":
+                    current = next_path
+                    continue
+                if next_path == "litenpu.compiler":
+                    current = next_path
+                    continue
+                if attr in ORACLE_ALLOWED_COMMON_SYMBOLS:
+                    return out
+                out.append((
+                    RULE_ORACLE_SHARED_MATH_SYMBOL,
+                    attr,
+                    f"clean-room v6 oracle {rel_path} must not access non-whitelisted "
+                    f"litenpu symbol {attr!r} (top-level re-export; only pure "
+                    "constants/enums/data structures are allowed)",
+                ))
+                return out
+            if current == "litenpu.compiler":
+                if next_path == "litenpu.compiler.emulator_math":
+                    current = next_path
+                    continue
+                out.append((
+                    RULE_ORACLE_INDEPENDENCE_IMPORT,
+                    next_path,
+                    f"clean-room v6 oracle {rel_path} must not access non-oracle "
+                    f"compiler module {next_path!r}",
+                ))
+                return out
+            if _oracle_is_private_math_path(current):
+                return out
+            if current.startswith("litenpu.") or _module_matches_prefix(
+                current, ORACLE_FORBIDDEN_PREFIXES
+            ) is not None:
+                out.append((
+                    RULE_ORACLE_INDEPENDENCE_IMPORT,
+                    next_path,
+                    f"clean-room v6 oracle {rel_path} must not access non-oracle/"
+                    f"forbidden module {current!r}",
+                ))
+                return out
+            current = next_path
+        if current in ("litenpu", "litenpu.common"):
+            out.append((
+                RULE_ORACLE_SHARED_MATH_SYMBOL,
+                current,
+                f"clean-room v6 oracle {rel_path} must not leak the {current} module "
+                "object; only direct allowlisted attribute access is permitted",
+            ))
+        elif current in ("litenpu.compiler", "litenpu.compiler.common"):
+            out.append((
+                RULE_ORACLE_INDEPENDENCE_IMPORT,
+                current,
+                f"clean-room v6 oracle {rel_path} must not leak the {current} module "
+                "object; only litenpu.compiler.emulator_math access is permitted",
+            ))
+        return out
+
+    # Imports: forbidden/non-oracle module imports, direct symbol imports, star imports.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                canon = _canonical_module(alias.name)
+                if canon.startswith("litenpu.") and (
+                    canon not in ORACLE_ALLOWED_MODULE_PATHS
+                    and not _oracle_is_private_math_path(canon)
+                ):
+                    if _module_matches_prefix(canon, ORACLE_FORBIDDEN_PREFIXES) is None:
+                        emit(
+                            RULE_ORACLE_INDEPENDENCE_IMPORT,
+                            node.lineno,
+                            canon,
+                            f"clean-room v6 oracle {rel_path} must not import non-oracle "
+                            f"litenpu module {canon!r}",
+                        )
+        elif isinstance(node, ast.ImportFrom):
+            base_canon = _oracle_import_from_base(rel_path, node)
+            mod = node.module or ""
+            is_litenpu_base = base_canon == "litenpu" or base_canon.startswith("litenpu.")
+            is_common_from = base_canon == "litenpu.common"
+            is_top_litenpu_from = base_canon == "litenpu"
+            if base_canon.startswith("litenpu.") and (
+                base_canon not in ORACLE_ALLOWED_MODULE_PATHS
+                and not _oracle_is_private_math_path(base_canon)
+            ):
+                if _module_matches_prefix(base_canon, ORACLE_FORBIDDEN_PREFIXES) is None:
+                    emit(
+                        RULE_ORACLE_INDEPENDENCE_IMPORT,
+                        node.lineno,
+                        base_canon,
+                        f"clean-room v6 oracle {rel_path} must not import non-oracle "
+                        f"litenpu module {base_canon!r}",
+                    )
+            if any(alias.name == "*" for alias in node.names) and (
+                is_litenpu_base
+                or _module_matches_prefix(base_canon, ORACLE_FORBIDDEN_PREFIXES) is not None
+            ):
+                emit(
+                    RULE_ORACLE_SHARED_MATH_SYMBOL,
+                    node.lineno,
+                    "*",
+                    f"clean-room v6 oracle {rel_path} must not star-import "
+                    f"{base_canon!r}; only explicit pure constants/types or private "
+                    "helpers are allowed",
+                )
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                if is_common_from:
+                    if alias.name not in ORACLE_ALLOWED_COMMON_SYMBOLS:
+                        emit(
+                            RULE_ORACLE_SHARED_MATH_SYMBOL,
+                            node.lineno,
+                            alias.name,
+                            f"clean-room v6 oracle {rel_path} must not import shared "
+                            f"litenpu.common symbol {alias.name!r} (only pure "
+                            "constants/enums/data structures are allowed)",
+                        )
+                elif is_top_litenpu_from:
+                    if alias.name in ("common", "compiler"):
+                        continue
+                    if alias.name not in ORACLE_ALLOWED_COMMON_SYMBOLS:
+                        emit(
+                            RULE_ORACLE_SHARED_MATH_SYMBOL,
+                            node.lineno,
+                            alias.name,
+                            f"clean-room v6 oracle {rel_path} must not import shared "
+                            f"litenpu symbol {alias.name!r} (only pure constants/enums/"
+                            "data structures are allowed)",
+                        )
+                elif base_canon == "litenpu.compiler":
+                    if alias.name == "emulator_math":
+                        continue
+                    candidate = f"{base_canon}.{alias.name}"
+                    if _module_matches_prefix(candidate, ORACLE_FORBIDDEN_PREFIXES) is None:
+                        emit(
+                            RULE_ORACLE_INDEPENDENCE_IMPORT,
+                            node.lineno,
+                            candidate,
+                            f"clean-room v6 oracle {rel_path} must not import non-oracle "
+                            f"compiler module/symbol {candidate!r}",
+                        )
+                    elif alias.name in ORACLE_FORBIDDEN_SHARED_SYMBOLS:
+                        emit(
+                            RULE_ORACLE_SHARED_MATH_SYMBOL,
+                            node.lineno,
+                            alias.name,
+                            f"clean-room v6 oracle {rel_path} must not import shared "
+                            f"math/packing/geometry symbol {alias.name!r} from {base_canon!r}",
+                        )
+                elif base_canon == "litenpu.compiler.emulator_math":
+                    continue
+                else:
+                    if (
+                        alias.name in ORACLE_FORBIDDEN_SHARED_SYMBOLS
+                        and base_canon != "litenpu.compiler.emulator_math"
+                    ):
+                        emit(
+                            RULE_ORACLE_SHARED_MATH_SYMBOL,
+                            node.lineno,
+                            alias.name,
+                            f"clean-room v6 oracle {rel_path} must not import shared "
+                            f"math/packing/geometry symbol {alias.name!r} from {base_canon!r}",
+                        )
+        elif isinstance(node, ast.Name) and node.id in ORACLE_FORBIDDEN_DYNAMIC_NAMES:
+            emit(
+                RULE_ORACLE_INDEPENDENCE_IMPORT,
+                node.lineno,
+                node.id,
+                f"clean-room v6 oracle {rel_path} must not use dynamic execution/import "
+                f"identifier {node.id!r}",
+            )
+        elif isinstance(node, ast.Attribute):
+            if node.attr in ORACLE_FORBIDDEN_DYNAMIC_NAMES:
+                emit(
+                    RULE_ORACLE_INDEPENDENCE_IMPORT,
+                    node.lineno,
+                    node.attr,
+                    f"clean-room v6 oracle {rel_path} must not use dynamic execution/import "
+                    f"attribute {node.attr!r}",
+                )
+            chain = _oracle_attr_chain(node)
+            parent = parents.get(node)
+            is_inner_attr = isinstance(parent, ast.Attribute) and parent.value is node
+            root_base = bindings.get(chain[0]) if chain is not None else None
+            is_module_alias_chain = (
+                chain is not None
+                and root_base is not None
+                and _oracle_is_tracked_module_path(root_base)
+            )
+            if not is_inner_attr and is_module_alias_chain:
+                assert chain is not None and root_base is not None
+                for rule, symbol, message in chain_findings(
+                    node.lineno, root_base, chain[1]
+                ):
+                    emit(rule, node.lineno, symbol, message)
+            # Defense-in-depth literal attribute-name guard (skip tracked module alias
+            # chains, which are handled by alias analysis above).
+            own_private_chain = (
+                chain is not None
+                and root_base is not None
+                and _oracle_is_private_math_path(root_base)
+            )
+            if not is_module_alias_chain and not own_private_chain:
+                if node.attr in ORACLE_FORBIDDEN_SHARED_SYMBOLS:
+                    emit(
+                        RULE_ORACLE_SHARED_MATH_SYMBOL,
+                        node.lineno,
+                        node.attr,
+                        f"clean-room v6 oracle {rel_path} must not reference shared "
+                        f"math/packing/geometry symbol {node.attr!r}",
+                    )
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            parent = parents.get(node)
+            # Avoid duplicate same-node findings when this literal is the attribute
+            # name of a getattr() call already rejected by the alias-aware getattr
+            # guard below (which preserves full detection for allowed/disallowed and
+            # dynamic attribute names).
+            handled_getattr_arg = False
+            if (
+                isinstance(parent, ast.Call)
+                and _oracle_is_getattr_call(parent)
+                and len(parent.args) >= 2
+                and parent.args[1] is node
+            ):
+                target = _oracle_alias_path(parent.args[0], bindings)
+                if target is not None and _oracle_is_tracked_module_path(target):
+                    handled_getattr_arg = True
+            if handled_getattr_arg:
+                continue
+            if node.value in ORACLE_FORBIDDEN_SHARED_SYMBOLS:
+                emit(
+                    RULE_ORACLE_SHARED_MATH_SYMBOL,
+                    node.lineno,
+                    node.value,
+                    f"clean-room v6 oracle {rel_path} must not reference shared "
+                    f"math/packing/geometry symbol {node.value!r}",
+                )
+
+    # Bare module alias usage (e.g. `x = c` followed by `x.onnx_frontend`) and
+    # getattr(module_alias, ...) dynamic-access bypasses.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in bindings:
+            base = bindings[node.id]
+            parent = parents.get(node)
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                continue
+            if (
+                isinstance(parent, ast.Call)
+                and _oracle_is_getattr_call(parent)
+                and parent.args
+                and parent.args[0] is node
+            ):
+                continue
+            if not _oracle_is_tracked_module_path(base):
+                continue
+            if _oracle_is_private_math_path(base):
+                continue
+            if base in common_or_litenpu:
+                emit(
+                    RULE_ORACLE_SHARED_MATH_SYMBOL,
+                    node.lineno,
+                    base,
+                    f"clean-room v6 oracle {rel_path} must not use module alias "
+                    f"{node.id!r} ({base}) outside direct allowlisted attribute access",
+                )
+            else:
+                emit(
+                    RULE_ORACLE_INDEPENDENCE_IMPORT,
+                    node.lineno,
+                    base,
+                    f"clean-room v6 oracle {rel_path} must not use non-oracle/forbidden "
+                    f"module alias {node.id!r} ({base})",
+                )
+        elif isinstance(node, ast.Call) and _oracle_is_getattr_call(node) and node.args:
+            target = _oracle_alias_path(node.args[0], bindings)
+            if target is None:
+                continue
+            attr_name = "<dynamic>"
+            if (
+                len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                attr_name = node.args[1].value
+            matched = _module_matches_prefix(target, ORACLE_FORBIDDEN_PREFIXES)
+            if matched is not None:
+                emit(
+                    RULE_ORACLE_INDEPENDENCE_IMPORT,
+                    node.lineno,
+                    attr_name if attr_name != "<dynamic>" else target,
+                    f"clean-room v6 oracle {rel_path} must not use getattr on forbidden "
+                    f"module {target!r} ({attr_name!r}) ({matched})",
+                )
+            elif target in common_or_litenpu:
+                emit(
+                    RULE_ORACLE_SHARED_MATH_SYMBOL,
+                    node.lineno,
+                    attr_name,
+                    f"clean-room v6 oracle {rel_path} must not use getattr on "
+                    f"{target!r} ({attr_name!r}); use explicit direct imports/attributes "
+                    "from the pure-symbol allowlist",
+                )
+            elif _oracle_is_tracked_module_path(target):
+                emit(
+                    RULE_ORACLE_INDEPENDENCE_IMPORT,
+                    node.lineno,
+                    attr_name if attr_name != "<dynamic>" else target,
+                    f"clean-room v6 oracle {rel_path} must not use getattr on "
+                    f"oracle module alias {target!r} ({attr_name!r})",
+                )
+    return findings
 
 
 def scan_python_source(
@@ -1121,7 +2102,7 @@ def scan_python_source(
             resolved = _resolve_import_from_targets(rel_path, node)
             for raw, canon in resolved:
                 findings.extend(_scan_python_import_rules(rel_path, node.lineno, raw, canon))
-            if rel_path == EMULATOR_REL and resolved:
+            if rel_path in ORACLE_MODULE_RELS and resolved:
                 base_canon = resolved[0][1]
                 if _module_matches_prefix(base_canon, ORACLE_FORBIDDEN_PREFIXES) is None:
                     for alias in node.names:
@@ -1152,6 +2133,8 @@ def scan_python_source(
                 raw = target_str.rstrip(".") if target_str.endswith(".") else target_str
                 canon = _canonical_module(raw)
                 findings.extend(_scan_python_import_rules(rel_path, node.lineno, raw, canon))
+    if rel_path in ORACLE_MODULE_RELS:
+        findings.extend(_scan_oracle_shared_symbols(rel_path, tree))
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
@@ -3194,6 +4177,391 @@ def scan_kernel_handwritten_op_branch(rel_path: str, text: str) -> list[Violatio
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
+# Frozen C CPU Fallback Surface Guard (P3.S2) ------------------------------------------------------
+
+_CPU_FALLBACK_OP_TOKEN_RE = re.compile(r"\bLITENPU_OP_[A-Z0-9_]+\b")
+_CPU_FALLBACK_CASE_LABEL_RE = re.compile(r"\bcase\s+([^:;{}]+?)\s*:")
+
+
+def is_cpu_fallback_freeze_scan_target(rel_path: str) -> bool:
+    """Return True for production `driver/` C files matching the frozen fallback prefixes."""
+    if not rel_path.startswith("driver/"):
+        return False
+    parts = Path(rel_path).parts
+    if any(part in _EXCLUDED_DIRS for part in parts):
+        return False
+    name = Path(rel_path).name
+    if not name.endswith(".c"):
+        return False
+    return name.startswith(CPU_FALLBACK_FILE_PREFIXES)
+
+
+def _parse_c_function_header(
+    header: str, stmt_start: int, full_text: str
+) -> tuple[str, bool, int] | None:
+    """Return `(name, is_static, name_offset)` for a top-level C function header."""
+    h = header.strip()
+    if not h or not h.endswith(")") or "=" in h:
+        return None
+    depth = 0
+    open_idx: int | None = None
+    for idx in range(len(h) - 1, -1, -1):
+        ch = h[idx]
+        if ch == ")":
+            depth += 1
+        elif ch == "(":
+            depth -= 1
+            if depth == 0:
+                open_idx = idx
+                break
+    if open_idx is None:
+        return None
+    match = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", h[:open_idx])
+    if match is None:
+        return None
+    name = match.group(1)
+    if name in _C_FN_KEYWORDS:
+        return None
+    leading = len(header) - len(header.lstrip())
+    name_offset = stmt_start + leading + match.start(1)
+    if name_offset >= len(full_text):
+        return None
+    is_static = bool(re.search(r"\bstatic\b", h[:match.start()]))
+    return name, is_static, name_offset
+
+
+def _c_function_definitions(stripped: str) -> list[tuple[str, bool, int, int, int]]:
+    """Return top-level C function definitions `(name, is_static, line, body_start, body_end)`."""
+    defs: list[tuple[str, bool, int, int, int]] = []
+    n = len(stripped)
+    depth = 0
+    stmt_start = 0
+    idx = 0
+    while idx < n:
+        ch = stripped[idx]
+        if ch == "{":
+            if depth == 0:
+                header = stripped[stmt_start:idx]
+                parsed = _parse_c_function_header(header, stmt_start, stripped)
+                if parsed is not None:
+                    name, is_static, name_offset = parsed
+                    body_depth = 0
+                    close_idx: int | None = None
+                    for scan in range(idx, n):
+                        if stripped[scan] == "{":
+                            body_depth += 1
+                        elif stripped[scan] == "}":
+                            body_depth -= 1
+                            if body_depth == 0:
+                                close_idx = scan
+                                break
+                    if close_idx is not None:
+                        line = stripped[:name_offset].count("\n") + 1
+                        defs.append((name, is_static, line, idx + 1, close_idx))
+                        idx = close_idx + 1
+                        stmt_start = idx
+                        depth = 0
+                        continue
+                depth = 1
+            else:
+                depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            if depth == 0:
+                stmt_start = idx + 1
+        elif ch == ";" and depth == 0:
+            stmt_start = idx + 1
+        idx += 1
+    return defs
+
+
+def _cpu_fallback_symbol_violations(
+    rel_path: str, defs: list[tuple[str, bool, int, int, int]]
+) -> list[Violation]:
+    expected_exports = CPU_FALLBACK_FROZEN_EXPORTS.get(rel_path, frozenset())
+    expected_statics = CPU_FALLBACK_FROZEN_STATIC_FUNCTIONS.get(rel_path, frozenset())
+    findings: list[Violation] = []
+    seen = Counter(name for name, _static, _line, _bs, _be in defs)
+    reported_duplicates: set[str] = set()
+    for name, is_static, line, _body_start, _body_end in defs:
+        if seen[name] > 1 and name not in reported_duplicates:
+            findings.append(Violation(
+                rule=RULE_CPU_FALLBACK_SYMBOL_SET,
+                path=rel_path,
+                line=line,
+                symbol=name,
+                message=(
+                    "duplicate function definition in frozen C CPU fallback module "
+                    f"({name!r}); new handlers/exports are forbidden without an "
+                    "approved exception and whitelist update"
+                ),
+            ))
+            reported_duplicates.add(name)
+            continue
+        if is_static:
+            if name not in expected_statics:
+                if name in expected_exports:
+                    detail = "frozen exported symbol visibility changed to static"
+                else:
+                    detail = "new unregistered static C CPU fallback handler"
+                findings.append(Violation(
+                    rule=RULE_CPU_FALLBACK_SYMBOL_SET,
+                    path=rel_path,
+                    line=line,
+                    symbol=name,
+                    message=(
+                        f"{detail} ({name!r}) forbidden in frozen file {rel_path}; "
+                        "C CPU fallback surface is frozen"
+                    ),
+                ))
+        else:
+            if name not in expected_exports:
+                if name in expected_statics:
+                    detail = "frozen static helper visibility changed to exported"
+                else:
+                    detail = "new unregistered exported C CPU fallback symbol/handler"
+                findings.append(Violation(
+                    rule=RULE_CPU_FALLBACK_SYMBOL_SET,
+                    path=rel_path,
+                    line=line,
+                    symbol=name,
+                    message=(
+                        f"{detail} ({name!r}) forbidden in frozen file {rel_path}; "
+                        "C CPU fallback surface is frozen"
+                    ),
+                ))
+    for name in sorted(expected_exports | expected_statics):
+        if seen.get(name, 0) == 0:
+            findings.append(Violation(
+                rule=RULE_CPU_FALLBACK_SYMBOL_SET,
+                path=rel_path,
+                line=1,
+                symbol=name,
+                message=(
+                    f"frozen C CPU fallback function {name!r} missing from {rel_path}; "
+                    "update the whitelist intentionally only via approved exception"
+                ),
+            ))
+    return findings
+
+
+def _cpu_fallback_op_function_violations(
+    rel_path: str,
+    stripped: str,
+    defs: list[tuple[str, bool, int, int, int]],
+    function_name: str,
+    rule: str,
+    expected_cases: tuple[str, ...],
+    expected_counts: dict[str, int] | None,
+) -> list[Violation]:
+    matches = [d for d in defs if d[0] == function_name]
+    if not matches:
+        return [Violation(
+            rule=rule,
+            path=rel_path,
+            line=1,
+            symbol=function_name,
+            message=(
+                f"frozen C CPU fallback dispatch function {function_name!r} missing "
+                f"from {rel_path}"
+            ),
+        )]
+    _name, _static, fn_line, body_start, body_end = matches[0]
+    body = stripped[body_start:body_end]
+    findings: list[Violation] = []
+    expected_set = set(expected_cases)
+    count_map = (
+        dict(expected_counts)
+        if expected_counts is not None
+        else {op: 1 for op in expected_cases}
+    )
+    case_entries: list[tuple[str, int]] = []
+    for match in _CPU_FALLBACK_CASE_LABEL_RE.finditer(body):
+        label = match.group(1).strip()
+        line = stripped[:body_start + match.start()].count("\n") + 1
+        case_entries.append((label, line))
+    case_counts = Counter(label for label, _line in case_entries)
+    case_issue_symbols: set[str] = set()
+    for label, line in case_entries:
+        if label not in expected_set:
+            case_issue_symbols.add(label)
+    seen_unexpected_cases: set[str] = set()
+    for label, line in case_entries:
+        if label not in expected_set and label not in seen_unexpected_cases:
+            seen_unexpected_cases.add(label)
+            findings.append(Violation(
+                rule=rule,
+                path=rel_path,
+                line=line,
+                symbol=label,
+                message=(
+                    f"new/unexpected op case or branch {label!r} in frozen "
+                    f"{function_name}; adding C CPU fallback ops is forbidden"
+                ),
+            ))
+    for label in sorted(expected_set):
+        actual = case_counts.get(label, 0)
+        if actual == 0:
+            case_issue_symbols.add(label)
+            findings.append(Violation(
+                rule=rule,
+                path=rel_path,
+                line=fn_line,
+                symbol=label,
+                message=(
+                    f"frozen op case {label!r} removed from {function_name}; exact "
+                    "whitelist requires intentional approved update"
+                ),
+            ))
+        elif actual > 1:
+            case_issue_symbols.add(label)
+            lines = [line for lab, line in case_entries if lab == label]
+            findings.append(Violation(
+                rule=rule,
+                path=rel_path,
+                line=lines[1],
+                symbol=label,
+                message=(
+                    f"duplicate frozen op case {label!r} in {function_name} "
+                    f"(found {actual} case labels, expected 1)"
+                ),
+            ))
+    token_entries: list[tuple[str, int]] = []
+    for match in _CPU_FALLBACK_OP_TOKEN_RE.finditer(body):
+        line = stripped[:body_start + match.start()].count("\n") + 1
+        token_entries.append((match.group(0), line))
+    token_counts = Counter(token for token, _line in token_entries)
+    for token in sorted(set(token_counts) | set(count_map)):
+        if token in case_issue_symbols:
+            continue
+        actual = token_counts.get(token, 0)
+        expected = count_map.get(token, 0)
+        if actual > expected:
+            lines = [line for tok, line in token_entries if tok == token]
+            line = lines[expected] if expected < len(lines) else fn_line
+            findings.append(Violation(
+                rule=rule,
+                path=rel_path,
+                line=line,
+                symbol=token,
+                message=(
+                    f"new/extra op branch token {token!r} in frozen {function_name} "
+                    f"(expected {expected} occurrence(s), found {actual})"
+                ),
+            ))
+        elif actual < expected:
+            findings.append(Violation(
+                rule=rule,
+                path=rel_path,
+                line=fn_line,
+                symbol=token,
+                message=(
+                    f"frozen op branch token {token!r} removed/reduced in {function_name} "
+                    f"(expected {expected} occurrence(s), found {actual})"
+                ),
+            ))
+    return findings
+
+
+def _cpu_fallback_unregistered_op_tokens(
+    rel_path: str,
+    stripped: str,
+    defs: list[tuple[str, bool, int, int, int]],
+    masked_functions: set[str],
+) -> list[Violation]:
+    allowed = CPU_FALLBACK_FROZEN_FILE_OPS.get(rel_path, frozenset())
+    chars = list(stripped)
+    for name, _static, _line, body_start, body_end in defs:
+        if name not in masked_functions:
+            continue
+        for idx in range(body_start, body_end):
+            if chars[idx] != "\n":
+                chars[idx] = " "
+    masked = "".join(chars)
+    findings: list[Violation] = []
+    seen: set[str] = set()
+    for match in _CPU_FALLBACK_OP_TOKEN_RE.finditer(masked):
+        token = match.group(0)
+        if token in allowed or token in seen:
+            continue
+        seen.add(token)
+        findings.append(Violation(
+            rule=RULE_CPU_FALLBACK_OP_BRANCH_SET,
+            path=rel_path,
+            line=stripped[:match.start()].count("\n") + 1,
+            symbol=token,
+            message=(
+                f"unexpected op token {token!r} outside frozen C CPU fallback op "
+                f"surface in {rel_path}"
+            ),
+        ))
+    return findings
+
+
+def scan_cpu_fallback_freeze(rel_path: str, text: str) -> list[Violation]:
+    """Enforce the frozen C CPU fallback file/op/symbol whitelists."""
+    if not is_cpu_fallback_freeze_scan_target(rel_path):
+        return []
+    findings: list[Violation] = []
+    if rel_path not in CPU_FALLBACK_FROZEN_FILE_SET:
+        findings.append(Violation(
+            rule=RULE_CPU_FALLBACK_FILE_SET,
+            path=rel_path,
+            line=1,
+            symbol=Path(rel_path).name,
+            message=(
+                "new C CPU fallback module file forbidden under `driver/`; frozen "
+                "file set is exactly "
+                + ", ".join(CPU_FALLBACK_FROZEN_FILES)
+            ),
+        ))
+        return sorted(set(findings), key=lambda v: v.sort_key())
+
+    stripped = _blank_c_preprocessor_lines(
+        _strip_c_comments_and_strings(text)
+    )
+    defs = _c_function_definitions(stripped)
+    findings.extend(_cpu_fallback_symbol_violations(rel_path, defs))
+
+    masked_functions: set[str] = set()
+    if rel_path == "driver/common/litenpu_cpu_fallback.c":
+        masked_functions.add("cf_exec_op_with_layout")
+        findings.extend(_cpu_fallback_op_function_violations(
+            rel_path,
+            stripped,
+            defs,
+            "cf_exec_op_with_layout",
+            RULE_CPU_FALLBACK_OP_CASE_SET,
+            CPU_FALLBACK_FROZEN_CF_EXEC_CASES,
+            None,
+        ))
+    elif rel_path == "driver/common/litenpu_cpu_step.c":
+        masked_functions.update({"cs_build_desc_impl", "cs_validate_operands"})
+        findings.extend(_cpu_fallback_op_function_violations(
+            rel_path,
+            stripped,
+            defs,
+            "cs_build_desc_impl",
+            RULE_CPU_FALLBACK_OP_BRANCH_SET,
+            CPU_FALLBACK_FROZEN_CS_BUILD_DESC_CASES,
+            CPU_FALLBACK_FROZEN_CS_BUILD_DESC_OP_COUNTS,
+        ))
+        findings.extend(_cpu_fallback_op_function_violations(
+            rel_path,
+            stripped,
+            defs,
+            "cs_validate_operands",
+            RULE_CPU_FALLBACK_OP_BRANCH_SET,
+            CPU_FALLBACK_FROZEN_CS_VALIDATE_CASES,
+            CPU_FALLBACK_FROZEN_CS_VALIDATE_OP_COUNTS,
+        ))
+    findings.extend(_cpu_fallback_unregistered_op_tokens(
+        rel_path, stripped, defs, masked_functions
+    ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
 def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[Violation]:
     """Dispatch C/C++ boundary checks based on the repo-relative path."""
     findings: list[Violation] = []
@@ -3214,6 +4582,7 @@ def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[V
         findings.extend(scan_validator_no_layout_derivation(rel_path, text))
         findings.extend(scan_loader_no_layout_derivation(rel_path, text))
         findings.extend(scan_phase3a_dynamic_dispatch(rel_path, text))
+        findings.extend(scan_cpu_fallback_freeze(rel_path, text))
     return findings
 
 
@@ -3486,7 +4855,7 @@ _IMPORT_SCAN_TOKENS = {
 
 
 def _python_import_scan_needed(rel_path: str, text: str) -> bool:
-    if rel_path == EMULATOR_REL:
+    if rel_path in ORACLE_MODULE_RELS:
         return True
     parts = Path(rel_path).parts
     top = parts[0] if parts else ""
