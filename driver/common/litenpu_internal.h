@@ -1049,11 +1049,32 @@ struct litenpu_device {
 
 /*
  * BO incarnation epoch synchronization: `bo_epoch` is incremented under
- * `litenpu_dev_lock` whenever BO pool metadata mutates, while workspace/runner
- * stale caches read it without taking the device lock (hot path). Use the same
+ * `litenpu_dev_lock` only AFTER every BO pool metadata/accounting mutation that
+ * a lock-free reader could observe (slot in_use/generation/owner/address/size/
+ * space, ref_count, bo_used_bytes, onchip_bump_off, free bitmap/chunk links) is
+ * complete; failure/rollback/free paths publish their final restoring state the
+ * same way. Workspace/runner stale caches acquire-load it without taking the
+ * device lock (hot path) and must snapshot it BEFORE scanning/building cached
+ * state so a concurrent bump always forces the next call to rescan. Use the same
  * freestanding GCC/Clang atomic guard as the spinlocks above so host TSAN sees
  * acquire/release synchronization and RV32IM (no CAS) stays inline-safe.
  */
+#ifdef LITENPU_TEST_BO_EPOCH_HOOKS
+/* Test-only instrumentation (compiled out in production): observe publication
+ * points and inject a concurrent bump at cache snapshot boundaries. */
+extern void (*litenpu_test_bo_epoch_hook)(litenpu_device_t *dev, uint32_t new_epoch);
+extern void (*litenpu_test_bo_epoch_snapshot_hook)(const litenpu_device_t *dev, uint32_t point);
+#define LITENPU_TEST_BO_EPOCH_BUMP_HOOK(dev, epoch) \
+    do { if (litenpu_test_bo_epoch_hook != NULL) { \
+        litenpu_test_bo_epoch_hook((dev), (epoch)); } } while (0)
+#define LITENPU_TEST_BO_EPOCH_SNAPSHOT_HOOK(dev, point) \
+    do { if (litenpu_test_bo_epoch_snapshot_hook != NULL) { \
+        litenpu_test_bo_epoch_snapshot_hook((dev), (point)); } } while (0)
+#else
+#define LITENPU_TEST_BO_EPOCH_BUMP_HOOK(dev, epoch) ((void)0)
+#define LITENPU_TEST_BO_EPOCH_SNAPSHOT_HOOK(dev, point) ((void)0)
+#endif
+
 static inline uint32_t litenpu_dev_bo_epoch_load(const litenpu_device_t *dev)
 {
     if (dev == NULL) {
@@ -1068,12 +1089,15 @@ static inline uint32_t litenpu_dev_bo_epoch_load(const litenpu_device_t *dev)
 
 static inline uint32_t litenpu_dev_bo_epoch_bump(litenpu_device_t *dev)
 {
+    uint32_t epoch;
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4)
-    return __atomic_add_fetch(&dev->bo_epoch, 1u, __ATOMIC_RELEASE);
+    epoch = __atomic_add_fetch(&dev->bo_epoch, 1u, __ATOMIC_RELEASE);
 #else
     dev->bo_epoch += 1u;
-    return dev->bo_epoch;
+    epoch = dev->bo_epoch;
 #endif
+    LITENPU_TEST_BO_EPOCH_BUMP_HOOK(dev, epoch);
+    return epoch;
 }
 
 static inline void litenpu_dev_lock(litenpu_device_t *dev)

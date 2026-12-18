@@ -42,6 +42,7 @@ from litenpu.driver import (  # noqa: E402
 _BO_PIN_PROBE_C = r"""
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "litenpu_types.h"
@@ -91,6 +92,9 @@ _BO_PIN_PROBE_C = r"""
 #define PROBE_BAREMETAL_DEF_QUEUE_CAP  4u
 #define PROBE_BAREMETAL_DEF_DESC_CAP   0u
 #define PROBE_BAREMETAL_POOL_BUDGET    16384u
+#define PROBE_EPOCH_MANY_BOS           260u
+#define PROBE_EPOCH_SMALL_BO_BYTES     64u
+#define PROBE_EPOCH_IMPORT_HOST_BYTES  64u
 
 #define PROBE_CHECK(cond, msg) \
     do { \
@@ -118,9 +122,207 @@ typedef struct {
     uint8_t   has_held_wptr[LITENPU_MAX_CORES];
     uint32_t  prog_perf_mask;
     uint32_t  fake_perf[LITENPU_MAX_CORES];
+    int       fail_next_alloc;
+    uint32_t  alloc_calls;
+    uint32_t  alloc_epoch_at_entry;
+    uint64_t  alloc_used_at_entry;
 } probe_wrap_t;
 
 static const litenpu_backend_ops_t *g_inner_ops = NULL;
+
+/* BO Epoch Publication Hook Probe -------------------------------------------------------------- */
+
+#define PROBE_EPOCH_MODE_NONE      0u
+#define PROBE_EPOCH_MODE_ALLOC     1u
+#define PROBE_EPOCH_MODE_ROLLBACK  2u
+#define PROBE_EPOCH_MODE_SUBVIEW   3u
+#define PROBE_EPOCH_MODE_IMPORT    4u
+#define PROBE_EPOCH_MODE_FREE      5u
+#define PROBE_EPOCH_MODE_RESET     6u
+#define PROBE_EPOCH_MODE_CLOSE     7u
+
+#define PROBE_MATCH_SIZE       (1u << 0)
+#define PROBE_MATCH_SPACE      (1u << 1)
+#define PROBE_MATCH_PARTITION  (1u << 2)
+#define PROBE_MATCH_DEV_ADDR   (1u << 3)
+#define PROBE_MATCH_SUBVIEW    (1u << 4)
+#define PROBE_MATCH_IMPORTED   (1u << 5)
+#define PROBE_MATCH_PARENT     (1u << 6)
+
+typedef struct {
+    uint32_t      mode;
+    uint32_t      match_flags;
+    uint32_t      expected_active;
+    uint32_t      expected_ref_count;
+    litenpu_bo_t *bo;
+    litenpu_bo_t *root;
+    litenpu_bo_t *match_parent;
+    uint64_t      expected_used;
+    uint64_t      expected_onchip;
+    uint64_t      match_size;
+    uint64_t      match_dev_addr;
+    uint8_t       match_space;
+    uint8_t       match_partition;
+    uint8_t       check_used;
+    uint8_t       check_onchip;
+    uint8_t       check_active;
+} probe_epoch_expect_t;
+
+static litenpu_device_t     *g_epoch_dev = NULL;
+static probe_epoch_expect_t  g_epoch_exp;
+static uint32_t              g_epoch_bumps = 0u;
+static int                   g_epoch_violation = 0;
+
+static int probe_epoch_slot_valid(const litenpu_device_t *dev,
+                                  const litenpu_bo_t *bo)
+{
+    return (bo->in_use != 0u &&
+            bo->owner_dev == dev &&
+            bo->generation != 0u &&
+            bo->size_bytes != 0ULL &&
+            bo->alloc_bytes != 0ULL &&
+            bo->alloc_bytes >= bo->size_bytes &&
+            bo->ref_count != 0u);
+}
+
+static int probe_epoch_slot_matches(const litenpu_bo_t *bo,
+                                    const probe_epoch_expect_t *exp)
+{
+    if (exp->match_flags == 0u) {
+        return 0;
+    }
+    if ((exp->match_flags & PROBE_MATCH_SIZE) != 0u &&
+        bo->size_bytes != exp->match_size) return 0;
+    if ((exp->match_flags & PROBE_MATCH_SPACE) != 0u &&
+        bo->space_id != exp->match_space) return 0;
+    if ((exp->match_flags & PROBE_MATCH_PARTITION) != 0u &&
+        bo->partition != exp->match_partition) return 0;
+    if ((exp->match_flags & PROBE_MATCH_DEV_ADDR) != 0u &&
+        bo->dev_addr != exp->match_dev_addr) return 0;
+    if ((exp->match_flags & PROBE_MATCH_SUBVIEW) != 0u &&
+        bo->is_subview != 1u) return 0;
+    if ((exp->match_flags & PROBE_MATCH_IMPORTED) != 0u &&
+        bo->is_imported != 1u) return 0;
+    if ((exp->match_flags & PROBE_MATCH_PARENT) != 0u &&
+        bo->parent != exp->match_parent) return 0;
+    return 1;
+}
+
+static void probe_epoch_scan(const litenpu_device_t *dev,
+                             const probe_epoch_expect_t *exp,
+                             uint32_t *active_out,
+                             int *found_out,
+                             int *bad_out)
+{
+    uint32_t active = 0u;
+    int found = 0;
+    int bad = 0;
+
+    if (dev->bo_chunks != NULL) {
+        const litenpu_bo_chunk_t *chunk = dev->bo_chunks;
+        while (chunk != NULL) {
+            uint32_t i;
+            for (i = 0u; i < chunk->cap; ++i) {
+                const litenpu_bo_t *bo = &chunk->slots[i];
+                if (bo->in_use == 0u) continue;
+                active += 1u;
+                if (!probe_epoch_slot_valid(dev, bo)) bad = 1;
+                if (probe_epoch_slot_matches(bo, exp)) found = 1;
+            }
+            chunk = chunk->next;
+        }
+    } else if (dev->bo_slots != NULL) {
+        uint32_t i;
+        for (i = 0u; i < dev->bo_slot_cap; ++i) {
+            const litenpu_bo_t *bo = &dev->bo_slots[i];
+            if (bo->in_use == 0u) continue;
+            active += 1u;
+            if (!probe_epoch_slot_valid(dev, bo)) bad = 1;
+            if (probe_epoch_slot_matches(bo, exp)) found = 1;
+        }
+    }
+    if (active_out != NULL) *active_out = active;
+    if (found_out != NULL) *found_out = found;
+    if (bad_out != NULL) *bad_out = bad;
+}
+
+static uint32_t probe_active_bo_count(const litenpu_device_t *dev)
+{
+    probe_epoch_expect_t empty;
+    uint32_t active = 0u;
+    memset(&empty, 0, sizeof(empty));
+    probe_epoch_scan(dev, &empty, &active, NULL, NULL);
+    return active;
+}
+
+static void probe_epoch_bump_cb(litenpu_device_t *dev, uint32_t new_epoch)
+{
+    const probe_epoch_expect_t *exp = &g_epoch_exp;
+    uint32_t active = 0u;
+    int found = 0;
+    int bad = 0;
+
+    (void)new_epoch;
+    g_epoch_bumps += 1u;
+    if (dev == NULL || dev != g_epoch_dev) {
+        g_epoch_violation = 1;
+        return;
+    }
+    probe_epoch_scan(dev, exp, &active, &found, &bad);
+    if (bad != 0) g_epoch_violation = 1;
+    if (exp->check_active != 0u && active != exp->expected_active) {
+        g_epoch_violation = 1;
+    }
+    if (exp->match_flags != 0u && found == 0) {
+        g_epoch_violation = 1;
+    }
+    if (exp->check_used != 0u && dev->bo_used_bytes != exp->expected_used) {
+        g_epoch_violation = 1;
+    }
+    if (exp->check_onchip != 0u &&
+        dev->cores[0].onchip_bump_off != exp->expected_onchip) {
+        g_epoch_violation = 1;
+    }
+    if (exp->root != NULL &&
+        exp->root->ref_count != exp->expected_ref_count) {
+        g_epoch_violation = 1;
+    }
+    switch (exp->mode) {
+    case PROBE_EPOCH_MODE_ALLOC:
+    case PROBE_EPOCH_MODE_ROLLBACK:
+    case PROBE_EPOCH_MODE_SUBVIEW:
+    case PROBE_EPOCH_MODE_IMPORT:
+        break;
+    case PROBE_EPOCH_MODE_FREE:
+        if (exp->bo == NULL ||
+            exp->bo->in_use != 0u ||
+            exp->bo->owner_dev != NULL ||
+            exp->bo->dev_addr != 0ULL ||
+            exp->bo->host_ptr != NULL ||
+            exp->bo->size_bytes != 0ULL ||
+            exp->bo->ref_count != 0u ||
+            exp->bo->generation == 0u) {
+            g_epoch_violation = 1;
+        }
+        break;
+    case PROBE_EPOCH_MODE_RESET:
+    case PROBE_EPOCH_MODE_CLOSE:
+        if (exp->bo != NULL && exp->bo->in_use != 0u) {
+            g_epoch_violation = 1;
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void probe_epoch_arm(uint32_t mode)
+{
+    memset(&g_epoch_exp, 0, sizeof(g_epoch_exp));
+    g_epoch_exp.mode = mode;
+    g_epoch_bumps = 0u;
+    g_epoch_violation = 0;
+}
 
 static uint32_t wrap_get_num_cores(void *bctx)
 {
@@ -181,6 +383,15 @@ static int wrap_mem_alloc64(void *bctx, uint64_t size, uint64_t align,
                             litenpu_dev_addr_t *dev_addr_out, void **host_ptr_out)
 {
     probe_wrap_t *w = (probe_wrap_t *)bctx;
+    w->alloc_calls += 1u;
+    w->alloc_epoch_at_entry = (g_epoch_dev != NULL)
+        ? litenpu_dev_bo_epoch_load(g_epoch_dev) : 0u;
+    w->alloc_used_at_entry = (g_epoch_dev != NULL)
+        ? g_epoch_dev->bo_used_bytes : 0ULL;
+    if (w->fail_next_alloc != 0) {
+        w->fail_next_alloc = 0;
+        return LITENPU_ERR_NO_MEM;
+    }
     return g_inner_ops->mem_alloc64(w->inner_bctx, size, align, dev_addr_out, host_ptr_out);
 }
 
@@ -243,6 +454,25 @@ static int probe_open_mock(litenpu_device_t **dev_out, const char *uri)
     return litenpu_open_uri(uri, &cfg, dev_out);
 }
 
+static void *probe_host_alloc(void *user_ctx, size_t size, size_t align)
+{
+    void *p = NULL;
+    (void)user_ctx;
+    if (align < sizeof(void *)) {
+        align = sizeof(void *);
+    }
+    if (posix_memalign(&p, align, size > 0u ? size : 1u) != 0) {
+        return NULL;
+    }
+    return p;
+}
+
+static void probe_host_free(void *user_ctx, void *ptr)
+{
+    (void)user_ctx;
+    free(ptr);
+}
+
 static int probe_open_wrap_dev(
     litenpu_device_t **dev_out,
     probe_wrap_t      *w,
@@ -266,6 +496,36 @@ static int probe_open_wrap_dev(
     if (pools_opt != NULL) {
         cfg.pools = *pools_opt;
     }
+    rc = litenpu_open_with_backend(&g_wrap_ops, w, false, &cfg, dev_out);
+    if (rc != LITENPU_OK) {
+        g_inner_ops->close(*inner_out);
+        *inner_out = NULL;
+    }
+    return rc;
+}
+
+static int probe_open_wrap_dynamic_dev(
+    litenpu_device_t **dev_out,
+    probe_wrap_t      *w,
+    void             **inner_out,
+    const char        *uri)
+{
+    litenpu_device_cfg_t cfg;
+    int rc;
+
+    memset(w, 0, sizeof(*w));
+    *inner_out = NULL;
+    g_inner_ops = litenpu_backend_mock_ops();
+    rc = g_inner_ops->open(uri, NULL, inner_out);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    w->inner_bctx = *inner_out;
+    litenpu_device_cfg_init_default(&cfg);
+    cfg.cmdq_ring_order = PROBE_RING_ORDER;
+    cfg.platform_hooks.host_alloc = probe_host_alloc;
+    cfg.platform_hooks.host_free = probe_host_free;
+    cfg.platform_hooks.user_ctx = NULL;
     rc = litenpu_open_with_backend(&g_wrap_ops, w, false, &cfg, dev_out);
     if (rc != LITENPU_OK) {
         g_inner_ops->close(*inner_out);
@@ -809,6 +1069,405 @@ static int probe_test_sched_close_cleanup(void)
     return PROBE_RESULT_OK;
 }
 
+/* BO Epoch Publication Ordering & Rollback ------------------------------------------------------ */
+
+static int probe_test_bo_epoch(void)
+{
+    litenpu_device_t *dev = NULL;
+    probe_wrap_t w;
+    void *inner = NULL;
+    litenpu_bo_t *bo = NULL;
+    litenpu_bo_t *root = NULL;
+    litenpu_bo_t *sub = NULL;
+    litenpu_bo_t *imp = NULL;
+    litenpu_bo_t *oc1 = NULL;
+    litenpu_bo_t *oc2 = NULL;
+    litenpu_bo_t *many[PROBE_EPOCH_MANY_BOS];
+    uint8_t import_host[PROBE_EPOCH_IMPORT_HOST_BYTES];
+    uint32_t epoch;
+    uint32_t i;
+    uint64_t root_alloc;
+    uint64_t onchip_end1;
+    uint64_t onchip_end2;
+    int rc;
+
+    memset(many, 0, sizeof(many));
+    memset(import_host, 0, sizeof(import_host));
+    rc = probe_open_wrap_dynamic_dev(&dev, &w, &inner, PROBE_MOCK_URI);
+    PROBE_CHECK(rc == LITENPU_OK && dev != NULL, "open dynamic wrapped device for epoch test");
+    PROBE_CHECK(dev->bo_chunks != NULL && dev->bo_pools_dynamic,
+                "dynamic pointer-stable BO chunks active");
+    PROBE_CHECK(dev->hooks.host_alloc != NULL && dev->hooks.host_free != NULL,
+                "host alloc hooks active for dynamic chunks");
+    g_epoch_dev = dev;
+    litenpu_test_bo_epoch_hook = probe_epoch_bump_cb;
+    litenpu_test_bo_epoch_snapshot_hook = NULL;
+
+    /* Failed allocation: callback must run before any bump; rollback publishes after restoring. */
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_ROLLBACK);
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = probe_active_bo_count(dev);
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = dev->bo_used_bytes;
+    w.fail_next_alloc = 1;
+    w.alloc_calls = 0u;
+    w.alloc_epoch_at_entry = 0xFFFFFFFFu;
+    rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, PROBE_BO_SIZE_BYTES, &bo);
+    PROBE_CHECK(rc == LITENPU_ERR_NO_MEM && bo == NULL, "injected mem_alloc64 failure");
+    PROBE_CHECK(w.alloc_calls == 1u && w.alloc_epoch_at_entry == epoch,
+                "failed allocation callback runs before publication bump");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "allocation failure publishes only after slot/bitmap rollback");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "allocation failure publishes one post-rollback bump");
+    PROBE_CHECK(dev->bo_used_bytes == 0ULL && probe_active_bo_count(dev) == 0u,
+                "allocation failure rollback leaves no active/accounted BO");
+
+    /* Successful allocation: metadata + bo_used_bytes complete before the single bump. */
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_ALLOC);
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 1u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = LITENPU_PAD64((uint64_t)PROBE_BO_SIZE_BYTES);
+    g_epoch_exp.match_flags = PROBE_MATCH_SIZE | PROBE_MATCH_SPACE | PROBE_MATCH_PARTITION;
+    g_epoch_exp.match_size = PROBE_BO_SIZE_BYTES;
+    g_epoch_exp.match_space = (uint8_t)LITENPU_SPACE_INPUT;
+    g_epoch_exp.match_partition = (uint8_t)LITENPU_BO_INPUT;
+    w.alloc_calls = 0u;
+    w.alloc_epoch_at_entry = 0xFFFFFFFFu;
+    rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, PROBE_BO_SIZE_BYTES, &bo);
+    PROBE_CHECK(rc == LITENPU_OK && bo != NULL, "alloc success BO");
+    PROBE_CHECK(w.alloc_calls == 1u && w.alloc_epoch_at_entry == epoch,
+                "successful allocation callback runs before publication bump");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "allocation publishes epoch after full metadata/accounting");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "successful allocation publishes one bump");
+    PROBE_CHECK(bo->dev_addr != LITENPU_DEV_ADDR_INVALID && bo->host_ptr != NULL &&
+                bo->size_bytes == PROBE_BO_SIZE_BYTES &&
+                bo->alloc_bytes == LITENPU_PAD64((uint64_t)PROBE_BO_SIZE_BYTES) &&
+                bo->space_id == (uint8_t)LITENPU_SPACE_INPUT &&
+                bo->partition == (uint8_t)LITENPU_BO_INPUT &&
+                bo->ref_count == 1u && bo->pin_count == 0u &&
+                bo->owner_dev == dev && bo->in_use != 0u,
+                "BO metadata fully initialized after allocation");
+
+    /* BUSY/failure path without mutation must not bump; successful free publishes once. */
+    PROBE_CHECK(litenpu_bo_pin(dev, bo) == LITENPU_OK, "pin BO before BUSY free");
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_NONE);
+    PROBE_CHECK(litenpu_bo_free(dev, bo) == LITENPU_ERR_BUSY,
+                "free pinned BO returns BUSY");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch && g_epoch_bumps == 0u,
+                "BUSY free performs no epoch bump");
+    PROBE_CHECK(litenpu_bo_unpin(dev, bo) == LITENPU_OK, "unpin BO before free");
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_FREE);
+    g_epoch_exp.bo = bo;
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 0u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    rc = litenpu_bo_free(dev, bo);
+    PROBE_CHECK(rc == LITENPU_OK, "free BO success");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "free publishes epoch after teardown/accounting");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "successful free publishes one bump");
+    bo = NULL;
+
+    /* Subview alloc/free ordering: root refcount and sub metadata precede publication. */
+    rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, PROBE_BO_SIZE_BYTES, &root);
+    PROBE_CHECK(rc == LITENPU_OK && root != NULL, "alloc subview root");
+    root_alloc = root->alloc_bytes;
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_SUBVIEW);
+    g_epoch_exp.root = root;
+    g_epoch_exp.expected_ref_count = 2u;
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 2u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = root_alloc;
+    g_epoch_exp.match_flags = PROBE_MATCH_SIZE | PROBE_MATCH_SPACE |
+                              PROBE_MATCH_PARTITION | PROBE_MATCH_DEV_ADDR |
+                              PROBE_MATCH_SUBVIEW | PROBE_MATCH_PARENT;
+    g_epoch_exp.match_size = PROBE_SUB_SIZE_BYTES;
+    g_epoch_exp.match_space = (uint8_t)LITENPU_SPACE_INPUT;
+    g_epoch_exp.match_partition = (uint8_t)LITENPU_BO_INPUT;
+    g_epoch_exp.match_dev_addr = root->dev_addr + PROBE_SUB_OFFSET_BYTES;
+    g_epoch_exp.match_parent = root;
+    rc = litenpu_bo_subview(dev, root, PROBE_SUB_OFFSET_BYTES, PROBE_SUB_SIZE_BYTES, &sub);
+    PROBE_CHECK(rc == LITENPU_OK && sub != NULL, "subview alloc success");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "subview alloc publishes after root refcount/sub metadata");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "subview alloc publishes one bump");
+    PROBE_CHECK(root->ref_count == 2u && sub->parent == root &&
+                sub->dev_addr == root->dev_addr + PROBE_SUB_OFFSET_BYTES &&
+                sub->size_bytes == PROBE_SUB_SIZE_BYTES && sub->is_subview != 0u,
+                "subview metadata/refcount complete");
+
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_FREE);
+    g_epoch_exp.bo = sub;
+    g_epoch_exp.root = root;
+    g_epoch_exp.expected_ref_count = 1u;
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 1u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = root_alloc;
+    rc = litenpu_bo_free(dev, sub);
+    PROBE_CHECK(rc == LITENPU_OK, "subview free success");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "subview free publishes after root refcount decrement/slot clear");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "subview free publishes one bump");
+    PROBE_CHECK(root->ref_count == 1u && sub->in_use == 0u,
+                "subview free restores root refcount");
+    sub = NULL;
+
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_FREE);
+    g_epoch_exp.bo = root;
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 0u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    rc = litenpu_bo_free(dev, root);
+    PROBE_CHECK(rc == LITENPU_OK, "root free success");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "root free publishes after accounting/slot clear");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "root free publishes one bump");
+    root = NULL;
+
+    /* On-chip alloc/free ordering and F2 high-water rewind-before-bump. */
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_ALLOC);
+    onchip_end1 = LITENPU_ALIGN_UP64(dev->cores[0].onchip_bump_off,
+                                     (uint64_t)LITENPU_ALIGN_BYTES) +
+                  LITENPU_PAD64((uint64_t)PROBE_ONCHIP_SIZE_BYTES);
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 1u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    g_epoch_exp.check_onchip = 1u;
+    g_epoch_exp.expected_onchip = onchip_end1;
+    g_epoch_exp.match_flags = PROBE_MATCH_SIZE | PROBE_MATCH_SPACE | PROBE_MATCH_PARTITION;
+    g_epoch_exp.match_size = PROBE_ONCHIP_SIZE_BYTES;
+    g_epoch_exp.match_space = (uint8_t)LITENPU_SPACE_ONCHIP;
+    g_epoch_exp.match_partition = (uint8_t)LITENPU_BO_ONCHIP;
+    rc = litenpu_onchip_alloc(dev, PROBE_CORE_ZERO, PROBE_ONCHIP_SIZE_BYTES, &oc1);
+    PROBE_CHECK(rc == LITENPU_OK && oc1 != NULL, "onchip alloc #1");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "onchip alloc publishes after metadata/bump-offset update");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "onchip alloc #1 publishes one bump");
+    PROBE_CHECK(dev->bo_used_bytes == 0ULL &&
+                dev->cores[0].onchip_bump_off == onchip_end1,
+                "onchip alloc accounts only bump pointer");
+
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_ALLOC);
+    onchip_end2 = LITENPU_ALIGN_UP64(dev->cores[0].onchip_bump_off,
+                                     (uint64_t)LITENPU_ALIGN_BYTES) +
+                  LITENPU_PAD64((uint64_t)PROBE_ONCHIP_SIZE_BYTES);
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 2u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    g_epoch_exp.check_onchip = 1u;
+    g_epoch_exp.expected_onchip = onchip_end2;
+    g_epoch_exp.match_flags = PROBE_MATCH_SIZE | PROBE_MATCH_SPACE | PROBE_MATCH_PARTITION;
+    g_epoch_exp.match_size = PROBE_ONCHIP_SIZE_BYTES;
+    g_epoch_exp.match_space = (uint8_t)LITENPU_SPACE_ONCHIP;
+    g_epoch_exp.match_partition = (uint8_t)LITENPU_BO_ONCHIP;
+    rc = litenpu_onchip_alloc(dev, PROBE_CORE_ZERO, PROBE_ONCHIP_SIZE_BYTES, &oc2);
+    PROBE_CHECK(rc == LITENPU_OK && oc2 != NULL, "onchip alloc #2");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "onchip alloc #2 publishes after metadata/bump-offset update");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "onchip alloc #2 publishes one bump");
+
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_FREE);
+    g_epoch_exp.bo = oc1;
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 1u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    g_epoch_exp.check_onchip = 1u;
+    g_epoch_exp.expected_onchip = onchip_end2;
+    rc = litenpu_bo_free(dev, oc1);
+    PROBE_CHECK(rc == LITENPU_OK, "free non-high-water onchip BO");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "non-high-water onchip free publishes after teardown");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "non-high-water onchip free publishes one bump");
+    PROBE_CHECK(dev->cores[0].onchip_bump_off == onchip_end2,
+                "non-high-water free keeps bump pointer");
+    oc1 = NULL;
+
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_FREE);
+    g_epoch_exp.bo = oc2;
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 0u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    g_epoch_exp.check_onchip = 1u;
+    g_epoch_exp.expected_onchip = 0ULL;
+    rc = litenpu_bo_free(dev, oc2);
+    PROBE_CHECK(rc == LITENPU_OK, "free high-water onchip BO");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "high-water onchip free publishes after bump-pointer rewind");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "high-water onchip free publishes one bump");
+    PROBE_CHECK(dev->cores[0].onchip_bump_off == 0ULL,
+                "high-water onchip free rewinds bump pointer to zero");
+    oc2 = NULL;
+
+    /* Onchip reset BUSY no-change path and successful reset ordering. */
+    rc = litenpu_onchip_alloc(dev, PROBE_CORE_ZERO, PROBE_ONCHIP_SIZE_BYTES, &oc1);
+    PROBE_CHECK(rc == LITENPU_OK && oc1 != NULL, "onchip alloc for reset test");
+    PROBE_CHECK(litenpu_bo_pin(dev, oc1) == LITENPU_OK, "pin onchip BO for reset BUSY");
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_NONE);
+    PROBE_CHECK(litenpu_onchip_reset(dev, PROBE_CORE_ZERO) == LITENPU_ERR_BUSY,
+                "onchip reset with pinned BO returns BUSY");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch && g_epoch_bumps == 0u,
+                "BUSY onchip reset performs no epoch bump");
+    PROBE_CHECK(litenpu_bo_unpin(dev, oc1) == LITENPU_OK, "unpin onchip BO for reset");
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_RESET);
+    g_epoch_exp.bo = oc1;
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 0u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    rc = litenpu_onchip_reset(dev, PROBE_CORE_ZERO);
+    PROBE_CHECK(rc == LITENPU_OK, "onchip reset success");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "onchip reset publishes after clearing slots/bump pointer");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "onchip reset publishes one bump");
+    PROBE_CHECK(dev->cores[0].onchip_bump_off == 0ULL && oc1->in_use == 0u,
+                "onchip reset clears bump pointer and slot metadata");
+    oc1 = NULL;
+
+    /* External import ordering (including host_ptr/is_imported) and free. */
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_IMPORT);
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 1u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    g_epoch_exp.match_flags = PROBE_MATCH_SIZE | PROBE_MATCH_SPACE |
+                              PROBE_MATCH_PARTITION | PROBE_MATCH_DEV_ADDR |
+                              PROBE_MATCH_IMPORTED;
+    g_epoch_exp.match_size = PROBE_IMPORTED_SIZE;
+    g_epoch_exp.match_space = (uint8_t)LITENPU_SPACE_RAW;
+    g_epoch_exp.match_partition = (uint8_t)LITENPU_BO_RAW;
+    g_epoch_exp.match_dev_addr = PROBE_IMPORTED_DEV_ADDR;
+    rc = litenpu_bo_import_external(dev, LITENPU_BO_RAW, PROBE_IMPORTED_DEV_ADDR,
+                                    import_host, PROBE_IMPORTED_SIZE, &imp);
+    PROBE_CHECK(rc == LITENPU_OK && imp != NULL, "import external BO");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "import publishes after full BO metadata initialization");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "import publishes one bump");
+    PROBE_CHECK(imp->dev_addr == PROBE_IMPORTED_DEV_ADDR &&
+                imp->host_ptr == import_host &&
+                imp->size_bytes == PROBE_IMPORTED_SIZE &&
+                imp->alloc_bytes == PROBE_IMPORTED_SIZE &&
+                imp->is_imported != 0u && imp->space_id == (uint8_t)LITENPU_SPACE_RAW &&
+                imp->partition == (uint8_t)LITENPU_BO_RAW &&
+                imp->ref_count == 1u && imp->in_use != 0u,
+                "imported BO metadata complete");
+
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_FREE);
+    g_epoch_exp.bo = imp;
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 0u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    rc = litenpu_bo_free(dev, imp);
+    PROBE_CHECK(rc == LITENPU_OK, "free imported BO");
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "imported free publishes after teardown");
+    PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                "imported free publishes one bump");
+    imp = NULL;
+
+    /* Dynamic chunk growth (> primary 256 slots) must publish after caller init too. */
+    for (i = 0u; i < PROBE_EPOCH_MANY_BOS; ++i) {
+        uint64_t expected_used = dev->bo_used_bytes +
+            LITENPU_PAD64((uint64_t)PROBE_EPOCH_SMALL_BO_BYTES);
+        epoch = litenpu_dev_bo_epoch_load(dev);
+        probe_epoch_arm(PROBE_EPOCH_MODE_ALLOC);
+        g_epoch_exp.check_active = 1u;
+        g_epoch_exp.expected_active = i + 1u;
+        g_epoch_exp.check_used = 1u;
+        g_epoch_exp.expected_used = expected_used;
+        g_epoch_exp.match_flags = PROBE_MATCH_SIZE | PROBE_MATCH_SPACE |
+                                  PROBE_MATCH_PARTITION;
+        g_epoch_exp.match_size = PROBE_EPOCH_SMALL_BO_BYTES;
+        g_epoch_exp.match_space = (uint8_t)LITENPU_SPACE_INPUT;
+        g_epoch_exp.match_partition = (uint8_t)LITENPU_BO_INPUT;
+        rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT,
+                              PROBE_EPOCH_SMALL_BO_BYTES, &many[i]);
+        PROBE_CHECK(rc == LITENPU_OK && many[i] != NULL, "dynamic chunk BO alloc");
+        PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                    "dynamic chunk alloc publishes after caller metadata/accounting");
+        PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                    "dynamic chunk alloc publishes one bump");
+    }
+    PROBE_CHECK(dev->bo_chunks != NULL && dev->bo_chunks->next != NULL,
+                "dynamic BO chunk growth path exercised");
+    for (i = 0u; i < PROBE_EPOCH_MANY_BOS; ++i) {
+        uint32_t idx = i;
+        uint64_t expected_used = dev->bo_used_bytes -
+            LITENPU_PAD64((uint64_t)PROBE_EPOCH_SMALL_BO_BYTES);
+        epoch = litenpu_dev_bo_epoch_load(dev);
+        probe_epoch_arm(PROBE_EPOCH_MODE_FREE);
+        g_epoch_exp.bo = many[idx];
+        g_epoch_exp.check_active = 1u;
+        g_epoch_exp.expected_active = PROBE_EPOCH_MANY_BOS - (i + 1u);
+        g_epoch_exp.check_used = 1u;
+        g_epoch_exp.expected_used = expected_used;
+        rc = litenpu_bo_free(dev, many[idx]);
+        PROBE_CHECK(rc == LITENPU_OK, "dynamic chunk BO free");
+        PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                    "dynamic chunk free publishes after teardown/accounting");
+        PROBE_CHECK(litenpu_dev_bo_epoch_load(dev) == epoch + 1u,
+                    "dynamic chunk free publishes one bump");
+        many[idx] = NULL;
+    }
+
+    /* Close cleanup must publish after all remaining slots are cleared. */
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    probe_epoch_arm(PROBE_EPOCH_MODE_CLOSE);
+    g_epoch_exp.check_active = 1u;
+    g_epoch_exp.expected_active = 0u;
+    g_epoch_exp.check_used = 1u;
+    g_epoch_exp.expected_used = 0ULL;
+    litenpu_close(dev);
+    dev = NULL;
+    PROBE_CHECK(g_epoch_bumps == 1u && g_epoch_violation == 0,
+                "close publishes after clearing all BO slots");
+    litenpu_test_bo_epoch_hook = NULL;
+    g_epoch_dev = NULL;
+    if (inner != NULL) {
+        g_inner_ops->close(inner);
+    }
+    (void)epoch;
+    printf("PASS bo_epoch\n");
+    return PROBE_RESULT_OK;
+}
+
 /* Static Pool / Baremetal Profile Check -------------------------------------------------------- */
 
 static int probe_test_static_check(void)
@@ -871,6 +1530,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "sched_close_cleanup") == 0) {
         return probe_test_sched_close_cleanup();
+    }
+    if (strcmp(argv[1], "bo_epoch") == 0) {
+        return probe_test_bo_epoch();
     }
     if (strcmp(argv[1], "static_check") == 0) {
         return probe_test_static_check();
@@ -961,6 +1623,7 @@ def _compile_probe(cc: str, work_dir: Path, bin_name: str, probe_src: Path,
             "-Werror",
             *sanitizer_flags,
             "-pthread",
+            "-DLITENPU_TEST_BO_EPOCH_HOOKS",
             *extra_c_flags,
             f"-I{inc_dir}",
             f"-I{int_dir}",
@@ -1081,6 +1744,9 @@ class TestBoPinLifecycle(unittest.TestCase):
         baremetal_out = self._run_probe(self.probe_bm_bin, "static_check")
         self.assertIn("profile=baremetal", baremetal_out)
         self._run_probe(self.probe_bm_bin, "direct")
+
+    def test_09_bo_epoch_publication_order_and_rollback(self) -> None:
+        self._run_probe(self.probe_bin, "bo_epoch")
 
 
 if __name__ == "__main__":
