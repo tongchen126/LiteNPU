@@ -1713,16 +1713,21 @@ buffers; 512 descriptors / 32,768 B fits the default per-step and static pools e
   segment boundaries and never issues whole-workspace/whole-weights syncs.
 * Native-port DMA bypasses both the VexRiscv D-Cache and the LiteX L2, which is why the L2 flush is
   part of backend sync when `CONFIG_L2_SIZE` exists.
-* Bare-metal timebase (`driver/include/internal/litenpu_bm_timebase.h`): RV32 RISC-V builds read
-  the 32-bit `rdcycle` counter (reference VexRiscv exposes no `rdcycleh`) and convert with the
-  precomputed nearest-rounded fixed-point reciprocal (`us_mult / 2^us_shift`, bounded to a
-  32-bit multiplier with retained fractional accumulator and wrap-safe 32-bit delta); RV64
-  RISC-V builds read 64-bit `rdcycle` and use the exact `bm_now_us_rv64()` divider path via
-  `litenpu_bm_udivmod64_32()` (shift-subtract helper, no libcalls). Non-RISC-V builds with
-  generated `CSR_TIMER0_BASE` use the fixed-point timer0 path with config-once timer0, and builds
-  without either fall back to the monotonic software tick. RV32 object builds contain no 64-bit
-  software division symbols; host probes cover rounding, fractional accumulation, 32-bit counter
-  wrap, timer0/software-tick fallback, and `wait_irq` notify/timeout behavior.
+* Bare-metal timebase (`driver/include/internal/litenpu_bm_timebase.h`): builds whose generated
+  LiteX hardware headers expose `CSR_TIMER0_BASE` prefer the sys_clk 32-bit `timer0` MMIO CSR
+  (configured once per open as a free-running `0xFFFFFFFF -> 0` countdown, sampled via
+  `update_value`, with the 32-bit wrap handled by delta accumulation) and convert with the
+  precomputed nearest-rounded fixed-point reciprocal (`us_mult / 2^us_shift`, bounded to a 32-bit
+  multiplier with retained fractional accumulator and wrap-safe 32-bit delta). This avoids
+  relying on VexRiscv `rdcycle`, whose `mcycle` counter is not guaranteed to be implemented or
+  advance on every CPU variant. Builds without a generated timer0 fall back to RISC-V `rdcycle`
+  (RV32 reads the 32-bit counter, reference VexRiscv exposes no `rdcycleh`, through the same
+  fixed-point path; RV64 reads 64-bit `rdcycle` via the exact `bm_now_us_rv64()` divider path
+  using `litenpu_bm_udivmod64_32()`, shift-subtract helper, no libcalls), and builds without
+  either fall back to the monotonic software tick. RV32 object builds contain no 64-bit software
+  division symbols; host probes cover timer0-before-rdcycle selection, rounding, fractional
+  accumulation, 32-bit counter wrap, timer0/software-tick fallback, and `wait_irq`
+  notify/timeout behavior.
 
 ### 8.5 Timeouts and watchdog
 

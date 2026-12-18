@@ -1449,6 +1449,300 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
             f"demo_baremetal.elf must contain 0 malloc/sbrk symbols, found: {leaked_heap}",
         )
 
+    def test_baremetal_linker_data_lma_and_crt0_copy_integrity(self) -> None:
+        """Linker must keep .data VMA==LMA/_fdata even with unaligned orphan sections."""
+        env = _tool_env()
+        rv_gcc = shutil.which("riscv64-unknown-elf-gcc", path=env.get("PATH"))
+        rv_nm = shutil.which("riscv64-unknown-elf-nm", path=env.get("PATH"))
+        rv_objcopy = shutil.which("riscv64-unknown-elf-objcopy", path=env.get("PATH"))
+        self.assertIsNotNone(rv_gcc, "riscv64-unknown-elf-gcc is required (no silent skip)")
+        self.assertIsNotNone(rv_nm, "riscv64-unknown-elf-nm is required (no silent skip)")
+        self.assertIsNotNone(rv_objcopy, "riscv64-unknown-elf-objcopy is required (no silent skip)")
+
+        probe_dir = self._work_root / "linker_data_lma_probe"
+        gen_dir = probe_dir / "generated"
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        (gen_dir / "output_format.ld").write_text(
+            'OUTPUT_FORMAT("elf32-littleriscv")\n', encoding="utf-8"
+        )
+        (gen_dir / "regions.ld").write_text(
+            "MEMORY {\n"
+            "\trom : ORIGIN = 0x00000000, LENGTH = 0x00020000\n"
+            "\tsram : ORIGIN = 0x10000000, LENGTH = 0x00002000\n"
+            "\tmain_ram : ORIGIN = 0x40000000, LENGTH = 0x40000000\n"
+            "\tcsr : ORIGIN = 0xf0000000, LENGTH = 0x00010000\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        magic = [
+            0x11111111, 0x22222222, 0x33333333, 0x44444444,
+            0x55555555, 0x66666666, 0x77777777, 0x88888888,
+            0x99999999, 0xAAAAAAAA, 0xBBBBBBBB, 0xCCCCCCCC,
+            0xDDDDDDDD, 0xEEEEEEEE, 0xFFFFFFFF, 0x12345678,
+        ]
+        probe_c = probe_dir / "probe.c"
+        probe_c.write_text(
+            "#include <stdint.h>\n"
+            "volatile uint32_t probe_data_magic[16] = {\n"
+            + "".join(f"    0x{v:08x}u,\n" for v in magic)
+            + "};\n"
+            '__attribute__((used, section("litenpu_reg_backend_sync_caps")))\n'
+            "const uint8_t reg_sync_caps[4] = {1u, 2u, 3u, 4u};\n"
+            '__attribute__((used, section("litenpu_reg_platform_hooks")))\n'
+            "const uint8_t reg_platform_hooks[4] = {5u, 6u, 7u, 8u};\n"
+            '__attribute__((used, section("litenpu_reg_platform_policies")))\n'
+            "const uint8_t reg_platform_policies[8] = {9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u};\n"
+            '__attribute__((used, section("litenpu_reg_backends")))\n'
+            "const uint8_t reg_backends[4] = {17u, 18u, 19u, 20u};\n"
+            '__attribute__((used, section("some_future_orphan_ro")))\n'
+            "const uint8_t future_orphan_ro[12] = "
+            "{21u, 22u, 23u, 24u, 25u, 26u, 27u, 28u, 29u, 30u, 31u, 32u};\n",
+            encoding="utf-8",
+        )
+        probe_s = probe_dir / "probe_start.S"
+        probe_s.write_text(
+            ".section .text\n"
+            ".global _start\n"
+            "_start:\n"
+            "  la a0, _fdata\n"
+            "  la a1, _edata\n"
+            "  la a2, _fdata_rom\n"
+            "data_loop:\n"
+            "  beq a0, a1, data_done\n"
+            "  lw a3, 0(a2)\n"
+            "  sw a3, 0(a0)\n"
+            "  addi a0, a0, 4\n"
+            "  addi a2, a2, 4\n"
+            "  j data_loop\n"
+            "data_done:\n"
+            "  la t0, probe_data_magic\n"
+            "  la t1, future_orphan_ro\n"
+            "  la t2, reg_backends\n"
+            "  la t3, __start_litenpu_reg_backends\n"
+            "  la t3, __stop_litenpu_reg_backends\n"
+            "  la t3, __start_litenpu_reg_backend_sync_caps\n"
+            "  la t3, __stop_litenpu_reg_backend_sync_caps\n"
+            "  la t3, __start_litenpu_reg_platform_hooks\n"
+            "  la t3, __stop_litenpu_reg_platform_hooks\n"
+            "  la t3, __start_litenpu_reg_platform_policies\n"
+            "  la t3, __stop_litenpu_reg_platform_policies\n"
+            "  la t3, _fstack\n"
+            "  j data_done\n",
+            encoding="utf-8",
+        )
+        common = ["-march=rv32i2p0_m", "-mabi=ilp32", "-mno-relax"]
+        probe_o = probe_dir / "probe.o"
+        start_o = probe_dir / "probe_start.o"
+        comp_c = subprocess.run(
+            [
+                rv_gcc, *common, "-O2", "-Wall", "-Wextra", "-Werror",
+                "-ffunction-sections", "-fdata-sections",
+                "-c", str(probe_c), "-o", str(probe_o),
+            ],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(comp_c.returncode, 0, f"probe.c compile failed:\n{comp_c.stderr}")
+        comp_s = subprocess.run(
+            [rv_gcc, *common, "-c", str(probe_s), "-o", str(start_o)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(comp_s.returncode, 0, f"probe_start.S compile failed:\n{comp_s.stderr}")
+        elf_path = probe_dir / "probe.elf"
+        linker_ld = _REPO_ROOT / "demo" / "baremetal" / "linker.ld"
+        link = subprocess.run(
+            [
+                rv_gcc, *common, "-nostdlib", "-nodefaultlibs", "-no-pie",
+                "-T", str(linker_ld), "-N", "-L", str(probe_dir),
+                "-Wl,--build-id=none", "-Wl,--gc-sections",
+                "-Wl,-Map," + str(elf_path) + ".map",
+                "-o", str(elf_path), str(start_o), str(probe_o),
+            ],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(
+            link.returncode, 0, f"linker probe link failed:\n{link.stdout}\n{link.stderr}"
+        )
+        bin_path = probe_dir / "probe.bin"
+        objcopy = subprocess.run(
+            [rv_objcopy, "-O", "binary", str(elf_path), str(bin_path)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(objcopy.returncode, 0, f"objcopy failed:\n{objcopy.stderr}")
+
+        nm = subprocess.run(
+            [rv_nm, "-n", str(elf_path)], capture_output=True, text=True, timeout=30, check=False
+        )
+        self.assertEqual(nm.returncode, 0, f"nm failed:\n{nm.stderr}")
+        syms: dict[str, int] = {}
+        for line in nm.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 3:
+                syms[parts[2]] = int(parts[0], 16)
+        for name in (
+            "_fdata", "_edata", "_fdata_rom", "_ebss", "_fstack",
+            "__start_litenpu_reg_backends", "__stop_litenpu_reg_backends",
+            "__start_litenpu_reg_backend_sync_caps", "__stop_litenpu_reg_backend_sync_caps",
+            "__start_litenpu_reg_platform_hooks", "__stop_litenpu_reg_platform_hooks",
+            "__start_litenpu_reg_platform_policies", "__stop_litenpu_reg_platform_policies",
+        ):
+            self.assertIn(name, syms, f"missing linker symbol {name}")
+        self.assertEqual(syms["_fdata"], syms["_fdata_rom"])
+        self.assertEqual(syms["_fdata"] % 64, 0)
+        self.assertEqual(syms["_edata"] % 64, 0)
+        self.assertGreater(syms["_edata"], syms["_fdata"])
+        # CPU stack lives at the top of the 2 MiB DDR firmware reservation and grows
+        # down, disjoint from both the minimum and high-DRAM DDR BO arena floors.
+        main_ram_base = 0x40000000
+        min_arena_floor = main_ram_base + 0x00200000
+        high_dram_arena_floor = main_ram_base + 0x01000000
+        self.assertEqual(syms["_fstack"], min_arena_floor)
+        self.assertLessEqual(syms["_ebss"], min_arena_floor)
+        self.assertGreaterEqual(syms["_fstack"] - syms["_ebss"], 0x00010000)
+        self.assertLessEqual(syms["_fstack"], min_arena_floor)
+        self.assertLessEqual(syms["_fstack"], high_dram_arena_floor)
+        for reg in (
+            "litenpu_reg_backends",
+            "litenpu_reg_backend_sync_caps",
+            "litenpu_reg_platform_hooks",
+            "litenpu_reg_platform_policies",
+        ):
+            self.assertLess(syms[f"__start_{reg}"], syms[f"__stop_{reg}"])
+
+        elf_bytes = elf_path.read_bytes()
+        e_phoff = struct.unpack_from("<I", elf_bytes, 0x1C)[0]
+        e_shoff = struct.unpack_from("<I", elf_bytes, 0x20)[0]
+        e_phentsize = struct.unpack_from("<H", elf_bytes, 0x2A)[0]
+        e_phnum = struct.unpack_from("<H", elf_bytes, 0x2C)[0]
+        e_shentsize = struct.unpack_from("<H", elf_bytes, 0x2E)[0]
+        e_shnum = struct.unpack_from("<H", elf_bytes, 0x30)[0]
+        e_shstrndx = struct.unpack_from("<H", elf_bytes, 0x32)[0]
+        sec_raw = []
+        for i in range(e_shnum):
+            off = e_shoff + i * e_shentsize
+            fields = struct.unpack_from("<IIIIIIIIII", elf_bytes, off)
+            sec_raw.append(fields)
+        str_off = sec_raw[e_shstrndx][4]
+        sections: dict[str, dict[str, int]] = {}
+        for fields in sec_raw:
+            name_off = fields[0]
+            end = elf_bytes.index(b"\0", str_off + name_off)
+            name = elf_bytes[str_off + name_off:end].decode("ascii", "replace")
+            sections[name] = {
+                "addr": fields[3], "offset": fields[4], "size": fields[5],
+                "align": fields[8],
+            }
+        self.assertIn("some_future_orphan_ro", sections)
+        data_sec = sections[".data"]
+        self.assertEqual(data_sec["addr"], syms["_fdata"])
+        self.assertEqual(data_sec["align"], 64)
+        self.assertEqual(data_sec["size"], syms["_edata"] - syms["_fdata"])
+        self.assertLess(sections["some_future_orphan_ro"]["addr"], data_sec["addr"])
+        loads = []
+        for i in range(e_phnum):
+            off = e_phoff + i * e_phentsize
+            p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, _, _ = (
+                struct.unpack_from("<IIIIIIII", elf_bytes, off)
+            )
+            if p_type == 1 and p_vaddr <= data_sec["addr"] < p_vaddr + p_memsz:
+                loads.append((p_offset, p_vaddr, p_paddr, p_filesz, p_memsz))
+        self.assertEqual(len(loads), 1, f"expected one LOAD covering .data, got {loads}")
+        p_offset, p_vaddr, p_paddr, p_filesz, _ = loads[0]
+        self.assertEqual(p_vaddr, p_paddr)
+        self.assertEqual(p_paddr + (data_sec["addr"] - p_vaddr), syms["_fdata_rom"])
+        self.assertEqual(p_offset + (data_sec["addr"] - p_vaddr), data_sec["offset"])
+
+        expected_data = struct.pack("<16I", *magic)
+        elf_data = elf_bytes[data_sec["offset"]:data_sec["offset"] + data_sec["size"]]
+        self.assertEqual(elf_data, expected_data)
+        bin_bytes = bin_path.read_bytes()
+        base = 0x40000000
+        data_bin_off = syms["_fdata_rom"] - base
+        self.assertEqual(bin_bytes[data_bin_off:data_bin_off + len(expected_data)], expected_data)
+
+        mem = bytearray(bin_bytes)
+        a0, a1, a2 = syms["_fdata"], syms["_edata"], syms["_fdata_rom"]
+        while a0 < a1:
+            src_off = a2 - base
+            dst_off = a0 - base
+            struct.pack_into("<I", mem, dst_off, struct.unpack_from("<I", mem, src_off)[0])
+            a0 += 4
+            a2 += 4
+        copied = bytes(mem[syms["_fdata"] - base:syms["_edata"] - base])
+        self.assertEqual(copied, expected_data)
+
+    def test_baremetal_linker_rejects_insufficient_ddr_stack_window(self) -> None:
+        """Link-time guard must reject firmware leaving <64 KiB of DDR stack headroom."""
+        env = _tool_env()
+        rv_gcc = shutil.which("riscv64-unknown-elf-gcc", path=env.get("PATH"))
+        self.assertIsNotNone(rv_gcc, "riscv64-unknown-elf-gcc is required (no silent skip)")
+
+        probe_dir = self._work_root / "linker_stack_guard_probe"
+        gen_dir = probe_dir / "generated"
+        gen_dir.mkdir(parents=True, exist_ok=True)
+        (gen_dir / "output_format.ld").write_text(
+            'OUTPUT_FORMAT("elf32-littleriscv")\n', encoding="utf-8"
+        )
+        (gen_dir / "regions.ld").write_text(
+            "MEMORY {\n"
+            "\trom : ORIGIN = 0x00000000, LENGTH = 0x00020000\n"
+            "\tsram : ORIGIN = 0x10000000, LENGTH = 0x00002000\n"
+            "\tmain_ram : ORIGIN = 0x40000000, LENGTH = 0x40000000\n"
+            "\tcsr : ORIGIN = 0xf0000000, LENGTH = 0x00010000\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        probe_c = probe_dir / "guard_bss.c"
+        probe_c.write_text(
+            "/* Ends above _fstack - 64 KiB while staying below the 2 MiB cap. */\n"
+            "volatile unsigned char stack_guard_bss[0x001F1000u];\n"
+            "void *stack_guard_touch(void) { return (void *)stack_guard_bss; }\n",
+            encoding="utf-8",
+        )
+        probe_s = probe_dir / "guard_start.S"
+        probe_s.write_text(
+            ".section .text\n"
+            ".global _start\n"
+            "_start:\n"
+            "  la t0, stack_guard_touch\n"
+            "  jalr ra, t0, 0\n"
+            "1:\n"
+            "  j 1b\n",
+            encoding="utf-8",
+        )
+        common = ["-march=rv32i2p0_m", "-mabi=ilp32", "-mno-relax"]
+        probe_o = probe_dir / "guard_bss.o"
+        start_o = probe_dir / "guard_start.o"
+        comp_c = subprocess.run(
+            [
+                rv_gcc, *common, "-O2", "-Wall", "-Wextra", "-Werror",
+                "-ffunction-sections", "-fdata-sections",
+                "-c", str(probe_c), "-o", str(probe_o),
+            ],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(comp_c.returncode, 0, f"guard_bss.c compile failed:\n{comp_c.stderr}")
+        comp_s = subprocess.run(
+            [rv_gcc, *common, "-c", str(probe_s), "-o", str(start_o)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(comp_s.returncode, 0, f"guard_start.S compile failed:\n{comp_s.stderr}")
+        elf_path = probe_dir / "guard_probe.elf"
+        linker_ld = _REPO_ROOT / "demo" / "baremetal" / "linker.ld"
+        link = subprocess.run(
+            [
+                rv_gcc, *common, "-nostdlib", "-nodefaultlibs", "-no-pie",
+                "-T", str(linker_ld), "-N", "-L", str(probe_dir),
+                "-Wl,--build-id=none", "-Wl,--gc-sections",
+                "-o", str(elf_path), str(start_o), str(probe_o),
+            ],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertNotEqual(link.returncode, 0, "linker accepted <64 KiB DDR stack headroom")
+        self.assertIn(
+            "DDR stack window", link.stderr + link.stdout,
+            f"unexpected linker failure:\n{link.stdout}\n{link.stderr}",
+        )
+
     def _write_pkg(self, directory: Path, name: str, data: bytes) -> Path:
         path = directory / f"{name}.pkg.bin"
         path.write_bytes(bytes(data))

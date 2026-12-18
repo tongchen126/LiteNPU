@@ -3582,6 +3582,7 @@ static int rt_workspace_binding_from_bo(
     out->reserved      = 0u;
     out->base_addr64   = 0ULL;
     out->window_offset = 0ULL;
+    out->reloc_bias    = 0;
     if (bo != NULL) {
         uint64_t base = bo->dev_addr;
         bool override_slot = (overrides != NULL &&
@@ -3600,10 +3601,15 @@ static int rt_workspace_binding_from_bo(
                 out->window_offset = bo->dev_addr - base;
             } else {
                 uint64_t off = overrides->slot_offsets[slot];
-                if (bo->dev_addr < off) {
+                /* Rebase width-32 TILE descriptor offsets instead of
+                 * subtracting from the BO address: `bo->dev_addr` may be an
+                 * encoded backend token whose handle/offset fields must stay
+                 * intact, and OP_SET_BASE bases must stay unshifted so the
+                 * rebase is applied exactly once (base + TILE offset). */
+                if (off > 0x7FFFFFFFFFFFFFFFULL) {
                     return LITENPU_ERR_BOUNDS;
                 }
-                base = bo->dev_addr - off;
+                out->reloc_bias = -(int64_t)off;
             }
         } else if (wss != NULL && wss->reserved1 != 0u &&
                    bo->is_subview != 0u && bo->parent != NULL) {

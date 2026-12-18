@@ -511,6 +511,11 @@ Notes:
 - `done` is asserted only after the write path has drained, so a following CPU read needs only cache
   maintenance (`sync_for_cpu`), not a separate fence.
 - `perf_cycles`/`perf_stall_cycles` are per-execution and reset at `start`/`soft_reset`.
+- In `CommandRing v2` mode they report the current/most recent ring activation's
+  `batch_cycles`/`batch_stall_cycles`: they restart from 0 on every `IDLE -> ACTIVE`
+  activation (and clear on `cmdq.ctrl.abort`/`soft_reset`), so software must accumulate
+  across activations. The Linux kernel driver samples around doorbell/reset writes and
+  wait/poll boundaries to maintain cumulative per-core totals across deferred batches.
 
 ### 5.5 `CommandRing v2` flow
 

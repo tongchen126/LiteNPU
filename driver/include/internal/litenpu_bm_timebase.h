@@ -5,9 +5,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Freestanding fixed-point cycles -> microseconds conversion helpers shared by
- * the bare-metal backend (RV32 `rdcycle` and generated-CSR `timer0`) and host
- * unit probes. All helpers are `static inline`, allocate no memory, keep no
- * mutable global state, and avoid 64-bit libgcc division/modulo on RV32IM.
+ * the bare-metal backend (generated-CSR `timer0` when present, else RV32/RV64
+ * `rdcycle`) and host unit probes. All helpers are `static inline`, allocate no
+ * memory, keep no mutable global state, and avoid 64-bit libgcc division/modulo
+ * on RV32IM.
  */
 
 #ifndef LITENPU_DRV_BM_TIMEBASE_H

@@ -458,6 +458,132 @@ static int p_run_case(const char *uri, const char *tag,
     return P_OK;
 }
 
+static uint32_t p_rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static int p_check_token_override_binding(const uint8_t *pkg, size_t pkg_len)
+{
+    p_ctx_t c;
+    litenpu_rt_model_t *rt;
+    litenpu_rt_workspace_cfg_t wcfg;
+    litenpu_rt_workspace_t *ws = NULL;
+    litenpu_rt_slot_overrides_t ov;
+    litenpu_io_info_t out_info;
+    lp_slot_binding_t sb;
+    litenpu_binding_table_t bt;
+    litenpu_bo_t ovbo;
+    uint8_t *base_t = NULL, *ov_t = NULL;
+    uint32_t tsize, tlen, i;
+    uint64_t token;
+    uint64_t off;
+    int rc;
+
+    P_CHECK(p_open_ctx(P_MOCK_SHARED, pkg, pkg_len, &c) == LITENPU_OK,
+            "open token override ctx");
+    rt = litenpu_model_get_rt_model(c.model);
+    P_CHECK(rt != NULL, "token override rt model");
+    rc = litenpu_rt_model_get_output_info(rt, 0u, &out_info);
+    P_CHECK(rc == LITENPU_OK && out_info.arena_offset != 0u,
+            "fixture needs nonzero output arena_offset");
+
+    litenpu_rt_workspace_cfg_init_default(&wcfg);
+    wcfg.allow_onchip_ddr_fallback = true;
+    rc = litenpu_rt_workspace_create(c.dev, rt, &wcfg, &ws);
+    P_CHECK(rc == LITENPU_OK && ws != NULL, "token override workspace");
+
+    /* Simulate a backend-encoded `(handle << 36) | subview_offset` BO token. */
+    token = (0x12ULL << 36) | 0x40ULL;
+    memset(&ovbo, 0, sizeof(ovbo));
+    ovbo.in_use     = 1u;
+    ovbo.generation = 1u;
+    ovbo.ref_count  = 1u;
+    ovbo.space_id   = (uint8_t)LITENPU_SPACE_OUTPUT;
+    ovbo.partition  = (uint8_t)LITENPU_BO_OUTPUT;
+    ovbo.dev_addr   = token;
+    ovbo.size_bytes = (uint64_t)out_info.byte_size;
+    ovbo.alloc_bytes = ovbo.size_bytes;
+
+    off = (uint64_t)out_info.arena_offset;
+    litenpu_rt_slot_overrides_init(&ov);
+    ov.slot_bos[5]     = &ovbo;
+    ov.slot_offsets[5] = off;
+    ov.no_pin_mask     = (1u << 5u);
+
+    memset(&sb, 0, sizeof(sb));
+    rc = litenpu_rt_workspace_get_slot_binding_ex(rt, ws, 5u, &ov, &sb);
+    P_CHECK(rc == LITENPU_OK, "token override slot binding rc");
+    P_CHECK(sb.valid == 1u &&
+            sb.space_id == (uint8_t)LITENPU_SPACE_OUTPUT &&
+            sb.base_addr64 == token &&
+            sb.window_offset == 0ULL &&
+            sb.reloc_bias == -(int64_t)off,
+            "token override preserves encoded base and applies signed bias");
+
+    memset(&bt, 0, sizeof(bt));
+    rc = litenpu_rt_workspace_build_binding_table_ex(rt, ws, &ov, &bt);
+    P_CHECK(rc == LITENPU_OK, "token override binding table rc");
+    P_CHECK((bt.valid_mask & (uint8_t)(1u << (uint32_t)LITENPU_SPACE_OUTPUT)) != 0u &&
+            bt.base_addrs[LITENPU_SPACE_OUTPUT] == token,
+            "token override binding table preserves encoded base");
+
+    tsize = rt->loaded.templates_bytes;
+    P_CHECK(tsize > 0u && rt->loaded.reloc_count > 0u,
+            "token override fixture templates/relocs");
+    base_t = (uint8_t *)malloc((size_t)tsize);
+    ov_t   = (uint8_t *)malloc((size_t)tsize);
+    P_CHECK(base_t != NULL && ov_t != NULL, "token override template buffers");
+    tlen = tsize;
+    rc = litenpu_rt_workspace_prepare_templates(rt, ws, base_t, &tlen);
+    P_CHECK(rc == LITENPU_OK && tlen == tsize, "token override baseline templates");
+    tlen = tsize;
+    rc = litenpu_rt_workspace_prepare_templates_ex(rt, ws, &ov, ov_t, &tlen);
+    P_CHECK(rc == LITENPU_OK && tlen == tsize, "token override templates");
+    {
+        uint32_t found = 0u;
+        for (i = 0u; i < rt->loaded.reloc_count; ++i) {
+            lp_reloc_t rel;
+            int rrc;
+            uint32_t base_val;
+            uint32_t ov_val;
+
+            memset(&rel, 0, sizeof(rel));
+            rrc = lp_load_read_reloc(&rt->loaded, i, &rel);
+            P_CHECK(rrc == LITENPU_OK, "token override read reloc");
+            if (rel.width != 32u || rel.bo_slot != 5u) {
+                continue;
+            }
+            P_CHECK(rel.kind == 1u && (uint64_t)rel.bo_byte_offset >= off,
+                    "token override output reloc shape");
+            base_val = p_rd32(base_t + rel.template_byte_offset);
+            ov_val   = p_rd32(ov_t + rel.template_byte_offset);
+            P_CHECK(base_val == (uint32_t)rel.bo_byte_offset,
+                    "token override baseline output offset");
+            P_CHECK(ov_val == (uint32_t)((uint64_t)rel.bo_byte_offset - off),
+                    "token override rebases descriptor offset by slot offset");
+            found += 1u;
+        }
+        P_CHECK(found > 0u, "token override found output relocs");
+    }
+
+    /* Rebased offset underflow must fail deterministically, not wrap. */
+    ov.slot_offsets[5] = off + 0x100ULL;
+    tlen = tsize;
+    rc = litenpu_rt_workspace_prepare_templates_ex(rt, ws, &ov, ov_t, &tlen);
+    P_CHECK(rc == LITENPU_ERR_BAD_PACKAGE,
+            "token override negative rebase rejected");
+
+    free(base_t);
+    free(ov_t);
+    litenpu_rt_workspace_destroy(ws);
+    p_close_ctx(&c);
+    return P_OK;
+}
+
 static int p_run_padded_fallback(const uint8_t *pkg, size_t pkg_len,
                                  const uint8_t *in_buf, size_t in_len,
                                  const uint8_t *exp_buf, size_t exp_len)
@@ -511,11 +637,11 @@ static int p_run_padded_fallback(const uint8_t *pkg, size_t pkg_len,
 
 int main(int argc, char **argv)
 {
-    uint8_t *dpkg, *din, *dexp, *ppkg, *pin, *pexp;
-    size_t dpn, din_n, dexp_n, ppn, pin_n, pexp_n;
+    uint8_t *dpkg, *din, *dexp, *ppkg, *pin, *pexp, *spkg;
+    size_t dpn, din_n, dexp_n, ppn, pin_n, pexp_n, spn;
     int rc;
 
-    if (argc != 7) {
+    if (argc != 8) {
         return 2;
     }
     dpkg = p_read_file(argv[1], &dpn);
@@ -524,8 +650,9 @@ int main(int argc, char **argv)
     ppkg = p_read_file(argv[4], &ppn);
     pin  = p_read_file(argv[5], &pin_n);
     pexp = p_read_file(argv[6], &pexp_n);
+    spkg = p_read_file(argv[7], &spn);
     if (dpkg == NULL || din == NULL || dexp == NULL ||
-        ppkg == NULL || pin == NULL || pexp == NULL) {
+        ppkg == NULL || pin == NULL || pexp == NULL || spkg == NULL) {
         return 3;
     }
     rc = p_run_case(P_MOCK_SHARED, "direct_shared",
@@ -534,8 +661,13 @@ int main(int argc, char **argv)
     rc = p_run_case(P_MOCK_LOCAL, "direct_device_local",
                     dpkg, dpn, din, din_n, dexp, dexp_n);
     P_CHECK(rc == P_OK, "device_local case");
+    rc = p_run_case(P_MOCK_SHARED, "opsb_direct_shared",
+                    spkg, spn, din, din_n, dexp, dexp_n);
+    P_CHECK(rc == P_OK, "op_set_base direct shared case");
     rc = p_run_padded_fallback(ppkg, ppn, pin, pin_n, pexp, pexp_n);
     P_CHECK(rc == P_OK, "padded fallback case");
+    rc = p_check_token_override_binding(dpkg, dpn);
+    P_CHECK(rc == P_OK, "token override binding case");
     printf("DIRECT_IO_ZERO_COPY_OK\n");
     free(dpkg);
     free(din);
@@ -543,14 +675,23 @@ int main(int argc, char **argv)
     free(ppkg);
     free(pin);
     free(pexp);
+    free(spkg);
     return 0;
 }
 """
 
 
-def _compile_fixture(root: Path, model, hw: HardwareConfig, in_arr, seed: int):
+def _compile_fixture(
+    root: Path,
+    model,
+    hw: HardwareConfig,
+    in_arr,
+    seed: int,
+    *,
+    binding_mode: str = "base_reg",
+):
     root.mkdir(parents=True, exist_ok=True)
-    comp = compile_onnx_to_package(model, hw_config=hw)
+    comp = compile_onnx_to_package(model, hw_config=hw, binding_mode=binding_mode)
     exp = np.asarray(
         GoldenTileEmulator(comp.pkg_bytes, hw_config=hw).run(in_arr)
     ).reshape(-1).astype(np.int8)
@@ -572,6 +713,11 @@ def _write_fixtures(root: Path):
     m = b.finalize("X", (1, 8, 16), y, (1, 8, 16))
     in_arr = rng.integers(-128, 127, size=128, dtype=np.int16).astype(np.int8)
     direct = _compile_fixture(root / "direct", m, cfg, in_arr, 1)
+    direct_sb = _compile_fixture(
+        root / "direct_sb", m, cfg, in_arr, 1, binding_mode="op_set_base"
+    )
+    if direct_sb[2].read_bytes() != direct[2].read_bytes():
+        raise AssertionError("op_set_base reference output diverged from base_reg fixture")
 
     rng2 = np.random.default_rng(20261217)
     b2 = OnnxQDQGraphBuilder("p6_direct_padded_out", act_dtype=DType.INT8)
@@ -580,7 +726,7 @@ def _write_fixtures(root: Path):
     m2 = b2.finalize("X", (1, 2, 16), y2, (1, 2, 10))
     in2 = rng2.integers(-128, 127, size=32, dtype=np.int16).astype(np.int8)
     padded = _compile_fixture(root / "padded", m2, cfg, in2, 2)
-    return direct, padded
+    return direct, direct_sb, padded
 
 
 class TestRuntimeDirectIoZeroCopy(unittest.TestCase):
@@ -588,7 +734,7 @@ class TestRuntimeDirectIoZeroCopy(unittest.TestCase):
     def setUpClass(cls) -> None:
         WORK_ROOT.mkdir(parents=True, exist_ok=True)
         (WORK_ROOT / "probe").mkdir(parents=True, exist_ok=True)
-        cls.direct, cls.padded = _write_fixtures(FIXTURE_ROOT)
+        cls.direct, cls.direct_sb, cls.padded = _write_fixtures(FIXTURE_ROOT)
         cls.probe = _compile_probe(WORK_ROOT / "probe", _PROBE_C)
 
     def _run_probe(self):
@@ -601,6 +747,7 @@ class TestRuntimeDirectIoZeroCopy(unittest.TestCase):
                 str(self.padded[0]),
                 str(self.padded[1]),
                 str(self.padded[2]),
+                str(self.direct_sb[0]),
             ],
             capture_output=True,
             text=True,
@@ -632,8 +779,10 @@ class TestRuntimeDirectIoZeroCopy(unittest.TestCase):
     def test_01_direct_io_zero_copy_metrics_and_fallbacks(self) -> None:
         proc = self._run_probe()
         metrics = self._metrics(proc.stdout)
-        # Direct-IO 0-copy path: both shared DRAM and device-local memory.
-        for tag in ("direct_shared", "direct_device_local"):
+        # Direct-IO 0-copy path: both shared DRAM and device-local memory,
+        # including width-64 OP_SET_BASE + width-32 TILE plans with a non-zero
+        # output arena offset (rebased exactly once).
+        for tag in ("direct_shared", "direct_device_local", "opsb_direct_shared"):
             m = metrics[tag]
             self.assertEqual(m["in_passes"], 0, msg=(tag, m))
             self.assertEqual(m["in_bytes"], 0, msg=(tag, m))

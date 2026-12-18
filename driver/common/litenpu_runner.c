@@ -504,8 +504,9 @@ static uint64_t runner_sig_mix(uint64_t h, uint64_t v)
 
 /*
  * Hash the current per-slot bindings that can affect relocated template bytes:
- *   - `valid` / `space_id` / `window_offset` always (ONCHIP uses raw offsets and
- *     mixed shared-root fallback windows);
+ *   - `valid` / `space_id` / `window_offset` / `reloc_bias` always (ONCHIP
+ *     uses raw offsets, mixed shared-root fallback uses window offsets, and
+ *     direct-IO overrides rebase width-32 TILE offsets via `reloc_bias`);
  *   - `base_addr64` only when the plan contains width-64 OP_SET_BASE relocs.
  * Width-32 (default v6) templates are address-free: base addresses are passed
  * via the per-submit scheduler binding table, so changing a direct-BO subview
@@ -543,6 +544,7 @@ static int runner_template_sig_bindings(
         h = runner_sig_mix(h, (uint64_t)b.valid);
         h = runner_sig_mix(h, (uint64_t)b.space_id);
         h = runner_sig_mix(h, b.window_offset);
+        h = runner_sig_mix(h, (uint64_t)b.reloc_bias);
         if (r->has_width64_reloc != 0u) {
             h = runner_sig_mix(h, b.base_addr64);
         }
@@ -4418,7 +4420,10 @@ static bool runner_overrides_template_compatible(
             }
             override_win = ov_bo->dev_addr - ov_bo->parent->dev_addr;
         } else {
-            if (ov_bo->dev_addr < overrides->slot_offsets[i]) {
+            /* A non-zero logical slot offset rebases the slot's relocated
+             * width-32 TILE offsets, so the direct override needs its own
+             * stream template instead of the statically baked copy. */
+            if (overrides->slot_offsets[i] != 0ULL) {
                 return false;
             }
             override_win = 0ULL;

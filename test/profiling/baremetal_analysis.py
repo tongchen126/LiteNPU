@@ -586,10 +586,10 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     bm_c = _read_text(root / "driver/backends/backend_baremetal.c")
     bm_decl = _read_text(root / "driver/include/internal/litenpu_baremetal.h")
     timer_source_priority = []
-    if "rdcycle" in bm_c:
-        timer_source_priority.append("rdcycle")
     if "timer0_value_read" in bm_c:
         timer_source_priority.append("timer0")
+    if "rdcycle" in bm_c:
+        timer_source_priority.append("rdcycle")
     if "sw_tick" in bm_c:
         timer_source_priority.append("sw_tick")
     bm_markers = {

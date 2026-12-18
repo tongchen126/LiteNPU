@@ -9,7 +9,7 @@
  *   - Auto-discovers 1..8 LiteNPUCore CSR banks from <generated/csr.h>.
  *   - Translates CPU physical addresses via 64-bit dma_phys_offset.
  *   - Zero-malloc 64B-aligned coalescing block allocator over static DDR/BSS arena.
- *   - Range-aware dual-cache maintenance (CPU D-Cache + optional L2) & RISC-V rdcycle timer.
+ *   - Range-aware dual-cache maintenance (CPU D-Cache + optional L2) & timer0/rdcycle timebase.
  */
 
 #if defined(__has_include)
@@ -639,7 +639,8 @@ static int bm_mem_sync64(
     return LITENPU_OK;
 }
 
-#if defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen >= 64)
+#if !(defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE)) && \
+    defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen >= 64)
 static uint64_t bm_now_us_rv64(uint64_t cyc, uint32_t hz)
 {
     uint32_t rem = 0u;
@@ -649,8 +650,8 @@ static uint64_t bm_now_us_rv64(uint64_t cyc, uint32_t hz)
 }
 #endif
 
-#if (defined(__riscv) || (defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE))) && \
-    !(defined(__riscv_xlen) && (__riscv_xlen >= 64))
+#if (defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE)) || \
+    (defined(__riscv) && !(defined(__riscv_xlen) && (__riscv_xlen >= 64)))
 static uint64_t bm_now_us_acc(litenpu_bm_ctx_t *ctx, uint32_t cur32, uint32_t hz)
 {
     if (ctx == NULL) {
@@ -664,19 +665,19 @@ static uint64_t bm_now_us(void *bctx)
 {
     litenpu_bm_ctx_t *ctx = (litenpu_bm_ctx_t *)bctx;
     uint32_t hz = (ctx != NULL && ctx->clock_hz != 0u) ? ctx->clock_hz : (uint32_t)CONFIG_CLOCK_FREQUENCY;
-#if defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen >= 64)
-    uint64_t cyc;
-    __asm__ __volatile__("rdcycle %0" : "=r"(cyc));
-    return bm_now_us_rv64(cyc, hz);
-#elif defined(__riscv)
-    uint32_t lo;
-    /* Standard RV32 VexRiscv provides `rdcycle` (0xC00) without `rdcycleh` (0xC80). */
-    __asm__ __volatile__("rdcycle %0" : "=r"(lo));
-    return bm_now_us_acc(ctx, lo, hz);
-#elif defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE)
+#if defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE)
     uint32_t cur32;
+    int need_cfg;
 
-    if (ctx == NULL || ctx->timebase.timer0_ready == 0u) {
+    /* Prefer the LiteX sys_clk Timer0 MMIO CSR whenever generated hardware provides it: it is
+     * clocked by CONFIG_CLOCK_FREQUENCY, whereas RV32 VexRiscv may omit/tie off or synthesize
+     * away the `mcycle` counter behind `rdcycle` (which then never advances). */
+    if (ctx != NULL) {
+        need_cfg = (ctx->timebase.timer0_ready == 0u);
+    } else {
+        need_cfg = (timer0_en_read() == 0u || timer0_reload_read() != 0xFFFFFFFFu);
+    }
+    if (need_cfg != 0) {
         timer0_en_write(0u);
         timer0_reload_write(0xFFFFFFFFu);
         timer0_load_write(0xFFFFFFFFu);
@@ -689,6 +690,16 @@ static uint64_t bm_now_us(void *bctx)
     timer0_update_value_write(1u);
     cur32 = 0xFFFFFFFFu - timer0_value_read();
     return bm_now_us_acc(ctx, cur32, hz);
+#elif defined(__riscv) && defined(__riscv_xlen) && (__riscv_xlen >= 64)
+    uint64_t cyc;
+    __asm__ __volatile__("rdcycle %0" : "=r"(cyc));
+    return bm_now_us_rv64(cyc, hz);
+#elif defined(__riscv)
+    uint32_t lo;
+    /* Fallback for RISC-V SoCs without a generated Timer0 CSR: standard RV32 VexRiscv
+     * provides `rdcycle` (0xC00) without `rdcycleh` (0xC80). */
+    __asm__ __volatile__("rdcycle %0" : "=r"(lo));
+    return bm_now_us_acc(ctx, lo, hz);
 #else
     (void)hz;
     if (ctx != NULL) {

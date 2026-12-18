@@ -1268,7 +1268,16 @@ static uint32_t npu_dev_pack_bindings(
     }
 
     pthread_mutex_lock(&ctx->lock);
-    for (sp = 1u; sp < LITENPU_NUM_BINDABLE_SPACES; ++sp) {
+    /*
+     * Only `BASE_REG` spaces `1..6` use kernel BO bindings. `SPACE_ONCHIP`
+     * (space `7`) is a per-core raw BRAM offset managed entirely in userspace
+     * runtime state: it has no `base_addrs[7]` slot and no kernel BO handle,
+     * and the kernel validates descriptor offsets against the core's on-chip
+     * capacity in graph creation. Iterate over the base-register space count
+     * (never `LITENPU_NUM_BINDABLE_SPACES`, which would read past
+     * `base_addrs[6]`).
+     */
+    for (sp = 1u; sp < LITENPU_NUM_BASE_REG_SPACES; ++sp) {
         uint64_t token;
         uint32_t handle;
         uint64_t off;

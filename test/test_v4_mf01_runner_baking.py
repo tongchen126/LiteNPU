@@ -1629,7 +1629,7 @@ class TestV4Mf01RunnerBaking(unittest.TestCase):
             self.assertIn(token, note)
         self.assertEqual(
             audit["baremetal_backend_static"].get("timer_source"),
-            "rdcycle > timer0 > sw_tick",
+            "timer0 > rdcycle > sw_tick",
         )
         baked_paths = shared.get("descriptor_buf_baked_paths")
         self.assertIsInstance(baked_paths, dict)

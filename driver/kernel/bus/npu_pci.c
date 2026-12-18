@@ -1350,8 +1350,14 @@ static int npu_pci_reset_hw(struct npu_dev *nd, struct npu_pci_priv *priv)
 		u32 poll;
 
 		npu_pci_reg_write32(nd, c, LITENPU_REG_IRQ_ENABLE, 0u);
-		npu_pci_reg_write32(nd, c, LITENPU_REG_CMDQ_CTRL, LITENPU_CMDQ_CTRL_ABORT);
-		npu_pci_reg_write32(nd, c, LITENPU_REG_CTRL, LITENPU_CTRL_SOFT_RESET);
+		if (!npu_core_cycles_guarded_reg_write(
+			    nd, c, LITENPU_REG_CMDQ_CTRL, LITENPU_CMDQ_CTRL_ABORT))
+			npu_pci_reg_write32(nd, c, LITENPU_REG_CMDQ_CTRL,
+					    LITENPU_CMDQ_CTRL_ABORT);
+		if (!npu_core_cycles_guarded_reg_write(
+			    nd, c, LITENPU_REG_CTRL, LITENPU_CTRL_SOFT_RESET))
+			npu_pci_reg_write32(nd, c, LITENPU_REG_CTRL,
+					    LITENPU_CTRL_SOFT_RESET);
 
 		for (poll = 0u; poll < 1000u; ++poll) {
 			u32 st  = npu_pci_reg_read32(nd, c, LITENPU_REG_STATUS);

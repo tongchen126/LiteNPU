@@ -1505,6 +1505,36 @@ static int lp_ld_reloc32_space(const uint8_t *desc, uint32_t intra, uint32_t *sp
     return LITENPU_OK;
 }
 
+static bool lp_ld_add_reloc_bias(
+    uint64_t  base,
+    uint64_t  offset,
+    int64_t   bias,
+    uint64_t *value_out)
+{
+    uint64_t sum;
+    uint64_t mag;
+
+    if (base > UINT64_MAX - offset) {
+        return false;
+    }
+    sum = base + offset;
+    if (bias < 0) {
+        /* Compute |bias| without negating INT64_MIN (C99 UB). */
+        mag = (uint64_t)(-(bias + 1)) + 1ULL;
+        if (sum < mag) {
+            return false;
+        }
+        *value_out = sum - mag;
+        return true;
+    }
+    mag = (uint64_t)bias;
+    if (sum > UINT64_MAX - mag) {
+        return false;
+    }
+    *value_out = sum + mag;
+    return true;
+}
+
 static int lp_ld_apply_value(
     const lp_slot_binding_t *bindings,
     uint32_t                 binding_count,
@@ -1553,14 +1583,20 @@ static int lp_ld_apply_value(
             return LITENPU_ERR_BAD_PACKAGE;
         }
         if (rel->kind == (uint8_t)LP_RELOC_KIND_ABS_BASE) {
-            value = b->window_offset;
-        } else if (rel->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
-            if (b->window_offset > UINT64_MAX - (uint64_t)rel->bo_byte_offset) {
+            if (!lp_ld_add_reloc_bias(b->window_offset, 0ULL,
+                                      b->reloc_bias, &value)) {
                 *lhs_out = 0xFFFFFFFFu;
                 *rhs_out = 0xFFFFFFFFu;
                 return LITENPU_ERR_BAD_PACKAGE;
             }
-            value = b->window_offset + (uint64_t)rel->bo_byte_offset;
+        } else if (rel->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
+            if (!lp_ld_add_reloc_bias(b->window_offset,
+                                      (uint64_t)rel->bo_byte_offset,
+                                      b->reloc_bias, &value)) {
+                *lhs_out = 0xFFFFFFFFu;
+                *rhs_out = 0xFFFFFFFFu;
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
         } else {
             *lhs_out = LP_RELOC_KIND_ABS_BASE;
             *rhs_out = rel->kind;
@@ -1596,6 +1632,12 @@ static int lp_ld_apply_value(
             *rhs_out = b->space_id;
             return LITENPU_ERR_BAD_PACKAGE;
         }
+        /*
+         * OP_SET_BASE establishes the space base; direct-override rebasing is
+         * applied once to width-32 TILE offsets (hardware/mock computes
+         * `base + tile_offset`). Keep the preserved base (plus any structural
+         * BASE_PLUS_OFFSET window delta) free of `reloc_bias`.
+         */
         if (rel->kind == (uint8_t)LP_RELOC_KIND_ABS_BASE) {
             value = b->base_addr64;
         } else if (rel->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
