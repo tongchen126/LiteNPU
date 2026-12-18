@@ -732,6 +732,12 @@ static inline void litenpu_drv_spin_unlock(uint32_t *sp)
 
 /* Freestanding Memory & ASCII Helpers (Zero `<string.h>` Dependency) --------------------------- */
 
+#if defined(__GNUC__) || defined(__clang__)
+typedef uintptr_t litenpu_drv_word_alias_t __attribute__((__may_alias__));
+#else
+typedef uintptr_t litenpu_drv_word_alias_t;
+#endif
+
 static inline void litenpu_drv_memzero(void *dst, size_t n)
 {
     uint8_t  *d = (uint8_t *)dst;
@@ -747,7 +753,7 @@ static inline void litenpu_drv_memzero(void *dst, size_t n)
         ++i;
     }
     while (i <= n && (n - i) >= w) {
-        *(uintptr_t *)(void *)(d + i) = (uintptr_t)0u;
+        *(litenpu_drv_word_alias_t *)(void *)(d + i) = (litenpu_drv_word_alias_t)0u;
         i += w;
     }
     while (i < n) {
@@ -777,7 +783,7 @@ static inline void litenpu_drv_memset(void *dst, uint8_t value, size_t n)
         ++i;
     }
     while (i <= n && (n - i) >= w) {
-        *(uintptr_t *)(void *)(d + i) = word;
+        *(litenpu_drv_word_alias_t *)(void *)(d + i) = (litenpu_drv_word_alias_t)word;
         i += w;
     }
     while (i < n) {
@@ -802,8 +808,9 @@ static inline void litenpu_drv_memcpy_fwd(
             ++i;
         }
         while (i <= n && (n - i) >= w) {
-            uintptr_t v = *(const uintptr_t *)(const void *)(s + i);
-            *(uintptr_t *)(void *)(d + i) = v;
+            litenpu_drv_word_alias_t v =
+                *(const litenpu_drv_word_alias_t *)(const void *)(s + i);
+            *(litenpu_drv_word_alias_t *)(void *)(d + i) = v;
             i += w;
         }
     }
@@ -829,10 +836,10 @@ static inline void litenpu_drv_memcpy_bwd(
             d[i] = s[i];
         }
         while (i >= w && i <= n) {
-            uintptr_t v;
+            litenpu_drv_word_alias_t v;
             i -= w;
-            v = *(const uintptr_t *)(const void *)(s + i);
-            *(uintptr_t *)(void *)(d + i) = v;
+            v = *(const litenpu_drv_word_alias_t *)(const void *)(s + i);
+            *(litenpu_drv_word_alias_t *)(void *)(d + i) = v;
         }
     }
     while (i > 0u) {

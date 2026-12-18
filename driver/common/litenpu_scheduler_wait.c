@@ -587,8 +587,19 @@ int litenpu_wait(litenpu_device_t *dev, litenpu_fence_t fence, uint32_t timeout_
     start_us   = dev->ops->now_us(dev->bctx);
     prev_us    = start_us;
     timeout_us = (uint64_t)eff_timeout_ms * 1000ULL;
-    /* Progress is compared against the core's last-seen RPTR/PERF watchdog
-     * baseline (refreshed on poll progress and on each timeout check). */
+    /* Re-baseline the watchdog against current RPTR/PERF at wait entry so an
+     * intervening PERF observation (e.g. device stats) cannot be misread as
+     * progress during a later stalled timeout check. */
+    {
+        litenpu_core_state_t *core = &dev->cores[fence.core_id];
+        if (core->active_jobs > 0u && dev->ops->reg_read32 != NULL) {
+            uint32_t entry_rptr = core->hw_rptr;
+            uint32_t entry_perf = dev->ops->reg_read32(
+                dev->bctx, fence.core_id, LITENPU_REG_PERF_CYCLES
+            );
+            (void)sched_note_progress_locked(core, entry_rptr, entry_perf, start_us);
+        }
+    }
 
     for (;;) {
         uint64_t cur_us = dev->ops->now_us(dev->bctx);
@@ -931,6 +942,19 @@ int litenpu_wait_idle(litenpu_device_t *dev, uint32_t core_id, uint32_t timeout_
     start_us   = dev->ops->now_us(dev->bctx);
     prev_us    = start_us;
     timeout_us = (uint64_t)eff_timeout_ms * 1000ULL;
+    {
+        uint32_t init_c;
+        for (init_c = c_begin; init_c < c_end; ++init_c) {
+            litenpu_core_state_t *core = &dev->cores[init_c];
+            if (core->active_jobs > 0u && dev->ops->reg_read32 != NULL) {
+                uint32_t entry_rptr = core->hw_rptr;
+                uint32_t entry_perf = dev->ops->reg_read32(
+                    dev->bctx, init_c, LITENPU_REG_PERF_CYCLES
+                );
+                (void)sched_note_progress_locked(core, entry_rptr, entry_perf, start_us);
+            }
+        }
+    }
 
     for (;;) {
         uint32_t busy_mask = 0u;
@@ -1129,18 +1153,29 @@ int litenpu_get_device_stats(litenpu_device_t *dev, litenpu_device_stats_t *stat
     stats_out->failed_jobs     = dev->total_failed_jobs;
 
     for (c = 0u; c < dev->num_cores; ++c) {
-        const litenpu_core_state_t *core = &dev->cores[c];
+        litenpu_core_state_t *core = &dev->cores[c];
         stats_out->active_jobs          += core->active_jobs;
         if (core->stats.peak_in_flight_descs > stats_out->peak_qdepth) {
             stats_out->peak_qdepth = core->stats.peak_in_flight_descs;
         }
         if (dev->ops != NULL && dev->ops->reg_read32 != NULL) {
-            stats_out->total_hw_cycles    += (uint64_t)dev->ops->reg_read32(
+            uint32_t perf_cyc = dev->ops->reg_read32(
                 dev->bctx, c, LITENPU_REG_PERF_CYCLES
             );
+            stats_out->total_hw_cycles    += (uint64_t)perf_cyc;
             stats_out->total_stall_cycles += (uint64_t)dev->ops->reg_read32(
                 dev->bctx, c, LITENPU_REG_PERF_STALL_CYCLES
             );
+            if (core->active_jobs > 0u &&
+                (perf_cyc != core->wd_last_perf_cyc ||
+                 core->hw_rptr != core->wd_last_rptr)) {
+                uint64_t now_us = (dev->ops->now_us != NULL)
+                    ? dev->ops->now_us(dev->bctx)
+                    : 0ULL;
+                (void)sched_note_progress_locked(core, core->hw_rptr, perf_cyc, now_us);
+            } else if (perf_cyc != core->wd_last_perf_cyc) {
+                core->wd_last_perf_cyc = perf_cyc;
+            }
         }
         stats_out->per_core_completed[c] = core->stats.completed_jobs;
     }
