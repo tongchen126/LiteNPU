@@ -82,6 +82,9 @@ class LiteNPUSoC(SoCCore):
   (e.g. 256-bit) LiteDRAM controller with target-local `LiteDRAMNativePortUpConverter`s (see
   `rk_xcku5p_litenpu_riscv_linux.py`); `VexRiscvSMP.wishbone_memory = True` (`--with-wishbone-memory`)
   remains an explicit Wishbone-memory fallback. Export `soc.json` (`--csr-json`) for Device Tree.
+  This native CPU path is specific to the Linux VexRiscvSMP target; bare-metal and PCIe targets keep
+  their VexRiscv Wishbone CPU memory, matching their XC7K70T counterparts (LiteNPU DMA stays on
+  dedicated LiteDRAM NativePorts on all targets).
 - IRQs: bare-metal uses `with_irq=True` / `--with-litenpu-irq`; Linux wires the core IRQ to PLIC;
   PCIe wraps `core.irq` with `MSIPulseRearmAdapter` and passes `msis={...}` to `add_pcie()`.
 
@@ -90,6 +93,11 @@ class LiteNPUSoC(SoCCore):
   — see `_add_ddr4()` in `rk_xcku5p_litenpu_baremetal.py` and the DDR2/PHY wiring in
   `xc7k70t_litenpu_baremetal.py`. Never put tensor DMA on 32-bit Wishbone in production
   (`~40–80 MiB/s`).
+- Tune the LiteDRAM controller consistently across board targets via `controller_settings=ControllerSettings(...)`
+  (`litedram.core.controller`). RK-XCKU5P's shared `_add_ddr4()` uses the XC7K70T tuning:
+  `cmd_buffer_depth=16`, `cmd_buffer_buffered=False`, `read_time=128`, `write_time=64`,
+  `refresh_postponing=4`, `with_auto_precharge=True`; keep `with_bandwidth=False` by default and
+  `l2_size=0`.
 - Pass the memory facts to `add_litenpu()`:
   `vram_bytes=<size>`, `mem_is_device_local=<bool>`, `phys_addr_width=<bits>`,
   `dma_phys_offset=<cpu_phys_addr - dma_addr, if they differ>`.
@@ -270,7 +278,8 @@ For host-led bring-up after a bitstream exists, `deploy/build_hw.py` → `deploy
   target defaults to the pre-generated 128-bit native-memory `Ldw128` cluster and adapts its I$/D$
   ports to the 256-bit DDR4 controller with target-local LiteDRAM-native up-converters;
   `--with-wishbone-memory` remains the prebuilt `_Ood_Wm` fallback while LiteNPU keeps its wider
-  dedicated DMA ports.
+  dedicated DMA ports. Bare-metal and PCIe VexRiscv targets keep their Wishbone CPU memory, matching
+  their XC7K70T counterparts.
 - **Asynchronous `cd_npu`**: forgetting the reset synchronizer, `BUFGCE`/clock constraints or the
   `LiteDRAMNativePortCDC` (or the `clock_domain` argument) leads to CDC failures at synthesis or
   silent data corruption.
