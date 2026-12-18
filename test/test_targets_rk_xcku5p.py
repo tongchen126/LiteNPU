@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -66,20 +68,38 @@ def _parse_csr(path: Path) -> tuple[dict[str, str], dict[str, int], dict[str, tu
 
 @unittest.skipUnless(_has_rk_platform(), "litex_boards.platforms.aliexpress_rk_xcku5p not installed.")
 class TestRKXCKU5PTargets(unittest.TestCase):
-    def _elaborate(self, case: str, target: Path, *extra: str) -> Path:
+    def _elaborate(self, case: str, target: Path, *extra: str, trap_sbt: bool = False) -> Path:
         out = get_build_dir("test_targets_rk_xcku5p", case)
         if out.exists():
             shutil.rmtree(out)
         out.mkdir(parents=True)
+        env = get_tool_env()
+        trap_log = out / "sbt_trap.log"
+        if trap_sbt:
+            trap_dir = out / "sbt_trap_bin"
+            trap_dir.mkdir()
+            trap = trap_dir / "sbt"
+            trap.write_text(
+                "#!/bin/sh\n"
+                'if [ -n "$SBT_TRAP_LOG" ]; then echo "SBT_INVOKED: $*" >> "$SBT_TRAP_LOG"; fi\n'
+                "exit 97\n",
+                encoding="utf-8",
+            )
+            trap.chmod(0o755)
+            env["PATH"] = f"{trap_dir}{os.pathsep}{env.get('PATH', '')}"
+            env["SBT_TRAP_LOG"] = str(trap_log)
         cmd  = [sys.executable, str(target), "--build", "--no-compile", "--output-dir", str(out), *extra]
         proc = subprocess.run(
-            cmd, cwd=_REPO_ROOT, env=get_tool_env(), capture_output=True, text=True,
+            cmd, cwd=_REPO_ROOT, env=env, capture_output=True, text=True,
             timeout=900, check=False,
         )
         self.assertEqual(
             proc.returncode, 0,
             f"{cmd} failed:\n{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}",
         )
+        if trap_sbt and trap_log.is_file() and trap_log.read_text(encoding="utf-8").strip() != "":
+            log = trap_log.read_text(encoding="utf-8")
+            self.fail(f"Target invoked `sbt` (expected pre-generated netlist):\n{log}")
         self.assertTrue((out / "csr.csv").is_file(), f"csr.csv missing in {out}")
         return out
 
@@ -134,15 +154,59 @@ class TestRKXCKU5PTargets(unittest.TestCase):
         for name in ("litenpu", "litenpu1", "spisdcard", "spiflash", "dna", "buttons"):
             self.assertIn(name, bases, f"CSR bank `{name}` missing")
 
-    def test_03_riscv_linux(self) -> None:
-        out = self._elaborate("linux", _LINUX, "--with-sdcard")
-        consts, bases, _ = _parse_csr(out / "csr.csv")
+    def test_03_riscv_linux_native_cpu_memory(self) -> None:
+        out = self._elaborate("linux", _LINUX, "--with-sdcard", trap_sbt=True)
+        consts, bases, regions = _parse_csr(out / "csr.csv")
         self.assertIn("config_cpu_type_vexriscv_smp", consts)
+        self.assertIn("config_cpu_variant_linux", consts)
         self.assertEqual(consts["litenpu_dma_bus_width"], "256")
-        self.assertTrue((out / "soc.json").is_file())
+        self.assertEqual(
+            (consts["litenpu_tile_m"], consts["litenpu_tile_n"], consts["litenpu_tile_k"]),
+            ("16", "32", "32"),
+        )
+        self.assertEqual(consts["litenpu_feature_mask"], "3")
+        self.assertEqual(consts["litenpu_num_cores"], "1")
+        self.assertEqual(consts["litenpu_mem_is_device_local"], "0")
+        self.assertEqual(consts["litenpu_dma_phys_offset_lo"], str(0x40000000))
+        self.assertEqual(consts["litenpu_dma_phys_offset_hi"], "0")
+        self.assertEqual(consts["litenpu_interrupt"], "3")
+        self.assertEqual(regions["main_ram"], (0x40000000, 0x40000000))
         self.assertIn("sdcard", bases)
+        self.assertIn("litenpu", bases)
+        self.assertTrue((out / "soc.json").is_file())
+        soc = json.loads((out / "soc.json").read_text(encoding="utf-8"))
+        self.assertEqual(soc["memories"]["main_ram"]["base"], 0x40000000)
+        self.assertEqual(soc["memories"]["main_ram"]["size"], 0x40000000)
+
+        # Default CPU memory path must be the pre-generated zero-`sbt` native 128-bit cluster,
+        # adapted to the 256-bit DDR4 controller, not the Wishbone-memory fallback.
+        tcl = (out / "gateware" / "aliexpress_rk_xcku5p.tcl").read_text(encoding="utf-8")
+        self.assertIn("_Ldw128_Ood.v", tcl)
+        self.assertNotIn("_Ood_Wm.v", tcl)
+        self.assertNotIn("Ldw256", tcl)
+        gw = (out / "gateware" / "aliexpress_rk_xcku5p.v").read_text(encoding="utf-8")
+        self.assertIn("VexRiscvLitexSmpCluster_Cc1_Iw32Is4096Iy1_Dw32Ds4096Dy1_ITs4DTs4_Ldw128_Ood", gw)
+        self.assertNotIn("_Ood_Wm", gw)
+        self.assertIn("rk_ibus_upconverter (LiteDRAMNativePortUpConverter)", gw)
+        self.assertIn("rk_dbus_upconverter (LiteDRAMNativePortUpConverter)", gw)
+        self.assertRegex(gw, r"\.iBridge_dram_cmd_payload_addr\s*\([A-Za-z0-9_]+_cpu_ibus_cmd_payload_addr\)")
+        self.assertRegex(gw, r"\.dBridge_dram_cmd_payload_addr\s*\([A-Za-z0-9_]+_cpu_dbus_cmd_payload_addr\)")
+        self.assertRegex(gw, r"assign [A-Za-z0-9_]+_litedramnativeport0_cmd_valid = [A-Za-z0-9_]+_ibus_cmd_valid;")
+        self.assertRegex(gw, r"assign [A-Za-z0-9_]+_litedramnativeport1_cmd_valid = [A-Za-z0-9_]+_dbus_cmd_valid;")
+        self.assertNotIn("No Direct Memory Bus", gw)
+
+    def test_03b_riscv_linux_wishbone_fallback(self) -> None:
+        out = self._elaborate("linux_wishbone", _LINUX, "--with-wishbone-memory", trap_sbt=True)
+        consts, _, regions = _parse_csr(out / "csr.csv")
+        self.assertIn("config_cpu_variant_linux", consts)
+        self.assertEqual(consts["litenpu_dma_bus_width"], "256")
+        self.assertEqual(regions["main_ram"], (0x40000000, 0x40000000))
         tcl = (out / "gateware" / "aliexpress_rk_xcku5p.tcl").read_text(encoding="utf-8")
         self.assertIn("_Ood_Wm.v", tcl)
+        self.assertNotIn("_Ldw128_Ood.v", tcl)
+        gw = (out / "gateware" / "aliexpress_rk_xcku5p.v").read_text(encoding="utf-8")
+        self.assertIn("_Ood_Wm", gw)
+        self.assertNotIn("rk_ibus_upconverter", gw)
 
     def test_04_pcie_default(self) -> None:
         out = self._elaborate("pcie_default", _PCIE, "--driver")

@@ -77,9 +77,11 @@ class LiteNPUSoC(SoCCore):
         kwargs.setdefault("l2_size",       0)          # NativePort bypasses L2; see §3
         SoCCore.__init__(self, platform, sys_clk_freq, **kwargs)
 ```
-- Linux: `cpu_type="vexriscv_smp"`, `cpu_variant="linux"`, pick a pre-generated variant (no `sbt`),
-  and set `VexRiscvSMP.wishbone_memory = True` if the main memory NativePort width is non-default
-  (see `rk_xcku5p_litenpu_riscv_linux.py`). Export `soc.json` (`--csr-json`) for Device Tree.
+- Linux: `cpu_type="vexriscv_smp"`, `cpu_variant="linux"`, pick a pre-generated variant (no `sbt`).
+  Prefer the 128-bit native-memory `Ldw128` cluster and adapt its I$/D$ native ports to a wider
+  (e.g. 256-bit) LiteDRAM controller with target-local `LiteDRAMNativePortUpConverter`s (see
+  `rk_xcku5p_litenpu_riscv_linux.py`); `VexRiscvSMP.wishbone_memory = True` (`--with-wishbone-memory`)
+  remains an explicit Wishbone-memory fallback. Export `soc.json` (`--csr-json`) for Device Tree.
 - IRQs: bare-metal uses `with_irq=True` / `--with-litenpu-irq`; Linux wires the core IRQ to PLIC;
   PCIe wraps `core.irq` with `MSIPulseRearmAdapter` and passes `msis={...}` to `add_pcie()`.
 
@@ -263,9 +265,12 @@ For host-led bring-up after a bitstream exists, `deploy/build_hw.py` → `deploy
   `csr_data_width=32` in `kwargs.setdefault`.
 - **Forgetting `--output-dir build/...`** or letting generated files land next to the target:
   pollutes `targets/` and breaks the workspace hygiene rule.
-- **Linux main-memory on a wide NativePort**: `VexRiscvSMP` may need a non-prebuilt `Ldw256`
-  variant; route CPU memory over Wishbone (`wishbone_memory=True`) as the RK-XCKU5P Linux target
-  does, while LiteNPU keeps its wider dedicated DMA ports.
+- **Linux main-memory on a wide NativePort**: `VexRiscvSMP` pre-generated netlists only cover up to
+  `Ldw128` (there is no pre-generated `Ldw256`; selecting it requires `sbt`). The RK-XCKU5P Linux
+  target defaults to the pre-generated 128-bit native-memory `Ldw128` cluster and adapts its I$/D$
+  ports to the 256-bit DDR4 controller with target-local LiteDRAM-native up-converters;
+  `--with-wishbone-memory` remains the prebuilt `_Ood_Wm` fallback while LiteNPU keeps its wider
+  dedicated DMA ports.
 - **Asynchronous `cd_npu`**: forgetting the reset synchronizer, `BUFGCE`/clock constraints or the
   `LiteDRAMNativePortCDC` (or the `clock_domain` argument) leads to CDC failures at synthesis or
   silent data corruption.
