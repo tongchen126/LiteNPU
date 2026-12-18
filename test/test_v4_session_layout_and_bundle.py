@@ -359,6 +359,7 @@ class TestV4SessionLayoutAndBundle(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 
+#include "litenpu_runner.h"
 #include "litenpu_session_internal.h"
 
 /* Named probe constants (no raw magic numbers in probe logic). */
@@ -714,7 +715,6 @@ int main(int argc, char **argv)
     uint8_t stride_mask[PROBE_STRIDED_SPAN];
     sess_shape_cache_entry_t *cin = NULL;
     sess_shape_cache_entry_t *cout = NULL;
-    void *cin_staging = NULL;
     void *cout_staging = NULL;
     uint64_t seq_before = PROBE_U64_ZERO;
     uint32_t storage_bytes = PROBE_ZERO;
@@ -892,14 +892,16 @@ int main(int argc, char **argv)
     PROBE_CHECK(cin->layout_xform == (uint8_t)SESS_LAYOUT_XFORM_NCHW_NHWC &&
                 cout->layout_xform == (uint8_t)SESS_LAYOUT_XFORM_NCHW_NHWC,
                 "nchw layout xform cached");
-    PROBE_CHECK(cin->staging_host != NULL && cin->staging_bytes >= PROBE_IN_STORAGE_BYTES &&
-                cout->staging_host != NULL && cout->staging_bytes >= PROBE_OUT_ELEMS,
-                "nchw staging cached");
+    /* Fused v6 prepack writes the prepacked view directly into runner workspace:
+     * the input entry stays staging-free while output staging is still cached. */
+    PROBE_CHECK(cin->staging_host == NULL && cin->staging_bytes == (size_t)PROBE_ZERO,
+                "nchw fused prepack input staging-free");
+    PROBE_CHECK(cout->staging_host != NULL && cout->staging_bytes >= PROBE_OUT_ELEMS,
+                "nchw output staging cached");
     PROBE_CHECK(probe_all_cache_entries_unpinned(sess) == PROBE_RESULT_OK,
                 "nchw cache unpinned");
     PROBE_CHECK(probe_count_valid_cache_entries(sess) == PROBE_TWO,
                 "nchw cache count 2");
-    cin_staging = cin->staging_host;
     cout_staging = cout->staging_host;
     seq_before = sess->cache_use_seq;
 
@@ -915,8 +917,9 @@ int main(int argc, char **argv)
     cout = probe_find_cache_entry(sess, PROBE_ONE, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
                                   (uint8_t)LITENPU_DTYPE_INT8);
     PROBE_CHECK(cin != NULL && cout != NULL &&
-                cin->staging_host == cin_staging && cout->staging_host == cout_staging,
-                "nchw cache hit reuses staging");
+                cin->staging_host == NULL && cin->staging_bytes == (size_t)PROBE_ZERO &&
+                cout->staging_host == cout_staging,
+                "nchw cache hit reuses output staging and keeps input staging-free");
     PROBE_CHECK(sess->cache_use_seq == seq_before + PROBE_TWO,
                 "nchw cache hit updates lru sequence");
     PROBE_CHECK(probe_count_valid_cache_entries(sess) == PROBE_TWO,
@@ -977,6 +980,8 @@ int main(int argc, char **argv)
                 cin->layout_xform == (uint8_t)SESS_LAYOUT_XFORM_NCHW_NHWC &&
                 cout->layout_xform == (uint8_t)SESS_LAYOUT_XFORM_NCHW_NHWC,
                 "fp32 cache quant/layout flags");
+    PROBE_CHECK(cin->staging_host == NULL && cin->staging_bytes == (size_t)PROBE_ZERO,
+                "fp32 fused quant+prepack input staging-free");
     PROBE_CHECK(cout->staging_host != NULL &&
                 cout->staging_bytes >= PROBE_OUT_ELEMS &&
                 cout->staging_bytes == PROBE_FP32_OUT_STAGING_BYTES &&
@@ -1071,6 +1076,40 @@ int main(int argc, char **argv)
                 "nocache session has no cache entries");
     litenpu_session_destroy(sess_nocache);
     sess_nocache = NULL;
+
+    /* 7b. Legacy non-fused prepack path (allow_fuse=false) still caches input staging. */
+    {
+        litenpu_session_t *sess_legacy = NULL;
+        litenpu_runner_in_t rin_legacy;
+        litenpu_runner_prepack_binding_t pb_legacy;
+        sess_io_res_t res_legacy;
+        size_t bump_legacy = (size_t)PROBE_ZERO;
+
+        PROBE_CHECK(litenpu_session_create(model, &scfg, &sess_legacy) == LITENPU_OK &&
+                    sess_legacy != NULL, "legacy session create");
+        probe_init_i8_nchw_view(&inv, (int8_t *)(uintptr_t)in_a);
+        memset(&rin_legacy, 0, sizeof(rin_legacy));
+        memset(&pb_legacy, 0, sizeof(pb_legacy));
+        memset(&res_legacy, 0, sizeof(res_legacy));
+        rc = sess_prepare_input_binding(sess_legacy, PROBE_CACHE_IO_IDX, &inv, false,
+                                        &bump_legacy, &rin_legacy, &res_legacy,
+                                        &pb_legacy, false);
+        PROBE_CHECK(rc == LITENPU_OK, "legacy prepack prepare");
+        PROBE_CHECK(res_legacy.staging_host != NULL &&
+                    res_legacy.staging_bytes >= PROBE_IN_STORAGE_BYTES &&
+                    pb_legacy.flags == PROBE_ZERO &&
+                    rin_legacy.data == res_legacy.staging_host &&
+                    rin_legacy.byte_size == PROBE_IN_STORAGE_BYTES,
+                    "legacy non-fused prepack caches staging");
+        cin = probe_find_cache_entry(sess_legacy, PROBE_ZERO,
+                                     (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                                     (uint8_t)LITENPU_DTYPE_INT8);
+        PROBE_CHECK(cin != NULL && cin->staging_host == res_legacy.staging_host &&
+                    cin->staging_bytes >= PROBE_IN_STORAGE_BYTES,
+                    "legacy prepack staging cached in entry");
+        sess_release_io_res_list(dev, &res_legacy, PROBE_ONE);
+        litenpu_session_destroy(sess_legacy);
+    }
 
     /* 8. Async submit + poll completion + wait on variant B, plus direct wait on A. */
     probe_init_i8_nchw_view(&inv, (int8_t *)(uintptr_t)in_b);

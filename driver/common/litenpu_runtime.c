@@ -496,7 +496,7 @@ static bool rt_workspace_is_stale(const litenpu_rt_workspace_t *ws)
         return true;
     }
     if (mws->dev != NULL && mws->bo_epoch_valid &&
-        mws->dev->bo_epoch == mws->bo_epoch_seen) {
+        litenpu_dev_bo_epoch_load(mws->dev) == mws->bo_epoch_seen) {
         return false;
     }
     LITENPU_TEST_RUNTIME_SYNC_INC(litenpu_test_runtime_stale_full_scans);
@@ -521,7 +521,7 @@ static bool rt_workspace_is_stale(const litenpu_rt_workspace_t *ws)
         }
     }
     if (mws->dev != NULL) {
-        mws->bo_epoch_seen = mws->dev->bo_epoch;
+        mws->bo_epoch_seen = litenpu_dev_bo_epoch_load(mws->dev);
         mws->bo_epoch_valid = true;
     }
     return false;
@@ -573,7 +573,7 @@ bool litenpu_rt_workspace_sync_begin(const litenpu_rt_workspace_t *ws)
         mws->sync_bind_slot_count == ws->slot_count &&
         ws->slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS &&
         ws->dev != NULL &&
-        mws->sync_bind_epoch_seen == ws->dev->bo_epoch) {
+        mws->sync_bind_epoch_seen == litenpu_dev_bo_epoch_load(ws->dev)) {
         return true;
     }
     if (!mws->sync_bind_valid ||
@@ -619,7 +619,7 @@ bool litenpu_rt_workspace_sync_begin(const litenpu_rt_workspace_t *ws)
     }
     mws->sync_bind_valid = true;
     mws->sync_bind_slot_count = ws->slot_count;
-    mws->sync_bind_epoch_seen = (ws->dev != NULL) ? ws->dev->bo_epoch : 0u;
+    mws->sync_bind_epoch_seen = litenpu_dev_bo_epoch_load(ws->dev);
     mws->sync_bind_epoch_valid = (ws->dev != NULL);
     return true;
 }
