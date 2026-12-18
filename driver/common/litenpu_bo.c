@@ -1765,12 +1765,28 @@ uint64_t litenpu_bo_size(const litenpu_bo_t *bo)
 
 uint64_t litenpu_onchip_avail_bytes(const litenpu_device_t *dev, uint32_t core_id)
 {
+    litenpu_device_t *mdev = (litenpu_device_t *)(uintptr_t)dev;
     uint64_t aligned_off;
     uint64_t cap;
-    if (dev == NULL || core_id >= dev->num_cores) {
+    uint64_t avail;
+    if (dev == NULL) {
         return 0ULL;
     }
-    aligned_off = LITENPU_PAD64(dev->cores[core_id].onchip_bump_off);
-    cap         = dev->cores[core_id].caps.onchip_bytes;
-    return (aligned_off < cap) ? (cap - aligned_off) : 0ULL;
+    /*
+     * `onchip_bump_off` is updated under the device lock by ONCHIP alloc/free,
+     * reset, and scheduler reclamation. Take the same lock here so concurrent
+     * admission/diagnostic reads observe a synchronized snapshot (no data race
+     * against `litenpu_bo_free()` rewind; lock acquisition order remains
+     * admission lock -> device lock).
+     */
+    litenpu_dev_lock(mdev);
+    if (core_id >= mdev->num_cores) {
+        litenpu_dev_unlock(mdev);
+        return 0ULL;
+    }
+    aligned_off = LITENPU_PAD64(mdev->cores[core_id].onchip_bump_off);
+    cap         = mdev->cores[core_id].caps.onchip_bytes;
+    avail       = (aligned_off < cap) ? (cap - aligned_off) : 0ULL;
+    litenpu_dev_unlock(mdev);
+    return avail;
 }
