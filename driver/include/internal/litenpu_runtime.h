@@ -98,6 +98,7 @@ typedef struct {
     uint32_t                       step_end;
     uint32_t                       dir_flags;
     uint64_t                       override_sig;
+    uint64_t                       range_count_before;
     uint32_t                       range_off;
     uint32_t                       range_count;
     uint32_t                       valid;
@@ -225,6 +226,7 @@ typedef struct {
     void    *static_scratch_buf;   /* Optional caller-owned template/scratch storage */
     size_t   static_scratch_bytes; /* Capacity of `static_scratch_buf` */
     bool     allow_onchip_ddr_fallback; /* true: map planned ONCHIP workspace to DDR ARENA when per-core ONCHIP is full */
+    bool     force_ddr_workspace;  /* true: map planned ONCHIP workspace to DDR ARENA even when per-core ONCHIP is free (host CPU / FORCE_CPU) */
     lp_load_diag_t *diag_out;      /* Optional diagnostic copy on create/init */
 } litenpu_rt_workspace_cfg_t;
 
@@ -488,6 +490,18 @@ int litenpu_rt_workspace_get_slot_binding_ex(
     const litenpu_rt_workspace_t         *ws,
     uint32_t                              slot,
     const litenpu_rt_slot_overrides_t    *overrides,
+    lp_slot_binding_t                    *out);
+/*
+ * Checked-generation variant for operations that already validated the
+ * workspace once (`litenpu_rt_workspace_sync_begin()`). Avoids repeating the
+ * workspace stale scan and public test counter lookup for each slot.
+ */
+int litenpu_rt_workspace_get_slot_binding_ex_checked(
+    const litenpu_rt_model_t             *model,
+    const litenpu_rt_workspace_t         *ws,
+    uint32_t                              slot,
+    const litenpu_rt_slot_overrides_t    *overrides,
+    bool                                  ws_ok,
     lp_slot_binding_t                    *out);
 
 /*

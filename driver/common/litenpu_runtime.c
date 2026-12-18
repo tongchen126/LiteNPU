@@ -2436,11 +2436,18 @@ int litenpu_rt_workspace_init(
         goto fail_cleanup;
     }
     litenpu_drv_memzero(&caps, sizeof(caps));
+    if (eff_cfg.force_ddr_workspace) {
+        /* Host CPU / FORCE_CPU executes every step through host pointers, so
+         * planned ONCHIP workspace slots are admitted directly as DDR ARENA
+         * fallback without requiring per-core ONCHIP capacity. */
+        fallback_active = true;
+    }
     rc = rt_workspace_select_core(dev, model, &dinfo, eff_cfg.preferred_core,
-                                  want_onchip, &chosen_core, &caps, &avail_before,
-                                  &diag);
+                                  eff_cfg.force_ddr_workspace ? 0ULL : want_onchip,
+                                  &chosen_core, &caps, &avail_before, &diag);
     if (rc != LITENPU_OK) {
-        if (rc == LITENPU_ERR_ARENA_TOO_SMALL && want_onchip > 0ULL &&
+        if (!eff_cfg.force_ddr_workspace &&
+            rc == LITENPU_ERR_ARENA_TOO_SMALL && want_onchip > 0ULL &&
             eff_cfg.allow_onchip_ddr_fallback &&
             !rt_workspace_other_core_fits_onchip(dev, model, &dinfo, want_onchip)) {
             litenpu_drv_memzero(&caps, sizeof(caps));
@@ -3548,36 +3555,16 @@ litenpu_dev_addr_t litenpu_rt_workspace_slot_dev_addr(
     return (bo != NULL) ? bo->dev_addr : LITENPU_DEV_ADDR_INVALID;
 }
 
-int litenpu_rt_workspace_get_slot_binding_ex(
-    const litenpu_rt_model_t          *model,
-    const litenpu_rt_workspace_t      *ws,
+static int rt_workspace_binding_from_bo(
     uint32_t                           slot,
     const litenpu_rt_slot_overrides_t *overrides,
+    const litenpu_rt_slot_t           *ms,
+    const litenpu_rt_slot_t           *wss,
+    litenpu_bo_t                      *bo,
     lp_slot_binding_t                 *out)
 {
-    const litenpu_rt_slot_t *ms;
-    const litenpu_rt_slot_t *wss = NULL;
-    litenpu_bo_t *bo;
-    uint8_t       space;
+    uint8_t space;
 
-    if (model == NULL || out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    litenpu_drv_memzero(out, sizeof(*out));
-    if (slot >= model->slot_count) {
-        return LITENPU_ERR_BOUNDS;
-    }
-    ms = litenpu_rt_model_get_slot(model, slot);
-    if (ms == NULL) {
-        return LITENPU_ERR_BOUNDS;
-    }
-    if (ws != NULL && ws->model == model && rt_workspace_is_stale(ws)) {
-        return LITENPU_ERR_INVALID_ARG;
-    }
-    if (ws != NULL && ws->model == model && !litenpu_rt_owner_is_model_owned(ms->owner_class)) {
-        wss = litenpu_rt_workspace_get_slot(ws, slot);
-    }
-    bo = litenpu_rt_slot_bo_ex(model, ws, slot, overrides);
     space = (wss != NULL) ? wss->space_id : ms->space_id;
     out->valid         = (bo != NULL) ? 1u : 0u;
     out->space_id      = space;
@@ -3623,6 +3610,74 @@ int litenpu_rt_workspace_get_slot_binding_ex(
         }
     }
     return LITENPU_OK;
+}
+
+static int rt_workspace_get_slot_binding_ex_impl(
+    const litenpu_rt_model_t          *model,
+    const litenpu_rt_workspace_t      *ws,
+    uint32_t                           slot,
+    const litenpu_rt_slot_overrides_t *overrides,
+    bool                               ws_ok,
+    lp_slot_binding_t                 *out)
+{
+    const litenpu_rt_slot_t *ms;
+    const litenpu_rt_slot_t *wss = NULL;
+    litenpu_bo_t *bo;
+
+    if (model == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    if (slot >= model->slot_count) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    ms = litenpu_rt_model_get_slot(model, slot);
+    if (ms == NULL) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (ws != NULL && ws->model == model && !litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+        wss = litenpu_rt_workspace_get_slot(ws, slot);
+    }
+    bo = ws_ok
+        ? litenpu_rt_slot_bo_ex_checked(model, ws, slot, overrides, true)
+        : litenpu_rt_slot_bo_ex(model, ws, slot, overrides);
+    return rt_workspace_binding_from_bo(slot, overrides, ms, wss, bo, out);
+}
+
+int litenpu_rt_workspace_get_slot_binding_ex(
+    const litenpu_rt_model_t          *model,
+    const litenpu_rt_workspace_t      *ws,
+    uint32_t                           slot,
+    const litenpu_rt_slot_overrides_t *overrides,
+    lp_slot_binding_t                 *out)
+{
+    if (model == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (ws != NULL && ws->model == model && rt_workspace_is_stale(ws)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    return rt_workspace_get_slot_binding_ex_impl(model, ws, slot, overrides,
+                                                  false, out);
+}
+
+int litenpu_rt_workspace_get_slot_binding_ex_checked(
+    const litenpu_rt_model_t          *model,
+    const litenpu_rt_workspace_t      *ws,
+    uint32_t                           slot,
+    const litenpu_rt_slot_overrides_t *overrides,
+    bool                               ws_ok,
+    lp_slot_binding_t                 *out)
+{
+    if (model == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (!ws_ok) {
+        litenpu_drv_memzero(out, sizeof(*out));
+        return LITENPU_OK;
+    }
+    return rt_workspace_get_slot_binding_ex_impl(model, ws, slot, overrides,
+                                                  true, out);
 }
 
 int litenpu_rt_workspace_get_slot_binding(
@@ -3693,6 +3748,7 @@ int litenpu_rt_workspace_build_binding_table_ex(
     litenpu_binding_init(bt_out);
     for (i = 0u; i < model->slot_count; ++i) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(model, i);
+        const litenpu_rt_slot_t *wss = NULL;
         litenpu_bo_t *bo;
         lp_slot_binding_t sb;
         uint64_t      base_addr;
@@ -3702,15 +3758,20 @@ int litenpu_rt_workspace_build_binding_table_ex(
         if (ms == NULL) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        rc = litenpu_rt_workspace_get_slot_binding_ex(model, ws, i, overrides, &sb);
+        if (ws != NULL && ws->model == model &&
+            !litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+            wss = litenpu_rt_workspace_get_slot(ws, i);
+        }
+        bo = litenpu_rt_slot_bo_ex_checked(model, ws, i, overrides, true);
+        if (bo == NULL) {
+            continue;
+        }
+        litenpu_drv_memzero(&sb, sizeof(sb));
+        rc = rt_workspace_binding_from_bo(i, overrides, ms, wss, bo, &sb);
         if (rc != LITENPU_OK) {
             return rc;
         }
         if (sb.valid == 0u) {
-            continue;
-        }
-        bo = litenpu_rt_slot_bo_ex(model, ws, i, overrides);
-        if (bo == NULL) {
             continue;
         }
         base_addr = sb.base_addr64;

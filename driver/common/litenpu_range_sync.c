@@ -137,12 +137,17 @@ void litenpu_range_sync_plan_init_ex(
     if (plan == NULL) {
         return;
     }
-    litenpu_drv_memzero(plan, sizeof(*plan));
-    plan->dev            = dev;
-    plan->model          = model;
-    plan->ws             = ws;
-    plan->overrides      = overrides;
-    plan->skip_slot_mask = skip_slot_mask;
+    plan->dev                   = dev;
+    plan->model                 = model;
+    plan->ws                    = ws;
+    plan->overrides             = overrides;
+    plan->range_count_before    = 0ULL;
+    plan->skipped_immutable     = 0ULL;
+    plan->skipped_onchip        = 0ULL;
+    plan->skipped_zero          = 0ULL;
+    plan->skipped_unused        = 0ULL;
+    plan->count                 = 0u;
+    plan->skip_slot_mask        = skip_slot_mask;
 }
 
 void litenpu_range_sync_plan_init(
@@ -156,26 +161,15 @@ void litenpu_range_sync_plan_init(
 
 void litenpu_range_sync_plan_reset(litenpu_range_sync_plan_t *plan)
 {
-    litenpu_device_t                   *dev;
-    const litenpu_rt_model_t           *model;
-    const litenpu_rt_workspace_t       *ws;
-    const litenpu_rt_slot_overrides_t  *overrides;
-    uint32_t                            skip_slot_mask;
-
     if (plan == NULL) {
         return;
     }
-    dev            = plan->dev;
-    model          = plan->model;
-    ws             = plan->ws;
-    overrides      = plan->overrides;
-    skip_slot_mask = plan->skip_slot_mask;
-    litenpu_drv_memzero(plan, sizeof(*plan));
-    plan->dev            = dev;
-    plan->model          = model;
-    plan->ws             = ws;
-    plan->overrides      = overrides;
-    plan->skip_slot_mask = skip_slot_mask;
+    plan->range_count_before = 0ULL;
+    plan->skipped_immutable  = 0ULL;
+    plan->skipped_onchip     = 0ULL;
+    plan->skipped_zero       = 0ULL;
+    plan->skipped_unused     = 0ULL;
+    plan->count              = 0u;
 }
 
 /* Range Accumulation --------------------------------------------------------------------------- */
@@ -214,6 +208,13 @@ static int plan_add_slot_impl(
     model_owned = litenpu_rt_owner_is_model_owned(ms->owner_class);
     if (!model_owned && plan->ws == NULL) {
         return LITENPU_ERR_NULL_PTR;
+    }
+    if (!model_owned && ms->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+        /* Plan-declared ONCHIP slots are host-invisible DMA scratch even when a
+         * workspace slice-grow demoted the backing storage to DDR fallback;
+         * never emit host BO cache maintenance for them. */
+        plan->skipped_onchip += 1ULL;
+        return LITENPU_OK;
     }
     if (ws_validated) {
         bo = litenpu_rt_slot_bo_ex_checked(plan->model, plan->ws, slot,

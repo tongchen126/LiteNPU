@@ -38,6 +38,20 @@ uint64_t sess_udiv64(uint64_t num, uint64_t den)
     if (den == 0ULL) {
         return 0ULL;
     }
+    if ((num >> 32) == 0ULL && (den >> 32) == 0ULL) {
+        uint32_t n32 = (uint32_t)num;
+        uint32_t d32 = (uint32_t)den;
+        uint32_t q32 = 0u;
+        uint32_t r32 = 0u;
+        for (i = 31; i >= 0; --i) {
+            r32 = (r32 << 1) | ((n32 >> (uint32_t)i) & 1u);
+            if (r32 >= d32) {
+                r32 -= d32;
+                q32 |= (1u << (uint32_t)i);
+            }
+        }
+        return (uint64_t)q32;
+    }
     for (i = 63; i >= 0; --i) {
         r = (r << 1) | ((num >> (uint32_t)i) & 1ULL);
         if (r >= den) {
@@ -286,10 +300,9 @@ int litenpu_session_create(
         return LITENPU_ERR_INVALID_ARG;
     }
 
+    litenpu_session_cfg_init_default(&eff_cfg);
     if (cfg != NULL) {
         litenpu_drv_memcpy(&eff_cfg, cfg, sizeof(eff_cfg));
-    } else {
-        litenpu_session_cfg_init_default(&eff_cfg);
     }
 
     litenpu_runner_cfg_init_default(&rcfg);

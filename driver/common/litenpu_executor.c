@@ -62,6 +62,20 @@ static uint64_t exec_udiv64(uint64_t num, uint64_t den)
     if (den > (1ULL << LITENPU_U64_HIGH_BIT)) {
         return (num >= den) ? 1ULL : 0ULL;
     }
+    if ((num >> 32) == 0ULL && (den >> 32) == 0ULL) {
+        uint32_t n32 = (uint32_t)num;
+        uint32_t d32 = (uint32_t)den;
+        uint32_t q32 = 0u;
+        uint32_t r32 = 0u;
+        for (i = 31; i >= 0; --i) {
+            r32 = (r32 << 1) | ((n32 >> (uint32_t)i) & 1u);
+            if (r32 >= d32) {
+                r32 -= d32;
+                q32 |= (1u << (uint32_t)i);
+            }
+        }
+        return (uint64_t)q32;
+    }
     for (i = (int)LITENPU_U64_HIGH_BIT; i >= 0; --i) {
         r = (r << 1) | ((num >> (uint32_t)i) & 1ULL);
         if (r >= den) {
@@ -302,6 +316,7 @@ typedef struct {
     uint64_t                skipped_onchip;
     uint64_t                skipped_zero;
     uint64_t                skipped_unused;
+    uint64_t                range_count_before;
     bool                    active;
     bool                    overflow;
 } exec_sync_recorder_t;
@@ -322,6 +337,12 @@ static void exec_sync_recorder_capture(
     rec->skipped_onchip    += plan->skipped_onchip;
     rec->skipped_zero      += plan->skipped_zero;
     rec->skipped_unused    += plan->skipped_unused;
+    if (plan->range_count_before >
+        (UINT64_MAX - rec->range_count_before)) {
+        rec->overflow = true;
+        return;
+    }
+    rec->range_count_before += plan->range_count_before;
     if (plan->count > (uint32_t)LITENPU_SYNC_CACHE_RANGES ||
         rec->range_start > (uint32_t)LITENPU_SYNC_CACHE_RANGES ||
         plan->count > ((uint32_t)LITENPU_SYNC_CACHE_RANGES -
@@ -2048,6 +2069,74 @@ static void exec_sync_cache_abort(
     }
 }
 
+static bool exec_sync_cache_range_less(
+    const litenpu_sync_cache_range_t *a,
+    const litenpu_sync_cache_range_t *b)
+{
+    if (a->slot != b->slot) {
+        return a->slot < b->slot;
+    }
+    if (a->dir != b->dir) {
+        return a->dir < b->dir;
+    }
+    if (a->offset_bytes != b->offset_bytes) {
+        return a->offset_bytes < b->offset_bytes;
+    }
+    if (a->size_bytes != b->size_bytes) {
+        return a->size_bytes < b->size_bytes;
+    }
+    return false;
+}
+
+/*
+ * Coalesce captured cache ranges in place (same slot + direction: overlapping
+ * or adjacent). Raw access lists can contain dozens of repeated range entries
+ * for one output slot; storing the merged set keeps the bounded sync-range
+ * cache reusable across all batch/async slots while replay reproduces the exact
+ * same coalesced BO_SYNC bytes/calls. `range_count_before` preserves the
+ * pre-coalesce accepted range count in replay metrics.
+ */
+static uint32_t exec_sync_cache_coalesce_ranges(
+    litenpu_sync_cache_range_t *ranges,
+    uint32_t                    count)
+{
+    uint32_t i;
+    uint32_t out;
+
+    if (ranges == NULL || count <= 1u) {
+        return count;
+    }
+    for (i = 1u; i < count; ++i) {
+        litenpu_sync_cache_range_t key = ranges[i];
+        uint32_t                    j = i;
+        while (j > 0u &&
+               exec_sync_cache_range_less(&key, &ranges[j - 1u])) {
+            ranges[j] = ranges[j - 1u];
+            --j;
+        }
+        ranges[j] = key;
+    }
+    out = 1u;
+    for (i = 1u; i < count; ++i) {
+        litenpu_sync_cache_range_t cur = ranges[i];
+        litenpu_sync_cache_range_t *prev = &ranges[out - 1u];
+        if (prev->slot == cur.slot && prev->dir == cur.dir) {
+            uint64_t prev_end = prev->offset_bytes + prev->size_bytes;
+            uint64_t cur_end  = cur.offset_bytes + cur.size_bytes;
+            if (prev_end >= prev->offset_bytes &&
+                cur.offset_bytes <= prev_end) {
+                if (cur_end > prev_end) {
+                    prev->size_bytes = cur_end - prev->offset_bytes;
+                }
+                continue;
+            }
+        }
+        ranges[out] = cur;
+        out += 1u;
+    }
+    return out;
+}
+
 static void exec_sync_cache_store(
     exec_sync_recorder_t *rec,
     const litenpu_rt_model_t *model,
@@ -2071,6 +2160,10 @@ static void exec_sync_cache_store(
     }
     entry = &mws->sync_cache[rec->entry_idx];
     litenpu_drv_memzero(entry, sizeof(*entry));
+    if (rec->range_added > 0u) {
+        rec->range_added = exec_sync_cache_coalesce_ranges(
+            &mws->sync_ranges[rec->range_start], rec->range_added);
+    }
     entry->model             = model;
     entry->pkg               = (const void *)model->loaded.pkg;
     entry->bind_version      = mws->sync_bind_version;
@@ -2081,6 +2174,7 @@ static void exec_sync_cache_store(
     entry->override_sig      = override_sig;
     entry->range_off         = rec->range_start;
     entry->range_count       = rec->range_added;
+    entry->range_count_before = rec->range_count_before;
     entry->skipped_immutable = rec->skipped_immutable;
     entry->skipped_onchip    = rec->skipped_onchip;
     entry->skipped_zero      = rec->skipped_zero;
@@ -2405,6 +2499,7 @@ static int exec_sync_workspace_steps_impl(
                     return exec_sync_finish(metrics_out, &acc, rc);
                 }
             }
+            plan.range_count_before = cache_entry->range_count_before;
             rc = exec_sync_plan_flush(&plan, collect_metrics ? &acc : NULL,
                                       collect_metrics, NULL);
             return exec_sync_finish(metrics_out, &acc, rc);
@@ -3137,8 +3232,8 @@ int litenpu_exec_run_sync_cached_ex(
             uint32_t             seg_off = step->template_offset;
             uint32_t             seg_len = step->template_size;
             uint32_t             j = i + 1u;
-            const lp_op_record_t *first_rec;
-            lp_op_record_t       first_rec_scratch;
+            const lp_op_record_t *first_rec = NULL;
+            lp_op_record_t       first_rec_scratch = {0};
             bool                 first_needs_prepass = false;
             litenpu_cmd_graph_t  graph;
             litenpu_submit_opts_t opts;
@@ -3149,47 +3244,60 @@ int litenpu_exec_run_sync_cached_ex(
             litenpu_kernel_graph_entry_t *cache_entry = NULL;
             uint32_t             handle_in = 0u;
 
-            rc = exec_model_op_record_ref(model, i, &first_rec,
-                                          &first_rec_scratch);
-            if (rc != LITENPU_OK) {
-                return rc;
-            }
-            rc = litenpu_exec_hw_prepass_needed(first_rec, &first_needs_prepass);
-            if (rc != LITENPU_OK) {
-                return rc;
-            }
-            while (j < model->loaded.step_count) {
-                const lp_step_t *next;
-                lp_step_t        next_scratch;
-                const lp_op_record_t *next_rec;
-                lp_op_record_t   next_rec_scratch;
-                bool             next_needs_prepass = false;
-                rc = exec_model_step_ref(model, j, &next, &next_scratch);
+            if (info.pure_hw_single_seg) {
+                /* Single contiguous pure-HW segment with no prepasses is
+                 * precomputed by plan inspection; avoid re-scanning every step
+                 * and op record on each inference. */
+                if (seg_off != info.first_segment_offset_bytes) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+                seg_len = info.first_segment_bytes;
+                j = model->loaded.step_count;
+                first_needs_prepass = false;
+            } else {
+                rc = exec_model_op_record_ref(model, i, &first_rec,
+                                              &first_rec_scratch);
                 if (rc != LITENPU_OK) {
                     return rc;
                 }
-                if (next->kind != (uint8_t)LP_STEP_COMPUTE_HW) {
-                    break;
-                }
-                if (next->template_offset != seg_off + seg_len) {
-                    break;
-                }
-                rc = exec_model_op_record_ref(model, j, &next_rec,
-                                              &next_rec_scratch);
+                rc = litenpu_exec_hw_prepass_needed(first_rec,
+                                                    &first_needs_prepass);
                 if (rc != LITENPU_OK) {
                     return rc;
                 }
-                rc = litenpu_exec_hw_prepass_needed(next_rec,
-                                                    &next_needs_prepass);
-                if (rc != LITENPU_OK) {
-                    return rc;
+                while (j < model->loaded.step_count) {
+                    const lp_step_t *next;
+                    lp_step_t        next_scratch;
+                    const lp_op_record_t *next_rec;
+                    lp_op_record_t   next_rec_scratch;
+                    bool             next_needs_prepass = false;
+                    rc = exec_model_step_ref(model, j, &next, &next_scratch);
+                    if (rc != LITENPU_OK) {
+                        return rc;
+                    }
+                    if (next->kind != (uint8_t)LP_STEP_COMPUTE_HW) {
+                        break;
+                    }
+                    if (next->template_offset != seg_off + seg_len) {
+                        break;
+                    }
+                    rc = exec_model_op_record_ref(model, j, &next_rec,
+                                                  &next_rec_scratch);
+                    if (rc != LITENPU_OK) {
+                        return rc;
+                    }
+                    rc = litenpu_exec_hw_prepass_needed(next_rec,
+                                                        &next_needs_prepass);
+                    if (rc != LITENPU_OK) {
+                        return rc;
+                    }
+                    /* Split before a next step that requires a CPU prepass. */
+                    if (next_needs_prepass) {
+                        break;
+                    }
+                    seg_len += next->template_size;
+                    j++;
                 }
-                /* Split before a next step that requires a CPU prepass. */
-                if (next_needs_prepass) {
-                    break;
-                }
-                seg_len += next->template_size;
-                j++;
             }
             if ((seg_off % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u ||
                 (seg_len % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u ||

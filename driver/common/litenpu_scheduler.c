@@ -2420,13 +2420,13 @@ void sched_kernel_retire_fence(
 static void sched_kernel_track_fence(
     litenpu_device_t                   *dev,
     const litenpu_kernel_backend_ops_t *kops,
-    litenpu_fence_t                     fence)
+    litenpu_fence_t                    *fence)
 {
     uint32_t slot_idx = 0u;
     litenpu_sched_job_slot_t *slot;
     uint32_t cid;
 
-    if (dev == NULL || fence.job_id == 0ULL) {
+    if (dev == NULL || fence == NULL || fence->job_id == 0ULL) {
         return;
     }
 
@@ -2474,14 +2474,15 @@ static void sched_kernel_track_fence(
         slot = sched_alloc_job_slot_locked(dev, &slot_idx);
     }
     if (slot != NULL) {
-        cid = (fence.core_id < dev->num_cores) ? fence.core_id : 0u;
+        cid = (fence->core_id < dev->num_cores) ? fence->core_id : 0u;
         litenpu_drv_memzero(slot, sizeof(*slot));
-        slot->job_id      = fence.job_id;
+        slot->job_id      = fence->job_id;
         slot->core_id     = cid;
-        slot->target_seq  = fence.target_seq;
-        slot->reset_epoch = fence.reset_epoch;
+        slot->target_seq  = fence->target_seq;
+        slot->reset_epoch = fence->reset_epoch;
         slot->status_rc   = LITENPU_POLL_PENDING;
         slot->in_use      = 1u;
+        fence->reserved   = slot_idx + 1u;
         litenpu_sched_active_bit_set(dev, slot_idx);
         dev->cores[cid].active_jobs += 1u;
     }
@@ -2531,7 +2532,7 @@ int litenpu_submit_graph(
         }
         rc = kops->submit_graph_ext(dev->bctx, kh, bindings, opts, fence_out);
         if (rc == LITENPU_OK) {
-            sched_kernel_track_fence(dev, kops, *fence_out);
+            sched_kernel_track_fence(dev, kops, fence_out);
         } else if (rc == LITENPU_ERR_NOT_FOUND || rc == LITENPU_ERR_INVALID_ARG) {
             /*
              * Stale/invalid kernel graph handle: atomically clear it from the graph
@@ -2600,7 +2601,7 @@ int litenpu_submit_descs(
             kops->graph_destroy(dev->bctx, kh);
         }
         if (rc == LITENPU_OK) {
-            sched_kernel_track_fence(dev, kops, *fence_out);
+            sched_kernel_track_fence(dev, kops, fence_out);
         }
         return rc;
     }
