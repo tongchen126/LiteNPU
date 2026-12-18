@@ -1493,7 +1493,7 @@ static void sched_reclaim_onchip_core_locked(litenpu_device_t *dev, uint32_t cor
             }
         }
     }
-    dev->bo_epoch += 1u;
+    (void)litenpu_dev_bo_epoch_bump(dev);
 }
 
 int litenpu_sched_reset_core_locked(

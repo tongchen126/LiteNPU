@@ -1317,7 +1317,8 @@ _ORT_ADAPTER_TEST_C = r"""
 
 #include "litenpu_ort_custom_op.h"
 
-#define ORT_TEST_EXPECTED_LAYERS      3u
+/* Flatten folds into the adjacent Conv/Gemm plan; only Conv and Gemm remain (both HW). */
+#define ORT_TEST_EXPECTED_LAYERS      2u
 #define ORT_TEST_EXPECTED_HW_LAYERS   2u
 #define ORT_TEST_EXPECTED_CPU_LAYERS  0u
 #define ORT_TEST_STATS_SENTINEL       0xAAu
@@ -1853,7 +1854,8 @@ _ET_ADAPTER_TEST_CPP = r"""
 
 #include "litenpu_et_backend.h"
 
-#define ET_TEST_EXPECTED_LAYERS      3u
+/* Flatten folds into the adjacent Conv/Gemm plan; only Conv and Gemm remain (both HW). */
+#define ET_TEST_EXPECTED_LAYERS      2u
 #define ET_TEST_EXPECTED_HW_LAYERS   2u
 #define ET_TEST_EXPECTED_CPU_LAYERS  0u
 
@@ -2632,6 +2634,14 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                 self.assertIn(sub_out, vi_names, f"Missing preserved value_info for {sub_out}")
 
         sub_comp = compile_onnx_to_package(sub_model, hw_config=cfg_cnn)
+        self.assertEqual(len(sub_comp.lowered.layer_descs), 2)
+        self.assertTrue(
+            all(
+                (d.flags & int(LayerFlags.HW_ACCELERATED)) != 0
+                for d in sub_comp.lowered.layer_descs
+            ),
+            "Folded Conv+Flatten+Gemm subgraph lowers to 2 HW layers",
+        )
         in_binding = next(r for r in sub_comp.io_bindings if int(r.direction) == 0)
         in_shape_str = ",".join(
             str(int(getattr(in_binding, f"shape{d}"))) for d in range(int(in_binding.ndim))
@@ -2696,7 +2706,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             f"STDOUT:\n{ort_run.stdout}\nSTDERR:\n{ort_run.stderr}",
         )
         self.assertIn("PASS ORT exec", ort_run.stdout)
-        self.assertIn("layers=3 hw=2 cpu=0", ort_run.stdout)
+        self.assertIn("layers=2 hw=2 cpu=0", ort_run.stdout)
 
         # --- (A2) Real-ABI dlopen C99 runner (ort_plugin_runner_c) under ASAN+UBSAN ---
         ort_runner_c_bin = work / "ort_plugin_runner_c_asan"
@@ -3310,7 +3320,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             f"STDOUT:\n{et_run.stdout}\nSTDERR:\n{et_run.stderr}",
         )
         self.assertIn("PASS ExecuTorch exec", et_run.stdout)
-        self.assertIn("layers=3 hw=2 cpu=0", et_run.stdout)
+        self.assertIn("layers=2 hw=2 cpu=0", et_run.stdout)
 
     def test_public_header_abi_and_so_symbol_hiding(self) -> None:
         """Stage 4: audit liblitenpu.so symbol hiding, public-only C11 ABI & struct layout 1:1 parity."""

@@ -1047,6 +1047,35 @@ struct litenpu_device {
     litenpu_core_state_t         cores[LITENPU_MAX_CORES];
 };
 
+/*
+ * BO incarnation epoch synchronization: `bo_epoch` is incremented under
+ * `litenpu_dev_lock` whenever BO pool metadata mutates, while workspace/runner
+ * stale caches read it without taking the device lock (hot path). Use the same
+ * freestanding GCC/Clang atomic guard as the spinlocks above so host TSAN sees
+ * acquire/release synchronization and RV32IM (no CAS) stays inline-safe.
+ */
+static inline uint32_t litenpu_dev_bo_epoch_load(const litenpu_device_t *dev)
+{
+    if (dev == NULL) {
+        return 0u;
+    }
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4)
+    return __atomic_load_n(&dev->bo_epoch, __ATOMIC_ACQUIRE);
+#else
+    return dev->bo_epoch;
+#endif
+}
+
+static inline uint32_t litenpu_dev_bo_epoch_bump(litenpu_device_t *dev)
+{
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4)
+    return __atomic_add_fetch(&dev->bo_epoch, 1u, __ATOMIC_RELEASE);
+#else
+    dev->bo_epoch += 1u;
+    return dev->bo_epoch;
+#endif
+}
+
 static inline void litenpu_dev_lock(litenpu_device_t *dev)
 {
     if (dev->hooks.mutex_lock != NULL && dev->os_mtx != NULL) {
