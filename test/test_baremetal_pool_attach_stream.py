@@ -17,10 +17,12 @@ caller pool, no host allocator hooks):
   valid again;
 * lazy per-runner stream descriptor slot claim: a baking-enabled static runner
   claims its baked descriptor slot at create with `RUNNER_STREAM_DESCS` used=0;
-  a direct caller-BO override on a width-64 (`OP_SET_BASE`) plan forces the
-  stream-relocation fallback, claiming the runner stream slot exactly once
-  (0 -> 1) while producing 0-ULP output vs the baked path, and destroy releases
-  the slot back to 0.
+  a direct caller-BO override on a width-64 (`OP_SET_BASE`) plan with a
+  non-zero output arena offset forces the stream-relocation fallback, claiming
+  the runner stream slot exactly once (0 -> 1) while producing 0-ULP output vs
+  the baked path (regression for double-applied direct-override relocation
+  bias across width-64 OP_SET_BASE + width-32 TILE relocations), and destroy
+  releases the slot back to 0.
 """
 
 from __future__ import annotations
@@ -82,7 +84,6 @@ def _build_minimal_package(binding_mode: str) -> bytes:
         return dq
 
     x = qdq("X", "in", 0.03, -6)
-    h = qdq(x, "h", 0.04, 0)
     w_fp = (rng.standard_normal((16, 8)) * 0.16).astype(np.float32)
     w_sc = np.maximum(np.max(np.abs(w_fp), axis=0) / 110.0, 1e-4).astype(np.float32)
     w_zp = np.zeros((8,), dtype=np.int8)
@@ -101,15 +102,15 @@ def _build_minimal_package(binding_mode: str) -> bytes:
     nodes.append(
         helper.make_node("DequantizeLinear", [bq, bs, bz], ["B_dq"], axis=0, name="B_dql")
     )
-    nodes.append(helper.make_node("Gemm", [h, "W_dq", "B_dq"], ["Y_raw"], transB=1, name="fc"))
+    nodes.append(helper.make_node("Gemm", [x, "W_dq", "B_dq"], ["Y_raw"], transB=1, name="fc"))
     nodes.append(helper.make_node("Relu", ["Y_raw"], ["Y_relu"], name="relu"))
     y = qdq("Y_relu", "out", 0.045, -128)
     nodes.append(helper.make_node("Identity", [y], ["Y"], name="out_id"))
     graph = helper.make_graph(
         nodes,
         "pool_stream_min_gemm",
-        [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 16])],
-        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 8])],
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 8, 16])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 8, 8])],
         inits,
     )
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 23)])
@@ -391,6 +392,8 @@ static int test_lazy_stream_claim(const char *pkg_path)
           "input info");
     CHECK(litenpu_runner_get_output_info(runner, 0u, &out_info) == LITENPU_OK,
           "output info");
+    CHECK(out_info.arena_offset != 0u,
+          "direct override fixture requires non-zero output arena_offset");
     in_bytes = in_info.byte_size;
     out_bytes = out_info.byte_size;
     CHECK(in_bytes > 0u && out_bytes > 0u, "non-zero io bytes");

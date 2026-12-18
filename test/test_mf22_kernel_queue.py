@@ -1184,12 +1184,23 @@ int litenpu_submit_graph(litenpu_device_t *d, const litenpu_cmd_graph_t *g,
 static int g_poll_done;
 static int g_poll_rc = LITENPU_POLL_DONE;
 static int g_poll_calls;
+static u32 g_perf_cycles;
+static u32 g_perf_stall;
+static int g_poll_reset_perf;
+static u32 g_poll_reset_perf_to;
+static u32 g_poll_reset_stall_to;
 int litenpu_poll(litenpu_device_t *d, litenpu_fence_t f)
 {
 	(void)d; (void)f;
 	g_poll_calls++;
 	if (!g_poll_done)
 		return LITENPU_POLL_PENDING;
+	if (g_poll_reset_perf) {
+		/* Simulate scheduler starting the next deferred activation inside poll. */
+		g_perf_cycles = g_poll_reset_perf_to;
+		g_perf_stall  = g_poll_reset_stall_to;
+		g_poll_reset_perf = 0;
+	}
 	return g_poll_rc;
 }
 static int g_wait_calls;
@@ -1220,6 +1231,10 @@ static u32 reg_read(struct npu_dev *nd, u32 c, u32 o)
 	(void)nd; (void)c;
 	if (o == LITENPU_REG_IRQ_STATUS)
 		return g_irq_pending ? LITENPU_IRQ_FENCE_DONE : 0u;
+	if (o == LITENPU_REG_PERF_CYCLES)
+		return g_perf_cycles;
+	if (o == LITENPU_REG_PERF_STALL_CYCLES)
+		return g_perf_stall;
 	return 0u;
 }
 static void reg_write(struct npu_dev *nd, u32 c, u32 o, u32 v)
@@ -1271,6 +1286,7 @@ enum {
 	HOOK_WAIT_SEQ = 2,
 	HOOK_UNREG = 3,
 	HOOK_WATCHDOG = 4,
+	HOOK_WRAP = 5,
 };
 static int g_hook_mode;
 static int g_hook_calls;
@@ -1300,6 +1316,13 @@ long kshim_wait_hook(long to)
 		kshim_ktime_now = 30000LL;
 		g_reset_trigger_poll_err = 1;
 		return 0;
+	case HOOK_WRAP:
+		/* First slice advanced the 32-bit hardware counters across wrap. */
+		g_perf_cycles = 0x00000100u;
+		g_perf_stall  = 0x00000010u;
+		g_poll_done   = 1;
+		g_poll_rc     = LITENPU_POLL_DONE;
+		return 1;
 	case HOOK_TIMEOUT:
 	default:
 		jiffies += (unsigned long)to;
@@ -1394,6 +1417,11 @@ static void reset_run(int mode)
 	g_wait_calls = 0;
 	g_poll_done = 0;
 	g_poll_rc = LITENPU_POLL_DONE;
+	g_perf_cycles = 0u;
+	g_perf_stall = 0u;
+	g_poll_reset_perf = 0;
+	g_poll_reset_perf_to = 0u;
+	g_poll_reset_stall_to = 0u;
 	g_prep_calls = 0;
 	g_finish_calls = 0;
 	g_reset_calls = 0;
@@ -1482,6 +1510,44 @@ int main(void)
 	CHECK("wait_watchdog_hw_err_skips_finish", g_finish_calls == 0);
 	CHECK("wait_watchdog_wake_seq_inc", atomic_read(&nd->wait_seq) >= 1);
 	CHECK("wait_watchdog_fence_released", g_bo_live == 0 && idr_count(nd) == 0);
+
+	/*
+	 * 6. Cycle accounting across activation reset inside poll:
+	 *    litenpu_poll() retires the fence and rings the next deferred activation, resetting
+	 *    PERF_CYCLES from 1000 -> 0. Sampling before poll captures the completed activation;
+	 *    sampling after poll would report 0 cycles.
+	 */
+	reset_run(HOOK_TIMEOUT);
+	g_poll_done = 1;
+	g_poll_rc = LITENPU_POLL_DONE;
+	g_poll_reset_perf = 1;
+	g_poll_reset_perf_to = 0u;
+	g_poll_reset_stall_to = 0u;
+	fid = submit_one(nf);
+	g_perf_cycles = 1000u;
+	g_perf_stall  = 200u;
+	rc = wait_one(nf, fid, 100u, &wioc);
+	CHECK("cycles_activation_reset_in_poll_ok", rc == 0 && wioc.status == 0);
+	CHECK("cycles_activation_reset_in_poll_hw", wioc.hw_cycles == 1000ULL);
+	CHECK("cycles_activation_reset_in_poll_stall", wioc.stall_cycles == 200ULL);
+	CHECK("cycles_activation_reset_in_poll_cleanup",
+	      g_bo_live == 0 && idr_count(nd) == 0);
+
+	/*
+	 * 7. 32-bit counter wrap across incremental wait-poll samples:
+	 *    pending poll samples 0xFFFFFF00 / 0xFFFFFFF0, next poll sees wrapped
+	 *    0x100 / 0x10; the packed 64-bit totals must include the wrapped phase once.
+	 */
+	reset_run(HOOK_WRAP);
+	g_poll_done = 0;
+	fid = submit_one(nf);
+	g_perf_cycles = 0xFFFFFF00u;
+	g_perf_stall  = 0xFFFFFFF0u;
+	rc = wait_one(nf, fid, 100u, &wioc);
+	CHECK("cycles_u32_wrap_wait_ok", rc == 0 && wioc.status == 0);
+	CHECK("cycles_u32_wrap_hw", wioc.hw_cycles == ((u64)0xFFFFFF00u + 0x200ULL));
+	CHECK("cycles_u32_wrap_stall", wioc.stall_cycles == ((u64)0xFFFFFFF0u + 0x20ULL));
+	CHECK("cycles_u32_wrap_polls", g_poll_calls == 2 && g_hook_calls == 1);
 
 	npu_queue_release_file(nf);
 	CHECK("wait_final_file_ref", nf->refcount.refcount == 1);
@@ -1582,6 +1648,14 @@ class TestMf22KernelQueue(_Mf22KernelBase):
             "wait_watchdog_reset_called_once",
             "wait_watchdog_hw_err_skips_finish",
             "wait_watchdog_fence_released",
+            "cycles_activation_reset_in_poll_ok",
+            "cycles_activation_reset_in_poll_hw",
+            "cycles_activation_reset_in_poll_stall",
+            "cycles_activation_reset_in_poll_cleanup",
+            "cycles_u32_wrap_wait_ok",
+            "cycles_u32_wrap_hw",
+            "cycles_u32_wrap_stall",
+            "cycles_u32_wrap_polls",
         ):
             self.assertIn(f"PASS {name}", out)
 

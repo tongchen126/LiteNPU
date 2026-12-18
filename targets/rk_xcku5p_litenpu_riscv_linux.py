@@ -9,16 +9,19 @@
 # LiteNPU RISC-V Soft-Core Linux SoC Target for the AliExpress RK-XCKU5P board (XCKU5P-FFVB676-2-I).
 #
 # Pairs a zero-`sbt` pre-generated single-core Linux-capable `VexRiscvSMP` (`sv32` MMU, PLIC, CLINT,
-# Wishbone main-memory: `VexRiscvLitexSmpCluster_Cc1_Iw32Is4096Iy1_Dw32Ds4096Dy1_ITs4DTs4_Ood_Wm`)
-# and 32-bit DDR4 with `LiteNPUCore` (`with_irq=True` wired to PLIC + `soc.json` export for
-# Device-Tree `generic-uio` generation). LiteNPU still accesses DDR4 directly through its own
-# 256-bit LiteDRAMNativePort(s).
+# 128-bit native LiteDRAM I$/D$ ports: `VexRiscvLitexSmpCluster_Cc1_Iw32Is4096Iy1_Dw32Ds4096Dy1_ITs4DTs4_Ldw128_Ood`)
+# and 32-bit DDR4 (256-bit LiteDRAM controller) with `LiteNPUCore` (`with_irq=True` wired to PLIC +
+# `soc.json` export for Device-Tree `generic-uio` generation). The pre-generated `Ldw128` CPU
+# native ports are adapted to the 256-bit DDR4 controller by target-local LiteDRAM-native
+# up-converters; LiteNPU still accesses DDR4 directly through its own 256-bit LiteDRAMNativePort(s).
+# `--with-wishbone-memory` remains available as an explicit fallback (`..._Ood_Wm`).
 #
 
 import importlib.util
 import os
 import shutil
 import sys
+import types
 
 _TARGETS_DIR  = os.path.abspath(os.path.dirname(__file__))
 _LITENPU_ROOT = os.path.abspath(os.path.join(_TARGETS_DIR, ".."))
@@ -37,14 +40,87 @@ from litex.soc.integration.builder import Builder
 
 from litenpu.targets.rk_xcku5p_litenpu_baremetal import LiteNPUSoC as _BaremetalLiteNPUSoC
 
+# RK-XCKU5P Native CPU Memory Bus Adapter -----------------------------------------------------------
+
+def _rk_vexriscv_smp_add_memory_buses(cpu, address_width, data_width):
+    """Connect the VexRiscv SMP I$/D$ native ports to LiteDRAM.
+
+    The pre-generated `Ldw128` cluster exposes 128-bit native memory ports while the RK-XCKU5P
+    DDR4 controller is 256-bit. Adapt each 128-bit CPU port to a 256-bit LiteDRAMNativePort with
+    a LiteDRAM-native up-converter. The VexRiscv bridge emits independent single-word requests
+    (no burst-last signal), so terminate every command at the converter.
+    """
+    from litedram.common import LiteDRAMNativePort
+    from litedram.frontend.adapter import LiteDRAMNativePortUpConverter
+
+    if VexRiscvSMP.wishbone_memory:
+        return
+
+    # Only the pre-generated <=128-bit clusters are available without `sbt`.
+    VexRiscvSMP.litedram_width = 128
+    cpu_width = 128
+    bus_width = int(data_width)
+
+    cpu_ibus = LiteDRAMNativePort(mode="both", address_width=32, data_width=cpu_width)
+    cpu_dbus = LiteDRAMNativePort(mode="both", address_width=32, data_width=cpu_width)
+
+    if bus_width == cpu_width:
+        ibus = cpu_ibus
+        dbus = cpu_dbus
+    elif bus_width == 2*cpu_width:
+        ibus = LiteDRAMNativePort(mode="both", address_width=address_width, data_width=bus_width)
+        dbus = LiteDRAMNativePort(mode="both", address_width=address_width, data_width=bus_width)
+        for port in (cpu_ibus, cpu_dbus):
+            cpu.comb += [
+                port.cmd.last.eq(1),
+                port.flush.eq(0),
+            ]
+        cpu.submodules.rk_ibus_upconverter = LiteDRAMNativePortUpConverter(cpu_ibus, ibus)
+        cpu.submodules.rk_dbus_upconverter = LiteDRAMNativePortUpConverter(cpu_dbus, dbus)
+    else:
+        raise ValueError(
+            f"Unsupported RK-XCKU5P VexRiscvSMP memory bus width {bus_width}; expected 128 or 256."
+        )
+
+    cpu.memory_buses.append(ibus)
+    cpu.memory_buses.append(dbus)
+    cpu.cpu_params.update(
+        # Instruction Memory Bus (Master).
+        o_iBridge_dram_cmd_valid          = cpu_ibus.cmd.valid,
+        i_iBridge_dram_cmd_ready          = cpu_ibus.cmd.ready,
+        o_iBridge_dram_cmd_payload_we     = cpu_ibus.cmd.we,
+        o_iBridge_dram_cmd_payload_addr   = cpu_ibus.cmd.addr,
+        o_iBridge_dram_wdata_valid        = cpu_ibus.wdata.valid,
+        i_iBridge_dram_wdata_ready        = cpu_ibus.wdata.ready,
+        o_iBridge_dram_wdata_payload_data = cpu_ibus.wdata.data,
+        o_iBridge_dram_wdata_payload_we   = cpu_ibus.wdata.we,
+        i_iBridge_dram_rdata_valid        = cpu_ibus.rdata.valid,
+        o_iBridge_dram_rdata_ready        = cpu_ibus.rdata.ready,
+        i_iBridge_dram_rdata_payload_data = cpu_ibus.rdata.data,
+
+        # Data Memory Bus (Master).
+        o_dBridge_dram_cmd_valid          = cpu_dbus.cmd.valid,
+        i_dBridge_dram_cmd_ready          = cpu_dbus.cmd.ready,
+        o_dBridge_dram_cmd_payload_we     = cpu_dbus.cmd.we,
+        o_dBridge_dram_cmd_payload_addr   = cpu_dbus.cmd.addr,
+        o_dBridge_dram_wdata_valid        = cpu_dbus.wdata.valid,
+        i_dBridge_dram_wdata_ready        = cpu_dbus.wdata.ready,
+        o_dBridge_dram_wdata_payload_data = cpu_dbus.wdata.data,
+        o_dBridge_dram_wdata_payload_we   = cpu_dbus.wdata.we,
+        i_dBridge_dram_rdata_valid        = cpu_dbus.rdata.valid,
+        o_dBridge_dram_rdata_ready        = cpu_dbus.rdata.ready,
+        i_dBridge_dram_rdata_payload_data = cpu_dbus.rdata.data,
+    )
+
 # LiteNPURISCVLinuxSoC -----------------------------------------------------------------------------
 
 class LiteNPURISCVLinuxSoC(_BaremetalLiteNPUSoC):
     def __init__(
         self,
-        sys_clk_freq     = 100e6,
-        npu_clk_freq     = None,
-        with_litenpu_irq = True,
+        sys_clk_freq         = 100e6,
+        npu_clk_freq         = None,
+        with_litenpu_irq     = True,
+        with_wishbone_memory = False,
         **kwargs,
     ):
         eff_npu_freq = float(npu_clk_freq) if npu_clk_freq else float(sys_clk_freq)
@@ -63,10 +139,17 @@ class LiteNPURISCVLinuxSoC(_BaremetalLiteNPUSoC):
             f"LiteNPU RISC-V Linux SoC on RK-XCKU5P ({sys_clk_freq/1e6:.1f}MHz DDR4-32b{npu_tag})",
         )
 
-        # The 256-bit DDR4 NativePort would select the non-pre-generated `Ldw256` cluster (requires
-        # `sbt`); route CPU main memory through Wishbone (`_Wm`) instead.
+        # Default to the pre-generated `Ldw128` native-memory cluster (zero `sbt`), adapting its
+        # 128-bit I$/D$ ports to the 256-bit DDR4 controller. `--with-wishbone-memory` remains an
+        # explicit fallback using the pre-generated Wishbone-memory cluster (`_Ood_Wm`).
+        self._use_rk_native_cpu_ports = (
+            kwargs["cpu_type"] == "vexriscv_smp" and
+            not bool(with_wishbone_memory)
+        )
         if kwargs["cpu_type"] == "vexriscv_smp":
-            VexRiscvSMP.wishbone_memory = True
+            VexRiscvSMP.wishbone_memory = bool(with_wishbone_memory)
+            if not with_wishbone_memory:
+                VexRiscvSMP.litedram_width = 128
 
         super().__init__(
             sys_clk_freq     = sys_clk_freq,
@@ -74,6 +157,13 @@ class LiteNPURISCVLinuxSoC(_BaremetalLiteNPUSoC):
             with_litenpu_irq = with_litenpu_irq,
             **kwargs,
         )
+
+    def add_cpu(self, name="vexriscv", variant="standard", reset_address=None, cfu=None):
+        super().add_cpu(name=name, variant=variant, reset_address=reset_address, cfu=cfu)
+        if self._use_rk_native_cpu_ports and hasattr(self.cpu, "add_memory_buses"):
+            self.cpu.add_memory_buses = types.MethodType(
+                _rk_vexriscv_smp_add_memory_buses, self.cpu
+            )
 
 
 LiteNPUSoC = LiteNPURISCVLinuxSoC
@@ -113,13 +203,13 @@ def main():
 
     # Note: `LiteXArgumentParser.parse_args()` automatically calls `VexRiscvSMP.args_fill(parser)`
     # and `VexRiscvSMP.args_read(args)` when `cpu_type="vexriscv_smp"` is set in `set_defaults()`.
-    # Setting `hardware_breakpoints=0` selects the pre-generated netlist in
-    # `pythondata_cpu_vexriscv_smp/verilog/` with zero `sbt` dependency.
+    # Setting `hardware_breakpoints=0` selects the pre-generated native-memory `Ldw128` netlist in
+    # `pythondata_cpu_vexriscv_smp/verilog/` with zero `sbt` dependency; `--with-wishbone-memory`
+    # selects the pre-generated Wishbone-memory `_Ood_Wm` fallback.
     parser.set_defaults(
         cpu_type                             = "vexriscv_smp",
         cpu_variant                          = "linux",
         hardware_breakpoints                 = 0,
-        with_wishbone_memory                 = True,
         uart_name                            = "serial",
         l2_size                              = 0,
         vivado_opt_directive                 = "Explore",
@@ -132,12 +222,13 @@ def main():
     if args.cpu_type == "vexriscv_smp":
         if int(getattr(args, "hardware_breakpoints", 0)) == 0:
             VexRiscvSMP.hardware_breakpoints = 0
-        VexRiscvSMP.wishbone_memory = True
+        VexRiscvSMP.wishbone_memory = bool(getattr(args, "with_wishbone_memory", False))
 
     soc = LiteNPURISCVLinuxSoC(
         toolchain              = args.toolchain,
         sys_clk_freq           = args.sys_clk_freq,
         npu_clk_freq           = args.npu_clk_freq,
+        with_wishbone_memory   = bool(getattr(args, "with_wishbone_memory", False)),
         num_cores              = args.num_cores,
         litenpu_mode           = args.litenpu_mode,
         features               = args.features,

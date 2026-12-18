@@ -31,14 +31,8 @@ xsim.dir/
 *.jou
 *.log
 
-# Local design docs (authoritative docs selectively tracked below)
-doc/*
-!doc/ARCHITECTURE.md
-!doc/COMPATIBILITY.md
-!doc/PRODUCTION_INVENTORY.md
-!doc/adr/
-!doc/adr/**
-!doc/20261216_litenpu_software_refactor_execution_plan.md
+# Local design docs (not tracked)
+doc/
 
 # Local scratchpad, helper scripts & untracked generated reports
 Prompt.txt

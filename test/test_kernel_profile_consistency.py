@@ -1145,6 +1145,7 @@ typedef struct {
     u32 irq_status;
     u32 irq_enable;
     u32 perf;
+    u32 stall;
     u64 ring_base;
     u32 ring_order;
     u64 base_regs[8];
@@ -1153,6 +1154,13 @@ typedef struct {
     u32 held_jobs;
     bool fault_next;
     u32 fault_mask;
+    bool cyc_script_en;
+    bool cyc_hold_first;
+    bool cyc_busy;
+    u32 cyc_script_n;
+    u32 cyc_script_idx;
+    u32 cyc_script_perf[8];
+    u32 cyc_script_stall[8];
 } ku_core_t;
 
 typedef struct {
@@ -1260,7 +1268,7 @@ static u32 ku_dtype_mask(void)
 
 static u32 ku_cmdq_status(const ku_core_t *kc)
 {
-    if (kc->held) {
+    if (kc->held || kc->cyc_busy) {
         return LITENPU_CMDQ_STATUS_BUSY;
     }
     if ((kc->status & LITENPU_STATUS_ERR_MASK) != 0u) {
@@ -1295,7 +1303,8 @@ static u32 ku_reg_read32(struct npu_dev *nd, u32 core_id, u32 offset)
     case LITENPU_REG_TOPOLOGY_INFO:      return ku_topology();
     case LITENPU_REG_VRAM_BYTES_LO:      return (u32)(KU_VRAM_BYTES & 0xFFFFFFFFULL);
     case LITENPU_REG_VRAM_BYTES_HI:      return (u32)(KU_VRAM_BYTES >> 32);
-    case LITENPU_REG_STATUS:             return kc->held ? (u32)LITENPU_STATUS_BUSY : kc->status;
+    case LITENPU_REG_STATUS:             return (kc->held || kc->cyc_busy) ?
+                                                      (u32)LITENPU_STATUS_BUSY : kc->status;
     case LITENPU_REG_CMDQ_STATUS:        return ku_cmdq_status(kc);
     case LITENPU_REG_CMDQ_RPTR:          return kc->rptr;
     case LITENPU_REG_CMDQ_COMPLETED_SEQ: return kc->completed_seq;
@@ -1304,7 +1313,7 @@ static u32 ku_reg_read32(struct npu_dev *nd, u32 core_id, u32 offset)
     case LITENPU_REG_IRQ_STATUS:         return kc->irq_status;
     case LITENPU_REG_IRQ_ENABLE:         return kc->irq_enable;
     case LITENPU_REG_PERF_CYCLES:        return kc->perf;
-    case LITENPU_REG_PERF_STALL_CYCLES:  return 0u;
+    case LITENPU_REG_PERF_STALL_CYCLES:  return kc->stall;
     default:                             return 0u;
     }
 }
@@ -1336,6 +1345,7 @@ static void ku_reg_write32(struct npu_dev *nd, u32 core_id, u32 offset, u32 val)
             kc->status = 0u;
             kc->irq_status = 0u;
             kc->perf = 0u;
+            kc->stall = 0u;
             kc->held = false;
             kc->held_wptr = 0u;
             kc->held_jobs = 0u;
@@ -1349,6 +1359,10 @@ static void ku_reg_write32(struct npu_dev *nd, u32 core_id, u32 offset, u32 val)
             kc->rptr = 0u;
             kc->status &= ~LITENPU_STATUS_ERR_MASK;
             kc->irq_status = 0u;
+            if (kc->cyc_script_en) {
+                kc->perf = 0u;
+                kc->stall = 0u;
+            }
             kc->held = false;
             kc->held_wptr = 0u;
             kc->held_jobs = 0u;
@@ -1377,6 +1391,20 @@ static void ku_reg_write32(struct npu_dev *nd, u32 core_id, u32 offset, u32 val)
             kc->held_jobs += 1u;
             return;
         }
+        if (kc->cyc_script_en && kc->cyc_hold_first) {
+            /* Start the first activation and keep it busy until the test releases it. */
+            kc->cyc_hold_first = false;
+            kc->cyc_busy = true;
+            kc->wptr = val;
+            kc->perf = 0u;
+            kc->stall = 0u;
+            return;
+        }
+        if (val == kc->rptr) {
+            /* No new work pending (e.g. pointer reset to 0): no activation/completion. */
+            kc->wptr = val;
+            return;
+        }
         kc->wptr = val;
         if (kc->fault_next) {
             kc->status = kc->fault_mask & LITENPU_STATUS_ERR_MASK;
@@ -1388,7 +1416,18 @@ static void ku_reg_write32(struct npu_dev *nd, u32 core_id, u32 offset, u32 val)
         kc->completed_seq += 1u;
         kc->status = LITENPU_STATUS_DONE;
         kc->irq_status |= LITENPU_IRQ_FENCE_DONE;
-        kc->perf += 1u;
+        if (kc->cyc_script_en) {
+            u32 idx = kc->cyc_script_idx;
+            u32 n = kc->cyc_script_n;
+            /* Model a fresh activation: PERF_* reset to 0 then run to this job's count. */
+            kc->perf  = (idx < n) ? kc->cyc_script_perf[idx] : 0u;
+            kc->stall = (idx < n) ? kc->cyc_script_stall[idx] : 0u;
+            if (idx < n) {
+                kc->cyc_script_idx = idx + 1u;
+            }
+        } else {
+            kc->perf += 1u;
+        }
         break;
     default:
         break;
@@ -1401,6 +1440,28 @@ static void ku_hold_core(u32 core_id)
     kc->held = true;
     kc->held_wptr = kc->wptr;
     kc->held_jobs = 0u;
+}
+
+/* Complete the currently held scripted activation using the next scripted cycle counts. */
+static void ku_cyc_complete_held(u32 core_id)
+{
+    ku_core_t *kc = &g_cores[core_id];
+    u32 idx = kc->cyc_script_idx;
+    u32 n = kc->cyc_script_n;
+
+    if (idx < n) {
+        kc->perf  = kc->cyc_script_perf[idx];
+        kc->stall = kc->cyc_script_stall[idx];
+        kc->cyc_script_idx = idx + 1u;
+    } else {
+        kc->perf = 0u;
+        kc->stall = 0u;
+    }
+    kc->rptr = kc->wptr;
+    kc->completed_seq += 1u;
+    kc->status = LITENPU_STATUS_DONE;
+    kc->irq_status |= LITENPU_IRQ_FENCE_DONE;
+    kc->cyc_busy = false;
 }
 
 static void ku_release_core(u32 core_id)
@@ -2628,6 +2689,178 @@ static int ku_case_graph_reloc_binding(void)
     return 0;
 }
 
+/* Case 5: Kernel Cycle Accounting Across Per-Activation PERF_CYCLES Resets -------------------- */
+
+static int ku_case_cycle_accounting(void)
+{
+    struct npu_dev *nd = NULL;
+    struct npu_file *nf = NULL;
+    litenpu_hw_tile_desc_t d;
+    litenpu_hw_tile_desc_t descs[20];
+    struct npu_space_binding bind;
+    struct npu_ioc_submit subs[4];
+    struct npu_ioc_submit_batch batch;
+    struct npu_ioc_wait wioc;
+    struct npu_ioc_device_stats dstats;
+    ku_core_t *kc;
+    u32 g = 0u;
+    u32 bo = 0u;
+    u32 fence = 0u;
+    u32 i;
+    int rc;
+
+    rc = ku_setup(&nd, &nf, KU_NUM_CORES_ONE);
+    KU_CHECK("cyc_setup_ok", rc == 0 && nd != NULL && nf != NULL);
+    ku_make_fill_desc(&d);
+    for (i = 0u; i < 20u; ++i) {
+        descs[i] = d;
+    }
+    rc = ku_graph_create(nf, descs, 20u, 0u, 0u, 0u, 0ULL, &g, NULL);
+    KU_CHECK("cyc_graph_create_ok", rc == 0 && g != 0u);
+    KU_CHECK("cyc_bo_create_ok",
+             ku_bo_create(nf, KU_BO_SIZE_BYTES, NPU_BO_FLAG_HOST_RW, &bo) == 0 &&
+             bo != 0u);
+    ku_fill_binding(&bind, NPU_SPACE_OUTPUT, bo, 0ULL);
+
+    /* Small ring (32 slots) holds one 21-slot job -> batch items 2..4 are software-deferred and
+     * start one per wait poll, each on a fresh hardware activation (PERF_CYCLES reset to 0). */
+    nd->ldev->cores[0].ring_order = 5u;
+    nd->ldev->cores[0].ring_size  = 32u;
+    nd->ldev->cores[0].ring_mask  = 31u;
+
+    kc = &g_cores[0];
+    kc->cyc_script_en = true;
+    kc->cyc_hold_first = true;
+    kc->cyc_busy = false;
+    kc->cyc_script_n = 4u;
+    kc->cyc_script_idx = 0u;
+    kc->cyc_script_perf[0] = 1000u;
+    kc->cyc_script_perf[1] = 2000u;
+    kc->cyc_script_perf[2] = 3000u;
+    kc->cyc_script_perf[3] = 4000u;
+    kc->cyc_script_stall[0] = 10u;
+    kc->cyc_script_stall[1] = 20u;
+    kc->cyc_script_stall[2] = 30u;
+    kc->cyc_script_stall[3] = 40u;
+
+    memset(subs, 0, sizeof(subs));
+    for (i = 0u; i < 4u; ++i) {
+        subs[i].bindings_ptr = (u64)(uintptr_t)&bind;
+        subs[i].graph_handle = g;
+        subs[i].num_bindings = 1u;
+        subs[i].priority = NPU_PRIO_NORMAL;
+        subs[i].repeat = 1u;
+    }
+    memset(&batch, 0, sizeof(batch));
+    batch.submits_ptr = (u64)(uintptr_t)subs;
+    batch.fences_out_ptr = 0ULL;
+    batch.num_submits = 4u;
+    batch.flags = NPU_BATCH_GROUP_FENCE;
+    rc = (int)npu_ioctl_submit_batch(nf, (unsigned long)&batch);
+    KU_CHECK("cyc_batch_submit_ok",
+             rc == 0 && batch.group_fence != 0u && kc->cyc_busy &&
+             kc->cyc_script_idx == 0u && kc->perf == 0u);
+    ku_cyc_complete_held(0u);
+    KU_CHECK("cyc_batch_first_activation_complete",
+             kc->perf == 1000u && kc->stall == 10u &&
+             kc->completed_seq == 1u && !kc->cyc_busy);
+
+    rc = ku_wait(nf, batch.group_fence, KU_WAIT_LONG_MS, &wioc);
+    KU_CHECK("cyc_batch_group_wait_ok", rc == 0 && wioc.status == 0);
+    KU_CHECK("cyc_batch_group_hw_sum", wioc.hw_cycles == 10000ULL);
+    KU_CHECK("cyc_batch_group_stall_sum", wioc.stall_cycles == 100ULL);
+    KU_CHECK("cyc_batch_all_activations_consumed", kc->cyc_script_idx == 4u);
+
+    memset(&dstats, 0, sizeof(dstats));
+    rc = (int)npu_ioctl_query_stats(nf, (unsigned long)&dstats);
+    KU_CHECK("cyc_query_stats_batch_ok",
+             rc == 0 && dstats.total_hw_cycles == 10000ULL &&
+             dstats.total_stall_cycles == 100ULL);
+    memset(&dstats, 0, sizeof(dstats));
+    rc = (int)npu_ioctl_query_stats(nf, (unsigned long)&dstats);
+    KU_CHECK("cyc_query_stats_idle_no_double_count",
+             rc == 0 && dstats.total_hw_cycles == 10000ULL &&
+             dstats.total_stall_cycles == 100ULL);
+
+    /* Batch=1 sync activation with exactly the same cycle count as the prior activation final
+     * (4000) must still count a fresh 4000 cycles, not 0 due to an unreset software baseline. */
+    kc->cyc_script_n = 1u;
+    kc->cyc_script_idx = 0u;
+    kc->cyc_script_perf[0] = 4000u;
+    kc->cyc_script_stall[0] = 40u;
+    kc->cyc_hold_first = false;
+    kc->cyc_busy = false;
+    fence = 0u;
+    rc = ku_submit(nf, g, &bind, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence);
+    KU_CHECK("cyc_sync_submit_ok", rc == 0 && fence != 0u && kc->perf == 4000u);
+    rc = ku_wait(nf, fence, KU_WAIT_LONG_MS, &wioc);
+    KU_CHECK("cyc_sync_wait_ok", rc == 0 && wioc.status == 0);
+    KU_CHECK("cyc_sync_equal_count_hw", wioc.hw_cycles == 4000ULL);
+    KU_CHECK("cyc_sync_equal_count_stall", wioc.stall_cycles == 40ULL);
+    memset(&dstats, 0, sizeof(dstats));
+    rc = (int)npu_ioctl_query_stats(nf, (unsigned long)&dstats);
+    KU_CHECK("cyc_query_stats_sync_total",
+             rc == 0 && dstats.total_hw_cycles == 14000ULL &&
+             dstats.total_stall_cycles == 140ULL);
+
+    ku_release_file_full(nf);
+    ku_teardown(nd);
+    KU_CHECK("cyc_sync_shutdown_frees_allocations", ku_all_allocs_freed());
+
+    /* Two cores: per-core cumulative snapshots/union must sum both cores' activations. */
+    rc = ku_setup(&nd, &nf, KU_NUM_CORES_TWO);
+    KU_CHECK("cyc_mc_setup_ok", rc == 0 && nd != NULL && nf != NULL);
+    rc = ku_graph_create(nf, &d, 1u, 0u, 0u, 0u, 0ULL, &g, NULL);
+    KU_CHECK("cyc_mc_graph_create_ok", rc == 0 && g != 0u);
+    KU_CHECK("cyc_mc_bo_create_ok",
+             ku_bo_create(nf, KU_BO_SIZE_BYTES, NPU_BO_FLAG_HOST_RW, &bo) == 0 &&
+             bo != 0u);
+    ku_fill_binding(&bind, NPU_SPACE_OUTPUT, bo, 0ULL);
+
+    g_cores[0].cyc_script_en = true;
+    g_cores[0].cyc_script_n = 1u;
+    g_cores[0].cyc_script_idx = 0u;
+    g_cores[0].cyc_script_perf[0] = 500u;
+    g_cores[0].cyc_script_stall[0] = 5u;
+    g_cores[1].cyc_script_en = true;
+    g_cores[1].cyc_script_n = 1u;
+    g_cores[1].cyc_script_idx = 0u;
+    g_cores[1].cyc_script_perf[0] = 900u;
+    g_cores[1].cyc_script_stall[0] = 9u;
+
+    memset(subs, 0, sizeof(subs));
+    for (i = 0u; i < 2u; ++i) {
+        subs[i].bindings_ptr = (u64)(uintptr_t)&bind;
+        subs[i].graph_handle = g;
+        subs[i].num_bindings = 1u;
+        subs[i].priority = NPU_PRIO_NORMAL;
+        subs[i].repeat = 1u;
+    }
+    memset(&batch, 0, sizeof(batch));
+    batch.submits_ptr = (u64)(uintptr_t)subs;
+    batch.fences_out_ptr = 0ULL;
+    batch.num_submits = 2u;
+    batch.flags = NPU_BATCH_GROUP_FENCE;
+    rc = (int)npu_ioctl_submit_batch(nf, (unsigned long)&batch);
+    KU_CHECK("cyc_mc_batch_submit_ok",
+             rc == 0 && batch.group_fence != 0u &&
+             g_cores[0].cyc_script_idx == 1u && g_cores[1].cyc_script_idx == 1u);
+    rc = ku_wait(nf, batch.group_fence, KU_WAIT_LONG_MS, &wioc);
+    KU_CHECK("cyc_mc_group_wait_ok", rc == 0 && wioc.status == 0);
+    KU_CHECK("cyc_mc_group_hw_sum",
+             wioc.hw_cycles == 1400ULL && wioc.stall_cycles == 14ULL);
+    memset(&dstats, 0, sizeof(dstats));
+    rc = (int)npu_ioctl_query_stats(nf, (unsigned long)&dstats);
+    KU_CHECK("cyc_mc_query_stats",
+             rc == 0 && dstats.total_hw_cycles == 1400ULL &&
+             dstats.total_stall_cycles == 14ULL);
+
+    ku_release_file_full(nf);
+    ku_teardown(nd);
+    KU_CHECK("cyc_shutdown_frees_allocations", ku_all_allocs_freed());
+    return 0;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -2637,7 +2870,8 @@ static const ku_case_t g_ku_cases[] = {
     { "graph_validation",        ku_case_graph_validation },
     { "submit_bo_pins",          ku_case_submit_bo_pins },
     { "group_timeout_release",   ku_case_group_timeout_release },
-    { "graph_reloc_binding",     ku_case_graph_reloc_binding }
+    { "graph_reloc_binding",     ku_case_graph_reloc_binding },
+    { "cycle_accounting",        ku_case_cycle_accounting }
 };
 
 int main(int argc, char **argv)
@@ -2935,6 +3169,21 @@ class TestKernelProfileConsistency(unittest.TestCase):
              "reloc_v2_reject_bad_abi", "reloc_v2_reject_prev_v2_abi",
              "reloc_v2_reject_bad_size",
              "reloc_v2_shutdown_frees_allocations"),
+        )
+
+    def test_09_kernel_uapi_cycle_accounting_across_activation_resets(self) -> None:
+        self._run_uapi_case(
+            "cycle_accounting",
+            ("cyc_batch_submit_ok", "cyc_batch_first_activation_complete",
+             "cyc_batch_group_wait_ok", "cyc_batch_group_hw_sum",
+             "cyc_batch_group_stall_sum", "cyc_batch_all_activations_consumed",
+             "cyc_query_stats_batch_ok", "cyc_query_stats_idle_no_double_count",
+             "cyc_sync_submit_ok", "cyc_sync_wait_ok",
+             "cyc_sync_equal_count_hw", "cyc_sync_equal_count_stall",
+             "cyc_query_stats_sync_total", "cyc_sync_shutdown_frees_allocations",
+             "cyc_mc_batch_submit_ok", "cyc_mc_group_wait_ok",
+             "cyc_mc_group_hw_sum", "cyc_mc_query_stats",
+             "cyc_shutdown_frees_allocations"),
         )
 
 

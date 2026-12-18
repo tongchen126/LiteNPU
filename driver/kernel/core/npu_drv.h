@@ -324,6 +324,8 @@ void npu_init_platform_hooks(litenpu_platform_hooks_t *hooks);
 int  npu_queue_init(struct npu_dev *nd);
 void npu_queue_shutdown(struct npu_dev *nd);
 void npu_core_handle_irq(struct npu_dev *nd, u32 core_id);
+bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
+				       u32 offset, u32 val);
 
 long npu_ioctl_query_device(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_query_stats(struct npu_file *nf, unsigned long arg);

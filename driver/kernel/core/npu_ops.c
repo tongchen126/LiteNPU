@@ -172,6 +172,9 @@ static void npu_bops_reg_write32(void *bctx, uint32_t core_id,
 {
 	struct npu_dev *nd = bctx;
 
+	/* Preserve hardware cycle accounting across CommandRing start/reset writes. */
+	if (npu_core_cycles_guarded_reg_write(nd, core_id, reg_offset, val))
+		return;
 	nd->transport->reg_write32(nd, core_id, reg_offset, val);
 }
 

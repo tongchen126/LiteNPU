@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -27,6 +29,40 @@ _TARGETS_DIR = _REPO_ROOT / "targets"
 _BAREMETAL   = _TARGETS_DIR / "rk_xcku5p_litenpu_baremetal.py"
 _LINUX       = _TARGETS_DIR / "rk_xcku5p_litenpu_riscv_linux.py"
 _PCIE        = _TARGETS_DIR / "rk_xcku5p_litenpu_pcie.py"
+
+# Subprocess wrapper that records the `controller_settings` passed to `SoCCore.add_sdram()`
+# while running a target script unchanged (keeps targets out of the test process).
+_SDRAM_CAPTURE_WRAPPER = r"""
+import json, os, runpy, sys
+from litex.soc.integration.soc_core import SoCCore
+
+recorded = []
+_orig_add_sdram = SoCCore.add_sdram
+
+def _capture_add_sdram(self, *args, **kwargs):
+    settings = kwargs.get("controller_settings")
+    module = kwargs.get("module")
+    recorded.append({
+        "name": args[0] if args else kwargs.get("name"),
+        "module": type(module).__name__ if module is not None else None,
+        "size": kwargs.get("size"),
+        "l2_cache_size": kwargs.get("l2_cache_size"),
+        "controller_settings": None if settings is None else {
+            key: getattr(settings, key) for key in (
+                "cmd_buffer_depth", "cmd_buffer_buffered", "read_time", "write_time",
+                "refresh_postponing", "with_auto_precharge", "with_bandwidth",
+            )
+        },
+    })
+    return _orig_add_sdram(self, *args, **kwargs)
+
+SoCCore.add_sdram = _capture_add_sdram
+target = sys.argv[1]
+sys.argv = [target] + sys.argv[2:]
+runpy.run_path(target, run_name="__main__")
+with open(os.environ["LITENPU_SDRAM_CAPTURE_JSON"], "w", encoding="utf-8") as f:
+    json.dump(recorded, f, indent=2)
+"""
 
 
 def _has_rk_platform() -> bool:
@@ -66,22 +102,82 @@ def _parse_csr(path: Path) -> tuple[dict[str, str], dict[str, int], dict[str, tu
 
 @unittest.skipUnless(_has_rk_platform(), "litex_boards.platforms.aliexpress_rk_xcku5p not installed.")
 class TestRKXCKU5PTargets(unittest.TestCase):
-    def _elaborate(self, case: str, target: Path, *extra: str) -> Path:
+    def _elaborate(
+        self, case: str, target: Path, *extra: str,
+        trap_sbt: bool = False, capture_sdram: bool = False,
+    ) -> Path:
         out = get_build_dir("test_targets_rk_xcku5p", case)
         if out.exists():
             shutil.rmtree(out)
         out.mkdir(parents=True)
-        cmd  = [sys.executable, str(target), "--build", "--no-compile", "--output-dir", str(out), *extra]
+        env = get_tool_env()
+        trap_log = out / "sbt_trap.log"
+        if trap_sbt:
+            trap_dir = out / "sbt_trap_bin"
+            trap_dir.mkdir()
+            trap = trap_dir / "sbt"
+            trap.write_text(
+                "#!/bin/sh\n"
+                'if [ -n "$SBT_TRAP_LOG" ]; then echo "SBT_INVOKED: $*" >> "$SBT_TRAP_LOG"; fi\n'
+                "exit 97\n",
+                encoding="utf-8",
+            )
+            trap.chmod(0o755)
+            env["PATH"] = f"{trap_dir}{os.pathsep}{env.get('PATH', '')}"
+            env["SBT_TRAP_LOG"] = str(trap_log)
+        target_args = ["--build", "--no-compile", "--output-dir", str(out), *extra]
+        if capture_sdram:
+            capture_path = out / "sdram_controller_capture.json"
+            env["LITENPU_SDRAM_CAPTURE_JSON"] = str(capture_path)
+            cmd = [sys.executable, "-c", _SDRAM_CAPTURE_WRAPPER, str(target), *target_args]
+        else:
+            cmd = [sys.executable, str(target), *target_args]
         proc = subprocess.run(
-            cmd, cwd=_REPO_ROOT, env=get_tool_env(), capture_output=True, text=True,
+            cmd, cwd=_REPO_ROOT, env=env, capture_output=True, text=True,
             timeout=900, check=False,
         )
         self.assertEqual(
             proc.returncode, 0,
             f"{cmd} failed:\n{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}",
         )
+        if trap_sbt and trap_log.is_file() and trap_log.read_text(encoding="utf-8").strip() != "":
+            log = trap_log.read_text(encoding="utf-8")
+            self.fail(f"Target invoked `sbt` (expected pre-generated netlist):\n{log}")
+        if capture_sdram:
+            self.assertTrue(
+                (out / "sdram_controller_capture.json").is_file(),
+                f"sdram controller capture missing in {out}",
+            )
         self.assertTrue((out / "csr.csv").is_file(), f"csr.csv missing in {out}")
         return out
+
+    def _assert_tuned_sdram(self, out: Path) -> None:
+        capture = json.loads((out / "sdram_controller_capture.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(capture), 1, f"Unexpected add_sdram() calls: {capture}")
+        record = capture[0]
+        self.assertEqual(record["name"], "sdram")
+        self.assertEqual(record["module"], "MT40A512M16")
+        self.assertEqual(record["size"], 0x4000_0000)
+        self.assertEqual(record["l2_cache_size"], 0)
+        self.assertEqual(record["controller_settings"], {
+            "cmd_buffer_depth": 16,
+            "cmd_buffer_buffered": False,
+            "read_time": 128,
+            "write_time": 64,
+            "refresh_postponing": 4,
+            "with_auto_precharge": True,
+            "with_bandwidth": False,
+        })
+        # Effective elaboration signatures of the tuned settings in the generated controller RTL.
+        gw = (out / "gateware" / "aliexpress_rk_xcku5p.v").read_text(encoding="utf-8")
+        self.assertRegex(gw, r"\w*time0 <= 7'd127;")
+        self.assertRegex(gw, r"\w*time1 <= 6'd63;")
+        self.assertRegex(gw, r"\w*postponer_count <= 3'd3;")
+        self.assertRegex(
+            gw,
+            r"\w*bankmachine0_syncfifo0_writable = "
+            r"\(\w*bankmachine0_level != 5'd16\);",
+        )
 
     def test_00_parser_style_and_alignment(self) -> None:
         scripts = _scripts_dir()
@@ -100,7 +196,8 @@ class TestRKXCKU5PTargets(unittest.TestCase):
                 self.assertEqual(issues, [], f"{script_name} reported issues: {issues}")
 
     def test_01_baremetal_default(self) -> None:
-        out = self._elaborate("bm_default", _BAREMETAL)
+        out = self._elaborate("bm_default", _BAREMETAL, capture_sdram=True)
+        self._assert_tuned_sdram(out)
         consts, bases, regions = _parse_csr(out / "csr.csv")
         self.assertEqual(consts["litenpu_dma_bus_width"], "256")
         self.assertEqual(
@@ -134,18 +231,64 @@ class TestRKXCKU5PTargets(unittest.TestCase):
         for name in ("litenpu", "litenpu1", "spisdcard", "spiflash", "dna", "buttons"):
             self.assertIn(name, bases, f"CSR bank `{name}` missing")
 
-    def test_03_riscv_linux(self) -> None:
-        out = self._elaborate("linux", _LINUX, "--with-sdcard")
-        consts, bases, _ = _parse_csr(out / "csr.csv")
+    def test_03_riscv_linux_native_cpu_memory(self) -> None:
+        out = self._elaborate("linux", _LINUX, "--with-sdcard", trap_sbt=True, capture_sdram=True)
+        self._assert_tuned_sdram(out)
+        consts, bases, regions = _parse_csr(out / "csr.csv")
         self.assertIn("config_cpu_type_vexriscv_smp", consts)
+        self.assertIn("config_cpu_variant_linux", consts)
         self.assertEqual(consts["litenpu_dma_bus_width"], "256")
-        self.assertTrue((out / "soc.json").is_file())
+        self.assertEqual(
+            (consts["litenpu_tile_m"], consts["litenpu_tile_n"], consts["litenpu_tile_k"]),
+            ("16", "32", "32"),
+        )
+        self.assertEqual(consts["litenpu_feature_mask"], "3")
+        self.assertEqual(consts["litenpu_num_cores"], "1")
+        self.assertEqual(consts["litenpu_mem_is_device_local"], "0")
+        self.assertEqual(consts["litenpu_dma_phys_offset_lo"], str(0x40000000))
+        self.assertEqual(consts["litenpu_dma_phys_offset_hi"], "0")
+        self.assertEqual(consts["litenpu_interrupt"], "3")
+        self.assertEqual(regions["main_ram"], (0x40000000, 0x40000000))
         self.assertIn("sdcard", bases)
+        self.assertIn("litenpu", bases)
+        self.assertTrue((out / "soc.json").is_file())
+        soc = json.loads((out / "soc.json").read_text(encoding="utf-8"))
+        self.assertEqual(soc["memories"]["main_ram"]["base"], 0x40000000)
+        self.assertEqual(soc["memories"]["main_ram"]["size"], 0x40000000)
+
+        # Default CPU memory path must be the pre-generated zero-`sbt` native 128-bit cluster,
+        # adapted to the 256-bit DDR4 controller, not the Wishbone-memory fallback.
+        tcl = (out / "gateware" / "aliexpress_rk_xcku5p.tcl").read_text(encoding="utf-8")
+        self.assertIn("_Ldw128_Ood.v", tcl)
+        self.assertNotIn("_Ood_Wm.v", tcl)
+        self.assertNotIn("Ldw256", tcl)
+        gw = (out / "gateware" / "aliexpress_rk_xcku5p.v").read_text(encoding="utf-8")
+        self.assertIn("VexRiscvLitexSmpCluster_Cc1_Iw32Is4096Iy1_Dw32Ds4096Dy1_ITs4DTs4_Ldw128_Ood", gw)
+        self.assertNotIn("_Ood_Wm", gw)
+        self.assertIn("rk_ibus_upconverter (LiteDRAMNativePortUpConverter)", gw)
+        self.assertIn("rk_dbus_upconverter (LiteDRAMNativePortUpConverter)", gw)
+        self.assertRegex(gw, r"\.iBridge_dram_cmd_payload_addr\s*\([A-Za-z0-9_]+_cpu_ibus_cmd_payload_addr\)")
+        self.assertRegex(gw, r"\.dBridge_dram_cmd_payload_addr\s*\([A-Za-z0-9_]+_cpu_dbus_cmd_payload_addr\)")
+        self.assertRegex(gw, r"assign [A-Za-z0-9_]+_litedramnativeport0_cmd_valid = [A-Za-z0-9_]+_ibus_cmd_valid;")
+        self.assertRegex(gw, r"assign [A-Za-z0-9_]+_litedramnativeport1_cmd_valid = [A-Za-z0-9_]+_dbus_cmd_valid;")
+        self.assertNotIn("No Direct Memory Bus", gw)
+
+    def test_03b_riscv_linux_wishbone_fallback(self) -> None:
+        out = self._elaborate("linux_wishbone", _LINUX, "--with-wishbone-memory", trap_sbt=True)
+        consts, _, regions = _parse_csr(out / "csr.csv")
+        self.assertIn("config_cpu_variant_linux", consts)
+        self.assertEqual(consts["litenpu_dma_bus_width"], "256")
+        self.assertEqual(regions["main_ram"], (0x40000000, 0x40000000))
         tcl = (out / "gateware" / "aliexpress_rk_xcku5p.tcl").read_text(encoding="utf-8")
         self.assertIn("_Ood_Wm.v", tcl)
+        self.assertNotIn("_Ldw128_Ood.v", tcl)
+        gw = (out / "gateware" / "aliexpress_rk_xcku5p.v").read_text(encoding="utf-8")
+        self.assertIn("_Ood_Wm", gw)
+        self.assertNotIn("rk_ibus_upconverter", gw)
 
     def test_04_pcie_default(self) -> None:
-        out = self._elaborate("pcie_default", _PCIE, "--driver")
+        out = self._elaborate("pcie_default", _PCIE, "--driver", capture_sdram=True)
+        self._assert_tuned_sdram(out)
         consts, bases, _ = _parse_csr(out / "csr.csv")
         expected = {
             "ctrl": 0xF0000000, "litenpu": 0xF0002000, "pcie_dma0": 0xF0002800,

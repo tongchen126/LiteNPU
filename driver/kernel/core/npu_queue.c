@@ -62,8 +62,19 @@ int npu_errno_from_litenpu(int rc)
 
 /*
  * Fold the current HW cycle counters into the cumulative per-core totals.
- * Caller holds `nd->irq_lock`; the CSR reads are inside the lock so a concurrent baseline reset
- * (`npu_prepare_core_cycle_baseline`) can never be interleaved between read and delta update.
+ *
+ * Hardware `PERF_CYCLES` / `PERF_STALL_CYCLES` expose the per-CommandRing-activation
+ * `batch_cycles` / `batch_stall_cycles` registers: they count from 0 on each IDLE -> ACTIVE
+ * activation, stop at the final value when the ring returns to IDLE, and are cleared by
+ * `CMDQ_CTRL_ABORT` / `CTRL_SOFT_RESET`. They are therefore *not* monotonic across activations.
+ *
+ * Within one activation the 32-bit counter may wrap; a modulo-2^32 delta between samples is
+ * exact. Activation starts and resets zero `last_perf_cyc` / `last_stall_cyc` via
+ * `npu_core_cycles_guarded_reg_write()` (the kernel MMIO write path used by the scheduler), so
+ * the next sample after a reset accumulates the full new activation from 0 without ambiguity.
+ *
+ * Caller holds `nd->irq_lock`; the CSR reads are inside the lock so a concurrent sample / reset
+ * cannot interleave between read and delta update.
  */
 static void npu_sample_core_cycles_locked(struct npu_dev *nd, u32 core_id,
 					  u64 *total_hw_out, u64 *total_stall_out)
@@ -77,10 +88,8 @@ static void npu_sample_core_cycles_locked(struct npu_dev *nd, u32 core_id,
 	cur_perf  = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_CYCLES);
 	cur_stall = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_STALL_CYCLES);
 
-	delta_perf  = (cur_perf >= chw->last_perf_cyc) ?
-		      (cur_perf - chw->last_perf_cyc) : cur_perf;
-	delta_stall = (cur_stall >= chw->last_stall_cyc) ?
-		      (cur_stall - chw->last_stall_cyc) : cur_stall;
+	delta_perf  = (u32)(cur_perf - chw->last_perf_cyc);
+	delta_stall = (u32)(cur_stall - chw->last_stall_cyc);
 	chw->last_perf_cyc       = cur_perf;
 	chw->last_stall_cyc      = cur_stall;
 	chw->total_hw_cycles    += (u64)delta_perf;
@@ -91,6 +100,34 @@ static void npu_sample_core_cycles_locked(struct npu_dev *nd, u32 core_id,
 		*total_stall_out = chw->total_stall_cycles;
 }
 
+/*
+ * Post-doorbell settle sample for an append while the ring was already busy.
+ * A normal append leaves the same activation running (monotonic modulo delta). In the tiny race
+ * where the ring drained to IDLE between the status read and the doorbell write, the controller
+ * starts a fresh activation from 0; a negative signed delta detects that reset and counts the
+ * new activation's progressed cycles instead of wrapping the software delta.
+ */
+static void npu_sample_core_cycles_after_append_locked(struct npu_dev *nd, u32 core_id)
+{
+	struct npu_core_hw *chw = &nd->cores[core_id];
+	u32 cur_perf;
+	u32 cur_stall;
+	u32 delta_perf;
+	u32 delta_stall;
+
+	cur_perf  = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_CYCLES);
+	cur_stall = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_STALL_CYCLES);
+
+	delta_perf  = ((int)(cur_perf - chw->last_perf_cyc) < 0) ?
+		      cur_perf : (u32)(cur_perf - chw->last_perf_cyc);
+	delta_stall = ((int)(cur_stall - chw->last_stall_cyc) < 0) ?
+		      cur_stall : (u32)(cur_stall - chw->last_stall_cyc);
+	chw->last_perf_cyc       = cur_perf;
+	chw->last_stall_cyc      = cur_stall;
+	chw->total_hw_cycles    += (u64)delta_perf;
+	chw->total_stall_cycles += (u64)delta_stall;
+}
+
 static void npu_sample_core_cycles(struct npu_dev *nd, u32 core_id,
 				   u64 *total_hw_out, u64 *total_stall_out)
 {
@@ -99,6 +136,66 @@ static void npu_sample_core_cycles(struct npu_dev *nd, u32 core_id,
 	spin_lock_irqsave(&nd->irq_lock, flags);
 	npu_sample_core_cycles_locked(nd, core_id, total_hw_out, total_stall_out);
 	spin_unlock_irqrestore(&nd->irq_lock, flags);
+}
+
+/*
+ * Kernel MMIO write guard for the three register writes that can start or clear a CommandRing
+ * activation:
+ *   - `CMDQ_WPTR` doorbell written while the ring is idle and the pointer changes;
+ *   - `CMDQ_CTRL` abort (`clr_all`);
+ *   - `CTRL` soft reset.
+ * Fold the old/current cycle counter before the hardware reset and restart accumulation from 0
+ * after a new activation/reset begins. Returns true when the write was performed here.
+ */
+bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
+				       u32 offset, u32 val)
+{
+	struct npu_core_hw *chw;
+	unsigned long flags;
+	u32 cmdq_st = 0u;
+	u32 rptr = 0u;
+	bool is_wptr;
+	bool is_abort;
+	bool is_soft_reset;
+	bool starts_activation = false;
+	bool reset_after;
+
+	if (!nd || !nd->transport ||
+	    !nd->transport->reg_read32 || !nd->transport->reg_write32)
+		return false;
+	if (!nd->ldev || core_id >= nd->num_cores || core_id >= LITENPU_MAX_CORES)
+		return false;
+
+	is_wptr       = (offset == LITENPU_REG_CMDQ_WPTR);
+	is_abort      = (offset == LITENPU_REG_CMDQ_CTRL &&
+			 (val & LITENPU_CMDQ_CTRL_ABORT) != 0u);
+	is_soft_reset = (offset == LITENPU_REG_CTRL &&
+			 (val & LITENPU_CTRL_SOFT_RESET) != 0u);
+	if (!is_wptr && !is_abort && !is_soft_reset)
+		return false;
+
+	chw = &nd->cores[core_id];
+	spin_lock_irqsave(&nd->irq_lock, flags);
+	if (is_wptr) {
+		cmdq_st = nd->transport->reg_read32(nd, core_id, LITENPU_REG_CMDQ_STATUS);
+		rptr = nd->transport->reg_read32(nd, core_id, LITENPU_REG_CMDQ_RPTR);
+		starts_activation = ((cmdq_st & LITENPU_CMDQ_STATUS_IDLE) != 0u) &&
+				    (val != rptr);
+	}
+	/* Sample immediately before the write that may reset the hardware counters. */
+	npu_sample_core_cycles_locked(nd, core_id, NULL, NULL);
+	nd->transport->reg_write32(nd, core_id, offset, val);
+
+	reset_after = is_abort || is_soft_reset || starts_activation;
+	if (reset_after) {
+		/* New activation / reset starts the hardware counters again from 0. */
+		chw->last_perf_cyc  = 0u;
+		chw->last_stall_cyc = 0u;
+	} else if (is_wptr) {
+		npu_sample_core_cycles_after_append_locked(nd, core_id);
+	}
+	spin_unlock_irqrestore(&nd->irq_lock, flags);
+	return true;
 }
 
 /*
@@ -159,6 +256,14 @@ int npu_queue_init(struct npu_dev *nd)
 	rc = litenpu_open_with_backend(&nd->backend_ops, nd, false, &cfg, &nd->ldev);
 	if (rc != LITENPU_OK)
 		return npu_errno_from_litenpu(rc);
+
+	/* Device open soft-resets each core; start cumulative cycle accounting from 0. */
+	for (c = 0u; c < nd->num_cores && c < LITENPU_MAX_CORES; ++c) {
+		nd->cores[c].last_perf_cyc     = 0u;
+		nd->cores[c].last_stall_cyc    = 0u;
+		nd->cores[c].total_hw_cycles   = 0ULL;
+		nd->cores[c].total_stall_cycles = 0ULL;
+	}
 
 	rc = litenpu_get_device_info(nd->ldev, &info);
 	if (rc != LITENPU_OK) {
@@ -368,6 +473,8 @@ static void npu_fence_drain_hw(struct npu_dev *nd, struct npu_fence_entry *fe)
 		if (item->done)
 			continue;
 		(void)litenpu_wait(nd->ldev, item->fence, 5000u);
+		if (item->fence.core_id < nd->num_cores)
+			npu_sample_core_cycles(nd, item->fence.core_id, NULL, NULL);
 		item->done = true;
 	}
 	mutex_unlock(&fe->lock);
@@ -663,16 +770,27 @@ static bool npu_poll_fence_entry(struct npu_dev *nd, struct npu_fence_entry *fe,
 			core_mask |= (1u << cid);
 
 		if (!item->done) {
-			int prc = litenpu_poll(nd->ldev, item->fence);
+			u64 cur_hw = 0ULL, cur_st = 0ULL;
+			int prc;
+
+			/*
+			 * Sample before polling: `litenpu_poll()` can retire this fence and
+			 * immediately ring the next deferred job, starting a fresh CommandRing
+			 * activation that resets hardware `PERF_*_CYCLES` back to 0. Sampling
+			 * after poll would then read the next activation's small count and drop
+			 * the completed activation's cycles. Sampling every iteration (even when
+			 * still pending) also keeps long activations incrementally accumulated
+			 * across 32-bit counter wrap.
+			 */
+			if (cid < nd->num_cores)
+				npu_sample_core_cycles(nd, cid, &cur_hw, &cur_st);
+			prc = litenpu_poll(nd->ldev, item->fence);
 
 			if (prc == LITENPU_POLL_DONE || prc < 0) {
-				u64 cur_hw = 0ULL, cur_st = 0ULL;
-
 				item->done   = true;
 				item->status = (prc == LITENPU_POLL_DONE) ?
 					       0 : npu_errno_from_litenpu(prc);
 				if (cid < nd->num_cores) {
-					npu_sample_core_cycles(nd, cid, &cur_hw, &cur_st);
 					item->end_hw_cycles    = cur_hw;
 					item->end_stall_cycles = cur_st;
 					item->hw_cycles        = (cur_hw >= item->start_hw_cycles) ?
@@ -965,17 +1083,16 @@ static void npu_prepare_core_cycle_baseline(struct npu_dev *nd,
 
 	for (c = 0u; c < nd->num_cores && c < NPU_UAPI_MAX_CORES; ++c) {
 		unsigned long flags;
-		u32 cmdq_st;
 
-		/* Sample + idle-reset under one `irq_lock` hold: serialized vs `npu_sample_core_cycles`. */
+		/*
+		 * Sample under one `irq_lock` hold (serialized vs IRQ/query/reset paths).
+		 * Do not reset `last_*` on idle: the hardware still holds the last
+		 * activation's final count, and clearing the baseline here would double-count
+		 * it on the next sample. Activation resets are tracked at the exact MMIO
+		 * start/reset writes in `npu_core_cycles_guarded_reg_write()`.
+		 */
 		spin_lock_irqsave(&nd->irq_lock, flags);
 		npu_sample_core_cycles_locked(nd, c, &pre_hw[c], &pre_st[c]);
-		cmdq_st = nd->transport->reg_read32(nd, c, LITENPU_REG_CMDQ_STATUS);
-		if ((cmdq_st & LITENPU_CMDQ_STATUS_IDLE) != 0u) {
-			/* CommandRing resets batch_cycles to 0 on IDLE -> ACTIVE transition. */
-			nd->cores[c].last_perf_cyc  = 0u;
-			nd->cores[c].last_stall_cyc = 0u;
-		}
 		spin_unlock_irqrestore(&nd->irq_lock, flags);
 	}
 }

@@ -4619,6 +4619,106 @@ static void check_submit_flags(const char *uri, uint8_t device_local, bool expec
     ops->close(bctx);
 }
 
+static void check_onchip_and_token_bindings(const char *uri)
+{
+    const litenpu_backend_ops_t *ops = litenpu_backend_npu_dev_ops();
+    const litenpu_kernel_backend_ops_t *kops = litenpu_npu_dev_match_kernel_ops(ops);
+    void *bctx = NULL;
+    litenpu_dev_addr_t da_w = 0, da_a = 0, da_in = 0, da_out = 0;
+    void *hp_w = NULL, *hp_a = NULL, *hp_in = NULL, *hp_out = NULL;
+    uint64_t tok_w, tok_a, tok_in, tok_out;
+    uint32_t h_w, h_a, h_in, h_out;
+    litenpu_bo_t onchip_bo;
+    litenpu_hw_tile_desc_t desc;
+    litenpu_cmd_graph_t cg;
+    litenpu_binding_table_t bt;
+    litenpu_fence_t fence;
+    uint32_t ghandle = 0u;
+    const void *bt_arr[1];
+    uint32_t gh_arr[1];
+    uint32_t i;
+    uint32_t seen_mask = 0u;
+
+    assert(ops->open(uri, NULL, &bctx) == LITENPU_OK && bctx != NULL);
+    assert(ops->mem_alloc64(bctx, 1024ULL, 64ULL, &da_w, &hp_w) == LITENPU_OK);
+    assert(ops->mem_alloc64(bctx, 1024ULL, 64ULL, &da_a, &hp_a) == LITENPU_OK);
+    assert(ops->mem_alloc64(bctx, 1024ULL, 64ULL, &da_in, &hp_in) == LITENPU_OK);
+    assert(ops->mem_alloc64(bctx, 1024ULL, 64ULL, &da_out, &hp_out) == LITENPU_OK);
+    tok_w   = da_w;
+    tok_a   = da_a;
+    tok_in  = da_in;
+    /* Non-zero 64B-aligned subview offset inside the encoded BO token. */
+    tok_out = da_out + 0x40ULL;
+    h_w   = (uint32_t)(tok_w >> 36);
+    h_a   = (uint32_t)(tok_a >> 36);
+    h_in  = (uint32_t)(tok_in >> 36);
+    h_out = (uint32_t)(tok_out >> 36);
+
+    memset(&desc, 0, sizeof(desc));
+    memset(&cg, 0, sizeof(cg));
+    cg.descs     = &desc;
+    cg.num_descs = 1u;
+    assert(kops->graph_create(bctx, &cg, &ghandle) == LITENPU_OK && ghandle != 0u);
+
+    memset(&onchip_bo, 0, sizeof(onchip_bo));
+    onchip_bo.in_use     = 1u;
+    onchip_bo.generation = 3u;
+    onchip_bo.space_id   = (uint8_t)LP_HWD_SPACE_ONCHIP;
+    onchip_bo.partition  = (uint8_t)LITENPU_BO_ONCHIP;
+
+    litenpu_binding_init(&bt);
+    assert(litenpu_binding_set_addr(&bt, NPU_SPACE_WEIGHTS, tok_w) == LITENPU_OK);
+    assert(litenpu_binding_set_addr(&bt, NPU_SPACE_ARENA, tok_a) == LITENPU_OK);
+    assert(litenpu_binding_set_addr(&bt, NPU_SPACE_INPUT, tok_in) == LITENPU_OK);
+    assert(litenpu_binding_set_addr(&bt, NPU_SPACE_OUTPUT, tok_out) == LITENPU_OK);
+    assert(litenpu_binding_set_bo(&bt, (uint8_t)LP_HWD_SPACE_ONCHIP, &onchip_bo) == LITENPU_OK);
+    assert((bt.valid_mask & (uint8_t)(1u << (uint32_t)LP_HWD_SPACE_ONCHIP)) != 0u);
+    assert(bt.bo_refs[LP_HWD_SPACE_ONCHIP] == &onchip_bo);
+
+    g_cap_nbinds = 0u;
+    memset(g_cap_binds, 0, sizeof(g_cap_binds));
+    assert(kops->submit_graph_ext(bctx, ghandle, &bt, NULL, &fence) == LITENPU_OK);
+    /* Space 7 is userspace-managed ONCHIP and must not be packed into UAPI bindings. */
+    assert(g_cap_nbinds == 4u);
+    for (i = 0u; i < g_cap_nbinds; ++i) {
+        const struct npu_space_binding *b = &g_cap_binds[i];
+        assert(b->space_id >= NPU_SPACE_WEIGHTS && b->space_id <= NPU_SPACE_LUT);
+        seen_mask |= (1u << b->space_id);
+        if (b->space_id == NPU_SPACE_WEIGHTS) {
+            assert(b->bo_handle == h_w && b->offset == (tok_w & ((1ULL << 36) - 1ULL)));
+        } else if (b->space_id == NPU_SPACE_ARENA) {
+            assert(b->bo_handle == h_a && b->offset == 0ULL);
+        } else if (b->space_id == NPU_SPACE_INPUT) {
+            assert(b->bo_handle == h_in && b->offset == 0ULL);
+        } else if (b->space_id == NPU_SPACE_OUTPUT) {
+            assert(b->bo_handle == h_out && b->offset == 0x40ULL);
+        }
+    }
+    assert(seen_mask == ((1u << NPU_SPACE_WEIGHTS) | (1u << NPU_SPACE_ARENA) |
+                         (1u << NPU_SPACE_INPUT) | (1u << NPU_SPACE_OUTPUT)));
+
+    gh_arr[0] = ghandle;
+    bt_arr[0] = &bt;
+    g_cap_batch_nbinds = 0u;
+    memset(g_cap_batch_binds, 0, sizeof(g_cap_batch_binds));
+    assert(kops->submit_batch_ext(bctx, gh_arr, bt_arr, 1u, 0u, &fence) == LITENPU_OK);
+    assert(g_cap_batch_nbinds == 4u);
+    for (i = 0u; i < g_cap_batch_nbinds; ++i) {
+        assert(g_cap_batch_binds[i].space_id != (uint32_t)LP_HWD_SPACE_ONCHIP);
+        if (g_cap_batch_binds[i].space_id == NPU_SPACE_OUTPUT) {
+            assert(g_cap_batch_binds[i].bo_handle == h_out &&
+                   g_cap_batch_binds[i].offset == 0x40ULL);
+        }
+    }
+
+    kops->graph_destroy(bctx, ghandle);
+    ops->mem_free64(bctx, da_w, hp_w, 1024ULL);
+    ops->mem_free64(bctx, da_a, hp_a, 1024ULL);
+    ops->mem_free64(bctx, da_in, hp_in, 1024ULL);
+    ops->mem_free64(bctx, da_out, hp_out, 1024ULL);
+    ops->close(bctx);
+}
+
 static void check_graph_create_v2_translation(const char *uri)
 {
     const litenpu_backend_ops_t *ops = litenpu_backend_npu_dev_ops();
@@ -4772,7 +4872,10 @@ int main(void)
     check_submit_flags("npu://0", 1u, true);
     check_submit_flags("npu://0", 0u, false);
 
-    /* 4. Graph Create v2 address-free template/reloc translation. */
+    /* 4. Space-7 ONCHIP skip + encoded token handle/offset binding packing. */
+    check_onchip_and_token_bindings("npu://0");
+
+    /* 5. Graph Create v2 address-free template/reloc translation. */
     check_graph_create_v2_translation("npu://0");
 
     printf("NPU_DEV_URI_AND_NO_SYNC_PASS\n");

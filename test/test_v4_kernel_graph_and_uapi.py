@@ -1689,6 +1689,9 @@ int litenpu_open_with_backend(const litenpu_backend_ops_t *o, void *b, bool t, c
 void litenpu_close(litenpu_device_t *d) { (void)d; }
 int litenpu_get_device_info(litenpu_device_t *d, litenpu_device_info_t *i) { (void)d; (void)i; return LITENPU_ERR_BACKEND; }
 int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s) { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
+bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
+				       u32 offset, u32 val)
+{ (void)nd; (void)core_id; (void)offset; (void)val; return false; }
 
 static int g_fail;
 #define CHECK(name, cond) do { \
@@ -1994,6 +1997,10 @@ PCI_HARNESS_C = r'''/* Host harness: exercises bus/npu_pci.c under ASAN+UBSAN wi
 #include <unistd.h>
 #define KSHIM_REAL_MUTEX 1 /* real blocking mutexes: the SWIOTLB race test runs a second thread */
 #include "bus/npu_pci.c"
+
+bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
+				       u32 offset, u32 val)
+{ (void)nd; (void)core_id; (void)offset; (void)val; return false; }
 
 unsigned long jiffies;
 static int g_fail;

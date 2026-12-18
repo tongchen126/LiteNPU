@@ -155,6 +155,14 @@ typedef struct {
     uint16_t reserved;
     uint64_t base_addr64;
     uint64_t window_offset;
+    /* Signed bias applied ONLY to width-32 TILE field relocations. Direct-IO
+     * overrides rebase slot-relative TILE offsets by `-slot_offsets[slot]`
+     * instead of subtracting from `base_addr64`, which must remain a valid
+     * backend token or DMA base. Width-64 OP_SET_BASE base patches do NOT
+     * apply this bias: hardware/mock adds the patched TILE offset to the
+     * OP_SET_BASE base, so the slot rebase must occur exactly once on the
+     * TILE side. */
+    int64_t  reloc_bias;
 } lp_slot_binding_t;
 
 /* Safe little-endian wire unpack helpers (no unaligned wire-struct casts). */
@@ -250,14 +258,19 @@ int lp_pkg_check_admission(
  * full TEMPLATES section (`template_size` must equal `pkg->templates_bytes`).
  *   - width32 TILE field relocs: target field AddrSpaceID from template
  *     `addr_space_cfg` must equal `slot_bindings[bo_slot].space_id`; patch value
- *     is `window_offset + bo_byte_offset` (ABS_BASE uses `window_offset`) and
- *     must fit in 32 bits. Field -> space mapping follows HW descriptor layout:
- *     in_base->in, weight_base->weight, epi_base->epi, out_base->out,
- *     in2_base->in2, in2_stride->lut (fused-LUT base pointer on `w15[17:15]`).
+ *     is `window_offset + bo_byte_offset + reloc_bias` (ABS_BASE uses
+ *     `window_offset + reloc_bias`) and must fit in 32 bits. Field -> space
+ *     mapping follows HW descriptor layout: in_base->in, weight_base->weight,
+ *     epi_base->epi, out_base->out, in2_base->in2, in2_stride->lut (fused-LUT
+ *     base pointer on `w15[17:15]`).
  *   - width64 OP_SET_BASE relocs: template opcode must be OP_SET_BASE, template
  *     space_id must be 0..6 and equal the bound slot space (ONCHIP/7 rejected);
- *     patch value is `base_addr64 + bo_byte_offset` (ABS_BASE uses `base_addr64`)
- *     with 64-bit overflow rejection.
+ *     patch value is `base_addr64 + bo_byte_offset` (ABS_BASE uses
+ *     `base_addr64`) with 64-bit overflow rejection. `reloc_bias` is
+ *     intentionally NOT applied here: `base_addr64` is the preserved space
+ *     base (caller BO token/DMA address), `bo_byte_offset` is any plan-declared
+ *     BASE_PLUS_OFFSET window delta, and descendant width-32 TILE offsets
+ *     already carry the direct-override rebase exactly once.
  *   - Missing/invalid bindings, space mismatch, target out-of-bounds, duplicate/
  *     overlapping/dangling relocs, and unresolved OP_SET_BASE precedence (a
  *     TILE descriptor using a space whose OP_SET_BASE template appears later)

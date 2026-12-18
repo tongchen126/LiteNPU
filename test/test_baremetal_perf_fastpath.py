@@ -1041,6 +1041,7 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
         *,
         csr_h: str,
         define_fence: bool = False,
+        extra_backend_flags: tuple[str, ...] = (),
     ) -> subprocess.CompletedProcess[str]:
         root = self._root / name
         shim = root / "shim"
@@ -1057,7 +1058,7 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
         backend_flags = [
             self._cc, "-std=c99", "-O1", "-Wall", "-Wextra", "-Werror",
             "-DLITENPU_PROFILE_BAREMETAL=1",
-            *self._inc, f"-I{shim}",
+            *self._inc, f"-I{shim}", *extra_backend_flags,
         ]
         if define_fence:
             backend_flags += [f"-include{pre}", "-DLITENPU_BM_MEMORY_FENCE()=test_record_fence()"]
@@ -1101,7 +1102,19 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
             "sw_timer_fallback", _SW_TIMER_PROBE_C, csr_h=_SW_TIMER_CSR_H,
         )
 
-    def test_baremetal_rv32_rdcycle_and_freestanding_timebase(self) -> None:
+    def test_baremetal_riscv_host_probe_executes_timer0_before_rdcycle(self) -> None:
+        # Simulate RV32 __riscv selection on host so the generated-CSR timer0 branch must execute
+        # and advance; the old rdcycle-first ordering fails to compile/run on this non-advancing path.
+        run = self._compile_and_run_host_probe(
+            "riscv_timer0_priority",
+            _TIMER_PROBE_C,
+            csr_h=_TIMER_CSR_H,
+            define_fence=True,
+            extra_backend_flags=("-D__riscv=1", "-D__riscv_xlen=32"),
+        )
+        self.assertIn("US 100 250", run.stdout)
+
+    def test_baremetal_timer0_priority_and_rdcycle_fallback(self) -> None:
         rv_gcc = shutil.which("riscv64-unknown-elf-gcc")
         rv_nm = shutil.which("riscv64-unknown-elf-nm")
         self.assertIsNotNone(rv_gcc, "riscv64-unknown-elf-gcc is required (no silent skip)")
@@ -1114,9 +1127,19 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
             "__udivdi3", "__umoddi3", "__divdi3", "__moddi3",
             "malloc", "free", "calloc", "realloc",
         }
-        for name, csr_h in (("timer_csr", _TIMER_CSR_H), ("no_timer0", _SW_TIMER_CSR_H)):
+        timer0_symbols = {
+            "timer0_en_write", "timer0_reload_write", "timer0_load_write",
+            "timer0_update_value_write", "timer0_value_read",
+        }
+        cases = (
+            ("rv32_timer_csr", "rv32im", "ilp32", _TIMER_CSR_H, "timer0"),
+            ("rv32_no_timer0", "rv32im", "ilp32", _SW_TIMER_CSR_H, "rdcycle"),
+            ("rv64_timer_csr", "rv64im", "lp64", _TIMER_CSR_H, "timer0"),
+            ("rv64_no_timer0", "rv64im", "lp64", _SW_TIMER_CSR_H, "rdcycle"),
+        )
+        for name, march, mabi, csr_h, expected in cases:
             with self.subTest(profile=name):
-                root = self._root / f"rv32_rdcycle_{name}"
+                root = self._root / f"timebase_{name}"
                 shim = root / "shim"
                 gen = shim / "generated"
                 gen.mkdir(parents=True, exist_ok=True)
@@ -1126,7 +1149,7 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
                 (shim / "system.h").write_text(_TIMER_SYSTEM_H, encoding="utf-8")
                 common = [
                     rv_gcc, "-std=c99", "-ffreestanding", "-fno-builtin",
-                    "-march=rv32im", "-mabi=ilp32", "-O2",
+                    f"-march={march}", f"-mabi={mabi}", "-O2",
                     "-Wall", "-Wextra", "-Werror",
                     "-DLITENPU_PROFILE_BAREMETAL=1", "-DLITENPU_FREESTANDING=1",
                     f"-I{shim}", f"-I{inc_dir}", f"-I{int_dir}", f"-I{com_dir}",
@@ -1139,17 +1162,16 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
                 )
                 self.assertEqual(
                     asm_proc.returncode, 0,
-                    f"RV32 {name} asm compile failed:\n{asm_proc.stdout}\n{asm_proc.stderr}",
+                    f"{name} asm compile failed:\n{asm_proc.stdout}\n{asm_proc.stderr}",
                 )
                 asm_text = asm_path.read_text(encoding="utf-8")
-                self.assertIn("rdcycle", asm_text, f"RV32 {name} lacks rdcycle path")
                 comp = subprocess.run(
                     [*common, "-c", str(_BACKEND_SRC), "-o", str(obj_path)],
                     capture_output=True, text=True, timeout=60, check=False,
                 )
                 self.assertEqual(
                     comp.returncode, 0,
-                    f"RV32 {name} object compile failed:\n{comp.stdout}\n{comp.stderr}",
+                    f"{name} object compile failed:\n{comp.stdout}\n{comp.stderr}",
                 )
                 nm_proc = subprocess.run(
                     [rv_nm, "-u", str(obj_path)],
@@ -1162,10 +1184,23 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
                     if len(line.split()) >= 2 and line.split()[0] == "U"
                 }
                 self.assertEqual(sorted(undef & forbidden), [])
-                self.assertFalse(
-                    any(sym.startswith("timer0_") for sym in undef),
-                    f"RV32 __riscv path must prefer rdcycle over timer0: {sorted(undef)}",
-                )
+                if expected == "timer0":
+                    self.assertNotIn(
+                        "rdcycle", asm_text,
+                        f"{name}: timer0 CSR must be preferred over rdcycle",
+                    )
+                    self.assertTrue(
+                        timer0_symbols.issubset(undef),
+                        f"{name}: timer0 path missing symbols "
+                        f"{sorted(timer0_symbols - undef)} (undef={sorted(undef)})",
+                    )
+                else:
+                    self.assertIn("rdcycle", asm_text, f"{name} lacks rdcycle fallback")
+                    self.assertFalse(
+                        any(sym.startswith("timer0_") for sym in undef),
+                        f"{name}: unexpected timer0 symbols: "
+                        f"{sorted(sym for sym in undef if sym.startswith('timer0_'))}",
+                    )
 
 
 if __name__ == "__main__":

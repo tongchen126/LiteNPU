@@ -47,6 +47,7 @@ from litex.soc.cores.gpio import GPIOIn
 from litex.soc.cores.led import LedChaser
 from litex.soc.cores.xadc import USPSystemMonitor
 
+from litedram.core.controller import ControllerSettings
 from litedram.modules import MT40A512M16
 from litedram.phy import usddrphy
 
@@ -141,13 +142,24 @@ def _add_ddr4(soc, platform, sys_clk_freq, l2_size=0):
         sys_clk_freq     = sys_clk_freq,
         iodelay_clk_freq = 500e6,
     )
+    # Tuned controller settings matching the XC7K70T targets: deeper unbuffered command queue,
+    # longer read/write turnaround windows for mixed tensor DMA traffic, and refresh postponing.
+    controller_settings = ControllerSettings(
+        cmd_buffer_depth    = 16,
+        cmd_buffer_buffered = False,
+        read_time           = 128,
+        write_time          = 64,
+        refresh_postponing  = 4,
+        with_auto_precharge = True,
+    )
     # Wishbone L2 is disabled by default: TileEngine accesses DDR4 through dedicated 256-bit
     # LiteDRAMNativePorts, bypassing Wishbone L2 entirely.
     soc.add_sdram("sdram",
-        phy           = soc.ddrphy,
-        module        = module,
-        size          = _MAIN_RAM_SIZE,
-        l2_cache_size = l2_size,
+        phy                 = soc.ddrphy,
+        module              = module,
+        size                = _MAIN_RAM_SIZE,
+        l2_cache_size       = l2_size,
+        controller_settings = controller_settings,
     )
     return module.nbanks * module.nrows * module.ncols * (len(pads.dq) // 8)
 
