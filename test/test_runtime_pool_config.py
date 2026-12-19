@@ -22,7 +22,9 @@ Verifies the runtime metadata pool contract introduced for B-03:
   objects through the full open -> load model -> create context -> destroy
   lifecycle, with release returning all slots/usage to zero;
 * the `LITENPU_PROFILE_BAREMETAL=1` default profile keeps the device + BO +
-  job-slot static budget within 16 KiB and preserves documented capacities.
+  job-slot static budget within 16 KiB and preserves documented capacities;
+* workspace lifecycle recovery/grow/reinit under the explicit custom pool preserves
+  BO/device accounting and claims no additional pool slots.
 """
 
 from __future__ import annotations
@@ -248,6 +250,7 @@ _PROBE_C = r"""
 #include "litenpu_internal.h"
 #include "litenpu_runtime.h"
 #include "litenpu_runner.h"
+#include "litenpu_runner_internal.h"
 #include "litenpu_session.h"
 #include "litenpu_context.h"
 
@@ -317,6 +320,167 @@ static const litenpu_pool_ops_t custom_ops = {
     test_ops_release
 };
 
+static int test_scratch_layout_helper(void)
+{
+    litenpu_runner_scratch_layout_t a, b, c, d;
+    uint8_t storage[20480] __attribute__((aligned(64))) = {0};
+    uint8_t *unaligned = storage + 3;
+    size_t tight;
+    int rc;
+
+    rc = litenpu_runner_scratch_layout_calc(storage, sizeof(storage),
+                                            1u, 1u, 6u, 4u, &a);
+    CHECK(rc == LITENPU_OK, "scratch layout baseline");
+    CHECK(a.cache_off == 0u && a.cache_bytes > 0u, "scratch cache region");
+    CHECK(a.cache_off + a.cache_bytes <= a.async_off, "cache before async");
+    CHECK((a.async_off % 64u) == 0u, "async alignment");
+    CHECK(a.async_off + a.header_bytes <= a.slots_off, "header before slots");
+    CHECK(a.slots_off + a.slots_bytes <= a.slice_off, "slots before slice BOs");
+    CHECK(a.slice_off + a.slice_bytes <= a.desc_off, "slice BOs before descriptors");
+    CHECK(a.desc_off + a.desc_bytes <= a.total_bytes, "descriptor end bound");
+    CHECK(a.total_bytes <= sizeof(storage), "baseline fits storage");
+    CHECK(a.slot_cap == 4u && a.slot_stride > 0u, "async slot capacity/stride");
+    CHECK(a.slots_bytes == (size_t)a.slot_cap * a.slot_stride,
+          "slot region capacity");
+    CHECK(a.slice_bytes == (size_t)a.slot_cap * 6u * sizeof(litenpu_bo_t),
+          "slice region capacity");
+    CHECK(a.desc_bytes == (size_t)a.slot_cap * (a.in_stride + a.out_stride),
+          "descriptor region capacity");
+    CHECK(a.in_stride >= sizeof(litenpu_runner_in_t) &&
+          a.out_stride >= sizeof(litenpu_runner_out_t),
+          "descriptor strides");
+    /* Region offsets are non-overlapping and monotonically ordered. */
+    CHECK(a.cache_off + a.cache_bytes <= a.async_off &&
+          a.async_off + a.header_bytes <= a.slots_off &&
+          a.slots_off + a.slots_bytes <= a.slice_off &&
+          a.slice_off + a.slice_bytes <= a.desc_off &&
+          a.desc_off + a.desc_bytes <= a.total_bytes,
+          "layout regions disjoint");
+
+    rc = litenpu_runner_scratch_layout_calc(NULL, (size_t)(~(size_t)0u),
+                                            1u, 1u, 6u, 4u, &b);
+    CHECK(rc == LITENPU_OK, "scratch layout required size");
+    CHECK(b.required_bytes ==
+              a.cache_bytes + a.async_bytes + (size_t)192u,
+          "required bytes single formula");
+    CHECK(b.required_bytes >= a.total_bytes,
+          "required bytes cover aligned use");
+
+    rc = litenpu_runner_scratch_layout_calc(storage, sizeof(storage),
+                                            1u, 1u, 6u, 0u, &c);
+    CHECK(rc == LITENPU_OK && c.async_off == a.async_off &&
+          c.async_bytes == 0u &&
+          c.total_bytes == c.cache_off + c.cache_bytes,
+          "cache-only layout view");
+
+    rc = litenpu_runner_scratch_layout_calc(unaligned, sizeof(storage) - 3u,
+                                            1u, 1u, 6u, 4u, &d);
+    CHECK(rc == LITENPU_OK, "unaligned scratch layout");
+    CHECK(d.cache_off == (size_t)(64u - ((uintptr_t)unaligned & 63u)),
+          "unaligned cache alignment");
+    CHECK(d.total_bytes <= sizeof(storage) - 3u, "unaligned layout fits");
+
+    /* Absolute-64B-alignment contract across every base residue: cache,
+     * async header/slots/slice/descriptors all start on absolute 64B
+     * boundaries; helper async_off equals the fast-path formula; regions stay
+     * disjoint and bounds-checked for arbitrary unaligned bases. */
+    {
+        size_t off;
+        for (off = 0u; off < 64u; ++off) {
+            uint8_t *base = storage + off;
+            size_t cap = sizeof(storage) - off;
+            litenpu_runner_scratch_layout_t u;
+            uintptr_t cache_addr;
+            uintptr_t fast_addr;
+            size_t total_u;
+            rc = litenpu_runner_scratch_layout_calc(base, cap, 1u, 1u, 6u, 4u,
+                                                    &u);
+            CHECK(rc == LITENPU_OK, "residue layout");
+            CHECK(u.cache_off == ((off == 0u) ? 0u : (64u - off)),
+                  "residue cache alignment");
+            CHECK(((uintptr_t)base + u.cache_off) % 64u == 0u,
+                  "residue cache absolute align");
+            CHECK(u.async_off ==
+                      u.cache_off + ((u.cache_bytes + 63u) & ~(size_t)63u),
+                  "residue async offset contract");
+            CHECK(((uintptr_t)base + u.async_off) % 64u == 0u,
+                  "residue async absolute align");
+            cache_addr = (uintptr_t)base + u.cache_off;
+            fast_addr = cache_addr + u.cache_bytes;
+            if ((fast_addr & (uintptr_t)63u) != 0u) {
+                fast_addr += (uintptr_t)64u - (fast_addr & (uintptr_t)63u);
+            }
+            CHECK(fast_addr == (uintptr_t)base + u.async_off,
+                  "residue fast/helper async parity");
+            CHECK(((uintptr_t)base + u.slots_off) % 64u == 0u &&
+                  ((uintptr_t)base + u.slice_off) % 64u == 0u &&
+                  ((uintptr_t)base + u.desc_off) % 64u == 0u,
+                  "residue async subregion absolute align");
+            CHECK(u.cache_off + u.cache_bytes <= u.async_off &&
+                  u.async_off + u.header_bytes <= u.slots_off &&
+                  u.slots_off + u.slots_bytes <= u.slice_off &&
+                  u.slice_off + u.slice_bytes <= u.desc_off &&
+                  u.desc_off + u.desc_bytes <= u.total_bytes &&
+                  u.total_bytes <= cap &&
+                  u.total_bytes <= b.required_bytes,
+                  "residue regions bounds/no-overlap");
+            total_u = u.total_bytes;
+            rc = litenpu_runner_scratch_layout_calc(base, total_u, 1u, 1u,
+                                                    6u, 4u, &u);
+            CHECK(rc == LITENPU_OK, "residue exact capacity");
+            rc = litenpu_runner_scratch_layout_calc(base, total_u - 1u, 1u, 1u,
+                                                    6u, 4u, &u);
+            CHECK(rc == LITENPU_ERR_BOUNDS, "residue undersized rejected");
+        }
+    }
+
+    tight = a.total_bytes;
+    rc = litenpu_runner_scratch_layout_calc(storage, tight - 1u,
+                                            1u, 1u, 6u, 4u, &b);
+    CHECK(rc == LITENPU_ERR_BOUNDS, "layout rejects undersized capacity");
+    rc = litenpu_runner_scratch_layout_calc(storage, tight,
+                                            1u, 1u, 6u, 4u, &b);
+    CHECK(rc == LITENPU_OK, "layout accepts exact capacity");
+
+    rc = litenpu_runner_scratch_layout_calc(NULL, (size_t)(~(size_t)0u),
+                                            32u, 32u, 16u, 4u, &b);
+    CHECK(rc == LITENPU_OK, "layout worst-case calc");
+    CHECK(b.required_bytes <= (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES,
+          "layout worst-case within static scratch budget");
+
+    rc = litenpu_runner_scratch_layout_calc(NULL, 1024u, 1u, 1u, 6u, 5u, &b);
+    CHECK(rc == LITENPU_ERR_INVALID_ARG, "layout rejects excess async cap");
+    rc = litenpu_runner_scratch_layout_calc(NULL, 1024u, 1u, 1u, 6u, 1u, NULL);
+    CHECK(rc == LITENPU_ERR_INVALID_ARG, "layout rejects null output");
+
+    /* Canonical required_bytes overflow guard: the RV32 reproducer wraps a
+     * 32-bit size_t if unguarded, while on 64-bit hosts the same request is a
+     * valid non-wrapped sizing. */
+    rc = litenpu_runner_scratch_layout_calc(NULL, (size_t)(~(size_t)0u),
+                                            0u, 357913465u, 0u, 1u, &b);
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    CHECK(rc == LITENPU_OK, "64-bit large layout accepted");
+    CHECK(b.required_bytes >= b.total_bytes &&
+          b.required_bytes ==
+              b.cache_bytes + b.async_bytes + (size_t)192u,
+          "64-bit required bytes non-wrapped");
+#else
+    CHECK(rc == LITENPU_ERR_BOUNDS,
+          "32-bit required bytes overflow rejected");
+#endif
+    rc = litenpu_runner_scratch_layout_calc(NULL, (size_t)(~(size_t)0u),
+                                            0xFFFFFFFFu, 0xFFFFFFFFu,
+                                            0xFFFFFFFFu, 4u, &b);
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    CHECK(rc == LITENPU_OK && b.required_bytes >= b.total_bytes,
+          "64-bit max-count layout accepted non-wrapped");
+#else
+    CHECK(rc == LITENPU_ERR_BOUNDS,
+          "32-bit max-count layout overflow rejected");
+#endif
+    return 0;
+}
+
 static uint8_t *read_file(const char *path, size_t *len_out)
 {
     FILE *fp = fopen(path, "rb");
@@ -336,6 +500,33 @@ static uint8_t *read_file(const char *path, size_t *len_out)
     fclose(fp);
     *len_out = (size_t)sz;
     return buf;
+}
+
+static uint32_t probe_pool_active_bos(const litenpu_device_t *dev)
+{
+    uint32_t n = 0u;
+    uint32_t i;
+    if (dev == NULL) {
+        return 0u;
+    }
+    if (dev->bo_chunks != NULL) {
+        const litenpu_bo_chunk_t *chunk = dev->bo_chunks;
+        while (chunk != NULL) {
+            for (i = 0u; i < chunk->cap; ++i) {
+                if (chunk->slots[i].in_use != 0u) {
+                    n += 1u;
+                }
+            }
+            chunk = chunk->next;
+        }
+    } else if (dev->bo_slots != NULL) {
+        for (i = 0u; i < dev->bo_slot_cap; ++i) {
+            if (dev->bo_slots[i].in_use != 0u) {
+                n += 1u;
+            }
+        }
+    }
+    return n;
 }
 
 static int test_explicit_regions(void)
@@ -575,6 +766,191 @@ static int test_runtime_custom_pool(const char *pkg_path)
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER_SCRATCH, &cap, &used) == LITENPU_OK &&
           used == 0u, "runner scratch slot released");
 
+    /* P4.S2 workspace lifecycle recovery under explicit custom pool (no heap). */
+    {
+        static uint64_t ws_scratch[256];
+        litenpu_rt_model_t *rt = litenpu_model_get_rt_model(model);
+        litenpu_rt_workspace_cfg_t wcfg;
+        litenpu_rt_workspace_t ws;
+        litenpu_rt_sync_state_t ws_sync;
+        litenpu_bo_t *slot0;
+        litenpu_device_info_t dinfo_before, dinfo_after;
+        uint32_t gen0;
+        uint32_t active0;
+        uint32_t active_after_init;
+        uint32_t model_bos;
+        int r;
+
+        CHECK(rt != NULL && rt->initialized, "recovery rt model");
+        CHECK(rt->loaded.templates_bytes <= sizeof(ws_scratch),
+              "recovery scratch sufficient");
+        litenpu_get_device_info(dev, &dinfo_before);
+        model_bos = probe_pool_active_bos(dev);
+        memset(&ws, 0, sizeof(ws));
+        litenpu_rt_workspace_cfg_init_default(&wcfg);
+        wcfg.preferred_core = 0u;
+        wcfg.static_scratch_buf = (void *)ws_scratch;
+        wcfg.static_scratch_bytes = sizeof(ws_scratch);
+        wcfg.sync_state = &ws_sync;
+        r = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
+        CHECK(r == LITENPU_OK && ws.initialized &&
+              ws.sync_state == &ws_sync &&
+              litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY,
+              "recovery pool workspace init/sidecar link");
+        active0 = probe_pool_active_bos(dev);
+        active_after_init = active0;
+        CHECK(active0 > model_bos, "recovery pool workspace BOs allocated");
+        slot0 = litenpu_rt_slot_bo(rt, &ws, 0u);
+        CHECK(slot0 != NULL && slot0->in_use != 0u, "recovery slot0 live");
+        gen0 = slot0->generation;
+        CHECK(litenpu_bo_free(dev, slot0) == LITENPU_OK &&
+              probe_pool_active_bos(dev) == active0 - 1u,
+              "recovery free workspace slot BO");
+        CHECK(litenpu_rt_workspace_sync_begin(&ws) &&
+              litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY &&
+              ws.diag.code == LITENPU_OK,
+              "recovery sync_begin recovers under custom pool");
+        slot0 = litenpu_rt_slot_bo(rt, &ws, 0u);
+        CHECK(slot0 != NULL && slot0->in_use != 0u &&
+              slot0->generation > gen0 &&
+              probe_pool_active_bos(dev) == active0,
+              "recovery slot0 fresh generation/count restored");
+        CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_BO_POOLS, &cap, &used) ==
+              LITENPU_OK && used == 1u,
+              "recovery adds no pool slots");
+        CHECK(litenpu_bo_free(dev, slot0) == LITENPU_OK,
+              "recovery free slot before grow");
+        r = litenpu_rt_workspace_grow_slices(&ws, 2u);
+        CHECK(r == LITENPU_OK &&
+              litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY &&
+              probe_pool_active_bos(dev) == active_after_init,
+              "recovery grow after invalidation restores accounting");
+        r = litenpu_rt_workspace_reinit(&ws, dev, rt, &wcfg);
+        CHECK(r == LITENPU_OK && ws.initialized &&
+              ws.sync_state == &ws_sync && !ws.sync_state->bind_valid &&
+              ws.sync_state->mutation_generation == 1u &&
+              litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY &&
+              probe_pool_active_bos(dev) == active_after_init,
+              "recovery reinit under custom pool resets sidecar");
+        litenpu_rt_workspace_fini(&ws);
+        CHECK(ws.sync_state == NULL &&
+              probe_pool_active_bos(dev) == model_bos,
+              "recovery workspace fini leaves model BOs only and clears sidecar link");
+        litenpu_get_device_info(dev, &dinfo_after);
+        CHECK(dinfo_after.mem_free_bytes == dinfo_before.mem_free_bytes,
+              "recovery workspace fini restores device memory");
+    }
+
+    /* Unaligned static arena: helper/fast-path/init agreement and async
+     * init/get usability for base residues 1 and 63. */
+    {
+        static uint8_t scratch_storage[
+            (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES + 64u]
+            __attribute__((aligned(64)));
+        static const size_t base_offsets[2] = { 1u, 63u };
+        litenpu_rt_model_t *rt = litenpu_model_get_rt_model(model);
+        size_t oi;
+        CHECK(rt != NULL, "unaligned scratch rt model");
+        for (oi = 0u; oi < 2u; ++oi) {
+            size_t off = base_offsets[oi];
+            uint8_t *base = scratch_storage + off;
+            litenpu_runner_scratch_layout_t lay;
+            litenpu_runner_cfg_t rcfg;
+            litenpu_runner_t *runner = NULL;
+            litenpu_io_info_t in_info, out_info;
+            litenpu_runner_in_t in_desc;
+            litenpu_runner_out_t out_desc;
+            litenpu_runner_async_t req;
+            uint8_t *in_buf = NULL;
+            uint8_t *out_buf = NULL;
+            uintptr_t fast_addr;
+            int rrc;
+
+            CHECK(litenpu_runner_scratch_layout_calc(
+                      base, sizeof(scratch_storage) - off,
+                      rt->num_inputs, rt->num_outputs, rt->slot_count, 4u,
+                      &lay) == LITENPU_OK,
+                  "unaligned runner layout");
+            CHECK(lay.cache_off == (64u - off), "unaligned runner cache_off");
+            CHECK(((uintptr_t)base + lay.async_off) % 64u == 0u,
+                  "unaligned runner async absolute align");
+            CHECK(lay.async_off ==
+                      lay.cache_off + ((lay.cache_bytes + 63u) & ~(size_t)63u),
+                  "unaligned runner async contract");
+            fast_addr = (uintptr_t)base + lay.cache_off + lay.cache_bytes;
+            if ((fast_addr & (uintptr_t)63u) != 0u) {
+                fast_addr += (uintptr_t)64u - (fast_addr & (uintptr_t)63u);
+            }
+            CHECK(fast_addr == (uintptr_t)base + lay.async_off,
+                  "unaligned runner fast/helper parity");
+            CHECK(((uintptr_t)base + lay.slots_off) % 64u == 0u &&
+                  ((uintptr_t)base + lay.slice_off) % 64u == 0u &&
+                  ((uintptr_t)base + lay.desc_off) % 64u == 0u,
+                  "unaligned runner subregions absolute align");
+            CHECK(lay.cache_off + lay.cache_bytes <= lay.async_off &&
+                  lay.async_off + lay.header_bytes <= lay.slots_off &&
+                  lay.slots_off + lay.slots_bytes <= lay.slice_off &&
+                  lay.slice_off + lay.slice_bytes <= lay.desc_off &&
+                  lay.desc_off + lay.desc_bytes <= lay.total_bytes &&
+                  lay.total_bytes <= sizeof(scratch_storage) - off &&
+                  lay.total_bytes <= lay.required_bytes,
+                  "unaligned runner layout bounds/no-overlap");
+
+            litenpu_runner_cfg_init_default(&rcfg);
+            rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+            rcfg.preferred_core = LITENPU_CORE_ANY;
+            rcfg.static_arena_buf = base;
+            rcfg.static_arena_bytes = sizeof(scratch_storage) - off;
+            rrc = litenpu_runner_create_from_model(dev, model, &rcfg, &runner);
+            CHECK(rrc == LITENPU_OK && runner != NULL,
+                  "unaligned runner create");
+            CHECK(litenpu_runner_is_pure_hw_single_seg(runner),
+                  "unaligned runner pure-hw single segment");
+            CHECK(litenpu_runner_get_input_info(runner, 0u, &in_info) ==
+                      LITENPU_OK &&
+                  litenpu_runner_get_output_info(runner, 0u, &out_info) ==
+                      LITENPU_OK,
+                  "unaligned runner IO info");
+            in_buf = (uint8_t *)calloc(
+                1u, in_info.byte_size ? (size_t)in_info.byte_size : 1u);
+            out_buf = (uint8_t *)calloc(
+                1u, out_info.byte_size ? (size_t)out_info.byte_size : 1u);
+            CHECK(in_buf != NULL && out_buf != NULL,
+                  "unaligned runner IO buffers");
+            memset(&in_desc, 0, sizeof(in_desc));
+            memset(&out_desc, 0, sizeof(out_desc));
+            memset(&req, 0, sizeof(req));
+            in_desc.data = in_buf;
+            in_desc.byte_size = in_info.byte_size;
+            out_desc.data = out_buf;
+            out_desc.byte_size = out_info.byte_size;
+            /* Multi-path prepare rejects out-of-range slot_idx with
+             * INVALID_ARG; if init/get addresses diverged, async_state_get
+             * would fail, the single-slot fallback would ignore slot_idx and
+             * succeed instead. */
+            rrc = litenpu_runner_prepare_async(runner, 99u, &in_desc, 1u,
+                                               &out_desc, 1u, 0u, &req);
+            CHECK(rrc == LITENPU_ERR_INVALID_ARG,
+                  "unaligned runner async get matches init/helper");
+            memset(&req, 0, sizeof(req));
+            rrc = litenpu_runner_prepare_async(runner, 0u, &in_desc, 1u,
+                                               &out_desc, 1u, 0u, &req);
+            CHECK(rrc == LITENPU_OK && req.active,
+                  "unaligned runner async prepare");
+            litenpu_runner_abort_prepared_async(runner);
+            free(in_buf);
+            free(out_buf);
+            litenpu_runner_destroy(runner);
+            runner = NULL;
+            CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER, &cap, &used) ==
+                      LITENPU_OK && used == 0u,
+                  "unaligned runner slot released");
+            CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER_SCRATCH,
+                                     &cap, &used) == LITENPU_OK && used == 0u,
+                  "unaligned runner uses caller static scratch");
+        }
+    }
+
     litenpu_model_destroy(model);
     model = NULL;
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_MODEL, &cap, &used) == LITENPU_OK &&
@@ -597,11 +973,118 @@ int main(int argc, char **argv)
         fprintf(stderr, "Usage: %s <pkg>\n", argv[0]);
         return 2;
     }
+    if (test_scratch_layout_helper() != 0) return 1;
     if (test_explicit_regions() != 0) return 1;
     if (test_explicit_ops() != 0) return 1;
     if (test_runtime_custom_pool(argv[1]) != 0) return 1;
     printf("PASS runtime_pool_explicit_config\n");
     return 0;
+}
+"""
+
+_RV32_SCRATCH_OVERFLOW_C = r"""
+#include "litenpu_types.h"
+#include "litenpu_internal.h"
+#include "litenpu_runner.h"
+#include "litenpu_runner_internal.h"
+#include "litenpu_runtime.h"
+#include "litenpu_executor.h"
+#include "litenpu_layout.h"
+#include "litenpu_liveness.h"
+#include "litenpu_range_sync.h"
+
+static void rv_exit(long code)
+{
+    register long a0 __asm__("a0") = code;
+    register long a7 __asm__("a7") = 93;
+    __asm__ volatile("ecall" : "+r"(a0) : "r"(a7) : "memory");
+    for (;;) {
+    }
+}
+
+static int rv_check(void)
+{
+    litenpu_runner_scratch_layout_t out;
+    int rc;
+
+    if (sizeof(size_t) != 4u) {
+        return 1;
+    }
+    rc = litenpu_runner_scratch_layout_calc(NULL, (size_t)(~(size_t)0u),
+                                            0u, 357913465u, 0u, 1u, &out);
+    if (rc != LITENPU_ERR_BOUNDS) {
+        return 2;
+    }
+    rc = litenpu_runner_scratch_layout_calc(NULL, (size_t)(~(size_t)0u),
+                                            0xFFFFFFFFu, 0xFFFFFFFFu,
+                                            0xFFFFFFFFu, 4u, &out);
+    if (rc != LITENPU_ERR_BOUNDS) {
+        return 3;
+    }
+    rc = litenpu_runner_scratch_layout_calc(NULL, (size_t)(~(size_t)0u),
+                                            1u, 1u, 6u, 4u, &out);
+    if (rc != LITENPU_OK || out.required_bytes < out.total_bytes ||
+        out.required_bytes !=
+            out.cache_bytes + out.async_bytes + (size_t)192u) {
+        return 4;
+    }
+    {
+        static uint8_t rv_scratch[20480] __attribute__((aligned(64)));
+        static const size_t offs[3] = { 0u, 1u, 63u };
+        size_t i;
+        for (i = 0u; i < 3u; ++i) {
+            size_t off = offs[i];
+            uint8_t *base = rv_scratch + off;
+            litenpu_runner_scratch_layout_t l;
+            uintptr_t cache_addr;
+            uintptr_t fast_addr;
+
+            rc = litenpu_runner_scratch_layout_calc(
+                base, sizeof(rv_scratch) - off, 1u, 1u, 6u, 4u, &l);
+            if (rc != LITENPU_OK) {
+                return 5;
+            }
+            if (l.cache_off != ((off == 0u) ? 0u : (64u - off))) {
+                return 6;
+            }
+            if (((uintptr_t)base + l.cache_off) % 64u != 0u ||
+                ((uintptr_t)base + l.async_off) % 64u != 0u) {
+                return 7;
+            }
+            if (l.async_off !=
+                l.cache_off + ((l.cache_bytes + 63u) & ~(size_t)63u)) {
+                return 8;
+            }
+            cache_addr = (uintptr_t)base + l.cache_off;
+            fast_addr = cache_addr + l.cache_bytes;
+            if ((fast_addr & (uintptr_t)63u) != 0u) {
+                fast_addr += (uintptr_t)64u - (fast_addr & (uintptr_t)63u);
+            }
+            if (fast_addr != (uintptr_t)base + l.async_off) {
+                return 9;
+            }
+            if (((uintptr_t)base + l.slots_off) % 64u != 0u ||
+                ((uintptr_t)base + l.slice_off) % 64u != 0u ||
+                ((uintptr_t)base + l.desc_off) % 64u != 0u) {
+                return 10;
+            }
+            if (l.cache_off + l.cache_bytes > l.async_off ||
+                l.async_off + l.header_bytes > l.slots_off ||
+                l.slots_off + l.slots_bytes > l.slice_off ||
+                l.slice_off + l.slice_bytes > l.desc_off ||
+                l.desc_off + l.desc_bytes > l.total_bytes ||
+                l.total_bytes > sizeof(rv_scratch) - off ||
+                l.total_bytes > l.required_bytes) {
+                return 11;
+            }
+        }
+    }
+    return 0;
+}
+
+void _start(void)
+{
+    rv_exit((long)rv_check());
 }
 """
 
@@ -748,6 +1231,60 @@ class TestRuntimePoolConfig(unittest.TestCase):
             f"pool probe failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
         )
         self.assertIn("PASS runtime_pool_explicit_config", run.stdout)
+
+    def test_05_scratch_layout_rv32_required_bytes_overflow_rejected(self) -> None:
+        rv_cc = shutil.which("riscv64-unknown-elf-gcc", path=self.env.get("PATH"))
+        qemu = shutil.which("qemu-riscv32", path=self.env.get("PATH"))
+        if rv_cc is None or qemu is None:
+            self.skipTest("RV32 toolchain or qemu-riscv32 unavailable for 32-bit scratch overflow probe")
+        inc_dir = Path(get_driver_include_dir())
+        int_dir = Path(get_driver_internal_include_dir())
+        com_dir = Path(get_driver_common_dir())
+        probe_src = self.work_dir / "scratch_layout_rv32_probe.c"
+        probe_src.write_text(_RV32_SCRATCH_OVERFLOW_C, encoding="utf-8")
+        elf = self.work_dir / "scratch_layout_rv32_probe.elf"
+        cmd = [
+            rv_cc,
+            "-march=rv32im",
+            "-mabi=ilp32",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-nostdlib",
+            "-static",
+            "-std=c99",
+            "-O1",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DLITENPU_PROFILE_BAREMETAL=1",
+            f"-I{inc_dir}",
+            f"-I{int_dir}",
+            f"-I{com_dir}",
+            "-Wl,--gc-sections",
+            "-Wl,-e,_start",
+            str(probe_src),
+            str(com_dir / "litenpu_runner.c"),
+            "-o",
+            str(elf),
+        ]
+        comp = subprocess.run(
+            cmd, cwd=str(_REPO_ROOT), env=self.env, capture_output=True, text=True,
+            timeout=120, check=False,
+        )
+        self.assertEqual(
+            comp.returncode, 0,
+            f"RV32 scratch overflow probe compile/link failed:\nSTDOUT:\n{comp.stdout}\nSTDERR:\n{comp.stderr}",
+        )
+        run = subprocess.run(
+            [qemu, str(elf)], cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        self.assertEqual(
+            run.returncode, 0,
+            f"RV32 scratch overflow probe failed rc={run.returncode}:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
+        )
 
 
 if __name__ == "__main__":

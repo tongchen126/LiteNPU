@@ -25,6 +25,10 @@
  *     cumulative per-core on-chip reservation diagnostics, slot binding
  *     extraction, scheduler binding table construction (including ONCHIP space 7),
  *     and relocated template preparation (with ONCHIP operand-space binding).
+ *     It links (never embeds) a runtime/workspace-owner-owned
+ *     `litenpu_rt_sync_state_t` sidecar holding the executor sync schedule
+ *     cache/binding snapshot; the executor is stateless and receives the
+ *     sidecar pointer explicitly.
  *
  * Freestanding C99 discipline: no OS/libc allocation, no POSIX I/O, no dynamic
  * hooks, no mutable global state, and no 64-bit `/` or `%`.
@@ -107,6 +111,33 @@ typedef struct {
     uint64_t                       skipped_zero;
     uint64_t                       skipped_unused;
 } litenpu_sync_cache_entry_t;
+
+/*
+ * Per-workspace sync cache sidecar (runtime/workspace-owner owned; no heap in
+ * the static profile, no mutable global state). The workspace links one
+ * sidecar by pointer; the stateless executor receives that pointer explicitly
+ * and never stores it. The sidecar holds only the memoized slot-binding
+ * snapshot and exact-range schedule cache/invalidation counters:
+ *   - `bind_version` bumps only on workspace binding/generation changes;
+ *   - `mutation_generation` is the workspace BO mutation generation used by
+ *     runner caches (unchanged warm inference);
+ *   - `cache`/`ranges` are rebuilt only when `cache_bind_version` differs from
+ *     `bind_version` (or a cache entry is stale).
+ */
+typedef struct litenpu_rt_sync_state {
+    uint32_t            bind_epoch_seen;
+    uint32_t            bind_version;
+    uint32_t            mutation_generation;
+    uint32_t            bind_slot_count;
+    bool                bind_valid;
+    bool                bind_epoch_valid;
+    litenpu_bo_t       *slot_bo[LITENPU_RT_MAX_SLOTS];
+    uint32_t            slot_generation[LITENPU_RT_MAX_SLOTS];
+    uint32_t            cache_bind_version;
+    uint32_t            range_used;
+    litenpu_sync_cache_entry_t cache[LITENPU_SYNC_CACHE_ENTRIES];
+    litenpu_sync_cache_range_t ranges[LITENPU_SYNC_CACHE_RANGES];
+} litenpu_rt_sync_state_t;
 
 /*
  * Borrowed per-execution slot BO overrides (direct-IO zero-copy bindings).
@@ -227,8 +258,34 @@ typedef struct {
     size_t   static_scratch_bytes; /* Capacity of `static_scratch_buf` */
     bool     allow_onchip_ddr_fallback; /* true: map planned ONCHIP workspace to DDR ARENA when per-core ONCHIP is full */
     bool     force_ddr_workspace;  /* true: map planned ONCHIP workspace to DDR ARENA even when per-core ONCHIP is free (host CPU / FORCE_CPU) */
+    /*
+     * Caller/owner-owned per-workspace sync sidecar storage (no heap allocation).
+     * Required for `litenpu_rt_workspace_init()`/`reinit()`; `workspace_create()`
+     * allocates the workspace and sidecar together in its single host block and
+     * binds it automatically.
+     */
+    litenpu_rt_sync_state_t *sync_state;
     lp_load_diag_t *diag_out;      /* Optional diagnostic copy on create/init */
 } litenpu_rt_workspace_cfg_t;
+
+/*
+ * Explicit workspace BO lifecycle states.  A workspace is normally `READY`;
+ * if an owned slot/extra BO is released, reclaimed, reused or mismatched, the
+ * workspace transitions to `INVALIDATED` (recoverable, never permanently
+ * latched).  The next workspace use attempts a transactional recovery under
+ * the device admission lock: still-live owned BOs are preserved, missing/dead
+ * slots (and mixed-fallback subview pairs) are reallocated/rebuilt with fresh
+ * generations (and a fresh ONCHIP owner token/epoch when an ONCHIP owner
+ * incarnation is restored), and the lifecycle returns to `READY`.  Admission
+ * or pin failures (NO_MEM/ARENA_TOO_SMALL/POOL_EXHAUSTED/BUSY) leave the
+ * workspace in `INVALIDATED` with a structured diagnostic so a later call can
+ * retry and recover without leaks or double-free.
+ */
+typedef enum {
+    LITENPU_RT_WS_STATE_READY         = 0, /* Owned BOs validated; normal hot path */
+    LITENPU_RT_WS_STATE_INVALIDATED   = 1, /* Recoverable invalidated state; retry recovery */
+    LITENPU_RT_WS_STATE_UNINITIALIZED = 2  /* Accessor-only: storage not initialized */
+} litenpu_rt_workspace_state_t;
 
 typedef struct litenpu_rt_workspace {
     litenpu_device_t   *dev;
@@ -258,27 +315,20 @@ typedef struct litenpu_rt_workspace {
     size_t              scratch_required_bytes;
     bool                scratch_heap_allocated;
     bool                bo_epoch_valid;     /* `bo_epoch_seen` holds a completed scan epoch */
-    bool                stale_latched;      /* Stale workspace latched until reinit/grow */
+    uint8_t             lifecycle_state;    /* `litenpu_rt_workspace_state_t` (READY / INVALIDATED) */
+    uint8_t             lifecycle_reserved; /* Explicit padding preserved from former bool layout */
+    uint32_t            onchip_owner_id;    /* Device-unique ONCHIP workspace owner token (`0` until claim) */
     lp_load_diag_t      diag;               /* Last admission/operation diagnostic */
     litenpu_rt_slot_t   slots_static[LITENPU_RT_MAX_SLOTS];
     litenpu_rt_slot_t  *slots_dyn;
     bool                slots_heap_allocated;
     bool                initialized;
-
-    /* Workspace slot-binding snapshot / generation used by executor sync cache. */
-    uint32_t            sync_bind_epoch_seen;
-    uint32_t            sync_bind_version;
-    /* Monotonic workspace root/window mutation generation (bumped on grow). */
-    uint32_t            mutation_generation;
-    uint32_t            sync_bind_slot_count;
-    bool                sync_bind_valid;
-    bool                sync_bind_epoch_valid;
-    litenpu_bo_t       *sync_slot_bo[LITENPU_RT_MAX_SLOTS];
-    uint32_t            sync_slot_generation[LITENPU_RT_MAX_SLOTS];
-    uint32_t            sync_cache_bind_version;
-    uint32_t            sync_range_used;
-    litenpu_sync_cache_entry_t sync_cache[LITENPU_SYNC_CACHE_ENTRIES];
-    litenpu_sync_cache_range_t sync_ranges[LITENPU_SYNC_CACHE_RANGES];
+    uint16_t            onchip_owner_epoch; /* Owner incarnation epoch captured on allocated ONCHIP BOs */
+    /*
+     * Per-workspace sync cache/binding sidecar (runtime/workspace-owner owned,
+     * external to this struct). The executor receives this pointer explicitly.
+     */
+    litenpu_rt_sync_state_t *sync_state;
 } litenpu_rt_workspace_t;
 
 /* Model Load / Destroy / Metadata -------------------------------------------------------------- */
@@ -380,7 +430,9 @@ void litenpu_rt_workspace_cfg_init_default(litenpu_rt_workspace_cfg_t *cfg);
  * scratch outside the lock (caller static buffer or `host_alloc`). ONCHIP failure
  * returns deterministic `ARENA_TOO_SMALL` with required/available on-chip bytes;
  * all partial allocations are rolled back. Diagnostic is stored in `ws->diag` /
- * optional `cfg->diag_out`.
+ * optional `cfg->diag_out`. `cfg->sync_state` must point to caller/owner-owned
+ * per-workspace sync sidecar storage for direct `init` calls (no heap);
+ * `workspace_create()` allocates workspace + sidecar in one host block.
  */
 int  litenpu_rt_workspace_init(
     litenpu_rt_workspace_t              *ws,
@@ -420,6 +472,44 @@ void litenpu_rt_workspace_destroy(litenpu_rt_workspace_t *ws);
 int litenpu_rt_workspace_grow_slices(litenpu_rt_workspace_t *ws, uint32_t slices);
 uint32_t litenpu_rt_workspace_mutation_generation(
     const litenpu_rt_workspace_t *ws);
+/* Linked per-workspace sync sidecar accessors (NULL for uninitialized/NULL). */
+litenpu_rt_sync_state_t *litenpu_rt_workspace_sync_state(
+    litenpu_rt_workspace_t *ws);
+const litenpu_rt_sync_state_t *litenpu_rt_workspace_sync_state_const(
+    const litenpu_rt_workspace_t *ws);
+uint32_t litenpu_rt_workspace_sync_bind_version(
+    const litenpu_rt_workspace_t *ws);
+
+/*
+ * Workspace BO lifecycle recovery / reinitialization (internal runtime API).
+ *
+ * `litenpu_rt_workspace_state()` reports `READY`, `INVALIDATED` (owned BOs
+ * lost/reclaimed/mismatched; recovery pending/retryable) or `UNINITIALIZED`.
+ * Normal workspace entry points (`sync_begin`, slot/binding/template lookup,
+ * grow) automatically attempt recovery when they observe an invalidated BO;
+ * recovery failure returns the structured diagnostic code (`NO_MEM`,
+ * `ARENA_TOO_SMALL`, `POOL_EXHAUSTED`, `BUSY`, ...) and leaves the workspace
+ * in `INVALIDATED` so the next call retries.
+ *
+ * `litenpu_rt_workspace_recover()` explicitly runs the same transactional
+ * recovery even for a `READY` workspace (for example to replace a still-live
+ * workspace ONCHIP BO explicitly detached to `RELEASED`/`ABANDONED`; returns
+ * `LITENPU_ERR_BUSY` without mutation while any affected BO is pinned).
+ *
+ * `litenpu_rt_workspace_reinit()` releases the current workspace resources
+ * (atomically refusing with `LITENPU_ERR_BUSY` if a BO is pinned/referenced)
+ * and runs a fresh admission in the same storage.  On admission failure the
+ * workspace is left cleanly uninitialized with its diagnostic (no leaked BOs
+ * or host storage) and can be initialized/reinitialized again.
+ */
+litenpu_rt_workspace_state_t litenpu_rt_workspace_state(
+    const litenpu_rt_workspace_t *ws);
+int litenpu_rt_workspace_recover(litenpu_rt_workspace_t *ws);
+int litenpu_rt_workspace_reinit(
+    litenpu_rt_workspace_t           *ws,
+    litenpu_device_t                 *dev,
+    litenpu_rt_model_t               *model,
+    const litenpu_rt_workspace_cfg_t *cfg);
 
 const lp_load_diag_t *litenpu_rt_workspace_get_diag(const litenpu_rt_workspace_t *ws);
 uint64_t litenpu_rt_workspace_required_bytes(const litenpu_rt_workspace_t *ws);
@@ -434,12 +524,15 @@ uint64_t litenpu_rt_slot_override_offset(
     uint32_t                           slot);
 
 /*
- * Operation-entry workspace stale/generation check: performs the memoized
- * workspace stale validation once, refreshes the non-model slot BO binding
- * snapshot when the device BO mutation epoch changed, and bumps
+ * Operation-entry workspace lifecycle/generation check: performs the memoized
+ * workspace BO validation once (attempting transactional lifecycle recovery
+ * for invalidated/lost workspace-owned BOs), refreshes the non-model slot BO
+ * binding snapshot when the device BO mutation epoch changed, and bumps
  * `sync_bind_version` whenever any slot binding/generation changed. Returns
- * true when the workspace is initialized, non-stale and safe for unchecked
- * per-slot lookups for the remainder of the operation.
+ * true when the workspace is initialized, healthy (or just recovered) and safe
+ * for unchecked per-slot lookups for the remainder of the operation; on
+ * recoverable recovery failure (`BUSY`/`NO_MEM`/`ARENA_TOO_SMALL`/...) returns
+ * false with `ws->diag` populated and the next call retrying recovery.
  */
 bool litenpu_rt_workspace_sync_begin(const litenpu_rt_workspace_t *ws);
 

@@ -1644,6 +1644,7 @@ static int probe_measure_pkg(
     litenpu_model_t *model = NULL;
     litenpu_rt_model_t *rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_rt_workspace_cfg_t wcfg;
     litenpu_device_info_t info_base;
     litenpu_device_info_t info_model;
@@ -1697,6 +1698,7 @@ static int probe_measure_pkg(
 
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     memset(&ws, PROBE_MEM_PATTERN, sizeof(ws));
+    wcfg.sync_state = &ws_sync;
     rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
     CHECK(rc == LITENPU_OK && ws.initialized, "measure workspace init");
     m->ws_req = litenpu_rt_workspace_required_bytes(&ws);
@@ -2199,6 +2201,7 @@ typedef struct {
     litenpu_rt_model_t      *rt;
     pthread_barrier_t       *barrier;
     litenpu_rt_workspace_t   ws;
+    litenpu_rt_sync_state_t  ws_sync;
     lp_load_diag_t           diag;
     int                      rc;
 } probe_ws_thread_arg_t;
@@ -2212,6 +2215,7 @@ static void *probe_ws_thread_main(void *argp)
     memset(&arg->diag, PROBE_MEM_PATTERN, sizeof(arg->diag));
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.diag_out = &arg->diag;
+    wcfg.sync_state = &arg->ws_sync;
     arg->rc = litenpu_rt_workspace_init(&arg->ws, arg->dev, arg->rt, &wcfg);
     return NULL;
 }
@@ -2563,6 +2567,7 @@ static int probe_test_workspace_admission(const probe_args_t *a)
     litenpu_model_t *model = NULL;
     litenpu_rt_model_t *rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_rt_workspace_cfg_t wcfg;
     litenpu_device_info_t info_base;
     litenpu_device_info_t info_model;
@@ -2667,6 +2672,7 @@ static int probe_test_workspace_admission(const probe_args_t *a)
     memset(&diag, PROBE_MEM_PATTERN, sizeof(diag));
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.diag_out = &diag;
+    wcfg.sync_state = &ws_sync;
     rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
     CHECK(rc == LITENPU_ERR_NO_MEM, "runtime workspace init must return NO_MEM");
     CHECK(diag.code == LITENPU_ERR_NO_MEM, "workspace diag code mismatch");
@@ -2725,6 +2731,7 @@ static int probe_test_workspace_admission(const probe_args_t *a)
     wcfg.static_scratch_buf = &small_scratch;
     wcfg.static_scratch_bytes = PROBE_STATIC_SCRATCH_SMALL_BYTES;
     wcfg.diag_out = &diag;
+    wcfg.sync_state = &ws_sync;
     rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
     CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL,
           "undersized workspace scratch must return ARENA_TOO_SMALL");
@@ -2750,6 +2757,7 @@ static int probe_test_workspace_admission(const probe_args_t *a)
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.static_scratch_buf = scratch_buf;
     wcfg.static_scratch_bytes = sizeof(scratch_buf);
+    wcfg.sync_state = &ws_sync;
     rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
     CHECK(rc == LITENPU_OK && ws.initialized, "workspace with static scratch failed");
     CHECK(ws.scratch == scratch_buf, "workspace did not use caller static scratch");
@@ -2815,6 +2823,7 @@ static int probe_test_workspace_admission(const probe_args_t *a)
         memset(&diag, PROBE_MEM_PATTERN, sizeof(diag));
         litenpu_rt_workspace_cfg_init_default(&wcfg);
         wcfg.diag_out = &diag;
+        wcfg.sync_state = &ws_sync;
         rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
         CHECK(rc == LITENPU_ERR_POOL_EXHAUSTED,
               "workspace BO pool exhaustion must return POOL_EXHAUSTED");
@@ -2862,6 +2871,7 @@ static int probe_test_workspace_isolation(const probe_args_t *a)
     litenpu_device_info_t info_base;
     litenpu_device_info_t info_model;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_rt_workspace_cfg_t wcfg;
     lp_load_diag_t diag;
     uint8_t *pkg = NULL;
@@ -2950,6 +2960,7 @@ static int probe_test_workspace_isolation(const probe_args_t *a)
         memset(&diag, PROBE_MEM_PATTERN, sizeof(diag));
         litenpu_rt_workspace_cfg_init_default(&wcfg);
         wcfg.diag_out = &diag;
+        wcfg.sync_state = &ws_sync;
         rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
         CHECK(rc == LITENPU_ERR_NO_MEM, "fifth runtime workspace must fail NO_MEM");
         CHECK(diag.code == LITENPU_ERR_NO_MEM, "fifth workspace diag code mismatch");
@@ -3112,6 +3123,22 @@ static int probe_check_public_onchip_cumulative(const probe_args_t *a)
           litenpu_onchip_avail_bytes(dev, PROBE_CORE_ONE) == 0ULL,
           "CORE_ANY fallback did not fill core1 onchip");
 
+    /* Core reset preserves live public context ONCHIP workspaces on both cores. */
+    {
+        uint32_t bo_reset_before = probe_active_bo_count(dev);
+        CHECK(litenpu_soft_reset_core(dev, PROBE_CORE_ZERO) == LITENPU_OK,
+              "soft reset core0 with live public contexts failed");
+        CHECK(litenpu_soft_reset_core(dev, PROBE_CORE_ONE) == LITENPU_OK,
+              "soft reset core1 with live public contexts failed");
+        CHECK(litenpu_onchip_reset(dev, PROBE_CORE_ZERO) == LITENPU_OK,
+              "public onchip_reset core0 with live contexts failed");
+        CHECK(litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) == 0ULL &&
+              litenpu_onchip_avail_bytes(dev, PROBE_CORE_ONE) == 0ULL,
+              "core reset reclaimed live public context ONCHIP reservations");
+        CHECK(probe_active_bo_count(dev) == bo_reset_before,
+              "core reset mutated live public context workspace BOs");
+    }
+
     /* All cores full -> CORE_ANY context succeeds with DDR fallback and deterministic charge. */
     CHECK(litenpu_get_device_info(dev, &info_now) == LITENPU_OK,
           "public cumulative info before CORE_ANY fallback");
@@ -3177,6 +3204,7 @@ static int probe_test_onchip(const probe_args_t *a)
     litenpu_rt_workspace_t ws_any;
     litenpu_rt_workspace_t ws_zero;
     litenpu_rt_workspace_t ws_bad;
+    litenpu_rt_sync_state_t ws_any_sync, ws_zero_sync, ws_bad_sync;
     litenpu_rt_workspace_cfg_t wcfg;
     litenpu_rt_model_t rt_tmp;
     litenpu_rt_model_cfg_t rcfg;
@@ -3234,6 +3262,7 @@ static int probe_test_onchip(const probe_args_t *a)
 
     memset(&ws_any, PROBE_MEM_PATTERN, sizeof(ws_any));
     litenpu_rt_workspace_cfg_init_default(&wcfg);
+    wcfg.sync_state = &ws_any_sync;
     rc = litenpu_rt_workspace_init(&ws_any, dev, rt, &wcfg);
     CHECK(rc == LITENPU_OK && ws_any.initialized, "workspace CORE_ANY onchip init failed");
     CHECK(ws_any.preferred_core == LITENPU_CORE_ANY, "workspace preferred_core not CORE_ANY");
@@ -3253,6 +3282,7 @@ static int probe_test_onchip(const probe_args_t *a)
     memset(&ws_zero, PROBE_MEM_PATTERN, sizeof(ws_zero));
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.preferred_core = PROBE_CORE_ZERO;
+    wcfg.sync_state = &ws_zero_sync;
     rc = litenpu_rt_workspace_init(&ws_zero, dev, rt, &wcfg);
     CHECK(rc == LITENPU_OK && ws_zero.initialized, "workspace core0 onchip init failed");
     CHECK(ws_zero.core_id == PROBE_CORE_ZERO, "workspace explicit core0 selection failed");
@@ -3270,6 +3300,7 @@ static int probe_test_onchip(const probe_args_t *a)
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.preferred_core = PROBE_BAD_PREFERRED_CORE;
     wcfg.diag_out = &diag;
+    wcfg.sync_state = &ws_bad_sync;
     rc = litenpu_rt_workspace_init(&ws_bad, dev, rt, &wcfg);
     CHECK(rc == LITENPU_ERR_INVALID_ARG, "invalid preferred core must return INVALID_ARG");
     CHECK(diag.code == LITENPU_ERR_INVALID_ARG, "invalid core diag code mismatch");

@@ -521,6 +521,7 @@ static int probe_runtime_fallback(const char *pkg_path, uint64_t req, int mixed)
     litenpu_rt_model_t *rt;
     litenpu_rt_workspace_cfg_t wcfg;
     litenpu_rt_workspace_t ws0, ws1, ws3;
+    litenpu_rt_sync_state_t sync0, sync1, sync3;
     litenpu_binding_table_t bt;
     const litenpu_rt_slot_t *fb_slot = NULL;
     const litenpu_rt_slot_t *sib_slot = NULL;
@@ -542,11 +543,14 @@ static int probe_runtime_fallback(const char *pkg_path, uint64_t req, int mixed)
 
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.allow_onchip_ddr_fallback = true;
+    wcfg.sync_state = &sync0;
     CHECK(litenpu_rt_workspace_init(&ws0, dev, rt, &wcfg) == LITENPU_OK, "ws0 init");
     CHECK(ws0.onchip_ddr_fallback == 0u && ws0.onchip_reserved_bytes == req, "ws0 onchip");
+    wcfg.sync_state = &sync1;
     CHECK(litenpu_rt_workspace_init(&ws1, dev, rt, &wcfg) == LITENPU_OK, "ws1 init");
     CHECK(ws1.onchip_ddr_fallback == 0u && ws1.onchip_reserved_bytes == req, "ws1 onchip");
     CHECK(litenpu_onchip_avail_bytes(dev, 0u) == 0ULL, "onchip full");
+    wcfg.sync_state = &sync3;
     CHECK(litenpu_rt_workspace_init(&ws3, dev, rt, &wcfg) == LITENPU_OK, "ws3 fallback init");
     CHECK(ws3.initialized, "ws3 initialized");
     CHECK(ws3.onchip_ddr_fallback == 1u, "ws3 fallback flag");
@@ -646,6 +650,7 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
     litenpu_rt_model_t *rt;
     litenpu_rt_workspace_cfg_t wcfg;
     litenpu_rt_workspace_t ws0, ws1, ws3;
+    litenpu_rt_sync_state_t sync0, sync1, sync3;
     litenpu_binding_table_t bt;
     litenpu_rt_slot_overrides_t ov;
     const litenpu_rt_slot_t *fb_slot = NULL;
@@ -679,10 +684,13 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
     memset(&ws3, 0, sizeof(ws3));
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.allow_onchip_ddr_fallback = true;
+    wcfg.sync_state = &sync0;
     CHECK(litenpu_rt_workspace_init(&ws0, dev, rt, &wcfg) == LITENPU_OK, "reorder ws0 init");
+    wcfg.sync_state = &sync1;
     CHECK(litenpu_rt_workspace_init(&ws1, dev, rt, &wcfg) == LITENPU_OK, "reorder ws1 init");
     CHECK(litenpu_onchip_avail_bytes(dev, 0u) == 0ULL, "reorder onchip full");
     bo_before_ws3 = probe_active_bos(dev, -1);
+    wcfg.sync_state = &sync3;
     CHECK(litenpu_rt_workspace_init(&ws3, dev, rt, &wcfg) == LITENPU_OK, "reorder ws3 fallback init");
     CHECK(ws3.onchip_ddr_fallback == 1u && ws3.onchip_reserved_bytes == 0ULL,
           "reorder fallback flags");
@@ -971,6 +979,7 @@ static int probe_pair_from_onchip(const char *pkg_path, uint64_t req)
     litenpu_rt_model_t *rt;
     litenpu_rt_workspace_cfg_t wcfg;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_binding_table_t bt;
     const litenpu_rt_slot_t *ms4, *ms6, *s4, *s6;
     lp_slot_binding_t sb4, sb6;
@@ -991,6 +1000,7 @@ static int probe_pair_from_onchip(const char *pkg_path, uint64_t req)
     memset(&ws, 0, sizeof(ws));
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.allow_onchip_ddr_fallback = true;
+    wcfg.sync_state = &ws_sync;
     CHECK(litenpu_rt_workspace_init(&ws, dev, rt, &wcfg) == LITENPU_OK,
           "pair_from_onchip ws init");
     CHECK(ws.onchip_ddr_fallback == 0u && ws.onchip_reserved_bytes == req,

@@ -96,6 +96,52 @@ int ltr_prepack_meta_cached(
     uint32_t                *rows_out,
     uint32_t                *channels_out);
 
+/*
+ * Unified per-runner workspace scratch layout (single source of truth for the
+ * runner cache / async header / async slots / slice BO / IO descriptor regions
+ * and their alignment/bounds). Implemented in `litenpu_runner.c` and used by
+ * the runner/context scratch sizing and layout checks.
+ *
+ * Offsets are relative to the supplied scratch base. For any supplied base
+ * (including unaligned caller buffers), `base + cache_off`, `base + async_off`,
+ * and the async subregions `base + {slots_off,slice_off,desc_off}` are all
+ * 64-byte aligned in absolute memory; with an aligned base (or NULL sizing)
+ * `cache_off == 0` and `async_off = align_up(cache_bytes, 64)`. `required_bytes`
+ * is base-independent (cache + async + slack) and covers the maximum unaligned
+ * leading alignment as well. `async_slot_cap == 0` computes the
+ * cache-only/header-offset view; larger capacities require the full async
+ * regions to fit the supplied capacity.
+ */
+typedef struct {
+    size_t   scratch_bytes;      /* Input scratch capacity */
+    size_t   total_bytes;        /* Bytes used from scratch base through descriptor end */
+    size_t   required_bytes;     /* Canonical sizing request: cache + async + slack */
+    size_t   cache_off;          /* Offset of `runner_io_cache_t` (base+cache_off 64B-aligned) */
+    size_t   cache_bytes;        /* Capacity of cache region */
+    size_t   async_off;          /* Offset of async header (base+async_off absolute-64B-aligned) */
+    size_t   async_bytes;        /* Total bytes of async header+slot+slice+IO descriptor regions */
+    size_t   header_bytes;       /* Capacity of async header region (64B-aligned) */
+    size_t   slots_off;          /* Offset of async slot-state array (absolute-64B-aligned) */
+    size_t   slots_bytes;        /* Capacity of async slot-state array */
+    size_t   slot_stride;        /* Stride between async slot states (64B-aligned) */
+    uint32_t slot_cap;           /* Number of async slots laid out */
+    size_t   slice_off;          /* Offset of slice BO-view array (absolute-64B-aligned) */
+    size_t   slice_bytes;        /* Capacity of slice BO-view array */
+    size_t   desc_off;           /* Offset of async IO descriptor area (absolute-64B-aligned) */
+    size_t   desc_bytes;         /* Capacity of async IO descriptor area */
+    size_t   in_stride;          /* Aligned per-slot input descriptor stride */
+    size_t   out_stride;         /* Aligned per-slot output descriptor stride */
+} litenpu_runner_scratch_layout_t;
+
+int litenpu_runner_scratch_layout_calc(
+    const void                       *scratch_base,
+    size_t                            scratch_bytes,
+    uint32_t                          num_inputs,
+    uint32_t                          num_outputs,
+    uint32_t                          slot_count,
+    uint32_t                          async_slot_cap,
+    litenpu_runner_scratch_layout_t  *out);
+
 /* Internal immutable metadata / cached prepack accessors used by session IO. */
 const litenpu_io_info_t *ltr_runner_input_info(
     const litenpu_runner_t *runner,

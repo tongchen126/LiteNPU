@@ -555,7 +555,8 @@ static int probe_load_sync(
     litenpu_device_t **dev_out,
     uint8_t **pkg_out,
     litenpu_rt_model_t *rt,
-    litenpu_rt_workspace_t *ws)
+    litenpu_rt_workspace_t *ws,
+    litenpu_rt_sync_state_t *ws_sync)
 {
     size_t pkg_len = 0u;
     uint8_t *pkg;
@@ -591,12 +592,15 @@ static int probe_load_sync(
     wcfg.preferred_core = 0u;
     wcfg.static_scratch_buf = g_scratch;
     wcfg.static_scratch_bytes = sizeof(g_scratch);
+    wcfg.sync_state = ws_sync;
     rc = litenpu_rt_workspace_init(ws, dev, rt, &wcfg);
-    if (rc != LITENPU_OK) {
+    if (rc != LITENPU_OK || ws->sync_state != ws_sync ||
+        litenpu_rt_workspace_sync_state(ws) != ws_sync) {
+        litenpu_rt_workspace_fini(ws);
         litenpu_rt_model_fini(rt);
         litenpu_close(dev);
         free(pkg);
-        return rc;
+        return (rc != LITENPU_OK) ? rc : LITENPU_ERR_INVALID_ARG;
     }
     *dev_out = dev;
     *pkg_out = pkg;
@@ -625,7 +629,7 @@ static int probe_sync_steps(
 {
     int rc;
     litenpu_drv_memzero(metrics, sizeof(*metrics));
-    rc = litenpu_exec_sync_workspace_steps(rt, ws, begin, end, dir, metrics);
+    rc = litenpu_exec_sync_workspace_steps(rt, ws, ws->sync_state, begin, end, dir, metrics);
     return rc;
 }
 
@@ -635,6 +639,7 @@ static int probe_case_stale(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_bo_t *bo4;
     uint8_t *host;
     litenpu_range_sync_metrics_t m_to1, m_from1, m_to2;
@@ -643,7 +648,7 @@ static int probe_case_stale(const char *pkg_path)
     uint32_t i;
     int bad = 1;
 
-    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d dir_rc=1\n", rc_load);
         return 1;
@@ -696,6 +701,7 @@ static int probe_case_partial_to(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_bo_t *bo4;
     uint8_t *host;
     litenpu_range_sync_metrics_t m;
@@ -704,7 +710,7 @@ static int probe_case_partial_to(const char *pkg_path)
     uint32_t i;
     int bad = 1;
 
-    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d dir_rc=1\n", rc_load);
         return 1;
@@ -750,6 +756,7 @@ static int probe_case_to_positive(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_bo_t *bo4;
     uint8_t *host;
     litenpu_range_sync_metrics_t m;
@@ -759,7 +766,7 @@ static int probe_case_to_positive(const char *pkg_path)
     uint32_t i;
     int bad = 1;
 
-    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d dir_rc=1\n", rc_load);
         return 1;
@@ -803,6 +810,7 @@ static int probe_case_from_positive(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_bo_t *bo4;
     uint8_t *host;
     litenpu_range_sync_metrics_t m;
@@ -812,7 +820,7 @@ static int probe_case_from_positive(const char *pkg_path)
     uint32_t i;
     int bad = 1;
 
-    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d dir_rc=1\n", rc_load);
         return 1;
@@ -854,6 +862,7 @@ static int probe_case_from_overwritten(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_bo_t *bo4;
     uint8_t *host;
     litenpu_range_sync_metrics_t m;
@@ -863,7 +872,7 @@ static int probe_case_from_overwritten(const char *pkg_path)
     uint32_t i;
     int bad = 1;
 
-    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d dir_rc=1\n", rc_load);
         return 1;
@@ -908,11 +917,12 @@ static int probe_case_pure_hw(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_range_sync_metrics_t mto, mfrom;
     int rc_load, rc_to, rc_from;
     int bad;
 
-    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d dir_rc=1\n", rc_load);
         return 1;
@@ -937,6 +947,7 @@ static int probe_case_accessless_stale(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_bo_t *bo4;
     uint8_t *host;
     litenpu_range_sync_metrics_t m;
@@ -945,7 +956,7 @@ static int probe_case_accessless_stale(const char *pkg_path)
     uint32_t i;
     int bad = 1;
 
-    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d dir_rc=1\n", rc_load);
         return 1;
@@ -987,11 +998,12 @@ static int probe_case_accessless_from(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_range_sync_metrics_t m;
     int rc_load, rc_from;
     int bad;
 
-    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_sync(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d dir_rc=1\n", rc_load);
         return 1;

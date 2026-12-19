@@ -570,6 +570,7 @@ static int scenario_batch4(const char *pkg_path, const char *in_path,
         litenpu_rt_model_t *rt = litenpu_model_get_rt_model(model);
         litenpu_rt_workspace_cfg_t wcfg;
         litenpu_rt_workspace_t ws;
+        litenpu_rt_sync_state_t ws_sync;
         uint32_t slot4 = 0u, found4 = 0u;
         CHECK(rt != NULL && rt->onchip_required_bytes > 0ULL, "onchip model req");
         for (i = 0u; i < rt->slot_count; ++i) {
@@ -588,6 +589,7 @@ static int scenario_batch4(const char *pkg_path, const char *in_path,
             wcfg.static_scratch_bytes = sizeof(scratch2);
         }
         wcfg.allow_onchip_ddr_fallback = true;
+        wcfg.sync_state = &ws_sync;
         rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
         printf("auto_ws_rc=%d code=%d\n", rc, (int)ws.diag.code);
         CHECK(rc == LITENPU_OK, "auto ws init");
@@ -607,6 +609,7 @@ static int scenario_batch4(const char *pkg_path, const char *in_path,
         memset(&ws, 0, sizeof(ws));
         wcfg.allow_onchip_ddr_fallback = true;
         wcfg.force_ddr_workspace = true;
+        wcfg.sync_state = &ws_sync;
         rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
         printf("force_ws_rc=%d code=%d\n", rc, (int)ws.diag.code);
         CHECK(rc == LITENPU_OK, "force_ddr ws init");

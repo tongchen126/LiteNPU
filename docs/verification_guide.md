@@ -216,9 +216,11 @@ New/updated Phase 5 host-mock test paths (run individually via `unittest`; see �
   device+BO+job budget within 16 KiB.
 * **`test/test_onchip_reservation.py`** — per-core ONCHIP mapping/alloc/cumulative reservation,
   template space rewrite/binding table, affinity fallback/diagnostics, partial DDR+ONCHIP
-  rollback, scheduler ONCHIP accept/reject/pin, core-reset reclaim with manually pinned
-  preservation, two-context same-core 0-ULP execution, and mixed slot-4 ONCHIP / slot-6 DDR
-  runtime 0-ULP execution.
+  rollback, scheduler ONCHIP accept/reject/pin, owner-aware core-reset preservation/reclaim with manually pinned
+  preservation, two-context same-core 0-ULP execution, mixed slot-4 ONCHIP / slot-6 DDR
+  runtime 0-ULP execution, and (Cases 13–14) transactional workspace BO lifecycle recovery
+  (ONCHIP/DDR/mixed-pair reallocation, grow/reinit, OOM/pool rollback, pinned `BUSY`,
+  destroy-with-inflight, multi-thread reset/recovery stress with 0-ULP).
 * **`test/test_mixed_onchip_slot_fallback.py`** — compiler mixed ONCHIP/DDR slot placement:
   representative CNN emits exclusive ONCHIP slot 4 plus DDR sibling slot 6 (pure-HW TILE_BLOCKED
   root kept in ONCHIP slot 4 while the CPU-fallback root uses DDR slot 6, truthful `arena_plan`
@@ -305,6 +307,22 @@ Phase 5 is committed at `0e4b5da`.
   exhaustion or slice growth when fallback admission is enabled. Plan-declared ONCHIP slots skip
   host BO cache maintenance even after slice-grow demotion (keyed on model slot `space_id ==
   ONCHIP`), and warm sync schedules are cached per workspace with in-place range coalescing.
+  The sync cache/binding snapshot lives in a runtime/workspace-owner-owned
+  `litenpu_rt_sync_state_t` sidecar linked from `litenpu_rt_workspace_t.sync_state` and passed
+  explicitly to the stateless executor; warm inference does not increment sidecar version/range
+  counters. Workspace init/reinit/fini zero-reset the sidecar; recovery instead invalidates the
+  binding snapshot (`bind_valid`/`bind_epoch_valid` cleared, `bind_slot_count` reset) and bumps
+  `bind_version`/`mutation_generation`, leaving the cached sync schedule/ranges logically stale
+  until the next sync resets them lazily via `cache_bind_version != bind_version`. Runner scratch
+  regions are computed by the single `litenpu_runner_scratch_layout_calc()` helper with explicit
+  non-overlapping cache/async-header/slot/slice/descriptor offsets and bounds; every region start
+  is absolutely 64-byte aligned for arbitrary (including unaligned) scratch bases
+  (`async_off = cache_off + ceil64(cache_bytes)`, matching the async header fast path and
+  init/get address parity; LP64 aligned `total_bytes` 10,624 B (1/1/6/4) / 20,032 B
+  (32/32/16/4), `required_bytes` 10,808 B / 20,216 B, max unaligned `total_bytes` 10,687 B /
+  20,095 B <= required; RV32 worst-case `required_bytes` 15,576 B, all <= 20,480 B;
+  `test_runtime_pool_config.py` test_04/05 verifies the residue loop and RV32 logic,
+  `test_exec_sync_cache.py` test_01/06/07).
 * ONCHIP limitations remain explicit: pure all-ONCHIP and all-DDR graphs keep the canonical
   6-slot plan, while mixed graphs place the pure-HW subset that fits ONCHIP capacity in slot 4 and
   all remaining arena roots plus host scratch in the optional DDR sibling slot 6
@@ -315,13 +333,26 @@ Phase 5 is committed at `0e4b5da`.
   slot 4 plus a separate slot 6 DDR ARENA sibling — multiple ONCHIP slots, multiple non-ONCHIP
   arena slots, and model-owned ONCHIP slots are rejected deterministically); the demo
   `mlp_gemm_chain`
-  binds its ONCHIP intermediate BO to space 7 and checks binding errors; ONCHIP allocation is high-water/non-LIFO (hole reuse requires the
-  higher reservation to be freed or the core to reset); core reset invalidates a still-live idle
-  context's reclaimed ONCHIP workspace BO and its bindings fail deterministically (destroy/
-  recreate it; BO metadata generation + scheduler binding `onchip_generation` checks isolate a new
-  context reusing the slot); public context ONCHIP
-  OOM diagnostics are reconstructed post-rollback from model slot metadata/device availability
-  rather than forwarding the exact internal workspace diagnostic; kernel ONCHIP space-7
+  binds its ONCHIP intermediate BO to space 7 and checks binding errors; ONCHIP allocation is
+  high-water/non-LIFO (hole reuse requires the higher reservation to be freed or the per-core
+  bump high-water to be rebuilt after safe reclaim); core reset/watchdog recovery and public
+  `litenpu_onchip_reset()` use the explicit ONCHIP ownership/lifecycle state machine: live
+  workspace `ACTIVE` BOs (plus pinned BOs and roots with live subviews) are preserved across
+  reset with their bump reservation and bindings valid, while only unpinned manual `ACTIVE` and
+  workspace `RELEASED`/`ABANDONED` root BOs are reclaimed and the bump high-water is rebuilt
+  from remaining live roots; BO metadata generation + scheduler binding `onchip_generation` and
+  `ACTIVE`-state checks reject stale/reused-slot/detached bindings deterministically; public
+  context ONCHIP OOM diagnostics are reconstructed post-rollback from model slot metadata/device availability
+  rather than forwarding the exact internal workspace diagnostic. Workspace BO loss/release uses
+  an explicit recoverable `READY`/`INVALIDATED` lifecycle (no permanent stale latch): the next
+  workspace use transactionally preserves live BOs and rebuilds dead slots (and mixed fallback
+  root/subview pairs) with fresh generations/ONCHIP owner token/epoch under the admission lock,
+  rolls back cleanly and stays retryable on `NO_MEM`/`ARENA_TOO_SMALL`/`POOL_EXHAUSTED`/`BUSY`,
+  refreshes runner binding tables/caches, and remains 0-ULP with unchanged warm counters;
+  `test_onchip_reservation.py` Cases 13–14, `test_context_concurrency.py` Mode 10,
+  `test_exec_sync_cache.py` test_06 and `test_runtime_pool_config.py` test_04 cover pure/mixed
+  ONCHIP/DDR recovery, cross-context reset/cancel/timeout/watchdog, grow/reinit, admission
+  rollback, destroy-with-inflight and multi-thread stress; kernel ONCHIP space-7
   binding/UAPI and kernel batch coherent-IO/group-fence semantics were deferred at Phase 5 exit;
   Phase 7 implements graph-create v2 address-free reloc/OP_SET_BASE/NOP binding, UAPI ABI v3,
   GROUP_WAIT->GROUP_FENCE mapping, bounded W=4 kernel batch group submission, and kernel queue

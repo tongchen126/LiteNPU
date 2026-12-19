@@ -107,9 +107,11 @@ static inline int litenpu_binding_set_bo(
     }
     if (bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
         /* ONCHIP BOs are per-core: only space 7 binding is valid; ownership is checked at submit.
-         * The raw on-chip offset lives in `bo->dev_addr`; no `BASE_REG` slot is consumed. */
+         * The raw on-chip offset lives in `bo->dev_addr`; no `BASE_REG` slot is consumed.
+         * Detached/non-active lifecycle states are never bindable. */
         if (space_id != (uint8_t)LP_HWD_SPACE_ONCHIP ||
-            bo->partition != (uint8_t)LITENPU_BO_ONCHIP) {
+            bo->partition != (uint8_t)LITENPU_BO_ONCHIP ||
+            bo->onchip_state != (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE) {
             return LITENPU_ERR_INVALID_ARG;
         }
         bt->bo_refs[space_id]  = (litenpu_bo_t *)bo;

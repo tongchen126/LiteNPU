@@ -64,6 +64,21 @@ typedef enum {
 
 typedef litenpu_bo_partition_t litenpu_mem_partition_t;
 
+/* ONCHIP Allocation Ownership & Lifecycle State Machine ----------------------------------------- */
+
+typedef enum {
+    LITENPU_ONCHIP_OWNER_NONE      = 0, /* Non-ONCHIP or not-yet-classified allocation */
+    LITENPU_ONCHIP_OWNER_MANUAL    = 1, /* Caller-owned `litenpu_onchip_alloc()` / `litenpu_bo_alloc()` */
+    LITENPU_ONCHIP_OWNER_WORKSPACE = 2  /* Runtime context/runner workspace-owned allocation */
+} litenpu_onchip_owner_t;
+
+typedef enum {
+    LITENPU_ONCHIP_STATE_FREE      = 0, /* Unallocated / reclaimed metadata slot */
+    LITENPU_ONCHIP_STATE_ACTIVE    = 1, /* Live owner allocation; workspace ACTIVE is reset-protected */
+    LITENPU_ONCHIP_STATE_RELEASED  = 2, /* Owner detached the allocation; safe to reclaim when unpinned */
+    LITENPU_ONCHIP_STATE_ABANDONED = 3  /* Owner gone/invalidated; safe to reclaim when unpinned */
+} litenpu_onchip_bo_state_t;
+
 /*
  * 64-bit Buffer Object metadata slot (`litenpu_bo_t`).
  * Exposed transparently so bare-metal callers can declare static `litenpu_bo_t` arrays in `.bss`
@@ -96,6 +111,10 @@ struct litenpu_bo {
     uint8_t            in_use;      /* `1` while slot is active */
     uint8_t            is_imported; /* `1` if external zero-copy BO via `litenpu_bo_import_external` */
     uint8_t            reserved;
+    uint32_t           onchip_owner_id;    /* Workspace owner token (`0` for manual/non-ONCHIP) */
+    uint16_t           onchip_owner_epoch; /* Workspace owner incarnation epoch (`0` for manual) */
+    uint8_t            onchip_owner;       /* `litenpu_onchip_owner_t` */
+    uint8_t            onchip_state;       /* `litenpu_onchip_bo_state_t` */
     struct litenpu_device *owner_dev; /* Owning device pointer for O(1) scheduler ownership checks */
 };
 
@@ -304,9 +323,58 @@ int      litenpu_onchip_alloc(
     uint64_t          size_bytes,
     litenpu_bo_t    **bo_out);
 
+/*
+ * Internal explicit-ownership ONCHIP allocation for runtime workspaces:
+ * records the workspace owner token/epoch and starts in `ACTIVE` state. Manual
+ * callers continue to use `litenpu_onchip_alloc()` (`OWNER_MANUAL`).
+ */
+int      litenpu_onchip_owner_claim(
+    litenpu_device_t *dev,
+    uint32_t         *owner_id_out,
+    uint16_t         *owner_epoch_out);
+
+int      litenpu_onchip_alloc_owned(
+    litenpu_device_t *dev,
+    uint32_t          core_id,
+    uint64_t          size_bytes,
+    uint32_t          owner_id,
+    uint16_t          owner_epoch,
+    litenpu_bo_t    **bo_out);
+
+/*
+ * Transition a live workspace-owned ONCHIP root BO to `RELEASED` or `ABANDONED`
+ * after validating owner token/epoch. The BO stays allocated until the owner
+ * frees it or a core reclaim pass observes it unpinned; pinned BOs are never
+ * reclaimed, and a subsequent core reset reclaims the detached reservation.
+ */
+int      litenpu_onchip_bo_detach(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint32_t          owner_id,
+    uint16_t          owner_epoch,
+    bool              abandoned);
+
+/*
+ * Core ONCHIP reclaim state machine (caller holds device lock).
+ * Reclaims only unpinned root BOs in safe states (manual ACTIVE, workspace
+ * RELEASED/ABANDONED), preserves live workspace ACTIVE/pinned allocations,
+ * rebuilds the per-core bump high-water mark, and advances the core reclaim
+ * epoch. With `require_unpinned == true` any pinned allocation on the core
+ * returns `LITENPU_ERR_BUSY` before mutation (public `litenpu_onchip_reset()`);
+ * scheduler core-reset recovery passes `false` for selective reclaim.
+ */
+int      litenpu_onchip_reclaim_core_locked(
+    litenpu_device_t *dev,
+    uint32_t          core_id,
+    bool              require_unpinned);
+
 int      litenpu_onchip_reset(litenpu_device_t *dev, uint32_t core_id);
 
 uint64_t litenpu_onchip_avail_bytes(const litenpu_device_t *dev, uint32_t core_id);
+
+uint32_t litenpu_onchip_core_reclaim_epoch(
+    const litenpu_device_t *dev,
+    uint32_t                core_id);
 
 #ifdef __cplusplus
 }

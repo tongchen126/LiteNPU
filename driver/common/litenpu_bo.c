@@ -1086,6 +1086,9 @@ static int onchip_alloc_locked(
     uint32_t          core_id,
     uint64_t          size_bytes,
     uint64_t          align_bytes,
+    uint8_t           owner_kind,
+    uint32_t          owner_id,
+    uint16_t          owner_epoch,
     litenpu_bo_t    **bo_out)
 {
     litenpu_core_state_t *core;
@@ -1132,6 +1135,10 @@ static int onchip_alloc_locked(
     bo->partition   = (uint8_t)LITENPU_BO_ONCHIP;
     bo->space_id    = (uint8_t)LITENPU_SPACE_ONCHIP;
     bo->is_subview  = 0u;
+    bo->onchip_owner       = owner_kind;
+    bo->onchip_state       = (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE;
+    bo->onchip_owner_id    = owner_id;
+    bo->onchip_owner_epoch = owner_epoch;
 
     core->onchip_bump_off = aligned_off + alloc_bytes;
     (void)litenpu_dev_bo_epoch_bump(dev);
@@ -1183,7 +1190,9 @@ int litenpu_bo_alloc_aligned(
 
     if (partition == LITENPU_BO_ONCHIP) {
         litenpu_dev_lock(dev);
-        rc = onchip_alloc_locked(dev, 0u, size_bytes, eff_align, bo_out);
+        rc = onchip_alloc_locked(dev, 0u, size_bytes, eff_align,
+                                 (uint8_t)LITENPU_ONCHIP_OWNER_MANUAL,
+                                 0u, 0u, bo_out);
         litenpu_dev_unlock(dev);
         return rc;
     }
@@ -1300,6 +1309,10 @@ int litenpu_bo_subview(
     sub->partition   = parent->partition;
     sub->space_id    = parent->space_id;
     sub->is_subview  = 1u;
+    sub->onchip_owner       = parent->onchip_owner;
+    sub->onchip_state       = parent->onchip_state;
+    sub->onchip_owner_id    = parent->onchip_owner_id;
+    sub->onchip_owner_epoch = parent->onchip_owner_epoch;
     (void)litenpu_dev_bo_epoch_bump(dev);
 
     *sub_bo_out = sub;
@@ -1660,7 +1673,65 @@ int litenpu_onchip_alloc(
     *bo_out = NULL;
 
     litenpu_dev_lock(dev);
-    rc = onchip_alloc_locked(dev, core_id, size_bytes, (uint64_t)LITENPU_ALIGN_BYTES, bo_out);
+    rc = onchip_alloc_locked(dev, core_id, size_bytes, (uint64_t)LITENPU_ALIGN_BYTES,
+                             (uint8_t)LITENPU_ONCHIP_OWNER_MANUAL,
+                             0u, 0u, bo_out);
+    litenpu_dev_unlock(dev);
+    return rc;
+}
+
+int litenpu_onchip_owner_claim(
+    litenpu_device_t *dev,
+    uint32_t         *owner_id_out,
+    uint16_t         *owner_epoch_out)
+{
+    uint32_t id;
+    uint16_t epoch;
+
+    if (dev == NULL || owner_id_out == NULL || owner_epoch_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *owner_id_out = 0u;
+    *owner_epoch_out = 0u;
+
+    litenpu_dev_lock(dev);
+    id = dev->next_onchip_owner_id + 1u;
+    if (id == 0u) {
+        id = 1u;
+    }
+    epoch = (uint16_t)(dev->next_onchip_owner_epoch + 1u);
+    if (epoch == 0u) {
+        epoch = 1u;
+    }
+    dev->next_onchip_owner_id = id;
+    dev->next_onchip_owner_epoch = epoch;
+    *owner_id_out = id;
+    *owner_epoch_out = epoch;
+    litenpu_dev_unlock(dev);
+    return LITENPU_OK;
+}
+
+int litenpu_onchip_alloc_owned(
+    litenpu_device_t *dev,
+    uint32_t          core_id,
+    uint64_t          size_bytes,
+    uint32_t          owner_id,
+    uint16_t          owner_epoch,
+    litenpu_bo_t    **bo_out)
+{
+    int rc;
+
+    if (dev == NULL || bo_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *bo_out = NULL;
+    if (owner_id == 0u || owner_epoch == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    litenpu_dev_lock(dev);
+    rc = onchip_alloc_locked(dev, core_id, size_bytes, (uint64_t)LITENPU_ALIGN_BYTES,
+                             (uint8_t)LITENPU_ONCHIP_OWNER_WORKSPACE,
+                             owner_id, owner_epoch, bo_out);
     litenpu_dev_unlock(dev);
     return rc;
 }
@@ -1697,38 +1768,198 @@ static bool onchip_core_has_pinned_locked(const litenpu_device_t *dev, uint32_t 
     return false;
 }
 
-int litenpu_onchip_reset(litenpu_device_t *dev, uint32_t core_id)
+/*
+ * Explicit ONCHIP lifecycle rule: workspace `ACTIVE` allocations remain owned by
+ * their live context and are never reclaimed by core reset; only caller-owned
+ * manual allocations (legacy safe-to-invalidate explicit reset) and workspace
+ * allocations explicitly detached to `RELEASED`/`ABANDONED` are eligible. Pinned
+ * BOs, subviews, and roots with live subview references are always preserved.
+ */
+static bool onchip_bo_reclaimable_locked(const litenpu_bo_t *bo)
+{
+    if (bo == NULL || bo->in_use == 0u ||
+        bo->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP ||
+        bo->partition != (uint8_t)LITENPU_BO_ONCHIP) {
+        return false;
+    }
+    if (bo->is_subview != 0u || bo->pin_count > 0u || bo->ref_count > 1u) {
+        return false;
+    }
+    if (bo->onchip_owner == (uint8_t)LITENPU_ONCHIP_OWNER_MANUAL &&
+        bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE) {
+        return true;
+    }
+    if (bo->onchip_owner == (uint8_t)LITENPU_ONCHIP_OWNER_WORKSPACE &&
+        (bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_RELEASED ||
+         bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_ABANDONED)) {
+        return true;
+    }
+    return false;
+}
+
+static void onchip_bo_release_metadata_locked(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo)
+{
+    uint16_t saved_idx = bo->slot_index;
+    uint32_t saved_gen = bo->generation;
+
+    litenpu_drv_memzero(bo, sizeof(*bo));
+    bo->slot_index = saved_idx;
+    bo->generation = saved_gen;
+    litenpu_bo_mark_freed_locked(dev, bo);
+}
+
+static uint64_t onchip_core_recompute_bump_locked(
+    const litenpu_device_t *dev,
+    uint32_t                core_id)
+{
+    uint64_t max_end = 0ULL;
+    uint32_t i;
+
+    if (dev->bo_chunks != NULL) {
+        const litenpu_bo_chunk_t *chunk = dev->bo_chunks;
+        while (chunk != NULL) {
+            for (i = 0u; i < chunk->cap; ++i) {
+                const litenpu_bo_t *bo = &chunk->slots[i];
+                if (bo->in_use != 0u && bo->is_subview == 0u &&
+                    bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP &&
+                    bo->owner_core == core_id) {
+                    uint64_t end = bo->dev_addr + bo->alloc_bytes;
+                    if (end > max_end) {
+                        max_end = end;
+                    }
+                }
+            }
+            chunk = chunk->next;
+        }
+    } else if (dev->bo_slots != NULL) {
+        for (i = 0u; i < dev->bo_slot_cap; ++i) {
+            const litenpu_bo_t *bo = &dev->bo_slots[i];
+            if (bo->in_use != 0u && bo->is_subview == 0u &&
+                bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP &&
+                bo->owner_core == core_id) {
+                uint64_t end = bo->dev_addr + bo->alloc_bytes;
+                if (end > max_end) {
+                    max_end = end;
+                }
+            }
+        }
+    }
+    return max_end;
+}
+
+/* Keep ONCHIP subviews coherent with a detached root so a pre-existing subview
+ * cannot appear independently ACTIVE/bindable after root detach. (No production
+ * runtime path creates ONCHIP subviews today, but internal callers may.) */
+static void onchip_sync_subview_state_locked(
+    litenpu_device_t *dev,
+    const litenpu_bo_t *root,
+    uint8_t            new_state)
 {
     uint32_t i;
+
+    if (dev->bo_chunks != NULL) {
+        litenpu_bo_chunk_t *chunk = dev->bo_chunks;
+        while (chunk != NULL) {
+            for (i = 0u; i < chunk->cap; ++i) {
+                litenpu_bo_t *sub = &chunk->slots[i];
+                if (sub->in_use != 0u && sub->is_subview != 0u &&
+                    sub->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP &&
+                    sub->parent == root) {
+                    sub->onchip_state = new_state;
+                }
+            }
+            chunk = chunk->next;
+        }
+    } else if (dev->bo_slots != NULL) {
+        for (i = 0u; i < dev->bo_slot_cap; ++i) {
+            litenpu_bo_t *sub = &dev->bo_slots[i];
+            if (sub->in_use != 0u && sub->is_subview != 0u &&
+                sub->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP &&
+                sub->parent == root) {
+                sub->onchip_state = new_state;
+            }
+        }
+    }
+}
+
+int litenpu_onchip_bo_detach(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint32_t          owner_id,
+    uint16_t          owner_epoch,
+    bool              abandoned)
+{
+    uint8_t new_state;
+    bool    changed = false;
+    int     rc = LITENPU_OK;
+
+    if (dev == NULL || bo == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (owner_id == 0u || owner_epoch == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    new_state = abandoned ? (uint8_t)LITENPU_ONCHIP_STATE_ABANDONED
+                          : (uint8_t)LITENPU_ONCHIP_STATE_RELEASED;
+
+    litenpu_dev_lock(dev);
+    if (bo->in_use == 0u || bo->owner_dev != dev ||
+        bo->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP ||
+        bo->partition != (uint8_t)LITENPU_BO_ONCHIP ||
+        bo->is_subview != 0u ||
+        bo->onchip_owner != (uint8_t)LITENPU_ONCHIP_OWNER_WORKSPACE ||
+        bo->onchip_owner_id != owner_id ||
+        bo->onchip_owner_epoch != owner_epoch) {
+        rc = LITENPU_ERR_INVALID_ARG;
+    } else if (bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE) {
+        bo->onchip_state = new_state;
+        changed = true;
+    } else if (bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_RELEASED &&
+               abandoned) {
+        bo->onchip_state = new_state;
+        changed = true;
+    } else if (bo->onchip_state == new_state) {
+        /* Idempotent transition. */
+    } else {
+        rc = LITENPU_ERR_INVALID_ARG;
+    }
+    if (rc == LITENPU_OK && changed) {
+        onchip_sync_subview_state_locked(dev, bo, new_state);
+        (void)litenpu_dev_bo_epoch_bump(dev);
+    }
+    litenpu_dev_unlock(dev);
+    return rc;
+}
+
+int litenpu_onchip_reclaim_core_locked(
+    litenpu_device_t *dev,
+    uint32_t          core_id,
+    bool              require_unpinned)
+{
+    litenpu_core_state_t *core;
+    uint32_t i;
+
     if (dev == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-
-    litenpu_dev_lock(dev);
     if (core_id >= dev->num_cores) {
-        litenpu_dev_unlock(dev);
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (onchip_core_has_pinned_locked(dev, core_id)) {
-        litenpu_dev_unlock(dev);
+    if (require_unpinned && onchip_core_has_pinned_locked(dev, core_id)) {
         return LITENPU_ERR_BUSY;
     }
+    core = &dev->cores[core_id];
 
-    dev->cores[core_id].onchip_bump_off = 0ULL;
     if (dev->bo_chunks != NULL) {
         litenpu_bo_chunk_t *chunk = dev->bo_chunks;
         while (chunk != NULL) {
             for (i = 0u; i < chunk->cap; ++i) {
                 litenpu_bo_t *bo = &chunk->slots[i];
-                if (bo->in_use != 0u &&
-                    bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP &&
-                    bo->owner_core == core_id) {
-                    uint16_t saved_idx = bo->slot_index;
-                    uint32_t saved_gen = bo->generation;
-                    litenpu_drv_memzero(bo, sizeof(*bo));
-                    bo->slot_index = saved_idx;
-                    bo->generation = saved_gen;
-                    litenpu_bo_mark_freed_locked(dev, bo);
+                if (bo->owner_core == core_id &&
+                    onchip_bo_reclaimable_locked(bo)) {
+                    onchip_bo_release_metadata_locked(dev, bo);
                 }
             }
             chunk = chunk->next;
@@ -1736,21 +1967,53 @@ int litenpu_onchip_reset(litenpu_device_t *dev, uint32_t core_id)
     } else if (dev->bo_slots != NULL) {
         for (i = 0u; i < dev->bo_slot_cap; ++i) {
             litenpu_bo_t *bo = &dev->bo_slots[i];
-            if (bo->in_use != 0u &&
-                bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP &&
-                bo->owner_core == core_id) {
-                uint16_t saved_idx = bo->slot_index;
-                uint32_t saved_gen = bo->generation;
-                litenpu_drv_memzero(bo, sizeof(*bo));
-                bo->slot_index = saved_idx;
-                bo->generation = saved_gen;
-                litenpu_bo_mark_freed_locked(dev, bo);
+            if (bo->owner_core == core_id &&
+                onchip_bo_reclaimable_locked(bo)) {
+                onchip_bo_release_metadata_locked(dev, bo);
             }
         }
     }
+
+    core->onchip_bump_off = onchip_core_recompute_bump_locked(dev, core_id);
+    core->onchip_reclaim_epoch += 1u;
+    if (core->onchip_reclaim_epoch == 0u) {
+        core->onchip_reclaim_epoch = 1u;
+    }
     (void)litenpu_dev_bo_epoch_bump(dev);
-    litenpu_dev_unlock(dev);
     return LITENPU_OK;
+}
+
+int litenpu_onchip_reset(litenpu_device_t *dev, uint32_t core_id)
+{
+    int rc;
+
+    if (dev == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_dev_lock(dev);
+    rc = litenpu_onchip_reclaim_core_locked(dev, core_id, true);
+    litenpu_dev_unlock(dev);
+    return rc;
+}
+
+uint32_t litenpu_onchip_core_reclaim_epoch(
+    const litenpu_device_t *dev,
+    uint32_t                core_id)
+{
+    litenpu_device_t *mdev = (litenpu_device_t *)(uintptr_t)dev;
+    uint32_t          epoch;
+
+    if (dev == NULL) {
+        return 0u;
+    }
+    litenpu_dev_lock(mdev);
+    if (core_id >= mdev->num_cores) {
+        litenpu_dev_unlock(mdev);
+        return 0u;
+    }
+    epoch = mdev->cores[core_id].onchip_reclaim_epoch;
+    litenpu_dev_unlock(mdev);
+    return epoch;
 }
 
 void *litenpu_bo_host_ptr(const litenpu_bo_t *bo)

@@ -171,11 +171,15 @@ int litenpu_exec_build_hw_graph_cached(
  * still filtered by current host-dirty provenance so stale host bytes are not
  * copied over newer device data; internal ARENA pre-clears remain avoided).
  * `metrics_out` (optional) receives coalesced/skip/sync metrics; on failure
- * the deterministic first error is propagated and recorded.
+ * the deterministic first error is propagated and recorded. `sync_state` is
+ * the caller's workspace-linked `litenpu_rt_sync_state_t` sidecar pointer; the
+ * executor owns no persistent sync cache state and rejects a sidecar that is
+ * not linked to `ws`.
  */
 int litenpu_exec_sync_workspace_steps(
     const litenpu_rt_model_t       *model,
     const litenpu_rt_workspace_t   *ws,
+    litenpu_rt_sync_state_t        *sync_state,
     uint32_t                        step_begin,
     uint32_t                        step_end,
     uint32_t                        dir,
@@ -185,6 +189,7 @@ int litenpu_exec_sync_workspace_steps(
 int litenpu_exec_sync_workspace_steps_ex(
     const litenpu_rt_model_t             *model,
     const litenpu_rt_workspace_t         *ws,
+    litenpu_rt_sync_state_t              *sync_state,
     uint32_t                              step_begin,
     uint32_t                              step_end,
     uint32_t                              dir,
@@ -202,11 +207,13 @@ int litenpu_exec_sync_workspace_steps_ex(
 int litenpu_exec_sync_workspace(
     const litenpu_rt_model_t     *model,
     const litenpu_rt_workspace_t *ws,
+    litenpu_rt_sync_state_t      *sync_state,
     uint32_t                      dir);
 
 int litenpu_exec_sync_workspace_ex(
     const litenpu_rt_model_t             *model,
     const litenpu_rt_workspace_t         *ws,
+    litenpu_rt_sync_state_t              *sync_state,
     uint32_t                              dir,
     const litenpu_rt_slot_overrides_t    *slot_overrides);
 
@@ -238,6 +245,7 @@ int litenpu_exec_sync_workspace_ex(
 int litenpu_exec_run_sync(
     litenpu_rt_model_t               *model,
     litenpu_rt_workspace_t           *ws,
+    litenpu_rt_sync_state_t          *sync_state,
     const uint8_t                    *relocated_templates,
     uint32_t                          templates_len,
     const litenpu_binding_table_t    *bindings,
@@ -249,6 +257,7 @@ int litenpu_exec_run_sync(
 int litenpu_exec_run_sync_ex(
     litenpu_rt_model_t                    *model,
     litenpu_rt_workspace_t                *ws,
+    litenpu_rt_sync_state_t               *sync_state,
     const uint8_t                         *relocated_templates,
     uint32_t                               templates_len,
     const litenpu_binding_table_t         *bindings,
@@ -276,6 +285,7 @@ int litenpu_exec_run_sync_ex(
 int litenpu_exec_run_sync_cached(
     litenpu_rt_model_t                    *model,
     litenpu_rt_workspace_t                *ws,
+    litenpu_rt_sync_state_t               *sync_state,
     const uint8_t                         *relocated_templates,
     uint32_t                               templates_len,
     const litenpu_binding_table_t         *bindings,
@@ -290,6 +300,7 @@ int litenpu_exec_run_sync_cached(
 int litenpu_exec_run_sync_cached_ex(
     litenpu_rt_model_t                    *model,
     litenpu_rt_workspace_t                *ws,
+    litenpu_rt_sync_state_t               *sync_state,
     const uint8_t                         *relocated_templates,
     uint32_t                               templates_len,
     const litenpu_binding_table_t         *bindings,

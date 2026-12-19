@@ -134,10 +134,13 @@
 /*
  * Static runner scratch is metadata/cache + multi-slot async state only;
  * relocated templates live in model-owned shared or per-runner descriptor
- * storage. 20 KiB covers the worst-case aligned static-profile cache plus 4
- * async slots x 16 model slots x 32 max static IO (19,701 B LP64 / 15,061 B
- * RV32 <= 20,480 B, compile-time checked in `litenpu_runner.c`). Hosted
- * builds allocate exact scratch via host hooks.
+ * storage. 20 KiB covers the worst-case static-profile cache plus 4 async
+ * slots x 16 model slots x 32 max static IO with absolute-64B-aligned regions
+ * for arbitrary (including unaligned) scratch bases (20,216 B LP64 / 15,576 B
+ * RV32 required_bytes <= 20,480 B, computed by
+ * `litenpu_runner_scratch_layout_calc()` and compile-time bounded in
+ * `litenpu_runner.c`; unaligned-base `total_bytes` remains below
+ * `required_bytes`). Hosted builds allocate exact scratch via host hooks.
  */
 #ifndef LITENPU_RUNNER_STATIC_SCRATCH_BYTES
 #define LITENPU_RUNNER_STATIC_SCRATCH_BYTES 20480u

@@ -1415,86 +1415,10 @@ void litenpu_sched_shutdown_device(litenpu_device_t *dev)
     }
 }
 
-/* Reclaim per-core on-chip BO reservations after work retirement (caller holds dev lock).
- * Mirrors `litenpu_onchip_reset()` semantics: a still-pinned BO leaves the bump arena intact. */
-static bool sched_onchip_core_has_pinned_locked(const litenpu_device_t *dev, uint32_t core_id)
-{
-    uint32_t i;
-
-    if (dev->bo_chunks != NULL) {
-        const litenpu_bo_chunk_t *chunk = dev->bo_chunks;
-        while (chunk != NULL) {
-            for (i = 0u; i < chunk->cap; ++i) {
-                const litenpu_bo_t *bo = &chunk->slots[i];
-                if (bo->in_use != 0u &&
-                    bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP &&
-                    bo->owner_core == core_id &&
-                    bo->pin_count > 0u) {
-                    return true;
-                }
-            }
-            chunk = chunk->next;
-        }
-    } else if (dev->bo_slots != NULL) {
-        for (i = 0u; i < dev->bo_slot_cap; ++i) {
-            const litenpu_bo_t *bo = &dev->bo_slots[i];
-            if (bo->in_use != 0u &&
-                bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP &&
-                bo->owner_core == core_id &&
-                bo->pin_count > 0u) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-static void sched_reclaim_onchip_core_locked(litenpu_device_t *dev, uint32_t core_id)
-{
-    uint32_t i;
-
-    if (core_id >= dev->num_cores) {
-        return;
-    }
-    if (sched_onchip_core_has_pinned_locked(dev, core_id)) {
-        return;
-    }
-    dev->cores[core_id].onchip_bump_off = 0ULL;
-    if (dev->bo_chunks != NULL) {
-        litenpu_bo_chunk_t *chunk = dev->bo_chunks;
-        while (chunk != NULL) {
-            for (i = 0u; i < chunk->cap; ++i) {
-                litenpu_bo_t *bo = &chunk->slots[i];
-                if (bo->in_use != 0u &&
-                    bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP &&
-                    bo->owner_core == core_id) {
-                    uint16_t saved_idx = bo->slot_index;
-                    uint32_t saved_gen = bo->generation;
-                    litenpu_drv_memzero(bo, sizeof(*bo));
-                    bo->slot_index = saved_idx;
-                    bo->generation = saved_gen;
-                    litenpu_bo_mark_freed_locked(dev, bo);
-                }
-            }
-            chunk = chunk->next;
-        }
-    } else if (dev->bo_slots != NULL) {
-        for (i = 0u; i < dev->bo_slot_cap; ++i) {
-            litenpu_bo_t *bo = &dev->bo_slots[i];
-            if (bo->in_use != 0u &&
-                bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP &&
-                bo->owner_core == core_id) {
-                uint16_t saved_idx = bo->slot_index;
-                uint32_t saved_gen = bo->generation;
-                litenpu_drv_memzero(bo, sizeof(*bo));
-                bo->slot_index = saved_idx;
-                bo->generation = saved_gen;
-                litenpu_bo_mark_freed_locked(dev, bo);
-            }
-        }
-    }
-    (void)litenpu_dev_bo_epoch_bump(dev);
-}
+/* Reclaim safe per-core ONCHIP allocations after work retirement (caller holds dev lock).
+ * Uses the explicit BO ownership/state machine: live workspace `ACTIVE` reservations are
+ * preserved across core reset; only unpinned manual allocations and workspace BOs detached
+ * to `RELEASED`/`ABANDONED` are reclaimed, then the per-core bump high-water is rebuilt. */
 
 int litenpu_sched_reset_core_locked(
     litenpu_device_t *dev,
@@ -1616,8 +1540,9 @@ int litenpu_sched_reset_core_locked(
 
     sched_program_core_hw_locked(dev, core_id);
 
-    /* Reclaim this core's ONCHIP arena after all pending jobs retired and pins released. */
-    sched_reclaim_onchip_core_locked(dev, core_id);
+    /* Reclaim safe ONCHIP state (preserves live workspace allocations; unpinned manual
+     * and detached RELEASED/ABANDONED workspace BOs are reclaimed) and rebuild bump. */
+    (void)litenpu_onchip_reclaim_core_locked(dev, core_id, false);
     return LITENPU_OK;
 }
 
@@ -1808,7 +1733,8 @@ static int sched_validate_bindings_locked(
                 return LITENPU_ERR_INVALID_ARG;
             }
             if (bo->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP ||
-                bo->partition != (uint8_t)LITENPU_BO_ONCHIP) {
+                bo->partition != (uint8_t)LITENPU_BO_ONCHIP ||
+                bo->onchip_state != (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE) {
                 return LITENPU_ERR_INVALID_ARG;
             }
             if (bo->in_use == 0u || bo->generation == 0u ||

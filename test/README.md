@@ -76,7 +76,7 @@ test/
 ├── test_load_time_payload_validation.py # Phase 2 production mock model_load deterministic rejection over all load-time payload negatives
 ├── test_schema_loader_parity.py        # Python schema vs C loader/validator parity + real-model C probe
 ├── test_plan_executor_serial.py        # Phase 4 minimal loader + real-HWTileDesc C mock CommandRing 0-ULP; Phase 5 production serial executor/runner 0-ULP, mechanical frozen-descriptor resolution, waits/conflict/hybrid/pipe_depth>0 checks
-├── test_context_concurrency.py         # Phase 5 execution contexts: N-context 0-ULP, same-context BUSY, bind_io, async/poll/wait/cancel/timeout, batch flags, session sugar
+├── test_context_concurrency.py         # Phase 5 execution contexts: N-context 0-ULP, same-context BUSY, bind_io, async/poll/wait/cancel/timeout, batch flags, session sugar, workspace lifecycle recovery/reset/cancel/timeout/watchdog multi-thread stress
 ├── test_runtime_scheduler.py           # Phase 5 scheduler/BO: ring/deferred priority+aging, queue/pool backpressure, cancel/reset/watchdog, fence outcome retention/slot reuse, cap edges, ONCHIP binding, static pools
 ├── test_model_residency.py             # Phase 5 model/workspace admission, public load diagnostics, shared model BOs, multi-model residency, workspace isolation, cumulative ONCHIP reservation/affinity, baremetal profile
 ├── test_bo_pin_lifecycle.py            # Phase 5 BO pin/refcount free->BUSY, scheduler submit/retire/cancel/reset/close cleanup, static pool compile/run
@@ -84,8 +84,8 @@ test/
 ├── test_layout_runtime_residuals.py    # Phase 5 approved layout ownership/declaration-only header + cross-module static hand-layout guards (Phase 6 single-emitter guards in test_phase6_lint_rules)
 ├── test_runtime_capabilities.py        # Phase 5/7 MF-14 runtime capability/diagnostic matrix (SPREAD reserved/removed UAPI v3, GROUP_WAIT mapping), context concurrency, placement/fallback gating, layout-only DISABLED acceptance
 ├── test_runtime_direct_io.py           # Phase 5 MF-15 def-use/liveness direct-IO eligibility, zero-copy external-BO paths, overlap rejects
-├── test_runtime_pool_config.py         # Phase 5 B-03 explicit pool policy/ops/regions, custom caller pool lifecycle, zero business mutable globals, baremetal budget
-├── test_onchip_reservation.py          # Phase 5 B-06 per-core ONCHIP mapping/alloc/cumulative reservation, affinity/diagnostics, rollback, binding, reset reclaim, 0-ULP execution
+├── test_runtime_pool_config.py         # Phase 5 B-03 explicit pool policy/ops/regions, custom caller pool lifecycle + workspace recovery accounting, single runner scratch layout helper regions/bounds + unaligned-base absolute alignment/init-get parity (LP64 aligned totals 10,624/20,032 B, required 10,808/20,216 B, max unaligned totals 10,687/20,095 B; RV32 worst required 15,576 B), zero business mutable globals, baremetal budget
+├── test_onchip_reservation.py          # Phase 5 B-06 per-core ONCHIP mapping/alloc/cumulative reservation, affinity/diagnostics, rollback, binding, owner/epoch reset-preservation state machine, workspace lifecycle recovery (ONCHIP/DDR/mixed pair, grow/reinit/rollback/stress), 0-ULP execution
 ├── test_mixed_onchip_slot_fallback.py  # Mixed ONCHIP/DDR placement: slot4 ONCHIP subset + slot6 DDR sibling 0-ULP (emulator/mockplan) + capacity-limited partial + pure all-ONCHIP preservation
 ├── test_runner_destroy_dma_coherent.py # Phase 5 B-07/B-10 safe destroy lifetime with in-flight work; exact DMA_COHERENT_IO external-output sync-skip counts and 0-ULP
 ├── test_kernel_profile_consistency.py  # Phase 5 B-11 shared host/kernel policy probe + Phase 7 UAPI v3 graph-create v2 reloc/OP_SET_BASE/delta binding, BO range/pin, group wait
@@ -116,7 +116,7 @@ test/
 ├── test_baremetal_range_cache.py        # Phase 7 MF-24 baremetal range-aware D-cache/L2/fence matrix, capability fallback, custom arena + RV32 compile
 ├── test_baremetal_demo_mf25.py          # Phase 7 MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate/scope, multi-IO, CRC protocol + RV32 compile
 ├── test_plan_cache_warm.py             # Immutable plan/decode cache warm counters, cached inspect_plan, plan-cache attach
-├── test_exec_sync_cache.py             # Static-binding exact-range sync schedule cache, workspace generation invalidation, pure-HW fast path
+├── test_exec_sync_cache.py             # Static-binding exact-range sync schedule cache, per-workspace sidecar ownership/reset, warm counter stability, stateless executor guard, generation invalidation/recovery, grow/reinit counters, pure-HW fast path
 ├── test_prepack_copy_fusion.py         # Bulk row copy, fused prepack/FP32 view path, native prepacked storage BO, session sync/async/batch 0-ULP
 ├── test_row_prepack_metadata_cache.py  # Cached row layout/prepack metadata + session shape cache binding revalidation parity
 ├── test_identity_layout_folding.py     # Compiler identity reshape/layout folding + segment recovery/0-ULP parity across tiers

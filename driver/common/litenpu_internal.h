@@ -812,6 +812,7 @@ typedef struct {
     litenpu_dev_addr_t            cached_base_addrs[LITENPU_NUM_BINDABLE_SPACES];
     uint8_t                       cached_base_valid_mask;
     bool                          stream_active;
+    uint32_t                      onchip_reclaim_epoch; /* Monotonic reset/reclaim generation for this core arena */
     uint64_t                      stream_job_id;
     uint32_t                      stream_job_slot_idx;
     litenpu_hw_tile_desc_t       *stream_descs_owned;
@@ -843,6 +844,7 @@ struct litenpu_device {
     uint32_t                     watchdog_stall_ms;
     uint32_t                     max_inflight_dma_cores;
     uint8_t                      requested_ring_order;
+    uint16_t                     next_onchip_owner_epoch; /* Monotonic workspace ONCHIP owner epoch */
 
     litenpu_platform_hooks_t     hooks;
     void                        *os_mtx;
@@ -901,6 +903,7 @@ struct litenpu_device {
     uint32_t                     deferred_queue_cap;
     litenpu_deferred_job_t       static_deferred_queue[LITENPU_DEFERRED_QUEUE_CAP];
     uint32_t                     deferred_job_count;
+    uint32_t                     next_onchip_owner_id; /* Monotonic workspace ONCHIP owner token */
 
     litenpu_core_state_t         cores[LITENPU_MAX_CORES];
 };

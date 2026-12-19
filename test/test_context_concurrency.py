@@ -23,7 +23,10 @@ verifies:
 * batch flags (``SPREAD`` rejection, ``GROUP_WAIT``/``DMA_COHERENT_IO``
   acceptance with serial semantics, unknown flags rejection);
 * session 1-context sugar equivalence for sync/async/batch outputs and
-  preserved negative API validation.
+  preserved negative API validation;
+* workspace BO lifecycle recovery after cross-context reset/timeout/deferred-cancel/
+  watchdog events and multi-round concurrent 4-context free-all-BOs recovery stress
+  (fresh generations, exact BO/device accounting, 0-ULP, no stale permanent failure).
 """
 
 from __future__ import annotations
@@ -538,6 +541,134 @@ static uint32_t probe_count_pinned_bos(const litenpu_device_t *dev)
         }
     }
     return pinned;
+}
+
+static uint32_t probe_active_bo_count(const litenpu_device_t *dev)
+{
+    uint32_t n = PROBE_ZERO;
+    uint32_t i;
+    if (dev == NULL) {
+        return PROBE_ZERO;
+    }
+    if (dev->bo_chunks != NULL) {
+        const litenpu_bo_chunk_t *chunk = dev->bo_chunks;
+        while (chunk != NULL) {
+            for (i = PROBE_ZERO; i < chunk->cap; ++i) {
+                if (chunk->slots[i].in_use != 0u) {
+                    n += PROBE_ONE;
+                }
+            }
+            chunk = chunk->next;
+        }
+    } else if (dev->bo_slots != NULL) {
+        for (i = PROBE_ZERO; i < dev->bo_slot_cap; ++i) {
+            if (dev->bo_slots[i].in_use != 0u) {
+                n += PROBE_ONE;
+            }
+        }
+    }
+    return n;
+}
+
+static uint32_t probe_model_bo_count(const litenpu_model_t *model)
+{
+    litenpu_rt_model_t *rt;
+    uint32_t n = PROBE_ZERO;
+    uint32_t i;
+    if (model == NULL) {
+        return PROBE_ZERO;
+    }
+    rt = litenpu_model_get_rt_model(model);
+    if (rt == NULL) {
+        return PROBE_ZERO;
+    }
+    for (i = PROBE_ZERO; i < litenpu_rt_model_slot_count(rt); ++i) {
+        const litenpu_rt_slot_t *s = litenpu_rt_model_get_slot(rt, i);
+        if (s != NULL && litenpu_rt_owner_is_model_owned(s->owner_class) &&
+            s->bo != NULL && s->bo->in_use != 0u) {
+            n += PROBE_ONE;
+        }
+    }
+    return n;
+}
+
+static uint32_t probe_bo_is_model_owned(
+    const litenpu_model_t *model,
+    const litenpu_bo_t    *bo)
+{
+    litenpu_rt_model_t *rt;
+    uint32_t i;
+    if (model == NULL || bo == NULL) {
+        return PROBE_ZERO;
+    }
+    rt = litenpu_model_get_rt_model(model);
+    if (rt == NULL) {
+        return PROBE_ZERO;
+    }
+    for (i = PROBE_ZERO; i < litenpu_rt_model_slot_count(rt); ++i) {
+        const litenpu_rt_slot_t *s = litenpu_rt_model_get_slot(rt, i);
+        if (s != NULL && litenpu_rt_owner_is_model_owned(s->owner_class) &&
+            s->bo == bo) {
+            return PROBE_ONE;
+        }
+    }
+    return PROBE_ZERO;
+}
+
+static int probe_free_all_workspace_bos(
+    litenpu_device_t      *dev,
+    const litenpu_model_t *model,
+    uint32_t              *freed_out,
+    uint32_t              *busy_out)
+{
+    uint32_t freed = PROBE_ZERO;
+    uint32_t busy = PROBE_ZERO;
+    uint32_t round;
+    uint32_t i;
+
+    for (round = PROBE_ZERO; round < PROBE_TWO; ++round) {
+        bool want_subview = (round == PROBE_ZERO);
+        if (dev->bo_chunks != NULL) {
+            litenpu_bo_chunk_t *chunk = dev->bo_chunks;
+            while (chunk != NULL) {
+                for (i = PROBE_ZERO; i < chunk->cap; ++i) {
+                    litenpu_bo_t *bo = &chunk->slots[i];
+                    if (bo->in_use == PROBE_ZERO ||
+                        probe_bo_is_model_owned(model, bo) != PROBE_ZERO ||
+                        ((bo->is_subview != 0u) != want_subview)) {
+                        continue;
+                    }
+                    if (litenpu_bo_free(dev, bo) == LITENPU_OK) {
+                        freed += PROBE_ONE;
+                    } else {
+                        busy += PROBE_ONE;
+                    }
+                }
+                chunk = chunk->next;
+            }
+        } else if (dev->bo_slots != NULL) {
+            for (i = PROBE_ZERO; i < dev->bo_slot_cap; ++i) {
+                litenpu_bo_t *bo = &dev->bo_slots[i];
+                if (bo->in_use == PROBE_ZERO ||
+                    probe_bo_is_model_owned(model, bo) != PROBE_ZERO ||
+                    ((bo->is_subview != 0u) != want_subview)) {
+                    continue;
+                }
+                if (litenpu_bo_free(dev, bo) == LITENPU_OK) {
+                    freed += PROBE_ONE;
+                } else {
+                    busy += PROBE_ONE;
+                }
+            }
+        }
+    }
+    if (freed_out != NULL) {
+        *freed_out = freed;
+    }
+    if (busy_out != NULL) {
+        *busy_out = busy;
+    }
+    return busy == PROBE_ZERO ? PROBE_RESULT_OK : PROBE_RESULT_FAIL;
 }
 
 /* Async Poll Helpers --------------------------------------------------------------------------- */
@@ -2458,6 +2589,495 @@ static int test_session_equiv(const char *fixdir)
     return PROBE_RESULT_OK;
 }
 
+static int test_workspace_wrap_events(const char *fixdir)
+{
+    litenpu_device_t *dev = NULL;
+    void *inner = NULL;
+    probe_wrap_t w;
+    litenpu_model_t *model = NULL;
+    litenpu_context_cfg_t ccfg;
+    litenpu_context_t *ctx[PROBE_TWO];
+    litenpu_io_info_t in_info;
+    litenpu_io_info_t out_info;
+    probe_variant_t variants[PROBE_NUM_VARIANTS];
+    probe_model_bo_snapshot_t model_snap;
+    litenpu_device_info_t info_base;
+    litenpu_device_info_t info_model;
+    litenpu_device_info_t info_all;
+    litenpu_device_info_t info_rec;
+    uint8_t *out_buf[PROBE_NUM_VARIANTS];
+    uint32_t mb;
+    uint32_t active_full;
+    uint32_t freed = 0u;
+    uint32_t busy = 0u;
+    uint32_t i;
+    int rc;
+
+    memset(ctx, PROBE_ZERO, sizeof(ctx));
+    memset(out_buf, PROBE_ZERO, sizeof(out_buf));
+    memset(variants, PROBE_ZERO, sizeof(variants));
+    rc = probe_open_wrap_dev(&dev, &w, &inner);
+    PROBE_CHECK(rc == LITENPU_OK && dev != NULL, "open wrap events dev");
+    PROBE_CHECK(litenpu_get_device_info(dev, &info_base) == LITENPU_OK,
+          "events info base");
+    PROBE_CHECK(probe_load_model_fixture(dev, fixdir, &model) == LITENPU_OK && model != NULL,
+          "events load model");
+    PROBE_CHECK(probe_get_single_io(model, &in_info, &out_info) == PROBE_RESULT_OK,
+          "events IO meta");
+    PROBE_CHECK(probe_load_variants(
+              fixdir, variants, PROBE_NUM_VARIANTS,
+              in_info.byte_size, out_info.byte_size) == PROBE_RESULT_OK,
+          "events load variants");
+    PROBE_CHECK(probe_snapshot_model_bos(model, &model_snap) == PROBE_RESULT_OK,
+          "events snapshot model BOs");
+    mb = probe_model_bo_count(model);
+    for (i = PROBE_ZERO; i < PROBE_TWO; ++i) {
+        litenpu_context_cfg_init_default(&ccfg);
+        PROBE_CHECK(litenpu_model_create_context(model, &ccfg, &ctx[i]) == LITENPU_OK &&
+              ctx[i] != NULL, "events create context");
+        out_buf[i] = probe_alloc_out_buf(variants[i].out_len);
+        PROBE_CHECK(out_buf[i] != NULL, "events alloc output");
+    }
+    active_full = probe_active_bo_count(dev);
+    PROBE_CHECK(active_full > mb &&
+          ((active_full - mb) % PROBE_TWO) == 0u,
+          "events workspace BO delta integral");
+    PROBE_CHECK(litenpu_get_device_info(dev, &info_all) == LITENPU_OK,
+          "events info all contexts");
+
+    /* Timeout keeps pending/pins and cancel BUSY; release completes 0-ULP. */
+    {
+        litenpu_tensor_view_t in_v;
+        litenpu_tensor_view_t out_v;
+        litenpu_run_stats_t stats;
+        litenpu_async_handle_t h;
+        probe_fill_sentinel(out_buf[PROBE_ZERO], variants[PROBE_ZERO].out_len);
+        PROBE_CHECK(probe_make_views_for_model(
+                  model, &in_v, (void *)(uintptr_t)variants[PROBE_ZERO].in,
+                  &out_v, out_buf[PROBE_ZERO]) == PROBE_RESULT_OK,
+              "recovery timeout views");
+        wrap_hold_core(&w, PROBE_CORE_ZERO, 1);
+        memset(&h, PROBE_ZERO, sizeof(h));
+        PROBE_CHECK(litenpu_context_run_async(
+                  ctx[PROBE_ZERO], &in_v, PROBE_ONE, &out_v, PROBE_ONE, &h) ==
+              LITENPU_OK && h.handle_id != PROBE_U64_ZERO,
+              "recovery timeout async submit");
+        PROBE_CHECK(probe_count_pinned_bos(dev) > PROBE_ZERO,
+              "recovery timeout pins BOs");
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        PROBE_CHECK(litenpu_context_wait(ctx[PROBE_ZERO], h, PROBE_TIMEOUT_MS,
+                      &stats) == LITENPU_ERR_HAL_TIMEOUT,
+              "recovery wait timeout HAL_TIMEOUT");
+        PROBE_CHECK(litenpu_context_cancel(ctx[PROBE_ZERO], h) == LITENPU_ERR_BUSY,
+              "recovery in-flight cancel BUSY");
+        wrap_release_core(&w, PROBE_CORE_ZERO);
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        PROBE_CHECK(litenpu_context_wait(ctx[PROBE_ZERO], h, PROBE_WAIT_OK_TIMEOUT_MS,
+                      &stats) == LITENPU_OK,
+              "recovery wait completes after release");
+        PROBE_CHECK(probe_check_output(out_buf[PROBE_ZERO],
+                      variants[PROBE_ZERO].exp,
+                      variants[PROBE_ZERO].out_len) == PROBE_RESULT_OK,
+              "recovery timeout/release 0-ULP");
+        PROBE_CHECK(probe_count_pinned_bos(dev) == PROBE_ZERO,
+              "recovery timeout completion clears pins");
+    }
+
+    /* Deferred cancel releases pins; held raw jobs retired by device reset. */
+    {
+        litenpu_submit_opts_t opts;
+        litenpu_hw_tile_desc_t desc;
+        litenpu_fence_t fence;
+        litenpu_tensor_view_t in_v;
+        litenpu_tensor_view_t out_v;
+        litenpu_async_handle_t h;
+        wrap_hold_core(&w, PROBE_CORE_ZERO, 1);
+        litenpu_submit_opts_init_default(&opts);
+        opts.preferred_core = PROBE_CORE_ZERO;
+        litenpu_hw_desc_zero(&desc);
+        desc.in_base = PROBE_RAW_DESC_IN_BASE;
+        for (i = PROBE_ZERO; i < PROBE_RING_USABLE_SLOTS; ++i) {
+            memset(&fence, PROBE_ZERO, sizeof(fence));
+            PROBE_CHECK(litenpu_submit_descs(dev, &desc, PROBE_ONE, NULL,
+                          &opts, &fence) == LITENPU_OK,
+                  "recovery fill ring raw desc");
+        }
+        PROBE_CHECK(dev->cores[PROBE_CORE_ZERO].sw_wptr >= PROBE_RING_USABLE_SLOTS &&
+              (dev->cores[PROBE_CORE_ZERO].sw_wptr -
+               dev->cores[PROBE_CORE_ZERO].hw_rptr) ==
+                  PROBE_RING_USABLE_SLOTS,
+              "recovery ring filled");
+        probe_fill_sentinel(out_buf[PROBE_ONE], variants[PROBE_ONE].out_len);
+        PROBE_CHECK(probe_make_views_for_model(
+                  model, &in_v, (void *)(uintptr_t)variants[PROBE_ONE].in,
+                  &out_v, out_buf[PROBE_ONE]) == PROBE_RESULT_OK,
+              "recovery deferred views");
+        memset(&h, PROBE_ZERO, sizeof(h));
+        PROBE_CHECK(litenpu_context_run_async(
+                  ctx[PROBE_ONE], &in_v, PROBE_ONE, &out_v, PROBE_ONE, &h) ==
+              LITENPU_OK && h.handle_id != PROBE_U64_ZERO,
+              "recovery deferred async submit");
+        PROBE_CHECK(dev->deferred_job_count == PROBE_ONE &&
+              probe_count_pinned_bos(dev) > PROBE_ZERO,
+              "recovery deferred job queued/pinned");
+        PROBE_CHECK(litenpu_context_cancel(ctx[PROBE_ONE], h) == LITENPU_OK,
+              "recovery deferred cancel OK");
+        PROBE_CHECK(dev->deferred_job_count == PROBE_ZERO &&
+              probe_count_pinned_bos(dev) == PROBE_ZERO,
+              "recovery deferred cancel releases entry/pins");
+        PROBE_CHECK(litenpu_device_reset(dev) == LITENPU_OK,
+              "recovery device reset retires held direct jobs");
+        PROBE_CHECK(probe_buffer_untouched(out_buf[PROBE_ONE],
+                      variants[PROBE_ONE].out_len) == PROBE_RESULT_OK,
+              "recovery cancelled deferred output untouched");
+    }
+
+
+    /* Fault/watchdog reset on context 0 while context 1 stays idle. */
+    {
+        litenpu_tensor_view_t in_v;
+        litenpu_tensor_view_t out_v;
+        litenpu_run_stats_t stats;
+        litenpu_device_stats_t dstats;
+        uint32_t wd_before = PROBE_ZERO;
+        PROBE_CHECK(litenpu_get_device_stats(dev, &dstats) == LITENPU_OK,
+              "events stats before fault");
+        wd_before = dstats.watchdog_resets;
+        probe_fill_sentinel(out_buf[PROBE_ZERO], variants[PROBE_ZERO].out_len);
+        PROBE_CHECK(probe_make_views_for_model(
+                  model, &in_v, (void *)(uintptr_t)variants[PROBE_ZERO].in,
+                  &out_v, out_buf[PROBE_ZERO]) == PROBE_RESULT_OK,
+              "events fault views");
+        dev->ops->reg_write32(dev->bctx, PROBE_CORE_ZERO,
+                              LITENPU_MOCK_REG_FAULT_INJECT,
+                              LITENPU_STATUS_DMA_ERR);
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        rc = litenpu_context_run(ctx[PROBE_ZERO], &in_v, PROBE_ONE, &out_v,
+                                 PROBE_ONE, &stats);
+        PROBE_CHECK(rc != LITENPU_OK, "events faulted context reports error");
+        PROBE_CHECK(litenpu_get_device_stats(dev, &dstats) == LITENPU_OK &&
+              dstats.watchdog_resets >= wd_before + PROBE_ONE,
+              "events fault triggers watchdog reset");
+        PROBE_CHECK(probe_count_pinned_bos(dev) == PROBE_ZERO &&
+              probe_active_bo_count(dev) == active_full,
+              "events watchdog reset preserves live workspace BOs");
+    }
+
+    /* Recover both contexts after timeout/cancel/watchdog transient events. */
+    PROBE_CHECK(probe_free_all_workspace_bos(dev, model, &freed, &busy) ==
+          PROBE_RESULT_OK && busy == PROBE_ZERO &&
+          freed == active_full - mb && probe_active_bo_count(dev) == mb,
+          "events invalidate all workspace BOs");
+    for (i = PROBE_ZERO; i < PROBE_TWO; ++i) {
+        litenpu_tensor_view_t in_v;
+        litenpu_tensor_view_t out_v;
+        litenpu_run_stats_t stats;
+        probe_fill_sentinel(out_buf[i], variants[i].out_len);
+        PROBE_CHECK(probe_make_views_for_model(
+                  model, &in_v, (void *)(uintptr_t)variants[i].in, &out_v,
+                  out_buf[i]) == PROBE_RESULT_OK, "events recovery views");
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        PROBE_CHECK(litenpu_context_run(ctx[i], &in_v, PROBE_ONE, &out_v,
+                      PROBE_ONE, &stats) == LITENPU_OK, "events recovery run");
+        PROBE_CHECK(probe_check_output(out_buf[i], variants[i].exp,
+                      variants[i].out_len) == PROBE_RESULT_OK,
+              "events recovery 0-ULP");
+    }
+    PROBE_CHECK(probe_active_bo_count(dev) == active_full &&
+          probe_count_pinned_bos(dev) == PROBE_ZERO &&
+          probe_verify_model_bos(model, &model_snap) == PROBE_RESULT_OK,
+          "events recovery restores BO accounting/model BOs");
+    PROBE_CHECK(litenpu_get_device_info(dev, &info_rec) == LITENPU_OK &&
+          info_rec.mem_free_bytes == info_all.mem_free_bytes,
+          "events recovery restores device free memory");
+    for (i = PROBE_ZERO; i < PROBE_TWO; ++i) {
+        litenpu_context_destroy(ctx[i]);
+        ctx[i] = NULL;
+        free(out_buf[i]);
+        out_buf[i] = NULL;
+    }
+    PROBE_CHECK(probe_active_bo_count(dev) == mb &&
+          probe_verify_model_bos(model, &model_snap) == PROBE_RESULT_OK,
+          "events context destroy leaves model BOs");
+    litenpu_model_destroy(model);
+    model = NULL;
+    PROBE_CHECK(litenpu_get_device_info(dev, &info_rec) == LITENPU_OK &&
+          info_rec.mem_free_bytes == info_base.mem_free_bytes &&
+          probe_active_bo_count(dev) == PROBE_ZERO,
+          "events destroy restores baseline");
+    probe_close_wrap_dev(dev, inner, &w);
+    probe_free_variants(variants, PROBE_NUM_VARIANTS);
+    (void)info_model;
+    return PROBE_RESULT_OK;
+}
+
+/* Test Mode 10: Workspace lifecycle recovery + cross-context reset/cancel/timeout/watchdog stress. */
+static int test_workspace_recovery(const char *fixdir)
+{
+    litenpu_device_t *dev = NULL;
+    litenpu_model_t *model = NULL;
+    litenpu_context_cfg_t ccfg;
+    litenpu_context_t *ctx[PROBE_NUM_CONTEXTS];
+    litenpu_io_info_t in_info;
+    litenpu_io_info_t out_info;
+    probe_variant_t variants[PROBE_NUM_VARIANTS];
+    probe_model_bo_snapshot_t model_snap;
+    litenpu_device_info_t info_base;
+    litenpu_device_info_t info_model;
+    litenpu_device_info_t info_all;
+    litenpu_device_info_t info_rec;
+    uint8_t *out_buf[PROBE_NUM_VARIANTS];
+    probe_worker_arg_t wargs[PROBE_NUM_CONTEXTS];
+    pthread_t threads[PROBE_NUM_CONTEXTS];
+    pthread_barrier_t barrier;
+    uint32_t mb;
+    uint32_t active_full;
+    uint32_t ws_bos;
+    uint32_t freed = 0u;
+    uint32_t busy = 0u;
+    uint32_t round;
+    uint32_t i;
+    int rc;
+
+    PROBE_CHECK(test_workspace_wrap_events(fixdir) == PROBE_RESULT_OK,
+          "workspace wrap timeout/cancel/watchdog recovery events");
+    memset(ctx, PROBE_ZERO, sizeof(ctx));
+    memset(out_buf, PROBE_ZERO, sizeof(out_buf));
+    memset(variants, PROBE_ZERO, sizeof(variants));
+    rc = probe_open_mock_dev(&dev);
+    PROBE_CHECK(rc == LITENPU_OK && dev != NULL, "open plain mock workspace recovery dev");
+    PROBE_CHECK(litenpu_get_device_info(dev, &info_base) == LITENPU_OK,
+          "recovery info base");
+    PROBE_CHECK(probe_load_model_fixture(dev, fixdir, &model) == LITENPU_OK && model != NULL,
+          "recovery load model");
+    PROBE_CHECK(probe_get_single_io(model, &in_info, &out_info) == PROBE_RESULT_OK,
+          "recovery IO meta");
+    PROBE_CHECK(probe_load_variants(
+              fixdir, variants, PROBE_NUM_VARIANTS,
+              in_info.byte_size, out_info.byte_size) == PROBE_RESULT_OK,
+          "recovery load variants");
+    PROBE_CHECK(probe_snapshot_model_bos(model, &model_snap) == PROBE_RESULT_OK,
+          "recovery snapshot model BOs");
+    mb = probe_model_bo_count(model);
+    PROBE_CHECK(mb > PROBE_ZERO && probe_active_bo_count(dev) == mb,
+          "recovery model-only BO baseline");
+    PROBE_CHECK(litenpu_get_device_info(dev, &info_model) == LITENPU_OK,
+          "recovery info model");
+
+    for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+        litenpu_context_cfg_init_default(&ccfg);
+        PROBE_CHECK(litenpu_model_create_context(model, &ccfg, &ctx[i]) == LITENPU_OK &&
+              ctx[i] != NULL, "recovery create context");
+        out_buf[i] = probe_alloc_out_buf(variants[i].out_len);
+        PROBE_CHECK(out_buf[i] != NULL, "recovery alloc output");
+    }
+    PROBE_CHECK(litenpu_get_device_info(dev, &info_all) == LITENPU_OK,
+          "recovery info all contexts");
+    active_full = probe_active_bo_count(dev);
+    PROBE_CHECK(active_full > mb &&
+          ((active_full - mb) % PROBE_NUM_CONTEXTS) == 0u,
+          "recovery per-context workspace BO delta integral");
+    ws_bos = (active_full - mb) / PROBE_NUM_CONTEXTS;
+    PROBE_CHECK(ws_bos >= PROBE_THREE, "recovery each context owns >=3 workspace BOs");
+
+    /* Baseline sequential 0-ULP for every context. */
+    for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+        litenpu_tensor_view_t in_v;
+        litenpu_tensor_view_t out_v;
+        litenpu_run_stats_t stats;
+        probe_fill_sentinel(out_buf[i], variants[i].out_len);
+        PROBE_CHECK(probe_make_views_for_model(
+                  model, &in_v, (void *)(uintptr_t)variants[i].in, &out_v,
+                  out_buf[i]) == PROBE_RESULT_OK, "recovery baseline views");
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        PROBE_CHECK(litenpu_context_run(ctx[i], &in_v, PROBE_ONE, &out_v,
+                      PROBE_ONE, &stats) == LITENPU_OK, "recovery baseline run");
+        PROBE_CHECK(probe_check_output(out_buf[i], variants[i].exp,
+                      variants[i].out_len) == PROBE_RESULT_OK,
+              "recovery baseline 0-ULP");
+    }
+    PROBE_CHECK(probe_verify_model_bos(model, &model_snap) == PROBE_RESULT_OK,
+          "recovery baseline model BOs unchanged");
+
+    /* Cross-context reset/watchdog APIs preserve live workspace BOs; all
+     * contexts remain 0-ULP without recovery churn. */
+    PROBE_CHECK(litenpu_soft_reset_core(dev, PROBE_CORE_ZERO) == LITENPU_OK,
+          "recovery soft reset core with live workspaces");
+    PROBE_CHECK(litenpu_onchip_reset(dev, PROBE_CORE_ZERO) == LITENPU_OK,
+          "recovery public onchip_reset with live workspaces");
+    PROBE_CHECK(litenpu_device_reset(dev) == LITENPU_OK,
+          "recovery device reset with live workspaces");
+    PROBE_CHECK(probe_active_bo_count(dev) == active_full &&
+          probe_count_pinned_bos(dev) == PROBE_ZERO,
+          "recovery resets preserve live workspace BOs");
+
+    /* Fault/watchdog reset preserves other contexts' workspace BOs; faulted
+     * context retries after workspace recovery. */
+    {
+        litenpu_tensor_view_t in_v;
+        litenpu_tensor_view_t out_v;
+        litenpu_run_stats_t stats;
+        litenpu_device_stats_t dstats;
+        uint32_t wd_before = PROBE_ZERO;
+        PROBE_CHECK(litenpu_get_device_stats(dev, &dstats) == LITENPU_OK,
+              "recovery stats before fault");
+        wd_before = dstats.watchdog_resets;
+        probe_fill_sentinel(out_buf[PROBE_ZERO], variants[PROBE_ZERO].out_len);
+        PROBE_CHECK(probe_make_views_for_model(
+                  model, &in_v, (void *)(uintptr_t)variants[PROBE_ZERO].in,
+                  &out_v, out_buf[PROBE_ZERO]) == PROBE_RESULT_OK,
+              "recovery fault views");
+        dev->ops->reg_write32(dev->bctx, PROBE_CORE_ZERO,
+                              LITENPU_MOCK_REG_FAULT_INJECT,
+                              LITENPU_STATUS_DMA_ERR);
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        rc = litenpu_context_run(ctx[PROBE_ZERO], &in_v, PROBE_ONE, &out_v,
+                                 PROBE_ONE, &stats);
+        PROBE_CHECK(rc != LITENPU_OK, "recovery faulted context reports error");
+        PROBE_CHECK(litenpu_get_device_stats(dev, &dstats) == LITENPU_OK &&
+              dstats.watchdog_resets >= wd_before + PROBE_ONE,
+              "recovery fault triggers watchdog reset");
+        PROBE_CHECK(probe_count_pinned_bos(dev) == PROBE_ZERO &&
+              probe_active_bo_count(dev) == active_full,
+              "recovery watchdog reset preserves live workspace BOs");
+    }
+
+    /* Multi-round: free every context workspace BO, then concurrent 4-thread
+     * recovery + inference must be 0-ULP with exact BO/device accounting. */
+    for (round = PROBE_ZERO; round < PROBE_THREE; ++round) {
+        uint32_t released = PROBE_ZERO;
+        if (round == PROBE_TWO) {
+            PROBE_CHECK(litenpu_soft_reset_core(dev, PROBE_CORE_ZERO) == LITENPU_OK &&
+                  litenpu_device_reset(dev) == LITENPU_OK,
+                  "recovery inter-round resets");
+        }
+        PROBE_CHECK(probe_free_all_workspace_bos(dev, model, &freed, &busy) ==
+              PROBE_RESULT_OK, "recovery free all workspace BOs");
+        released = freed;
+        PROBE_CHECK(released == PROBE_NUM_CONTEXTS * ws_bos && busy == PROBE_ZERO &&
+              probe_active_bo_count(dev) == mb,
+              "recovery invalidation frees exactly workspace BOs");
+        for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+            probe_fill_sentinel(out_buf[i], variants[i].out_len);
+            memset(&wargs[i], PROBE_ZERO, sizeof(wargs[i]));
+            wargs[i].ctx = ctx[i];
+            wargs[i].model = model;
+            wargs[i].in_buf = variants[i].in;
+            wargs[i].exp_buf = variants[i].exp;
+            wargs[i].out_len = variants[i].out_len;
+            wargs[i].out_buf = out_buf[i];
+            wargs[i].rounds = PROBE_ONE;
+            wargs[i].barrier = &barrier;
+        }
+        PROBE_CHECK(pthread_barrier_init(&barrier, NULL, PROBE_NUM_CONTEXTS) == 0,
+              "recovery barrier init");
+        for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+            PROBE_CHECK(pthread_create(&threads[i], NULL,
+                          probe_concurrency_worker, &wargs[i]) == 0,
+                  "recovery create worker");
+        }
+        for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+            PROBE_CHECK(pthread_join(threads[i], NULL) == 0,
+                  "recovery join worker");
+            PROBE_CHECK(wargs[i].last_rc == LITENPU_OK &&
+                  wargs[i].rounds_ok == PROBE_ONE &&
+                  wargs[i].mismatches == PROBE_ZERO,
+                  "recovery concurrent context 0-ULP after invalidate");
+        }
+        (void)pthread_barrier_destroy(&barrier);
+        PROBE_CHECK(probe_active_bo_count(dev) == active_full &&
+              probe_count_pinned_bos(dev) == PROBE_ZERO,
+              "recovery concurrent BO count restored");
+        PROBE_CHECK(litenpu_get_device_info(dev, &info_rec) == LITENPU_OK &&
+              info_rec.mem_free_bytes == info_all.mem_free_bytes,
+              "recovery concurrent device free memory restored");
+        PROBE_CHECK(probe_verify_model_bos(model, &model_snap) == PROBE_RESULT_OK,
+              "recovery model BOs unchanged after concurrent recovery");
+    }
+
+    /* Async and batch execution paths also recover/refresh runner bindings. */
+    {
+        litenpu_tensor_view_t in_v;
+        litenpu_tensor_view_t out_v;
+        litenpu_run_stats_t stats;
+        litenpu_async_handle_t h;
+        litenpu_batch_item_t item;
+
+        PROBE_CHECK(probe_free_all_workspace_bos(dev, model, &freed, &busy) ==
+              PROBE_RESULT_OK && busy == PROBE_ZERO &&
+              probe_active_bo_count(dev) == mb,
+              "recovery async path invalidate workspace BOs");
+        probe_fill_sentinel(out_buf[PROBE_ZERO], variants[PROBE_ZERO].out_len);
+        PROBE_CHECK(probe_make_views_for_model(
+                  model, &in_v, (void *)(uintptr_t)variants[PROBE_ZERO].in,
+                  &out_v, out_buf[PROBE_ZERO]) == PROBE_RESULT_OK,
+              "recovery async views");
+        memset(&h, PROBE_ZERO, sizeof(h));
+        PROBE_CHECK(litenpu_context_run_async(
+                  ctx[PROBE_ZERO], &in_v, PROBE_ONE, &out_v, PROBE_ONE, &h) ==
+              LITENPU_OK && h.handle_id != PROBE_U64_ZERO,
+              "recovery async submit after invalidation");
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        PROBE_CHECK(litenpu_context_wait(ctx[PROBE_ZERO], h,
+                      PROBE_WAIT_OK_TIMEOUT_MS, &stats) == LITENPU_OK,
+              "recovery async wait after invalidation");
+        PROBE_CHECK(probe_check_output(out_buf[PROBE_ZERO],
+                      variants[PROBE_ZERO].exp,
+                      variants[PROBE_ZERO].out_len) == PROBE_RESULT_OK,
+              "recovery async 0-ULP after workspace recovery");
+        PROBE_CHECK(probe_active_bo_count(dev) == mb + ws_bos &&
+              probe_count_pinned_bos(dev) == PROBE_ZERO,
+              "recovery async restores workspace BO count/pins");
+
+        PROBE_CHECK(probe_free_all_workspace_bos(dev, model, &freed, &busy) ==
+              PROBE_RESULT_OK && busy == PROBE_ZERO &&
+              probe_active_bo_count(dev) == mb,
+              "recovery batch path invalidate workspace BOs");
+        probe_fill_sentinel(out_buf[PROBE_TWO], variants[PROBE_TWO].out_len);
+        PROBE_CHECK(probe_make_views_for_model(
+                  model, &in_v, (void *)(uintptr_t)variants[PROBE_TWO].in,
+                  &out_v, out_buf[PROBE_TWO]) == PROBE_RESULT_OK,
+              "recovery batch views");
+        memset(&item, PROBE_ZERO, sizeof(item));
+        item.inputs = &in_v;
+        item.num_in = PROBE_ONE;
+        item.outputs = &out_v;
+        item.num_out = PROBE_ONE;
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        PROBE_CHECK(litenpu_context_run_batch(
+                  ctx[PROBE_ZERO], &item, PROBE_ONE,
+                  LITENPU_BATCH_FLAG_GROUP_WAIT, &stats) == LITENPU_OK,
+              "recovery batch run after invalidation");
+        PROBE_CHECK(probe_check_output(out_buf[PROBE_TWO],
+                      variants[PROBE_TWO].exp,
+                      variants[PROBE_TWO].out_len) == PROBE_RESULT_OK,
+              "recovery batch 0-ULP after workspace recovery");
+        PROBE_CHECK(probe_active_bo_count(dev) == mb + ws_bos &&
+              probe_count_pinned_bos(dev) == PROBE_ZERO,
+              "recovery batch restores workspace BO/pin accounting");
+    }
+
+    for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+        litenpu_context_destroy(ctx[i]);
+        ctx[i] = NULL;
+        free(out_buf[i]);
+        out_buf[i] = NULL;
+    }
+    PROBE_CHECK(probe_active_bo_count(dev) == mb &&
+          probe_verify_model_bos(model, &model_snap) == PROBE_RESULT_OK,
+          "recovery context destroy leaves only model BOs");
+    litenpu_model_destroy(model);
+    model = NULL;
+    PROBE_CHECK(litenpu_get_device_info(dev, &info_rec) == LITENPU_OK &&
+          info_rec.mem_free_bytes == info_base.mem_free_bytes &&
+          probe_active_bo_count(dev) == PROBE_ZERO,
+          "recovery destroy restores device baseline");
+    litenpu_close(dev);
+    probe_free_variants(variants, PROBE_NUM_VARIANTS);
+    (void)info_model;
+    return PROBE_RESULT_OK;
+}
+
 /* Main Dispatch -------------------------------------------------------------------------------- */
 
 int main(int argc, char **argv)
@@ -2505,6 +3125,10 @@ int main(int argc, char **argv)
         }
     } else if (strcmp(mode, "session_equiv") == 0) {
         if (test_session_equiv(fixdir) != PROBE_RESULT_OK) {
+            return PROBE_RESULT_FAIL;
+        }
+    } else if (strcmp(mode, "workspace_recovery") == 0) {
+        if (test_workspace_recovery(fixdir) != PROBE_RESULT_OK) {
             return PROBE_RESULT_FAIL;
         }
     } else {
@@ -2797,6 +3421,9 @@ class TestContextConcurrency(unittest.TestCase):
 
     def test_09_session_sugar_equivalence_and_negative_validation(self) -> None:
         self._run_mode("session_equiv")
+
+    def test_10_context_workspace_recovery_cancel_timeout_watchdog_stress(self) -> None:
+        self._run_mode("workspace_recovery")
 
 
 if __name__ == "__main__":

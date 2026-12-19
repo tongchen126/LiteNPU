@@ -272,7 +272,8 @@ int sched_acquire_slot_pin_set_locked(
         }
         if (s == (uint32_t)LP_HWD_SPACE_ONCHIP &&
             (bo->generation == 0u ||
-             bindings->onchip_generation != bo->generation)) {
+             bindings->onchip_generation != bo->generation ||
+             bo->onchip_state != (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE)) {
             return LITENPU_ERR_INVALID_ARG;
         }
         if (bo->is_subview != 0u) {

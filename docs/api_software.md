@@ -708,12 +708,38 @@ segment are coalesced and synced `TO_DEV` via `litenpu_bo_sync_range()`; after t
 produced spans are synced `FROM_DEV`. Immutable model-owned slots, plan-declared ONCHIP slots
 (skip keys on model slot `space_id == ONCHIP`, so even demoted ONCHIP workspace slots never emit
 host BO cache maintenance), unused slots, and zero-length ranges are skipped, so shared
-weights/CONSTANTS are never whole-BO synced. Synchronization schedules are cached per workspace
-(`LITENPU_SYNC_CACHE_ENTRIES = 24`, `LITENPU_SYNC_CACHE_RANGES = 96`) keyed by plan/step
-range/direction/input-pre-sync/skip mask, override signature, and workspace binding generation;
-cached ranges are coalesced in place (same slot/direction, overlapping or adjacent) while replay
-preserves pre-coalesce `range_count_before` and emits the identical coalesced sync bytes/calls
-(warm schedules skip per-access traversal; binding-generation/BO-incarnation changes invalidate).
+weights/CONSTANTS are never whole-BO synced. Synchronization schedules are cached per workspace in a runtime/workspace-owner-owned
+`litenpu_rt_sync_state_t` sidecar (`LITENPU_SYNC_CACHE_ENTRIES = 24`,
+`LITENPU_SYNC_CACHE_RANGES = 96`) linked from `litenpu_rt_workspace_t.sync_state` and passed
+explicitly to the stateless executor (the executor owns no sync cache state), keyed by
+plan/step range/direction/input-pre-sync/skip mask, override signature, and workspace binding
+generation; cached ranges are coalesced in place (same slot/direction, overlapping or adjacent)
+while replay preserves pre-coalesce `range_count_before` and emits the identical coalesced sync
+bytes/calls (warm schedules skip per-access traversal; binding-generation/BO-incarnation changes
+invalidate; repeated warm inference does not increment the sidecar version/range counters).
+Workspace init/reinit/fini zero-reset the sidecar; recovery invalidates the binding snapshot
+and bumps `bind_version`/`mutation_generation` so cached ranges are reset lazily on the next
+sync via `cache_bind_version != bind_version`.
+Runner scratch regions (per-runner cache, async header, async slot states, slice BO views, and
+async input/output descriptor areas) are computed by one internal layout helper
+(`litenpu_runner_scratch_layout_calc()` in `litenpu_runner.c`, declared in
+`litenpu_runner_internal.h`) used for cache lookup, async init, required-scratch sizing,
+runner creation, and layout/bounds validation. Offsets are relative to the supplied scratch
+base, and every region start (`base + cache_off`, `base + async_off`, `base + slots_off`,
+`base + slice_off`, `base + desc_off`) is 64-byte aligned in absolute memory for arbitrary
+bases, including unaligned caller scratch buffers: with base misalignment `m`, `cache_off =
+(64 - m) % 64`, `async_off = cache_off + ceil64(cache_bytes)`, and the remaining async
+subregion offsets retain that same absolute 64-byte alignment (aligned bases keep
+`cache_off == 0` and the original layout/`total_bytes`; `required_bytes = cache_bytes +
+async_bytes + 192` is base-independent and covers the worst unaligned leading alignment plus
+header alignment). Measured LP64 contract: aligned 1/1/6/4 `async_off=5504`,
+`total_bytes=10,624`, `required_bytes=10,808`; aligned worst-case 32/32/16/4 `async_off=5504`
+(`async_bytes=14,528`), `total_bytes=20,032`, `required_bytes=20,216`; max unaligned
+`total_bytes=10,687` (1/1/6/4) / `20,095` (32/32/16/4), all <= `required_bytes`; RV32
+worst-case `required_bytes=15,576`. The async header hot-path lookup computes the same absolute
+64-byte-aligned cache-end address (`align_up(cache + sizeof(cache), 64)`) directly instead of
+re-evaluating the full layout helper per async item, so init/get/helper agree for aligned and
+unaligned bases.
 
 **Input/output staging and prepack (Phase 5):** FP32 inputs with strided views or `NCHW`/`NCL`
 layout transforms are fused-quantized and re-laid-out in one pass into staging by
@@ -1357,7 +1383,11 @@ were not introduced by Phase 6 and 3 Phase 6 suites carry conditional host-compi
 > probes are under `build/refactor/P5/FIX_M02_DOCS/capacity/` (earlier Phase 5 worksheet under
 > `build/refactor/P5/FORMULA/`). Numbers below are the default `LITENPU_PROFILE_BAREMETAL=1` host
 > C99 (LP64) compile; RV32 ILP32 sizes differ with pointer width (`litenpu_pool.o` `.bss`
-> `612,560 B` on RV32 vs `617,864 B` LP64 totals below).
+> `613,072 B` on RV32 vs `618,376 B` LP64 totals below; post-P4.S1 remeasurement uses
+> `sizeof(litenpu_bo_t) = 88 B` LP64 / `80 B` RV32; post-P4.S3 remeasurement:
+> `sizeof(litenpu_rt_workspace_t) = 1,200 B` LP64 / `1,168 B` RV32,
+> `sizeof(litenpu_rt_sync_state_t) = 5,024 B` LP64 / `4,768 B` RV32,
+> `sizeof(struct litenpu_runner) = 13,768 B` LP64 / `12,432 B` RV32).
 
 `PAD64(x) = (x + 63) & ~63` (`LITENPU_ALIGN_BYTES = 64`).
 
@@ -1366,15 +1396,15 @@ were not introduced by Phase 6 and 3 Phase 6 suites carry conditional host-compi
 Bare-metal defaults are `N_dev = 1`, `BO_SLOTS = 64`, `JOB_SLOTS = 32`; measured current sizes
 are `sizeof(litenpu_device_t) = 9,184` (includes embedded pin-set table `64 * 8 * 8 = 4,096 B`,
 deferred queue `4 * 168 = 672 B`, and pool pointer/slot metadata; `LITENPU_DEFERRED_DESC_CAP = 0`
-adds `0 B`), `sizeof(litenpu_bo_t) = 80`, `sizeof(litenpu_sched_job_slot_t) = 48`:
-`9,184 + 64 * 80 + 32 * 48 = 15,840 B <= 16,384 B` (544 B margin).
+adds `0 B`), `sizeof(litenpu_bo_t) = 88`, `sizeof(litenpu_sched_job_slot_t) = 48`:
+`9,184 + 64 * 88 + 32 * 48 = 16,352 B <= 16,384 B` (32 B margin).
 
 Other bare-metal static pools (`driver/common` `.bss`, LP64 defaults; all built-in fallback
 backing is owned by `driver/common/litenpu_pool.c` through the explicit default
 `litenpu_pool_policy_t`/`litenpu_pool_t` — business modules carry no mutable `g_static_*` arrays;
 callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops_t` callbacks via
 `litenpu_open_*_pool()`):
-- Device `1 * 9,184 = 9,184 B`; BO metadata `1 * 64 * 80 = 5,120 B`; job/fence
+- Device `1 * 9,184 = 9,184 B`; BO metadata `1 * 64 * 88 = 5,632 B`; job/fence
   `1 * 32 * 48 = 1,536 B`; delegates `1 * 64 = 64 B`.
 - Models `2 * 3,840 = 7,680 B` (pool slot span `LITENPU_POOL_MODEL_SLOT_BYTES = 3,840`; actual
   `sizeof(litenpu_model_t) = 3,800 B` embeds `litenpu_rt_model_t` 3,736 B including 16 static IO
@@ -1386,8 +1416,11 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
   host allocator; hosted default profile keeps the 32,832 B slot span for 4-static-async sessions).
 - Contexts `4 * 5,184 = 20,736 B` (pool slot span `LITENPU_POOL_CONTEXT_SLOT_BYTES = 5,184`);
   runners `4 * 13,824 = 55,296 B` (pool slot span `LITENPU_POOL_RUNNER_SLOT_BYTES = 13,824`;
-  LP64 `sizeof(struct litenpu_runner) = 13,744 B`, RV32 `12,408 B`; each embeds
-  `litenpu_rt_workspace_t` and per-runner caches/state). The no-host static profile now
+  LP64 `sizeof(struct litenpu_runner) = 13,768 B`, RV32 `12,432 B`; each embeds
+  `litenpu_rt_workspace_t` (`1,200 B` LP64 / `1,168 B` RV32), its linked
+  `litenpu_rt_sync_state_t` sync sidecar storage (`5,024 B` LP64 / `4,768 B` RV32; linked by
+  `ws.sync_state`; hosted `litenpu_rt_workspace_create()` allocates workspace + sidecar in one
+  host block), and per-runner caches/state/binding-snapshot tracker). The no-host static profile now
   supports `LITENPU_RUNNER_STATIC_MAX_SLOTS = 4` concurrent runners/contexts/sessions matching the
   4-context pool (the next create fails deterministically `LITENPU_ERR_POOL_EXHAUSTED`), enabling
   concurrent dual-core/dual-Tile demo dispatch.
@@ -1414,21 +1447,27 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
   non-fatal).
 - Runner descriptor/scratch pools: baked `4 * 512 * 64 = 131,072 B`, stream
   `4 * 512 * 64 = 131,072 B`, scratch `4 * 20,480 = 81,920 B`. Static runner scratch now holds
-  only per-runner IO/liveness/template metadata cache and multi-slot async state (compile-time
-  checked in `litenpu_runner.c` against the worst-case aligned layout of `19,701 B` LP64 /
-  `15,061 B` RV32 <= `20,480 B`: cache + 4 async slots x (slot state + 16 model slots + 32 IO
-  inputs/outputs)); relocated templates are never staged at `scratch[0]`. Static IO arrays are 16 per
+  only per-runner IO/liveness/template metadata cache and multi-slot async state, laid out by the
+  single `litenpu_runner_scratch_layout_calc()` helper (cache + async header + 4 async slot
+  states + 16-model-slot slice BO views + 32-IO input/output descriptor areas; all region
+  starts absolutely 64-byte aligned for aligned or unaligned scratch bases; LP64 aligned
+  `total_bytes` `10,624 B` (1/1/6/4) / `20,032 B` (32/32/16/4), `required_bytes` `10,808 B` /
+  `20,216 B`, max unaligned `total_bytes` `10,687 B` / `20,095 B` <= required; RV32 worst-case
+  `required_bytes` `15,576 B`; all <= `20,480 B` static scratch budget, compile-time bounded in
+  `litenpu_runner.c` and exercised by `test_runtime_pool_config.py` test_04/05 including
+  unaligned-base helper/fast-path/init parity); relocated templates are never staged at
+  `scratch[0]`. Static IO arrays are 16 per
   model/session/context and 32 active I/O per runner. Baking-enabled non-shared static runners
   claim their descriptor block for baked templates and reserve the per-runner stream block lazily
   only if a runtime stream-relocation fallback is actually used (non-baked runners claim the
   stream block at create). Explicit default pool state
   (`litenpu_pool_default_state`: policy/region descriptors + used bitmaps) is `2,152 B`;
   backend/platform registration uses explicit link-time sections rather than a static registry
-  array. The aggregate built-in bare-metal pool backing is `617,864 B` (`sizeof` sum including
+  array. The aggregate built-in bare-metal pool backing is `618,376 B` (`sizeof` sum including
   pool state, mirrored by compile-time tests with `sizeof(litenpu_pool_t)` and RV32
   `.bss + .data` measurement), compile-time guarded by
   `LITENPU_POOL_STATIC_BUDGET_BYTES = 655,360 B`; RV32 freestanding `litenpu_pool.o` is
-  `612,560 B` `.bss` + `2,032 B` `.data` (pool state, `614,592 B` total).
+  `613,072 B` `.bss` + `2,032 B` `.data` (pool state, `615,104 B` total).
 - Separate from these pools: the `baremetal://` backend default arena is a 256 KiB `.bss` arena
   when `MAIN_RAM_SIZE < 4 MiB` (high DRAM otherwise), and per-core CommandRing memory is
   `ring_bytes = 64 * 2^ring_order` allocated from the backend arena or a caller static ring
@@ -1474,10 +1513,12 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
     slot placement, pure all-ONCHIP preservation, and 0-ULP execution.
   - **Requirement/allocation:** `onchip_required_bytes = max(plan.total_onchip_bytes, max ONCHIP
     span end)`; model admission checks the plan total against `caps.onchip_bytes`, and workspace
-    init under the per-device admission lock allocates ONCHIP-mapped slot BOs on the selected core
-    through `litenpu_onchip_alloc()` (plus an extra reservation BO when a plan declares
-    `total_onchip_bytes` with no ONCHIP-layout slot). Reservations are charged cumulatively
-    through the per-core bump arena from `litenpu_onchip_avail_bytes()`; partial failures roll
+    init under the per-device admission lock claims an explicit workspace owner token/epoch
+    (`litenpu_onchip_owner_claim()`) and allocates ONCHIP-mapped slot BOs on the selected core
+    as `OWNER_WORKSPACE` `ACTIVE` roots through internal `litenpu_onchip_alloc_owned()` (plus an
+    extra reservation BO when a plan declares `total_onchip_bytes` with no ONCHIP-layout slot);
+    public `litenpu_onchip_alloc()` creates caller-owned `OWNER_MANUAL` BOs. Reservations are
+    charged cumulatively through the per-core bump arena from `litenpu_onchip_avail_bytes()`; partial failures roll
     back all DDR/ONCHIP BOs and scratch. Exhaustion returns `LITENPU_ERR_ARENA_TOO_SMALL` with
     required/available ONCHIP bytes; public context admission reports `cause = ONCHIP_OOM` with
     `required_onchip_bytes`/`available_onchip_bytes` (reconstructed post-rollback from model slot
@@ -1515,13 +1556,44 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
     7 with an owned ONCHIP BO (`bo_refs[7]`; no `BASE_REG`/`OP_SET_BASE`, width32 template
     operand spaces belonging to ONCHIP slots are rewritten to 7; cross-core/mismatched bindings
     are rejected; job pins include the ONCHIP BO). The demo `mlp_gemm_chain` binds its ONCHIP intermediate BO to `LITENPU_SPACE_ONCHIP` (7) when `use_onchip` is active and checks every `litenpu_binding_set_bo` return (logging and cleaning up on failure). Workspace destroy/fini frees slot and extra
-    reservation BOs; after in-flight retirement/pin release, core reset reclaims unpinned ONCHIP
-    reservations and resets that core's bump offset (manually pinned reservations are preserved
-    until unpin/free). A still-live idle context whose ONCHIP workspace BO is reclaimed by core
-    reset becomes stale: its bindings fail deterministically (`LITENPU_ERR_BAD_PLAN` on runner
-    workspace access; `LITENPU_ERR_INVALID_ARG` on binding/template preparation) rather than
-    aliasing a later context's reused BO metadata slot, so destroy/recreate the stale context;
-    BO generation checks isolate the new context that reuses the slot.
+    reservation BOs. ONCHIP BOs carry explicit ownership/lifecycle state (owner kind
+    `MANUAL`/`WORKSPACE`, monotonic owner token/epoch, `ACTIVE`/`RELEASED`/`ABANDONED`) and each
+    core tracks a monotonic ONCHIP reclaim epoch. Core reset/watchdog recovery reclaims only
+    unpinned caller-owned manual BOs and workspace BOs explicitly detached to
+    `RELEASED`/`ABANDONED`; live context/workspace `ACTIVE` reservations (and pinned BOs) are
+    preserved across core reset and remain 0-ULP runnable, so another context's timeout/reset
+    does not clobber an idle context's ONCHIP workspace. The per-core bump high-water is rebuilt
+    from the remaining live allocations. Reclaimed/destroyed BO slots are returned to the BO
+    metadata free-list while preserving `generation`; stale/reused-slot ONCHIP bindings are
+    rejected deterministically via `onchip_generation` (`LITENPU_ERR_INVALID_ARG` on binding/
+    template preparation) without aliasing a later context's reused metadata slot.
+  - **Workspace lifecycle recovery (P4.S2):** workspace-owned slot/extra BOs use explicit
+    `READY`/`INVALIDATED` lifecycle states (`litenpu_rt_workspace_state()`; no permanent stale
+    latch). If a workspace BO is released/reclaimed/reused or its metadata generation/space/size
+    or mixed-fallback subview parent linkage no longer matches, the next workspace use
+    (`litenpu_rt_workspace_sync_begin()`, slot/binding/template lookup, or
+    `litenpu_rt_workspace_grow_slices()`) attempts a transactional recovery under the device
+    admission lock while the memoized warm path stays allocation-free: still-live owned BOs are
+    preserved; missing/dead slots (and a mixed slot-4 ONCHIP/slot-6 DDR shared-root subview pair,
+    rebuilding only the lost side or both root+subview) are reallocated/rebuilt with fresh BO
+    generations; restoring an ONCHIP owner incarnation claims a fresh workspace owner token/epoch
+    (or reuses the live workspace token when one ONCHIP owner BO survives); `onchip_reserved_bytes`/
+    `onchip_remaining_bytes`, `sync_bind_version` and `mutation_generation` are refreshed. Admission
+    or pin failures (`LITENPU_ERR_NO_MEM`, `LITENPU_ERR_ARENA_TOO_SMALL`,
+    `LITENPU_ERR_POOL_EXHAUSTED`, `LITENPU_ERR_BUSY`) roll back all newly allocated BOs, keep the
+    structured diagnostic in `ws->diag`, and leave the workspace `INVALIDATED` so a later call
+    retries and recovers without leaks/double-free (no permanent failure after transient
+    reset/OOM/BUSY). Explicitly detached still-live workspace `RELEASED`/`ABANDONED` ONCHIP BOs
+    remain binding-rejected per the ownership state machine until reclaimed, grown/demoted, or
+    explicitly recovered via `litenpu_rt_workspace_recover()` (which returns `BUSY` while pinned
+    without mutation). `litenpu_rt_workspace_reinit()` releases current resources (atomic `BUSY`
+    refusal if pinned) and re-runs admission, leaving a clean uninitialized state on admission
+    failure for a later retry; `litenpu_rt_workspace_destroy()` retains the host workspace object
+    and handles on `BUSY` so callers can retire in-flight work and retry (no UAF/leak). The runner
+    refreshes its static scheduler binding table when the workspace binding snapshot/mutation
+    generation/BO epoch changes (warm entries validate the cached snapshot directly without an
+    extra sync call), so sync/async/batch inference after recovery/grow/reinit repairs cached
+    bindings and remains 0-ULP with unchanged warm allocation/counter budgets.
   - **Limitations:** mixed graphs use the single ONCHIP slot 4 plus the DDR sibling slot 6
     (capacity-excluded pure-HW roots and non-pure/CPU-fallback roots stay DDR deterministically);
     `layout_normalize` rejects a slot mixing ONCHIP/non-ONCHIP layouts or multiple ONCHIP slots,
@@ -1530,7 +1602,8 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
     arena slots, and model-owned ONCHIP slots deterministically (B-06 single-slot-space
     invariant); allocator hole reuse is non-LIFO/high-water only (freeing a lower-offset workspace
     while a higher-offset reservation on the same core remains live does not make the hole
-    available until the higher reservation is freed or the core resets); kernel
+    available until the higher reservation is freed or the per-core bump high-water is rebuilt
+    after safe reclaim; core reset preserves live workspace `ACTIVE` reservations); kernel
     `npu_dev_pack_bindings`/UAPI ONCHIP space-7 binding is not implemented by Phase 7 and remains
     unclaimed (host mock tests do not claim kernel ONCHIP execution).
 - Workspace template/scratch copy requires `templates_bytes` (or `cfg.scratch_bytes` if non-zero);

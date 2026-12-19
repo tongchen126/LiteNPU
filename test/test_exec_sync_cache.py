@@ -24,7 +24,9 @@ executor/runtime counters enabled, and verifies:
   repeats hit with zero tracker resolves and identical BO_SYNC metrics, and an
   override BO/offset change deterministically misses and rebuilds;
 * repeated runner runs (per-segment TO/FROM phases) produce identical outputs
-  on warm cache hits with zero tracker calls.
+  on warm cache hits with zero tracker calls;
+* workspace BO invalidation/lifecycle recovery, stale-BO grow and workspace reinit
+  preserve exact sync metrics and warm cache-hit/zero-tracker/stale-scan counters.
 """
 
 from __future__ import annotations
@@ -242,6 +244,16 @@ class TestExecSyncScheduleCache(unittest.TestCase):
         self.assertEqual(f.get("from_warm_sync_begin"), 1, f)
         self.assertEqual(f.get("from_warm_slot_bo_ex"), 0, f)
         self.assertGreater(f.get("from_bytes", 0), 0, f)
+        self.assertEqual(f.get("side_linked"), 1, f)
+        self.assertEqual(f.get("side_warm_rc"), 0, f)
+        self.assertEqual(f.get("side_warm_rc2"), 0, f)
+        self.assertEqual(f.get("side_warm_metrics_equal"), 1, f)
+        self.assertEqual(f.get("side_warm_hits"), 1, f)
+        self.assertEqual(f.get("side_warm_misses"), 0, f)
+        self.assertEqual(f.get("side_warm_bind_stable"), 1, f)
+        self.assertEqual(f.get("side_warm_mut_stable"), 1, f)
+        self.assertEqual(f.get("side_warm_cbv_stable"), 1, f)
+        self.assertEqual(f.get("side_warm_range_stable"), 1, f)
 
     def test_02_grow_slices_invalidates_and_direct_override_cache(self) -> None:
         f = _run_probe("hybrid", str(_HYBRID_PKG))
@@ -384,6 +396,104 @@ class TestExecSyncScheduleCache(unittest.TestCase):
         self.assertGreaterEqual(f.get("rb_cap4", 0), 1, f)
         self.assertEqual(f.get("rb_val_third_p4"), 0, f)
         self.assertEqual(f.get("epoch_probe_done"), 1, f)
+
+    def test_06_workspace_recovery_sync_metrics_warm_counters_grow_reinit(self) -> None:
+        proc = subprocess.run(
+            [str(_PROBE_BIN), "recovery", str(_PURE_PKG), str(_HYBRID_PKG)],
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"recovery probe failed rc={proc.returncode}:\n"
+                f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+            )
+        fields: dict[str, int] = {}
+        for line in proc.stdout.splitlines():
+            for token in line.split():
+                if "=" in token:
+                    key, value = token.split("=", 1)
+                    try:
+                        fields[key] = int(value, 0)
+                    except ValueError:
+                        pass
+        self.assertEqual(fields.get("recovery_probe_done"), 1, fields)
+        for tag in ("pure", "hybrid"):
+            for key in (
+                "base_ok", "rec_scan", "slot_ok", "active_ok", "state_ok",
+                "rec_metrics_ok", "warm_ok", "grow_ok", "grow_metrics_ok",
+                "grow_warm_ok", "reinit_ok", "reinit_metrics_ok",
+                "side_linked", "side_recovery_ok", "side_reinit_ok",
+                "side_fini_check",
+            ):
+                self.assertEqual(fields.get(f"{tag}_{key}"), 1,
+                                 f"{tag}_{key}: {fields}")
+            self.assertEqual(fields.get(f"{tag}_warm_hits"), 1, fields)
+            self.assertEqual(fields.get(f"{tag}_warm_misses"), 0, fields)
+            self.assertEqual(fields.get(f"{tag}_warm_trk"), 0, fields)
+            self.assertEqual(fields.get(f"{tag}_warm_stale"), 0, fields)
+            self.assertEqual(fields.get(f"{tag}_warm_slot_ex"), 0, fields)
+            self.assertEqual(fields.get(f"{tag}_grow_hits"), 1, fields)
+            self.assertEqual(fields.get(f"{tag}_grow_trk"), 0, fields)
+
+    def test_07_executor_stateless_and_workspace_sidecar_guards(self) -> None:
+        def strip_c(text: str) -> str:
+            text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+            text = re.sub(r"//[^\n]*", " ", text)
+            return text
+
+        exec_src = strip_c(
+            (_REPO_ROOT / "driver" / "common" / "litenpu_executor.c").read_text(
+                encoding="utf-8"
+            )
+        )
+        runtime_hdr = strip_c(
+            (_REPO_ROOT / "driver" / "include" / "internal" / "litenpu_runtime.h")
+            .read_text(encoding="utf-8")
+        )
+        # Executor never owns sync cache state, never mutates workspace sync
+        # fields, and only carries the test-only counter block as globals.
+        for token in (
+            "litenpu_rt_workspace_t *mws",
+            "mws",
+            "ws->sync_bind",
+            "ws->sync_cache",
+            "ws->sync_ranges",
+            "ws->sync_slot",
+            "sync_cache[",
+            "sync_ranges[",
+            "static litenpu_rt_sync_state_t",
+        ):
+            self.assertNotIn(token, exec_src)
+        no_counters = re.sub(
+            r"#ifdef LITENPU_TEST_EXEC_SYNC_COUNTERS.*?#endif",
+            " ",
+            exec_src,
+            flags=re.S,
+        )
+        # Static file-scope/block-scope mutable objects are forbidden.
+        self.assertIsNone(
+            re.search(r"\bstatic\b[^;{()]*[;=]", no_counters),
+            "litenpu_executor.c must not own static mutable state",
+        )
+        self.assertIsNone(
+            re.search(r"(?m)^(?:unsigned\s+|signed\s+)?[A-Za-z_][A-Za-z0-9_\s\*]*\b"
+                      r"[A-Za-z_][A-Za-z0-9_]*\s*(?:\[[^\]]*\])?\s*=",
+                      no_counters),
+            "litenpu_executor.c must not define file-scope mutable state",
+        )
+        # Sync cache/ranges live only in the runtime sync sidecar, not the
+        # workspace struct; the workspace links it by pointer.
+        self.assertIn("litenpu_rt_sync_state_t", runtime_hdr)
+        self.assertIn("sync_state", runtime_hdr)
+        for token in ("sync_cache[", "sync_ranges[", "sync_slot_bo[",
+                      "sync_bind_valid", "sync_bind_epoch_seen",
+                      "sync_bind_slot_count", "sync_cache_bind_version",
+                      "sync_range_used", "sync_slot_generation["):
+            self.assertNotIn(token, runtime_hdr)
 
 
 _PROBE_C = r"""
@@ -832,7 +942,8 @@ static int probe_load_rt(const char *path,
                          litenpu_device_t **dev_out,
                          uint8_t **pkg_out,
                          litenpu_rt_model_t *rt,
-                         litenpu_rt_workspace_t *ws)
+                         litenpu_rt_workspace_t *ws,
+                         litenpu_rt_sync_state_t *ws_sync)
 {
     size_t pkg_len = 0u;
     uint8_t *pkg;
@@ -868,6 +979,7 @@ static int probe_load_rt(const char *path,
     wcfg.preferred_core = 0u;
     wcfg.static_scratch_buf = g_scratch;
     wcfg.static_scratch_bytes = sizeof(g_scratch);
+    wcfg.sync_state = ws_sync;
     rc = litenpu_rt_workspace_init(ws, dev, rt, &wcfg);
     if (rc != LITENPU_OK) {
         litenpu_rt_model_fini(rt);
@@ -895,7 +1007,8 @@ static int probe_case_hybrid(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
-    litenpu_range_sync_metrics_t m1, m2, m3, m4, mo;
+    litenpu_rt_sync_state_t ws_sync;
+    litenpu_range_sync_metrics_t m1, m2, m3, m4, mo, mrep1, mrep2;
     uint32_t steps;
     int rc_load;
     int rc;
@@ -904,8 +1017,9 @@ static int probe_case_hybrid(const char *pkg_path)
     litenpu_bo_t *slot0;
     litenpu_bo_t *ovbo = NULL;
     uint64_t bytes_from;
+    uint32_t side_bind, side_mut, side_cbv, side_range;
 
-    rc_load = probe_load_rt(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_rt(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d\n", rc_load);
         return 1;
@@ -916,11 +1030,11 @@ static int probe_case_hybrid(const char *pkg_path)
     }
 
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_TO_DEV, &m1);
     printf("to_rc1=%d\n", rc);
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_TO_DEV, &m2);
     printf("to_rc2=%d to_metrics_equal=%d to_bytes=%llu to_calls=%llu\n",
            rc, metrics_equal(&m1, &m2),
@@ -942,12 +1056,12 @@ static int probe_case_hybrid(const char *pkg_path)
            litenpu_test_runtime_slot_bo_ex_calls);
 
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_FROM_DEV, &m1);
     printf("from_rc1=%d\n", rc);
     bytes_from = m1.bytes_synced;
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_FROM_DEV, &m2);
     printf("from_rc2=%d from_metrics_equal=%d from_bytes=%llu from_calls=%llu\n",
            rc, metrics_equal(&m1, &m2),
@@ -968,10 +1082,37 @@ static int probe_case_hybrid(const char *pkg_path)
            litenpu_test_runtime_workspace_sync_begin_calls,
            litenpu_test_runtime_slot_bo_ex_calls);
 
+    /* Repeated warm inference must not increment workspace sync sidecar
+     * version/range counters or rebuild cache entries. */
+    side_bind = ws.sync_state->bind_version;
+    side_mut  = ws.sync_state->mutation_generation;
+    side_cbv  = ws.sync_state->cache_bind_version;
+    side_range = ws.sync_state->range_used;
+    reset_counters();
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
+                                           (uint32_t)LITENPU_SYNC_FROM_DEV, &mrep1);
+    reset_counters();
+    {
+        int rc2 = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
+                                                    (uint32_t)LITENPU_SYNC_FROM_DEV, &mrep2);
+        printf("side_linked=%d side_warm_rc=%d side_warm_rc2=%d "
+               "side_warm_metrics_equal=%d side_warm_hits=%u side_warm_misses=%u "
+               "side_warm_bind_stable=%d side_warm_mut_stable=%d "
+               "side_warm_cbv_stable=%d side_warm_range_stable=%d\n",
+               (ws.sync_state == &ws_sync) ? 1 : 0, rc, rc2,
+               metrics_equal(&mrep1, &mrep2),
+               litenpu_test_exec_sync_cache_hits,
+               litenpu_test_exec_sync_cache_misses,
+               (ws.sync_state->bind_version == side_bind) ? 1 : 0,
+               (ws.sync_state->mutation_generation == side_mut) ? 1 : 0,
+               (ws.sync_state->cache_bind_version == side_cbv) ? 1 : 0,
+               (ws.sync_state->range_used == side_range) ? 1 : 0);
+    }
+
     rc = litenpu_rt_workspace_grow_slices(&ws, 2u);
     printf("grow_rc=%d\n", rc);
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_FROM_DEV, &m3);
     printf("grow_rc_sync=%d grow_cache_hits=%u grow_cache_misses=%u "
            "grow_bytes_equal=%d\n",
@@ -980,7 +1121,7 @@ static int probe_case_hybrid(const char *pkg_path)
            (m3.bytes_synced == bytes_from && m3.bo_sync_calls == m2.bo_sync_calls)
                ? 1 : 0);
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_FROM_DEV, &m4);
     printf("grow_warm_rc=%d grow_warm_cache_hits=%u grow_warm_metrics_equal=%d "
            "grow_warm_trk_resolve=%u\n",
@@ -999,7 +1140,7 @@ static int probe_case_hybrid(const char *pkg_path)
     }
     reset_counters();
     litenpu_drv_memzero(&mo, sizeof(mo));
-    rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, ws.sync_state, 0u, steps,
                                               (uint32_t)LITENPU_SYNC_TO_DEV,
                                               &ov, &mo);
     printf("ov_rc1=%d ov1_cache_hits=%u ov1_cache_misses=%u "
@@ -1013,7 +1154,7 @@ static int probe_case_hybrid(const char *pkg_path)
         litenpu_range_sync_metrics_t mo1 = mo;
         reset_counters();
         litenpu_drv_memzero(&mo, sizeof(mo));
-        rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, steps,
+        rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, ws.sync_state, 0u, steps,
                                                   (uint32_t)LITENPU_SYNC_TO_DEV,
                                                   &ov, &mo);
         printf("ov_rc2=%d ov2_cache_hits=%u ov2_cache_misses=%u "
@@ -1042,7 +1183,7 @@ static int probe_case_hybrid(const char *pkg_path)
             ov2.slot_offsets[0] = 0ULL;
             reset_counters();
             litenpu_drv_memzero(&mo, sizeof(mo));
-            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, steps,
+            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, ws.sync_state, 0u, steps,
                                                       (uint32_t)LITENPU_SYNC_TO_DEV,
                                                       &ov2, &mo);
             printf("ov3_rc=%d ov3_cache_hits=%u ov3_cache_misses=%u "
@@ -1068,7 +1209,7 @@ static int probe_case_hybrid(const char *pkg_path)
             ov4.slot_offsets[4] = 0ULL;
             reset_counters();
             litenpu_drv_memzero(&mo, sizeof(mo));
-            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, 1u,
+            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, ws.sync_state, 0u, 1u,
                                                       (uint32_t)LITENPU_SYNC_TO_DEV,
                                                       &ov4, &mo);
             ov4_bytes = mo.bytes_synced;
@@ -1077,7 +1218,7 @@ static int probe_case_hybrid(const char *pkg_path)
                    litenpu_test_exec_sync_cache_misses);
             reset_counters();
             litenpu_drv_memzero(&mo, sizeof(mo));
-            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, 1u,
+            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, ws.sync_state, 0u, 1u,
                                                       (uint32_t)LITENPU_SYNC_TO_DEV,
                                                       &ov4, &mo);
             printf("ov4_warm_rc=%d ov4_warm_hits=%u ov4_warm_misses=%u\n",
@@ -1086,7 +1227,7 @@ static int probe_case_hybrid(const char *pkg_path)
             ov4.slot_offsets[4] = 64ULL;
             reset_counters();
             litenpu_drv_memzero(&mo, sizeof(mo));
-            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, 1u,
+            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, ws.sync_state, 0u, 1u,
                                                       (uint32_t)LITENPU_SYNC_TO_DEV,
                                                       &ov4, &mo);
             printf("ov4_rc=%d ov4_cache_hits=%u ov4_cache_misses=%u "
@@ -1115,13 +1256,14 @@ static int probe_case_pure(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_range_sync_metrics_t m1, m2;
     uint32_t steps;
     uint32_t pure = 0u;
     int rc_load;
     int rc;
 
-    rc_load = probe_load_rt(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_rt(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     if (rc_load != LITENPU_OK) {
         printf("load_rc=%d\n", rc_load);
         return 1;
@@ -1132,7 +1274,7 @@ static int probe_case_pure(const char *pkg_path)
     }
 
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_TO_DEV, &m1);
     printf("to_rc1=%d to_cold_trk_resolve=%u to_cold_trk_to=%u "
            "to_cold_trk_from=%u to_cold_first_validation=%u "
@@ -1144,7 +1286,7 @@ static int probe_case_pure(const char *pkg_path)
            litenpu_test_exec_sync_cache_misses,
            litenpu_test_exec_sync_cache_hits);
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_TO_DEV, &m2);
     printf("to_rc2=%d to_metrics_equal=%d to_warm_cache_hits=%u "
            "to_warm_trk_resolve=%u to_warm_first_validation=%u "
@@ -1157,13 +1299,13 @@ static int probe_case_pure(const char *pkg_path)
            (unsigned long long)m2.bytes_synced);
 
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_FROM_DEV, &m1);
     printf("from_rc1=%d from_cold_trk_resolve=%u from_cold_trk_from=%u\n",
            rc, litenpu_test_exec_trk_resolve_access_calls,
            litenpu_test_exec_trk_from_range_calls);
     reset_counters();
-    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, 0u, steps,
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
                                            (uint32_t)LITENPU_SYNC_FROM_DEV, &m2);
     printf("from_rc2=%d from_metrics_equal=%d from_warm_cache_hits=%u "
            "from_warm_trk_resolve=%u from_bytes=%llu\n",
@@ -1267,6 +1409,7 @@ static int probe_case_epoch(const char *pkg_path)
     uint8_t *pkg = NULL;
     litenpu_rt_model_t rt;
     litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
     litenpu_bo_t *slot0 = NULL;
     pthread_t th;
     probe_epoch_writer_t wr;
@@ -1289,7 +1432,7 @@ static int probe_case_epoch(const char *pkg_path)
     int conc_err = 0;
     uint32_t i;
 
-    rc_load = probe_load_rt(pkg_path, &dev, &pkg, &rt, &ws);
+    rc_load = probe_load_rt(pkg_path, &dev, &pkg, &rt, &ws, &ws_sync);
     printf("load_rc=%d\n", rc_load);
     if (rc_load != LITENPU_OK) {
         return 0;
@@ -1325,7 +1468,7 @@ static int probe_case_epoch(const char *pkg_path)
     /* Point 2: sync-bind rebuild; injected bump after rebuild must not be stored. */
     rc_sync2 = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
     sync_base = litenpu_dev_bo_epoch_load(dev);
-    ws.sync_bind_valid = false;
+    ws.sync_state->bind_valid = false;
     g_epoch_inject_armed = 0u;
     probe_epoch_reset_points();
     probe_epoch_arm_inject(2u);
@@ -1333,11 +1476,13 @@ static int probe_case_epoch(const char *pkg_path)
     sync_post = litenpu_dev_bo_epoch_load(dev);
     printf("rt_sync_warm_rc=%d rt_sync_rc=%d rt_sync_base=%u rt_sync_post=%u "
            "rt_sync_seen=%u rt_sync_inj=%u rt_sync_valid=%d rt_sync_p2=%u\n",
-           rc_sync2, rc_sync, sync_base, sync_post, ws.sync_bind_epoch_seen,
-           g_epoch_inject_count, ws.sync_bind_epoch_valid ? 1 : 0,
+           rc_sync2, rc_sync, sync_base, sync_post,
+           ws.sync_state->bind_epoch_seen, g_epoch_inject_count,
+           ws.sync_state->bind_epoch_valid ? 1 : 0,
            probe_epoch_point_count(2u));
     rc_sync2 = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
-    sync_next_ok = (ws.sync_bind_epoch_seen == litenpu_dev_bo_epoch_load(dev) &&
+    sync_next_ok = (ws.sync_state->bind_epoch_seen ==
+                        litenpu_dev_bo_epoch_load(dev) &&
                     ws.bo_epoch_seen == litenpu_dev_bo_epoch_load(dev)) ? 1u : 0u;
     printf("rt_sync_next_rc=%d rt_sync_next_ok=%u\n", rc_sync2, sync_next_ok);
 
@@ -1348,7 +1493,7 @@ static int probe_case_epoch(const char *pkg_path)
     rc_sync = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
     warm_scans = litenpu_test_runtime_stale_full_scans;
     warm_seen_ok = (ws.bo_epoch_seen == warm_base &&
-                    ws.sync_bind_epoch_seen == warm_base) ? 1u : 0u;
+                    ws.sync_state->bind_epoch_seen == warm_base) ? 1u : 0u;
     litenpu_test_runtime_stale_full_scans = 0u;
     rc_sync2 = litenpu_rt_workspace_sync_begin(&ws) ? 0 : 1;
     warm_warm_scans = litenpu_test_runtime_stale_full_scans;
@@ -1377,7 +1522,8 @@ static int probe_case_epoch(const char *pkg_path)
     printf("rt_conc_err=%d rt_conc_bad=%u rt_conc_slot_ok=%d "
            "rt_conc_stale=%d rt_conc_valid=%d\n",
            conc_err, conc_bad, (slot0 != NULL) ? 1 : 0,
-           ws.stale_latched ? 1 : 0, ws.bo_epoch_valid ? 1 : 0);
+           (ws.lifecycle_state != (uint8_t)LITENPU_RT_WS_STATE_READY) ? 1 : 0,
+           ws.bo_epoch_valid ? 1 : 0);
 
     litenpu_test_bo_epoch_snapshot_hook = NULL;
     probe_unload_rt(dev, pkg, &rt, &ws);
@@ -1505,10 +1651,214 @@ static int probe_case_epoch(const char *pkg_path)
     return 0;
 }
 
+static uint32_t probe_recovery_active_bos(const litenpu_device_t *dev)
+{
+    uint32_t n = 0u;
+    uint32_t i;
+    if (dev == NULL) {
+        return 0u;
+    }
+    if (dev->bo_chunks != NULL) {
+        const litenpu_bo_chunk_t *chunk = dev->bo_chunks;
+        while (chunk != NULL) {
+            for (i = 0u; i < chunk->cap; ++i) {
+                if (chunk->slots[i].in_use != 0u) {
+                    n += 1u;
+                }
+            }
+            chunk = chunk->next;
+        }
+    } else if (dev->bo_slots != NULL) {
+        for (i = 0u; i < dev->bo_slot_cap; ++i) {
+            if (dev->bo_slots[i].in_use != 0u) {
+                n += 1u;
+            }
+        }
+    }
+    return n;
+}
+
+static int probe_recovery_one(const char *path, const char *tag)
+{
+    litenpu_device_t *dev = NULL;
+    uint8_t *pkg = NULL;
+    litenpu_rt_model_t rt;
+    litenpu_rt_workspace_t ws;
+    litenpu_rt_sync_state_t ws_sync;
+    litenpu_rt_workspace_cfg_t wcfg;
+    litenpu_range_sync_metrics_t m_base, m2, m_rec, m_grow;
+    uint32_t steps;
+    uint32_t active0, active1, active_rec;
+    uint32_t gen0;
+    uint32_t rec_hits = 0u, rec_misses = 0u, rec_begin = 0u;
+    uint32_t warm_hits = 0u, warm_misses = 0u, warm_trk = 0u;
+    uint32_t warm_stale = 0u, warm_slot_ex = 0u;
+    uint32_t grow_hits = 0u, grow_misses = 0u, grow_trk = 0u;
+    uint32_t bind_before_free = 0u;
+    litenpu_bo_t *s0;
+    litenpu_bo_t *s0n;
+    int rc;
+    int rc_free;
+    int side_linked0;
+    int side_recovery_ok;
+    int side_reinit_ok;
+    int side_fini_ok;
+    int base_ok;
+    int rec_scan;
+    int slot_ok;
+    int active_ok;
+    int state_ok;
+    int rec_metrics_ok;
+    int warm_ok;
+    int grow_ok;
+    int grow_metrics_ok;
+    int grow_warm_ok;
+    int reinit_ok;
+    int reinit_metrics_ok;
+
+    rc = probe_load_rt(path, &dev, &pkg, &rt, &ws, &ws_sync);
+    if (rc != LITENPU_OK) {
+        return 1;
+    }
+    side_linked0 = (ws.sync_state == &ws_sync &&
+                    litenpu_rt_workspace_sync_state(&ws) == &ws_sync &&
+                    litenpu_rt_workspace_sync_state_const(&ws) == &ws_sync) ? 1 : 0;
+    steps = rt.loaded.step_count;
+    reset_counters();
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
+                                           (uint32_t)LITENPU_SYNC_TO_DEV, &m_base);
+    reset_counters();
+    rc_free = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
+                                                (uint32_t)LITENPU_SYNC_TO_DEV, &m2);
+    base_ok = (rc == LITENPU_OK && rc_free == LITENPU_OK &&
+               metrics_equal(&m_base, &m2)) ? 1 : 0;
+
+    s0 = litenpu_rt_slot_bo(&rt, &ws, 0u);
+    if (s0 == NULL || !s0->in_use) {
+        probe_unload_rt(dev, pkg, &rt, &ws);
+        return 1;
+    }
+    gen0 = s0->generation;
+    bind_before_free = ws.sync_state->bind_version;
+    active0 = probe_recovery_active_bos(dev);
+    rc_free = litenpu_bo_free(dev, s0);
+    active1 = probe_recovery_active_bos(dev);
+    rec_scan = litenpu_rt_workspace_sync_begin(&ws) ? 1 : 0;
+    s0n = litenpu_rt_slot_bo(&rt, &ws, 0u);
+    active_rec = probe_recovery_active_bos(dev);
+    slot_ok = (s0n != NULL && s0n->in_use != 0u &&
+               s0n->generation > gen0) ? 1 : 0;
+    active_ok = (active1 + 1u == active0 && active_rec == active0) ? 1 : 0;
+    state_ok = (litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY &&
+                ws.diag.code == LITENPU_OK && ws.lifecycle_state ==
+                    (uint8_t)LITENPU_RT_WS_STATE_READY) ? 1 : 0;
+    side_recovery_ok = (ws.sync_state == &ws_sync &&
+                        ws.sync_state->bind_valid &&
+                        ws.sync_state->bind_version != bind_before_free) ? 1 : 0;
+    reset_counters();
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
+                                           (uint32_t)LITENPU_SYNC_TO_DEV, &m_rec);
+    rec_hits = litenpu_test_exec_sync_cache_hits;
+    rec_misses = litenpu_test_exec_sync_cache_misses;
+    rec_begin = litenpu_test_runtime_workspace_sync_begin_calls;
+    rec_metrics_ok = (rc == LITENPU_OK && metrics_equal(&m_base, &m_rec)) ? 1 : 0;
+    reset_counters();
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
+                                           (uint32_t)LITENPU_SYNC_TO_DEV, &m2);
+    warm_hits = litenpu_test_exec_sync_cache_hits;
+    warm_misses = litenpu_test_exec_sync_cache_misses;
+    warm_trk = litenpu_test_exec_trk_resolve_access_calls;
+    warm_stale = litenpu_test_runtime_stale_full_scans;
+    warm_slot_ex = litenpu_test_runtime_slot_bo_ex_calls;
+    warm_ok = (rc == LITENPU_OK && metrics_equal(&m_rec, &m2) &&
+               warm_hits == 1u && warm_misses == 0u && warm_trk == 0u &&
+               warm_stale == 0u && warm_slot_ex == 0u) ? 1 : 0;
+
+    s0n = litenpu_rt_slot_bo(&rt, &ws, 0u);
+    rc_free = (s0n != NULL && litenpu_bo_free(dev, s0n) == LITENPU_OK) ? 1 : 0;
+    rc = litenpu_rt_workspace_grow_slices(&ws, 2u);
+    grow_ok = (rc_free == 1 && rc == LITENPU_OK &&
+               litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY &&
+               probe_recovery_active_bos(dev) == active0) ? 1 : 0;
+    reset_counters();
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
+                                           (uint32_t)LITENPU_SYNC_TO_DEV, &m_grow);
+    grow_metrics_ok = (rc == LITENPU_OK && metrics_equal(&m_base, &m_grow)) ? 1 : 0;
+    reset_counters();
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
+                                           (uint32_t)LITENPU_SYNC_TO_DEV, &m2);
+    grow_hits = litenpu_test_exec_sync_cache_hits;
+    grow_misses = litenpu_test_exec_sync_cache_misses;
+    grow_trk = litenpu_test_exec_trk_resolve_access_calls;
+    grow_warm_ok = (rc == LITENPU_OK && metrics_equal(&m_grow, &m2) &&
+                    grow_hits == 1u && grow_misses == 0u &&
+                    grow_trk == 0u) ? 1 : 0;
+
+    litenpu_rt_workspace_cfg_init_default(&wcfg);
+    wcfg.preferred_core = 0u;
+    wcfg.static_scratch_buf = g_scratch;
+    wcfg.static_scratch_bytes = sizeof(g_scratch);
+    wcfg.sync_state = &ws_sync;
+    rc = litenpu_rt_workspace_reinit(&ws, dev, &rt, &wcfg);
+    reinit_ok = (rc == LITENPU_OK && ws.initialized &&
+                 litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY &&
+                 probe_recovery_active_bos(dev) == active0) ? 1 : 0;
+    side_reinit_ok = (ws.sync_state == &ws_sync &&
+                      !ws.sync_state->bind_valid &&
+                      ws.sync_state->mutation_generation == 1u &&
+                      ws.sync_state->cache_bind_version == 0u) ? 1 : 0;
+    reset_counters();
+    rc = litenpu_exec_sync_workspace_steps(&rt, &ws, ws.sync_state, 0u, steps,
+                                           (uint32_t)LITENPU_SYNC_TO_DEV, &m2);
+    reinit_metrics_ok = (rc == LITENPU_OK && metrics_equal(&m_base, &m2)) ? 1 : 0;
+
+    printf("%s_base_ok=%d %s_free_rc=%d %s_rec_scan=%d %s_slot_ok=%d "
+           "%s_active_ok=%d %s_state_ok=%d %s_rec_metrics_ok=%d "
+           "%s_rec_hits=%u %s_rec_misses=%u %s_rec_begin=%u %s_warm_ok=%d "
+           "%s_warm_hits=%u %s_warm_misses=%u %s_warm_trk=%u %s_warm_stale=%u "
+           "%s_warm_slot_ex=%u %s_grow_ok=%d %s_grow_metrics_ok=%d "
+           "%s_grow_warm_ok=%d %s_grow_hits=%u %s_grow_trk=%u "
+           "%s_reinit_ok=%d %s_reinit_metrics_ok=%d "
+           "%s_side_linked=%d %s_side_recovery_ok=%d %s_side_reinit_ok=%d\n",
+           tag, base_ok, tag, rc_free, tag, rec_scan, tag, slot_ok,
+           tag, active_ok, tag, state_ok, tag, rec_metrics_ok,
+           tag, rec_hits, tag, rec_misses, tag, rec_begin, tag, warm_ok,
+           tag, warm_hits, tag, warm_misses, tag, warm_trk, tag, warm_stale,
+           tag, warm_slot_ex, tag, grow_ok, tag, grow_metrics_ok,
+           tag, grow_warm_ok, tag, grow_hits, tag, grow_trk,
+           tag, reinit_ok, tag, reinit_metrics_ok,
+           tag, side_linked0, tag, side_recovery_ok, tag, side_reinit_ok);
+    probe_unload_rt(dev, pkg, &rt, &ws);
+    side_fini_ok = (ws.sync_state == NULL) ? 1 : 0;
+    {
+        const uint8_t *sp = (const uint8_t *)&ws_sync;
+        size_t si;
+        for (si = 0u; si < sizeof(ws_sync); ++si) {
+            if (sp[si] != 0u) {
+                side_fini_ok = 0;
+                break;
+            }
+        }
+    }
+    printf("%s_side_fini_check=%d\n", tag, side_fini_ok);
+    return 0;
+}
+
+static int probe_case_recovery(const char *pure_path, const char *hybrid_path)
+{
+    if (probe_recovery_one(pure_path, "pure") != 0) return 1;
+    if (probe_recovery_one(hybrid_path, "hybrid") != 0) return 1;
+    printf("recovery_probe_done=1\n");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc == 4 && strcmp(argv[1], "recovery") == 0) {
+        return probe_case_recovery(argv[2], argv[3]);
+    }
     if (argc != 3) {
-        fprintf(stderr, "usage: %s hybrid|pure|runner|epoch <pkg>\n", argv[0]);
+        fprintf(stderr, "usage: %s hybrid|pure|runner|epoch|recovery <pkg> [hybrid_pkg]\n", argv[0]);
         return 2;
     }
     if (strcmp(argv[1], "hybrid") == 0) return probe_case_hybrid(argv[2]);
