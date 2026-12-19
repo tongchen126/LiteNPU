@@ -213,8 +213,26 @@ _STATIC_AUDIT_CACHE: dict[str, Any] | None = None
 _CROSS_AUDIT_CACHE: dict[str, Any] | None = None
 
 
+def _shared_common_library_paths() -> list[str]:
+    """Canonical driver/common C source list (derived from directory, no hardcoded manifest)."""
+    com_dir = repo_root() / "driver" / "common"
+    return [f"driver/common/{p.name}" for p in sorted(com_dir.glob("*.c"))]
+
+
+def _linux_specific_library_paths() -> list[str]:
+    """Linux userspace/backend C sources derived from the backend directory."""
+    bdir = repo_root() / "driver" / "backends"
+    out = []
+    for p in sorted(bdir.glob("*.c")):
+        if p.name.startswith("linux_") or p.name.startswith("backend_npu_dev"):
+            out.append(f"driver/backends/{p.name}")
+    return out
+
+
 def baremetal_topology() -> dict[str, Any]:
     """Return the software-stack path map (relative repo paths)."""
+    shared_common = _shared_common_library_paths()
+    linux_backends = _linux_specific_library_paths()
     return {
         "linux_stack": {
             "description": (
@@ -222,21 +240,8 @@ def baremetal_topology() -> dict[str, Any]:
                 "driver/common session/runner + ORT/ExecuTorch adapters"
             ),
             "kernel_driver_only": ["driver/kernel"],
-            "linux_specific_library": [
-                "driver/backends/backend_npu_dev.c",
-                "driver/backends/linux_backends_init.c",
-                "driver/backends/linux_platform.c",
-                "driver/backends/linux_file_io.c",
-            ],
-            "shared_common_library": [
-                "driver/common/litenpu_bo.c",
-                "driver/common/litenpu_cmd_builder.c",
-                "driver/common/litenpu_scheduler.c",
-                "driver/common/litenpu_cpu_fallback.c",
-                "driver/common/litenpu_diag_core.c",
-                "driver/common/litenpu_runner.c",
-                "driver/common/litenpu_session.c",
-            ],
+            "linux_specific_library": linux_backends,
+            "shared_common_library": shared_common,
             "runtime_adapter_code": ["adapters/onnxruntime", "adapters/executorch"],
             "requires_kernel_driver": True,
             "uses_driver_common_session_runner": True,
@@ -256,15 +261,7 @@ def baremetal_topology() -> dict[str, Any]:
                 "demo/baremetal/README.md",
                 "demo/app_common/litenpu_demo_suite.c",
             ],
-            "shared_common_library": [
-                "driver/common/litenpu_bo.c",
-                "driver/common/litenpu_cmd_builder.c",
-                "driver/common/litenpu_scheduler.c",
-                "driver/common/litenpu_cpu_fallback.c",
-                "driver/common/litenpu_diag_core.c",
-                "driver/common/litenpu_runner.c",
-                "driver/common/litenpu_session.c",
-            ],
+            "shared_common_library": shared_common,
             "backend": [
                 "driver/backends/backend_baremetal.c",
                 "driver/include/internal/litenpu_baremetal.h",
@@ -420,6 +417,15 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     runner_c = _read_text(root / "driver/common/litenpu_runner.c")
     runner_code_compact = re.sub(r"\s+", "", _strip_c_comments_and_strings(runner_c))
     session_c = _read_text(root / "driver/common/litenpu_session.c")
+    exec_core_c = _read_text(root / "driver/common/litenpu_exec_core.c")
+    exec_io_c = _read_text(root / "driver/common/litenpu_exec_io.c")
+    exec_shape_cache_c = _read_text(root / "driver/common/litenpu_exec_shape_cache.c")
+    exec_async_c = _read_text(root / "driver/common/litenpu_exec_async.c")
+    exec_error_c = _read_text(root / "driver/common/litenpu_exec_error.c")
+    exec_core_owners_c = "\n".join((
+        exec_core_c, exec_io_c, exec_shape_cache_c, exec_async_c, exec_error_c,
+    ))
+    model_c = _read_text(root / "driver/common/litenpu_model.c")
     bo_c = _read_text(root / "driver/common/litenpu_bo.c")
     cmd_c = _read_text(root / "driver/common/litenpu_cmd_builder.c")
     sched_common_c = _read_text(root / "driver/common/litenpu_scheduler.c")
@@ -497,14 +503,23 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "session_static_models_baremetal_profile": session_models_bm,
         "session_static_sessions_baremetal_profile": session_sessions_bm,
         "session_static_delegates_baremetal_profile": session_delegates_bm,
-        "session_static_io_max": _extract_define(session_c, "LITENPU_SESSION_MAX_STATIC_IO") or 16,
+        "session_static_io_max": _extract_define(
+            exec_core_owners_c, "LITENPU_SESSION_MAX_STATIC_IO"
+        ) or 16,
         "session_async_slots": session_async_bm,
-        "uses_raw_static_arena_path": "static_arena_buf" in runner_c and "static_arena_buf" in session_c,
-        "uses_static_desc_buf_path": "static_desc_buf" in runner_c and "static_desc_buf" in session_c,
-        "uses_static_staging_buf_path": "static_staging_buf" in session_c,
+        "uses_raw_static_arena_path": (
+            "static_arena_buf" in runner_c and "static_arena_buf" in exec_core_owners_c
+        ),
+        "uses_static_desc_buf_path": (
+            "static_desc_buf" in runner_c and "static_desc_buf" in exec_core_owners_c
+        ),
+        "uses_static_staging_buf_path": "static_staging_buf" in exec_core_owners_c,
         "shared_zero_malloc_scan_ok": not bool(
             _FORBIDDEN_HEAP_IDENT.search(
-                _strip_c_comments_and_strings(runner_c + session_c + bo_c + cmd_c + sched_common_c + cpu_c + diag_c)
+                _strip_c_comments_and_strings(
+                    runner_c + session_c + exec_core_owners_c + model_c +
+                    bo_c + cmd_c + sched_common_c + cpu_c + diag_c
+                )
             )
         ),
         "descriptor_buf_baked_paths": {
@@ -967,7 +982,7 @@ def analyze_baremetal(
             ),
             _b(
                 "linux_adapter_logical_layout_and_fp32_boundary_staging",
-                "linux_only", "adapters/onnxruntime, adapters/executorch, driver/common/litenpu_session.c",
+                "linux_only", "adapters/onnxruntime, adapters/executorch, driver/common/litenpu_exec_io.c, driver/common/litenpu_exec_shape_cache.c",
                 "ORT/ET Linux framework path passes LOGICAL host views without BO -> layout transpose, "
                 "FP32 quant/dequant, session staging + runner arena double copy. Current bare-metal main uses "
                 "raw quantized buffers and directly calls the runner API.",
@@ -975,7 +990,7 @@ def analyze_baremetal(
             ),
             _b(
                 "linux_session_run_batch_async_fastpath",
-                "linux_only", "driver/common/litenpu_session.c, driver/common/litenpu_runner.c",
+                "linux_only", "driver/common/litenpu_exec_async.c, driver/common/litenpu_exec_core.c, driver/common/litenpu_runner.c",
                 "Linux session run_batch/async fast path depends on pure_hw_single_seg; current bare-metal "
                 "main drives runner_run_batch_bo on its Wishbone batch path with raw quantized frames.",
                 active=not pure,
@@ -1043,7 +1058,7 @@ def analyze_baremetal(
             ),
             _b(
                 "shared_input_prepack_runtime_boundary",
-                "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c, driver/common/litenpu_session.c",
+                "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c, driver/common/litenpu_exec_io.c, driver/common/litenpu_exec_shape_cache.c",
                 (
                     "Package ABI v6 input prepack contract: runtime/session/emulator prepack logical input rows "
                     "into padded internal rows (trailing channels filled with input zero-point) with fused "

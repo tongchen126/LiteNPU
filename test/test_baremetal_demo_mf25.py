@@ -366,7 +366,7 @@ struct litenpu_model {
     uint32_t active;
 };
 
-struct litenpu_context {
+struct fake_context {
     uint32_t id;
     uint32_t active;
     litenpu_model_t *model;
@@ -387,7 +387,7 @@ static bool g_log_timing_scope;
 static bool g_log_concurrent;
 static bool g_log_fallback;
 static struct litenpu_model g_models[FAKE_MAX_MODELS];
-static struct litenpu_context g_contexts[FAKE_MAX_CTX];
+static struct fake_context g_contexts[FAKE_MAX_CTX];
 
 static void fake_advance(uint64_t us)
 {
@@ -631,7 +631,7 @@ int litenpu_model_create_context(
     const litenpu_context_cfg_t *cfg,
     litenpu_context_t          **ctx_out)
 {
-    struct litenpu_context *ctx = NULL;
+    struct fake_context *ctx = NULL;
     uint32_t i;
     (void)cfg;
     if (model == NULL || ctx_out == NULL) {
@@ -661,7 +661,7 @@ int litenpu_model_create_context(
 
 void litenpu_context_destroy(litenpu_context_t *ctx)
 {
-    struct litenpu_context *c = (struct litenpu_context *)ctx;
+    struct fake_context *c = (struct fake_context *)ctx;
     if (c == NULL || !c->active) {
         return;
     }
@@ -678,7 +678,7 @@ int litenpu_context_bind_io(
     const char                  *name,
     const litenpu_tensor_view_t *view)
 {
-    struct litenpu_context *c = (struct litenpu_context *)ctx;
+    struct fake_context *c = (struct fake_context *)ctx;
     if (c == NULL || name == NULL || view == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
@@ -697,7 +697,7 @@ int litenpu_context_bind_io(
 }
 
 static int fake_resolve_io(
-    struct litenpu_context *ctx,
+    struct fake_context *ctx,
     const litenpu_tensor_view_t *inputs,
     uint32_t num_in,
     litenpu_tensor_view_t *outputs,
@@ -738,7 +738,7 @@ int litenpu_context_run(
     uint32_t                     num_out,
     litenpu_run_stats_t         *stats_out)
 {
-    struct litenpu_context *c = (struct litenpu_context *)ctx;
+    struct fake_context *c = (struct fake_context *)ctx;
     const litenpu_tensor_view_t *in_v = NULL;
     litenpu_tensor_view_t *out_v = NULL;
     int rc;
@@ -764,7 +764,7 @@ int litenpu_context_run_async(
     uint32_t                     num_out,
     litenpu_async_handle_t      *handle_out)
 {
-    struct litenpu_context *c = (struct litenpu_context *)ctx;
+    struct fake_context *c = (struct fake_context *)ctx;
     const litenpu_tensor_view_t *in_v = NULL;
     litenpu_tensor_view_t *out_v = NULL;
     int rc;
@@ -793,7 +793,7 @@ int litenpu_context_wait(
     uint32_t               timeout_ms,
     litenpu_run_stats_t   *stats_out)
 {
-    struct litenpu_context *c = (struct litenpu_context *)ctx;
+    struct fake_context *c = (struct fake_context *)ctx;
     (void)timeout_ms;
     if (c == NULL || !c->active || !c->busy || handle.handle_id != (uint64_t)c->id) {
         return LITENPU_ERR_JOB_NOT_FOUND;

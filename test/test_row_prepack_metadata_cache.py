@@ -148,7 +148,7 @@ _PROBE_C = r"""
 #include "litenpu_driver.h"
 #include "litenpu_runner.h"
 #include "litenpu_session.h"
-#include "litenpu_session_internal.h"
+#include "litenpu_exec_core.h"
 #include "litenpu_runner_internal.h"
 #include "litenpu_runtime.h"
 
@@ -234,41 +234,39 @@ static void p_view_4d(litenpu_tensor_view_t *v, void *data, uint8_t dtype,
 
 static uint32_t p_count_valid_cache(const litenpu_session_t *sess)
 {
-    uint32_t i;
-    uint32_t n = P_ZERO;
-    for (i = P_ZERO; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
-        if (sess->shape_cache[i].valid) {
-            n += P_ONE;
-        }
-    }
-    return n;
+    return litenpu_exec_core_shape_cache_valid_count(
+        litenpu_exec_session_core(sess));
 }
 
 static int p_all_cache_unpinned(const litenpu_session_t *sess)
 {
-    uint32_t i;
-    for (i = P_ZERO; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
-        if (sess->shape_cache[i].valid && sess->shape_cache[i].pin_count != P_ZERO) {
-            return P_FALSE;
-        }
-    }
-    return P_TRUE;
+    return litenpu_exec_core_shape_cache_all_unpinned(
+        litenpu_exec_session_core(sess)) ? P_TRUE : P_FALSE;
 }
 
-static sess_shape_cache_entry_t *p_find_cache(litenpu_session_t *sess,
-                                              uint8_t is_output,
-                                              uint8_t dtype,
-                                              uint8_t layout)
+static int p_find_cache(litenpu_session_t *sess,
+                        uint8_t is_output,
+                        uint8_t dtype,
+                        uint8_t layout,
+                        litenpu_exec_core_shape_cache_view_t *out)
 {
+    const litenpu_exec_core_t *core = litenpu_exec_session_core(sess);
     uint32_t i;
+    if (core == NULL || out == NULL) {
+        return P_FALSE;
+    }
     for (i = P_ZERO; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
-        sess_shape_cache_entry_t *e = &sess->shape_cache[i];
-        if (e->valid && e->is_output == is_output && e->io_idx == P_ZERO &&
-            e->dtype == dtype && e->layout == layout) {
-            return e;
+        litenpu_exec_core_shape_cache_view_t e;
+        if (!litenpu_exec_core_shape_cache_peek(core, i, &e)) {
+            continue;
+        }
+        if (e.valid && e.is_output == is_output && e.io_idx == P_ZERO &&
+            e.dtype == dtype && e.layout == layout) {
+            *out = e;
+            return P_TRUE;
         }
     }
-    return NULL;
+    return P_FALSE;
 }
 
 static int p_run_cache_probe(int argc, char **argv)
@@ -312,10 +310,10 @@ static int p_run_cache_probe(int argc, char **argv)
     litenpu_tensor_view_t in_view;
     litenpu_tensor_view_t out_view;
     litenpu_run_stats_t stats;
-    sess_shape_cache_entry_t *cin = NULL;
-    sess_shape_cache_entry_t *cout = NULL;
-    void *in_staging = NULL;
-    void *out_staging = NULL;
+    litenpu_exec_core_shape_cache_view_t cin;
+    litenpu_exec_core_shape_cache_view_t cout;
+    bool in_has_staging = false;
+    uint64_t out_staging_id = 0ULL;
     uint64_t seq = P_U64_ZERO;
     litenpu_bo_t *bo = NULL;
     uint32_t c, h, w, oc, oh, ow;
@@ -413,6 +411,7 @@ static int p_run_cache_probe(int argc, char **argv)
     scfg.enable_shape_cache = true;
     P_CHECK(litenpu_session_create(model, &scfg, &sess) == LITENPU_OK &&
             sess != NULL, "session create");
+    P_CHECK(litenpu_exec_session_core(sess) != NULL, "session core handle");
     c = (uint32_t)in_info.shape[1];
     h = (uint32_t)in_info.shape[2];
     w = (uint32_t)in_info.shape[3];
@@ -427,26 +426,26 @@ static int p_run_cache_probe(int argc, char **argv)
                                 &stats) == LITENPU_OK, "run A");
     P_CHECK(p_bytes_eq(out_buf, exp_a, exp_a_len) == P_TRUE, "run A exact");
     P_CHECK(p_count_valid_cache(sess) == P_TWO, "cache entries A");
-    cin = p_find_cache(sess, P_ZERO, (uint8_t)LITENPU_DTYPE_FP32,
-                       (uint8_t)LITENPU_IO_LAYOUT_LOGICAL);
-    cout = p_find_cache(sess, P_ONE, (uint8_t)LITENPU_DTYPE_FP32,
-                        (uint8_t)LITENPU_IO_LAYOUT_LOGICAL);
-    P_CHECK(cin != NULL && cout != NULL, "find cache entries");
-    P_CHECK(cin->info_dtype == in_info.dtype &&
-            cin->info_layout == in_info.layout &&
-            cin->prepack_kind == in_info.prepack_kind &&
-            cout->info_dtype == out_info.dtype &&
-            cout->info_layout == out_info.layout &&
-            cout->prepack_kind == out_info.prepack_kind,
+    P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)LITENPU_DTYPE_FP32,
+                         (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, &cin) == P_TRUE &&
+            p_find_cache(sess, P_ONE, (uint8_t)LITENPU_DTYPE_FP32,
+                         (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, &cout) == P_TRUE,
+            "find cache entries");
+    P_CHECK(cin.info_dtype == in_info.dtype &&
+            cin.info_layout == in_info.layout &&
+            cin.prepack_kind == in_info.prepack_kind &&
+            cout.info_dtype == out_info.dtype &&
+            cout.info_layout == out_info.layout &&
+            cout.prepack_kind == out_info.prepack_kind,
             "cache prepack/info key fields");
-    P_CHECK(cin->view_span_bytes > P_U64_ZERO &&
-            cout->view_span_bytes > P_U64_ZERO, "cache view span");
+    P_CHECK(cin.view_span_bytes > P_U64_ZERO &&
+            cout.view_span_bytes > P_U64_ZERO, "cache view span");
     P_CHECK(p_all_cache_unpinned(sess) == P_TRUE, "unpinned after A");
-    in_staging = cin->staging_host;
-    out_staging = cout->staging_host;
-    P_CHECK(in_staging == NULL && out_staging != NULL,
+    in_has_staging = cin.has_staging;
+    out_staging_id = cout.staging_id;
+    P_CHECK(!in_has_staging && cout.has_staging && out_staging_id != 0ULL,
             "fused prepack input needs no staging; output staging cached");
-    seq = sess->cache_use_seq;
+    seq = litenpu_exec_core_cache_use_seq(litenpu_exec_session_core(sess));
 
     /* Same geometry, new data bindings: warm early cache hit, exact 0-ULP. */
     p_view_4d(&in_view, fp32_b, (uint8_t)LITENPU_DTYPE_FP32,
@@ -457,19 +456,19 @@ static int p_run_cache_probe(int argc, char **argv)
                                 &stats) == LITENPU_OK, "run B");
     P_CHECK(p_bytes_eq(out_buf, exp_b, exp_b_len) == P_TRUE, "run B exact");
     P_CHECK(p_count_valid_cache(sess) == P_TWO, "cache reuse B");
-    P_CHECK(sess->cache_use_seq == seq + (uint64_t)P_TWO,
+    P_CHECK(litenpu_exec_core_cache_use_seq(litenpu_exec_session_core(sess)) == seq + (uint64_t)P_TWO,
             "warm cache seq increments");
-    cin = p_find_cache(sess, P_ZERO, (uint8_t)LITENPU_DTYPE_FP32,
-                       (uint8_t)LITENPU_IO_LAYOUT_LOGICAL);
-    cout = p_find_cache(sess, P_ONE, (uint8_t)LITENPU_DTYPE_FP32,
-                        (uint8_t)LITENPU_IO_LAYOUT_LOGICAL);
-    P_CHECK(cin != NULL && cout != NULL &&
-            cin->staging_host == NULL &&
-            cout->staging_host == out_staging, "warm staging reuse");
+    P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)LITENPU_DTYPE_FP32,
+                         (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, &cin) == P_TRUE &&
+            p_find_cache(sess, P_ONE, (uint8_t)LITENPU_DTYPE_FP32,
+                         (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, &cout) == P_TRUE &&
+            !cin.has_staging &&
+            cout.has_staging && cout.staging_id == out_staging_id,
+            "warm staging reuse");
     P_CHECK(p_all_cache_unpinned(sess) == P_TRUE, "unpinned after B");
 
     /* Dynamic BO binding changes are re-validated without full analysis. */
-    seq = sess->cache_use_seq;
+    seq = litenpu_exec_core_cache_use_seq(litenpu_exec_session_core(sess));
     P_CHECK(litenpu_bo_alloc(dev, LITENPU_BO_INPUT, 64u, &bo) == LITENPU_OK &&
             bo != NULL, "alloc probe BO");
     p_view_4d(&in_view, NULL, (uint8_t)LITENPU_DTYPE_FP32,
@@ -483,7 +482,7 @@ static int p_run_cache_probe(int argc, char **argv)
     P_CHECK(litenpu_session_run(sess, &in_view, P_ONE, &out_view, P_ONE,
                                 &stats) == LITENPU_ERR_BOUNDS,
             "cached binding bounds reject");
-    P_CHECK(sess->cache_use_seq == seq && p_all_cache_unpinned(sess) == P_TRUE &&
+    P_CHECK(litenpu_exec_core_cache_use_seq(litenpu_exec_session_core(sess)) == seq && p_all_cache_unpinned(sess) == P_TRUE &&
             p_count_valid_cache(sess) == P_TWO,
             "binding rejects leave cache unpinned/unmodified");
     P_CHECK(litenpu_bo_free(dev, bo) == LITENPU_OK, "free probe BO");
@@ -501,7 +500,7 @@ static int p_run_cache_probe(int argc, char **argv)
     P_CHECK(p_count_valid_cache(sess) == P_TWO &&
             p_all_cache_unpinned(sess) == P_TRUE, "shape reject cache state");
 
-    seq = sess->cache_use_seq;
+    seq = litenpu_exec_core_cache_use_seq(litenpu_exec_session_core(sess));
     p_view_4d(&in_view, fp32_a, (uint8_t)LITENPU_DTYPE_FP32,
               (uint8_t)LITENPU_IO_LAYOUT_NCHW, c, h, w);
     p_view_4d(&out_view, out_buf, (uint8_t)LITENPU_DTYPE_FP32,
@@ -510,10 +509,10 @@ static int p_run_cache_probe(int argc, char **argv)
                                 &stats) == LITENPU_OK, "run layout change");
     P_CHECK(p_bytes_eq(out_buf, exp_a, exp_a_len) == P_TRUE, "layout run exact");
     P_CHECK(p_count_valid_cache(sess) == 3u, "layout change new entry");
-    P_CHECK(sess->cache_use_seq == seq + (uint64_t)P_TWO,
+    P_CHECK(litenpu_exec_core_cache_use_seq(litenpu_exec_session_core(sess)) == seq + (uint64_t)P_TWO,
             "layout change seq");
     P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)LITENPU_DTYPE_FP32,
-                         (uint8_t)LITENPU_IO_LAYOUT_NCHW) != NULL,
+                         (uint8_t)LITENPU_IO_LAYOUT_NCHW, &cin) == P_TRUE,
             "new NCHW input entry");
     P_CHECK(p_all_cache_unpinned(sess) == P_TRUE, "unpinned after layout run");
 
@@ -611,18 +610,23 @@ class TestRowPrepackMetadataCache(unittest.TestCase):
         runner_src = (_REPO_ROOT / "driver" / "common" / "litenpu_runner.c").read_text(
             encoding="utf-8"
         )
-        session_io_src = (
-            _REPO_ROOT / "driver" / "common" / "litenpu_session_io.c"
+        exec_io_src = (
+            _REPO_ROOT / "driver" / "common" / "litenpu_exec_io.c"
+        ).read_text(encoding="utf-8")
+        shape_cache_src = (
+            _REPO_ROOT / "driver" / "common" / "litenpu_exec_shape_cache.c"
         ).read_text(encoding="utf-8")
         self.assertIn("ltr_resolve_row_layout_cached", runner_src)
         self.assertIn("ltr_prepack_meta_cached", runner_src)
         self.assertNotIn("ltr_resolve_row_layout(\n", runner_src)
-        self.assertIn("ltr_runner_input_info", session_io_src)
-        self.assertIn("ltr_runner_input_prepack_meta", session_io_src)
-        acquire = session_io_src[session_io_src.index("int sess_acquire_io_spec("):]
-        acquire = acquire[:acquire.index("/* v6 V6IoRecord Input Prepack")]
+        self.assertIn("ltr_runner_input_info", exec_io_src)
+        self.assertIn("ltr_runner_input_prepack_meta", exec_io_src)
+        self.assertIn("sess_cache_key_matches(", shape_cache_src)
+        acquire_fwd = exec_io_src.index("static int sess_acquire_io_spec(")
+        acquire_start = exec_io_src.index("static int sess_acquire_io_spec(", acquire_fwd + 1)
+        acquire = exec_io_src[acquire_start:]
         self.assertLess(
-            acquire.index("sess_cache_key_matches"),
+            acquire.index("litenpu_exec_shape_cache_try_lookup("),
             acquire.index("sess_analyze_view("),
             "warm shape-cache lookup must precede full view analysis",
         )

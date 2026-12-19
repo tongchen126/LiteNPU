@@ -102,6 +102,29 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
     locked to the exact whitelist, so new op handlers, static helpers, and unregistered
     exports are rejected. Exceptions require a separate ADR/user approval plus an
     intentional whitelist update in this checker (never a baseline exception).
+* Ownership/private-state rules (P5.S2+; `OWNERSHIP_RULES`, never baselined):
+  - manifest-driven owner groups, private struct fields, pointer edges, fixed core
+    header/include-direction matrix, and direct/alias/cast/chain private-field access
+    checks (`ownership_private_field_access`, `ownership_include_direction`);
+  - P5.S3 `session_shell_ownership` (rule registered at P5.S3): exact session shell
+    allowlist `litenpu_session.c`/`litenpu_session.h` only (other `litenpu_session*`
+    production files and deleted `litenpu_session_internal.h` forbidden), handle
+    struct field whitelist `{core, owns_heap_struct, static_slot}` with manifest
+    completeness, function-like/member/call macro bans, shell `.c` business-loop/
+    state-cache/error-buffer/direct-call bans, context bound IO/batch storage only in
+    `exec_io`/`exec_async`, and the <=150-line necessary condition for
+    `litenpu_session.c`.
+  - P5.S4 `single_error_diag_owner_failures` (rule registered at P5.S4): single
+    per-core `char last_error[` storage member in
+    `driver/include/internal/litenpu_exec_error_internal.h` (`struct
+    litenpu_exec_error_state`, also holding the internal `ctx_last_error[]` buffer
+    and `err_spin`; no global/static/by-value state objects or non-core pointer
+    fields, and no other `*last_error[` buffer outside the owner struct), no public
+    `litenpu_load_diag_t` state fields/copies outside caller out-params/local
+    temporaries, internal `lp_load_diag_t` state only in `litenpu_runtime.h` owner
+    fields (`rt_model.load_diag`/`rt_workspace.diag`) plus read-only getters, one
+    non-static pure `litenpu_load_diag_t` conversion helper in
+    `driver/common/litenpu_exec_error.c`, and no duplicate helpers/aliases.
 * Phase 6 single-emitter / descriptor-contract / kernel guard rules:
   - `litenpu_emit_*` C op->`HWTileDesc` emitter definitions, declarations, and calls
     are forbidden outside the sole compiler emitter `compiler/plan_emitter.py`
@@ -129,6 +152,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 from collections import Counter
 from dataclasses import dataclass
 import io
@@ -188,6 +212,10 @@ RULE_CPU_FALLBACK_OP_CASE_SET = "cpu_fallback_op_case_set"
 RULE_CPU_FALLBACK_OP_BRANCH_SET = "cpu_fallback_op_branch_set"
 RULE_CPU_FALLBACK_FILE_SET = "cpu_fallback_file_set"
 RULE_CPU_FALLBACK_SYMBOL_SET = "cpu_fallback_symbol_set"
+RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS = "ownership_private_field_access"
+RULE_OWNERSHIP_INCLUDE_DIRECTION = "ownership_include_direction"
+RULE_SESSION_SHELL_OWNERSHIP = "session_shell_ownership"
+RULE_SINGLE_ERROR_DIAG_OWNER = "single_error_diag_owner_failures"
 
 # Backward-compatible canonical aliases used by existing Phase 6 tests/importers.
 DESC_EMITTER_RULE = RULE_DESCRIPTOR_EMITTER_REINTRODUCTION
@@ -223,6 +251,12 @@ CPU_FALLBACK_FREEZE_RULES = (
     RULE_CPU_FALLBACK_FILE_SET,
     RULE_CPU_FALLBACK_SYMBOL_SET,
 )
+OWNERSHIP_RULES = (
+    RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+    RULE_OWNERSHIP_INCLUDE_DIRECTION,
+    RULE_SESSION_SHELL_OWNERSHIP,
+    RULE_SINGLE_ERROR_DIAG_OWNER,
+)
 LEGACY_BAN_RULES = (
     RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
     *PHASE3B_RULES,
@@ -233,6 +267,7 @@ RULES_PHASE3B = PHASE3B_RULES
 RULES_PHASE4 = PHASE4_RULES
 RULES_PHASE6 = PHASE6_RULES
 RULES_CPU_FALLBACK_FREEZE = CPU_FALLBACK_FREEZE_RULES
+RULES_OWNERSHIP = OWNERSHIP_RULES
 RULES_LEGACY_BAN = LEGACY_BAN_RULES
 RULE_NAMES = frozenset({
     RULE_COMPILER_RUNTIME_IMPORT,
@@ -259,6 +294,7 @@ RULE_NAMES = frozenset({
     RULE_ABSOLUTE_PATH,
     *PHASE6_RULES,
     *CPU_FALLBACK_FREEZE_RULES,
+    *OWNERSHIP_RULES,
 })
 
 TOP_LEVEL_PACKAGES = frozenset({
@@ -556,6 +592,20 @@ KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_runner.c",
     "litenpu_session.h",
     "litenpu_session.c",
+    "litenpu_exec_core.h",
+    "litenpu_exec_core.c",
+    "litenpu_model.c",
+    "litenpu_model_internal.h",
+    "litenpu_exec_io.c",
+    "litenpu_exec_shape_cache.c",
+    "litenpu_exec_async.c",
+    "litenpu_exec_error.c",
+    "litenpu_exec_core_internal.h",
+    "litenpu_exec_core_private.h",
+    "litenpu_exec_io_internal.h",
+    "litenpu_exec_shape_cache_internal.h",
+    "litenpu_exec_async_internal.h",
+    "litenpu_exec_error_internal.h",
     "litenpu_cpu_fallback.c",
     "litenpu_cmd_builder.c",
     "litenpu_cmd_builder.h",
@@ -566,6 +616,11 @@ KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_ort_custom_op.h",
     "litenpu_et_backend.h",
 })
+KERNEL_CORE_FORBIDDEN_COMMON_PREFIXES = (
+    "litenpu_exec_",
+    "litenpu_model_",
+    "litenpu_model.",
+)
 
 KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_internal.h",
@@ -573,6 +628,20 @@ KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_runner.h",
     "litenpu_session.c",
     "litenpu_session.h",
+    "litenpu_exec_core.c",
+    "litenpu_exec_core.h",
+    "litenpu_model.c",
+    "litenpu_model_internal.h",
+    "litenpu_exec_io.c",
+    "litenpu_exec_shape_cache.c",
+    "litenpu_exec_async.c",
+    "litenpu_exec_error.c",
+    "litenpu_exec_core_internal.h",
+    "litenpu_exec_core_private.h",
+    "litenpu_exec_io_internal.h",
+    "litenpu_exec_shape_cache_internal.h",
+    "litenpu_exec_async_internal.h",
+    "litenpu_exec_error_internal.h",
     "litenpu_cpu_fallback.c",
     "litenpu_cmd_builder.c",
     "litenpu_cmd_builder.h",
@@ -583,6 +652,11 @@ KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_ort_custom_op.h",
     "litenpu_et_backend.h",
 })
+KERNEL_BUS_FORBIDDEN_COMMON_PREFIXES = (
+    "litenpu_exec_",
+    "litenpu_model_",
+    "litenpu_model.",
+)
 
 _LEGACY_LXSL_REF_RE = re.compile(
     r"software/src|"
@@ -712,6 +786,12 @@ _KNOWN_COMMON_SRC = frozenset({
     "litenpu_cmd_builder.c",
     "litenpu_cpu_fallback.c",
     "litenpu_diag_core.c",
+    "litenpu_exec_core.c",
+    "litenpu_exec_io.c",
+    "litenpu_exec_shape_cache.c",
+    "litenpu_exec_async.c",
+    "litenpu_exec_error.c",
+    "litenpu_model.c",
     "litenpu_runner.c",
     "litenpu_scheduler.c",
     "litenpu_session.c",
@@ -735,6 +815,836 @@ _TEXT_NAMES = frozenset({"Makefile", "setup.py", "pyproject.toml"})
 _EXCLUDED_DIRS = frozenset({".git", "build", "__pycache__", ".Xil", "litenpu.egg-info"})
 _EXCLUDED_REL_PREFIXES = ("test/stage/",)
 _SOURCE_LIST_SKIP_PREFIXES = ("test/stage/", "doc/", "docs/")
+
+
+# Ownership Manifest & Stage Policy (P5.S2+) ---------------------------------------------------------
+# Single source of truth for production C ownership groups, private structs, pointer edges,
+# header matrix, and include-direction rules. Consumed by `tools/check_layers.py`,
+# `tools/ownership_metrics.py`, and the ownership guard tests (never duplicated there).
+
+OWNERSHIP_SHARED_HEADERS = frozenset({
+    "litenpu_types.h",
+    "litenpu_internal.h",
+    "litenpu_plan.h",
+    "litenpu_reloc.h",
+    "litenpu_runtime.h",
+    "litenpu_plan_loader.h",
+    "litenpu_plan_loader_internal.h",
+    "litenpu_plan_contract_gen.h",
+    "litenpu_hw_desc_contract_gen.h",
+    "litenpu_capability_gen.h",
+    "litenpu_op_registry_gen.h",
+    "litenpu_contract_gen.h",
+})
+
+CORE_OWNER_FILES = (
+    "driver/common/litenpu_exec_core.c",
+    "driver/common/litenpu_exec_io.c",
+    "driver/common/litenpu_exec_shape_cache.c",
+    "driver/common/litenpu_exec_async.c",
+    "driver/common/litenpu_exec_error.c",
+)
+
+CORE_SUBMODULE_INTERNAL_HEADERS = {
+    "litenpu_exec_io_internal.h": "driver/common/litenpu_exec_io.c",
+    "litenpu_exec_shape_cache_internal.h": "driver/common/litenpu_exec_shape_cache.c",
+    "litenpu_exec_async_internal.h": "driver/common/litenpu_exec_async.c",
+    "litenpu_exec_error_internal.h": "driver/common/litenpu_exec_error.c",
+}
+
+VALIDATOR_OWNER_FILES = (
+    "driver/common/litenpu_plan_validator.c",
+    "driver/common/litenpu_plan_validator_plan.c",
+    "driver/common/litenpu_plan_validator_reloc.c",
+    "driver/common/litenpu_plan_validator_payload.c",
+    "driver/common/litenpu_plan_validator_hardening.c",
+)
+
+OWNERSHIP_STAGE_ORDER = (
+    "P5.S2", "P5.S3", "P5.S4", "P5",
+    "P6.S1", "P6.S2", "P6.S3", "P6.S4", "P6",
+    "P7.S1", "P7.S2", "P7.S3", "P7",
+    "P8.S1", "P8.S2", "P8.S3", "P8.S4", "P8.S5", "P8.S6", "P8.S7", "P8.S8", "P8.S9", "P8",
+    "P10.S1", "P10.S2", "P10",
+)
+
+# Stage at which each owner group's private fields become threshold-enforced.  Prior to the
+# activation stage, non-owner accesses are reported only as informational `pending_legacy`
+# by `ownership_metrics.py` (never a threshold waiver and never a baseline exception).
+OWNERSHIP_GROUP_ACTIVATION = {
+    "entry": "P5.S2",
+    "core": "P5.S2",
+    "exec_io": "P5.S2",
+    "exec_shape_cache": "P5.S2",
+    "exec_async": "P5.S2",
+    "exec_error": "P5.S2",
+    "model_api": "P5.S2",
+    "runner": "P6.S2",
+    "runtime": "P6.S2",
+    "scheduler": "P7.S2",
+    "executor": "P6.S2",
+    "liveness": "P6.S2",
+    "layout": "P6.S2",
+    "plan_cache": "P6.S2",
+    "bo": "P6.S2",
+    "backend": "P6.S2",
+    "kernel_core": "P7.S2",
+    "kernel_bus": "P7.S2",
+    "validator_main": "P8.S4",
+    "validator_plan": "P8.S4",
+    "validator_reloc": "P8.S4",
+    "validator_payload": "P8.S4",
+    "validator_hardening": "P8.S4",
+    "cmd_builder": "P6.S2",
+    "cpu_fallback": "P6.S2",
+    "diag_core": "P6.S2",
+    "diag_tool": "P6.S2",
+}
+
+SESSION_SHELL_ALLOWED_FILES = frozenset({
+    "driver/common/litenpu_session.c",
+    "driver/include/internal/litenpu_session.h",
+})
+SESSION_SHELL_SOURCES = frozenset({
+    *SESSION_SHELL_ALLOWED_FILES,
+    "driver/common/litenpu_context.c",
+    "driver/include/internal/litenpu_context.h",
+})
+SESSION_SHELL_FIELD_ALLOWLIST = frozenset({"core", "owns_heap_struct", "static_slot"})
+SESSION_SHELL_MAX_SESSION_LINES = 150
+SESSION_SHELL_STRUCTS = {
+    "litenpu_session": {
+        "typedef": "litenpu_session_t",
+        "header": "driver/include/internal/litenpu_session.h",
+        "fields": ("core", "owns_heap_struct", "static_slot"),
+        "owner_group": "entry",
+    },
+    "litenpu_context": {
+        "typedef": "litenpu_context_t",
+        "header": "driver/include/internal/litenpu_context.h",
+        "fields": ("core", "owns_heap_struct", "static_slot"),
+        "owner_group": "entry",
+    },
+}
+_CONTEXT_BOUND_IO_BATCH_FIELDS = frozenset({
+    "in_views", "out_views", "in_bound", "out_bound", "in_bound_count",
+    "out_bound_count", "static_in_views", "static_out_views",
+    "static_in_bound", "static_out_bound", "batch_items", "batch_items_cap",
+    "ctx_batch_items", "ctx_batch_items_cap", "ctx_io",
+})
+
+# Single per-core error/diag owner contract (P5.S4; rule registered at P5.S4).
+SINGLE_ERROR_DIAG_OWNER_ACTIVATION = "P5.S4"
+SINGLE_ERROR_DIAG_OWNER_SCAN_GLOBS = (
+    "driver/common/**/*.c",
+    "driver/include/internal/**/*.h",
+)
+SINGLE_ERROR_DIAG_OWNER_ERROR_HEADER = (
+    "driver/include/internal/litenpu_exec_error_internal.h"
+)
+SINGLE_ERROR_DIAG_OWNER_ERROR_STRUCT = "litenpu_exec_error_state"
+SINGLE_ERROR_DIAG_OWNER_PUBLIC_DIAG_TYPE = "litenpu_load_diag_t"
+SINGLE_ERROR_DIAG_OWNER_INTERNAL_DIAG_TYPE = "lp_load_diag_t"
+SINGLE_ERROR_DIAG_OWNER_RUNTIME_HEADER = (
+    "driver/include/internal/litenpu_runtime.h"
+)
+SINGLE_ERROR_DIAG_OWNER_RUNTIME_DIAG_FIELDS = (
+    ("litenpu_rt_model", "load_diag"),
+    ("litenpu_rt_workspace", "diag"),
+)
+SINGLE_ERROR_DIAG_OWNER_CONVERSION_FILE = "driver/common/litenpu_exec_error.c"
+SINGLE_ERROR_DIAG_OWNER_LAST_ERROR_COUNT = 1
+SINGLE_ERROR_DIAG_OWNER_CONVERSION_HELPER_COUNT = 1
+CALL_CHAIN_HOP_BASELINE = 3
+
+OWNERSHIP_MANIFEST = {
+    "schema_version": 1,
+    "owner_groups": {
+        "entry": frozenset({
+            "driver/common/litenpu_context.c",
+            "driver/common/litenpu_session.c",
+        }),
+        "core": frozenset({"driver/common/litenpu_exec_core.c"}),
+        "exec_io": frozenset({"driver/common/litenpu_exec_io.c"}),
+        "exec_shape_cache": frozenset({"driver/common/litenpu_exec_shape_cache.c"}),
+        "exec_async": frozenset({"driver/common/litenpu_exec_async.c"}),
+        "exec_error": frozenset({"driver/common/litenpu_exec_error.c"}),
+        "model_api": frozenset({"driver/common/litenpu_model.c"}),
+        "runner": frozenset({
+            "driver/common/litenpu_runner.c",
+            "driver/common/litenpu_runner_rows.c",
+        }),
+        "runtime": frozenset({
+            "driver/common/litenpu_runtime.c",
+            "driver/common/litenpu_runtime_diag.c",
+        }),
+        "scheduler": frozenset({
+            "driver/common/litenpu_scheduler.c",
+            "driver/common/litenpu_scheduler_wait.c",
+        }),
+        "executor": frozenset({"driver/common/litenpu_executor.c"}),
+        "liveness": frozenset({"driver/common/litenpu_liveness.c"}),
+        "layout": frozenset({
+            "driver/common/litenpu_layout.c",
+            "driver/common/litenpu_layout_f32.c",
+            "driver/common/litenpu_layout_runtime.c",
+            "driver/common/litenpu_layout_view.c",
+            "driver/common/litenpu_range_sync.c",
+        }),
+        "plan_cache": frozenset({
+            "driver/common/litenpu_plan_cache.c",
+            "driver/common/litenpu_plan_decode.c",
+            "driver/common/litenpu_plan_loader.c",
+        }),
+        "validator_main": frozenset({
+            "driver/common/litenpu_plan_validator.c",
+        }),
+        "validator_plan": frozenset({
+            "driver/common/litenpu_plan_validator_plan.c",
+        }),
+        "validator_reloc": frozenset({
+            "driver/common/litenpu_plan_validator_reloc.c",
+        }),
+        "validator_payload": frozenset({
+            "driver/common/litenpu_plan_validator_payload.c",
+        }),
+        "validator_hardening": frozenset({
+            "driver/common/litenpu_plan_validator_hardening.c",
+        }),
+        "bo": frozenset({
+            "driver/common/litenpu_bo.c",
+            "driver/common/litenpu_pool.c",
+        }),
+        "backend": frozenset({
+            "driver/backends/backend_baremetal.c",
+            "driver/backends/backend_mock.c",
+            "driver/backends/backend_npu_dev.c",
+            "driver/backends/linux_backends_init.c",
+            "driver/backends/linux_file_io.c",
+            "driver/backends/linux_platform.c",
+            "driver/backends/mock_tile_exec.c",
+        }),
+        "kernel_core": frozenset({
+            "driver/kernel/core/npu_graph.c",
+            "driver/kernel/core/npu_main.c",
+            "driver/kernel/core/npu_mem.c",
+            "driver/kernel/core/npu_ops.c",
+            "driver/kernel/core/npu_queue.c",
+        }),
+        "kernel_bus": frozenset({
+            "driver/kernel/bus/npu_pci.c",
+            "driver/kernel/bus/npu_platform.c",
+        }),
+        "cmd_builder": frozenset({
+            "driver/common/litenpu_cmd_builder.c",
+        }),
+        "cpu_fallback": frozenset({
+            "driver/common/litenpu_cpu_fallback.c",
+            "driver/common/litenpu_cpu_fallback_ops.c",
+            "driver/common/litenpu_cpu_step.c",
+            "driver/common/litenpu_cpu_step_helpers.c",
+        }),
+        "diag_core": frozenset({
+            "driver/common/litenpu_diag_core.c",
+        }),
+        "diag_tool": frozenset({
+            "driver/tools/litenpu_diag.c",
+        }),
+    },
+    "group_activation": OWNERSHIP_GROUP_ACTIVATION,
+    "session_shell": {
+        "activation": "P5.S3",
+        "owner_group": "entry",
+        "allowed_files": SESSION_SHELL_ALLOWED_FILES,
+        "sources": SESSION_SHELL_SOURCES,
+        "field_whitelist": SESSION_SHELL_FIELD_ALLOWLIST,
+        "structs": SESSION_SHELL_STRUCTS,
+        "max_session_lines": SESSION_SHELL_MAX_SESSION_LINES,
+    },
+    "single_error_diag_owner": {
+        "activation": SINGLE_ERROR_DIAG_OWNER_ACTIVATION,
+        "rule": RULE_SINGLE_ERROR_DIAG_OWNER,
+        "owner_group": "exec_error",
+        "scan_globs": SINGLE_ERROR_DIAG_OWNER_SCAN_GLOBS,
+        "last_error_owner_header": SINGLE_ERROR_DIAG_OWNER_ERROR_HEADER,
+        "last_error_owner_struct": SINGLE_ERROR_DIAG_OWNER_ERROR_STRUCT,
+        "last_error_declaration_count": SINGLE_ERROR_DIAG_OWNER_LAST_ERROR_COUNT,
+        "public_diag_type": SINGLE_ERROR_DIAG_OWNER_PUBLIC_DIAG_TYPE,
+        "internal_diag_type": SINGLE_ERROR_DIAG_OWNER_INTERNAL_DIAG_TYPE,
+        "runtime_owner_header": SINGLE_ERROR_DIAG_OWNER_RUNTIME_HEADER,
+        "runtime_diag_fields": SINGLE_ERROR_DIAG_OWNER_RUNTIME_DIAG_FIELDS,
+        "conversion_helper_file": SINGLE_ERROR_DIAG_OWNER_CONVERSION_FILE,
+        "conversion_helper_count": SINGLE_ERROR_DIAG_OWNER_CONVERSION_HELPER_COUNT,
+    },
+    "call_chain_hop_baseline": CALL_CHAIN_HOP_BASELINE,
+    "shared_headers": OWNERSHIP_SHARED_HEADERS,
+    "core_owner_files": CORE_OWNER_FILES,
+    "validator_owner_files": VALIDATOR_OWNER_FILES,
+    "restricted_private_headers": {
+        "litenpu_exec_core_internal.h": {
+            "allowed": frozenset(CORE_OWNER_FILES),
+            "activation": "P5.S2",
+            "owner_group": "core",
+            "declaration_only": True,
+        },
+        "litenpu_exec_core_private.h": {
+            "allowed": frozenset({"driver/common/litenpu_exec_core.c"}),
+            "activation": "P5.S2",
+            "owner_group": "core",
+            "declaration_only": False,
+        },
+        **{
+            hdr: {
+                "allowed": frozenset({owner}),
+                "activation": "P5.S2",
+                "owner_group": owner_grp,
+                "declaration_only": False,
+            }
+            for hdr, owner in CORE_SUBMODULE_INTERNAL_HEADERS.items()
+            for owner_grp in (
+                "exec_io" if "io" in hdr else
+                "exec_shape_cache" if "shape_cache" in hdr else
+                "exec_async" if "async" in hdr else "exec_error",
+            )
+        },
+        "litenpu_model_internal.h": {
+            "allowed": frozenset({"driver/common/litenpu_model.c"}),
+            "activation": "P5.S2",
+            "owner_group": "model_api",
+            "declaration_only": False,
+        },
+        "litenpu_plan_validator_internal.h": {
+            "allowed": frozenset(VALIDATOR_OWNER_FILES),
+            "activation": "P8.S4",
+            "owner_group": "validator_main",
+            "declaration_only": True,
+        },
+    },
+    "core_owner_required_includes": {
+        "driver/common/litenpu_exec_core.c": frozenset({
+            "litenpu_exec_core.h",
+            "litenpu_exec_core_internal.h",
+            "litenpu_exec_core_private.h",
+        }),
+        "driver/common/litenpu_exec_io.c": frozenset({
+            "litenpu_exec_core.h",
+            "litenpu_exec_core_internal.h",
+            "litenpu_exec_io_internal.h",
+        }),
+        "driver/common/litenpu_exec_shape_cache.c": frozenset({
+            "litenpu_exec_core.h",
+            "litenpu_exec_core_internal.h",
+            "litenpu_exec_shape_cache_internal.h",
+        }),
+        "driver/common/litenpu_exec_async.c": frozenset({
+            "litenpu_exec_core.h",
+            "litenpu_exec_core_internal.h",
+            "litenpu_exec_async_internal.h",
+        }),
+        "driver/common/litenpu_exec_error.c": frozenset({
+            "litenpu_exec_core.h",
+            "litenpu_exec_core_internal.h",
+            "litenpu_exec_error_internal.h",
+        }),
+    },
+    "private_structs": {
+        "litenpu_exec_core_t": {
+            "struct_tag": "litenpu_exec_core",
+            "owner_group": "core",
+            "header": "driver/include/internal/litenpu_exec_core_private.h",
+            "fields": (
+                "model", "dev", "cfg", "runner", "core_caps", "os_mtx", "spin",
+                "has_os_mtx", "model_attached", "ctx_cfg", "submit_busy",
+                "busy_handle", "num_inputs", "num_outputs", "core_owns_heap",
+                "core_pool_slot", "io", "shape_cache", "async", "error",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_exec_session_block_t": {
+            "owner_group": "core",
+            "header": "driver/include/internal/litenpu_exec_core_private.h",
+            "fields": ("handle", "owner_dev"),
+            "readonly_fields": (),
+        },
+        "litenpu_exec_context_block_t": {
+            "owner_group": "core",
+            "header": "driver/include/internal/litenpu_exec_core_private.h",
+            "fields": ("handle", "owner_dev"),
+            "readonly_fields": (),
+        },
+        "litenpu_exec_io_state_t": {
+            "struct_tag": "litenpu_exec_io_state",
+            "owner_group": "exec_io",
+            "header": "driver/include/internal/litenpu_exec_io_internal.h",
+            "fields": (
+                "dyn_run_ins", "dyn_run_outs", "dyn_io_cap", "reserved0",
+                "reusable_staging", "reusable_staging_bytes", "async_tracking",
+                "async_tracking_cap", "reserved1", "ctx_io",
+            ),
+            "readonly_fields": (),
+        },
+        "sess_io_res_t": {
+            "struct_tag": "sess_io_res",
+            "owner_group": "exec_io",
+            "header": "driver/include/internal/litenpu_exec_io_internal.h",
+            "fields": (
+                "view", "cache_entry", "staging_host", "staging_bytes",
+                "staging_owned", "staging_reuse", "ext_bo", "ext_bo_owned",
+                "subview_bo", "is_contiguous", "needs_quant", "layout_xform",
+                "elem_count", "elem_bytes", "view_span_bytes",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_exec_io_slot_tracking_t": {
+            "owner_group": "exec_io",
+            "header": "driver/include/internal/litenpu_exec_io_internal.h",
+            "fields": (
+                "ins", "outs", "num_in", "num_out", "static_ins",
+                "static_outs",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_exec_io_ctx_state_t": {
+            "owner_group": "exec_io",
+            "header": "driver/include/internal/litenpu_exec_io_internal.h",
+            "fields": (
+                "in_views", "out_views", "in_bound", "out_bound",
+                "in_bound_count", "out_bound_count", "static_in_views",
+                "static_out_views", "static_in_bound", "static_out_bound",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_exec_shape_cache_state_t": {
+            "struct_tag": "litenpu_exec_shape_cache_state",
+            "owner_group": "exec_shape_cache",
+            "header": "driver/include/internal/litenpu_exec_shape_cache_internal.h",
+            "fields": ("entries", "cache_use_seq"),
+            "readonly_fields": (),
+        },
+        "sess_shape_cache_entry_t": {
+            "struct_tag": "sess_shape_cache_entry",
+            "owner_group": "exec_shape_cache",
+            "header": "driver/include/internal/litenpu_exec_shape_cache_internal.h",
+            "fields": (
+                "valid", "is_output", "io_idx", "dtype", "layout",
+                "layout_xform", "info_dtype", "info_layout", "prepack_kind",
+                "ndim", "shape", "byte_strides", "is_contiguous",
+                "needs_quant", "prepack_storage", "elem_count", "elem_bytes",
+                "model_bytes", "view_span_bytes", "staging_host",
+                "staging_bytes", "staging_is_static", "ext_bo",
+                "ext_bo_phys", "ext_bo_host", "pin_count", "last_used_seq",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_exec_async_state_t": {
+            "struct_tag": "litenpu_exec_async_state",
+            "owner_group": "exec_async",
+            "header": "driver/include/internal/litenpu_exec_async_internal.h",
+            "fields": (
+                "async_slots", "async_slot_cap", "async_slots_heap",
+                "next_async_id", "async_rr_cursor", "batch_runtime",
+                "async_heap_block", "ctx_batch_items", "ctx_batch_items_cap",
+                "static_async_slots",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_exec_async_slot_t": {
+            "struct_tag": "litenpu_exec_async_slot",
+            "owner_group": "exec_async",
+            "header": "driver/include/internal/litenpu_exec_async_internal.h",
+            "fields": (
+                "in_use", "waiting", "is_sync_fallback", "failed_cleanup",
+                "poll_completed", "has_arena_slot", "arena_slot_idx",
+                "handle_id", "runner_req", "saved_rc", "saved_stats",
+                "num_in", "num_out",
+            ),
+            "readonly_fields": (),
+        },
+        "sess_batch_runtime_t": {
+            "owner_group": "exec_async",
+            "header": "driver/include/internal/litenpu_exec_async_internal.h",
+            "fields": (
+                "stage_active", "active_slot", "stage_caps_ready", "reserved",
+                "in_used", "out_used", "in_arena_cap", "out_arena_cap",
+                "in_slot_stride", "out_slot_stride", "stage_block_bytes",
+                "stage_block", "in_base", "out_base",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_exec_error_state_t": {
+            "struct_tag": "litenpu_exec_error_state",
+            "owner_group": "exec_error",
+            "header": "driver/include/internal/litenpu_exec_error_internal.h",
+            "fields": ("last_error", "ctx_last_error", "err_spin"),
+            "readonly_fields": (),
+        },
+        "litenpu_model": {
+            "struct_tag": "litenpu_model",
+            "owner_group": "model_api",
+            "header": "driver/include/internal/litenpu_model_internal.h",
+            "fields": (
+                "dev", "cfg", "pkg_blob", "pkg_bytes", "rt", "num_inputs",
+                "num_outputs", "child_spin", "active_children",
+                "destroy_pending", "owns_heap_struct", "static_slot",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_delegate": {
+            "struct_tag": "litenpu_delegate",
+            "owner_group": "model_api",
+            "header": "driver/include/internal/litenpu_model_internal.h",
+            "fields": (
+                "dev", "model", "sess", "owns_heap_struct", "static_slot",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_runner_t": {
+            "struct_tag": "litenpu_runner",
+            "owner_group": "runner",
+            "header": "driver/common/litenpu_runner.c",
+            "fields": (
+                "dev", "cfg", "caps", "effective_core", "num_cores",
+                "rt_owned", "rt_model", "owns_rt_model", "rt_ready",
+                "ws_owned", "ws_owned_sync", "ws", "ws_dyn", "ws_dynamic",
+                "ws_ready", "bindings", "plan_info", "desc_buf", "desc_cap",
+                "desc_is_caller", "desc_is_static", "desc_is_model_shared",
+                "heap_descs", "baked_len", "stream_desc_buf",
+                "stream_desc_cap", "stream_is_static", "heap_stream_descs",
+                "stream_len", "stream_slice_stride", "stream_slice_count",
+                "inputs", "outputs", "io_cache_ins", "io_cache_outs",
+                "num_inputs", "num_outputs", "num_layers", "num_steps",
+                "source_op_count", "hw_layers", "cpu_fallback_layers",
+                "required_features", "total_arena_bytes", "total_onchip_bytes",
+                "workspace_bytes", "model_resident_bytes",
+                "onchip_required_bytes", "pkg_blob",
+                "active_ins", "active_outs", "static_active_ins",
+                "static_active_outs", "heap_active_ins", "heap_active_outs",
+                "active_num_in", "active_num_out", "active_in_pinned",
+                "active_out_pinned", "async_active", "async_submitted",
+                "active_sync_output_bo", "active_direct_in_bo",
+                "active_direct_out_bo", "io_stats", "active_graph",
+                "kg_cache", "active_fence", "active_core_id", "active_t0_us",
+                "async_completed_valid", "async_completed_fence",
+                "async_completed_stats", "async_completed_rc",
+                "static_slot", "pool_desc_slot", "pool_stream_slot",
+                "pool_scratch_slot", "owns_heap_runner", "async_slot_cap",
+                "async_arena_slots", "batch_requested_slices",
+                "async_state_ready", "has_width64_reloc",
+                "batch_state_bytes_cached", "batch_supported_cached",
+                "batch_support_ready", "baked_sig_cached",
+                "baked_sig_mutation", "baked_sig_bo_epoch",
+                "bindings_cache_mutation", "bindings_cache_version",
+                "bindings_cache_bo_epoch", "bindings_cache_valid",
+                "baked_sig_valid", "cache_fast", "batch_state_fast",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_rt_sync_state_t": {
+            "struct_tag": "litenpu_rt_sync_state",
+            "owner_group": "runtime",
+            "header": "driver/include/internal/litenpu_runtime.h",
+            "fields": (
+                "bind_epoch_seen", "bind_version", "mutation_generation",
+                "bind_slot_count", "bind_valid", "bind_epoch_valid",
+                "slot_bo", "slot_generation", "cache_bind_version",
+                "range_used", "cache", "ranges",
+            ),
+            "readonly_fields": (
+                "bind_epoch_seen", "bind_version", "mutation_generation",
+                "bind_slot_count", "bind_valid", "bind_epoch_valid",
+                "cache_bind_version", "range_used",
+            ),
+        },
+        "litenpu_rt_model_t": {
+            "struct_tag": "litenpu_rt_model",
+            "owner_group": "runtime",
+            "header": "driver/include/internal/litenpu_runtime.h",
+            "fields": (
+                "dev", "loaded", "constants_meta", "pkg_blob", "owned_blob",
+                "pkg_bytes", "caps", "core_id", "preferred_core",
+                "load_diag", "num_inputs", "num_outputs", "inputs", "outputs",
+                "static_inputs", "static_outputs", "io_heap_allocated",
+                "slot_count", "onchip_required_bytes",
+                "model_bo_required_bytes", "load_available_bytes",
+                "slots_static", "slots_dyn", "slots_heap_allocated",
+                "plan_cache_pool_slot", "plan_cache_heap_allocated",
+                "shared_templates", "shared_templates_bytes",
+                "shared_templates_pool_slot", "shared_templates_state",
+                "initialized",
+            ),
+            "readonly_fields": (
+                "loaded", "constants_meta", "pkg_blob", "pkg_bytes", "caps",
+                "core_id", "preferred_core", "load_diag",
+                "num_inputs", "num_outputs",
+                "slot_count", "onchip_required_bytes",
+                "model_bo_required_bytes", "load_available_bytes",
+                "plan_cache_pool_slot", "shared_templates",
+                "shared_templates_bytes", "shared_templates_pool_slot",
+                "shared_templates_state", "initialized",
+            ),
+        },
+        "litenpu_rt_workspace_t": {
+            "struct_tag": "litenpu_rt_workspace",
+            "owner_group": "runtime",
+            "header": "driver/include/internal/litenpu_runtime.h",
+            "fields": (
+                "dev", "model", "preferred_core", "core_id", "caps",
+                "slot_count", "bo_epoch_seen", "required_bytes",
+                "available_bytes", "onchip_required_bytes",
+                "onchip_available_bytes", "device_required_bytes",
+                "onchip_reserved_bytes", "onchip_remaining_bytes",
+                "onchip_fallback_bytes", "onchip_fallback_slot_bytes",
+                "onchip_fallback_mask", "onchip_ddr_fallback",
+                "onchip_extra_skipped", "allow_onchip_ddr_fallback",
+                "onchip_extra_bo", "onchip_extra_generation", "scratch",
+                "scratch_bytes", "scratch_required_bytes",
+                "scratch_heap_allocated", "bo_epoch_valid",
+                "lifecycle_state", "lifecycle_reserved", "onchip_owner_id",
+                "diag", "slots_static", "slots_dyn", "slots_heap_allocated",
+                "initialized", "onchip_owner_epoch", "sync_state",
+            ),
+            "readonly_fields": (
+                "lifecycle_state", "onchip_fallback_bytes",
+                "onchip_fallback_slot_bytes", "onchip_fallback_mask",
+                "onchip_ddr_fallback", "onchip_extra_skipped",
+                "onchip_required_bytes", "onchip_available_bytes",
+                "onchip_reserved_bytes", "onchip_remaining_bytes",
+                "onchip_owner_id", "onchip_owner_epoch", "scratch",
+                "scratch_bytes", "scratch_required_bytes", "sync_state",
+                "diag", "initialized", "slot_count", "required_bytes",
+                "available_bytes", "device_required_bytes",
+            ),
+        },
+        "litenpu_sched_job_slot_t": {
+            "struct_tag": "litenpu_sched_job_slot",
+            "owner_group": "scheduler",
+            "header": "driver/include/internal/litenpu_scheduler.h",
+            "fields": (
+                "job_id", "submit_time_us", "core_id", "target_seq",
+                "start_wptr", "end_wptr", "reset_epoch", "status_rc",
+                "priority", "in_use", "reserved",
+            ),
+            "readonly_fields": (),
+        },
+    },
+    "pointer_edges": {
+        "litenpu_exec_core_t": {
+            "runner": "litenpu_runner_t",
+            "model": "litenpu_model",
+            "io": "litenpu_exec_io_state_t",
+            "shape_cache": "litenpu_exec_shape_cache_state_t",
+            "async": "litenpu_exec_async_state_t",
+            "error": "litenpu_exec_error_state_t",
+        },
+        "litenpu_exec_io_state_t": {
+            "ctx_io": "litenpu_exec_io_ctx_state_t",
+            "async_tracking": "litenpu_exec_io_slot_tracking_t",
+        },
+        "litenpu_exec_io_slot_tracking_t": {
+            "ins": "sess_io_res_t",
+            "outs": "sess_io_res_t",
+            "static_ins": "sess_io_res_t",
+            "static_outs": "sess_io_res_t",
+        },
+        "sess_io_res_t": {"cache_entry": "sess_shape_cache_entry_t"},
+        "litenpu_exec_shape_cache_state_t": {
+            "entries": "sess_shape_cache_entry_t",
+        },
+        "litenpu_exec_async_state_t": {
+            "async_slots": "litenpu_exec_async_slot_t",
+            "static_async_slots": "litenpu_exec_async_slot_t",
+            "batch_runtime": "sess_batch_runtime_t",
+        },
+        "litenpu_model": {"rt": "litenpu_rt_model_t"},
+        "litenpu_delegate": {
+            "model": "litenpu_model",
+            "sess": "litenpu_session_t",
+        },
+        "litenpu_runner_t": {
+            "ws": "litenpu_rt_workspace_t",
+            "ws_dyn": "litenpu_rt_workspace_t",
+            "ws_owned": "litenpu_rt_workspace_t",
+            "rt_model": "litenpu_rt_model_t",
+            "rt_owned": "litenpu_rt_model_t",
+        },
+        "litenpu_rt_workspace_t": {
+            "model": "litenpu_rt_model_t",
+            "sync_state": "litenpu_rt_sync_state_t",
+        },
+    },
+    "include_group_rules": {
+        "entry": {
+            "activation": "P5.S2",
+            "forbidden_basenames": frozenset({
+                "litenpu_exec_core_internal.h",
+                "litenpu_exec_core_private.h",
+                *CORE_SUBMODULE_INTERNAL_HEADERS,
+                "litenpu_model_internal.h",
+                "litenpu_session_internal.h",
+                "litenpu_runtime.h",
+                "litenpu_executor.h",
+                "litenpu_scheduler.h",
+                "litenpu_scheduler_internal.h",
+                "litenpu_backend.h",
+                "litenpu_linux.h",
+                "litenpu_baremetal.h",
+                "litenpu_driver.h",
+                "litenpu_plan_validator_internal.h",
+            }),
+            "forbidden_prefixes": ("litenpu_runner", "litenpu_plan_validator_"),
+        },
+        "model_api": {
+            "activation": "P5.S2",
+            "forbidden_basenames": frozenset({
+                "litenpu_exec_core_internal.h",
+                "litenpu_exec_core_private.h",
+                *CORE_SUBMODULE_INTERNAL_HEADERS,
+                "litenpu_session_internal.h",
+                "litenpu_plan_validator_internal.h",
+            }),
+            "forbidden_prefixes": ("litenpu_runner_internal", "litenpu_plan_validator_"),
+        },
+        "core": {
+            "activation": "P5.S2",
+            "forbidden_basenames": frozenset({
+                "litenpu_model_internal.h",
+                "litenpu_session_internal.h",
+                "litenpu_session.h",
+                "litenpu_context.h",
+                "litenpu_plan_validator_internal.h",
+                "litenpu_backend.h",
+                "litenpu_linux.h",
+                "litenpu_baremetal.h",
+                "litenpu_linux_bdf.h",
+            }),
+            "forbidden_prefixes": ("litenpu_plan_validator_",),
+        },
+        "core_submodule": {
+            "activation": "P5.S2",
+            "forbidden_basenames": frozenset({
+                "litenpu_exec_core_private.h",
+                "litenpu_model_internal.h",
+                "litenpu_session_internal.h",
+                "litenpu_session.h",
+                "litenpu_context.h",
+                "litenpu_plan_validator_internal.h",
+                "litenpu_backend.h",
+                "litenpu_linux.h",
+                "litenpu_baremetal.h",
+                "litenpu_linux_bdf.h",
+            }),
+            "forbidden_prefixes": ("litenpu_plan_validator_",),
+        },
+        "runner": {
+            "activation": "P6.S1",
+            "forbidden_basenames": frozenset({
+                "litenpu_exec_core_internal.h",
+                "litenpu_exec_core_private.h",
+                *CORE_SUBMODULE_INTERNAL_HEADERS,
+                "litenpu_model_internal.h",
+                "litenpu_session_internal.h",
+                "litenpu_session.h",
+                "litenpu_context.h",
+                "litenpu_plan_validator_internal.h",
+            }),
+            "forbidden_prefixes": ("litenpu_plan_validator_",),
+        },
+        "backend": {
+            "activation": "P7.S3",
+            "forbidden_basenames": frozenset({
+                "litenpu_session_internal.h",
+                "litenpu_session.h",
+                "litenpu_context.h",
+                "litenpu_runner.h",
+                "litenpu_runner_internal.h",
+                "litenpu_plan_validator_internal.h",
+                "litenpu_exec_core_internal.h",
+                "litenpu_exec_core_private.h",
+                "litenpu_model_internal.h",
+            }),
+            "forbidden_prefixes": (
+                "litenpu_runner_",
+                "litenpu_plan_validator_",
+            ),
+        },
+        "kernel_core": {
+            "activation": "P7.S2",
+            "forbidden_basenames": frozenset({
+                "litenpu_internal.h",
+                "litenpu_session.h",
+                "litenpu_session_internal.h",
+                "litenpu_context.h",
+                "litenpu_runner.h",
+                "litenpu_runner_internal.h",
+                "litenpu_exec_core.h",
+                "litenpu_exec_core_internal.h",
+                "litenpu_exec_core_private.h",
+                "litenpu_model_internal.h",
+                "litenpu_backend.h",
+                "litenpu_linux.h",
+                "litenpu_baremetal.h",
+            }),
+            "forbidden_prefixes": ("litenpu_exec_", "litenpu_runner_", "litenpu_plan_validator_"),
+        },
+        "kernel_bus": {
+            "activation": "P7.S2",
+            "forbidden_basenames": frozenset({
+                "litenpu_session.h",
+                "litenpu_session_internal.h",
+                "litenpu_context.h",
+                "litenpu_runner.h",
+                "litenpu_runner_internal.h",
+                "litenpu_exec_core.h",
+                "litenpu_exec_core_internal.h",
+                "litenpu_exec_core_private.h",
+                "litenpu_model_internal.h",
+                "litenpu_backend.h",
+                "litenpu_linux.h",
+                "litenpu_baremetal.h",
+            }),
+            "forbidden_prefixes": ("litenpu_exec_", "litenpu_runner_", "litenpu_plan_validator_"),
+        },
+        "validator_main": {
+            "activation": "P8.S4",
+            "forbidden_basenames": frozenset({
+                "litenpu_layout.h",
+                "litenpu_layout_view.h",
+                "litenpu_emitter_internal.h",
+                "litenpu_session.h",
+                "litenpu_session_internal.h",
+                "litenpu_context.h",
+                "litenpu_runner.h",
+                "litenpu_runner_internal.h",
+                "litenpu_exec_core.h",
+                "litenpu_exec_core_internal.h",
+                "litenpu_model_internal.h",
+                "litenpu_backend.h",
+            }),
+            "forbidden_prefixes": ("litenpu_plan_validator_",),
+        },
+    },
+    "call_chain_representative_entries": (
+        "litenpu_context_run",
+        "litenpu_context_run_async",
+        "litenpu_context_poll",
+        "litenpu_context_wait",
+        "litenpu_context_cancel",
+        "litenpu_context_run_batch",
+        "litenpu_session_run",
+        "litenpu_session_run_async",
+        "litenpu_session_poll",
+        "litenpu_session_wait",
+        "litenpu_session_cancel_async",
+        "litenpu_session_run_batch",
+    ),
+    "call_chain_tier_files": {
+        0: frozenset({
+            "driver/common/litenpu_context.c",
+            "driver/common/litenpu_session.c",
+        }),
+        1: frozenset(CORE_OWNER_FILES),
+    },
+}
 
 # Phase 3A Layout/Plan Boundary Rules --------------------------------------------------------------
 
@@ -2359,6 +3269,7 @@ def scan_kernel_core_source(rel_path: str, text: str) -> list[Violation]:
         )
         bad_header = (
             base in KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES
+            or base.startswith(KERNEL_CORE_FORBIDDEN_COMMON_PREFIXES)
             or base in BACKEND_HEADER_BASENAMES
             or base in ADAPTER_HEADER_BASENAMES
             or bool(re.match(r"^backend_[A-Za-z0-9_]+\.(?:c|h)$", base))
@@ -2401,6 +3312,7 @@ def scan_kernel_bus_source(rel_path: str, text: str) -> list[Violation]:
         bad_header = (
             base in KERNEL_BUS_FORBIDDEN_HEADERS
             or base in KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES
+            or base.startswith(KERNEL_BUS_FORBIDDEN_COMMON_PREFIXES)
         )
         if bad_path or bad_header:
             findings.append(Violation(
@@ -2636,6 +3548,21 @@ def _strip_c_comments_and_strings(text: str) -> str:
             i += 1
             continue
         if state == "line_comment":
+            if ch == "\\" and nxt in ("\n", "\r"):
+                # C translation phase 2 splices backslash-newline before comments are
+                # recognized, so a line comment continues on the next physical line.
+                out.append(" ")
+                if nxt == "\n":
+                    out.append("\n")
+                    i += 2
+                else:
+                    out.append("\r")
+                    if i + 2 < n and text[i + 2] == "\n":
+                        out.append("\n")
+                        i += 3
+                    else:
+                        i += 2
+                continue
             out.append(" ")
             i += 1
             continue
@@ -3729,18 +4656,19 @@ def _c_function_spans(
     stripped: str,
 ) -> list[tuple[str, int, int, int, int, int]]:
     """Return top-level C function `(name, start, end, line, body_start, body_end)` spans."""
+    text = _blank_c_preprocessor_lines(stripped)
     spans: list[tuple[str, int, int, int, int, int]] = []
-    for match in _C_FN_DEF_HEAD_RE.finditer(stripped):
+    for match in _C_FN_DEF_HEAD_RE.finditer(text):
         name = match.group(1)
         if name in _C_FN_KEYWORDS:
             continue
-        if _c_brace_depth_at(stripped, match.start()) != 0:
+        if _c_brace_depth_at(text, match.start()) != 0:
             continue
         open_idx = match.end() - 1
         depth = 0
         close_idx: int | None = None
-        for idx in range(open_idx, len(stripped)):
-            ch = stripped[idx]
+        for idx in range(open_idx, len(text)):
+            ch = text[idx]
             if ch == "{":
                 depth += 1
             elif ch == "}":
@@ -3750,7 +4678,7 @@ def _c_function_spans(
                     break
         if close_idx is None:
             continue
-        line = stripped[:match.start()].count("\n") + 1
+        line = text[:match.start()].count("\n") + 1
         spans.append((name, match.start(), close_idx + 1, line, open_idx + 1, close_idx))
     return spans
 
@@ -3834,15 +4762,32 @@ def _scan_c_hwd_constant_violations(
 
 
 def _blank_c_preprocessor_lines(stripped: str) -> str:
+    """Blank preprocessor directives, including backslash-newline continuations.
+
+    Preserves every newline and character offset so line numbers and token offsets
+    remain aligned with the original source. A directive continues across physical
+    lines while the line (excluding its line terminator) ends with a backslash.
+    """
+    lines = stripped.splitlines(keepends=True)
     out: list[str] = []
-    for line in stripped.splitlines(keepends=True):
-        if line.lstrip().startswith("#"):
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        if not line.lstrip().startswith("#"):
+            out.append(line)
+            idx += 1
+            continue
+        while True:
             out.append("".join(
                 "\n" if ch == "\n" else ("\r" if ch == "\r" else " ")
                 for ch in line
             ))
-        else:
-            out.append(line)
+            body = line.rstrip("\r\n")
+            continued = body.endswith("\\") or body.rstrip(" \t").endswith("\\")
+            idx += 1
+            if not continued or idx >= len(lines):
+                break
+            line = lines[idx]
     return "".join(out)
 
 
@@ -4562,6 +5507,3567 @@ def scan_cpu_fallback_freeze(rel_path: str, text: str) -> list[Violation]:
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
+
+# Ownership Scanners (P5.S2+) ------------------------------------------------------------------------
+
+OWNERSHIP_SCAN_ROOT_PREFIXES = ("driver/common/", "driver/backends/", "driver/kernel/core/")
+
+# Rule aliases; registered in RULE_NAMES/OWNERSHIP_RULES in their own activation stages
+# (session shell at P5.S3; single error/diag owner at P5.S4).
+_SESSION_SHELL_RULE_NAME = RULE_SESSION_SHELL_OWNERSHIP
+_SINGLE_ERROR_DIAG_RULE_NAME = RULE_SINGLE_ERROR_DIAG_OWNER
+
+_OWNERSHIP_FILE_GROUP_CACHE: dict[tuple[int, str], str | None] = {}
+
+
+def _ownership_owner_group_from_manifest(
+    data: dict[str, Any], rel_path: str
+) -> str | None:
+    path = Path(rel_path).as_posix()
+    for group, files in data.get("owner_groups", {}).items():
+        if path in files:
+            return group
+    name = Path(path).name
+    if path.startswith("driver/common/"):
+        if name.startswith("litenpu_runner") and name.endswith(".c"):
+            return "runner"
+        if name.startswith("litenpu_plan_validator") and name.endswith(".c"):
+            if name == "litenpu_plan_validator.c":
+                return "validator_main"
+            for suffix, group in (
+                ("_plan.c", "validator_plan"),
+                ("_reloc.c", "validator_reloc"),
+                ("_payload.c", "validator_payload"),
+                ("_hardening.c", "validator_hardening"),
+            ):
+                if name.endswith(suffix):
+                    return group
+            return "validator_main"
+    if path.startswith("driver/kernel/core/"):
+        return "kernel_core"
+    if path.startswith("driver/kernel/bus/"):
+        return "kernel_bus"
+    if path.startswith("driver/backends/"):
+        return "backend"
+    return None
+
+
+def ownership_owner_group(rel_path: str) -> str | None:
+    """Return the manifest owner group for a production C path (prefix-aware for splits)."""
+    return _ownership_owner_group_from_manifest(OWNERSHIP_MANIFEST, rel_path)
+
+
+def is_ownership_field_scan_target(rel_path: str) -> bool:
+    """Return True for production C/H sources scanned for private field accesses."""
+    path = Path(rel_path).as_posix()
+    if path.startswith("driver/include/internal/") or path.startswith("driver/kernel/include/"):
+        return False
+    if not path.startswith(OWNERSHIP_SCAN_ROOT_PREFIXES):
+        return False
+    return Path(path).suffix in (".c", ".h")
+
+
+def ownership_stage_rank(stage: str) -> int:
+    try:
+        return OWNERSHIP_STAGE_ORDER.index(stage)
+    except ValueError:
+        return -1
+
+
+def ownership_stage_active(stage: str | None, activation: str) -> bool:
+    """Return True when `stage` has reached the requested activation stage.
+
+    `stage=None` means "all manifest rules" for low-level scanners; the repo-wide
+    `check_layers.py` pass explicitly uses stage `"P5.S2"` and
+    `ownership_metrics.py` passes the requested activation stage.
+    """
+    if stage is None:
+        return True
+    stage_rank = ownership_stage_rank(stage)
+    activation_rank = ownership_stage_rank(activation)
+    if stage_rank < 0 or activation_rank < 0:
+        return False
+    return stage_rank >= activation_rank
+
+
+def _ownership_normalize_type_key(name: str) -> str:
+    text = name.strip()
+    text = re.sub(r"^(?:const|volatile|restrict)\b\s*", "", text)
+    text = re.sub(r"^(?:struct|union)\s+", "", text)
+    return text.strip()
+
+
+def ownership_struct_index(manifest: dict[str, Any] | None = None) -> dict[str, str]:
+    """Map typedef/struct-tag spellings to canonical private_struct manifest keys."""
+    data = manifest or OWNERSHIP_MANIFEST
+    index: dict[str, str] = {}
+    for key, spec in data.get("private_structs", {}).items():
+        forms = {key}
+        tag = spec.get("struct_tag")
+        if tag:
+            forms.add(tag)
+            forms.add("struct " + tag)
+        for alias in spec.get("aliases", ()):
+            forms.add(alias)
+            forms.add("struct " + alias)
+        if key.endswith("_t"):
+            forms.add(key[:-2])
+            forms.add("struct " + key[:-2])
+        else:
+            forms.add(key + "_t")
+        for form in forms:
+            index[_ownership_normalize_type_key(form)] = key
+    return index
+
+
+def _resolve_ownership_type_tokens(
+    tokens: list[tuple[str, str, int, int]],
+    start: int,
+    type_index: dict[str, str],
+) -> tuple[str, int] | None:
+    """Resolve a manifest private struct type starting at `tokens[start]`.
+
+    Returns `(canonical_key, next_index)` or None. Handles qualifiers and
+    `struct <tag>` / typedef forms; unknown types intentionally return None.
+    """
+    i = start
+    n = len(tokens)
+    while i < n and tokens[i][1] in ("const", "volatile", "restrict", "static", "extern",
+                                     "register", "auto", "inline"):
+        i += 1
+    if i >= n:
+        return None
+    if tokens[i][1] in ("struct", "union"):
+        if i + 1 >= n or tokens[i + 1][0] != "ident":
+            return None
+        tag = tokens[i + 1][1]
+        key = type_index.get(tag)
+        if key is None:
+            return None
+        return key, i + 2
+    if tokens[i][0] != "ident":
+        return None
+    key = type_index.get(tokens[i][1])
+    if key is None:
+        return None
+    return key, i + 1
+
+
+def _parse_c_depth1_struct_fields(body: str) -> list[str]:
+    """Extract depth-1 field names from a C struct body (without outer braces)."""
+    parts: list[str] = []
+    cur: list[str] = []
+    paren = bracket = brace = 0
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch == "/" and i + 1 < len(body) and body[i + 1] == "/":
+            j = body.find("\n", i)
+            if j < 0:
+                j = len(body)
+            i = j
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        if ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    if "".join(cur).strip():
+        parts.append("".join(cur))
+    fields: list[str] = []
+    for part in parts:
+        text = part.strip()
+        if not text or text.startswith("#"):
+            continue
+        # Drop preprocessor lines / attributes while preserving declarator names.
+        text = re.sub(r"__attribute__\s*\(\(.*?\)\)", " ", text, flags=re.DOTALL)
+        # Remove nested struct/union bodies (their inner names are not depth-1 fields).
+        text = re.sub(r"\{[^{}]*\}", " ", text, flags=re.DOTALL)
+        chunks: list[str] = []
+        cur_chunk: list[str] = []
+        d = 0
+        for ch in text:
+            if ch in "([":
+                d += 1
+            elif ch in ")]":
+                d = max(0, d - 1)
+            if ch == "," and d == 0:
+                chunks.append("".join(cur_chunk))
+                cur_chunk = []
+            else:
+                cur_chunk.append(ch)
+        chunks.append("".join(cur_chunk))
+        for chunk in chunks:
+            c = chunk.strip()
+            if not c:
+                continue
+            # Function pointer member: `ret (*name)(args)`.
+            fp = re.search(r"\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)", c)
+            if fp:
+                fields.append(fp.group(1))
+                continue
+            c = re.sub(r":\s*[^;]+$", "", c).strip()  # bitfield width
+            c = re.sub(r"=\s*[^;]+$", "", c).strip()  # initializer (rare)
+            m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\]\s*)*$", c)
+            if m:
+                fields.append(m.group(1))
+    return fields
+
+
+def parse_c_struct_definitions(text: str) -> list[dict[str, Any]]:
+    """Parse C `struct [tag] { ... }` definitions and anonymous typedef structs."""
+    stripped = _strip_c_comments_and_strings(text)
+    defs: list[dict[str, Any]] = []
+    for m in re.finditer(r"\b(?P<typedef>typedef\s+)?struct\s*(?P<tag>[A-Za-z_][A-Za-z0-9_]*)?\s*\{", stripped):
+        brace = stripped.find("{", m.start())
+        depth = 0
+        end = None
+        for idx in range(brace, len(stripped)):
+            ch = stripped[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = idx
+                    break
+        if end is None:
+            continue
+        body = stripped[brace + 1:end]
+        fields = _parse_c_depth1_struct_fields(body)
+        rest = stripped[end + 1:end + 160]
+        typedef_name = None
+        tm = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*;", rest)
+        if m.group("typedef") and tm:
+            typedef_name = tm.group(1)
+        line = stripped[:m.start()].count("\n") + 1
+        defs.append({
+            "tag": m.group("tag") or "",
+            "typedef": typedef_name or "",
+            "fields": tuple(fields),
+            "line": line,
+        })
+    return defs
+
+
+def _find_struct_definition_in_text(
+    text: str, key: str, spec: dict[str, Any]
+) -> dict[str, Any] | None:
+    defs = parse_c_struct_definitions(text)
+    tag = spec.get("struct_tag") or _ownership_normalize_type_key(key)
+    for d in defs:
+        if d["tag"] == tag or (not d["tag"] and d["typedef"] == key):
+            return d
+    for d in defs:
+        if d["typedef"] == key or d["typedef"] == tag:
+            return d
+    return None
+
+
+def _session_shell_manifest_failures(data: dict[str, Any]) -> list[str]:
+    """Validate the session-shell manifest section against the fixed P5.S3 contract."""
+    failures: list[str] = []
+    shell = data.get("session_shell")
+    if not isinstance(shell, dict):
+        return ["session_shell: manifest section missing"]
+    if shell.get("activation") != "P5.S3":
+        failures.append(
+            "session_shell: activation must be 'P5.S3' "
+            f"(got {shell.get('activation')!r})"
+        )
+    if shell.get("owner_group") != "entry":
+        failures.append(
+            "session_shell: owner_group must be 'entry' "
+            f"(got {shell.get('owner_group')!r})"
+        )
+    if set(shell.get("allowed_files", ())) != set(SESSION_SHELL_ALLOWED_FILES):
+        failures.append(
+            "session_shell: allowed_files must be exactly "
+            f"{sorted(SESSION_SHELL_ALLOWED_FILES)} "
+            f"(got {sorted(shell.get('allowed_files', ()))})"
+        )
+    if set(shell.get("sources", ())) != set(SESSION_SHELL_SOURCES):
+        failures.append(
+            "session_shell: sources must be exactly "
+            f"{sorted(SESSION_SHELL_SOURCES)} "
+            f"(got {sorted(shell.get('sources', ()))})"
+        )
+    whitelist = list(shell.get("field_whitelist", ()))
+    if (
+        len(whitelist) != len(set(whitelist))
+        or set(whitelist) != set(SESSION_SHELL_FIELD_ALLOWLIST)
+    ):
+        failures.append(
+            "session_shell: field_whitelist must be exactly "
+            f"{sorted(SESSION_SHELL_FIELD_ALLOWLIST)} (got {sorted(whitelist)})"
+        )
+    if shell.get("max_session_lines") != SESSION_SHELL_MAX_SESSION_LINES:
+        failures.append(
+            "session_shell: max_session_lines must be "
+            f"{SESSION_SHELL_MAX_SESSION_LINES} "
+            f"(got {shell.get('max_session_lines')!r})"
+        )
+    structs = shell.get("structs")
+    if not isinstance(structs, dict):
+        failures.append("session_shell: structs manifest mapping missing")
+        return failures
+    if set(structs) != set(SESSION_SHELL_STRUCTS):
+        failures.append(
+            "session_shell: structs must be exactly "
+            f"{sorted(SESSION_SHELL_STRUCTS)} (got {sorted(structs)})"
+        )
+    for tag in sorted(SESSION_SHELL_STRUCTS):
+        expected = SESSION_SHELL_STRUCTS[tag]
+        spec = structs.get(tag)
+        if not isinstance(spec, dict):
+            failures.append(f"session_shell: manifest entry missing for struct {tag}")
+            continue
+        fields = list(spec.get("fields", ()))
+        if (
+            len(fields) != len(set(fields))
+            or set(fields) != set(SESSION_SHELL_FIELD_ALLOWLIST)
+        ):
+            failures.append(
+                f"session_shell: manifest fields for {tag} must match exactly "
+                f"{sorted(SESSION_SHELL_FIELD_ALLOWLIST)} (got {sorted(fields)})"
+            )
+        if spec.get("typedef") != expected["typedef"]:
+            failures.append(
+                f"session_shell: {tag} typedef must be {expected['typedef']!r} "
+                f"(got {spec.get('typedef')!r})"
+            )
+        if spec.get("header") != expected["header"]:
+            failures.append(
+                f"session_shell: {tag} header must be {expected['header']!r} "
+                f"(got {spec.get('header')!r})"
+            )
+        if spec.get("owner_group") != expected["owner_group"]:
+            failures.append(
+                f"session_shell: {tag} owner_group must be {expected['owner_group']!r} "
+                f"(got {spec.get('owner_group')!r})"
+            )
+    return failures
+
+
+def _single_error_diag_manifest_failures(data: dict[str, Any]) -> list[str]:
+    """Validate the single error/diag owner manifest section against the P5.S4 contract."""
+    failures: list[str] = []
+    section = data.get("single_error_diag_owner")
+    if not isinstance(section, dict):
+        return ["single_error_diag_owner: manifest section missing"]
+    expected_exact = (
+        ("activation", SINGLE_ERROR_DIAG_OWNER_ACTIVATION),
+        ("rule", RULE_SINGLE_ERROR_DIAG_OWNER),
+        ("owner_group", "exec_error"),
+        ("last_error_owner_header", SINGLE_ERROR_DIAG_OWNER_ERROR_HEADER),
+        ("last_error_owner_struct", SINGLE_ERROR_DIAG_OWNER_ERROR_STRUCT),
+        ("last_error_declaration_count", SINGLE_ERROR_DIAG_OWNER_LAST_ERROR_COUNT),
+        ("public_diag_type", SINGLE_ERROR_DIAG_OWNER_PUBLIC_DIAG_TYPE),
+        ("internal_diag_type", SINGLE_ERROR_DIAG_OWNER_INTERNAL_DIAG_TYPE),
+        ("runtime_owner_header", SINGLE_ERROR_DIAG_OWNER_RUNTIME_HEADER),
+        ("conversion_helper_file", SINGLE_ERROR_DIAG_OWNER_CONVERSION_FILE),
+        ("conversion_helper_count", SINGLE_ERROR_DIAG_OWNER_CONVERSION_HELPER_COUNT),
+    )
+    for key, expected in expected_exact:
+        if section.get(key) != expected:
+            failures.append(
+                f"single_error_diag_owner: {key} must be {expected!r} "
+                f"(got {section.get(key)!r})"
+            )
+    globs = tuple(section.get("scan_globs", ()))
+    if globs != SINGLE_ERROR_DIAG_OWNER_SCAN_GLOBS:
+        failures.append(
+            "single_error_diag_owner: scan_globs must be "
+            f"{list(SINGLE_ERROR_DIAG_OWNER_SCAN_GLOBS)!r} (got {list(globs)!r})"
+        )
+    fields = tuple(
+        tuple(item) for item in section.get("runtime_diag_fields", ())
+    )
+    if fields != SINGLE_ERROR_DIAG_OWNER_RUNTIME_DIAG_FIELDS:
+        failures.append(
+            "single_error_diag_owner: runtime_diag_fields must be "
+            f"{[list(x) for x in SINGLE_ERROR_DIAG_OWNER_RUNTIME_DIAG_FIELDS]!r} "
+            f"(got {[list(x) for x in fields]!r})"
+        )
+    if data.get("call_chain_hop_baseline") != CALL_CHAIN_HOP_BASELINE:
+        failures.append(
+            "single_error_diag_owner: call_chain_hop_baseline must be "
+            f"{CALL_CHAIN_HOP_BASELINE} (got {data.get('call_chain_hop_baseline')!r})"
+        )
+    return failures
+
+
+def _session_shell_struct_completeness_failures(
+    root: Path, data: dict[str, Any]
+) -> list[str]:
+    """Check the shell handle struct definitions match the manifest field whitelist exactly."""
+    failures: list[str] = []
+    shell = data.get("session_shell")
+    if not isinstance(shell, dict):
+        return failures
+    structs = shell.get("structs", {})
+    if not isinstance(structs, dict):
+        return failures
+    for tag in sorted(structs):
+        spec = structs[tag]
+        if not isinstance(spec, dict):
+            continue
+        fields = list(spec.get("fields", ()))
+        field_set = set(fields)
+        if len(fields) != len(field_set):
+            failures.append(f"session_shell struct {tag}: duplicate manifest field entries")
+        if field_set != set(SESSION_SHELL_FIELD_ALLOWLIST):
+            failures.append(
+                f"session_shell struct {tag}: manifest fields must match exactly "
+                f"{sorted(SESSION_SHELL_FIELD_ALLOWLIST)} (got {sorted(field_set)})"
+            )
+        header = spec.get("header", "")
+        path = root / header if header else None
+        definition = None
+        if path is not None and path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                text = ""
+            typedef = spec.get("typedef")
+            for candidate in parse_c_struct_definitions(text):
+                if candidate["tag"] == tag or (
+                    not candidate["tag"] and candidate["typedef"] == typedef
+                ):
+                    definition = candidate
+                    break
+                if candidate["typedef"] == typedef:
+                    definition = candidate
+                    break
+        if definition is None:
+            failures.append(
+                f"session_shell struct {tag}: definition not found in declared header "
+                f"{header!r}"
+            )
+            continue
+        actual = list(definition["fields"])
+        actual_set = set(actual)
+        extra = sorted(actual_set - field_set)
+        missing = sorted(field_set - actual_set)
+        if extra:
+            failures.append(
+                f"session_shell struct {tag}: added/extra field(s) not in manifest: {extra}"
+            )
+        if missing:
+            failures.append(
+                f"session_shell struct {tag}: manifest field(s) absent from definition: {missing}"
+            )
+    return failures
+
+
+def ownership_manifest_completeness_failures(
+    repo_root: Path = REPO_ROOT,
+    manifest: dict[str, Any] | None = None,
+) -> list[str]:
+    """Check every registered private struct's depth-1 fields are explicitly listed.
+
+    Fails closed for missing headers/struct definitions, unregistered fields, or
+    readonly fields not present in the declared field list. Also validates the
+    session-shell handle structs (`litenpu_session`/`litenpu_context`) against the
+    exact field whitelist manifest. Deterministic order.
+    """
+    data = manifest or OWNERSHIP_MANIFEST
+    root = Path(repo_root)
+    failures: list[str] = []
+    for key in sorted(data.get("private_structs", {})):
+        spec = data["private_structs"][key]
+        fields = list(spec.get("fields", ()))
+        readonly = list(spec.get("readonly_fields", ()))
+        field_set = set(fields)
+        if len(fields) != len(field_set):
+            failures.append(f"{key}: duplicate field entries in manifest")
+        readonly_set = set(readonly)
+        if not readonly_set.issubset(field_set):
+            failures.append(
+                f"{key}: readonly_fields not in fields: {sorted(readonly_set - field_set)}"
+            )
+        header = spec.get("header")
+        candidate_paths: list[Path] = []
+        if header:
+            candidate_paths.append(root / header)
+        fallback = spec.get("source_fallback")
+        if fallback:
+            candidate_paths.append(root / fallback)
+        definition = None
+        used_path = None
+        for path in candidate_paths:
+            if path.is_file():
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                definition = _find_struct_definition_in_text(text, key, spec)
+                if definition is not None:
+                    used_path = path
+                    break
+        if definition is None:
+            failures.append(
+                f"{key}: struct definition not found in declared header "
+                f"{header!r}"
+            )
+            continue
+        actual = list(definition["fields"])
+        actual_set = set(actual)
+        unregistered = sorted(actual_set - field_set)
+        declared_missing = sorted(field_set - actual_set)
+        if unregistered:
+            failures.append(
+                f"{key}: unregistered depth-1 field(s): {unregistered}"
+            )
+        if declared_missing:
+            failures.append(
+                f"{key}: manifest field(s) absent from definition "
+                f"({Path(used_path).as_posix() if used_path else header}): {declared_missing}"
+            )
+    failures.extend(_session_shell_struct_completeness_failures(root, data))
+    failures.extend(ownership_manifest_consistency_failures(
+        repo_root=root, manifest=data
+    ))
+    return failures
+
+
+def ownership_manifest_consistency_failures(
+    repo_root: Path = REPO_ROOT,
+    manifest: dict[str, Any] | None = None,
+) -> list[str]:
+    """Validate owner-group uniqueness, activation policy, validator map and source coverage."""
+    data = manifest or OWNERSHIP_MANIFEST
+    failures: list[str] = []
+    failures.extend(_session_shell_manifest_failures(data))
+    failures.extend(_single_error_diag_manifest_failures(data))
+    file_owner: dict[str, str] = {}
+    owner_groups = data.get("owner_groups", {})
+    for group in sorted(owner_groups):
+        for rel in sorted(owner_groups[group]):
+            if rel in file_owner:
+                failures.append(
+                    f"file {rel} appears in multiple owner groups: "
+                    f"{file_owner[rel]}, {group}"
+                )
+            else:
+                file_owner[rel] = group
+    activations = data.get("group_activation", OWNERSHIP_GROUP_ACTIVATION)
+    for group in sorted(owner_groups):
+        if group not in activations:
+            failures.append(f"owner group {group} has no activation policy")
+    expected_validator_map = {
+        "driver/common/litenpu_plan_validator.c": "validator_main",
+        "driver/common/litenpu_plan_validator_plan.c": "validator_plan",
+        "driver/common/litenpu_plan_validator_reloc.c": "validator_reloc",
+        "driver/common/litenpu_plan_validator_payload.c": "validator_payload",
+        "driver/common/litenpu_plan_validator_hardening.c": "validator_hardening",
+    }
+    for rel, expected_group in sorted(expected_validator_map.items()):
+        actual_group = _ownership_owner_group_from_manifest(data, rel)
+        if actual_group != expected_group:
+            failures.append(
+                f"validator mapping mismatch for {rel}: expected "
+                f"{expected_group}, got {actual_group}"
+            )
+        if activations.get(expected_group) != "P8.S4":
+            failures.append(
+                f"validator group {expected_group} must activate at P8.S4 "
+                f"(got {activations.get(expected_group)!r})"
+            )
+    restricted = data.get("restricted_private_headers", {})
+    for hdr in sorted(restricted):
+        spec = restricted[hdr]
+        for rel in sorted(spec.get("allowed", frozenset())):
+            if not rel.endswith(".c"):
+                failures.append(
+                    f"restricted header {hdr} allowed entry is not an owner .c file: {rel}"
+                )
+            if rel not in file_owner:
+                failures.append(
+                    f"restricted header {hdr} allowed file has no owner group: {rel}"
+                )
+    root = Path(repo_root)
+    driver_root = root / "driver"
+    if driver_root.is_dir():
+        for path in sorted(driver_root.rglob("*.c")):
+            rel = path.relative_to(root).as_posix()
+            if "/build/" in rel or "/_stage/" in rel:
+                continue
+            if _ownership_owner_group_from_manifest(data, rel) is None:
+                failures.append(f"production driver C file has no owner group: {rel}")
+    return failures
+
+
+@dataclass(frozen=True)
+class OwnershipFieldAccess:
+    path: str
+    line: int
+    symbol: str
+    struct: str
+    field: str
+    owner_group: str
+    file_group: str | None
+
+
+_C_TOKEN_RE = re.compile(
+    r"(?P<ws>\s+)"
+    r"|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<num>0[xX][0-9A-Fa-f]+[uUlL]*|[0-9]+(?:\.[0-9]+)?[A-Za-z0-9_]*)"
+    r"|(?P<op>->|\+\+|--|&&|\|\||==|!=|<=|>=|<<|>>|\+=|-=|\*=|/=|%=|&=|\|=|\^=|"
+    r"\.\.\.|[{}()\[\],;.*&=\-+<>?:/!~%^|])"
+)
+
+
+def _c_tokenize_ownership(text: str) -> list[tuple[str, str, int, int]]:
+    """Tokenize C source into `(kind, value, offset, line)` tuples.
+
+    Never truncates on an unmatched character: unsupported bytes (for example a
+    stray backslash from a line continuation outside a preprocessor directive)
+    are skipped while preserving line accounting and original offsets.
+    """
+    tokens: list[tuple[str, str, int, int]] = []
+    line = 1
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _C_TOKEN_RE.match(text, pos)
+        if m is None:
+            ch = text[pos]
+            if ch == "\\" and pos + 1 < n and text[pos + 1] == "\n":
+                line += 1
+                pos += 2
+                continue
+            if ch == "\\" and pos + 2 < n and text[pos + 1] == "\r" and text[pos + 2] == "\n":
+                line += 1
+                pos += 3
+                continue
+            if ch == "\n":
+                line += 1
+            pos += 1
+            continue
+        kind = m.lastgroup or "op"
+        value = m.group(0)
+        pos = m.end()
+        if kind == "ws":
+            line += value.count("\n")
+            continue
+        tokens.append((kind, value, m.start(), line))
+        line += value.count("\n")
+    return tokens
+
+
+def _c_matching_paren(tokens: list[tuple[str, str, int, int]], open_idx: int) -> int | None:
+    if open_idx < 0 or open_idx >= len(tokens) or tokens[open_idx][1] != "(":
+        return None
+    depth = 0
+    for i in range(open_idx, len(tokens)):
+        if tokens[i][1] == "(":
+            depth += 1
+        elif tokens[i][1] == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _c_matching_bracket(tokens: list[tuple[str, str, int, int]], open_idx: int) -> int | None:
+    if open_idx < 0 or open_idx >= len(tokens) or tokens[open_idx][1] not in ("{", "("):
+        return None
+    opening = tokens[open_idx][1]
+    closing = "}" if opening == "{" else ")"
+    depth = 0
+    for i in range(open_idx, len(tokens)):
+        if tokens[i][1] == opening:
+            depth += 1
+        elif tokens[i][1] == closing:
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _ownership_decl_type_and_declarator(
+    tokens: list[tuple[str, str, int, int]],
+    start: int,
+    type_index: dict[str, str],
+) -> tuple[str, int, str, int] | None:
+    """Parse `[qualifiers] Type *... name` at `start`.
+
+    Returns `(canonical_type, stars, name, next_index)` (next_index after name/array suffix).
+    Unknown types return None (never guessed).
+    """
+    resolved = _resolve_ownership_type_tokens(tokens, start, type_index)
+    if resolved is None:
+        return None
+    canonical, i = resolved
+    n = len(tokens)
+    stars = 0
+    while i < n:
+        val = tokens[i][1]
+        if val == "*":
+            stars += 1
+            i += 1
+        elif val in ("const", "volatile", "restrict", "__restrict"):
+            i += 1
+        else:
+            break
+    if i >= n:
+        return None
+    if tokens[i][1] == "(" and i + 3 < n and tokens[i + 1][1] == "*" and tokens[i + 2][0] == "ident" and tokens[i + 3][1] == ")":
+        name = tokens[i + 2][1]
+        return canonical, stars + 1, name, i + 4
+    if tokens[i][0] != "ident":
+        return None
+    if tokens[i][1] in _C_FN_KEYWORDS:
+        return None
+    name = tokens[i][1]
+    i += 1
+    while i < n and tokens[i][1] in ("[", "]"):
+        if tokens[i][1] == "[":
+            depth = 0
+            j = i
+            while j < n:
+                if tokens[j][1] == "[":
+                    depth += 1
+                elif tokens[j][1] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            i = min(n, j + 1)
+        else:
+            i += 1
+    return canonical, stars, name, i
+
+
+def _ownership_tokens_match_cast(
+    tokens: list[tuple[str, str, int, int]],
+    start: int,
+    end: int,
+    type_index: dict[str, str],
+) -> str | None:
+    """Return canonical type if tokens[start:end] are only a cast type with `*`s."""
+    if start >= end:
+        return None
+    resolved = _resolve_ownership_type_tokens(tokens, start, type_index)
+    if resolved is None:
+        return None
+    canonical, i = resolved
+    saw_star = False
+    while i < end:
+        val = tokens[i][1]
+        if val == "*":
+            saw_star = True
+            i += 1
+        elif val in ("const", "volatile", "restrict", "__restrict"):
+            i += 1
+        else:
+            return None
+    if not saw_star:
+        return None
+    return canonical
+
+
+def _ownership_infer_expr_type(
+    tokens: list[tuple[str, str, int, int]],
+    start: int,
+    end: int,
+    lookup,
+    type_index: dict[str, str],
+    pointer_edges: dict[str, dict[str, str]],
+    depth: int = 0,
+) -> str | None:
+    """Infer a manifest private-struct type from a simple C RHS expression."""
+    if depth > 6 or start >= end:
+        return None
+    # Strip outer balanced parentheses when they wrap the full expression.
+    while start < end and tokens[start][1] == "(":
+        close = _c_matching_paren(tokens, start)
+        if close != end - 1:
+            break
+        start += 1
+        end -= 1
+    if start >= end:
+        return None
+    # Unary address/reference/deref.
+    if tokens[start][1] == "&":
+        return _ownership_infer_expr_type(tokens, start + 1, end, lookup, type_index, pointer_edges, depth + 1)
+    if tokens[start][1] == "*":
+        return _ownership_infer_expr_type(tokens, start + 1, end, lookup, type_index, pointer_edges, depth + 1)
+    # Cast expression `(T *)expr`.
+    if tokens[start][1] == "(":
+        close = _c_matching_paren(tokens, start)
+        if close is not None and close < end:
+            cast_type = _ownership_tokens_match_cast(tokens, start + 1, close, type_index)
+            if cast_type is not None:
+                if close == end - 1:
+                    return cast_type
+                return cast_type
+            inner = _ownership_infer_expr_type(
+                tokens, start + 1, close, lookup, type_index, pointer_edges, depth + 1
+            )
+            if inner is not None and close == end - 1:
+                return inner
+    if tokens[start][0] == "ident":
+        if start + 1 < end and tokens[start + 1][1] == "(":
+            return None
+        current = lookup(start)
+        if current is None:
+            return None
+        i = start + 1
+        while i + 1 < end and tokens[i][1] in ("->", ".") and tokens[i + 1][0] == "ident":
+            field = tokens[i + 1][1]
+            nxt = pointer_edges.get(current, {}).get(field)
+            if nxt is None:
+                return None
+            current = nxt
+            i += 2
+        if i == end:
+            return current
+        return None
+    return None
+
+
+def _ownership_global_bindings(
+    tokens: list[tuple[str, str, int, int]],
+    type_index: dict[str, str],
+) -> dict[str, str]:
+    """Collect file-scope typed declarations for use as fallback bindings in functions."""
+    bindings: dict[str, str] = {}
+    n = len(tokens)
+    i = 0
+    while i < n:
+        prev = tokens[i - 1][1] if i > 0 else None
+        if prev in (None, ";", "{", "}") and tokens[i][1] not in _C_FN_KEYWORDS:
+            parsed = _ownership_decl_type_and_declarator(tokens, i, type_index)
+            if parsed is not None:
+                canonical, _stars, name, next_idx = parsed
+                if next_idx >= n or tokens[next_idx][1] != "(":
+                    bindings[name] = canonical
+                    j = next_idx
+                    while j < n and tokens[j][1] == ",":
+                        k = j + 1
+                        while k < n and tokens[k][1] in ("*", "const", "volatile", "restrict"):
+                            k += 1
+                        if k < n and tokens[k][0] == "ident":
+                            bindings[tokens[k][1]] = canonical
+                            k += 1
+                        j = k
+                        while j < n and tokens[j][1] not in (",", ";"):
+                            j += 1
+        i += 1
+    return bindings
+
+
+def _ownership_scan_region(
+    tokens: list[tuple[str, str, int, int]],
+    *,
+    rel_path: str,
+    type_index: dict[str, str],
+    manifest: dict[str, Any],
+    initial_bindings: dict[int, dict[str, str]] | None = None,
+    param_bindings: dict[str, str] | None = None,
+    global_bindings: dict[str, str] | None = None,
+) -> list[OwnershipFieldAccess]:
+    """Bind declaration/alias/cast types and collect non-owner private field accesses."""
+    if not tokens:
+        return []
+    n = len(tokens)
+    pointer_edges = manifest.get("pointer_edges", {})
+    file_group = ownership_owner_group(rel_path)
+    # Build block scopes and `scope_at` map.
+    scope_parent: list[int] = [0]
+    scope_bounds: list[list[int]] = [[0, n]]
+    scope_at: list[int] = [0] * n
+    stack = [0]
+    for idx, tok in enumerate(tokens):
+        if tok[1] == "}":
+            if len(stack) > 1:
+                closed = stack.pop()
+                scope_bounds[closed][1] = idx
+        scope_at[idx] = stack[-1]
+        if tok[1] == "{":
+            new_id = len(scope_parent)
+            scope_parent.append(stack[-1])
+            scope_bounds.append([idx, n])
+            stack.append(new_id)
+        scope_at[idx] = stack[-1]
+    scopes: dict[int, dict[str, str]] = {sid: {} for sid in range(len(scope_parent))}
+    if global_bindings:
+        scopes[0].update(global_bindings)
+    if param_bindings:
+        scopes[0].update(param_bindings)
+    if initial_bindings:
+        for sid, bindings in initial_bindings.items():
+            if sid in scopes:
+                scopes[sid].update(bindings)
+
+    def lookup_at(idx: int, name: str) -> str | None:
+        sid = scope_at[idx] if 0 <= idx < n else 0
+        while True:
+            val = scopes.get(sid, {}).get(name)
+            if val is not None:
+                return val
+            if sid == 0:
+                return None
+            sid = scope_parent[sid]
+
+    def bind_at(idx: int, name: str, type_key: str) -> None:
+        sid = scope_at[idx] if 0 <= idx < n else 0
+        scopes.setdefault(sid, {})[name] = type_key
+
+    alias_pending: list[tuple[int, int, str, int, int]] = []  # (scope_idx, token_idx, name, rhs_start, rhs_end)
+    assignment_pending: list[tuple[int, str, int, int]] = []  # (token_idx, name, rhs_start, rhs_end)
+
+    # Pass 1: direct typed declarations and collect initializer / assignment RHS.
+    i = 0
+    while i < n:
+        tok = tokens[i]
+        # Statement/declaration boundary check: don't parse expressions as declarations.
+        prev = tokens[i - 1][1] if i > 0 else None
+        boundary_ok = prev in (None, ";", "{", "}", "(", ",", ":")
+        if boundary_ok and tok[1] not in ("return", "if", "for", "while", "switch", "case", "else", "do", "sizeof"):
+            parsed = _ownership_decl_type_and_declarator(tokens, i, type_index)
+            if parsed is not None:
+                canonical, _stars, name, next_idx = parsed
+                if next_idx < n and tokens[next_idx][1] == "(":
+                    # Function-return declaration/prototype; not a variable binding.
+                    i += 1
+                    continue
+                bind_at(i, name, canonical)
+                if next_idx < n and tokens[next_idx][1] == "=":
+                    rhs_start = next_idx + 1
+                    rhs_end = _ownership_statement_end(tokens, rhs_start)
+                    # Stop at top-level comma for multiple declarators.
+                    comma = _ownership_top_level_comma(tokens, rhs_start, rhs_end)
+                    if comma is not None:
+                        rhs_end = comma
+                    alias_pending.append((i, i, name, rhs_start, rhs_end))
+                    i = next_idx + 1
+                    continue
+                # Multi-declarator continuation `T *a, *b;`
+                j = next_idx
+                while j < n and tokens[j][1] == ",":
+                    k = j + 1
+                    while k < n and tokens[k][1] in ("*", "const", "volatile", "restrict"):
+                        k += 1
+                    if k < n and tokens[k][0] == "ident" and tokens[k][1] not in _C_FN_KEYWORDS:
+                        extra_name = tokens[k][1]
+                        bind_at(k, extra_name, canonical)
+                        k += 1
+                        if k < n and tokens[k][1] == "=":
+                            rhs_start = k + 1
+                            rhs_end = _ownership_statement_end(tokens, rhs_start)
+                            comma = _ownership_top_level_comma(tokens, rhs_start, rhs_end)
+                            if comma is not None:
+                                rhs_end = comma
+                            alias_pending.append((k, k, extra_name, rhs_start, rhs_end))
+                            k = rhs_end
+                        j = k
+                        while j < n and tokens[j][1] != "," and tokens[j][1] != ";":
+                            j += 1
+                    else:
+                        break
+                i += 1
+                continue
+        # Existing-variable assignment `lhs = rhs` (aliases/casts).
+        if tok[0] == "ident" and i + 1 < n and tokens[i + 1][1] == "=":
+            prev_ok = i == 0 or tokens[i - 1][1] in (";", "{", "}", "(", ",", ")")
+            if prev_ok:
+                rhs_start = i + 2
+                rhs_end = _ownership_statement_end(tokens, rhs_start)
+                assignment_pending.append((i, tok[1], rhs_start, rhs_end))
+        i += 1
+
+    # Resolve aliases and assignments (iterate to a fixed point; bounded).
+    for _ in range(4):
+        changed = False
+        for _scope_idx, token_idx, name, rhs_start, rhs_end in alias_pending:
+            inferred = _ownership_infer_expr_type(
+                tokens, rhs_start, rhs_end,
+                lambda idx, _ti=token_idx: lookup_at(idx, tokens[idx][1]) if tokens[idx][0] == "ident" else None,
+                type_index, pointer_edges,
+            )
+            if inferred is not None and lookup_at(token_idx, name) != inferred:
+                bind_at(token_idx, name, inferred)
+                changed = True
+        for token_idx, name, rhs_start, rhs_end in assignment_pending:
+            inferred = _ownership_infer_expr_type(
+                tokens, rhs_start, rhs_end,
+                lambda idx, _ti=token_idx: lookup_at(idx, tokens[idx][1]) if tokens[idx][0] == "ident" else None,
+                type_index, pointer_edges,
+            )
+            if inferred is not None and lookup_at(token_idx, name) != inferred:
+                # Only bind explicit casts/aliases; never guess an unknown declaration type.
+                if lookup_at(token_idx, name) is not None or tokens[rhs_start][1] == "(":
+                    bind_at(token_idx, name, inferred)
+                    changed = True
+        if not changed:
+            break
+
+    # Pass 2: scan member access chains with resolved base types.
+    accesses: dict[tuple[int, str, str, str], OwnershipFieldAccess] = {}
+    i = 0
+    while i < n:
+        base_type: str | None = None
+        next_idx = i
+        tok = tokens[i]
+        if tok[0] == "ident":
+            base_type = lookup_at(i, tok[1])
+            next_idx = i + 1
+            if next_idx < n and tokens[next_idx][1] == "(":
+                base_type = None
+        elif tok[1] == "(":
+            close = _c_matching_paren(tokens, i)
+            if close is not None:
+                inner_type = _ownership_infer_expr_type(
+                    tokens, i + 1, close,
+                    lambda idx: lookup_at(idx, tokens[idx][1]) if tokens[idx][0] == "ident" else None,
+                    type_index, pointer_edges,
+                )
+                if inner_type is not None:
+                    base_type = inner_type
+                    next_idx = close + 1
+        if base_type is not None and next_idx < n and tokens[next_idx][1] in ("->", "."):
+            cur_type = base_type
+            k = next_idx
+            while k + 1 < n and tokens[k][1] in ("->", ".") and tokens[k + 1][0] == "ident":
+                field = tokens[k + 1][1]
+                field_line = tokens[k + 1][3]
+                spec = manifest.get("private_structs", {}).get(cur_type)
+                if spec is not None and field in spec.get("fields", ()):
+                    owner_group = spec.get("owner_group", "unknown")
+                    if file_group != owner_group:
+                        key = (field_line, field, cur_type, field)
+                        if key not in accesses:
+                            accesses[key] = OwnershipFieldAccess(
+                                path=Path(rel_path).as_posix(),
+                                line=field_line,
+                                symbol=field,
+                                struct=cur_type,
+                                field=field,
+                                owner_group=owner_group,
+                                file_group=file_group,
+                            )
+                k += 2
+                nxt = pointer_edges.get(cur_type, {}).get(field)
+                if nxt is None:
+                    break
+                cur_type = nxt
+            i = max(i + 1, k) if k > next_idx else i + 1
+            continue
+        i += 1
+    return sorted(accesses.values(), key=lambda a: (a.path, a.line, a.struct, a.field, a.symbol))
+
+
+def _ownership_statement_end(tokens: list[tuple[str, str, int, int]], start: int) -> int:
+    paren = bracket = brace = 0
+    i = start
+    while i < len(tokens):
+        val = tokens[i][1]
+        if val == "(":
+            paren += 1
+        elif val == ")":
+            if paren == 0:
+                return i
+            paren -= 1
+        elif val == "[":
+            bracket += 1
+        elif val == "]":
+            bracket = max(0, bracket - 1)
+        elif val == "{":
+            brace += 1
+        elif val == "}":
+            if brace == 0:
+                return i
+            brace -= 1
+        elif val == ";" and paren == 0 and bracket == 0 and brace == 0:
+            return i
+        i += 1
+    return len(tokens)
+
+
+def _ownership_top_level_comma(
+    tokens: list[tuple[str, str, int, int]], start: int, end: int
+) -> int | None:
+    paren = bracket = brace = 0
+    for i in range(start, min(end, len(tokens))):
+        val = tokens[i][1]
+        if val == "(":
+            paren += 1
+        elif val == ")":
+            paren -= 1
+        elif val == "[":
+            bracket += 1
+        elif val == "]":
+            bracket -= 1
+        elif val == "{":
+            brace += 1
+        elif val == "}":
+            brace -= 1
+        elif val == "," and paren == 0 and bracket == 0 and brace == 0:
+            return i
+    return None
+
+
+def collect_ownership_private_field_accesses(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> list[OwnershipFieldAccess]:
+    """Collect every non-owner private-struct field access in a production C/H file."""
+    if not is_ownership_field_scan_target(rel_path):
+        return []
+    data = manifest or OWNERSHIP_MANIFEST
+    type_index = ownership_struct_index(data)
+    if not type_index:
+        return []
+    stripped = _strip_c_comments_and_strings(text)
+    blanked = _blank_c_preprocessor_lines(stripped)
+    all_tokens = _c_tokenize_ownership(blanked)
+    token_offsets = [tok[2] for tok in all_tokens]
+    defs = _c_function_definitions(blanked)
+    prepared: list[tuple[list[tuple[str, str, int, int]], dict[str, str]]] = []
+    covered_token_ranges: list[tuple[int, int]] = []
+    for _fname, _is_static, _line, body_start, body_end in defs:
+        b_lo = bisect.bisect_left(token_offsets, body_start)
+        b_hi = bisect.bisect_left(token_offsets, body_end)
+        body_tokens = all_tokens[b_lo:b_hi]
+        params: dict[str, str] = {}
+        header_start_idx = b_lo
+        if b_lo >= 2 and b_lo - 2 >= 0 and all_tokens[b_lo - 2][1] == ")":
+            j = b_lo - 2
+            depth = 0
+            popen = None
+            for k in range(j, -1, -1):
+                val = all_tokens[k][1]
+                if val == ")":
+                    depth += 1
+                elif val == "(":
+                    depth -= 1
+                    if depth == 0:
+                        popen = k
+                        break
+            if popen is not None:
+                h = popen + 1
+                while h < j:
+                    parsed = _ownership_decl_type_and_declarator(all_tokens, h, type_index)
+                    if parsed is not None:
+                        canonical, _stars, pname, next_p = parsed
+                        params[pname] = canonical
+                        h = next_p + 1
+                    else:
+                        h += 1
+                    while h < j and all_tokens[h][1] != ",":
+                        h += 1
+                    h += 1
+                k = popen - 1
+                while k >= 0 and all_tokens[k][1] not in (";", "}", "{"):
+                    k -= 1
+                header_start_idx = k + 1
+        covered_token_ranges.append((header_start_idx, b_hi))
+        prepared.append((body_tokens, params))
+    covered_token_ranges.sort()
+    global_scope_tokens: list[tuple[str, str, int, int]] = []
+    ri = 0
+    for idx, tok in enumerate(all_tokens):
+        while ri < len(covered_token_ranges) and idx >= covered_token_ranges[ri][1]:
+            ri += 1
+        if ri < len(covered_token_ranges) and covered_token_ranges[ri][0] <= idx < covered_token_ranges[ri][1]:
+            continue
+        global_scope_tokens.append(tok)
+    global_bindings = _ownership_global_bindings(global_scope_tokens, type_index)
+    accesses: list[OwnershipFieldAccess] = []
+    for body_tokens, params in prepared:
+        accesses.extend(_ownership_scan_region(
+            body_tokens,
+            rel_path=rel_path,
+            type_index=type_index,
+            manifest=data,
+            param_bindings=params,
+            global_bindings=global_bindings,
+        ))
+    if global_scope_tokens:
+        accesses.extend(_ownership_scan_region(
+            global_scope_tokens,
+            rel_path=rel_path,
+            type_index=type_index,
+            manifest=data,
+        ))
+    unique = {
+        (a.path, a.line, a.struct, a.field, a.symbol, a.owner_group, a.file_group): a
+        for a in accesses
+    }
+    return [unique[k] for k in sorted(unique)]
+
+
+def scan_ownership_private_field_access(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    active_stage: str | None = None,
+) -> list[Violation]:
+    """Return private-field-access violations for non-owner production files.
+
+    When `active_stage` is provided, only structs whose manifest owner group has
+    activated at that stage are reported as violations (earlier accesses remain
+    informational `pending_legacy` in `tools/ownership_metrics.py`). The default
+    `None` reports every manifest private struct non-owner access; the repo-wide
+    `check_layers.py` pass explicitly uses `active_stage="P5.S2"`.
+    """
+    data = manifest or OWNERSHIP_MANIFEST
+    activations = data.get("group_activation", OWNERSHIP_GROUP_ACTIVATION)
+    findings: list[Violation] = []
+    for access in collect_ownership_private_field_accesses(rel_path, text, manifest=data):
+        if active_stage is not None:
+            activation = activations.get(access.owner_group)
+            if activation is None or not ownership_stage_active(active_stage, activation):
+                continue
+        findings.append(Violation(
+            rule=RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+            path=access.path,
+            line=access.line,
+            symbol=access.symbol,
+            message=(
+                f"{access.file_group or 'non-owner'} file must not access private field "
+                f"{access.struct}.{access.field} owned by {access.owner_group}"
+            ),
+        ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+# Ownership include-direction scanner -----------------------------------------------------------------
+
+def _strip_c_comments_keep_strings(text: str) -> str:
+    """Blank C/C++ comments while preserving string/char literals for `#include` parsing."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    state = "code"
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == "code":
+            if ch == "/" and nxt == "*":
+                out.extend((" ", " "))
+                i += 2
+                state = "block"
+                continue
+            if ch == "/" and nxt == "/":
+                out.extend((" ", " "))
+                i += 2
+                state = "line"
+                continue
+            if ch == '"':
+                out.append(ch)
+                i += 1
+                state = "str"
+                continue
+            if ch == "'":
+                out.append(ch)
+                i += 1
+                state = "chr"
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ("\n", "\r"):
+            out.append(ch)
+            if state == "line":
+                state = "code"
+            i += 1
+            continue
+        if state == "block":
+            if ch == "*" and nxt == "/":
+                out.extend((" ", " "))
+                i += 2
+                state = "code"
+                continue
+            out.append(" ")
+            i += 1
+            continue
+        if state == "line":
+            if ch == "\\" and nxt in ("\n", "\r"):
+                out.append(" ")
+                if nxt == "\n":
+                    out.append("\n")
+                    i += 2
+                else:
+                    out.append("\r")
+                    if i + 2 < n and text[i + 2] == "\n":
+                        out.append("\n")
+                        i += 3
+                    else:
+                        i += 2
+                continue
+            out.append(" ")
+            i += 1
+            continue
+        # string/char state
+        out.append(ch)
+        if ch == "\\" and i + 1 < n:
+            out.append(nxt)
+            i += 2
+            continue
+        if (state == "str" and ch == '"') or (state == "chr" and ch == "'"):
+            state = "code"
+        i += 1
+    return "".join(out)
+
+
+def _ownership_extract_includes(text: str) -> list[tuple[int, str]]:
+    stripped = _strip_c_comments_keep_strings(text)
+    includes: list[tuple[int, str]] = []
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        m = _INCLUDE_RE.match(line)
+        if m:
+            includes.append((lineno, m.group(1).strip()))
+    return includes
+
+
+def _ownership_header_basename(inc: str) -> str:
+    return Path(_norm_include(inc)).name
+
+
+def ownership_forbidden_include_reason(
+    rel_path: str,
+    inc: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = None,
+    check_restricted: bool = True,
+) -> tuple[bool, str, str] | None:
+    """Return `(forbidden, owner_group, reason)` for a direct production include edge."""
+    data = manifest or OWNERSHIP_MANIFEST
+    file_path = Path(rel_path).as_posix()
+    base = _ownership_header_basename(inc)
+    full = _norm_include(inc)
+    source_group = _ownership_owner_group_from_manifest(data, file_path)
+    # Restricted private header matrix applies to EVERY production driver file, mapped or not.
+    # The allowed set is exact: only the listed owner .c files may include the private header
+    # (private-header-to-private-header includes are not implicitly allowed).
+    if check_restricted:
+        restricted = data.get("restricted_private_headers", {}).get(base)
+        if restricted is not None:
+            if not ownership_stage_active(stage, restricted.get("activation", "P5.S2")):
+                return None
+            allowed = restricted.get("allowed", frozenset())
+            if file_path not in allowed:
+                return (
+                    True,
+                    restricted.get("owner_group", source_group or "unmapped"),
+                    f"private header {base} may only be included by {sorted(allowed)}",
+                )
+        # Validator internal header prefix is reserved to the five validator owner C files once active.
+        if base.startswith("litenpu_plan_validator_") and base.endswith(".h"):
+            if ownership_stage_active(stage, "P8.S4") and file_path not in VALIDATOR_OWNER_FILES:
+                return (True, "validator_main", f"validator private header {base} is owner-only")
+    if source_group is None:
+        return None
+    # Group-specific forbidden direct include matrix.
+    group_rule_key = source_group
+    if file_path in CORE_OWNER_FILES and source_group in ("exec_io", "exec_shape_cache", "exec_async", "exec_error"):
+        group_rule_key = "core_submodule"
+    elif source_group == "core":
+        group_rule_key = "core"
+    rule = data.get("include_group_rules", {}).get(group_rule_key)
+    if rule is not None and ownership_stage_active(stage, rule.get("activation", "P5.S2")):
+        forbidden_basenames = rule.get("forbidden_basenames", frozenset())
+        forbidden_prefixes = rule.get("forbidden_prefixes", ())
+        # Core submodule must not include another submodule's private header.
+        if group_rule_key == "core_submodule":
+            for hdr, owner in CORE_SUBMODULE_INTERNAL_HEADERS.items():
+                if base == hdr and file_path != owner:
+                    return (True, source_group, f"core submodule must not include another owner's private header {base}")
+        if base in forbidden_basenames or base.startswith(tuple(forbidden_prefixes)):
+            return (
+                True,
+                source_group,
+                f"{source_group} must not directly include {base}",
+            )
+    return None
+
+
+def scan_ownership_include_direction(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = None,
+) -> list[Violation]:
+    """Scan direct `#include` edges of production `driver/**` C/H files for violations."""
+    path = Path(rel_path).as_posix()
+    if not path.startswith("driver/") or Path(path).suffix not in (".c", ".h"):
+        return []
+    data = manifest or OWNERSHIP_MANIFEST
+    findings: list[Violation] = []
+    for lineno, inc in _ownership_extract_includes(text):
+        result = ownership_forbidden_include_reason(
+            path, inc, manifest=data, stage=stage
+        )
+        if result is None:
+            continue
+        forbidden, owner_group, reason = result
+        if not forbidden:
+            continue
+        findings.append(Violation(
+            rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
+            path=path,
+            line=lineno,
+            symbol=_ownership_header_basename(inc),
+            message=f"ownership include direction violation ({owner_group}): {reason}",
+        ))
+    findings.extend(_ownership_header_body_violations(
+        path, text, manifest=data, stage=stage
+    ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def _ownership_header_body_violations(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = None,
+) -> list[Violation]:
+    """Validate the fixed header matrix body constraints (opaque/public vs declaration-only)."""
+    data = manifest or OWNERSHIP_MANIFEST
+    path = Path(rel_path).as_posix()
+    name = Path(path).name
+    findings: list[Violation] = []
+    stripped = _strip_c_comments_and_strings(text)
+    if name == "litenpu_exec_core.h" and path == "driver/include/internal/litenpu_exec_core.h":
+        if ownership_stage_active(stage, "P5.S2"):
+            m = re.search(r"\bstruct\s+litenpu_exec_core\s*\{", stripped)
+            if m:
+                line = stripped[:m.start()].count("\n") + 1
+                findings.append(Violation(
+                    rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                    path=path,
+                    line=line,
+                    symbol="struct litenpu_exec_core",
+                    message="litenpu_exec_core.h must keep struct litenpu_exec_core opaque (no fields)",
+                ))
+    restricted = data.get("restricted_private_headers", {}).get(name)
+    if restricted and restricted.get("declaration_only"):
+        activation = restricted.get("activation", "P5.S2")
+        if not ownership_stage_active(stage, activation):
+            return findings
+        # No struct/union/enum definitions with bodies (opaque forward declarations allowed).
+        for m in re.finditer(r"\b(?:struct|union)\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", stripped):
+            line = stripped[:m.start()].count("\n") + 1
+            findings.append(Violation(
+                rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                path=path,
+                line=line,
+                symbol="struct-definition",
+                message=f"{name} is declaration-only; struct definitions are forbidden",
+            ))
+        # No static inline / function bodies.
+        for m in re.finditer(r"\bstatic\s+inline\b", stripped):
+            line = stripped[:m.start()].count("\n") + 1
+            findings.append(Violation(
+                rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                path=path,
+                line=line,
+                symbol="static inline",
+                message=f"{name} is declaration-only; static inline bodies are forbidden",
+            ))
+        # No mutable global definitions at file scope. Split top-level `;` statements;
+        # allow preprocessor/include-guard lines, typedefs, opaque struct/union forward
+        # declarations, `extern` declarations, and function prototypes (have `(`).
+        code_lines = stripped.splitlines()
+        stmt_chars: list[str] = []
+        stmt_start_line = 1
+        paren = brace = 0
+        for lineno, raw_line in enumerate(code_lines, 1):
+            line = raw_line
+            if not line.strip():
+                continue
+            if not stmt_chars and line.lstrip().startswith("#"):
+                continue
+            if not stmt_chars:
+                stmt_start_line = lineno
+            for ch in line:
+                if ch == "(":
+                    paren += 1
+                elif ch == ")":
+                    paren = max(0, paren - 1)
+                elif ch == "{":
+                    brace += 1
+                elif ch == "}":
+                    brace = max(0, brace - 1)
+                stmt_chars.append(ch)
+                if ch == "}" and paren == 0 and brace == 0:
+                    # A top-level block/struct/function body ends a declaration unit even
+                    # without a trailing `;` (e.g. a static inline definition).
+                    stmt_chars = []
+                    continue
+                if ch == ";" and paren == 0 and brace == 0:
+                    stmt = "".join(stmt_chars).strip()
+                    stmt_chars = []
+                    if not stmt or stmt.startswith("#"):
+                        continue
+                    if re.match(r"^(?:extern|typedef|struct|union|enum)\b", stmt):
+                        continue
+                    if "(" in stmt:
+                        # Function prototype declaration; declaration-only header permits.
+                        continue
+                    if re.match(r"^[A-Za-z_][A-Za-z0-9_\s\*]*\b[A-Za-z_][A-Za-z0-9_]*\b", stmt):
+                        findings.append(Violation(
+                            rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                            path=path,
+                            line=stmt_start_line,
+                            symbol="global-variable",
+                            message=f"{name} is declaration-only; mutable global definitions are forbidden",
+                        ))
+            if stmt_chars and not stmt_chars[-1].isspace():
+                stmt_chars.append("\n")
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def _ownership_collect_include_graph(root: Path) -> dict[str, list[tuple[int, str]]]:
+    """Return repo-relative production driver C/H include edges with line numbers."""
+    root = Path(root)
+    graph: dict[str, list[tuple[int, str]]] = {}
+    driver_root = root / "driver"
+    if not driver_root.is_dir():
+        return graph
+    for path in sorted(driver_root.rglob("*")):
+        if not path.is_file() or path.suffix not in (".c", ".h"):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if "/build/" in rel or "/_stage/" in rel:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        graph[rel] = _ownership_extract_includes(text)
+    return graph
+
+
+def _resolve_ownership_include_path(
+    graph: dict[str, list[tuple[int, str]]],
+    source_rel: str,
+    inc: str,
+) -> str | None:
+    norm = _norm_include(inc).lstrip("./")
+    base = Path(norm).name
+    source_dir = Path(source_rel).parent
+    direct = (source_dir / norm).as_posix()
+    for candidate in (direct, f"driver/include/internal/{norm}", f"driver/include/{norm}",
+                      f"driver/kernel/include/{norm}", norm):
+        if candidate in graph:
+            return candidate
+    if base:
+        candidates = sorted(p for p in graph if Path(p).name == base)
+        if len(candidates) == 1:
+            return candidates[0]
+    return None
+
+
+def ownership_include_closure_violations(
+    root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = None,
+) -> list[dict[str, Any]]:
+    """Report transitive include closure reaching a forbidden header (informational report)."""
+    data = manifest or OWNERSHIP_MANIFEST
+    graph = _ownership_collect_include_graph(Path(root))
+    violations: list[dict[str, Any]] = []
+    for source_rel in sorted(graph):
+        source_group = ownership_owner_group(source_rel) or "unmapped"
+        if not ownership_stage_active(stage, "P5.S2"):
+            continue
+        # BFS over resolved include edges; direct forbidden edges are already violations.
+        direct_forbidden_bases = {
+            _ownership_header_basename(inc)
+            for _lineno, inc in graph[source_rel]
+            if (ownership_forbidden_include_reason(source_rel, inc, manifest=data, stage=stage) or (False,))[0]
+        }
+        queue: list[tuple[str, list[str], int, str]] = []
+        for lineno, inc in graph[source_rel]:
+            target = _resolve_ownership_include_path(graph, source_rel, inc)
+            if target is None:
+                continue
+            if target == source_rel:
+                continue
+            queue.append((target, [source_rel, target], lineno, _ownership_header_basename(inc)))
+        seen: set[str] = set()
+        while queue:
+            node, chain, first_line, first_inc = queue.pop(0)
+            if node in seen:
+                continue
+            seen.add(node)
+            # Check whether the original source group would forbid this transitive header.
+            result = ownership_forbidden_include_reason(
+                source_rel, Path(node).name, manifest=data, stage=stage,
+                check_restricted=True,
+            )
+            forbidden = bool(result and result[0])
+            if forbidden and Path(node).name not in direct_forbidden_bases:
+                violations.append({
+                    "path": source_rel,
+                    "line": first_line,
+                    "include": first_inc,
+                    "chain": list(chain),
+                    "owner_group": source_group,
+                })
+                continue
+            for _lineno, inc in graph.get(node, ()):
+                nxt = _resolve_ownership_include_path(graph, node, inc)
+                if nxt is None or nxt in chain:
+                    continue
+                queue.append((nxt, chain + [nxt], first_line, first_inc))
+    unique = {
+        (v["path"], v["line"], v["include"], tuple(v["chain"]), v["owner_group"]): v
+        for v in violations
+    }
+    return [unique[k] for k in sorted(unique)]
+
+
+# Call-chain analysis (P6.S4 active; computed from P5.S2 as information/baseline) -------------------
+
+_OWNERSHIP_CALL_KEYWORDS = frozenset({
+    "if", "for", "while", "switch", "case", "return", "else", "do", "sizeof",
+    "typeof", "__typeof__", "_Alignof", "alignof", "offsetof", "defined",
+})
+
+
+def _ownership_call_tier(rel_path: str, manifest: dict[str, Any]) -> int:
+    path = Path(rel_path).as_posix()
+    tiers = manifest.get("call_chain_tier_files", {})
+    for tier, files in tiers.items():
+        if path in files:
+            return int(tier)
+    if path.startswith("driver/backends/"):
+        return 3
+    if path.startswith("driver/common/"):
+        return 2
+    if path.startswith("driver/kernel/"):
+        return 3
+    return 2
+
+
+def _ownership_collect_header_inline_symbols(root: Path) -> frozenset[str]:
+    """Collect static inline helper names defined in production driver headers."""
+    root = Path(root)
+    symbols: set[str] = set()
+    driver_root = root / "driver"
+    if not driver_root.is_dir():
+        return frozenset()
+    for path in sorted(driver_root.rglob("*.h")):
+        rel = path.relative_to(root).as_posix()
+        if "/build/" in rel or "/_stage/" in rel:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        blanked = _blank_c_preprocessor_lines(_strip_c_comments_and_strings(text))
+        for match in re.finditer(
+            r"\bstatic\s+inline\b[^;{}()]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\("
+            r"[^;{}]*\)\s*\{",
+            blanked,
+        ):
+            symbols.add(match.group(1))
+    return frozenset(symbols)
+
+
+def _ownership_collect_call_graph(
+    root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build production C function definition/call graph for call-chain metrics."""
+    data = manifest or OWNERSHIP_MANIFEST
+    root = Path(root)
+    defs: dict[str, list[dict[str, Any]]] = {}
+    file_defs: dict[str, list[dict[str, Any]]] = {}
+    driver_root = root / "driver"
+    if not driver_root.is_dir():
+        return {"defs": defs, "file_defs": file_defs}
+    for path in sorted(driver_root.rglob("*.c")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("driver/kernel/"):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        stripped = _strip_c_comments_and_strings(text)
+        blanked = _blank_c_preprocessor_lines(stripped)
+        tokens = _c_tokenize_ownership(blanked)
+        token_offsets = [t[2] for t in tokens]
+        spans = _c_function_definitions(blanked)
+        tier = _ownership_call_tier(rel, data)
+        for name, is_static, line, body_start, body_end in spans:
+            calls: list[dict[str, Any]] = []
+            # Tokenize only body tokens for call extraction.
+            b_lo = bisect.bisect_left(token_offsets, body_start)
+            b_hi = bisect.bisect_left(token_offsets, body_end)
+            body_tokens = tokens[b_lo:b_hi]
+            for idx, tok in enumerate(body_tokens):
+                if tok[0] != "ident" or tok[1] in _OWNERSHIP_CALL_KEYWORDS:
+                    continue
+                if tok[1].isupper() or tok[1].startswith("LITENPU_"):
+                    continue
+                # Direct call: identifier `(`.
+                if idx + 1 < len(body_tokens) and body_tokens[idx + 1][1] == "(":
+                    prev = body_tokens[idx - 1][1] if idx > 0 else None
+                    if prev in ("->", "."):
+                        continue
+                    # Skip declarations/function pointer patterns/casts like `(void)`.
+                    if prev in ("(", ")"):
+                        continue
+                    calls.append({
+                        "callee": tok[1],
+                        "line": tok[3],
+                        "kind": "direct",
+                        "indirect": None,
+                    })
+                # Backend ops leaf marker: `...->ops->submit(...)` / `kops->submit(...)`.
+                if idx + 2 < len(body_tokens) and body_tokens[idx + 1][1] == "->" and body_tokens[idx + 2][1] == "ops":
+                    pass
+            # Detect `dev->ops->...(` and `kops->...(` leaf markers by scanning token window.
+            for idx in range(len(body_tokens) - 3):
+                if (
+                    body_tokens[idx + 1][1] == "->"
+                    and body_tokens[idx + 2][1] == "ops"
+                    and body_tokens[idx + 3][1] == "->"
+                ):
+                    if idx + 5 < len(body_tokens) and body_tokens[idx + 4][0] == "ident" and body_tokens[idx + 5][1] == "(":
+                        calls.append({
+                            "callee": f"backend_ops->{body_tokens[idx + 4][1]}",
+                            "line": body_tokens[idx + 4][3],
+                            "kind": "backend_ops",
+                            "indirect": None,
+                        })
+            for idx in range(len(body_tokens) - 1):
+                if (
+                    body_tokens[idx][1] == "kops"
+                    and body_tokens[idx + 1][1] == "->"
+                    and idx + 3 < len(body_tokens)
+                    and body_tokens[idx + 2][0] == "ident"
+                    and body_tokens[idx + 3][1] == "("
+                ):
+                    calls.append({
+                        "callee": f"kops->{body_tokens[idx + 2][1]}",
+                        "line": body_tokens[idx + 2][3],
+                        "kind": "backend_ops",
+                        "indirect": None,
+                    })
+            # Deduplicate calls by callee/line/kind.
+            unique_calls = {
+                (c["callee"], c["line"], c["kind"]): c for c in calls
+            }
+            entry = {
+                "name": name,
+                "path": rel,
+                "line": line,
+                "tier": tier,
+                "is_static": is_static,
+                "calls": [unique_calls[k] for k in sorted(unique_calls)],
+            }
+            defs.setdefault(name, []).append(entry)
+            file_defs.setdefault(rel, []).append(entry)
+    for name in defs:
+        defs[name].sort(key=lambda d: (d["path"], d["line"], d["name"]))
+    return {"defs": defs, "file_defs": file_defs}
+
+
+def analyze_ownership_call_chains(
+    root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute representative public-entry call chains, hops, bypasses, and unresolved calls."""
+    import heapq  # stdlib; local import keeps module top imports unchanged
+    data = manifest or OWNERSHIP_MANIFEST
+    graph = _ownership_collect_call_graph(root, manifest=data)
+    defs: dict[str, list[dict[str, Any]]] = graph["defs"]
+    header_inline_symbols = _ownership_collect_header_inline_symbols(root)
+    entries_required = data.get("call_chain_representative_entries", ())
+    entry_defs: dict[str, dict[str, Any]] = {}
+    for name in entries_required:
+        candidates = [d for d in defs.get(name, []) if d["tier"] == 0]
+        if candidates:
+            entry_defs[name] = sorted(candidates, key=lambda d: (d["path"], d["line"]))[0]
+    call_chains: list[dict[str, Any]] = []
+    unresolved: dict[tuple[Any, ...], dict[str, Any]] = {}
+    direct_bypass = 0
+    max_hops = 0
+    for entry_name in sorted(entries_required):
+        edef = entry_defs.get(entry_name)
+        if edef is None:
+            call_chains.append({
+                "entry": entry_name,
+                "chain": [],
+                "hops": 0,
+                "complete": False,
+            })
+            unresolved[(entry_name, "<missing>", "<entry>", "<none>", 0, ())] = {
+                "entry": entry_name,
+                "caller": "<missing>",
+                "callee": "<entry>",
+                "path": "<none>",
+                "line": 0,
+                "chain": [],
+                "reason": "representative_entry_not_found",
+            }
+            continue
+        # Direct bypass check on the representative entry function itself.
+        for call in edef["calls"]:
+            callee = call["callee"]
+            if call["kind"] == "backend_ops":
+                direct_bypass += 1
+                continue
+            targets = defs.get(callee, [])
+            if not targets:
+                continue
+            same_file = [d for d in targets if d["path"] == edef["path"]]
+            target = (same_file or targets)[0]
+            if target["tier"] >= 2:
+                direct_bypass += 1
+        # Dijkstra over call graph; prefer any reachable Tier3 leaf, else terminal Tier2 leaf.
+        # Candidate key: (cost, hops, leaf_symbol_tuple, chain_index_seq).
+        best_by_class: dict[int, tuple[int, int, tuple[str, ...], tuple[str, ...], list[dict[str, Any]]]] = {}
+        best_incomplete_leaf: tuple[int, int, tuple[str, ...], tuple[str, ...], list[dict[str, Any]]] | None = None
+        start_chain = [edef]
+        pq: list[tuple[int, int, tuple[str, ...], int, list[dict[str, Any]]]] = []
+        counter = 0
+        heapq.heappush(pq, (0, 0, (edef["name"],), counter, start_chain))
+        best_seen: dict[tuple[str, str], tuple[int, int]] = {(edef["path"], edef["name"]): (0, 0)}
+        while pq:
+            cost, hops, tie, _cid, chain = heapq.heappop(pq)
+            cur = chain[-1]
+            cur_tier = int(cur.get("tier", 2))
+            cur_key = (cur["path"], cur["name"])
+            if best_seen.get(cur_key, (0, 0)) < (cost, hops):
+                continue
+            resolved_children: list[tuple[dict[str, Any], bool]] = []
+            unresolved_external: list[str] = []
+            for call in cur["calls"]:
+                callee = call["callee"]
+                if call["kind"] == "backend_ops":
+                    resolved_children.append(({
+                        "name": callee,
+                        "path": cur["path"],
+                        "line": call["line"],
+                        "tier": 3,
+                        "backend_leaf": True,
+                    }, True))
+                    continue
+                targets = defs.get(callee, [])
+                if not targets:
+                    if callee and not callee.startswith(("backend_ops", "kops")) and not callee.startswith("__"):
+                        unresolved_key = (
+                            entry_name, cur["name"], callee, cur["path"], call["line"],
+                            tuple(c.get("symbol", c.get("name", "")) for c in chain),
+                        )
+                        unresolved.setdefault(unresolved_key, {
+                            "entry": entry_name,
+                            "caller": cur["name"],
+                            "callee": callee,
+                            "path": cur["path"],
+                            "line": call["line"],
+                            "chain": [c.get("symbol", c.get("name", "")) for c in chain],
+                            "reason": "unresolved_symbol",
+                        })
+                        if callee not in header_inline_symbols:
+                            unresolved_external.append(callee)
+                    continue
+                same_file = [d for d in targets if d["path"] == cur["path"]]
+                target = sorted(same_file or targets, key=lambda d: (d["path"], d["line"], d["name"]))[0]
+                resolved_children.append((target, False))
+            is_terminal = not resolved_children
+            if cur_tier == 3:
+                leaf_key = tuple(c["name"] for c in chain)
+                candidate = (cost, hops, leaf_key, leaf_key, list(chain))
+                prev = best_by_class.get(3)
+                if prev is None or candidate[:3] < prev[:3]:
+                    best_by_class[3] = candidate
+                continue
+            if cur_tier == 2 and is_terminal:
+                leaf_key = tuple(c["name"] for c in chain)
+                candidate = (cost, hops, leaf_key, leaf_key, list(chain))
+                if unresolved_external:
+                    # A Tier2 call with no resolved children but unresolved external/non-ops
+                    # callees is not a proven leaf; keep it only as an incomplete fallback.
+                    if best_incomplete_leaf is None or candidate[:3] < best_incomplete_leaf[:3]:
+                        best_incomplete_leaf = candidate
+                else:
+                    prev = best_by_class.get(2)
+                    if prev is None or candidate[:3] < prev[:3]:
+                        best_by_class[2] = candidate
+                continue
+            if cur_tier == 0 and is_terminal:
+                # A representative entry with no resolved callees is incomplete.
+                continue
+            for child, is_backend_leaf in resolved_children:
+                child_tier = int(child.get("tier", 2))
+                edge_cost = 0 if child_tier == cur_tier else 1
+                new_cost = cost + edge_cost
+                new_hops = hops + edge_cost
+                if is_backend_leaf:
+                    new_chain = chain + [child]
+                    leaf_key = tuple(c["name"] for c in new_chain)
+                    candidate = (new_cost, new_hops, leaf_key, leaf_key, new_chain)
+                    prev = best_by_class.get(3)
+                    if prev is None or candidate[:3] < prev[:3]:
+                        best_by_class[3] = candidate
+                    continue
+                child_key = (child["path"], child["name"])
+                if any(c["path"] == child["path"] and c["name"] == child["name"] for c in chain):
+                    continue
+                prev_best = best_seen.get(child_key)
+                if prev_best is not None and (new_cost, new_hops) >= prev_best:
+                    continue
+                best_seen[child_key] = (new_cost, new_hops)
+                counter += 1
+                heapq.heappush(
+                    pq, (new_cost, new_hops, tie + (child["name"],), counter, chain + [child])
+                )
+        best_leaf = best_by_class.get(3) or best_by_class.get(2)
+        leaf_complete = best_leaf is not None
+        if best_leaf is None:
+            best_leaf = best_incomplete_leaf
+        if best_leaf is None:
+            call_chains.append({
+                "entry": entry_name,
+                "chain": [{
+                    "symbol": edef["name"],
+                    "tier": edef["tier"],
+                    "path": edef["path"],
+                    "line": edef["line"],
+                }],
+                "hops": 0,
+                "complete": False,
+            })
+            continue
+        best_cost, best_hops, _leaf_key, _seq, chain_defs = best_leaf
+        chain_records = [{
+            "symbol": d["name"],
+            "tier": int(d.get("tier", 2)),
+            "path": d["path"],
+            "line": int(d.get("line", 0)),
+        } for d in chain_defs]
+        final_tier = int(chain_defs[-1].get("tier", 2))
+        complete = bool(leaf_complete and (final_tier >= 2))
+        call_chains.append({
+            "entry": entry_name,
+            "chain": chain_records,
+            "hops": int(best_cost),
+            "complete": complete,
+        })
+        if best_cost > max_hops:
+            max_hops = int(best_cost)
+    unresolved_list = [unresolved[k] for k in sorted(unresolved)]
+    return {
+        "call_chains": sorted(call_chains, key=lambda c: c["entry"]),
+        "max_public_to_leaf_hops": max_hops,
+        "direct_bypass_calls": direct_bypass,
+        "unresolved_calls": unresolved_list,
+    }
+
+
+# Session shell scanner (P5.S3; RULE_SESSION_SHELL_OWNERSHIP) --------------------------------------
+
+_SESSION_SHELL_FIELD_ALLOWLIST = SESSION_SHELL_FIELD_ALLOWLIST
+_SESSION_SHELL_ALLOWED_FILES = SESSION_SHELL_ALLOWED_FILES
+
+_SHELL_C_KEYWORDS = frozenset({
+    "if", "else", "for", "while", "do", "switch", "case", "default", "break",
+    "continue", "return", "goto", "sizeof", "typeof", "_Alignof", "alignof",
+    "_Static_assert", "static_assert", "struct", "union", "enum", "typedef",
+    "const", "volatile", "restrict", "static", "extern", "inline", "register",
+})
+
+_SHELL_HANDLE_DECL_RE = re.compile(
+    r"\b(?:const\s+)?(?:struct\s+(?:litenpu_session|litenpu_context)|"
+    r"(?:litenpu_session_t|litenpu_context_t))\s*(?:const\s+)?"
+    r"((?:\*\s*)?[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*(?:\*\s*)?[A-Za-z_][A-Za-z0-9_]*)*)"
+)
+_SHELL_CAST_ASSIGN_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\(\s*(?:const\s+)?"
+    r"(?:struct\s+(?:litenpu_session|litenpu_context)|"
+    r"(?:litenpu_session_t|litenpu_context_t))\s*(?:\*\s*)?\)"
+)
+_SHELL_SIMPLE_ASSIGN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*;")
+_SHELL_FORBIDDEN_STATE_FIELDS = frozenset({
+    "ops", "hooks", "backend", "bctx", "scheduler", "runner",
+})
+_SHELL_ARRAY_DECL_RE = re.compile(
+    r"(?:^|[;{}\n])\s*(?:(?:static|const|volatile|unsigned|signed)\s+)*"
+    r"(?:char|short|int|long|float|double|size_t|ssize_t|bool|"
+    r"u?int(?:8|16|32|64)_t|[A-Za-z_][A-Za-z0-9_]*_t|"
+    r"struct\s+[A-Za-z_][A-Za-z0-9_]*)\s+(?:\*\s*)?"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*\[",
+    re.MULTILINE,
+)
+
+
+def _session_shell_line_at(text: str, offset: int) -> int:
+    return text.count("\n", 0, max(0, offset)) + 1
+
+
+def _session_shell_logical_macros(comment_free: str) -> list[tuple[int, str, bool, str]]:
+    """Return `(start_line, name, func_like, body)` for every `#define` logical line."""
+    physical = comment_free.splitlines()
+    logical: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(physical):
+        start_line = idx + 1
+        buf = physical[idx]
+        while buf.endswith("\\") and idx + 1 < len(physical):
+            buf = buf[:-1] + " "
+            idx += 1
+            buf += physical[idx]
+        logical.append((start_line, buf))
+        idx += 1
+    defines: list[tuple[int, str, bool, str]] = []
+    for start_line, line in logical:
+        match = re.match(
+            r"^\s*#\s*define[ \t]+([A-Za-z_][A-Za-z0-9_]*)(\([^)]*\))?(.*)$",
+            line,
+        )
+        if not match:
+            continue
+        defines.append((
+            start_line,
+            match.group(1),
+            bool(match.group(2)),
+            match.group(3).strip(),
+        ))
+    return defines
+
+
+def _session_shell_header_function_bodies(
+    blanked: str,
+) -> list[tuple[str, int, int, int]]:
+    """Return `(name, name_offset, body_start, body_end)` for header function definitions."""
+    bodies: list[tuple[str, int, int, int]] = []
+    fn_re = re.compile(
+        r"(?m)^[ \t]*(?:static\s+inline\s+|inline\s+|static\s+)?"
+        r"[A-Za-z_][A-Za-z0-9_ \t\*]*?\b"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*\{"
+    )
+    for match in fn_re.finditer(blanked):
+        name = match.group(1)
+        if name in _SHELL_C_KEYWORDS:
+            continue
+        open_brace = blanked.find("{", match.end() - 1)
+        depth = 0
+        close = None
+        for pos in range(open_brace, len(blanked)):
+            ch = blanked[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    close = pos
+                    break
+        if close is not None:
+            bodies.append((name, match.start(1), open_brace + 1, close))
+    return bodies
+
+
+def _scan_session_shell_handle_fields(
+    rel: str,
+    blanked: str,
+    findings: list[Violation],
+) -> None:
+    handle_vars: set[str] = set()
+    for match in _SHELL_HANDLE_DECL_RE.finditer(blanked):
+        for chunk in match.group(1).split(","):
+            ident = re.search(r"[A-Za-z_][A-Za-z0-9_]*", chunk)
+            if ident:
+                handle_vars.add(ident.group(0))
+    for match in _SHELL_CAST_ASSIGN_RE.finditer(blanked):
+        handle_vars.add(match.group(1))
+    for _ in range(4):
+        changed = False
+        for match in _SHELL_SIMPLE_ASSIGN_RE.finditer(blanked):
+            lhs, rhs = match.group(1), match.group(2)
+            if rhs in handle_vars and lhs not in handle_vars:
+                handle_vars.add(lhs)
+                changed = True
+        if not changed:
+            break
+    if not handle_vars:
+        return
+    patterns = (
+        re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*->\s*([A-Za-z_][A-Za-z0-9_]*)"),
+        re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)"),
+        re.compile(r"\(\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)"),
+    )
+    for pattern in patterns:
+        for match in pattern.finditer(blanked):
+            base, field = match.group(1), match.group(2)
+            if base not in handle_vars:
+                continue
+            if field in SESSION_SHELL_FIELD_ALLOWLIST:
+                continue
+            findings.append(Violation(
+                rule=RULE_SESSION_SHELL_OWNERSHIP,
+                path=rel,
+                line=_session_shell_line_at(blanked, match.start()),
+                symbol=field,
+                message=(
+                    f"session/context handle {base} accesses non-whitelisted field "
+                    f"'{field}'; allowed fields: {sorted(SESSION_SHELL_FIELD_ALLOWLIST)}"
+                ),
+            ))
+
+
+def scan_session_shell_ownership(
+    repo_root: Path = REPO_ROOT,
+    *,
+    strict: bool = True,
+    stage: str = "P5.S3",
+    manifest: dict[str, Any] | None = None,
+) -> list[Violation]:
+    """Scan Session/Context shell files for field whitelist, macro, and ownership violations."""
+    root = Path(repo_root)
+    findings: list[Violation] = []
+    if not ownership_stage_active(stage, "P5.S3"):
+        return []
+    data = manifest or OWNERSHIP_MANIFEST
+    for message in _session_shell_manifest_failures(data):
+        findings.append(Violation(
+            rule=RULE_SESSION_SHELL_OWNERSHIP,
+            path="tools/check_layers.py",
+            line=1,
+            symbol="session_shell",
+            message=f"session shell ownership manifest: {message}",
+        ))
+
+    scan_rel_paths: set[str] = set()
+    for base_dir in ("driver/common", "driver/include/internal"):
+        directory = root / base_dir
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.iterdir()):
+            if not path.is_file() or path.suffix not in (".c", ".h"):
+                continue
+            name = path.name
+            rel = path.relative_to(root).as_posix()
+            if name.startswith("litenpu_session"):
+                if strict and rel not in SESSION_SHELL_ALLOWED_FILES:
+                    if name == "litenpu_session_internal.h":
+                        message = (
+                            "session shell ownership: litenpu_session_internal.h must be "
+                            "deleted at P5.S3; only litenpu_session.c and "
+                            "litenpu_session.h are allowed"
+                        )
+                    else:
+                        message = (
+                            "session shell ownership: only litenpu_session.c and "
+                            f"litenpu_session.h are allowed; forbidden session file {name}"
+                        )
+                    findings.append(Violation(
+                        rule=RULE_SESSION_SHELL_OWNERSHIP,
+                        path=rel,
+                        line=1,
+                        symbol=name,
+                        message=message,
+                    ))
+                scan_rel_paths.add(rel)
+            elif name.startswith("litenpu_context"):
+                scan_rel_paths.add(rel)
+
+    # Detect handle definitions relocated outside the shell files (evasion of the field scan).
+    for base_dir in ("driver/common", "driver/include/internal"):
+        directory = root / base_dir
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.iterdir()):
+            if not path.is_file() or path.suffix not in (".c", ".h"):
+                continue
+            rel = path.relative_to(root).as_posix()
+            if rel in scan_rel_paths:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for definition in parse_c_struct_definitions(text):
+                tag = definition["tag"]
+                typedef = definition["typedef"]
+                if tag in ("litenpu_session", "litenpu_context") or typedef in (
+                    "litenpu_session_t", "litenpu_context_t"
+                ):
+                    canonical = tag if tag in ("litenpu_session", "litenpu_context") else typedef[:-2]
+                    findings.append(Violation(
+                        rule=RULE_SESSION_SHELL_OWNERSHIP,
+                        path=rel,
+                        line=int(definition["line"]),
+                        symbol=canonical,
+                        message=(
+                            f"session/context handle struct {canonical} must be defined "
+                            "in its shell header, not outside the shell files"
+                        ),
+                    ))
+
+    for rel in sorted(scan_rel_paths):
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        stripped = _strip_c_comments_and_strings(text)
+        comment_free = _strip_c_comments_keep_strings(text)
+        blanked = _blank_c_preprocessor_lines(stripped)
+
+        # 1) Macro bans: no function-like macros; object-like macros only include guards/pure constants.
+        for start_line, name, func_like, body in _session_shell_logical_macros(comment_free):
+            if func_like:
+                findings.append(Violation(
+                    rule=RULE_SESSION_SHELL_OWNERSHIP,
+                    path=rel,
+                    line=int(start_line),
+                    symbol=name,
+                    message=(
+                        "session shell must not define function-like forwarding macros "
+                        f"({name})"
+                    ),
+                ))
+                continue
+            if not body:
+                # Include guard / feature guard (empty replacement).
+                continue
+            reasons: list[str] = []
+            if "->" in body:
+                reasons.append("field access '->'")
+            if "." in body:
+                reasons.append("field access/member '.'")
+            if "##" in body or "#" in body:
+                reasons.append("token-paste/stringize operator")
+            if re.search(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\(", body):
+                reasons.append("call expression")
+            if "\\" in body:
+                reasons.append("stray line-continuation/escape")
+            idents = sorted(set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", body)))
+            lower_idents = [
+                ident for ident in idents
+                if not re.fullmatch(r"[A-Z][A-Z0-9_]*", ident)
+            ]
+            if lower_idents:
+                reasons.append(f"non-constant identifier(s) {lower_idents}")
+            if reasons:
+                findings.append(Violation(
+                    rule=RULE_SESSION_SHELL_OWNERSHIP,
+                    path=rel,
+                    line=int(start_line),
+                    symbol=name,
+                    message=(
+                        "session shell object-like macro must be an include guard or pure "
+                        "constant: " + "; ".join(reasons)
+                    ),
+                ))
+
+        # 2) Handle struct field whitelist (exact whitelist; context bound IO/batch storage forbidden).
+        definitions = parse_c_struct_definitions(text)
+        for definition in definitions:
+            tag = definition["tag"]
+            typedef = definition["typedef"]
+            canonical = ""
+            if tag in ("litenpu_session", "litenpu_context"):
+                canonical = tag
+            elif typedef in ("litenpu_session_t", "litenpu_context_t"):
+                canonical = typedef[:-2]
+            if canonical:
+                bad = sorted(set(definition["fields"]) - SESSION_SHELL_FIELD_ALLOWLIST)
+                if bad:
+                    message = (
+                        f"session/context handle struct {canonical} has non-whitelisted "
+                        f"field(s): {bad}; allowed fields: "
+                        f"{sorted(SESSION_SHELL_FIELD_ALLOWLIST)}"
+                    )
+                    if canonical == "litenpu_context":
+                        bound = sorted(set(bad) & _CONTEXT_BOUND_IO_BATCH_FIELDS)
+                        if bound:
+                            message += (
+                                f"; context bound IO/batch storage {bound} belongs to "
+                                "exec_io/exec_async"
+                            )
+                    findings.append(Violation(
+                        rule=RULE_SESSION_SHELL_OWNERSHIP,
+                        path=rel,
+                        line=int(definition["line"]),
+                        symbol=canonical,
+                        message=message,
+                    ))
+            elif Path(rel).name.startswith("litenpu_context"):
+                bound = sorted(
+                    set(definition["fields"]) & _CONTEXT_BOUND_IO_BATCH_FIELDS
+                )
+                if bound:
+                    findings.append(Violation(
+                        rule=RULE_SESSION_SHELL_OWNERSHIP,
+                        path=rel,
+                        line=int(definition["line"]),
+                        symbol=str(definition["typedef"] or definition["tag"] or "context_state"),
+                        message=(
+                            "context bound IO/batch storage fields "
+                            f"{bound} may only live in exec_io/exec_async"
+                        ),
+                    ))
+
+        # 3) Handle field access check on shell handle-typed variables.
+        _scan_session_shell_handle_fields(rel, blanked, findings)
+
+        # 4) Business loops/state caches/error buffers/runner creation/direct engine calls.
+        function_bodies: list[tuple[str, int, int, int]] = []
+        if rel.endswith(".c"):
+            for fname, _is_static, line, body_start, body_end in _c_function_definitions(blanked):
+                function_bodies.append((fname, line, body_start, body_end))
+        else:
+            function_bodies.extend(_session_shell_header_function_bodies(blanked))
+
+        if rel.endswith(".c"):
+            for match in re.finditer(r"\bstatic\b", blanked):
+                findings.append(Violation(
+                    rule=RULE_SESSION_SHELL_OWNERSHIP,
+                    path=rel,
+                    line=_session_shell_line_at(blanked, match.start()),
+                    symbol="static",
+                    message="session shell must not define static/state-cache storage",
+                ))
+            for definition in definitions:
+                local_symbol = definition["tag"] or definition["typedef"] or "struct"
+                findings.append(Violation(
+                    rule=RULE_SESSION_SHELL_OWNERSHIP,
+                    path=rel,
+                    line=int(definition["line"]),
+                    symbol=local_symbol,
+                    message=(
+                        "session shell implementation must not define state structs "
+                        f"({local_symbol})"
+                    ),
+                ))
+
+        for fname, fn_line, body_start, body_end in function_bodies:
+            body = blanked[body_start:body_end]
+            allow_loop_check = (not rel.endswith(".h")) or fname.startswith(
+                ("litenpu_session_", "litenpu_context_")
+            )
+            if allow_loop_check:
+                for match in re.finditer(r"\b(for|while)\s*\(", body):
+                    line = _session_shell_line_at(blanked, body_start + match.start())
+                    findings.append(Violation(
+                        rule=RULE_SESSION_SHELL_OWNERSHIP,
+                        path=rel,
+                        line=line,
+                        symbol=match.group(1),
+                        message=(
+                            f"session shell function {fname} must not contain business loops "
+                            f"({match.group(1)})"
+                        ),
+                    ))
+            for match in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", body):
+                callee = match.group(1)
+                if callee in _SHELL_C_KEYWORDS:
+                    continue
+                if callee.startswith("litenpu_exec_core_") or callee == "litenpu_drv_memzero":
+                    continue
+                line = _session_shell_line_at(blanked, body_start + match.start())
+                if callee.startswith((
+                    "litenpu_runner_", "litenpu_scheduler_", "litenpu_executor_",
+                    "litenpu_rt_", "litenpu_runtime_", "litenpu_bo_", "litenpu_pool_",
+                    "backend_", "litenpu_backend_", "litenpu_device_",
+                )):
+                    message = (
+                        "session shell must not directly call runner/scheduler/backend/"
+                        f"engine helper {callee}()"
+                    )
+                else:
+                    message = (
+                        "session shell must only explicitly forward to litenpu_exec_core_* "
+                        f"(forbidden call {callee}())"
+                    )
+                findings.append(Violation(
+                    rule=RULE_SESSION_SHELL_OWNERSHIP,
+                    path=rel,
+                    line=line,
+                    symbol=callee,
+                    message=message,
+                ))
+            for match in re.finditer(
+                r"\b[A-Za-z_][A-Za-z0-9_]*\s*->\s*(ops|hooks|backend|bctx|scheduler|runner)\b",
+                body,
+            ):
+                line = _session_shell_line_at(blanked, body_start + match.start())
+                findings.append(Violation(
+                    rule=RULE_SESSION_SHELL_OWNERSHIP,
+                    path=rel,
+                    line=line,
+                    symbol=match.group(1),
+                    message=(
+                        "session shell must not access runner/scheduler/backend state "
+                        f"directly (->{match.group(1)})"
+                    ),
+                ))
+            for match in _SHELL_ARRAY_DECL_RE.finditer(body):
+                name = match.group(1)
+                line = _session_shell_line_at(blanked, body_start + match.start())
+                detail = (
+                    "error buffer" if ("err" in name.lower() or name == "last_error")
+                    else "local state cache/buffer"
+                )
+                findings.append(Violation(
+                    rule=RULE_SESSION_SHELL_OWNERSHIP,
+                    path=rel,
+                    line=line,
+                    symbol=name,
+                    message=f"session shell must not declare {detail} arrays ({name})",
+                ))
+            # Catch explicit member/dot calls on any receiver (e.g. dev->ops->submit()).
+            if not rel.endswith(".h"):
+                for match in re.finditer(
+                    r"->\s*(?:ops\s*->\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+                    body,
+                ):
+                    callee = match.group(1)
+                    if callee.startswith("litenpu_exec_core_"):
+                        continue
+                    line = _session_shell_line_at(blanked, body_start + match.start())
+                    findings.append(Violation(
+                        rule=RULE_SESSION_SHELL_OWNERSHIP,
+                        path=rel,
+                        line=line,
+                        symbol=callee,
+                        message=(
+                            "session shell must not invoke backend/scheduler/runner methods "
+                            f"directly (->{callee}())"
+                        ),
+                    ))
+
+        # 5) Necessary-not-sufficient session shell size check (<=150 lines).
+        if strict and rel == "driver/common/litenpu_session.c":
+            line_count = len(text.splitlines())
+            if line_count > SESSION_SHELL_MAX_SESSION_LINES:
+                findings.append(Violation(
+                    rule=RULE_SESSION_SHELL_OWNERSHIP,
+                    path=rel,
+                    line=line_count,
+                    symbol="litenpu_session.c",
+                    message=(
+                        "session shell source must be <="
+                        f"{SESSION_SHELL_MAX_SESSION_LINES} lines (actual {line_count})"
+                    ),
+                ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+# Single per-core error/diag owner scanner (P5.S4; RULE_SINGLE_ERROR_DIAG_OWNER) --------------------
+
+_DIAG_PUBLIC_TYPE = SINGLE_ERROR_DIAG_OWNER_PUBLIC_DIAG_TYPE
+_DIAG_INTERNAL_TYPE = SINGLE_ERROR_DIAG_OWNER_INTERNAL_DIAG_TYPE
+_DIAG_ERROR_HEADER = SINGLE_ERROR_DIAG_OWNER_ERROR_HEADER
+_DIAG_ERROR_STRUCT = SINGLE_ERROR_DIAG_OWNER_ERROR_STRUCT
+_DIAG_RUNTIME_HEADER = SINGLE_ERROR_DIAG_OWNER_RUNTIME_HEADER
+_DIAG_CONVERSION_FILE = SINGLE_ERROR_DIAG_OWNER_CONVERSION_FILE
+_DIAG_RUNTIME_FIELDS = {
+    ("litenpu_rt_model", "load_diag"),
+    ("litenpu_rt_workspace", "diag"),
+}
+_DIAG_PUBLIC_FIELD_NAMES = (
+    "code", "cause", "section_id", "reserved0", "step_index", "tile_index",
+    "field_offset", "expected", "actual", "required_bytes",
+    "available_bytes", "required_onchip_bytes", "available_onchip_bytes",
+)
+_DIAG_INTERNAL_FIELD_NAMES = (
+    "section_id", "reserved0", "step_index", "tile_index", "field_offset",
+    "expected", "actual", "required_bytes", "available_bytes",
+    "required_onchip_bytes", "available_onchip_bytes",
+)
+_DIAG_PUBLIC_WRITE_RE = re.compile(
+    r"(?:->|\.)\s*(" + "|".join(_DIAG_PUBLIC_FIELD_NAMES) + r")\s*=(?!=)"
+)
+_DIAG_INTERNAL_READ_RE = re.compile(
+    r"(?:->|\.)\s*(" + "|".join(_DIAG_INTERNAL_FIELD_NAMES) + r")\b"
+)
+_DIAG_AGGREGATE_RE = re.compile(
+    r"\b(?P<typedef>typedef\s+)?(?P<kind>struct|union)\s*"
+    r"(?P<tag>[A-Za-z_][A-Za-z0-9_]*)?\s*\{"
+)
+
+
+def _diag_is_excluded_path(rel: str) -> bool:
+    path = Path(rel).as_posix()
+    if path in _HWD_GENERATED_CONTRACT_RELS or Path(path).name.endswith("_gen.h"):
+        return True
+    parts = Path(path).parts
+    if any(part in ("test", "tests") for part in parts):
+        return True
+    name = parts[-1] if parts else ""
+    if name.startswith("test_") or name.endswith("_test.c") or name.endswith("_test.h"):
+        return True
+    return "/build/" in path or "/_stage/" in path
+
+
+def _diag_scan_files(root: Path) -> list[Path]:
+    files: list[Path] = []
+    for base, suffix in (("driver/common", ".c"), ("driver/include/internal", ".h")):
+        directory = root / base
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.rglob(f"*{suffix}")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root).as_posix()
+            if _diag_is_excluded_path(rel):
+                continue
+            files.append(path)
+    return sorted(files, key=lambda p: p.relative_to(root).as_posix())
+
+
+def _diag_line_at(text: str, offset: int) -> int:
+    return text.count("\n", 0, max(0, offset)) + 1
+
+
+def _diag_strip_comment_free(text: str) -> tuple[str, str, str]:
+    """Return `(comment_free, spliced, blanked)` with aligned offsets/line numbers.
+
+    `comment_free` has comments/string literals blanked while preserving
+    backslash-newline continuations (needed for logical `#define` lines).
+    `spliced` additionally neutralizes backslash-newline splices in code while
+    preserving every newline/offset. `blanked` blanks complete preprocessor
+    directives (including continuations) and splices code continuations.
+    """
+    comment_free = _strip_c_comments_and_strings(text)
+    blanked_raw = _blank_c_preprocessor_lines(comment_free)
+    spliced = re.sub(r"\\(?=\r?\n)", " ", comment_free)
+    blanked = re.sub(r"\\(?=\r?\n)", " ", blanked_raw)
+    return comment_free, spliced, blanked
+
+
+def _diag_function_records(blanked: str) -> list[dict[str, Any]]:
+    """Parse top-level C function definitions with signature/body offsets."""
+    records: list[dict[str, Any]] = []
+    n = len(blanked)
+    depth = 0
+    stmt_start = 0
+    idx = 0
+    while idx < n:
+        ch = blanked[idx]
+        if ch == "{":
+            if depth == 0:
+                header = blanked[stmt_start:idx]
+                parsed = _parse_c_function_header(header, stmt_start, blanked)
+                if parsed is not None:
+                    name, is_static, name_offset = parsed
+                    body_depth = 0
+                    close_idx: int | None = None
+                    for scan in range(idx, n):
+                        if blanked[scan] == "{":
+                            body_depth += 1
+                        elif blanked[scan] == "}":
+                            body_depth -= 1
+                            if body_depth == 0:
+                                close_idx = scan
+                                break
+                    if close_idx is not None:
+                        records.append({
+                            "name": name,
+                            "is_static": is_static,
+                            "line": _diag_line_at(blanked, name_offset),
+                            "header_start": stmt_start,
+                            "header_end": idx,
+                            "header": header,
+                            "body_start": idx + 1,
+                            "body_end": close_idx,
+                            "body": blanked[idx + 1:close_idx],
+                        })
+                        idx = close_idx + 1
+                        stmt_start = idx
+                        depth = 0
+                        continue
+                depth = 1
+            else:
+                depth += 1
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            if depth == 0:
+                stmt_start = idx + 1
+        elif ch == ";" and depth == 0:
+            stmt_start = idx + 1
+        idx += 1
+    return records
+
+
+def _diag_aggregate_definitions(blanked: str) -> list[dict[str, Any]]:
+    """Parse C `struct`/`union` definitions with body spans and typedef names."""
+    definitions: list[dict[str, Any]] = []
+    for match in _DIAG_AGGREGATE_RE.finditer(blanked):
+        brace = blanked.find("{", match.start())
+        if brace < 0:
+            continue
+        depth = 0
+        end: int | None = None
+        for idx in range(brace, len(blanked)):
+            ch = blanked[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = idx
+                    break
+        if end is None:
+            continue
+        tag = match.group("tag") or ""
+        typedef_name = ""
+        if match.group("typedef"):
+            tm = re.match(
+                r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*;",
+                blanked[end + 1:end + 200],
+            )
+            if tm:
+                typedef_name = tm.group(1)
+        definitions.append({
+            "kind": match.group("kind"),
+            "tag": tag,
+            "typedef": typedef_name,
+            "line": _diag_line_at(blanked, match.start()),
+            "header_start": match.start(),
+            "brace_start": brace,
+            "brace_end": end,
+            "body_start": brace + 1,
+            "body_end": end,
+        })
+    return definitions
+
+
+def _diag_aggregate_key(defn: dict[str, Any]) -> str:
+    if defn.get("tag"):
+        return str(defn["tag"])
+    typedef_name = str(defn.get("typedef") or "")
+    if typedef_name.endswith("_t"):
+        return typedef_name[:-2]
+    return typedef_name
+
+
+def _diag_aggregate_label(defn: dict[str, Any]) -> str:
+    tag = str(defn.get("tag") or "")
+    typedef_name = str(defn.get("typedef") or "")
+    if tag and typedef_name:
+        return f"struct {tag}/{typedef_name}"
+    if tag:
+        return f"struct {tag}"
+    if typedef_name:
+        return f"typedef struct {typedef_name}"
+    return "struct"
+
+
+def _diag_mask_nested_braces(text: str) -> str:
+    current = text
+    while "{" in current:
+        updated = re.sub(r"\{[^{}]*\}", " ", current, flags=re.DOTALL)
+        if updated == current:
+            break
+        current = updated
+    return current
+
+
+def _diag_chunk_field_names(chunk_text: str) -> list[str]:
+    cleaned = re.sub(
+        r"__attribute__\s*\(\(.*?\)\)", " ", chunk_text, flags=re.DOTALL
+    )
+    cleaned = _diag_mask_nested_braces(cleaned)
+    names = _parse_c_depth1_struct_fields(cleaned)
+    return [name for name in names if name]
+
+
+def _diag_struct_depth1_chunks(
+    blanked: str, body_start: int, body_end: int
+) -> list[tuple[int, str]]:
+    chunks: list[tuple[int, str]] = []
+    start = body_start
+    brace = paren = bracket = 0
+    for idx in range(body_start, body_end):
+        ch = blanked[idx]
+        if ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == ";" and brace == 0 and paren == 0 and bracket == 0:
+            chunks.append((start, blanked[start:idx]))
+            start = idx + 1
+    if blanked[start:body_end].strip():
+        chunks.append((start, blanked[start:body_end]))
+    return chunks
+
+
+def _diag_offset_depth_inside_struct(
+    blanked: str, offset: int, defn: dict[str, Any]
+) -> bool:
+    if not (defn["body_start"] <= offset < defn["body_end"]):
+        return False
+    depth = 0
+    for idx in range(defn["body_start"], offset):
+        ch = blanked[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+    return depth == 0
+
+
+def _diag_declaration_has_storage_class(
+    blanked: str, offset: int, body_start: int
+) -> bool:
+    start = max(body_start, offset - 400)
+    cut = max(
+        blanked.rfind(";", start, offset),
+        blanked.rfind("{", start, offset),
+        blanked.rfind("}", start, offset),
+    )
+    if cut >= 0:
+        start = cut + 1
+    prefix = blanked[start:offset]
+    return bool(re.search(r"\b(?:static|extern|typedef)\b", prefix))
+
+
+def _diag_is_typedef_name_position(
+    tokens: list[tuple[str, str, int, int]], idx: int
+) -> bool:
+    if idx > 0 and tokens[idx - 1][1] == "}":
+        if idx + 1 < len(tokens) and tokens[idx + 1][1] == ";":
+            return True
+    j = idx - 1
+    while j >= 0 and tokens[j][1] not in (";", "{", "}"):
+        if tokens[j][1] == "typedef":
+            return True
+        j -= 1
+    return False
+
+
+def _diag_function_containing(
+    records: list[dict[str, Any]], offset: int
+) -> dict[str, Any] | None:
+    for record in records:
+        if record["body_start"] <= offset < record["body_end"]:
+            return record
+    return None
+
+
+def _diag_aggregate_containing(
+    definitions: list[dict[str, Any]], offset: int
+) -> dict[str, Any] | None:
+    # Prefer the innermost aggregate span for a field token.
+    candidates = [
+        d for d in definitions
+        if d["body_start"] <= offset < d["body_end"]
+    ]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda d: d["body_end"] - d["body_start"])
+
+
+_DIAG_PUBLIC_FROM_INTERNAL_COPY_RE = re.compile(
+    r"(?:->|\.)\s*(?:" + "|".join(_DIAG_PUBLIC_FIELD_NAMES) + r")\s*=(?!=)\s*"
+    r"[^;{}]*?(?:->|\.)\s*(?:" + "|".join(_DIAG_INTERNAL_FIELD_NAMES) + r")\b"
+)
+
+
+def _diag_is_conversion_candidate(record: dict[str, Any]) -> bool:
+    header = record["header"]
+    body = record["body"]
+    has_public = bool(re.search(rf"\b{re.escape(_DIAG_PUBLIC_TYPE)}\b", header))
+    if not has_public:
+        return False
+    has_internal_header = bool(
+        re.search(rf"\b{re.escape(_DIAG_INTERNAL_TYPE)}\b", header)
+    )
+    if has_internal_header:
+        return True
+    # Fallback for a converter that fetches the internal diag through a getter
+    # and copies fields into the public out param.
+    if _DIAG_PUBLIC_FROM_INTERNAL_COPY_RE.search(body):
+        return True
+    return False
+
+
+def analyze_single_error_diag_owner(
+    repo_root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Analyze the single per-core error/diag owner contract.
+
+    Shared by `scan_single_error_diag_owner()` and `ownership_metrics.py`
+    (never duplicated in the metrics tool). Returns deterministic findings,
+    the public `char last_error[` storage declaration count, and conversion
+    helper findings metadata.
+    """
+    root = Path(repo_root)
+    data = manifest or OWNERSHIP_MANIFEST
+    findings: list[Violation] = []
+    manifest_failures = _single_error_diag_manifest_failures(data)
+    for message in manifest_failures:
+        findings.append(Violation(
+            rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+            path="tools/check_layers.py",
+            line=1,
+            symbol="single_error_diag_owner",
+            message=f"single error/diag owner manifest: {message}",
+        ))
+
+    last_error_decls: list[dict[str, Any]] = []
+    all_last_error_decls: list[dict[str, Any]] = []
+    seen_runtime_owner_fields: dict[tuple[str, str], int] = {}
+    conversion_candidates: list[dict[str, Any]] = []
+    static_public_helpers: list[dict[str, Any]] = []
+
+    for path in _diag_scan_files(root):
+        rel = path.relative_to(root).as_posix()
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        comment_free, spliced, blanked = _diag_strip_comment_free(raw_text)
+        aggregate_defs = _diag_aggregate_definitions(blanked)
+        function_records = _diag_function_records(blanked)
+        tokens = _c_tokenize_ownership(blanked)
+
+        # 1) Public `char last_error[` / other `*last_error[` storage declarations.
+        expected_struct_defs = [
+            d for d in aggregate_defs
+            if d.get("tag") == _DIAG_ERROR_STRUCT
+        ] if rel == _DIAG_ERROR_HEADER else []
+        if rel == _DIAG_ERROR_HEADER and not expected_struct_defs:
+            # Also accept positional/typedef-only definition spelling.
+            expected_struct_defs = [
+                d for d in aggregate_defs
+                if d.get("typedef") == _DIAG_ERROR_STRUCT + "_t"
+            ]
+        for m in re.finditer(
+            r"\bchar\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[", spliced
+        ):
+            field_name = m.group(1)
+            if not field_name.endswith("last_error"):
+                continue
+            offset = m.start(1)
+            line = _diag_line_at(spliced, m.start())
+            in_allowed = False
+            for defn in expected_struct_defs:
+                if _diag_offset_depth_inside_struct(blanked, offset, defn):
+                    if not _diag_declaration_has_storage_class(
+                        blanked, m.start(), defn["body_start"]
+                    ):
+                        in_allowed = True
+                    break
+            decl = {
+                "path": rel,
+                "line": line,
+                "symbol": field_name,
+                "in_allowed": in_allowed,
+                "offset": m.start(),
+            }
+            all_last_error_decls.append(decl)
+            if field_name == "last_error":
+                last_error_decls.append(decl)
+
+        # 2) Aggregate fields: public and internal load_diag state snapshots.
+        for defn in aggregate_defs:
+            label = _diag_aggregate_label(defn)
+            key = _diag_aggregate_key(defn)
+            typedef_name = str(defn.get("typedef") or "")
+            is_runtime_owner_struct = (
+                rel == _DIAG_RUNTIME_HEADER
+                and key in ("litenpu_rt_model", "litenpu_rt_workspace")
+            )
+            for chunk_start, chunk_text in _diag_struct_depth1_chunks(
+                blanked, defn["body_start"], defn["body_end"]
+            ):
+                if not chunk_text.strip():
+                    continue
+                flat = _diag_mask_nested_braces(chunk_text)
+                flat = re.sub(
+                    r"__attribute__\s*\(\(.*?\)\)", " ", flat, flags=re.DOTALL
+                )
+                flat = re.sub(r"\b(?:struct|union)\s+[A-Za-z_][A-Za-z0-9_]*\s*$",
+                              "", flat.strip())
+                public_matches = list(re.finditer(
+                    rf"\b{re.escape(_DIAG_PUBLIC_TYPE)}\b", flat
+                ))
+                internal_matches = list(re.finditer(
+                    rf"\b{re.escape(_DIAG_INTERNAL_TYPE)}\b", flat
+                ))
+                field_names = _diag_chunk_field_names(chunk_text)
+                if not field_names:
+                    field_names = [label.replace(" ", "_")]
+                for match in public_matches:
+                    line = _diag_line_at(
+                        blanked, chunk_start + match.start()
+                    )
+                    for field_name in field_names:
+                        findings.append(Violation(
+                            rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                            path=rel,
+                            line=line,
+                            symbol=field_name,
+                            message=(
+                                f"public {_DIAG_PUBLIC_TYPE} state snapshot is "
+                                f"forbidden as a struct/union field ({label}); only "
+                                "function args, caller out pointers, and local "
+                                "conversion temporaries are allowed"
+                            ),
+                        ))
+                for match in internal_matches:
+                    line = _diag_line_at(
+                        blanked, chunk_start + match.start()
+                    )
+                    cleaned = re.sub(r"\s+", " ", flat).strip()
+                    if not cleaned.endswith(";"):
+                        cleaned += ";"
+                    allowed_owner_field = False
+                    if is_runtime_owner_struct:
+                        owner_field = (
+                            "load_diag" if key == "litenpu_rt_model" else "diag"
+                        )
+                        owner_shape = re.match(
+                            rf"^(?:const\s+|volatile\s+|restrict\s+)*"
+                            rf"{re.escape(_DIAG_INTERNAL_TYPE)}\s+"
+                            rf"({re.escape(owner_field)})\s*;$",
+                            cleaned,
+                        )
+                        if owner_shape:
+                            allowed_owner_field = True
+                            seen_runtime_owner_fields[(key, owner_field)] = (
+                                seen_runtime_owner_fields.get((key, owner_field), 0) + 1
+                            )
+                            if seen_runtime_owner_fields[(key, owner_field)] > 1:
+                                findings.append(Violation(
+                                    rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                                    path=rel,
+                                    line=line,
+                                    symbol=owner_field,
+                                    message=(
+                                        "duplicate internal lp_load_diag_t owner "
+                                        f"field {key}.{owner_field} is forbidden"
+                                    ),
+                                ))
+                    elif rel == _DIAG_RUNTIME_HEADER:
+                        # Caller out-parameter config pointers (`lp_load_diag_t *diag_out`)
+                        # are not state snapshots and remain allowed in runtime config structs.
+                        out_shape = re.match(
+                            rf"^(?:const\s+)?{re.escape(_DIAG_INTERNAL_TYPE)}\s*"
+                            rf"\*\s*(?:const\s+)?([A-Za-z_][A-Za-z0-9_]*_out)\s*;$",
+                            cleaned,
+                        )
+                        if out_shape and key == "litenpu_rt_workspace_cfg":
+                            allowed_owner_field = True
+                    if allowed_owner_field:
+                        continue
+                    for field_name in field_names:
+                        findings.append(Violation(
+                            rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                            path=rel,
+                            line=line,
+                            symbol=field_name,
+                            message=(
+                                "internal lp_load_diag_t state is only allowed as "
+                                "litenpu_rt_model.load_diag or "
+                                "litenpu_rt_workspace.diag owner fields in "
+                                f"{_DIAG_RUNTIME_HEADER} ({label})"
+                            ),
+                        ))
+
+        # 3) File-scope/static public or internal diag state copies (locals are allowed).
+        paren_depth = 0
+        for idx, (kind, value, offset, line) in enumerate(tokens):
+            if value == ")" and paren_depth > 0:
+                paren_depth -= 1
+            if kind == "ident" and value in (_DIAG_PUBLIC_TYPE, _DIAG_INTERNAL_TYPE):
+                if _diag_aggregate_containing(aggregate_defs, offset) is not None:
+                    continue
+                if _diag_is_typedef_name_position(tokens, idx):
+                    pass
+                else:
+                    # Skip casts, sizeof, compound literals, and non-declaration uses.
+                    j = idx + 1
+                    while j < len(tokens) and tokens[j][1] in (
+                        "const", "volatile", "restrict"
+                    ):
+                        j += 1
+                    while j < len(tokens) and tokens[j][1] in (
+                        "*", "const", "volatile", "restrict"
+                    ):
+                        j += 1
+                    if j < len(tokens) and tokens[j][0] == "ident":
+                        name = tokens[j][1]
+                        j += 1
+                        while j < len(tokens) and tokens[j][1] == "[":
+                            # Skip a bracketed array declarator.
+                            depth = 0
+                            while j < len(tokens):
+                                if tokens[j][1] == "[":
+                                    depth += 1
+                                elif tokens[j][1] == "]":
+                                    depth -= 1
+                                    if depth == 0:
+                                        j += 1
+                                        break
+                                j += 1
+                        next_val = tokens[j][1] if j < len(tokens) else ""
+                        if next_val == "(":
+                            # Function return type / pointer-return prototype.
+                            pass
+                        elif next_val in (",", ")") and paren_depth > 0:
+                            # Function parameter declaration (allowed).
+                            pass
+                        else:
+                            enclosing_fn = _diag_function_containing(
+                                function_records, offset
+                            )
+                            if enclosing_fn is not None:
+                                # Local temporary conversion storage is allowed unless static.
+                                is_static_local = False
+                                k = idx - 1
+                                while k >= 0 and tokens[k][1] not in (";", "{", "}"):
+                                    if tokens[k][1] == "static":
+                                        is_static_local = True
+                                        break
+                                    k -= 1
+                                if is_static_local:
+                                    findings.append(Violation(
+                                        rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                                        path=rel,
+                                        line=line,
+                                        symbol=name,
+                                        message=(
+                                            f"static local {value} state copy is "
+                                            "forbidden; only function args, caller "
+                                            "out pointers, and local temporaries are allowed"
+                                        ),
+                                    ))
+                            else:
+                                # File-scope declaration or typedef alias.
+                                is_typedef_alias = False
+                                k = idx - 1
+                                while k >= 0 and tokens[k][1] not in (";", "{", "}"):
+                                    if tokens[k][1] == "typedef":
+                                        is_typedef_alias = True
+                                        break
+                                    k -= 1
+                                if not is_typedef_alias:
+                                    findings.append(Violation(
+                                        rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                                        path=rel,
+                                        line=line,
+                                        symbol=name,
+                                        message=(
+                                            f"file-scope/global {value} state copy "
+                                            "is forbidden; diagnostics stay in the "
+                                            "single owner or caller out-params"
+                                        ),
+                                    ))
+            if value == "(":
+                paren_depth += 1
+
+        # 4) Direct typedef aliases of public/internal diag types.
+        for m in re.finditer(
+            rf"\btypedef\s+(?:const\s+)?(?:struct\s+)?"
+            rf"(?:{re.escape(_DIAG_PUBLIC_TYPE)}|{re.escape(_DIAG_INTERNAL_TYPE)})"
+            rf"\s*(?:\*\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*;",
+            blanked,
+        ):
+            alias_name = m.group(1)
+            findings.append(Violation(
+                rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                path=rel,
+                line=_diag_line_at(blanked, m.start(1)),
+                symbol=alias_name,
+                message=(
+                    "diag type alias via typedef is forbidden; use the canonical "
+                    "public/internal diag types directly"
+                ),
+            ))
+
+        # 4b) Error-owner state objects: the per-core state may only be reached via
+        # the opaque `litenpu_exec_core.error` pointer; reject global/static objects,
+        # by-value copies, and state/pointer fields outside `struct litenpu_exec_core`.
+        state_paren_depth = 0
+        for idx, (kind, value, offset, line) in enumerate(tokens):
+            if value == ")" and state_paren_depth > 0:
+                state_paren_depth -= 1
+            is_state_type = kind == "ident" and value == _DIAG_ERROR_STRUCT + "_t"
+            tag_idx: int | None = None
+            if (
+                kind == "ident"
+                and value == "struct"
+                and idx + 1 < len(tokens)
+                and tokens[idx + 1][0] == "ident"
+                and tokens[idx + 1][1] == _DIAG_ERROR_STRUCT
+            ):
+                is_state_type = True
+                tag_idx = idx
+            if is_state_type:
+                base_idx = idx if tag_idx is None else tag_idx
+                after_base = idx + 1 if tag_idx is None else idx + 2
+                if after_base < len(tokens) and tokens[after_base][1] not in (
+                    "{", ";", ")", ",", "=", "[",
+                ):
+                    prev_val = tokens[base_idx - 1][1] if base_idx > 0 else ""
+                    k = base_idx - 1
+                    is_typedef_decl = prev_val in ("sizeof", "typeof")
+                    while k >= 0 and not is_typedef_decl and tokens[k][1] not in (
+                        ";", "{", "}",
+                    ):
+                        if tokens[k][1] == "typedef":
+                            is_typedef_decl = True
+                            break
+                        k -= 1
+                    j = after_base
+                    is_ptr = False
+                    while j < len(tokens) and tokens[j][1] in (
+                        "const", "volatile", "restrict",
+                    ):
+                        j += 1
+                    while j < len(tokens) and tokens[j][1] in (
+                        "*", "const", "volatile", "restrict",
+                    ):
+                        if tokens[j][1] == "*":
+                            is_ptr = True
+                        j += 1
+                    if (
+                        not is_typedef_decl
+                        and j < len(tokens)
+                        and tokens[j][0] == "ident"
+                    ):
+                        name = tokens[j][1]
+                        name_line = int(tokens[j][3])
+                        j += 1
+                        while j < len(tokens) and tokens[j][1] == "[":
+                            depth = 0
+                            while j < len(tokens):
+                                if tokens[j][1] == "[":
+                                    depth += 1
+                                elif tokens[j][1] == "]":
+                                    depth -= 1
+                                    if depth == 0:
+                                        j += 1
+                                        break
+                                j += 1
+                        next_val = tokens[j][1] if j < len(tokens) else ""
+                        is_fn_header = next_val == "("
+                        is_param = next_val in (")", ",") and state_paren_depth > 0
+                        if not is_fn_header and not is_param:
+                            container = _diag_aggregate_containing(
+                                aggregate_defs, offset
+                            )
+                            if container is not None:
+                                container_key = _diag_aggregate_key(container)
+                                if is_ptr and container_key == "litenpu_exec_core":
+                                    pass
+                                elif is_ptr:
+                                    findings.append(Violation(
+                                        rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                                        path=rel,
+                                        line=name_line,
+                                        symbol=name,
+                                        message=(
+                                            "error-owner state pointer field is only "
+                                            "allowed as the opaque litenpu_exec_core "
+                                            "owner pointer; submodule/context/session/"
+                                            "runner fields are forbidden"
+                                        ),
+                                    ))
+                                else:
+                                    findings.append(Violation(
+                                        rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                                        path=rel,
+                                        line=name_line,
+                                        symbol=name,
+                                        message=(
+                                            "by-value litenpu_exec_error_state_t field "
+                                            "is forbidden; the per-core error state is "
+                                            "owned only through the opaque execution-core "
+                                            "pointer"
+                                        ),
+                                    ))
+                            else:
+                                enclosing_fn = _diag_function_containing(
+                                    function_records, offset
+                                )
+                                if enclosing_fn is not None:
+                                    is_static_local = False
+                                    k = idx - 1
+                                    while k >= 0 and tokens[k][1] not in (";", "{", "}"):
+                                        if tokens[k][1] == "static":
+                                            is_static_local = True
+                                            break
+                                        k -= 1
+                                    if is_static_local:
+                                        findings.append(Violation(
+                                            rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                                            path=rel,
+                                            line=name_line,
+                                            symbol=name,
+                                            message=(
+                                                "static local litenpu_exec_error_state_t "
+                                                "state object is forbidden; the per-core "
+                                                "error state is allocated per execution "
+                                                "core with no global/static backing"
+                                            ),
+                                        ))
+                                    elif not is_ptr:
+                                        findings.append(Violation(
+                                            rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                                            path=rel,
+                                            line=name_line,
+                                            symbol=name,
+                                            message=(
+                                                "by-value local litenpu_exec_error_state_t "
+                                                "copy is forbidden; use only the per-core "
+                                                "owner pointer"
+                                            ),
+                                        ))
+                                else:
+                                    findings.append(Violation(
+                                        rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                                        path=rel,
+                                        line=name_line,
+                                        symbol=name,
+                                        message=(
+                                            "file-scope/global litenpu_exec_error_state_t "
+                                            "object is forbidden; the per-core error state "
+                                            "is allocated per execution core (no global/"
+                                            "static error storage)"
+                                        ),
+                                    ))
+            if value == "(":
+                state_paren_depth += 1
+
+        # 5) Conversion helper definitions / duplicate helpers / static helpers.
+        for record in function_records:
+            if _diag_is_conversion_candidate(record):
+                record = dict(record)
+                record["path"] = rel
+                conversion_candidates.append(record)
+            elif record["is_static"] and rel != _DIAG_CONVERSION_FILE:
+                if re.search(
+                    rf"\b{re.escape(_DIAG_PUBLIC_TYPE)}\b", record["header"]
+                ):
+                    record = dict(record)
+                    record["path"] = rel
+                    static_public_helpers.append(record)
+
+        # 6) Mutable internal diag getters (read-only getters must return const).
+        for m in re.finditer(
+            rf"(?m)(?:^|[;{{}}\n])\s*(?P<const>const\s+)?"
+            rf"{re.escape(_DIAG_INTERNAL_TYPE)}\s*\*\s*"
+            rf"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\(",
+            blanked,
+        ):
+            if m.group("const"):
+                continue
+            name = m.group("name")
+            if "get_diag" in name:
+                findings.append(Violation(
+                    rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                    path=rel,
+                    line=_diag_line_at(blanked, m.start("name")),
+                    symbol=name,
+                    message=(
+                        "internal lp_load_diag_t getter must return a const pointer "
+                        f"({name} returns mutable lp_load_diag_t *)"
+                    ),
+                ))
+
+        # 7) Logical `#define` aliases/wrappers referencing diag types or conversion helper.
+        # (Helper name is resolved below; collect macros per file with offsets/lines.)
+        # Stored and processed after helper selection.
+
+    # Last_error declaration cardinality/placement findings.
+    if not last_error_decls:
+        findings.append(Violation(
+            rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+            path=_DIAG_ERROR_HEADER,
+            line=1,
+            symbol="last_error",
+            message=(
+                "required per-core `char last_error[` member missing from "
+                "struct litenpu_exec_error_state in "
+                f"{_DIAG_ERROR_HEADER}"
+            ),
+        ))
+    elif not (
+        len(last_error_decls) == SINGLE_ERROR_DIAG_OWNER_LAST_ERROR_COUNT
+        and last_error_decls[0]["in_allowed"]
+    ):
+        for decl in last_error_decls:
+            detail = (
+                "must exist exactly once as a depth-1 per-core member of struct "
+                f"litenpu_exec_error_state in {_DIAG_ERROR_HEADER} (found "
+                f"{len(last_error_decls)} declaration(s)); global/static/duplicate "
+                "copies are forbidden"
+            )
+            if len(last_error_decls) == 1:
+                detail = (
+                    "`char last_error[` must be a depth-1 per-core member of "
+                    f"struct litenpu_exec_error_state in {_DIAG_ERROR_HEADER}, "
+                    "not a global/static or other-struct field"
+                )
+            findings.append(Violation(
+                rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                path=decl["path"],
+                line=int(decl["line"]),
+                symbol="last_error",
+                message=detail,
+            ))
+    # Reject any other `*last_error[` storage declaration outside the allowed per-core struct.
+    for decl in all_last_error_decls:
+        if decl["symbol"] != "last_error" and not decl["in_allowed"]:
+            findings.append(Violation(
+                rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                path=decl["path"],
+                line=int(decl["line"]),
+                symbol=decl["symbol"],
+                message=(
+                    "error buffer storage must live only in the per-core "
+                    f"litenpu_exec_error_state in {_DIAG_ERROR_HEADER}"
+                ),
+            ))
+
+    # Runtime owner internal diag fields must exist exactly once each.
+    for owner_key, owner_field in sorted(_DIAG_RUNTIME_FIELDS):
+        if seen_runtime_owner_fields.get((owner_key, owner_field), 0) == 0:
+            findings.append(Violation(
+                rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                path=_DIAG_RUNTIME_HEADER,
+                line=1,
+                symbol=owner_field,
+                message=(
+                    f"required runtime owner field {owner_key}.{owner_field} "
+                    f"(lp_load_diag_t) missing from {_DIAG_RUNTIME_HEADER}"
+                ),
+            ))
+
+    # Single public pure conversion helper in litenpu_exec_error.c.
+    correct_candidates = [
+        c for c in conversion_candidates
+        if c["path"] == _DIAG_CONVERSION_FILE and not c["is_static"]
+    ]
+    if not conversion_candidates:
+        findings.append(Violation(
+            rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+            path=_DIAG_CONVERSION_FILE,
+            line=1,
+            symbol="conversion_helper",
+            message=(
+                "missing single pure public litenpu_load_diag_t conversion helper "
+                f"definition in {_DIAG_CONVERSION_FILE}"
+            ),
+        ))
+    else:
+        for cand in conversion_candidates:
+            reasons: list[str] = []
+            if cand["path"] != _DIAG_CONVERSION_FILE:
+                reasons.append(
+                    f"conversion helper must be defined only in {_DIAG_CONVERSION_FILE}"
+                )
+            if cand["is_static"]:
+                reasons.append("conversion helper must be a non-static public function")
+            if len(conversion_candidates) != 1:
+                reasons.append(
+                    "only one conversion helper definition is allowed "
+                    f"(found {len(conversion_candidates)})"
+                )
+            if cand["path"] == _DIAG_CONVERSION_FILE and not cand["is_static"]:
+                out_param = re.search(
+                    rf"(?:^|[,(]\s*)\s*{re.escape(_DIAG_PUBLIC_TYPE)}\s*\*",
+                    cand["header"],
+                    re.MULTILINE,
+                )
+                if not out_param:
+                    reasons.append(
+                        "conversion helper must accept a caller-provided "
+                        "litenpu_load_diag_t *out parameter"
+                    )
+                if re.search(r"\bstatic\b", cand["body"]):
+                    reasons.append(
+                        "conversion helper must be a pure function (no static storage)"
+                    )
+            if reasons:
+                findings.append(Violation(
+                    rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                    path=cand["path"],
+                    line=int(cand["line"]),
+                    symbol=cand["name"],
+                    message="; ".join(sorted(set(reasons))),
+                ))
+        if not correct_candidates:
+            findings.append(Violation(
+                rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                path=_DIAG_CONVERSION_FILE,
+                line=1,
+                symbol="conversion_helper",
+                message=(
+                    "missing single pure public litenpu_load_diag_t conversion "
+                    f"helper definition in {_DIAG_CONVERSION_FILE}"
+                ),
+            ))
+    helper_names = {c["name"] for c in conversion_candidates}
+    public_fields_re = re.compile(
+        r"(?:->|\.)\s*(?:" + "|".join(_DIAG_PUBLIC_FIELD_NAMES) + r")\s*=(?!=)"
+    )
+    for helper in static_public_helpers:
+        body = helper["body"]
+        header = helper["header"]
+        pub_params = re.findall(
+            rf"\b{re.escape(_DIAG_PUBLIC_TYPE)}\s*\*\s*(?:const\s+)?"
+            r"([A-Za-z_][A-Za-z0-9_]*)",
+            header,
+        )
+        direct_write = False
+        direct_read_fields: set[str] = set()
+        for param in pub_params:
+            if re.search(
+                rf"\b{re.escape(param)}\s*->\s*(?:"
+                + "|".join(_DIAG_PUBLIC_FIELD_NAMES) + r")\s*=(?!=)",
+                body,
+            ) or re.search(
+                rf"\(\s*\*\s*{re.escape(param)}\s*\)\.\s*(?:"
+                + "|".join(_DIAG_PUBLIC_FIELD_NAMES) + r")\s*=(?!=)",
+                body,
+            ):
+                direct_write = True
+            for field in re.findall(
+                rf"\b{re.escape(param)}\s*->\s*("
+                + "|".join(_DIAG_PUBLIC_FIELD_NAMES) + r")\b",
+                body,
+            ):
+                direct_read_fields.add(field)
+        calls_single_helper = any(
+            re.search(rf"\b{re.escape(name)}\s*\(", body)
+            for name in helper_names
+        )
+        if direct_write or (
+            not calls_single_helper and len(direct_read_fields) >= 2
+        ):
+            findings.append(Violation(
+                rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                path=helper["path"],
+                line=int(helper["line"]),
+                symbol=helper["name"],
+                message=(
+                    "duplicate/dead static litenpu_load_diag_t conversion helper outside "
+                    f"{_DIAG_CONVERSION_FILE}; use the single public conversion helper"
+                ),
+            ))
+
+    # Macro aliases/wrappers referencing diag types or the conversion helper name.
+    for path in _diag_scan_files(root):
+        rel = path.relative_to(root).as_posix()
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        comment_free, _spliced, _blanked = _diag_strip_comment_free(raw_text)
+        for start_line, macro_name, _func_like, body in _session_shell_logical_macros(
+            comment_free
+        ):
+            if not body:
+                continue
+            mentions_type = bool(
+                re.search(
+                    rf"\b(?:{re.escape(_DIAG_PUBLIC_TYPE)}|"
+                    rf"{re.escape(_DIAG_INTERNAL_TYPE)})\b",
+                    body,
+                )
+            )
+            mentions_helper = any(
+                re.search(rf"\b{re.escape(name)}\b", body)
+                for name in helper_names
+            )
+            if mentions_type or mentions_helper:
+                findings.append(Violation(
+                    rule=RULE_SINGLE_ERROR_DIAG_OWNER,
+                    path=rel,
+                    line=int(start_line),
+                    symbol=macro_name,
+                    message=(
+                        "diag macro alias/wrapper is forbidden; diagnostics are "
+                        "accessed via the single owner/helper"
+                    ),
+                ))
+
+    findings = sorted(set(findings), key=lambda v: v.sort_key())
+    return {
+        "findings": findings,
+        "last_error_declaration_count": len(last_error_decls),
+        "last_error_declarations": [
+            {
+                "path": d["path"],
+                "line": int(d["line"]),
+                "symbol": d["symbol"],
+                "allowed": bool(d["in_allowed"]),
+            }
+            for d in last_error_decls
+        ],
+        "conversion_helpers": [
+            {
+                "path": c["path"],
+                "line": int(c["line"]),
+                "name": c["name"],
+                "is_static": bool(c["is_static"]),
+            }
+            for c in sorted(
+                conversion_candidates,
+                key=lambda c: (c["path"], c["line"], c["name"]),
+            )
+        ],
+        "manifest_failures": list(manifest_failures),
+    }
+
+
+def scan_single_error_diag_owner(
+    repo_root: Path = REPO_ROOT,
+    *,
+    stage: str = "P5.S4",
+    manifest: dict[str, Any] | None = None,
+) -> list[Violation]:
+    """Check unique per-core `last_error` storage and no public load_diag state copies."""
+    if not ownership_stage_active(stage, SINGLE_ERROR_DIAG_OWNER_ACTIVATION):
+        return []
+    return analyze_single_error_diag_owner(
+        repo_root, manifest=manifest
+    )["findings"]
+
+
 def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[Violation]:
     """Dispatch C/C++ boundary checks based on the repo-relative path."""
     findings: list[Violation] = []
@@ -4583,6 +9089,12 @@ def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[V
         findings.extend(scan_loader_no_layout_derivation(rel_path, text))
         findings.extend(scan_phase3a_dynamic_dispatch(rel_path, text))
         findings.extend(scan_cpu_fallback_freeze(rel_path, text))
+        findings.extend(scan_ownership_private_field_access(
+            rel_path, text, active_stage="P5.S2"
+        ))
+        findings.extend(scan_ownership_include_direction(
+            rel_path, text, stage="P5.S2"
+        ))
     return findings
 
 
@@ -4973,6 +9485,12 @@ def check_repo(
 
         if _is_text_source_file(rel):
             findings.extend(find_absolute_paths_in_text(text, rel))
+
+    # P5.S3 session/context shell ownership rule (repo-level allowlist/struct/macro/LOC scan).
+    findings.extend(scan_session_shell_ownership(root, strict=True, stage="P5.S3"))
+
+    # P5.S4 single per-core error/diag owner rule (repo-level scan).
+    findings.extend(scan_single_error_diag_owner(root, stage="P5.S4"))
 
     # Deduplicate preserving deterministic order.
     findings = sorted(set(findings), key=lambda v: v.sort_key())

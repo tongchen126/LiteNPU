@@ -135,7 +135,7 @@ typedef enum {
 /* Caller-Owned Normalized View/Layout Constraints ---------------------------------------------- */
 
 typedef struct {
-    litenpu_session_view_info_t view_info; /* normalized metadata from session_io boundary */
+    litenpu_session_view_info_t view_info; /* normalized metadata from execution core user-tensor boundary */
     bool                        has_view_info;
     bool                        require_ext_phys;
     bool                        allow_padded_canonicalize;
@@ -273,7 +273,7 @@ int litenpu_liveness_analyze_plan(
  * Conservative caller-view overlap check for two IO views sharing direct
  * external/BO memory: returns true when their logical byte spans overlap
  * (same BO or same non-NULL host data pointer with overlapping ranges).
- * Deterministic and allocation-free; implemented in the `session_io` boundary
+ * Deterministic and allocation-free; implemented in the execution-core user-tensor boundary
  * module so the liveness analyzer consumes only normalized view metadata.
  */
 bool litenpu_liveness_views_alias(

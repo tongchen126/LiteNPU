@@ -165,7 +165,6 @@ struct litenpu_runner {
     uint64_t                        workspace_bytes;
     uint64_t                        model_resident_bytes;
     uint64_t                        onchip_required_bytes;
-    lp_load_diag_t                  load_diag;
     const uint8_t                  *pkg_blob;
 
     /* Single active async request descriptors/destinations and BO pin bookkeeping. */
@@ -6361,7 +6360,6 @@ static int runner_init_common(
     r->rt_model    = rt;
     r->owns_rt_model = owns_rt;
     r->rt_ready    = true;
-    r->load_diag   = rt->load_diag;
     r->pkg_blob    = rt->pkg_blob;
     r->inputs      = rt->inputs;
     r->outputs     = rt->outputs;

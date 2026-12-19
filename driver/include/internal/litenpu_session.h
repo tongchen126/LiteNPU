@@ -107,13 +107,31 @@ int  litenpu_model_get_header(
     const litenpu_model_t *model,
     lp_pkg_v6_header_t    *hdr_out);
 litenpu_device_t *litenpu_model_get_device(const litenpu_model_t *model);
+int  litenpu_model_get_cfg(
+    const litenpu_model_t *model,
+    litenpu_model_cfg_t   *cfg_out);
+int  litenpu_model_attach_child(litenpu_model_t *model);
+void litenpu_model_release_child(litenpu_model_t *model);
 
 /* Per-Thread Execution Session (`litenpu_session_t`) & Configuration ----------------------------- */
+
+struct litenpu_exec_core;
+#ifndef LITENPU_EXEC_CORE_T_DEFINED
+#define LITENPU_EXEC_CORE_T_DEFINED
+typedef struct litenpu_exec_core litenpu_exec_core_t;
+#endif
 
 #ifndef LITENPU_SESSION_T_DEFINED
 #define LITENPU_SESSION_T_DEFINED
 typedef struct litenpu_session litenpu_session_t;
 #endif
+
+/* Session public handle: shared execution core ownership + allocation bookkeeping only. */
+struct litenpu_session {
+    litenpu_exec_core_t *core;
+    bool                 owns_heap_struct;
+    int32_t              static_slot;
+};
 
 typedef struct {
     bool                      override_runner_cfg;
@@ -161,10 +179,11 @@ typedef struct {
 } litenpu_tensor_view_t;
 
 /*
- * Normalized user-view analysis metadata produced by `litenpu_session_io.c`
- * (the sole user tensor <-> canonical descriptor boundary). Consumers such as
- * the liveness analyzer and context validation use this normalized record
- * instead of inspecting raw `litenpu_tensor_view_t` layout/dtype/stride fields.
+ * Normalized user-view analysis metadata produced by the execution core user
+ * tensor boundary (`litenpu_exec_io.c`, the sole user tensor <-> canonical
+ * descriptor boundary). Consumers such as the liveness analyzer and context
+ * validation use this normalized record instead of inspecting raw
+ * `litenpu_tensor_view_t` layout/dtype/stride fields.
  */
 typedef struct {
     uint8_t  view_dtype;
@@ -253,7 +272,7 @@ LITENPU_API int litenpu_session_run_batch(
     uint32_t                    flags,
     litenpu_run_stats_t        *stats_out);
 
-/* Internal Session Helpers (Context Wrapper Support) -------------------------------------------- */
+/* Internal User-View Boundary Helpers (implemented in `litenpu_exec_io.c`) ----------------------- */
 
 void litenpu_session_describe_io_view(
     const litenpu_io_info_t     *info,

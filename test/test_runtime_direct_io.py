@@ -928,7 +928,7 @@ _HARNESS_C = r"""
 #include <stdlib.h>
 #include <string.h>
 
-#include "litenpu_session_internal.h"
+#include "litenpu_exec_core.h"
 #include "litenpu_liveness.h"
 
 #define PROBE_OK                    0
@@ -1367,7 +1367,7 @@ static int probe_analyze_model_file(int argc, char **argv)
         PROBE_CHECK(litenpu_model_get_input_info(model, i, &info) == LITENPU_OK,
                     "get input info");
         litenpu_drv_memzero(&r, sizeof(r));
-        rc = litenpu_liveness_eval_model_io(&model->rt, (uint8_t)PROBE_ZERO, i, NULL, &r);
+        rc = litenpu_liveness_eval_model_io(litenpu_model_get_rt_model(model), (uint8_t)PROBE_ZERO, i, NULL, &r);
         probe_print_result("MODEL_IN_PLAN", &r, rc);
         view.data = (void *)&r;
         view.phys_addr = PROBE_PHYS_BASE_IN;
@@ -1384,7 +1384,7 @@ static int probe_analyze_model_file(int argc, char **argv)
         req.require_ext_phys = true;
         req.required_align_bytes = (uint32_t)LITENPU_ALIGN_BYTES;
         litenpu_drv_memzero(&r, sizeof(r));
-        rc = litenpu_liveness_eval_model_io(&model->rt, (uint8_t)PROBE_ZERO, i, &req, &r);
+        rc = litenpu_liveness_eval_model_io(litenpu_model_get_rt_model(model), (uint8_t)PROBE_ZERO, i, &req, &r);
         probe_print_result("MODEL_IN_VIEW", &r, rc);
     }
     for (i = PROBE_ZERO; i < litenpu_model_num_outputs(model) && i < PROBE_MODEL_IO_MAX; ++i) {
@@ -1398,7 +1398,7 @@ static int probe_analyze_model_file(int argc, char **argv)
         PROBE_CHECK(litenpu_model_get_output_info(model, i, &info) == LITENPU_OK,
                     "get output info");
         litenpu_drv_memzero(&r, sizeof(r));
-        rc = litenpu_liveness_eval_model_io(&model->rt, (uint8_t)PROBE_ONE, i, NULL, &r);
+        rc = litenpu_liveness_eval_model_io(litenpu_model_get_rt_model(model), (uint8_t)PROBE_ONE, i, NULL, &r);
         probe_print_result("MODEL_OUT_PLAN", &r, rc);
         view.data = (void *)&r;
         view.phys_addr = PROBE_PHYS_BASE_OUT;
@@ -1415,7 +1415,7 @@ static int probe_analyze_model_file(int argc, char **argv)
         req.require_ext_phys = true;
         req.required_align_bytes = (uint32_t)LITENPU_ALIGN_BYTES;
         litenpu_drv_memzero(&r, sizeof(r));
-        rc = litenpu_liveness_eval_model_io(&model->rt, (uint8_t)PROBE_ONE, i, &req, &r);
+        rc = litenpu_liveness_eval_model_io(litenpu_model_get_rt_model(model), (uint8_t)PROBE_ONE, i, &req, &r);
         probe_print_result("MODEL_OUT_VIEW", &r, rc);
     }
     litenpu_model_destroy(model);
@@ -1426,10 +1426,15 @@ static int probe_analyze_model_file(int argc, char **argv)
 
 static uint32_t probe_count_ext_bo(const litenpu_session_t *sess)
 {
+    const litenpu_exec_core_t *core = litenpu_exec_session_core(sess);
     uint32_t i;
     uint32_t count = PROBE_ZERO;
     for (i = PROBE_ZERO; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
-        if (sess->shape_cache[i].valid && sess->shape_cache[i].ext_bo != NULL) {
+        litenpu_exec_core_shape_cache_view_t e;
+        if (!litenpu_exec_core_shape_cache_peek(core, i, &e)) {
+            continue;
+        }
+        if (e.valid && e.has_ext_bo) {
             count += 1u;
         }
     }

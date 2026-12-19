@@ -47,7 +47,7 @@ _PROBE_C = r"""
 
 #include "litenpu_internal.h"
 #include "litenpu_session.h"
-#include "litenpu_session_internal.h"
+#include "litenpu_exec_core.h"
 #include "litenpu_runtime.h"
 #include "litenpu_runner.h"
 
@@ -374,13 +374,16 @@ static int p_run_case(const char *uri, const char *tag,
         litenpu_session_cfg_init_default(&scfg);
         P_CHECK(litenpu_session_create(c.model, &scfg, &sess) == LITENPU_OK &&
                 sess != NULL, "session create");
+        litenpu_runner_t *sess_runner = litenpu_exec_core_runner(
+            litenpu_exec_session_core(sess));
+        P_CHECK(sess_runner != NULL, "session runner accessor");
         p_make_view(&iv, &c.in_info, s_in, sih);
         p_make_view(&ov, &c.out_info, s_out, soh);
 
-        litenpu_runner_reset_io_copy_stats(sess->runner);
+        litenpu_runner_reset_io_copy_stats(sess_runner);
         memset(&st, 0, sizeof(st));
         rc = litenpu_session_run(sess, &iv, 1u, &ov, 1u, &st);
-        litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+        litenpu_runner_get_io_copy_stats(sess_runner, &cs);
         P_CHECK(rc == LITENPU_OK, "session sync direct rc");
         P_CHECK(memcmp(soh, exp_buf, exp_len) == 0, "session sync direct 0-ULP");
         P_CHECK(p_all_val(soh + exp_len, P_BO_PARENT_BYTES - exp_len,
@@ -392,13 +395,13 @@ static int p_run_case(const char *uri, const char *tag,
                 "session sync direct zero copy");
 
         p_guard_fill(soh, P_BO_PARENT_BYTES, (uint8_t)P_SENTINEL);
-        litenpu_runner_reset_io_copy_stats(sess->runner);
+        litenpu_runner_reset_io_copy_stats(sess_runner);
         memset(&ah, 0, sizeof(ah));
         rc = litenpu_session_run_async(sess, &iv, 1u, &ov, 1u, &ah);
         if (rc == LITENPU_OK) {
             rc = litenpu_session_wait(sess, ah, 5000u, &st);
         }
-        litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+        litenpu_runner_get_io_copy_stats(sess_runner, &cs);
         P_CHECK(rc == LITENPU_OK, "session async direct rc");
         P_CHECK(memcmp(soh, exp_buf, exp_len) == 0, "session async direct 0-ULP");
         P_CHECK(cs.input_copy_pass_count == 0ULL && cs.input_copy_bytes == 0ULL &&
@@ -428,10 +431,10 @@ static int p_run_case(const char *uri, const char *tag,
             items[1].num_in = 1u;
             items[1].outputs = &ov_b;
             items[1].num_out = 1u;
-            litenpu_runner_reset_io_copy_stats(sess->runner);
+            litenpu_runner_reset_io_copy_stats(sess_runner);
             memset(&st, 0, sizeof(st));
             rc = litenpu_session_run_batch(sess, items, 2u, 0u, &st);
-            litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+            litenpu_runner_get_io_copy_stats(sess_runner, &cs);
             P_CHECK(rc == LITENPU_OK, "session batch direct rc");
             P_CHECK(memcmp(soh, exp_buf, exp_len) == 0 &&
                     memcmp(soh_b, exp_buf, exp_len) == 0,

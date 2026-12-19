@@ -17,13 +17,18 @@ No FPGA or proprietary runtime SDK is required:
   availability is reported and ONNX node decisions are used as the host-side proxy.)
 * **Boundary IO / layout / copy model**: mirrors the framework-wrapper host-view
   path through the Phase 6 thin adapters (``litenpu_context_*`` ->
-  ``driver/common/litenpu_session_io.c``, the sole user tensor boundary: LOGICAL
+  ``driver/common/litenpu_exec_io.c``, the sole user tensor boundary: LOGICAL
   layout detection, fused single-pass FP32 quantize/dequantize + layout/strided
-  staging without an FP32 temp buffer, staging allocation, tensor layout
-  transpose), ``driver/common/litenpu_session.c`` (staging/cache orchestration),
-  and ``driver/common/litenpu_runner.c`` + ``litenpu_runner_rows.c`` (staging ->
-  arena input copy and arena -> staging output copy; direct-BO zero-copy is
-  skipped when layout != NONE or no BO). The ORT ``KernelComputeV2`` and ET
+  staging without an FP32 temp buffer, staging allocation, prepack, tensor layout
+  transpose), ``driver/common/litenpu_exec_shape_cache.c`` (shape cache, ext-BO,
+  staging/pin/sequence and eviction ownership), ``driver/common/litenpu_exec_core.c``
+  (execution-core lifecycle/mode orchestration), ``driver/common/litenpu_exec_async.c``
+  (async slots/batch orchestration), ``driver/common/litenpu_exec_error.c``
+  (per-core error state), ``driver/common/litenpu_session.c`` (public session
+  entry wrappers/defaults), and ``driver/common/litenpu_runner.c`` +
+  ``litenpu_runner_rows.c`` (staging -> arena input copy and arena -> staging
+  output copy; direct-BO zero-copy is skipped when layout != NONE or no BO).
+  The ORT ``KernelComputeV2`` and ET
   ``BackendInterface::execute`` wrappers build LOGICAL host views without a BO;
   the direct C / ET standalone tensor-view APIs forward caller views unchanged
   (RAW/LOGICAL and optional BO).
@@ -107,12 +112,12 @@ _SOURCE_PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("et_fixed_stack_io_views", "adapters/executorch/litenpu_et_backend.cpp", r"kMaxIoViews"),
     ("et_handle_mutex_guard", "adapters/executorch/litenpu_et_backend.cpp", r"MutexGuard\s+\w+\(handle->mu\)"),
     ("et_default_fallback_disabled", "adapters/executorch/litenpu_et_backend.cpp", r"cfg\.fallback_policy\s*=\s*LITENPU_FALLBACK_DISABLED"),
-    ("session_layout_transpose_scalar_loops", "driver/common/litenpu_session_io.c", r"static void sess_(?:pack_strided|unpack_strided|pack_layout_to_nhwc|unpack_nhwc_to_layout)\("),
-    ("session_staging_buffer_cache", "driver/common/litenpu_session.c", r"staging_host"),
-    ("session_fp32_quant_dequant_calls", "driver/common/litenpu_session_io.c", r"(?:litenpu_cpu_(?:quantize|dequantize)_f32|lp_layout_(?:quantize|dequantize)_f32_strided)\("),
+    ("session_layout_transpose_scalar_loops", "driver/common/litenpu_exec_io.c", r"static void sess_(?:pack_strided|unpack_strided|pack_layout_to_nhwc|unpack_nhwc_to_layout)\("),
+    ("session_staging_buffer_cache", "driver/common/litenpu_exec_io.c", r"staging_host"),
+    ("session_fp32_quant_dequant_calls", "driver/common/litenpu_exec_io.c", r"(?:litenpu_cpu_(?:quantize|dequantize)_f32|lp_layout_(?:quantize|dequantize)_f32_strided)\("),
     ("session_sync_single_sample_api", "driver/common/litenpu_session.c", r"int litenpu_session_run\("),
-    ("session_batch_fastpath_guard", "driver/common/litenpu_session.c", r"litenpu_runner_is_pure_hw_single_seg"),
-    ("session_shape_cache", "driver/common/litenpu_session.c", r"shape_cache\["),
+    ("session_batch_fastpath_guard", "driver/common/litenpu_exec_async.c", r"if \(!litenpu_runner_is_pure_hw_single_seg\("),
+    ("session_shape_cache", "driver/common/litenpu_exec_shape_cache.c", r"(?:sess_cache_key_matches|litenpu_exec_shape_cache_try_lookup)\("),
     ("runner_input_memcpy_to_arena", "driver/common/litenpu_runner_rows.c", r"int ltr_copy_input_rows\("),
     ("runner_output_copy_from_arena", "driver/common/litenpu_runner_rows.c", r"int ltr_copy_output_logical\("),
     ("runner_pure_hw_single_seg_check", "driver/common/litenpu_runner.c", r"bool litenpu_runner_is_pure_hw_single_seg"),
@@ -640,7 +645,7 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
     return {
         "kind": "static_estimate",
         "note": (
-            "Mirrors driver/common/litenpu_session_io.c LOGICAL-view handling (fused single-pass "
+            "Mirrors driver/common/litenpu_exec_io.c LOGICAL-view handling (fused single-pass "
             "FP32 quantize/dequantize + layout staging per MF-17, no trailing FP32 temp) and "
             "driver/common/litenpu_runner.c + litenpu_runner_rows.c staging/arena copies. "
             "Phase 6 thin adapters execute via the public litenpu_context_* API; the framework "

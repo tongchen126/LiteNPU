@@ -212,7 +212,7 @@ _RUNTIME_PROBE_C = r"""
 #include "litenpu_runtime.h"
 #include "litenpu_layout.h"
 #include "litenpu_executor.h"
-#include "litenpu_session_internal.h"
+#include "litenpu_exec_core.h"
 #include "litenpu_runner.h"
 
 static uint8_t *read_file(const char *path, size_t *len_out)
@@ -390,14 +390,14 @@ static int cmd_run(char **tok, int nt)
         }
     }
     if (ok) {
-        int is_pure = litenpu_runner_is_pure_hw_single_seg(sess->runner) ? 1 : 0;
+        int is_pure = litenpu_runner_is_pure_hw_single_seg(litenpu_exec_core_runner(litenpu_exec_session_core(sess))) ? 1 : 0;
         if (is_pure != exp_pure) {
             fprintf(stderr, "FAIL %s runner pure=%d exp=%d\n", tag, is_pure, exp_pure);
             ok = 0;
         } else if (!exp_pure) {
             litenpu_runner_async_t req;
             memset(&req, 0, sizeof(req));
-            rc = litenpu_runner_prepare_async(sess->runner, 0u, NULL, 0u,
+            rc = litenpu_runner_prepare_async(litenpu_exec_core_runner(litenpu_exec_session_core(sess)), 0u, NULL, 0u,
                                               NULL, 0u, 0u, &req);
             if (rc != LITENPU_ERR_UNSUPPORTED_OP) {
                 fprintf(stderr, "FAIL %s prepare_async rc=%d exp=%d\n",
@@ -585,7 +585,7 @@ static int cmd_direct(char **tok, int nt)
     if (ok) {
         make_view(&iv, &iinfo, in_host, in_bo);
         make_view(&ov, &oinfo, out_host, out_bo);
-        litenpu_runner_reset_io_copy_stats(sess->runner);
+        litenpu_runner_reset_io_copy_stats(litenpu_exec_core_runner(litenpu_exec_session_core(sess)));
         memset(&stats, 0, sizeof(stats));
         rc = litenpu_session_run(sess, &iv, 1u, &ov, 1u, &stats);
         if (rc != LITENPU_OK) {
@@ -599,7 +599,7 @@ static int cmd_direct(char **tok, int nt)
     }
     if (ok) {
         memset(&cs, 0, sizeof(cs));
-        if (litenpu_runner_get_io_copy_stats(sess->runner, &cs) == LITENPU_OK) {
+        if (litenpu_runner_get_io_copy_stats(litenpu_exec_core_runner(litenpu_exec_session_core(sess)), &cs) == LITENPU_OK) {
             printf("INFO DIRECT tag=%s in_copy=%llu out_copy=%llu direct_in=%llu direct_out=%llu\n",
                    tag,
                    (unsigned long long)cs.input_copy_pass_count,

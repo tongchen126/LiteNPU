@@ -10,8 +10,10 @@
 Verifies the runtime metadata pool contract introduced for B-03:
 
 * source/static object audit confirms business modules
-  (`litenpu_bo.c`, `litenpu_context.c`, `litenpu_runner.c`,
-  `litenpu_session.c`, `litenpu_session_model.c`) contain no hidden
+  (`litenpu_bo.c`, `litenpu_context.c`, `litenpu_exec_core.c`,
+  `litenpu_exec_io.c`, `litenpu_exec_shape_cache.c`, `litenpu_exec_async.c`,
+  `litenpu_exec_error.c`, `litenpu_model.c`, `litenpu_runner.c`,
+  `litenpu_session.c`) contain no hidden
   `g_static_*`/pool-spin/`g_backend_registry`/`inited` mutable globals and
   expose zero mutable global symbols in freestanding objects; default backing
   storage is owned only by `litenpu_pool.c`;
@@ -57,9 +59,20 @@ _PKG_PATH = _WORK_DIR / "pool_fixture_pkg.bin"
 _BUSINESS_TU_STEMS = (
     "litenpu_bo",
     "litenpu_context",
+    "litenpu_exec_core",
+    "litenpu_exec_io",
+    "litenpu_exec_shape_cache",
+    "litenpu_exec_async",
+    "litenpu_exec_error",
+    "litenpu_model",
     "litenpu_runner",
     "litenpu_session",
-    "litenpu_session_model",
+)
+_POOL_OWNER_TU_STEMS = (
+    "litenpu_bo",
+    "litenpu_exec_core",
+    "litenpu_model",
+    "litenpu_runner",
 )
 
 
@@ -1107,8 +1120,8 @@ class TestRuntimePoolConfig(unittest.TestCase):
                 self.assertNotIn(token, text, f"hidden global token {token!r} in {name}")
         bo_text = (com_dir / "litenpu_bo.c").read_text(encoding="utf-8")
         self.assertIn("litenpu_pool_default()", bo_text)
-        for name in _business_tu_files():
-            text = (com_dir / name).read_text(encoding="utf-8")
+        for name in _POOL_OWNER_TU_STEMS:
+            text = (com_dir / (name + ".c")).read_text(encoding="utf-8")
             self.assertIn("litenpu_pool_claim", text, f"{name} must claim via explicit pool API")
             self.assertIn("litenpu_pool_release", text, f"{name} must release via explicit pool API")
         self.assertTrue((com_dir / "litenpu_pool.c").is_file())
@@ -1266,6 +1279,12 @@ class TestRuntimePoolConfig(unittest.TestCase):
             "-Wl,-e,_start",
             str(probe_src),
             str(com_dir / "litenpu_runner.c"),
+            str(com_dir / "litenpu_exec_io.c"),
+            str(com_dir / "litenpu_exec_shape_cache.c"),
+            str(com_dir / "litenpu_exec_async.c"),
+            str(com_dir / "litenpu_exec_error.c"),
+            str(com_dir / "litenpu_exec_core.c"),
+            str(com_dir / "litenpu_model.c"),
             "-o",
             str(elf),
         ]

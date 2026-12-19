@@ -150,7 +150,7 @@ _PROBE_C = r"""
 #include "litenpu_driver.h"
 #include "litenpu_runner.h"
 #include "litenpu_session.h"
-#include "litenpu_session_internal.h"
+#include "litenpu_exec_core.h"
 #include "litenpu_runner_internal.h"
 #include "litenpu_layout.h"
 #include "litenpu_internal.h"
@@ -246,20 +246,29 @@ static void p_view_flat(litenpu_tensor_view_t *v, void *data, uint8_t dtype,
     v->shape[0] = (int64_t)bytes;
 }
 
-static sess_shape_cache_entry_t *p_find_cache(litenpu_session_t *sess,
-                                              uint8_t is_output,
-                                              uint8_t dtype,
-                                              uint8_t layout)
+static int p_find_cache(litenpu_session_t *sess,
+                        uint8_t is_output,
+                        uint8_t dtype,
+                        uint8_t layout,
+                        litenpu_exec_core_shape_cache_view_t *out)
 {
+    const litenpu_exec_core_t *core = litenpu_exec_session_core(sess);
     uint32_t i;
+    if (core == NULL || out == NULL) {
+        return P_FALSE;
+    }
     for (i = P_ZERO; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
-        sess_shape_cache_entry_t *e = &sess->shape_cache[i];
-        if (e->valid && e->is_output == is_output &&
-            e->dtype == dtype && e->layout == layout) {
-            return e;
+        litenpu_exec_core_shape_cache_view_t e;
+        if (!litenpu_exec_core_shape_cache_peek(core, i, &e)) {
+            continue;
+        }
+        if (e.valid && e.is_output == is_output &&
+            e.dtype == dtype && e.layout == layout) {
+            *out = e;
+            return P_TRUE;
         }
     }
-    return NULL;
+    return P_FALSE;
 }
 
 static int p_all_bytes(const uint8_t *buf, size_t n, uint8_t value)
@@ -582,7 +591,8 @@ static int p_run_case(int argc, char **argv)
     litenpu_tensor_view_t inv, outv;
     litenpu_run_stats_t stats;
     litenpu_runner_io_copy_stats_t cs;
-    sess_shape_cache_entry_t *cin = NULL;
+    litenpu_exec_core_shape_cache_view_t cin;
+    litenpu_runner_t *runner = NULL;
     uint8_t *out_buf = NULL;
     uint32_t logical_b;
     int rc;
@@ -729,6 +739,8 @@ static int p_run_case(int argc, char **argv)
     scfg.enable_shape_cache = true;
     P_CHECK(litenpu_session_create(model, &scfg, &sess) == LITENPU_OK && sess != NULL,
             "session create");
+    runner = litenpu_exec_core_runner(litenpu_exec_session_core(sess));
+    P_CHECK(runner != NULL, "session core runner");
     out_buf = (uint8_t *)malloc((size_t)exp_f32_a_len + (size_t)P_GUARD);
     P_CHECK(out_buf != NULL, "alloc output");
 
@@ -743,48 +755,50 @@ static int p_run_case(int argc, char **argv)
     P_CHECK(p_bytes_eq(out_buf, exp_f32_a, exp_f32_a_len), "sync fp32 logical 0-ULP");
     P_CHECK(p_all_bytes(out_buf + exp_f32_a_len, (size_t)P_GUARD, 0x5Au),
             "sync fp32 logical guard");
-    cin = p_find_cache(sess, P_ZERO, (uint8_t)LITENPU_DTYPE_FP32,
-                       (uint8_t)LITENPU_IO_LAYOUT_LOGICAL);
-    P_CHECK(cin != NULL && cin->staging_host == NULL && cin->staging_bytes ==
+    P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)LITENPU_DTYPE_FP32,
+                         (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, &cin) &&
+            !cin.has_staging && cin.staging_bytes ==
             (size_t)P_ZERO, "fused prepack acquires no staging buffer");
-    litenpu_runner_reset_io_copy_stats(sess->runner);
+    litenpu_runner_reset_io_copy_stats(runner);
     p_view_4d(&inv, fp32_b, (uint8_t)LITENPU_DTYPE_FP32,
               (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, exp_in_c, exp_in_h, exp_in_w);
     memset(out_buf, 0x5Au, (size_t)exp_f32_b_len + (size_t)P_GUARD);
     rc = litenpu_session_run(sess, &inv, P_ONE, &outv, P_ONE, &stats);
     P_CHECK(rc == LITENPU_OK, "sync fp32 logical warm");
     P_CHECK(p_bytes_eq(out_buf, exp_f32_b, exp_f32_b_len), "sync fp32 logical B 0-ULP");
-    litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+    litenpu_runner_get_io_copy_stats(runner, &cs);
     P_CHECK(cs.input_copy_pass_count == 1ULL &&
             cs.input_copy_bytes == (uint64_t)exp_storage_b &&
             cs.direct_input_binding_count == 0ULL, "sync fused copy counters");
 
     /* Legacy non-fused prepack path still allocates/uses staging when fusion is ineligible. */
     {
-        litenpu_runner_in_t rin_legacy;
-        litenpu_runner_prepack_binding_t pb_legacy;
-        sess_io_res_t res_legacy;
-        size_t bump_legacy = P_ZERO;
-        uint8_t staging_before[4];
-        (void)staging_before;
+        litenpu_exec_core_test_legacy_prepare_result_t legacy;
+        uint8_t *legacy_copy = (uint8_t *)malloc(pre_a_len);
+        P_CHECK(legacy_copy != NULL, "alloc legacy staging copy");
         p_view_4d(&inv, fp32_a, (uint8_t)LITENPU_DTYPE_FP32,
                   (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, exp_in_c, exp_in_h, exp_in_w);
-        memset(&res_legacy, 0, sizeof(res_legacy));
-        memset(&pb_legacy, 0, sizeof(pb_legacy));
-        memset(&rin_legacy, 0, sizeof(rin_legacy));
-        rc = sess_prepare_input_binding(sess, P_ZERO, &inv, false,
-                                        &bump_legacy, &rin_legacy,
-                                        &res_legacy, &pb_legacy, false);
+        memset(&legacy, 0, sizeof(legacy));
+        rc = litenpu_exec_core_test_prepare_legacy_input(
+            sess, P_ZERO, &inv, legacy_copy, pre_a_len, &legacy);
         P_CHECK(rc == LITENPU_OK, "legacy non-fused prepack prepare");
-        P_CHECK(res_legacy.staging_host != NULL &&
-                res_legacy.staging_bytes >= (size_t)exp_storage_b &&
-                pb_legacy.flags == P_ZERO &&
-                rin_legacy.data == res_legacy.staging_host &&
-                rin_legacy.byte_size == exp_storage_b,
+        P_CHECK(legacy.has_staging && legacy.staging_id != 0ULL &&
+                legacy.staging_bytes >= (size_t)exp_storage_b &&
+                legacy.prepack_flags == P_ZERO &&
+                legacy.run_uses_staging &&
+                legacy.run_byte_size == exp_storage_b &&
+                legacy.copied_bytes == pre_a_len &&
+                !legacy.copy_truncated,
                 "legacy prepack retains staging fallback");
-        P_CHECK(p_bytes_eq(res_legacy.staging_host, pre_a, pre_a_len),
+        P_CHECK(p_bytes_eq(legacy_copy, pre_a, pre_a_len),
                 "legacy prepack staging contents");
-        sess_release_io_res_list(dev, &res_legacy, 1u);
+        P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)LITENPU_DTYPE_FP32,
+                             (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, &cin) &&
+                cin.has_staging &&
+                cin.staging_id == legacy.staging_id &&
+                cin.staging_bytes >= (size_t)exp_storage_b,
+                "legacy prepack staging cached in entry");
+        free(legacy_copy);
     }
 
     /* 2. Session RAW logical sync fused prepack, INT8 output NCHW. */
@@ -793,29 +807,29 @@ static int p_run_case(int argc, char **argv)
     p_view_4d(&outv, out_buf, (uint8_t)exp_dtype,
               (uint8_t)LITENPU_IO_LAYOUT_NCHW, exp_out_c, exp_out_h, exp_out_w);
     memset(out_buf, 0x5Au, (size_t)exp_qnchw_a_len + (size_t)P_GUARD);
-    litenpu_runner_reset_io_copy_stats(sess->runner);
+    litenpu_runner_reset_io_copy_stats(runner);
     rc = litenpu_session_run(sess, &inv, P_ONE, &outv, P_ONE, &stats);
     P_CHECK(rc == LITENPU_OK, "sync raw logical run");
     P_CHECK(p_bytes_eq(out_buf, exp_qnchw_a, exp_qnchw_a_len),
             "sync raw logical 0-ULP");
-    litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+    litenpu_runner_get_io_copy_stats(runner, &cs);
     P_CHECK(cs.input_copy_pass_count == 1ULL &&
             cs.input_copy_bytes == (uint64_t)exp_storage_b,
             "sync raw logical fused counters");
-    cin = p_find_cache(sess, P_ZERO, (uint8_t)exp_dtype,
-                       (uint8_t)LITENPU_IO_LAYOUT_RAW);
-    P_CHECK(cin != NULL && cin->staging_host == NULL &&
-            cin->staging_bytes == (size_t)P_ZERO,
+    P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)exp_dtype,
+                         (uint8_t)LITENPU_IO_LAYOUT_RAW, &cin) &&
+            !cin.has_staging &&
+            cin.staging_bytes == (size_t)P_ZERO,
             "raw logical fused path acquires no staging");
     p_view_flat(&inv, qlog_b, (uint8_t)exp_dtype,
                 (uint8_t)LITENPU_IO_LAYOUT_RAW, logical_b);
     memset(out_buf, 0x5Au, (size_t)exp_qnchw_b_len + (size_t)P_GUARD);
-    litenpu_runner_reset_io_copy_stats(sess->runner);
+    litenpu_runner_reset_io_copy_stats(runner);
     rc = litenpu_session_run(sess, &inv, P_ONE, &outv, P_ONE, &stats);
     P_CHECK(rc == LITENPU_OK, "sync raw logical warm run");
     P_CHECK(p_bytes_eq(out_buf, exp_qnchw_b, exp_qnchw_b_len),
             "sync raw logical warm 0-ULP");
-    litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+    litenpu_runner_get_io_copy_stats(runner, &cs);
     P_CHECK(cs.input_copy_pass_count == 1ULL &&
             cs.input_copy_bytes == (uint64_t)exp_storage_b,
             "sync raw logical warm fused counters");
@@ -828,18 +842,21 @@ static int p_run_case(int argc, char **argv)
         p_view_4d(&outv, out_buf, (uint8_t)LITENPU_DTYPE_FP32,
                   (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, exp_out_c, exp_out_h, exp_out_w);
         memset(out_buf, 0x5Au, (size_t)exp_f32_a_len + (size_t)P_GUARD);
-        litenpu_runner_reset_io_copy_stats(sess->runner);
+        litenpu_runner_reset_io_copy_stats(runner);
         rc = litenpu_session_run_async(sess, &inv, P_ONE, &outv, P_ONE, &ah);
         if (rc == LITENPU_OK) {
             rc = litenpu_session_wait(sess, ah, 5000u, &stats);
         }
         P_CHECK(rc == LITENPU_OK, "async fp32 logical");
         P_CHECK(p_bytes_eq(out_buf, exp_f32_a, exp_f32_a_len), "async fp32 0-ULP");
-        litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+        litenpu_runner_get_io_copy_stats(runner, &cs);
         P_CHECK(cs.input_copy_pass_count == 1ULL &&
                 cs.input_copy_bytes == (uint64_t)exp_storage_b,
                 "async fused copy counters");
-        P_CHECK(cin->staging_host == NULL, "async fused acquires no staging");
+        P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)exp_dtype,
+                             (uint8_t)LITENPU_IO_LAYOUT_RAW, &cin) &&
+                !cin.has_staging && cin.staging_bytes == (size_t)P_ZERO,
+                "async fused acquires no staging");
     }
 
     /* 4. Batch (2 items) FP32 LOGICAL fused prepack. */
@@ -863,16 +880,19 @@ static int p_run_case(int argc, char **argv)
         items[0].outputs = &outs[0]; items[0].num_out = P_ONE;
         items[1].inputs = &ins[1]; items[1].num_in = P_ONE;
         items[1].outputs = &outs[1]; items[1].num_out = P_ONE;
-        litenpu_runner_reset_io_copy_stats(sess->runner);
+        litenpu_runner_reset_io_copy_stats(runner);
         rc = litenpu_session_run_batch(sess, items, P_TWO, P_ZERO, &stats);
         P_CHECK(rc == LITENPU_OK, "batch fp32 logical");
         P_CHECK(p_bytes_eq(out_buf, exp_f32_a, exp_f32_a_len) &&
                 p_bytes_eq(out2, exp_f32_b, exp_f32_b_len), "batch fp32 0-ULP");
-        litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+        litenpu_runner_get_io_copy_stats(runner, &cs);
         P_CHECK(cs.input_copy_pass_count == 2ULL &&
                 cs.input_copy_bytes == 2ULL * (uint64_t)exp_storage_b,
                 "batch fused copy counters");
-        P_CHECK(cin->staging_host == NULL, "batch fused acquires no staging");
+        P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)exp_dtype,
+                             (uint8_t)LITENPU_IO_LAYOUT_RAW, &cin) &&
+                !cin.has_staging && cin.staging_bytes == (size_t)P_ZERO,
+                "batch fused acquires no staging");
         free(out2);
     }
 
@@ -894,12 +914,12 @@ static int p_run_case(int argc, char **argv)
         inv.bo = bo;
         inv.bo_offset = 0ULL;
         memset(out_buf, 0x5Au, (size_t)exp_qnchw_a_len + (size_t)P_GUARD);
-        litenpu_runner_reset_io_copy_stats(sess->runner);
+        litenpu_runner_reset_io_copy_stats(runner);
         rc = litenpu_session_run(sess, &inv, P_ONE, &outv, P_ONE, &stats);
         P_CHECK(rc == LITENPU_OK, "native BO sync run");
         P_CHECK(p_bytes_eq(out_buf, exp_qnchw_a, exp_qnchw_a_len),
                 "native BO sync 0-ULP");
-        litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+        litenpu_runner_get_io_copy_stats(runner, &cs);
         P_CHECK(cs.direct_input_binding_count == 1ULL &&
                 cs.input_copy_pass_count == 0ULL &&
                 cs.input_copy_bytes == 0ULL, "native BO direct zero-copy counters");
@@ -908,41 +928,50 @@ static int p_run_case(int argc, char **argv)
         /* Warm repeat with variant B stays direct and exact. */
         memcpy(bo_host, pre_b, pre_b_len);
         memset(out_buf, 0x5Au, (size_t)exp_qnchw_b_len + (size_t)P_GUARD);
-        litenpu_runner_reset_io_copy_stats(sess->runner);
+        litenpu_runner_reset_io_copy_stats(runner);
         rc = litenpu_session_run(sess, &inv, P_ONE, &outv, P_ONE, &stats);
         P_CHECK(rc == LITENPU_OK, "native BO sync warm");
         P_CHECK(p_bytes_eq(out_buf, exp_qnchw_b, exp_qnchw_b_len),
                 "native BO warm 0-ULP");
-        litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+        litenpu_runner_get_io_copy_stats(runner, &cs);
         P_CHECK(cs.direct_input_binding_count == 1ULL &&
                 cs.input_copy_pass_count == 0ULL &&
                 cs.input_copy_bytes == 0ULL, "native BO warm zero-copy counters");
-        cin = NULL;
         {
+            const litenpu_exec_core_t *core = litenpu_exec_session_core(sess);
+            int found = P_FALSE;
             uint32_t ci;
+            memset(&cin, 0, sizeof(cin));
             for (ci = P_ZERO; ci < LITENPU_SESSION_SHAPE_CACHE; ++ci) {
-                sess_shape_cache_entry_t *ce = &sess->shape_cache[ci];
-                if (ce->valid && ce->is_output == P_ZERO &&
-                    ce->dtype == (uint8_t)exp_dtype &&
-                    ce->layout == (uint8_t)LITENPU_IO_LAYOUT_RAW &&
-                    ce->view_span_bytes == (uint64_t)exp_storage_b) {
+                litenpu_exec_core_shape_cache_view_t ce;
+                if (!litenpu_exec_core_shape_cache_peek(core, ci, &ce)) {
+                    continue;
+                }
+                if (ce.valid && ce.is_output == P_ZERO &&
+                    ce.dtype == (uint8_t)exp_dtype &&
+                    ce.layout == (uint8_t)LITENPU_IO_LAYOUT_RAW &&
+                    ce.view_span_bytes == (uint64_t)exp_storage_b) {
                     cin = ce;
+                    found = P_TRUE;
                     break;
                 }
             }
+            P_CHECK(found == P_TRUE, "native BO cache entry found");
         }
-        P_CHECK(cin != NULL && cin->staging_host == NULL &&
-                cin->staging_bytes == (size_t)P_ZERO,
+        P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)exp_dtype,
+                             (uint8_t)LITENPU_IO_LAYOUT_RAW, &cin) &&
+                !cin.has_staging &&
+                cin.staging_bytes == (size_t)P_ZERO,
                 "native BO path needs no input staging");
-        cin = p_find_cache(sess, P_ZERO, (uint8_t)exp_dtype,
-                           (uint8_t)LITENPU_IO_LAYOUT_RAW);
-
+        P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)exp_dtype,
+                             (uint8_t)LITENPU_IO_LAYOUT_RAW, &cin),
+                "native BO cache find");
         /* Async native BO direct. */
         {
             litenpu_async_handle_t ah;
             memcpy(bo_host, pre_a, pre_a_len);
             memset(out_buf, 0x5Au, (size_t)exp_qnchw_a_len + (size_t)P_GUARD);
-            litenpu_runner_reset_io_copy_stats(sess->runner);
+            litenpu_runner_reset_io_copy_stats(runner);
             rc = litenpu_session_run_async(sess, &inv, P_ONE, &outv, P_ONE, &ah);
             if (rc == LITENPU_OK) {
                 rc = litenpu_session_wait(sess, ah, 5000u, &stats);
@@ -950,7 +979,7 @@ static int p_run_case(int argc, char **argv)
             P_CHECK(rc == LITENPU_OK, "native BO async");
             P_CHECK(p_bytes_eq(out_buf, exp_qnchw_a, exp_qnchw_a_len),
                     "native BO async 0-ULP");
-            litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+            litenpu_runner_get_io_copy_stats(runner, &cs);
             P_CHECK(cs.direct_input_binding_count == 1ULL &&
                     cs.input_copy_pass_count == 0ULL &&
                     cs.input_copy_bytes == 0ULL,
@@ -977,12 +1006,12 @@ static int p_run_case(int argc, char **argv)
             inv.bo = parent;
             inv.bo_offset = 64ULL;
             memset(out_buf, 0x5Au, (size_t)exp_qnchw_a_len + (size_t)P_GUARD);
-            litenpu_runner_reset_io_copy_stats(sess->runner);
+            litenpu_runner_reset_io_copy_stats(runner);
             rc = litenpu_session_run(sess, &inv, P_ONE, &outv, P_ONE, &stats);
             P_CHECK(rc == LITENPU_OK, "native subview BO run");
             P_CHECK(p_bytes_eq(out_buf, exp_qnchw_a, exp_qnchw_a_len),
                     "native subview BO 0-ULP");
-            litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+            litenpu_runner_get_io_copy_stats(runner, &cs);
             P_CHECK(cs.direct_input_binding_count == 1ULL &&
                     cs.input_copy_pass_count == 0ULL &&
                     cs.input_copy_bytes == 0ULL,
@@ -1069,17 +1098,19 @@ static int p_run_case(int argc, char **argv)
                         (uint8_t)LITENPU_IO_LAYOUT_RAW, logical_b);
             inv.bo = lbo;
             memset(out_buf, 0x5Au, (size_t)exp_qnchw_a_len + (size_t)P_GUARD);
-            litenpu_runner_reset_io_copy_stats(sess->runner);
+            litenpu_runner_reset_io_copy_stats(runner);
             rc = litenpu_session_run(sess, &inv, P_ONE, &outv, P_ONE, &stats);
             P_CHECK(rc == LITENPU_OK, "explicit RAW logical BO run");
             P_CHECK(p_bytes_eq(out_buf, exp_qnchw_a, exp_qnchw_a_len),
                     "explicit RAW logical BO 0-ULP");
-            litenpu_runner_get_io_copy_stats(sess->runner, &cs);
+            litenpu_runner_get_io_copy_stats(runner, &cs);
             P_CHECK(cs.input_copy_pass_count == 1ULL &&
                     cs.input_copy_bytes == (uint64_t)exp_storage_b &&
                     cs.direct_input_binding_count == 0ULL,
                     "explicit RAW logical BO fused counters");
-            P_CHECK(cin->staging_host == NULL,
+            P_CHECK(p_find_cache(sess, P_ZERO, (uint8_t)exp_dtype,
+                                 (uint8_t)LITENPU_IO_LAYOUT_RAW, &cin) &&
+                    !cin.has_staging && cin.staging_bytes == (size_t)P_ZERO,
                     "explicit RAW logical BO fused path acquires no staging");
             P_CHECK(litenpu_bo_free(dev, lbo) == LITENPU_OK, "free logical BO");
         }
@@ -1651,7 +1682,7 @@ class TestPrepackCopyFusion(unittest.TestCase):
         self.assertIn("litenpu_drv_memset", internal)
         self.assertIn("litenpu_drv_memcpy_fwd", internal)
         self.assertIn("litenpu_drv_memcpy_bwd", internal)
-        session_io = (_REPO_ROOT / "driver" / "common" / "litenpu_session_io.c").read_text(
+        session_io = (_REPO_ROOT / "driver" / "common" / "litenpu_exec_io.c").read_text(
             encoding="utf-8"
         )
         self.assertIn("litenpu_runner_prepack_binding_t", session_io)

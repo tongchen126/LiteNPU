@@ -287,7 +287,7 @@ _PROBE_C = r"""
 
 #include "litenpu_internal.h"
 #include "litenpu_session.h"
-#include "litenpu_session_internal.h"
+#include "litenpu_exec_core.h"
 #include "litenpu_runtime.h"
 #include "litenpu_context.h"
 
@@ -821,7 +821,7 @@ static int probe_run_gt16(const char *fixdir)
     CHECK(memcmp(out_buf, exp_bytes, exp_len) == 0, "gt16 async first 0-ULP");
     CHECK(async_first_count == PROBE_TWO &&
           async_first_bytes ==
-              (size_t)PROBE_TWO * (size_t)PROBE_GT16_IO * sizeof(sess_io_res_t),
+              (size_t)PROBE_TWO * (size_t)PROBE_GT16_IO * litenpu_exec_core_io_res_size(),
           "gt16 cold async allocates one tracking pair per slot");
     probe_count_reset();
     probe_count_enable();

@@ -3078,6 +3078,520 @@ static int test_workspace_recovery(const char *fixdir)
     return PROBE_RESULT_OK;
 }
 
+/* Test Mode 11: Single Error/Diag Owner Behavior & Isolation ----------------------------------- */
+
+static int probe_err_matches(
+    const char *err,
+    const char *needle,
+    int         rc)
+{
+    char suffix[32];
+    int n;
+
+    if (err == NULL || needle == NULL) {
+        return PROBE_RESULT_FAIL;
+    }
+    if (strstr(err, needle) == NULL) {
+        return PROBE_RESULT_FAIL;
+    }
+    if (rc != LITENPU_OK) {
+        n = snprintf(suffix, sizeof(suffix), " (rc=%d)", rc);
+        if (n <= 0 || (size_t)n >= sizeof(suffix)) {
+            return PROBE_RESULT_FAIL;
+        }
+        if (strstr(err, suffix) == NULL) {
+            return PROBE_RESULT_FAIL;
+        }
+    }
+    return PROBE_RESULT_OK;
+}
+
+static int probe_diag_extra_fields_zero(const litenpu_load_diag_t *d)
+{
+    return (d != NULL &&
+            d->section_id == (uint16_t)PROBE_ZERO &&
+            d->reserved0 == (uint16_t)PROBE_ZERO &&
+            d->step_index == (uint32_t)PROBE_ZERO &&
+            d->tile_index == (uint32_t)PROBE_ZERO &&
+            d->field_offset == (uint32_t)PROBE_ZERO &&
+            d->expected == PROBE_U64_ZERO &&
+            d->actual == PROBE_U64_ZERO &&
+            d->required_onchip_bytes == (uint32_t)PROBE_ZERO &&
+            d->available_onchip_bytes == (uint32_t)PROBE_ZERO) ? PROBE_RESULT_OK : PROBE_RESULT_FAIL;
+}
+
+static int probe_diag_cleared_poison(const litenpu_load_diag_t *d)
+{
+    const uint16_t p16 = (uint16_t)((uint32_t)PROBE_OUT_SENTINEL * 0x0101u);
+    const uint32_t p32 = ((uint32_t)PROBE_OUT_SENTINEL * 0x01010101u);
+    const uint64_t p64 = ((uint64_t)p32 << 32) | (uint64_t)p32;
+
+    return (d != NULL &&
+            d->section_id != p16 &&
+            d->reserved0 != p16 &&
+            d->step_index != p32 &&
+            d->tile_index != p32 &&
+            d->field_offset != p32 &&
+            d->expected != p64 &&
+            d->actual != p64 &&
+            d->required_bytes != p64 &&
+            d->available_bytes != p64 &&
+            d->required_onchip_bytes != p32 &&
+            d->available_onchip_bytes != p32) ? PROBE_RESULT_OK : PROBE_RESULT_FAIL;
+}
+
+typedef struct {
+    litenpu_session_t     *sess;
+    const litenpu_model_t *model;
+    const uint8_t         *in_buf;
+    const uint8_t         *exp_buf;
+    size_t                 out_len;
+    uint8_t               *out_buf;
+    uint32_t               rounds;
+    uint32_t               ok;
+    uint32_t               bad;
+    pthread_barrier_t     *barrier;
+} probe_ts_arg_t;
+
+static void *probe_ts_worker(void *arg)
+{
+    probe_ts_arg_t *a = (probe_ts_arg_t *)arg;
+    litenpu_tensor_view_t in_v;
+    litenpu_tensor_view_t out_v;
+    litenpu_run_stats_t stats;
+    uint32_t round;
+
+    a->ok = PROBE_ZERO;
+    a->bad = PROBE_ZERO;
+    if (probe_make_views_for_model(
+            a->model, &in_v, (void *)(uintptr_t)a->in_buf, &out_v, a->out_buf) !=
+        PROBE_RESULT_OK) {
+        a->bad = PROBE_ONE;
+        return NULL;
+    }
+    (void)pthread_barrier_wait(a->barrier);
+    for (round = PROBE_ZERO; round < a->rounds; ++round) {
+        int rc;
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        rc = litenpu_session_run(a->sess, NULL, PROBE_ONE, &out_v, PROBE_ONE, &stats);
+        if (rc != LITENPU_ERR_NULL_PTR) {
+            a->bad += PROBE_ONE;
+            continue;
+        }
+        probe_fill_sentinel(a->out_buf, a->out_len);
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        rc = litenpu_session_run(a->sess, &in_v, PROBE_ONE, &out_v, PROBE_ONE, &stats);
+        if (rc == LITENPU_OK && stats.logical_ops > PROBE_U64_ZERO &&
+            probe_check_output(a->out_buf, a->exp_buf, a->out_len) == PROBE_RESULT_OK) {
+            a->ok += PROBE_ONE;
+        } else {
+            a->bad += PROBE_ONE;
+        }
+    }
+    return NULL;
+}
+
+static int test_error_owner(const char *fixdir)
+{
+    static const char *const k_ctx_needle[PROBE_NUM_CONTEXTS] = {
+        "NULL inputs array",
+        "Input tensor count mismatch",
+        "Unknown model IO binding name",
+        "NULL items array in litenpu_context_run_batch"
+    };
+    static const char *const k_sess_needle[PROBE_NUM_CONTEXTS] = {
+        "NULL inputs/outputs array",
+        "Input/output tensor count mismatch",
+        "NULL argument in litenpu_session_run_batch",
+        "Invalid num_items or flags in litenpu_session_run_batch"
+    };
+    litenpu_device_t *dev = NULL;
+    litenpu_model_t *model = NULL;
+    litenpu_model_t *bad_model = NULL;
+    litenpu_io_info_t in_info;
+    litenpu_io_info_t out_info;
+    probe_variant_t variants[PROBE_NUM_VARIANTS];
+    litenpu_context_cfg_t ccfg;
+    litenpu_context_cfg_t bad_cfg;
+    litenpu_session_cfg_t scfg;
+    litenpu_context_t *ctxs[PROBE_NUM_CONTEXTS];
+    litenpu_session_t *sessions[PROBE_NUM_CONTEXTS];
+    litenpu_context_t *tmp_ctx = NULL;
+    litenpu_delegate_t *dlg = NULL;
+    litenpu_tensor_view_t in_v;
+    litenpu_tensor_view_t out_v;
+    litenpu_run_stats_t stats;
+    litenpu_load_diag_t pdiag;
+    const char *cptr[PROBE_NUM_CONTEXTS];
+    const char *sptr[PROBE_NUM_CONTEXTS];
+    char saved_ctx[PROBE_NUM_CONTEXTS][PROBE_ERR_COPY_CAP];
+    char saved_sess[PROBE_NUM_CONTEXTS][PROBE_ERR_COPY_CAP];
+    char first_err[PROBE_ERR_COPY_CAP];
+    uint8_t *out = NULL;
+    uint8_t *pkg = NULL;
+    size_t pkg_len = (size_t)PROBE_ZERO;
+    uint64_t model_req;
+    pthread_barrier_t ts_barrier;
+    pthread_t ts_threads[PROBE_TWO];
+    probe_ts_arg_t ts_args[PROBE_TWO];
+    uint8_t *ts_outs[PROBE_TWO];
+    char pkg_path[PROBE_PATH_CAP];
+    uint32_t i;
+    int rc;
+
+    memset(variants, PROBE_ZERO, sizeof(variants));
+    memset(ts_outs, PROBE_ZERO, sizeof(ts_outs));
+    PROBE_CHECK(probe_path_join(pkg_path, sizeof(pkg_path), fixdir, "pkg.bin") == PROBE_RESULT_OK,
+          "error owner pkg path");
+    pkg = probe_read_file(pkg_path, &pkg_len);
+    PROBE_CHECK(pkg != NULL && pkg_len > (size_t)PROBE_ZERO, "read error owner pkg");
+    PROBE_CHECK(probe_open_mock_dev(&dev) == LITENPU_OK && dev != NULL,
+          "open error owner mock dev");
+    PROBE_CHECK(probe_load_model_fixture(dev, fixdir, &model) == LITENPU_OK && model != NULL,
+          "load error owner model");
+    PROBE_CHECK(probe_get_single_io(model, &in_info, &out_info) == PROBE_RESULT_OK,
+          "error owner IO meta");
+    PROBE_CHECK(probe_load_variants(
+              fixdir, variants, PROBE_NUM_VARIANTS,
+              in_info.byte_size, out_info.byte_size) == PROBE_RESULT_OK,
+          "load error owner variants");
+
+    /* Model load/admission diagnostics: success, failure before core creation, stale reset. */
+    memset(&pdiag, (int)PROBE_OUT_SENTINEL, sizeof(pdiag));
+    PROBE_CHECK(litenpu_model_get_load_diag(model, &pdiag) == LITENPU_OK,
+          "get_load_diag success call");
+    PROBE_CHECK(pdiag.code == LITENPU_OK &&
+          pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_NONE &&
+          pdiag.required_bytes > PROBE_U64_ZERO,
+          "get_load_diag success fields");
+    model_req = pdiag.required_bytes;
+    PROBE_CHECK(litenpu_model_get_load_diag(NULL, &pdiag) == LITENPU_ERR_NULL_PTR,
+          "get_load_diag NULL model");
+    PROBE_CHECK(litenpu_model_get_load_diag(model, NULL) == LITENPU_ERR_NULL_PTR,
+          "get_load_diag NULL out");
+
+    memset(&pdiag, (int)PROBE_OUT_SENTINEL, sizeof(pdiag));
+    rc = litenpu_model_load_buffer_ex(
+        dev, pkg, (size_t)PROBE_FOUR, NULL, &bad_model, &pdiag);
+    PROBE_CHECK(rc == LITENPU_ERR_PKG_TRUNCATED && bad_model == NULL,
+          "pre-core truncated model load failure");
+    PROBE_CHECK(pdiag.code == rc && pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_PACKAGE &&
+          litenpu_load_diag_cause_name(pdiag.cause) != NULL,
+          "pre-core truncated model diag mapping");
+    PROBE_CHECK(probe_diag_cleared_poison(&pdiag) == PROBE_RESULT_OK,
+          "pre-core truncated diag cleared sentinel extra fields");
+
+    memset(&pdiag, (int)PROBE_OUT_SENTINEL, sizeof(pdiag));
+    rc = litenpu_model_load_buffer_ex(dev, pkg, pkg_len, NULL, NULL, &pdiag);
+    PROBE_CHECK(rc == LITENPU_ERR_NULL_PTR,
+          "pre-core NULL arg model load failure");
+    PROBE_CHECK(pdiag.code == LITENPU_ERR_NULL_PTR &&
+          pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_INVALID_ARGUMENT &&
+          pdiag.required_bytes == PROBE_U64_ZERO &&
+          pdiag.available_bytes == PROBE_U64_ZERO &&
+          probe_diag_extra_fields_zero(&pdiag) == PROBE_RESULT_OK,
+          "pre-core NULL arg diag no stale fields");
+
+    memset(&pdiag, (int)PROBE_OUT_SENTINEL, sizeof(pdiag));
+    litenpu_load_diag_init(&pdiag);
+    PROBE_CHECK(pdiag.code == LITENPU_OK && pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_NONE &&
+          pdiag.required_bytes == PROBE_U64_ZERO &&
+          pdiag.available_bytes == PROBE_U64_ZERO &&
+          probe_diag_extra_fields_zero(&pdiag) == PROBE_RESULT_OK,
+          "load_diag_init clears sentinel");
+
+    litenpu_context_cfg_init_default(&ccfg);
+    bad_cfg = ccfg;
+    bad_cfg.preferred_core = PROBE_FOUR;
+    memset(&pdiag, (int)PROBE_OUT_SENTINEL, sizeof(pdiag));
+    rc = litenpu_model_create_context_ex(model, &bad_cfg, &tmp_ctx, &pdiag);
+    PROBE_CHECK(rc == LITENPU_ERR_INVALID_ARG && tmp_ctx == NULL,
+          "create_context_ex bad cfg rc");
+    PROBE_CHECK(pdiag.code == rc &&
+          pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_INVALID_ARGUMENT &&
+          pdiag.expected == (uint64_t)PROBE_FOUR &&
+          pdiag.actual == (uint64_t)PROBE_ONE &&
+          pdiag.required_bytes == PROBE_U64_ZERO &&
+          pdiag.available_bytes == PROBE_U64_ZERO,
+          "create_context_ex bad cfg diag mapping");
+
+    memset(&pdiag, (int)PROBE_OUT_SENTINEL, sizeof(pdiag));
+    rc = litenpu_model_create_context_ex(model, &ccfg, &tmp_ctx, &pdiag);
+    PROBE_CHECK(rc == LITENPU_OK && tmp_ctx != NULL,
+          "create_context_ex success after bad cfg");
+    PROBE_CHECK(pdiag.code == LITENPU_OK &&
+          pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_NONE &&
+          pdiag.required_bytes > PROBE_U64_ZERO &&
+          pdiag.available_bytes > PROBE_U64_ZERO &&
+          probe_diag_extra_fields_zero(&pdiag) == PROBE_RESULT_OK,
+          "create_context_ex success diag resets stale expected fields");
+    litenpu_context_destroy(tmp_ctx);
+    tmp_ctx = NULL;
+
+    rc = litenpu_model_create_context_ex(model, &bad_cfg, &tmp_ctx, &pdiag);
+    PROBE_CHECK(rc == LITENPU_ERR_INVALID_ARG && tmp_ctx == NULL,
+          "create_context_ex repeated bad cfg rc");
+    PROBE_CHECK(pdiag.code == rc &&
+          pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_INVALID_ARGUMENT &&
+          pdiag.required_bytes == PROBE_U64_ZERO &&
+          pdiag.available_bytes == PROBE_U64_ZERO &&
+          pdiag.required_onchip_bytes == (uint32_t)PROBE_ZERO &&
+          pdiag.available_onchip_bytes == (uint32_t)PROBE_ZERO,
+          "create_context_ex failure clears stale success bytes");
+
+    memset(&pdiag, (int)PROBE_OUT_SENTINEL, sizeof(pdiag));
+    PROBE_CHECK(litenpu_model_get_load_diag(model, &pdiag) == LITENPU_OK &&
+          pdiag.code == LITENPU_OK &&
+          pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_NONE &&
+          pdiag.required_bytes == model_req,
+          "model load diag independent of context diagnostics");
+
+    /* Create N contexts and N sessions sharing the immutable model. */
+    litenpu_context_cfg_init_default(&ccfg);
+    litenpu_session_cfg_init_default(&scfg);
+    PROBE_CHECK(scfg.thread_safe, "session default thread_safe enabled");
+    memset(ctxs, PROBE_ZERO, sizeof(ctxs));
+    memset(sessions, PROBE_ZERO, sizeof(sessions));
+    for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+        PROBE_CHECK(litenpu_model_create_context(model, &ccfg, &ctxs[i]) == LITENPU_OK &&
+              ctxs[i] != NULL, "create error owner context");
+        PROBE_CHECK(litenpu_session_create(model, &scfg, &sessions[i]) == LITENPU_OK &&
+              sessions[i] != NULL, "create error owner session");
+    }
+    out = probe_alloc_out_buf(variants[PROBE_ZERO].out_len);
+    PROBE_CHECK(out != NULL, "alloc error owner out");
+    PROBE_CHECK(probe_make_views_for_model(
+              model, &in_v, (void *)(uintptr_t)variants[PROBE_ZERO].in, &out_v, out) ==
+          PROBE_RESULT_OK, "error owner views");
+
+    /* Per-core error storage must be distinct for every live context/session. */
+    for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+        uint32_t j;
+        cptr[i] = litenpu_context_last_error(ctxs[i]);
+        sptr[i] = litenpu_session_last_error(sessions[i]);
+        PROBE_CHECK(cptr[i] != NULL && sptr[i] != NULL,
+              "last_error pointers non-null");
+        PROBE_CHECK(strlen(cptr[i]) == (size_t)PROBE_ZERO &&
+              strlen(sptr[i]) == (size_t)PROBE_ZERO,
+              "new context/session errors empty");
+        for (j = PROBE_ZERO; j < i; ++j) {
+            PROBE_CHECK(cptr[i] != cptr[j] && sptr[i] != sptr[j] &&
+                  cptr[i] != sptr[j] && sptr[i] != cptr[j],
+                  "per-core error storage pointers distinct");
+        }
+    }
+
+    /* Trigger distinct failures on each context and session; verify isolation. */
+    for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        if (i == PROBE_ZERO) {
+            rc = litenpu_context_run(ctxs[i], NULL, PROBE_ONE, &out_v, PROBE_ONE, &stats);
+        } else if (i == PROBE_ONE) {
+            rc = litenpu_context_run(ctxs[i], &in_v, PROBE_ZERO, &out_v, PROBE_ONE, &stats);
+        } else if (i == PROBE_TWO) {
+            rc = litenpu_context_bind_io(ctxs[i], "missing_io_name", &in_v);
+        } else {
+            rc = litenpu_context_run_batch(ctxs[i], NULL, PROBE_TWO, PROBE_ZERO, &stats);
+        }
+        PROBE_CHECK(rc != LITENPU_OK, "context failure triggered");
+        PROBE_CHECK(litenpu_context_last_error(ctxs[i]) == cptr[i],
+              "context error pointer stable after set");
+        PROBE_CHECK(probe_err_matches(cptr[i], k_ctx_needle[i], rc) == PROBE_RESULT_OK,
+              "context error message/rc format");
+        (void)snprintf(saved_ctx[i], sizeof(saved_ctx[i]), "%s", cptr[i]);
+    }
+    for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+        litenpu_batch_item_t item;
+        memset(&item, PROBE_ZERO, sizeof(item));
+        item.inputs = &in_v;
+        item.num_in = PROBE_ONE;
+        item.outputs = &out_v;
+        item.num_out = PROBE_ONE;
+        memset(&stats, PROBE_ZERO, sizeof(stats));
+        if (i == PROBE_ZERO) {
+            rc = litenpu_session_run(sessions[i], NULL, PROBE_ONE, &out_v, PROBE_ONE, &stats);
+        } else if (i == PROBE_ONE) {
+            rc = litenpu_session_run(sessions[i], &in_v, PROBE_ZERO, &out_v, PROBE_ONE, &stats);
+        } else if (i == PROBE_TWO) {
+            rc = litenpu_session_run_batch(sessions[i], NULL, PROBE_TWO, PROBE_ZERO, &stats);
+        } else {
+            rc = litenpu_session_run_batch(sessions[i], &item, PROBE_ZERO, PROBE_ZERO, &stats);
+        }
+        PROBE_CHECK(rc != LITENPU_OK, "session failure triggered");
+        PROBE_CHECK(litenpu_session_last_error(sessions[i]) == sptr[i],
+              "session error pointer stable after set");
+        PROBE_CHECK(probe_err_matches(sptr[i], k_sess_needle[i], rc) == PROBE_RESULT_OK,
+              "session error message/rc format");
+        (void)snprintf(saved_sess[i], sizeof(saved_sess[i]), "%s", sptr[i]);
+    }
+    for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+        uint32_t j;
+        PROBE_CHECK(litenpu_context_last_error(ctxs[i]) == cptr[i] &&
+              strcmp(cptr[i], saved_ctx[i]) == 0,
+              "context error isolated across N contexts");
+        PROBE_CHECK(litenpu_session_last_error(sessions[i]) == sptr[i] &&
+              strcmp(sptr[i], saved_sess[i]) == 0,
+              "session error isolated across N sessions");
+        for (j = PROBE_ZERO; j < PROBE_NUM_CONTEXTS; ++j) {
+            if (i != j) {
+                PROBE_CHECK(cptr[i] != cptr[j] && sptr[i] != sptr[j],
+                      "N-context/session error pointers remain distinct");
+            }
+        }
+    }
+
+    /* Overwrite semantics + pointer lifetime + clear on success (context 0). */
+    (void)snprintf(first_err, sizeof(first_err), "%s", litenpu_context_last_error(ctxs[PROBE_ZERO]));
+    memset(&stats, PROBE_ZERO, sizeof(stats));
+    rc = litenpu_context_run(
+        ctxs[PROBE_ZERO], &in_v, PROBE_ZERO, &out_v, PROBE_ONE, &stats);
+    PROBE_CHECK(rc == LITENPU_ERR_INVALID_ARG, "context overwrite failure rc");
+    PROBE_CHECK(litenpu_context_last_error(ctxs[PROBE_ZERO]) == cptr[PROBE_ZERO] &&
+          strcmp(first_err, cptr[PROBE_ZERO]) != 0 &&
+          probe_err_matches(cptr[PROBE_ZERO], "Input tensor count mismatch", rc) ==
+              PROBE_RESULT_OK,
+          "context error overwrite in place");
+    for (i = PROBE_ONE; i < PROBE_NUM_CONTEXTS; ++i) {
+        PROBE_CHECK(litenpu_context_last_error(ctxs[i]) == cptr[i] &&
+              strcmp(cptr[i], saved_ctx[i]) == 0,
+              "context overwrite isolated");
+    }
+    probe_fill_sentinel(out, variants[PROBE_ZERO].out_len);
+    memset(&stats, PROBE_ZERO, sizeof(stats));
+    PROBE_CHECK(litenpu_context_run(
+              ctxs[PROBE_ZERO], &in_v, PROBE_ONE, &out_v, PROBE_ONE, &stats) == LITENPU_OK,
+          "context success clears error");
+    PROBE_CHECK(probe_check_output(out, variants[PROBE_ZERO].exp,
+              variants[PROBE_ZERO].out_len) == PROBE_RESULT_OK,
+          "context post-clear 0-ULP");
+    PROBE_CHECK(litenpu_context_last_error(ctxs[PROBE_ZERO]) == cptr[PROBE_ZERO] &&
+          strlen(cptr[PROBE_ZERO]) == (size_t)PROBE_ZERO,
+          "context clear keeps pointer and empties string");
+    for (i = PROBE_ONE; i < PROBE_NUM_CONTEXTS; ++i) {
+        PROBE_CHECK(strcmp(cptr[i], saved_ctx[i]) == 0,
+              "context clear isolated");
+    }
+
+    /* Overwrite semantics + pointer lifetime + clear on success (session 0). */
+    (void)snprintf(first_err, sizeof(first_err), "%s", litenpu_session_last_error(sessions[PROBE_ZERO]));
+    memset(&stats, PROBE_ZERO, sizeof(stats));
+    rc = litenpu_session_run(
+        sessions[PROBE_ZERO], &in_v, PROBE_ZERO, &out_v, PROBE_ONE, &stats);
+    PROBE_CHECK(rc == LITENPU_ERR_INVALID_ARG, "session overwrite failure rc");
+    PROBE_CHECK(litenpu_session_last_error(sessions[PROBE_ZERO]) == sptr[PROBE_ZERO] &&
+          strcmp(first_err, sptr[PROBE_ZERO]) != 0 &&
+          probe_err_matches(sptr[PROBE_ZERO], "Input/output tensor count mismatch", rc) ==
+              PROBE_RESULT_OK,
+          "session error overwrite in place");
+    for (i = PROBE_ONE; i < PROBE_NUM_CONTEXTS; ++i) {
+        PROBE_CHECK(litenpu_session_last_error(sessions[i]) == sptr[i] &&
+              strcmp(sptr[i], saved_sess[i]) == 0,
+              "session overwrite isolated");
+    }
+    probe_fill_sentinel(out, variants[PROBE_ZERO].out_len);
+    memset(&stats, PROBE_ZERO, sizeof(stats));
+    PROBE_CHECK(litenpu_session_run(
+              sessions[PROBE_ZERO], &in_v, PROBE_ONE, &out_v, PROBE_ONE, &stats) == LITENPU_OK,
+          "session success clears error");
+    PROBE_CHECK(probe_check_output(out, variants[PROBE_ZERO].exp,
+              variants[PROBE_ZERO].out_len) == PROBE_RESULT_OK,
+          "session post-clear 0-ULP");
+    PROBE_CHECK(litenpu_session_last_error(sessions[PROBE_ZERO]) == sptr[PROBE_ZERO] &&
+          strlen(sptr[PROBE_ZERO]) == (size_t)PROBE_ZERO,
+          "session clear keeps pointer and empties string");
+    for (i = PROBE_ONE; i < PROBE_NUM_CONTEXTS; ++i) {
+        PROBE_CHECK(strcmp(sptr[i], saved_sess[i]) == 0,
+              "session clear isolated");
+    }
+    PROBE_CHECK(litenpu_context_last_error(NULL) != NULL &&
+          strlen(litenpu_context_last_error(NULL)) > (size_t)PROBE_ZERO,
+          "NULL context last_error remains nonempty");
+    PROBE_CHECK(litenpu_session_last_error(NULL) != NULL &&
+          strlen(litenpu_session_last_error(NULL)) > (size_t)PROBE_ZERO,
+          "NULL session last_error remains nonempty");
+
+    /* thread_safe session concurrent calls preserve rc format and clear semantics. */
+    for (i = PROBE_ZERO; i < PROBE_TWO; ++i) {
+        ts_outs[i] = probe_alloc_out_buf(variants[PROBE_ZERO].out_len);
+        PROBE_CHECK(ts_outs[i] != NULL, "alloc thread-safe output");
+        memset(&ts_args[i], PROBE_ZERO, sizeof(ts_args[i]));
+        ts_args[i].sess = sessions[PROBE_ZERO];
+        ts_args[i].model = model;
+        ts_args[i].in_buf = variants[PROBE_ZERO].in;
+        ts_args[i].exp_buf = variants[PROBE_ZERO].exp;
+        ts_args[i].out_len = variants[PROBE_ZERO].out_len;
+        ts_args[i].out_buf = ts_outs[i];
+        ts_args[i].rounds = PROBE_TWO;
+    }
+    PROBE_CHECK(pthread_barrier_init(&ts_barrier, NULL, PROBE_TWO) == 0,
+          "thread-safe barrier init");
+    for (i = PROBE_ZERO; i < PROBE_TWO; ++i) {
+        ts_args[i].barrier = &ts_barrier;
+        PROBE_CHECK(pthread_create(&ts_threads[i], NULL, probe_ts_worker, &ts_args[i]) == 0,
+              "thread-safe worker create");
+    }
+    for (i = PROBE_ZERO; i < PROBE_TWO; ++i) {
+        PROBE_CHECK(pthread_join(ts_threads[i], NULL) == 0, "thread-safe worker join");
+        PROBE_CHECK(ts_args[i].bad == PROBE_ZERO &&
+              ts_args[i].ok == ts_args[i].rounds,
+              "thread-safe session concurrent calls 0-ULP");
+    }
+    (void)pthread_barrier_destroy(&ts_barrier);
+    PROBE_CHECK(litenpu_session_last_error(sessions[PROBE_ZERO]) == sptr[PROBE_ZERO] &&
+          strlen(sptr[PROBE_ZERO]) == (size_t)PROBE_ZERO,
+          "thread-safe session final success clears error");
+    for (i = PROBE_ONE; i < PROBE_NUM_CONTEXTS; ++i) {
+        PROBE_CHECK(strcmp(sptr[i], saved_sess[i]) == 0,
+              "thread-safe session isolated from other sessions");
+    }
+
+    /* Delegate last_error forwards through the shared per-core error owner. */
+    rc = litenpu_delegate_init(PROBE_WRAP_MOCK_URI, pkg, pkg_len, NULL, &dlg);
+    PROBE_CHECK(rc == LITENPU_OK && dlg != NULL, "delegate init for error owner");
+    PROBE_CHECK(litenpu_delegate_last_error(dlg) != NULL &&
+          strlen(litenpu_delegate_last_error(dlg)) == (size_t)PROBE_ZERO,
+          "delegate initial last_error empty");
+    memset(&stats, PROBE_ZERO, sizeof(stats));
+    rc = litenpu_delegate_execute(dlg, NULL, PROBE_ONE, &out_v, PROBE_ONE, &stats);
+    PROBE_CHECK(rc == LITENPU_ERR_NULL_PTR &&
+          probe_err_matches(litenpu_delegate_last_error(dlg),
+                            "NULL inputs/outputs array", rc) == PROBE_RESULT_OK,
+          "delegate last_error forwards shared session error");
+    probe_fill_sentinel(out, variants[PROBE_ZERO].out_len);
+    memset(&stats, PROBE_ZERO, sizeof(stats));
+    PROBE_CHECK(litenpu_delegate_execute(
+              dlg, &in_v, PROBE_ONE, &out_v, PROBE_ONE, &stats) == LITENPU_OK,
+          "delegate executes after failure");
+    PROBE_CHECK(probe_check_output(out, variants[PROBE_ZERO].exp,
+              variants[PROBE_ZERO].out_len) == PROBE_RESULT_OK &&
+          strlen(litenpu_delegate_last_error(dlg)) == (size_t)PROBE_ZERO,
+          "delegate success clears shared error");
+    litenpu_delegate_destroy(dlg);
+    dlg = NULL;
+
+    for (i = PROBE_ZERO; i < PROBE_NUM_CONTEXTS; ++i) {
+        litenpu_context_destroy(ctxs[i]);
+        ctxs[i] = NULL;
+        litenpu_session_destroy(sessions[i]);
+        sessions[i] = NULL;
+    }
+    for (i = PROBE_ZERO; i < PROBE_TWO; ++i) {
+        free(ts_outs[i]);
+        ts_outs[i] = NULL;
+    }
+    free(out);
+    out = NULL;
+    litenpu_model_destroy(model);
+    model = NULL;
+    litenpu_close(dev);
+    dev = NULL;
+    free(pkg);
+    pkg = NULL;
+    probe_free_variants(variants, PROBE_NUM_VARIANTS);
+    printf("PASS error_owner\n");
+    return PROBE_RESULT_OK;
+}
+
 /* Main Dispatch -------------------------------------------------------------------------------- */
 
 int main(int argc, char **argv)
@@ -3129,6 +3643,10 @@ int main(int argc, char **argv)
         }
     } else if (strcmp(mode, "workspace_recovery") == 0) {
         if (test_workspace_recovery(fixdir) != PROBE_RESULT_OK) {
+            return PROBE_RESULT_FAIL;
+        }
+    } else if (strcmp(mode, "error_owner") == 0) {
+        if (test_error_owner(fixdir) != PROBE_RESULT_OK) {
             return PROBE_RESULT_FAIL;
         }
     } else {
@@ -3424,6 +3942,104 @@ class TestContextConcurrency(unittest.TestCase):
 
     def test_10_context_workspace_recovery_cancel_timeout_watchdog_stress(self) -> None:
         self._run_mode("workspace_recovery")
+
+    def test_11_single_error_diag_owner_isolation_load_diag_and_delegate(self) -> None:
+        self._run_mode("error_owner")
+
+    def test_12_error_owner_single_storage_conversion_invariants(self) -> None:
+        """Compile/source invariant probe: one per-core error buffer, one converter."""
+        driver_common = _REPO_ROOT / "driver" / "common"
+        driver_internal = _REPO_ROOT / "driver" / "include" / "internal"
+        stripped: dict[str, str] = {}
+        for base in (driver_common, driver_internal):
+            for path in sorted(base.glob("*")):
+                if path.suffix not in (".c", ".h") or path.name.endswith("_gen.h"):
+                    continue
+                text = path.read_text(encoding="utf-8")
+                text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+                text = re.sub(r"//[^\n]*", "", text)
+                stripped[path.relative_to(_REPO_ROOT).as_posix()] = text
+
+        last_error_decls = [
+            (rel, m.group(0))
+            for rel, text in stripped.items()
+            for m in re.finditer(r"\bchar\s+last_error\s*\[", text)
+        ]
+        self.assertEqual(
+            [rel for rel, _ in last_error_decls],
+            ["driver/include/internal/litenpu_exec_error_internal.h"],
+            last_error_decls,
+        )
+        err_hdr = stripped["driver/include/internal/litenpu_exec_error_internal.h"]
+        err_struct = re.search(
+            r"struct\s+litenpu_exec_error_state\s*\{(.*?)\}\s*;",
+            err_hdr,
+            flags=re.S,
+        )
+        self.assertIsNotNone(err_struct)
+        assert err_struct is not None
+        self.assertIn("char last_error[", err_struct.group(1))
+        self.assertIn("ctx_last_error", err_struct.group(1))
+        self.assertIn("err_spin", err_struct.group(1))
+        self.assertNotIn("load_diag", err_struct.group(1))
+
+        # No public/internally copied load_diag snapshot fields in any scanned struct body.
+        for rel, text in stripped.items():
+            bodies = re.findall(r"\bstruct\s+[A-Za-z_][A-Za-z0-9_]*\s*\{(.*?)\}\s*;", text, flags=re.S)
+            for body in bodies:
+                self.assertIsNone(
+                    re.search(r"\blitenpu_load_diag_t\s+[A-Za-z_]", body),
+                    f"public litenpu_load_diag_t snapshot field in {rel}",
+                )
+                if rel != "driver/include/internal/litenpu_runtime.h":
+                    self.assertIsNone(
+                        re.search(r"\blp_load_diag_t\s+[A-Za-z_]", body),
+                        f"internal lp_load_diag_t field outside runtime owner in {rel}",
+                    )
+
+        runner_rel = "driver/common/litenpu_runner.c"
+        ctx_rel = "driver/common/litenpu_context.c"
+        sess_rel = "driver/common/litenpu_session.c"
+        err_c_rel = "driver/common/litenpu_exec_error.c"
+        core_c_rel = "driver/common/litenpu_exec_core.c"
+        model_c_rel = "driver/common/litenpu_model.c"
+        core_h_rel = "driver/include/internal/litenpu_exec_core.h"
+        runner_text = stripped[runner_rel]
+        self.assertIsNone(re.search(r"\bload_diag\b", runner_text))
+        for rel in (ctx_rel, sess_rel):
+            self.assertIsNone(re.search(r"\blast_error\b", stripped[rel]))
+            self.assertIsNone(re.search(r"\bload_diag\b", stripped[rel]))
+
+        # Single pure conversion helper defined once in the error owner; no private-header leak.
+        conv_defs = [
+            rel for rel, text in stripped.items()
+            if rel.endswith(".c") and re.search(
+                r"\bvoid\s+litenpu_exec_error_load_diag_convert\s*\([^;]*?\)\s*\{",
+                text,
+                flags=re.S,
+            )
+        ]
+        self.assertEqual(conv_defs, [err_c_rel])
+        self.assertIn(
+            "void litenpu_exec_error_load_diag_convert(",
+            stripped[core_h_rel],
+        )
+        conv_users = sorted(
+            rel for rel, text in stripped.items()
+            if re.search(r"\blitenpu_exec_error_load_diag_convert\s*\(", text)
+        )
+        self.assertEqual(len(conv_users), 4)
+        for rel in (core_c_rel, err_c_rel, model_c_rel, core_h_rel):
+            self.assertIn(rel, conv_users)
+        error_hdr_includers: list[str] = []
+        for base in (_REPO_ROOT / "driver" / "common", _REPO_ROOT / "driver" / "include"):
+            for path in sorted(base.rglob("*")):
+                if path.suffix not in (".c", ".h"):
+                    continue
+                text = path.read_text(encoding="utf-8")
+                if re.search(r'#\s*include\s*"litenpu_exec_error_internal\.h"', text):
+                    error_hdr_includers.append(path.relative_to(_REPO_ROOT).as_posix())
+        self.assertEqual(error_hdr_includers, ["driver/common/litenpu_exec_error.c"])
 
 
 if __name__ == "__main__":

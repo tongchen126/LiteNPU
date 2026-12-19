@@ -142,8 +142,8 @@ def _manifest_sources(var_name: str) -> list[Path]:
     """Resolve a make source variable from canonical ``driver/sources.mk``.
 
     The driver's source manifest is the single source of truth for split modules (for example
-    ``litenpu_session_io.c`` and the mock/baremetal backends), so probes compiled here track it
-    without duplicating hardcoded C source lists.
+    ``litenpu_exec_{core,io,shape_cache,async,error}.c`` and the mock/baremetal backends), so
+    probes compiled here track it without duplicating hardcoded C source lists.
     """
     if not _SOURCES_MK.is_file():
         raise AssertionError(f"canonical driver source manifest missing: {_SOURCES_MK}")

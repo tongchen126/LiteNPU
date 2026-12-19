@@ -1940,10 +1940,16 @@ static int scenario_create_alloc_sweep(const char *pure_path)
     MF_CHECK(ok == 1, "session create sweep reached success");
     ok = 0;
     for (k = 1u; k <= 48u; ++k) {
+        litenpu_context_cfg_t ccfg;
         litenpu_context_t *ctx = NULL;
+        litenpu_load_diag_t diag;
         int rc;
+        litenpu_context_cfg_init_default(&ccfg);
+        ccfg.enable_hw_baking = true;
+        ccfg.timeout_ms = 1000u;
+        memset(&diag, 0, sizeof(diag));
         e.fc.host_alloc_fail_at = e.fc.host_alloc_calls + k;
-        rc = mf_ctx_create(&e, &ctx);
+        rc = litenpu_model_create_context_ex(e.model, &ccfg, &ctx, &diag);
         e.fc.host_alloc_fail_at = 0u;
         if (rc == LITENPU_OK) {
             MF_CHECK(ctx != NULL, "create sweep ctx nonnull");
@@ -1953,6 +1959,13 @@ static int scenario_create_alloc_sweep(const char *pure_path)
         }
         MF_CHECK(rc == LITENPU_ERR_NO_MEM, "context create failure NO_MEM");
         MF_CHECK(ctx == NULL, "context create failure output null");
+        if (k == 1u) {
+            MF_CHECK(diag.code == LITENPU_ERR_NO_MEM &&
+                     diag.cause == LITENPU_LOAD_DIAG_CAUSE_HOST_ALLOC &&
+                     diag.required_bytes == 4720ULL &&
+                     diag.available_bytes == 0ULL,
+                     "context host-alloc failure diag preserves legacy required_bytes 4720");
+        }
         MF_CHECK(mf_active_bos(&e.fc) == model_bos &&
                  e.fc.bo_bytes_live == model_bytes &&
                  e.fc.host_live == model_host &&

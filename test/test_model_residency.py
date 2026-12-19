@@ -450,6 +450,12 @@ def _compile_baremetal_static_check(cc: list[str], env: dict[str, str]) -> None:
         (_STATIC_CHECK_SRC, obj_dir / "baremetal_pool_budget_check.o", flags),
         (com_dir / "litenpu_runtime.c", obj_dir / "litenpu_runtime.o", flags),
         (com_dir / "litenpu_context.c", obj_dir / "litenpu_context.o", flags),
+        (com_dir / "litenpu_exec_core.c", obj_dir / "litenpu_exec_core.o", flags),
+        (com_dir / "litenpu_exec_io.c", obj_dir / "litenpu_exec_io.o", flags),
+        (com_dir / "litenpu_exec_shape_cache.c", obj_dir / "litenpu_exec_shape_cache.o", flags),
+        (com_dir / "litenpu_exec_async.c", obj_dir / "litenpu_exec_async.o", flags),
+        (com_dir / "litenpu_exec_error.c", obj_dir / "litenpu_exec_error.o", flags),
+        (com_dir / "litenpu_model.c", obj_dir / "litenpu_model.o", flags),
         (com_dir / "litenpu_session.c", obj_dir / "litenpu_session.o", flags),
     ]
     last_error = ""
@@ -1017,9 +1023,11 @@ class TestModelResidency(unittest.TestCase):
         self.assertGreater(
             bss_bytes, 500000, f"unexpectedly small static pool .bss={bss_bytes}"
         )
-        # Compile the changed runner/context/session_model/runtime units freestanding RV32 too.
-        for stem in ("litenpu_runner", "litenpu_context", "litenpu_session_model",
-                     "litenpu_runtime"):
+        # Compile the changed runner/context/exec-core owner/model/runtime units freestanding RV32 too.
+        for stem in ("litenpu_runner", "litenpu_context", "litenpu_exec_core",
+                     "litenpu_exec_io", "litenpu_exec_shape_cache",
+                     "litenpu_exec_async", "litenpu_exec_error",
+                     "litenpu_model", "litenpu_runtime"):
             src_path = com_dir / (stem + ".c")
             obj = obj_dir / (stem + ".o")
             c = subprocess.run(

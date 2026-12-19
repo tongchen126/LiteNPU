@@ -29,6 +29,7 @@ _NEW_PHASE3A_RULES = cl.PHASE3A_RULES
 _NEW_PHASE3B_RULES = cl.PHASE3B_RULES
 _NEW_PHASE4_RULES = cl.PHASE4_RULES
 _CPU_FALLBACK_FREEZE_RULES = cl.CPU_FALLBACK_FREEZE_RULES
+_OWNERSHIP_RULES = cl.OWNERSHIP_RULES
 _LEGACY_BAN_RULES = cl.LEGACY_BAN_RULES
 
 _LINT_TMP_ROOT = cl.REPO_ROOT / "build" / "refactor" / "P3B" / "tools_lint" / "lint_tests"
@@ -101,6 +102,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             *_NEW_PHASE3B_RULES,
             *_NEW_PHASE4_RULES,
             *_CPU_FALLBACK_FREEZE_RULES,
+            *_OWNERSHIP_RULES,
         ):
             self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)
         self.assertEqual(
@@ -112,6 +114,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                     *_NEW_PHASE3B_RULES,
                     *_NEW_PHASE4_RULES,
                     *_CPU_FALLBACK_FREEZE_RULES,
+                    *_OWNERSHIP_RULES,
                 )
             ],
             [],
@@ -148,6 +151,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             baseline_rules.isdisjoint(_CPU_FALLBACK_FREEZE_RULES),
             f"CPU fallback freeze rules must not be baselined: "
             f"{sorted(baseline_rules.intersection(_CPU_FALLBACK_FREEZE_RULES))}",
+        )
+        self.assertTrue(
+            baseline_rules.isdisjoint(_OWNERSHIP_RULES),
+            f"ownership rules must not be baselined: "
+            f"{sorted(baseline_rules.intersection(_OWNERSHIP_RULES))}",
         )
         self.assertNotIn(
             cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
@@ -1064,10 +1072,12 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
     def test_07_new_rule_violations_never_baselined(self):
         new_rules = set(_NEW_PHASE3A_RULES) | set(_NEW_PHASE4_RULES)
         legacy_rules = set(_LEGACY_BAN_RULES)
+        ownership_rules = set(_OWNERSHIP_RULES)
         for entry in self.baseline.get("exceptions", []):
             if isinstance(entry, dict):
                 self.assertNotIn(entry.get("rule"), new_rules, entry)
                 self.assertNotIn(entry.get("rule"), legacy_rules, entry)
+                self.assertNotIn(entry.get("rule"), ownership_rules, entry)
 
         files = {
             "compiler/injected_template.py": (
@@ -1124,13 +1134,27 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "test/test_runtime_probe.py": (
                 "def build_scheduler_firmware():\n    return None\n"
             ),
+            "driver/common/litenpu_session.c": (
+                '#include "litenpu_exec_core_internal.h"\n'
+            ),
+            "driver/include/internal/litenpu_session.h": (
+                "#define SESSION_SHELL_FWD(x) litenpu_session_run(x)\n"
+            ),
+            "driver/common/litenpu_exec_core.c": (
+                '#include "litenpu_exec_io_internal.h"\n'
+                "int probe(litenpu_exec_io_state_t *io) { return io->ctx_io; }\n"
+            ),
+            "driver/common/litenpu_probe_diag.c": (
+                "static char last_error[64];\n"
+                "struct litenpu_probe_diag { litenpu_load_diag_t diag; };\n"
+            ),
         }
         with _synthetic_tree(files) as root:
             result = cl.check_repo(
                 root, baseline=self.baseline, use_git=False
             )
         self.assertGreater(len(result.non_baselined), 0)
-        expected_rules = new_rules | legacy_rules
+        expected_rules = new_rules | legacy_rules | ownership_rules
         new_findings = [
             v for v in result.findings if v.rule in expected_rules
         ]
@@ -1140,6 +1164,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         )
         for finding in new_findings:
             self.assertIn(finding, result.non_baselined)
+        self.assertTrue(any(
+            finding.rule == cl.RULE_SINGLE_ERROR_DIAG_OWNER
+            and finding.path == "driver/common/litenpu_probe_diag.c"
+            for finding in new_findings
+        ), new_findings)
         baselined, non_baselined = cl.classify_findings(
             new_findings, self.baseline
         )

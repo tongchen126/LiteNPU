@@ -8,9 +8,9 @@
  * contract header (`litenpu_device_t`, `litenpu_model_t`, `litenpu_session_t`,
  * `litenpu_context_t`, `litenpu_runner_t`, and scheduler job slots).
  *
- * This is a documentation/contract header only: it declares opaque handles and
- * contract enums without renaming or adding fields to existing implementation
- * structs and has zero runtime behavior or ABI effect.
+ * This header declares opaque handles, the thin public Session/Context handle
+ * layout (`{core, owns_heap_struct, static_slot}`), internal-mirror config/diag
+ * types, and contract enums; it contains no implementation logic.
  *
  * Naming alignment (Phase 2 plan A-19 / ADR-0007):
  *   - Public execution context is `litenpu_context_t` (opaque handle, reserved in
@@ -59,11 +59,12 @@
  *     - Thread safety: concurrent read-only queries and creation of sessions/contexts
  *       are safe once load returns. Destroy only after all child objects are gone.
  *
- *   litenpu_context_t (public execution context, A-19 target contract)
- *     - Opaque caller handle created from an immutable `litenpu_model_t`; owns
- *       per-context workspace/arena, BO references, in-flight state, and last-error
- *       state. Internal implementation maps this role onto the runner/session state
- *       and internal `slot` bookkeeping in Phase 5 without exposing `slot` publicly.
+ *   litenpu_context_t (public execution context, canonical execution path)
+ *     - Thin public handle (`struct litenpu_context` = `{core, owns_heap_struct,
+ *       static_slot}`) created from an immutable `litenpu_model_t`. Shared
+ *       execution core owner states hold per-context workspace/arena, runner,
+ *       shape cache, async slots, batch-item storage (`exec_async`), bound-IO
+ *       storage (`exec_io`), error state (`exec_error`), and BO references.
  *     - Thread safety: NOT thread-safe; one context per caller/thread. Operations
  *       within one context are in-order; concurrent submission on the same context
  *       returns `LITENPU_ERR_BUSY` (no silent queueing and no implicit serialization
@@ -71,20 +72,23 @@
  *       context must resolve/retire its in-flight asynchronous work per Phase 5
  *       contract and happen before model/device destruction.
  *
- *   litenpu_session_t (stable public sugar wrapping one implicit context)
- *     - Owned by caller from `litenpu_session_create()` and released by
- *       `litenpu_session_destroy()`; owns one private `litenpu_runner_t`, shape
- *       cache, async-slot array, staging/BO subviews, and optional session mutex.
- *     - Destruction waits for/retires in-flight async slots and releases owned
- *       runner resources/BOs. Session must be destroyed before its model/device.
- *     - Thread safety: In Phase 2 the existing `litenpu_session_cfg_t.thread_safe`
- *       flag (default true on hosted platforms with lock hooks) selects internal
- *       locking that serializes session entry points; without lock hooks the session
- *       is caller-serialized. This is compatibility behavior for the sugar API, not
- *       the A-19 context model: new concurrent callers should use one execution
- *       context per worker (future public API). Independent sessions on the same
- *       immutable model may run concurrently subject to device locking and backend
- *       resource limits.
+ *   litenpu_session_t (stable public sugar / thin compatibility shell)
+ *     - Thin public handle (`struct litenpu_session` = `{core, owns_heap_struct,
+ *       static_slot}`) owned by caller from `litenpu_session_create()` and released
+ *       by `litenpu_session_destroy()`; wraps one implicit shared execution core.
+ *       `litenpu_session.c` keeps only explicit public forwarding wrappers, legacy
+ *       default parameters, and handle/error adaptation.
+ *     - Shared core owner modules hold the runner, workspace/arena, shape cache,
+ *       staging/bound IO, async/batch slots, and error buffers; destruction waits
+ *       for/retires in-flight async slots and releases owned resources. Session must
+ *       be destroyed before its model/device.
+ *     - Thread safety: the legacy `litenpu_session_cfg_t.thread_safe` flag (default
+ *       true on hosted platforms with lock hooks) selects internal locking that
+ *       serializes session entry points; without lock hooks the session is
+ *       caller-serialized. This is compatibility behavior for the sugar API: new
+ *       concurrent callers should use one execution context per worker. Independent
+ *       sessions on the same immutable model may run concurrently subject to device
+ *       locking and backend resource limits.
  *
  *   litenpu_runner_t
  *     - Internal plan executor owned exclusively by one `litenpu_session_t` (or
@@ -184,6 +188,19 @@ typedef struct litenpu_session litenpu_session_t;
 #define LITENPU_CONTEXT_T_DEFINED
 typedef struct litenpu_context litenpu_context_t;
 #endif
+
+struct litenpu_exec_core;
+#ifndef LITENPU_EXEC_CORE_T_DEFINED
+#define LITENPU_EXEC_CORE_T_DEFINED
+typedef struct litenpu_exec_core litenpu_exec_core_t;
+#endif
+
+/* Context public handle: shared execution core ownership + allocation bookkeeping only. */
+struct litenpu_context {
+    litenpu_exec_core_t *core;
+    bool                 owns_heap_struct;
+    int32_t              static_slot;
+};
 #ifndef LITENPU_RUNNER_T_DEFINED
 #define LITENPU_RUNNER_T_DEFINED
 typedef struct litenpu_runner litenpu_runner_t;

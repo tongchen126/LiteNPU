@@ -1,0 +1,412 @@
+#
+# This file is part of LiteNPU.
+#
+# Copyright (c) 2026 LiteNPU Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""Ownership/complexity metrics gate for `LiteNPU` (P5.S2+).
+
+Stdlib-only CLI that imports the shared `OWNERSHIP_MANIFEST`, scanners, and rule
+constants from `tools/check_layers.py` (no rule logic is duplicated here).
+Outputs deterministic JSON with a fixed schema and no timestamps.
+
+Stage activation follows plan section 1.5.3. Metrics that are not active for a
+stage are computed only for information where available or reported as `null`
+(never as a fake `0` PASS); stage-required metrics whose scanner is not yet
+implemented fail closed with `metric_not_implemented:<metric>`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from tools import check_layers as cl  # noqa: E402
+
+VALID_STAGES = (
+    "P5.S2", "P5.S3", "P5.S4", "P5",
+    "P6.S1", "P6.S2", "P6.S3", "P6.S4", "P6",
+    "P7.S1", "P7.S2", "P7.S3", "P7",
+    "P8.S1", "P8.S2", "P8.S3", "P8.S4", "P8.S5", "P8.S6", "P8.S7", "P8.S8", "P8.S9", "P8",
+    "P10.S1", "P10.S2", "P10",
+)
+
+_METRIC_UNIMPLEMENTED = None
+
+# Stage activation matrix (plan section 1.5.3). Thresholds are maximum allowed values
+# (all active thresholds are 0 except representative call-chain hops <= 3).
+_P5_BASE = {
+    "ownership_include_direction": 0,
+    "cross_layer_private_field_accesses": 0,
+}
+_P5_S3 = {
+    **_P5_BASE,
+    "session_shell_violations": 0,
+}
+_P5_S4 = {
+    **_P5_S3,
+    "single_error_diag_owner_failures": 0,
+    "last_error_storage_declarations": cl.SINGLE_ERROR_DIAG_OWNER_LAST_ERROR_COUNT,
+    "call_chain_max_hops": cl.CALL_CHAIN_HOP_BASELINE,
+    "direct_bypass_calls": 0,
+    "representative_call_chains_incomplete": 0,
+}
+_P6_BASE = dict(_P5_S4)
+_P7_EXTRA = {
+    "prepared_graph_cross_layer_ptrs": 0,
+    "session_executor_direct_kops": 0,
+    "graph_handle_owner_violations": 0,
+}
+_P8_S4 = {
+    **_P6_BASE,
+    "validator_submodule_violations": 0,
+}
+_P8_S7 = {
+    **_P8_S4,
+    "operator_registry_parity_failures": 0,
+}
+_P8_S8 = {
+    **_P8_S7,
+    "operator_metadata_manual_mirror_findings": 0,
+}
+_P10_ALL = {
+    **_P8_S8,
+    **_P7_EXTRA,
+}
+
+STAGE_THRESHOLDS: dict[str, dict[str, int]] = {
+    "P5.S2": dict(_P5_BASE),
+    "P5.S3": dict(_P5_S3),
+    "P5.S4": dict(_P5_S4),
+    "P5": dict(_P5_S4),
+    "P6.S1": dict(_P6_BASE),
+    "P6.S2": dict(_P6_BASE),
+    "P6.S3": dict(_P6_BASE),
+    "P6.S4": dict(_P6_BASE),
+    "P6": dict(_P6_BASE),
+    "P7.S1": dict(_P6_BASE),
+    "P7.S2": dict(_P6_BASE),
+    "P7.S3": {**_P6_BASE, **_P7_EXTRA},
+    "P7": {**_P6_BASE, **_P7_EXTRA},
+    "P8.S1": {**_P6_BASE, **_P7_EXTRA},
+    "P8.S2": {**_P6_BASE, **_P7_EXTRA},
+    "P8.S3": {**_P6_BASE, **_P7_EXTRA},
+    "P8.S4": {**_P8_S4, **_P7_EXTRA},
+    "P8.S5": {**_P8_S4, **_P7_EXTRA},
+    "P8.S6": {**_P8_S4, **_P7_EXTRA},
+    "P8.S7": {**_P8_S7, **_P7_EXTRA},
+    "P8.S8": {**_P8_S8, **_P7_EXTRA},
+    "P8.S9": {**_P8_S8, **_P7_EXTRA},
+    "P8": {**_P8_S8, **_P7_EXTRA},
+    "P10.S1": dict(_P10_ALL),
+    "P10.S2": dict(_P10_ALL),
+    "P10": dict(_P10_ALL),
+}
+
+# Metrics whose scanners are not implemented yet; active threshold checks fail closed.
+_UNIMPLEMENTED_METRICS = frozenset({
+    "prepared_graph_cross_layer_ptrs",
+    "session_executor_direct_kops",
+    "graph_handle_owner_violations",
+    "validator_submodule_violations",
+    "operator_registry_parity_failures",
+    "operator_metadata_manual_mirror_findings",
+})
+
+
+def _git_head(repo_root: Path) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return out.strip() or "unknown"
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def _read_source_files(repo_root: Path) -> list[tuple[str, str]]:
+    files: list[tuple[str, str]] = []
+    for rel in cl.list_working_files(repo_root):
+        path = repo_root / rel
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        files.append((rel, text))
+    return files
+
+
+def _field_access_payload(access: cl.OwnershipFieldAccess, *, rule: str) -> dict[str, Any]:
+    return {
+        "path": access.path,
+        "line": int(access.line),
+        "symbol": access.symbol,
+        "rule": rule,
+        "owner_group": access.owner_group,
+    }
+
+
+def _pending_legacy_payload(access: cl.OwnershipFieldAccess) -> dict[str, Any]:
+    return {
+        "path": access.path,
+        "line": int(access.line),
+        "symbol": access.symbol,
+        "struct": access.struct,
+        "field": access.field,
+        "owner_group": access.owner_group,
+    }
+
+
+def _single_error_owner_group(rel_path: str) -> str:
+    """Deterministically map a single-error finding path to its owner group."""
+    path = Path(rel_path).as_posix()
+    name = Path(path).name
+    if name.startswith("litenpu_exec_error"):
+        return "exec_error"
+    if name == "litenpu_runtime.h" or name.startswith("litenpu_runtime."):
+        return "runtime"
+    if name.startswith("litenpu_context") or name.startswith("litenpu_session"):
+        return "entry"
+    if name.startswith("litenpu_model"):
+        return "model_api"
+    group = cl.ownership_owner_group(rel_path)
+    if group:
+        return group
+    if "runtime" in name:
+        return "runtime"
+    if "model" in name:
+        return "model_api"
+    if "session" in name or "context" in name:
+        return "entry"
+    if (
+        "exec_core" in name
+        or "exec_io" in name
+        or "exec_async" in name
+        or "exec_shape_cache" in name
+    ):
+        return "core"
+    return "exec_error"
+
+
+def build_metrics_payload(
+    stage: str,
+    *,
+    repo_root: Path = _REPO_ROOT,
+) -> dict[str, Any]:
+    """Compute the deterministic ownership metrics JSON payload for `stage`."""
+    root = Path(repo_root)
+    manifest = cl.OWNERSHIP_MANIFEST
+    source_files = _read_source_files(root)
+
+    # Private field accesses (raw scanner; classify into active violations vs pending_legacy).
+    active_field: list[cl.OwnershipFieldAccess] = []
+    pending_legacy: list[cl.OwnershipFieldAccess] = []
+    for rel, text in source_files:
+        if not cl.is_ownership_field_scan_target(rel):
+            continue
+        for access in cl.collect_ownership_private_field_accesses(rel, text, manifest=manifest):
+            activation = cl.OWNERSHIP_GROUP_ACTIVATION.get(access.owner_group)
+            if activation is not None and cl.ownership_stage_active(stage, activation):
+                active_field.append(access)
+            else:
+                pending_legacy.append(access)
+
+    # Direct include-direction violations active for this stage.
+    include_violations: list[cl.Violation] = []
+    for rel, text in source_files:
+        if not rel.startswith("driver/") or Path(rel).suffix not in (".c", ".h"):
+            continue
+        include_violations.extend(
+            cl.scan_ownership_include_direction(rel, text, manifest=manifest, stage=stage)
+        )
+    include_violations = sorted(set(include_violations), key=lambda v: v.sort_key())
+    closure = cl.ownership_include_closure_violations(root, manifest=manifest, stage=stage)
+
+    # Informational future-stage metrics are always computed with their real scanner (never
+    # a hardcoded 0) but only threshold-checked when active for the requested stage.
+    shell_findings = cl.scan_session_shell_ownership(root, strict=True, stage="P5.S3")
+    error_analysis = cl.analyze_single_error_diag_owner(root, manifest=manifest)
+    error_findings = list(error_analysis["findings"])
+    call_graph = cl.analyze_ownership_call_chains(root, manifest=manifest)
+    incomplete_chains = [c["entry"] for c in call_graph["call_chains"] if not c["complete"]]
+
+    violations: list[dict[str, Any]] = []
+    for access in active_field:
+        violations.append(_field_access_payload(
+            access, rule=cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS
+        ))
+    for violation in include_violations:
+        # Recover source owner group deterministically for the fixed schema.
+        owner_group = cl.ownership_owner_group(violation.path) or "unknown"
+        violations.append({
+            "path": violation.path,
+            "line": int(violation.line),
+            "symbol": violation.symbol,
+            "rule": violation.rule,
+            "owner_group": owner_group,
+        })
+    # P5.S3 session-shell violations are active findings from P5.S3 onward; at P5.S2 the same
+    # real scanner output is informational (metrics.session_shell_violations) and not thresholds.
+    if cl.ownership_stage_active(stage, "P5.S3"):
+        for violation in shell_findings:
+            owner_group = cl.ownership_owner_group(violation.path) or "entry"
+            violations.append({
+                "path": violation.path,
+                "line": int(violation.line),
+                "symbol": violation.symbol,
+                "rule": violation.rule,
+                "owner_group": owner_group,
+            })
+    # P5.S4 single error/diag owner findings are active from P5.S4 onward (informational before).
+    if cl.ownership_stage_active(stage, "P5.S4"):
+        for violation in error_findings:
+            violations.append({
+                "path": violation.path,
+                "line": int(violation.line),
+                "symbol": violation.symbol,
+                "rule": violation.rule,
+                "owner_group": _single_error_owner_group(violation.path),
+            })
+    violations.sort(key=lambda v: (
+        str(v["path"]), int(v["line"]), str(v["rule"]),
+        str(v["symbol"]), str(v["owner_group"]),
+    ))
+
+    pending_list = sorted(
+        (_pending_legacy_payload(a) for a in pending_legacy),
+        key=lambda p: (
+            str(p["path"]), int(p["line"]), str(p["struct"]),
+            str(p["field"]), str(p["symbol"]), str(p["owner_group"]),
+        ),
+    )
+
+    metrics: dict[str, Any] = {
+        "ownership_include_direction": len(include_violations),
+        "forbidden_include_edges": len(include_violations),
+        "cross_layer_private_field_accesses": len(active_field),
+        "session_shell_violations": len(shell_findings),
+        "single_error_diag_owner_failures": len(error_findings),
+        "last_error_storage_declarations": int(
+            error_analysis["last_error_declaration_count"]
+        ),
+        "single_error_diag_owner_conversion_helpers": len(
+            error_analysis["conversion_helpers"]
+        ),
+        "call_chain_max_hops": int(call_graph["max_public_to_leaf_hops"]),
+        "call_chain_hop_baseline": int(cl.CALL_CHAIN_HOP_BASELINE),
+        "direct_bypass_calls": int(call_graph["direct_bypass_calls"]),
+        "representative_call_chains_incomplete": len(incomplete_chains),
+        "validator_submodule_violations": _METRIC_UNIMPLEMENTED,
+        "operator_registry_parity_failures": _METRIC_UNIMPLEMENTED,
+        "operator_metadata_manual_mirror_findings": _METRIC_UNIMPLEMENTED,
+        "prepared_graph_cross_layer_ptrs": _METRIC_UNIMPLEMENTED,
+        "session_executor_direct_kops": _METRIC_UNIMPLEMENTED,
+        "graph_handle_owner_violations": _METRIC_UNIMPLEMENTED,
+    }
+
+    thresholds = STAGE_THRESHOLDS[stage]
+    active_metrics = sorted(thresholds)
+    active_thresholds = {key: thresholds[key] for key in active_metrics}
+    threshold_failures: list[str] = []
+    for key in active_metrics:
+        threshold = thresholds[key]
+        value = metrics.get(key)
+        if value is None:
+            if key in _UNIMPLEMENTED_METRICS:
+                threshold_failures.append(f"metric_not_implemented:{key}")
+            else:
+                threshold_failures.append(f"metric_unavailable:{key}")
+            continue
+        if key == "representative_call_chains_incomplete":
+            if int(value) > 0:
+                for entry in sorted(incomplete_chains):
+                    threshold_failures.append(f"call_chain_incomplete:{entry}")
+            continue
+        if key == "last_error_storage_declarations":
+            expected_count = int(cl.SINGLE_ERROR_DIAG_OWNER_LAST_ERROR_COUNT)
+            if int(value) != expected_count:
+                threshold_failures.append(
+                    f"last_error_storage_declarations:{value}!={expected_count}"
+                )
+            continue
+        if int(value) > int(threshold):
+            threshold_failures.append(f"{key}:{value}>{threshold}")
+    threshold_failures.sort()
+
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "stage": stage,
+        "base_commit": _git_head(root),
+        "head_commit": _git_head(root),
+        "active_metrics": active_metrics,
+        "active_thresholds": active_thresholds,
+        "metrics": metrics,
+        "violations": violations,
+        "include_closure_violations": closure,
+        "call_chains": call_graph["call_chains"],
+        "max_public_to_leaf_hops": int(call_graph["max_public_to_leaf_hops"]),
+        "direct_bypass_calls": int(call_graph["direct_bypass_calls"]),
+        "unresolved_calls": call_graph["unresolved_calls"],
+        "pending_legacy": pending_list,
+        "threshold_failures": threshold_failures,
+    }
+    return payload
+
+
+def _dump_json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="LiteNPU ownership/complexity metrics gate."
+    )
+    parser.add_argument(
+        "--stage",
+        required=True,
+        choices=VALID_STAGES,
+        help="Activation stage identifier (e.g. P5.S2, P5, P6.S4, P10.S1).",
+    )
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Optional JSON output path (default: stdout).",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root path (default: repository root derived from this tool).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    repo_root = _REPO_ROOT if args.repo_root is None else Path(args.repo_root)
+    if not repo_root.is_absolute():
+        # Relative to current working directory; no absolute-path default is embedded.
+        repo_root = Path.cwd() / repo_root
+    payload = build_metrics_payload(args.stage, repo_root=repo_root)
+    rendered = _dump_json(payload)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+    else:
+        sys.stdout.write(rendered)
+    return 1 if payload["threshold_failures"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

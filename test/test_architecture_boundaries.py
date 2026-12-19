@@ -65,9 +65,13 @@ class TestArchitectureBoundaries(unittest.TestCase):
                     cl.RULE_CPU_FALLBACK_OP_BRANCH_SET,
                     cl.RULE_CPU_FALLBACK_FILE_SET,
                     cl.RULE_CPU_FALLBACK_SYMBOL_SET,
+                    cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+                    cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                    cl.RULE_SESSION_SHELL_OWNERSHIP,
+                    cl.RULE_SINGLE_ERROR_DIAG_OWNER,
                 )
             ],
-            "clean repository must not contain removed legacy/v5 reference or boundary findings",
+            "clean repository must not contain removed legacy/v5 reference or ownership/boundary findings",
         )
 
     def test_01_python_import_boundaries_detected(self):
@@ -243,11 +247,33 @@ class TestArchitectureBoundaries(unittest.TestCase):
             '#include "../../common/litenpu_internal.h"\n'
             '#include "../../common/litenpu_bo.c"\n'
             '#include "../../common/litenpu_scheduler.c"\n'
+            '#include "../../common/litenpu_exec_core.c"\n'
+            '#include "../../common/litenpu_exec_io.c"\n'
+            '#include "../../common/litenpu_exec_shape_cache.c"\n'
+            '#include "../../common/litenpu_exec_async.c"\n'
+            '#include "../../common/litenpu_exec_error.c"\n'
+            '#include "../../common/litenpu_model.c"\n'
+            '#include "litenpu_model_internal.h"\n'
+            '#include "litenpu_exec_core_internal.h"\n'
+            '#include "litenpu_exec_core_private.h"\n'
+            '#include "litenpu_exec_io_internal.h"\n'
+            '#include "litenpu_exec_shape_cache_internal.h"\n'
+            '#include "litenpu_exec_async_internal.h"\n'
+            '#include "litenpu_exec_error_internal.h"\n'
+            '#include "litenpu_exec_extra.h"\n'
+            '#include "litenpu_model_v2.h"\n'
         )
         hits = cl.scan_kernel_bus_source("driver/kernel/bus/common_bad.c", bus_common_probes)
         expected_bus_bad = (
             "../../common/litenpu_runner.c,../../common/litenpu_session.c,"
-            "../common/litenpu_cpu_fallback.c,../../common/litenpu_internal.h"
+            "../common/litenpu_cpu_fallback.c,../../common/litenpu_internal.h,"
+            "../../common/litenpu_exec_core.c,../../common/litenpu_exec_io.c,"
+            "../../common/litenpu_exec_shape_cache.c,../../common/litenpu_exec_async.c,"
+            "../../common/litenpu_exec_error.c,../../common/litenpu_model.c,"
+            "litenpu_model_internal.h,litenpu_exec_core_internal.h,"
+            "litenpu_exec_core_private.h,litenpu_exec_io_internal.h,"
+            "litenpu_exec_shape_cache_internal.h,litenpu_exec_async_internal.h,"
+            "litenpu_exec_error_internal.h,litenpu_exec_extra.h,litenpu_model_v2.h"
         ).split(",")
         self.assertEqual(
             {v.symbol for v in hits if v.rule == cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE},
@@ -261,6 +287,21 @@ class TestArchitectureBoundaries(unittest.TestCase):
             '#include "../../common/litenpu_runner.c"\n'
             '#include "litenpu_session.h"\n'
             '#include "litenpu_internal.h"\n'
+            '#include "../../common/litenpu_exec_core.c"\n'
+            '#include "../../common/litenpu_exec_io.c"\n'
+            '#include "../../common/litenpu_exec_shape_cache.c"\n'
+            '#include "../../common/litenpu_exec_async.c"\n'
+            '#include "../../common/litenpu_exec_error.c"\n'
+            '#include "../../common/litenpu_model.c"\n'
+            '#include "litenpu_model_internal.h"\n'
+            '#include "litenpu_exec_core_internal.h"\n'
+            '#include "litenpu_exec_core_private.h"\n'
+            '#include "litenpu_exec_io_internal.h"\n'
+            '#include "litenpu_exec_shape_cache_internal.h"\n'
+            '#include "litenpu_exec_async_internal.h"\n'
+            '#include "litenpu_exec_error_internal.h"\n'
+            '#include "litenpu_exec_extra.h"\n'
+            '#include "litenpu_model_v2.h"\n'
             '#include "adapters/onnxruntime/litenpu_ort_custom_op.h"\n'
             '#include "compiler/foo.h"\n'
         )
@@ -268,6 +309,13 @@ class TestArchitectureBoundaries(unittest.TestCase):
         expected_core_bad = (
             "../backends/backend_mock.c,../../common/litenpu_runner.c,"
             "litenpu_session.h,litenpu_internal.h,"
+            "../../common/litenpu_exec_core.c,../../common/litenpu_exec_io.c,"
+            "../../common/litenpu_exec_shape_cache.c,../../common/litenpu_exec_async.c,"
+            "../../common/litenpu_exec_error.c,../../common/litenpu_model.c,"
+            "litenpu_model_internal.h,litenpu_exec_core_internal.h,"
+            "litenpu_exec_core_private.h,litenpu_exec_io_internal.h,"
+            "litenpu_exec_shape_cache_internal.h,litenpu_exec_async_internal.h,"
+            "litenpu_exec_error_internal.h,litenpu_exec_extra.h,litenpu_model_v2.h,"
             "adapters/onnxruntime/litenpu_ort_custom_op.h,compiler/foo.h"
         ).split(",")
         self.assertEqual(
@@ -657,6 +705,17 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 ),
                 "driver/common/legacy.c": '#include "litenpu_types.h"\n'
                                           'const char *LEGACY = "test/baremetal_lxsl";\n',
+                "driver/common/litenpu_exec_core.c": (
+                    '#include "litenpu_exec_io_internal.h"\n'
+                    'int probe(litenpu_exec_io_state_t *io) { return io->ctx_io != 0; }\n'
+                ),
+                "driver/include/internal/litenpu_session.h": (
+                    "#define SHELL_FWD(x) litenpu_session_run(x)\n"
+                ),
+                "driver/common/litenpu_probe_diag.c": (
+                    "static char last_error[64];\n"
+                    "struct litenpu_probe_diag { litenpu_load_diag_t diag; };\n"
+                ),
                 "driver/kernel/core/bad.c": '#include "../../common/litenpu_runner.c"\n',
                 "adapters/onnxruntime/bad.c": '#include "litenpu_hw_regs.h"\n',
                 "core/bad.py": 'MODEL = "model.onnx"\n',
@@ -694,6 +753,10 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 cl.RULE_TARGETS_IMPORT_BOUNDARY,
                 cl.RULE_SOURCE_LIST_DUPLICATE,
                 cl.RULE_ABSOLUTE_PATH,
+                cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+                cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                cl.RULE_SESSION_SHELL_OWNERSHIP,
+                cl.RULE_SINGLE_ERROR_DIAG_OWNER,
             }
             self.assertTrue(
                 expected.issubset(rules),
@@ -761,6 +824,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
     def test_06_new_tool_files_contain_no_absolute_paths(self):
         for rel in (
             "tools/check_layers.py",
+            "tools/ownership_metrics.py",
             "tools/capture_baseline.py",
             "tools/capture_structural_baseline.py",
             "tools/architecture_baseline.json",
@@ -807,6 +871,10 @@ class TestArchitectureBoundaries(unittest.TestCase):
             cl.RULE_CPU_FALLBACK_OP_BRANCH_SET,
             cl.RULE_CPU_FALLBACK_FILE_SET,
             cl.RULE_CPU_FALLBACK_SYMBOL_SET,
+            cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+            cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
+            cl.RULE_SESSION_SHELL_OWNERSHIP,
+            cl.RULE_SINGLE_ERROR_DIAG_OWNER,
         }
         self.assertEqual(set(cl.RULE_NAMES), expected_rules)
         for rules in (
@@ -815,6 +883,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             cl.PHASE4_RULES,
             cl.PHASE6_RULES,
             cl.CPU_FALLBACK_FREEZE_RULES,
+            cl.OWNERSHIP_RULES,
             cl.LEGACY_BAN_RULES,
         ):
             self.assertTrue(set(rules).issubset(cl.RULE_NAMES), rules)
