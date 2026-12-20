@@ -625,9 +625,9 @@ int main(int argc, char **argv)
     rc = litenpu_model_load_buffer(dev, pkg_main, pkg_main_len, &mcfg, &model);
     CHECK(rc == LITENPU_OK && model != NULL, "load static model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "model rt initialized");
-    CHECK(rt->shared_templates != NULL && rt->shared_templates_pool_slot >= 0 &&
-          rt->shared_templates_bytes == rt->loaded.templates_bytes,
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "model rt initialized");
+    CHECK(litenpu_rt_model_get_shared_templates(rt) != NULL && litenpu_rt_model_get_shared_templates_pool_slot(rt) >= 0 &&
+          litenpu_rt_model_get_shared_templates_bytes(rt) == litenpu_rt_model_get_loaded(rt)->templates_bytes,
           "model-owned shared baked templates attached");
     CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) ==
               LITENPU_OK && cap == 2u && used == 1u,
@@ -677,7 +677,7 @@ int main(int argc, char **argv)
     CHECK(mc_run_async_four(ctxs, &in_info, &out_info, in_bytes, golden,
                             in_len, gold_len, "main") == 0,
           "concurrent static four-context 0-ULP execution");
-    CHECK(rt->shared_templates != NULL, "shared templates retain after runs");
+    CHECK(litenpu_rt_model_get_shared_templates(rt) != NULL, "shared templates retain after runs");
 
     for (i = 0u; i < 4u; ++i) {
         litenpu_context_destroy(ctxs[i]);
@@ -708,9 +708,9 @@ int main(int argc, char **argv)
     rc = litenpu_model_load_buffer(dev, pkg_onchip, pkg_onchip_len, &mcfg, &model);
     CHECK(rc == LITENPU_OK && model != NULL, "load static onchip model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->onchip_required_bytes > 0ULL,
+    CHECK(rt != NULL && litenpu_rt_model_get_onchip_required_bytes(rt) > 0ULL,
           "onchip fixture requirement missing");
-    CHECK(rt->shared_templates == NULL,
+    CHECK(litenpu_rt_model_get_shared_templates(rt) == NULL,
           "onchip model must not use context-independent shared templates");
     CHECK(litenpu_model_get_input_info(model, 0u, &in_info) == LITENPU_OK &&
           litenpu_model_get_output_info(model, 0u, &out_info) == LITENPU_OK,
@@ -1023,8 +1023,11 @@ class TestModelResidency(unittest.TestCase):
         self.assertGreater(
             bss_bytes, 500000, f"unexpectedly small static pool .bss={bss_bytes}"
         )
-        # Compile the changed runner/context/exec-core owner/model/runtime units freestanding RV32 too.
-        for stem in ("litenpu_runner", "litenpu_context", "litenpu_exec_core",
+        # Compile the changed runner split/context/exec-core owner/model/runtime units freestanding RV32 too.
+        for stem in ("litenpu_runner", "litenpu_runner_io",
+                     "litenpu_runner_templates", "litenpu_runner_kg",
+                     "litenpu_runner_async", "litenpu_runner_rows",
+                     "litenpu_context", "litenpu_exec_core",
                      "litenpu_exec_io", "litenpu_exec_shape_cache",
                      "litenpu_exec_async", "litenpu_exec_error",
                      "litenpu_model", "litenpu_runtime"):
@@ -1596,7 +1599,7 @@ static int probe_snapshot_model_bos(
     uint32_t n = 0u;
     uint32_t i;
 
-    for (i = 0u; i < rt->slot_count; ++i) {
+    for (i = 0u; i < litenpu_rt_model_slot_count(rt); ++i) {
         const litenpu_rt_slot_t *s = litenpu_rt_model_get_slot(rt, i);
         CHECK(s != NULL, "model slot missing");
         if (!litenpu_rt_owner_is_model_owned(s->owner_class)) {
@@ -1673,13 +1676,13 @@ static int probe_measure_pkg(
     rc = probe_load_model_file(dev, pkg_path, LITENPU_CORE_ANY, true, &model);
     CHECK(rc == LITENPU_OK && model != NULL, "load fixture model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "runtime model not initialized");
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "runtime model not initialized");
     CHECK(litenpu_get_device_info(dev, &info_model) == LITENPU_OK, "device info model");
 
-    m->model_req = rt->model_bo_required_bytes;
+    m->model_req = litenpu_rt_model_get_model_bo_required_bytes(rt);
     m->loader_req = litenpu_rt_model_get_loaded(rt)->model_resident_bytes;
-    m->onchip_req = rt->onchip_required_bytes;
-    m->slot_count = rt->slot_count;
+    m->onchip_req = litenpu_rt_model_get_onchip_required_bytes(rt);
+    m->slot_count = litenpu_rt_model_slot_count(rt);
     CHECK(m->model_req > 0u && m->loader_req >= m->model_req, "bad model byte metrics");
     CHECK(info_base.mem_free_bytes - info_model.mem_free_bytes == m->model_req,
           "model BO residency charge mismatch");
@@ -1692,7 +1695,7 @@ static int probe_measure_pkg(
     CHECK(pdiag.required_bytes == m->model_req,
           "public loaded-model diag required mismatch");
 
-    for (i = 0u; i < rt->slot_count; ++i) {
+    for (i = 0u; i < litenpu_rt_model_slot_count(rt); ++i) {
         const litenpu_rt_slot_t *s = litenpu_rt_model_get_slot(rt, i);
         CHECK(s != NULL, "model slot lookup failed");
         if (litenpu_rt_owner_is_model_owned(s->owner_class)) {
@@ -1708,10 +1711,10 @@ static int probe_measure_pkg(
     memset(&ws, PROBE_MEM_PATTERN, sizeof(ws));
     wcfg.sync_state = &ws_sync;
     rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
-    CHECK(rc == LITENPU_OK && ws.initialized, "measure workspace init");
+    CHECK(rc == LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws), "measure workspace init");
     m->ws_req = litenpu_rt_workspace_required_bytes(&ws);
     CHECK(m->ws_req > 0u, "workspace requirement zero");
-    for (i = 0u; i < ws.slot_count; ++i) {
+    for (i = 0u; i < litenpu_rt_workspace_get_slot_count(&ws); ++i) {
         const litenpu_rt_slot_t *s = litenpu_rt_workspace_get_slot(&ws, i);
         CHECK(s != NULL, "workspace slot missing");
         if (s->bo != NULL) {
@@ -1997,8 +2000,8 @@ static int probe_test_multi_model(const probe_args_t *a)
 
     rt1 = litenpu_model_get_rt_model(m1);
     rt2 = litenpu_model_get_rt_model(m2);
-    CHECK(rt1 != NULL && rt1->initialized, "rt model1 not initialized");
-    CHECK(rt2 != NULL && rt2->initialized, "rt model2 not initialized");
+    CHECK(rt1 != NULL && litenpu_rt_model_is_initialized(rt1), "rt model1 not initialized");
+    CHECK(rt2 != NULL && litenpu_rt_model_is_initialized(rt2), "rt model2 not initialized");
     CHECK(probe_snapshot_model_bos(rt1, snap1, &snap1_n) == PROBE_RESULT_OK, "snap model1");
     CHECK(probe_snapshot_model_bos(rt2, snap2, &snap2_n) == PROBE_RESULT_OK, "snap model2");
     CHECK(snap1_n == m.model_bo_count && snap2_n == m.model_bo_count,
@@ -2051,7 +2054,7 @@ static int probe_test_multi_model(const probe_args_t *a)
     CHECK_FREE(dev, slack, "reloaded model charge mismatch");
     CHECK_BO_COUNT(dev, 2u * m.model_bo_count, "reloaded model BO count mismatch");
     rt3 = litenpu_model_get_rt_model(m3);
-    CHECK(rt3 != NULL && rt3->initialized, "rt model3 not initialized");
+    CHECK(rt3 != NULL && litenpu_rt_model_is_initialized(rt3), "rt model3 not initialized");
     CHECK(probe_snapshot_model_bos(rt3, snap3, &snap3_n) == PROBE_RESULT_OK, "snap model3");
     CHECK(snap3_n == snap1_n, "reloaded model BO count changed");
     CHECK(snap3[0].dev_addr == old_first_dev, "reloaded model did not reuse released BO range");
@@ -2143,7 +2146,7 @@ static int probe_run_concurrent_capacity(
             litenpu_rt_model_t *rt;
             CHECK(args[i].model != NULL, "successful concurrent load has NULL model");
             rt = litenpu_model_get_rt_model(args[i].model);
-            CHECK(rt != NULL && rt->initialized, "loaded concurrent model not initialized");
+            CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "loaded concurrent model not initialized");
             ++success;
         } else {
             CHECK(args[i].rc == LITENPU_ERR_NO_MEM,
@@ -2279,7 +2282,7 @@ static int probe_run_concurrent_workspace_capacity(
     CHECK(info_model.mem_free_bytes == post_model_free,
           "concurrent-workspace model charge mismatch");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "concurrent-workspace rt model not initialized");
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "concurrent-workspace rt model not initialized");
     CHECK(probe_snapshot_model_bos(rt, snaps, &snap_n) == PROBE_RESULT_OK,
           "snap concurrent-workspace model BOs");
 
@@ -2302,10 +2305,10 @@ static int probe_run_concurrent_workspace_capacity(
 
     for (i = 0u; i < PROBE_CONCURRENT_THREADS; ++i) {
         if (args[i].rc == LITENPU_OK) {
-            CHECK(args[i].ws.initialized, "successful concurrent workspace not initialized");
-            CHECK(args[i].ws.required_bytes == m->ws_req,
+            CHECK(litenpu_rt_workspace_is_initialized(&args[i].ws), "successful concurrent workspace not initialized");
+            CHECK(litenpu_rt_workspace_required_bytes(&args[i].ws) == m->ws_req,
                   "successful concurrent workspace required bytes mismatch");
-            CHECK(args[i].ws.core_id == rt->core_id,
+            CHECK(litenpu_rt_workspace_get_core_id(&args[i].ws) == litenpu_rt_model_get_core_id(rt),
                   "successful concurrent workspace core affinity mismatch");
             ++success;
         } else {
@@ -2317,13 +2320,13 @@ static int probe_run_concurrent_workspace_capacity(
                   "failed concurrent workspace diag required mismatch");
             CHECK(args[i].diag.available_bytes == expected_fail_free,
                   "failed concurrent workspace diag available mismatch");
-            CHECK(args[i].ws.diag.code == LITENPU_ERR_NO_MEM,
+            CHECK(litenpu_rt_workspace_get_diag(&args[i].ws)->code == LITENPU_ERR_NO_MEM,
                   "failed concurrent workspace stored diag code mismatch");
-            CHECK(args[i].ws.diag.required_bytes == m->ws_req,
+            CHECK(litenpu_rt_workspace_get_diag(&args[i].ws)->required_bytes == m->ws_req,
                   "failed concurrent workspace stored diag required mismatch");
-            CHECK(args[i].ws.diag.available_bytes == expected_fail_free,
+            CHECK(litenpu_rt_workspace_get_diag(&args[i].ws)->available_bytes == expected_fail_free,
                   "failed concurrent workspace stored diag available mismatch");
-            CHECK(args[i].ws.initialized == false,
+            CHECK(litenpu_rt_workspace_is_initialized(&args[i].ws) == false,
                   "failed concurrent workspace marked initialized");
             ++failed;
         }
@@ -2439,7 +2442,7 @@ static int probe_test_shared_model(const probe_args_t *a)
     CHECK_BO_COUNT(dev, m.model_bo_count, "model BO count mismatch");
     CHECK(probe_check_active_bos_disjoint(dev) == PROBE_RESULT_OK, "model BO ranges overlap");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "rt shared model not initialized");
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "rt shared model not initialized");
     CHECK(probe_snapshot_model_bos(rt, snaps, &snap_n) == PROBE_RESULT_OK, "snap model BOs");
     CHECK(snap_n == m.model_bo_count, "model BO snapshot count mismatch");
     for (i = 0u; i < snap_n; ++i) {
@@ -2548,7 +2551,7 @@ static int probe_test_shared_model(const probe_args_t *a)
     CHECK(rc == LITENPU_OK && model_reload != NULL, "reload model after destroy failed");
     CHECK_FREE(dev, free_model, "reloaded model charge mismatch");
     rt_reload = litenpu_model_get_rt_model(model_reload);
-    CHECK(rt_reload != NULL && rt_reload->initialized, "reloaded rt model not initialized");
+    CHECK(rt_reload != NULL && litenpu_rt_model_is_initialized(rt_reload), "reloaded rt model not initialized");
     CHECK(probe_snapshot_model_bos(rt_reload, reload_snaps, &reload_snap_n) == PROBE_RESULT_OK,
           "snap reloaded model BOs");
     CHECK(reload_snap_n == snap_n, "reloaded model BO count mismatch");
@@ -2621,7 +2624,7 @@ static int probe_test_workspace_admission(const probe_args_t *a)
     CHECK(rc == LITENPU_OK && model != NULL, "load model for workspace OOM test");
     CHECK_FREE(dev, after_model_free, "workspace OOM model charge mismatch");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "rt workspace OOM model not initialized");
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "rt workspace OOM model not initialized");
     CHECK(probe_snapshot_model_bos(rt, snaps, &snap_n) == PROBE_RESULT_OK, "snap OOM model BOs");
 
     rc = litenpu_bo_alloc(dev, LITENPU_BO_RAW, filler_charge, &filler);
@@ -2686,10 +2689,10 @@ static int probe_test_workspace_admission(const probe_args_t *a)
     CHECK(diag.code == LITENPU_ERR_NO_MEM, "workspace diag code mismatch");
     CHECK(diag.required_bytes == m.ws_req, "workspace diag required mismatch");
     CHECK(diag.available_bytes == free_before_fail, "workspace diag available mismatch");
-    CHECK(ws.diag.code == LITENPU_ERR_NO_MEM, "workspace stored diag code mismatch");
-    CHECK(ws.diag.required_bytes == m.ws_req, "workspace stored diag required mismatch");
-    CHECK(ws.diag.available_bytes == free_before_fail, "workspace stored diag available mismatch");
-    CHECK(ws.initialized == false, "failed workspace init marked initialized");
+    CHECK(litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_ERR_NO_MEM, "workspace stored diag code mismatch");
+    CHECK(litenpu_rt_workspace_get_diag(&ws)->required_bytes == m.ws_req, "workspace stored diag required mismatch");
+    CHECK(litenpu_rt_workspace_get_diag(&ws)->available_bytes == free_before_fail, "workspace stored diag available mismatch");
+    CHECK(litenpu_rt_workspace_is_initialized(&ws) == false, "failed workspace init marked initialized");
     CHECK_FREE(dev, free_before_fail, "failed runtime workspace init mutated memory");
     CHECK_BO_COUNT(dev, bo_count_before, "failed runtime workspace init leaked BOs");
 
@@ -2730,7 +2733,7 @@ static int probe_test_workspace_admission(const probe_args_t *a)
     CHECK(litenpu_get_device_info(dev, &info_model) == LITENPU_OK, "scratch info model");
     free_model = info_model.mem_free_bytes;
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "rt scratch model not initialized");
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "rt scratch model not initialized");
     CHECK(probe_snapshot_model_bos(rt, snaps, &snap_n) == PROBE_RESULT_OK, "snap scratch model");
 
     memset(&ws, PROBE_MEM_PATTERN, sizeof(ws));
@@ -2744,22 +2747,22 @@ static int probe_test_workspace_admission(const probe_args_t *a)
     CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL,
           "undersized workspace scratch must return ARENA_TOO_SMALL");
     CHECK(diag.code == LITENPU_ERR_ARENA_TOO_SMALL, "scratch diag code mismatch");
-    CHECK(diag.required_bytes == (uint64_t)rt->loaded.templates_bytes,
+    CHECK(diag.required_bytes == (uint64_t)litenpu_rt_model_get_loaded(rt)->templates_bytes,
           "scratch diag required mismatch");
     CHECK(diag.available_bytes == (uint64_t)PROBE_STATIC_SCRATCH_SMALL_BYTES,
           "scratch diag available mismatch");
-    CHECK(ws.diag.code == LITENPU_ERR_ARENA_TOO_SMALL, "stored scratch diag code mismatch");
-    CHECK(ws.diag.required_bytes == (uint64_t)rt->loaded.templates_bytes,
+    CHECK(litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_ERR_ARENA_TOO_SMALL, "stored scratch diag code mismatch");
+    CHECK(litenpu_rt_workspace_get_diag(&ws)->required_bytes == (uint64_t)litenpu_rt_model_get_loaded(rt)->templates_bytes,
           "stored scratch diag required mismatch");
-    CHECK(ws.diag.available_bytes == (uint64_t)PROBE_STATIC_SCRATCH_SMALL_BYTES,
+    CHECK(litenpu_rt_workspace_get_diag(&ws)->available_bytes == (uint64_t)PROBE_STATIC_SCRATCH_SMALL_BYTES,
           "stored scratch diag available mismatch");
-    CHECK(ws.initialized == false, "failed scratch workspace init marked initialized");
+    CHECK(litenpu_rt_workspace_is_initialized(&ws) == false, "failed scratch workspace init marked initialized");
     CHECK_FREE(dev, free_model, "failed scratch workspace init mutated memory");
     CHECK_BO_COUNT(dev, m.model_bo_count, "failed scratch workspace init leaked BOs");
     CHECK(probe_verify_model_snaps(rt, snaps, snap_n) == PROBE_RESULT_OK,
           "failed scratch workspace mutated model BOs");
 
-    CHECK(rt->loaded.templates_bytes <= PROBE_STATIC_SCRATCH_BUF_BYTES,
+    CHECK(litenpu_rt_model_get_loaded(rt)->templates_bytes <= PROBE_STATIC_SCRATCH_BUF_BYTES,
           "scratch test buffer too small for fixture");
     memset(&ws, PROBE_MEM_PATTERN, sizeof(ws));
     litenpu_rt_workspace_cfg_init_default(&wcfg);
@@ -2767,13 +2770,13 @@ static int probe_test_workspace_admission(const probe_args_t *a)
     wcfg.static_scratch_bytes = sizeof(scratch_buf);
     wcfg.sync_state = &ws_sync;
     rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
-    CHECK(rc == LITENPU_OK && ws.initialized, "workspace with static scratch failed");
-    CHECK(ws.scratch == scratch_buf, "workspace did not use caller static scratch");
-    CHECK(ws.scratch_bytes == sizeof(scratch_buf), "workspace static scratch capacity mismatch");
-    CHECK(ws.scratch_required_bytes == rt->loaded.templates_bytes,
+    CHECK(rc == LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws), "workspace with static scratch failed");
+    CHECK(litenpu_rt_workspace_get_scratch(&ws) == scratch_buf, "workspace did not use caller static scratch");
+    CHECK(litenpu_rt_workspace_get_scratch_bytes(&ws) == sizeof(scratch_buf), "workspace static scratch capacity mismatch");
+    CHECK(litenpu_rt_workspace_get_scratch_required_bytes(&ws) == litenpu_rt_model_get_loaded(rt)->templates_bytes,
           "workspace scratch requirement mismatch");
-    CHECK(ws.required_bytes == m.ws_req, "workspace success required bytes mismatch");
-    CHECK(ws.available_bytes == free_model, "workspace success available bytes mismatch");
+    CHECK(litenpu_rt_workspace_required_bytes(&ws) == m.ws_req, "workspace success required bytes mismatch");
+    CHECK(litenpu_rt_workspace_get_available_bytes(&ws) == free_model, "workspace success available bytes mismatch");
     CHECK_FREE(dev, free_model - m.ws_req, "static scratch workspace BO charge mismatch");
     CHECK_BO_COUNT(dev, m.model_bo_count + m.ws_bo_count,
                    "static scratch workspace BO count mismatch");
@@ -2801,7 +2804,7 @@ static int probe_test_workspace_admission(const probe_args_t *a)
         free_model = info_model.mem_free_bytes;
         CHECK_BO_COUNT(dev, m.model_bo_count, "model should fill static BO pool minus one");
         rt = litenpu_model_get_rt_model(model);
-        CHECK(rt != NULL && rt->initialized, "rt workspace-pool model not initialized");
+        CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "rt workspace-pool model not initialized");
         CHECK(probe_snapshot_model_bos(rt, snaps, &snap_n) == PROBE_RESULT_OK,
               "snap workspace-pool model");
 
@@ -2843,8 +2846,8 @@ static int probe_test_workspace_admission(const probe_args_t *a)
               "workspace pool failure did not occur after partial allocation");
         CHECK(pdiag.available_bytes == diag.available_bytes,
               "public context pool diag available differs from runtime admission diag");
-        CHECK(ws.diag.code == LITENPU_ERR_POOL_EXHAUSTED, "stored pool diag code mismatch");
-        CHECK(ws.initialized == false, "failed workspace pool init marked initialized");
+        CHECK(litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_ERR_POOL_EXHAUSTED, "stored pool diag code mismatch");
+        CHECK(litenpu_rt_workspace_is_initialized(&ws) == false, "failed workspace pool init marked initialized");
         CHECK_FREE(dev, free_model, "workspace pool failure did not roll back BO memory");
         CHECK_BO_COUNT(dev, m.model_bo_count, "workspace pool failure leaked partial BOs");
         CHECK(probe_verify_model_snaps(rt, snaps, snap_n) == PROBE_RESULT_OK,
@@ -2915,7 +2918,7 @@ static int probe_test_workspace_isolation(const probe_args_t *a)
     CHECK(free_model == (uint64_t)PROBE_CONTEXTS_SHARED * m.ws_req,
           "isolation exact-capacity model charge mismatch");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "rt isolation model not initialized");
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "rt isolation model not initialized");
     CHECK(probe_snapshot_model_bos(rt, snaps, &snap_n) == PROBE_RESULT_OK, "snap isolation model");
     CHECK(snap_n == m.model_bo_count, "isolation model snap count mismatch");
     for (i = 0u; i < snap_n; ++i) {
@@ -2974,8 +2977,8 @@ static int probe_test_workspace_isolation(const probe_args_t *a)
         CHECK(diag.code == LITENPU_ERR_NO_MEM, "fifth workspace diag code mismatch");
         CHECK(diag.required_bytes == m.ws_req, "fifth workspace diag required mismatch");
         CHECK(diag.available_bytes == PROBE_ZERO_U64, "fifth workspace diag available mismatch");
-        CHECK(ws.diag.code == LITENPU_ERR_NO_MEM, "stored fifth workspace diag mismatch");
-        CHECK(ws.initialized == false, "failed fifth workspace marked initialized");
+        CHECK(litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_ERR_NO_MEM, "stored fifth workspace diag mismatch");
+        CHECK(litenpu_rt_workspace_is_initialized(&ws) == false, "failed fifth workspace marked initialized");
         CHECK_FREE(dev, PROBE_COUNT_ZERO, "failed fifth runtime workspace mutated memory");
         CHECK_BO_COUNT(dev, m.model_bo_count + PROBE_CONTEXTS_SHARED * m.ws_bo_count,
                        "failed fifth runtime workspace leaked BOs");
@@ -3051,9 +3054,9 @@ static int probe_check_public_onchip_cumulative(const probe_args_t *a)
     CHECK(litenpu_get_device_info(dev, &info_model) == LITENPU_OK,
           "public cumulative info model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "public cumulative rt model");
-    CHECK(rt->core_id == PROBE_CORE_ZERO, "public cumulative model core0");
-    CHECK(rt->onchip_required_bytes == a->exp_onchip_ctx_req,
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "public cumulative rt model");
+    CHECK(litenpu_rt_model_get_core_id(rt) == PROBE_CORE_ZERO, "public cumulative model core0");
+    CHECK(litenpu_rt_model_get_onchip_required_bytes(rt) == a->exp_onchip_ctx_req,
           "public cumulative model onchip requirement mismatch");
     CHECK(litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) == PROBE_ONCHIP_BYTES &&
           litenpu_onchip_avail_bytes(dev, PROBE_CORE_ONE) == PROBE_ONCHIP_BYTES,
@@ -3255,9 +3258,9 @@ static int probe_test_onchip(const probe_args_t *a)
     CHECK(info_base.mem_free_bytes - free_model == m.model_req,
           "onchip model BO charge mismatch");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "rt onchip model not initialized");
-    CHECK(rt->core_id == PROBE_CORE_ONE, "onchip model did not select preferred core 1");
-    CHECK(rt->onchip_required_bytes == a->exp_onchip_req,
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "rt onchip model not initialized");
+    CHECK(litenpu_rt_model_get_core_id(rt) == PROBE_CORE_ONE, "onchip model did not select preferred core 1");
+    CHECK(litenpu_rt_model_get_onchip_required_bytes(rt) == a->exp_onchip_req,
           "runtime model onchip requirement mismatch");
     CHECK(probe_snapshot_model_bos(rt, snaps, &snap_n) == PROBE_RESULT_OK,
           "snap onchip model BOs");
@@ -3272,16 +3275,16 @@ static int probe_test_onchip(const probe_args_t *a)
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.sync_state = &ws_any_sync;
     rc = litenpu_rt_workspace_init(&ws_any, dev, rt, &wcfg);
-    CHECK(rc == LITENPU_OK && ws_any.initialized, "workspace CORE_ANY onchip init failed");
-    CHECK(ws_any.preferred_core == LITENPU_CORE_ANY, "workspace preferred_core not CORE_ANY");
-    CHECK(ws_any.core_id == PROBE_CORE_ONE, "CORE_ANY workspace did not inherit model core 1");
-    CHECK(ws_any.onchip_required_bytes == a->exp_onchip_req,
+    CHECK(rc == LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws_any), "workspace CORE_ANY onchip init failed");
+    CHECK(litenpu_rt_workspace_get_preferred_core(&ws_any) == LITENPU_CORE_ANY, "workspace preferred_core not CORE_ANY");
+    CHECK(litenpu_rt_workspace_get_core_id(&ws_any) == PROBE_CORE_ONE, "CORE_ANY workspace did not inherit model core 1");
+    CHECK(litenpu_rt_workspace_get_onchip_required_bytes(&ws_any) == a->exp_onchip_req,
           "workspace onchip required field mismatch");
-    CHECK(ws_any.onchip_available_bytes == PROBE_ONCHIP_BYTES,
+    CHECK(litenpu_rt_workspace_get_onchip_available_bytes(&ws_any) == PROBE_ONCHIP_BYTES,
           "workspace onchip available field mismatch");
-    CHECK(ws_any.caps.onchip_bytes == PROBE_ONCHIP_BYTES,
+    CHECK(litenpu_rt_workspace_get_caps(&ws_any)->onchip_bytes == PROBE_ONCHIP_BYTES,
           "workspace selected core caps onchip mismatch");
-    CHECK(ws_any.required_bytes == m.ws_req, "onchip workspace required bytes mismatch");
+    CHECK(litenpu_rt_workspace_required_bytes(&ws_any) == m.ws_req, "onchip workspace required bytes mismatch");
     memset(new_bos, 0, sizeof(new_bos));
     CHECK(probe_record_new_bos(dev, &m, known, &known_n, m.ws_bo_count, new_bos) ==
           PROBE_RESULT_OK, "onchip workspace1 BO accounting");
@@ -3292,13 +3295,13 @@ static int probe_test_onchip(const probe_args_t *a)
     wcfg.preferred_core = PROBE_CORE_ZERO;
     wcfg.sync_state = &ws_zero_sync;
     rc = litenpu_rt_workspace_init(&ws_zero, dev, rt, &wcfg);
-    CHECK(rc == LITENPU_OK && ws_zero.initialized, "workspace core0 onchip init failed");
-    CHECK(ws_zero.core_id == PROBE_CORE_ZERO, "workspace explicit core0 selection failed");
-    CHECK(ws_zero.onchip_required_bytes == a->exp_onchip_req,
+    CHECK(rc == LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws_zero), "workspace core0 onchip init failed");
+    CHECK(litenpu_rt_workspace_get_core_id(&ws_zero) == PROBE_CORE_ZERO, "workspace explicit core0 selection failed");
+    CHECK(litenpu_rt_workspace_get_onchip_required_bytes(&ws_zero) == a->exp_onchip_req,
           "workspace core0 onchip requirement mismatch");
-    CHECK(ws_zero.onchip_available_bytes == PROBE_ONCHIP_BYTES,
+    CHECK(litenpu_rt_workspace_get_onchip_available_bytes(&ws_zero) == PROBE_ONCHIP_BYTES,
           "workspace core0 onchip available mismatch");
-    CHECK(ws_zero.required_bytes == m.ws_req, "workspace core0 required bytes mismatch");
+    CHECK(litenpu_rt_workspace_required_bytes(&ws_zero) == m.ws_req, "workspace core0 required bytes mismatch");
     memset(new_bos, 0, sizeof(new_bos));
     CHECK(probe_record_new_bos(dev, &m, known, &known_n, m.ws_bo_count, new_bos) ==
           PROBE_RESULT_OK, "onchip workspace0 BO accounting");
@@ -3312,8 +3315,8 @@ static int probe_test_onchip(const probe_args_t *a)
     rc = litenpu_rt_workspace_init(&ws_bad, dev, rt, &wcfg);
     CHECK(rc == LITENPU_ERR_INVALID_ARG, "invalid preferred core must return INVALID_ARG");
     CHECK(diag.code == LITENPU_ERR_INVALID_ARG, "invalid core diag code mismatch");
-    CHECK(ws_bad.diag.code == LITENPU_ERR_INVALID_ARG, "stored invalid core diag mismatch");
-    CHECK(ws_bad.initialized == false, "failed invalid-core workspace marked initialized");
+    CHECK(litenpu_rt_workspace_get_diag(&ws_bad)->code == LITENPU_ERR_INVALID_ARG, "stored invalid core diag mismatch");
+    CHECK(litenpu_rt_workspace_is_initialized(&ws_bad) == false, "failed invalid-core workspace marked initialized");
     CHECK_FREE(dev, free_model - 2ULL * m.ws_req, "invalid core mutated memory");
     CHECK_BO_COUNT(dev, m.model_bo_count + 2u * m.ws_bo_count,
                    "invalid core leaked BOs");

@@ -203,7 +203,7 @@ int main(int argc, char **argv)
     printf("load_inspect_calls=%u\n", litenpu_test_plan_inspect_plan_calls);
 
     rt = litenpu_model_get_rt_model(model);
-    cache_attached = (rt != NULL && rt->loaded.plan_cache != NULL) ? 1 : 0;
+    cache_attached = (rt != NULL && litenpu_rt_model_get_plan_cache(rt) != NULL) ? 1 : 0;
     printf("cache_attached=%d\n", cache_attached);
     if (!cache_attached ||
         litenpu_test_plan_decode_constants_calls != 1u ||

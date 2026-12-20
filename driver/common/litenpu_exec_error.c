@@ -107,18 +107,6 @@ size_t litenpu_exec_error_state_size(void)
     return sizeof(struct litenpu_exec_error_state);
 }
 
-litenpu_exec_error_state_t *litenpu_exec_error_state_init(void *storage)
-{
-    litenpu_exec_error_state_t *state = (litenpu_exec_error_state_t *)storage;
-
-    if (state == NULL) {
-        return NULL;
-    }
-    litenpu_drv_memzero(state, sizeof(*state));
-    litenpu_drv_spin_init(&state->err_spin);
-    return state;
-}
-
 /* Caller-zeroed core arena init (avoids re-zeroing storage already cleared by
  * the core block allocation path). */
 litenpu_exec_error_state_t *litenpu_exec_error_state_init_zeroed(void *storage)

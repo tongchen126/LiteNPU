@@ -204,7 +204,7 @@ typedef struct {
 
 /*
  * Validated immutable runtime model. All resources are released by
- * `litenpu_rt_model_fini()` / `litenpu_rt_model_destroy()`.
+ * `litenpu_rt_model_fini()`.
  *
  * The structure must be initialized in its final storage location (it stores
  * internal pointers into its own static IO/slot arrays).
@@ -360,18 +360,6 @@ int  litenpu_rt_model_init(
     const litenpu_rt_model_cfg_t   *cfg);
 
 /*
- * Convenience heap-backed model wrapper using `dev->hooks.host_alloc`.
- * Fails with `LITENPU_ERR_NO_MEM` when no host allocator is configured.
- */
-int  litenpu_rt_model_create(
-    litenpu_device_t          *dev,
-    const void                *pkg_blob,
-    size_t                     pkg_bytes,
-    uint32_t                   preferred_core,
-    bool                       copy_pkg_blob,
-    litenpu_rt_model_t       **model_out);
-
-/*
  * Optionally bake one immutable relocated template copy owned by the model
  * (shared by all its contexts/runners) when the plan uses only width-32
  * relocations and no ONCHIP slot. Static no-host profile claims a
@@ -381,7 +369,6 @@ int  litenpu_rt_model_create(
 int  litenpu_rt_model_attach_shared_templates(litenpu_rt_model_t *rt);
 
 void litenpu_rt_model_fini(litenpu_rt_model_t *rt);
-void litenpu_rt_model_destroy(litenpu_rt_model_t *rt);
 
 const lp_load_diag_t   *litenpu_rt_model_get_diag(const litenpu_rt_model_t *rt);
 const lp_loaded_package_t *litenpu_rt_model_get_loaded(const litenpu_rt_model_t *rt);
@@ -399,6 +386,57 @@ int  litenpu_rt_model_get_output_info(
 int  litenpu_rt_model_get_info(
     const litenpu_rt_model_t *rt,
     litenpu_rt_model_info_t  *info_out);
+
+/*
+ * Narrow read-only model accessors (P6.S2 ownership API). Non-owner code
+ * must not dereference fields of `litenpu_rt_model_t` directly; these
+ * accessors expose immutable views/copies with the same NULL-safe semantics
+ * as the existing model metadata getters.
+ */
+bool     litenpu_rt_model_is_initialized(const litenpu_rt_model_t *rt);
+litenpu_device_t *litenpu_rt_model_get_device(const litenpu_rt_model_t *rt);
+const litenpu_v6_constants_header_t *litenpu_rt_model_get_constants_meta(
+    const litenpu_rt_model_t *rt);
+const uint8_t *litenpu_rt_model_get_pkg_blob(const litenpu_rt_model_t *rt);
+size_t   litenpu_rt_model_get_pkg_bytes(const litenpu_rt_model_t *rt);
+const litenpu_core_caps_t *litenpu_rt_model_get_caps(
+    const litenpu_rt_model_t *rt);
+uint32_t litenpu_rt_model_get_core_id(const litenpu_rt_model_t *rt);
+uint32_t litenpu_rt_model_get_preferred_core(const litenpu_rt_model_t *rt);
+const litenpu_io_info_t *litenpu_rt_model_get_inputs(
+    const litenpu_rt_model_t *rt);
+const litenpu_io_info_t *litenpu_rt_model_get_outputs(
+    const litenpu_rt_model_t *rt);
+uint64_t litenpu_rt_model_get_onchip_required_bytes(
+    const litenpu_rt_model_t *rt);
+uint64_t litenpu_rt_model_get_model_bo_required_bytes(
+    const litenpu_rt_model_t *rt);
+uint64_t litenpu_rt_model_get_load_available_bytes(
+    const litenpu_rt_model_t *rt);
+const uint8_t *litenpu_rt_model_get_shared_templates(
+    const litenpu_rt_model_t *rt);
+uint32_t litenpu_rt_model_get_shared_templates_bytes(
+    const litenpu_rt_model_t *rt);
+int32_t  litenpu_rt_model_get_shared_templates_pool_slot(
+    const litenpu_rt_model_t *rt);
+uint8_t  litenpu_rt_model_get_shared_templates_state(
+    const litenpu_rt_model_t *rt);
+const struct litenpu_plan_cache *litenpu_rt_model_get_plan_cache(
+    const litenpu_rt_model_t *rt);
+int32_t  litenpu_rt_model_get_plan_cache_pool_slot(
+    const litenpu_rt_model_t *rt);
+bool     litenpu_rt_model_get_plan_cache_heap_allocated(
+    const litenpu_rt_model_t *rt);
+/*
+ * Narrow runtime-owned plan-cache attach/detach mutator used by the
+ * plan-cache module (`litenpu_plan_cache.c`) to publish/clear the immutable
+ * cache view and its allocation metadata atomically through one owner call.
+ */
+void     litenpu_rt_model_set_plan_cache(
+    litenpu_rt_model_t              *rt,
+    const struct litenpu_plan_cache *cache,
+    int32_t                          pool_slot,
+    bool                             heap_allocated);
 
 /* Slot metadata / ownership helpers ------------------------------------------------------------- */
 
@@ -481,6 +519,72 @@ uint32_t litenpu_rt_workspace_sync_bind_version(
     const litenpu_rt_workspace_t *ws);
 
 /*
+ * Narrow sync sidecar accessors/mutators (P6.S2 ownership API; the workspace
+ * links a caller-owned `litenpu_rt_sync_state_t` sidecar). Non-owner code
+ * reads scalar state through the const accessors and mutates the memoized
+ * cache/ranges only through the targeted mutators below.
+ */
+uint32_t litenpu_rt_sync_state_bind_version(
+    const litenpu_rt_sync_state_t *sync);
+uint32_t litenpu_rt_sync_state_mutation_generation(
+    const litenpu_rt_sync_state_t *sync);
+uint32_t litenpu_rt_sync_state_cache_bind_version(
+    const litenpu_rt_sync_state_t *sync);
+uint32_t litenpu_rt_sync_state_range_used(
+    const litenpu_rt_sync_state_t *sync);
+uint32_t litenpu_rt_sync_state_bind_slot_count(
+    const litenpu_rt_sync_state_t *sync);
+bool     litenpu_rt_sync_state_bind_valid(
+    const litenpu_rt_sync_state_t *sync);
+uint32_t litenpu_rt_sync_state_bind_epoch_seen(
+    const litenpu_rt_sync_state_t *sync);
+bool     litenpu_rt_sync_state_bind_epoch_valid(
+    const litenpu_rt_sync_state_t *sync);
+const litenpu_bo_t *litenpu_rt_sync_state_slot_bo(
+    const litenpu_rt_sync_state_t *sync,
+    uint32_t                       slot);
+uint32_t litenpu_rt_sync_state_slot_generation(
+    const litenpu_rt_sync_state_t *sync,
+    uint32_t                       slot);
+/* Const views of the bounded sync cache entry/range arrays (NULL-safe). */
+const litenpu_sync_cache_entry_t *litenpu_rt_sync_state_cache_entries_const(
+    const litenpu_rt_sync_state_t *sync);
+const litenpu_sync_cache_range_t *litenpu_rt_sync_state_ranges_const(
+    const litenpu_rt_sync_state_t *sync);
+/*
+ * Targeted cache/range mutators used by the stateless executor schedule
+ * recorder/replay path (identical semantics to the previous inline field
+ * updates: prepare resets the cache on a bind-version change; reserve
+ * prepares, finds a free entry or resets the cache when full, clears the
+ * selected entry and returns its index and current range start; entry store
+ * copies one entry; entry invalidate clears its valid flag; range store
+ * copies one range; set_range_used updates the append cursor; set_bind_valid
+ * clears/restores the binding snapshot validity flag).
+ */
+void     litenpu_rt_sync_state_cache_prepare(litenpu_rt_sync_state_t *sync);
+bool     litenpu_rt_sync_state_cache_reserve(
+    litenpu_rt_sync_state_t *sync,
+    uint32_t                *entry_index_out,
+    uint32_t                *range_start_out);
+void     litenpu_rt_sync_state_cache_entry_store(
+    litenpu_rt_sync_state_t          *sync,
+    uint32_t                          entry_index,
+    const litenpu_sync_cache_entry_t *entry);
+void     litenpu_rt_sync_state_cache_entry_invalidate(
+    litenpu_rt_sync_state_t *sync,
+    uint32_t                 entry_index);
+void     litenpu_rt_sync_state_range_store(
+    litenpu_rt_sync_state_t          *sync,
+    uint32_t                          range_index,
+    const litenpu_sync_cache_range_t *range);
+void     litenpu_rt_sync_state_set_range_used(
+    litenpu_rt_sync_state_t *sync,
+    uint32_t                 range_used);
+void     litenpu_rt_sync_state_set_bind_valid(
+    litenpu_rt_sync_state_t *sync,
+    bool                     bind_valid);
+
+/*
  * Workspace BO lifecycle recovery / reinitialization (internal runtime API).
  *
  * `litenpu_rt_workspace_state()` reports `READY`, `INVALIDATED` (owned BOs
@@ -516,6 +620,72 @@ uint64_t litenpu_rt_workspace_required_bytes(const litenpu_rt_workspace_t *ws);
 const litenpu_rt_slot_t *litenpu_rt_workspace_get_slot(
     const litenpu_rt_workspace_t *ws,
     uint32_t                      slot);
+
+/*
+ * Narrow read-only workspace accessors (P6.S2 ownership API). Lifecycle state
+ * is available as either the public enum (`litenpu_rt_workspace_state()`) or
+ * the raw stored lifecycle byte (`get_lifecycle_state()`); the existing
+ * `required_bytes()`, `get_diag()` and sync_state() accessors remain canonical.
+ */
+bool     litenpu_rt_workspace_is_initialized(const litenpu_rt_workspace_t *ws);
+uint8_t  litenpu_rt_workspace_get_lifecycle_state(
+    const litenpu_rt_workspace_t *ws);
+litenpu_device_t *litenpu_rt_workspace_get_device(
+    const litenpu_rt_workspace_t *ws);
+litenpu_rt_model_t *litenpu_rt_workspace_get_model(
+    const litenpu_rt_workspace_t *ws);
+uint32_t litenpu_rt_workspace_get_preferred_core(
+    const litenpu_rt_workspace_t *ws);
+uint32_t litenpu_rt_workspace_get_core_id(
+    const litenpu_rt_workspace_t *ws);
+const litenpu_core_caps_t *litenpu_rt_workspace_get_caps(
+    const litenpu_rt_workspace_t *ws);
+uint32_t litenpu_rt_workspace_get_slot_count(
+    const litenpu_rt_workspace_t *ws);
+uint64_t litenpu_rt_workspace_get_available_bytes(
+    const litenpu_rt_workspace_t *ws);
+uint64_t litenpu_rt_workspace_get_onchip_required_bytes(
+    const litenpu_rt_workspace_t *ws);
+uint64_t litenpu_rt_workspace_get_onchip_available_bytes(
+    const litenpu_rt_workspace_t *ws);
+uint64_t litenpu_rt_workspace_get_device_required_bytes(
+    const litenpu_rt_workspace_t *ws);
+uint64_t litenpu_rt_workspace_get_onchip_reserved_bytes(
+    const litenpu_rt_workspace_t *ws);
+uint64_t litenpu_rt_workspace_get_onchip_remaining_bytes(
+    const litenpu_rt_workspace_t *ws);
+uint64_t litenpu_rt_workspace_get_onchip_fallback_bytes(
+    const litenpu_rt_workspace_t *ws);
+uint64_t litenpu_rt_workspace_get_onchip_fallback_slot_bytes(
+    const litenpu_rt_workspace_t *ws);
+uint32_t litenpu_rt_workspace_get_onchip_fallback_mask(
+    const litenpu_rt_workspace_t *ws);
+uint8_t  litenpu_rt_workspace_get_onchip_ddr_fallback(
+    const litenpu_rt_workspace_t *ws);
+uint8_t  litenpu_rt_workspace_get_onchip_extra_skipped(
+    const litenpu_rt_workspace_t *ws);
+uint8_t  litenpu_rt_workspace_get_allow_onchip_ddr_fallback(
+    const litenpu_rt_workspace_t *ws);
+const litenpu_bo_t *litenpu_rt_workspace_get_onchip_extra_bo(
+    const litenpu_rt_workspace_t *ws);
+uint32_t litenpu_rt_workspace_get_onchip_extra_generation(
+    const litenpu_rt_workspace_t *ws);
+uint8_t *litenpu_rt_workspace_get_scratch(
+    const litenpu_rt_workspace_t *ws);
+size_t   litenpu_rt_workspace_get_scratch_bytes(
+    const litenpu_rt_workspace_t *ws);
+size_t   litenpu_rt_workspace_get_scratch_required_bytes(
+    const litenpu_rt_workspace_t *ws);
+bool     litenpu_rt_workspace_get_scratch_heap_allocated(
+    const litenpu_rt_workspace_t *ws);
+uint32_t litenpu_rt_workspace_get_bo_epoch_seen(
+    const litenpu_rt_workspace_t *ws);
+bool     litenpu_rt_workspace_get_bo_epoch_valid(
+    const litenpu_rt_workspace_t *ws);
+uint32_t litenpu_rt_workspace_get_onchip_owner_id(
+    const litenpu_rt_workspace_t *ws);
+uint16_t litenpu_rt_workspace_get_onchip_owner_epoch(
+    const litenpu_rt_workspace_t *ws);
 
 void litenpu_rt_slot_overrides_init(litenpu_rt_slot_overrides_t *overrides);
 bool litenpu_rt_slot_overrides_any(const litenpu_rt_slot_overrides_t *overrides);
@@ -564,12 +734,6 @@ litenpu_bo_t *litenpu_rt_slot_bo_ex_checked(
     uint32_t                           slot,
     const litenpu_rt_slot_overrides_t *overrides,
     bool                               ws_ok);
-void *litenpu_rt_workspace_slot_host_ptr(
-    const litenpu_rt_workspace_t *ws,
-    uint32_t                      slot);
-litenpu_dev_addr_t litenpu_rt_workspace_slot_dev_addr(
-    const litenpu_rt_workspace_t *ws,
-    uint32_t                      slot);
 
 /* Slot Binding Extraction, Binding Table, Relocated Templates ----------------------------------- */
 
@@ -603,12 +767,6 @@ int litenpu_rt_workspace_get_slot_binding_ex_checked(
  *   base_addr64 = BO dev_addr, window_offset = 0.
  * Capacity must be >= `model->slot_count` (`LITENPU_ERR_BOUNDS` otherwise).
  */
-int litenpu_rt_workspace_get_slot_bindings(
-    const litenpu_rt_model_t     *model,
-    const litenpu_rt_workspace_t *ws,
-    lp_slot_binding_t            *out_bindings,
-    uint32_t                      binding_capacity,
-    uint32_t                     *binding_count_out);
 int litenpu_rt_workspace_get_slot_bindings_ex(
     const litenpu_rt_model_t             *model,
     const litenpu_rt_workspace_t         *ws,
@@ -653,6 +811,123 @@ int litenpu_rt_workspace_prepare_templates_ex(
     const litenpu_rt_slot_overrides_t    *overrides,
     uint8_t                              *out_bytes,
     uint32_t                             *out_len);
+
+/* Coalesced Hot-Path Read-Only Snapshot Accessors ---------------------------------------------- */
+/*
+ * P6.S2 performance fast paths: non-owner hot code may read the frequently
+ * combined binding fields through one runtime-owned read-only snapshot/predicate
+ * call instead of many individual narrow accessors. All fields are by-value
+ * copies into caller-owned stack storage; no mutable state is exposed and the
+ * runtime owner remains the only module reading struct fields directly.
+ */
+typedef struct litenpu_rt_hot_view {
+    const lp_loaded_package_t      *loaded;
+    litenpu_device_t               *device;
+    const litenpu_rt_model_t       *workspace_model;
+    litenpu_rt_sync_state_t        *sync;
+    uint32_t                        model_slot_count;
+    uint32_t                        workspace_slot_count;
+    uint32_t                        workspace_core_id;
+    uint32_t                        sync_mutation_generation;
+    uint32_t                        sync_bind_version;
+    uint8_t                         model_initialized;
+    uint8_t                         workspace_initialized;
+} litenpu_rt_hot_view_t;
+
+typedef struct litenpu_rt_batch_view {
+    const litenpu_rt_model_t       *workspace_model;
+    uint32_t                        slot_count;
+    uint32_t                        workspace_slot_count;
+    uint32_t                        mutation_generation;
+    uint32_t                        onchip_fallback_mask;
+    uint64_t                        onchip_fallback_slot_bytes;
+    uint64_t                        onchip_fallback_bytes;
+    uint8_t                         workspace_initialized;
+    uint8_t                         onchip_ddr_fallback;
+    uint8_t                         allow_onchip_ddr_fallback;
+} litenpu_rt_batch_view_t;
+
+typedef struct litenpu_rt_cache_ws_view {
+    const litenpu_rt_model_t       *workspace_model;
+    uint32_t                        workspace_slot_count;
+    uint32_t                        model_slot_count;
+    uint32_t                        sync_mutation_generation;
+    uint8_t                         workspace_initialized;
+} litenpu_rt_cache_ws_view_t;
+
+typedef struct litenpu_rt_sync_cache_view {
+    const litenpu_sync_cache_entry_t *entries;
+    const litenpu_sync_cache_range_t *ranges;
+    uint32_t                          bind_version;
+} litenpu_rt_sync_cache_view_t;
+
+/* Read-only model/workspace hot-path snapshot (NULL inputs leave fields zero). */
+void litenpu_rt_hot_view_get(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    litenpu_rt_hot_view_t        *out);
+
+/*
+ * Combined hot-path snapshot + memoized binding-cache predicate: fills `out`
+ * and returns true when `cache_valid` and the cached mutation/version/epoch
+ * snapshot still match the live workspace/sidecar binding state.
+ */
+bool litenpu_rt_hot_view_get_bindings(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    bool                          cache_valid,
+    uint32_t                      cached_mutation,
+    uint32_t                      cached_version,
+    uint32_t                      cached_bo_epoch,
+    litenpu_rt_hot_view_t        *out);
+
+/* Narrow initialized scratch view (replaces per-call scratch/bytes/initialized accessors). */
+bool litenpu_rt_workspace_get_scratch_view(
+    const litenpu_rt_workspace_t *ws,
+    uint8_t                     **scratch_out,
+    size_t                       *scratch_bytes_out);
+
+/*
+ * Combined workspace sync-begin + schedule-cache view preparation: performs the
+ * exact `litenpu_rt_workspace_sync_begin()` validation and, when `out` is
+ * non-NULL, fills the prepared sync cache view in one runtime-owned call.
+ */
+bool litenpu_rt_workspace_sync_begin_cache_view(
+    const litenpu_rt_workspace_t *ws,
+    litenpu_rt_sync_state_t      *sync_state,
+    litenpu_rt_sync_cache_view_t *out);
+
+/* Combined workspace batch/slice signature and fallback-state snapshot. */
+void litenpu_rt_workspace_batch_view_get(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    litenpu_rt_batch_view_t      *out);
+
+/* Narrow workspace cache-key snapshot used by the runner hot-path cache sync. */
+void litenpu_rt_cache_ws_view_get(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    litenpu_rt_cache_ws_view_t   *out);
+
+/*
+ * Fast-path cache binding predicate mirroring the runner's memoized
+ * workspace-binding snapshot checks (composite of the individual accessors).
+ */
+bool litenpu_rt_workspace_bindings_cached_valid(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      cached_mutation,
+    uint32_t                      cached_version,
+    uint32_t                      cached_bo_epoch);
+
+/*
+ * Perform the sync cache bind-version prepare step and return the cache entry
+ * array, range array, and bind version snapshot in one call (exactly the
+ * combined semantics of cache_prepare + cache_entries_const + ranges_const +
+ * bind_version). `out` must be non-NULL; NULL sync leaves zeroed fields.
+ */
+void litenpu_rt_sync_state_cache_view(
+    litenpu_rt_sync_state_t     *sync,
+    litenpu_rt_sync_cache_view_t *out);
 
 /* Session Bridge (defined in `litenpu_session.c`) ---------------------------------------------- */
 

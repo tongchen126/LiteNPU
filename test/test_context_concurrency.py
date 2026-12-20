@@ -468,7 +468,7 @@ static int probe_snapshot_model_bos(
     }
     memset(snap, PROBE_ZERO, sizeof(*snap));
     rt = litenpu_model_get_rt_model(model);
-    if (rt == NULL || !rt->initialized) {
+    if (rt == NULL || !litenpu_rt_model_is_initialized(rt)) {
         return PROBE_RESULT_FAIL;
     }
     for (i = PROBE_ZERO; i < litenpu_rt_model_slot_count(rt); ++i) {
@@ -1230,9 +1230,11 @@ static int test_concurrency(const char *fixdir)
     PROBE_CHECK(probe_get_single_io(model, &in_info, &out_info) == PROBE_RESULT_OK, "single IO metadata");
     PROBE_CHECK(litenpu_get_device_info(dev, &info_model) == LITENPU_OK, "info model");
     rt = litenpu_model_get_rt_model(model);
-    PROBE_CHECK(rt != NULL && rt->initialized, "rt model present");
-    PROBE_CHECK(rt->model_bo_required_bytes > PROBE_U64_ZERO, "model BO bytes nonzero");
-    PROBE_CHECK(info_model.mem_free_bytes + rt->model_bo_required_bytes == info_base.mem_free_bytes,
+    PROBE_CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "rt model present");
+    PROBE_CHECK(litenpu_rt_model_get_model_bo_required_bytes(rt) > PROBE_U64_ZERO,
+          "model BO bytes nonzero");
+    PROBE_CHECK(info_model.mem_free_bytes +
+          litenpu_rt_model_get_model_bo_required_bytes(rt) == info_base.mem_free_bytes,
           "model residency admission charge");
     PROBE_CHECK(probe_snapshot_model_bos(model, &snap) == PROBE_RESULT_OK, "snapshot model BOs");
     PROBE_CHECK(probe_load_variants(
@@ -3997,15 +3999,23 @@ class TestContextConcurrency(unittest.TestCase):
                         f"internal lp_load_diag_t field outside runtime owner in {rel}",
                     )
 
-        runner_rel = "driver/common/litenpu_runner.c"
+        runner_rels = sorted(
+            rel for rel in stripped
+            if rel.startswith("driver/common/litenpu_runner")
+            and rel.endswith(".c")
+        )
+        self.assertTrue(runner_rels)
         ctx_rel = "driver/common/litenpu_context.c"
         sess_rel = "driver/common/litenpu_session.c"
         err_c_rel = "driver/common/litenpu_exec_error.c"
         core_c_rel = "driver/common/litenpu_exec_core.c"
         model_c_rel = "driver/common/litenpu_model.c"
         core_h_rel = "driver/include/internal/litenpu_exec_core.h"
-        runner_text = stripped[runner_rel]
-        self.assertIsNone(re.search(r"\bload_diag\b", runner_text))
+        for runner_rel in runner_rels:
+            self.assertIsNone(
+                re.search(r"\bload_diag\b", stripped[runner_rel]),
+                f"runner owner module {runner_rel} must not carry load_diag state",
+            )
         for rel in (ctx_rel, sess_rel):
             self.assertIsNone(re.search(r"\blast_error\b", stripped[rel]))
             self.assertIsNone(re.search(r"\bload_diag\b", stripped[rel]))

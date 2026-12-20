@@ -119,19 +119,9 @@ typedef struct {
  * template segment of a pure-HW plan. `relocated_templates` must point at the
  * full relocated TEMPLATES section (`templates_len == loaded.templates_bytes`).
  * Returns `LITENPU_ERR_UNSUPPORTED_OP` when the plan is not pure-HW single
- * segment. Produces a fresh graph with `kernel_graph_handle == 0`.
- */
-int litenpu_exec_build_hw_graph(
-    const litenpu_rt_model_t       *model,
-    const uint8_t                  *relocated_templates,
-    uint32_t                        templates_len,
-    const litenpu_binding_table_t  *bindings,
-    litenpu_cmd_graph_t            *graph_out);
-
-/*
- * Cached variant of `litenpu_exec_build_hw_graph`: preserves a validated cached
- * kernel graph handle passed via `kernel_graph_handle_in` (0 builds a fresh graph).
- * The caller remains responsible for key validation and handle ownership.
+ * segment. Preserves a validated cached kernel graph handle passed via
+ * `kernel_graph_handle_in` (0 builds a fresh graph); the caller remains
+ * responsible for key validation and handle ownership.
  */
 int litenpu_exec_build_hw_graph_cached(
     const litenpu_rt_model_t       *model,
@@ -195,20 +185,6 @@ int litenpu_exec_sync_workspace_steps_ex(
     uint32_t                              dir,
     const litenpu_rt_slot_overrides_t    *slot_overrides,
     litenpu_range_sync_metrics_t         *metrics_out);
-
-/*
- * Synchronize host/device boundary workspace ranges across all COMPUTE_HW steps
- * of the plan. Useful for runner async poll/wait/finish boundaries on
- * `mem_is_device_local=1` devices (pure-HW plans sync OUTPUT writes only for
- * FROM_DEV; CPU/layout-crossing plans include corresponding boundary spans).
- * Preserves the deterministic validation contract and returns the first sync
- * error.
- */
-int litenpu_exec_sync_workspace(
-    const litenpu_rt_model_t     *model,
-    const litenpu_rt_workspace_t *ws,
-    litenpu_rt_sync_state_t      *sync_state,
-    uint32_t                      dir);
 
 int litenpu_exec_sync_workspace_ex(
     const litenpu_rt_model_t             *model,
@@ -311,6 +287,29 @@ int litenpu_exec_run_sync_cached_ex(
     litenpu_kernel_graph_entry_t          *kg_cache,
     uint32_t                               kg_cache_cap,
     const litenpu_template_key_cache_t    *template_cache,
+    litenpu_run_stats_t                   *stats_out);
+
+/*
+ * Hot-path variant accepting a caller snapshot of the immutable model/workspace
+ * binding fields (read-only `litenpu_rt_hot_view_t`); avoids redundant accessor
+ * calls in the synchronous runner path. `view_hint == NULL` reads the snapshot
+ * internally, matching `litenpu_exec_run_sync_cached_ex()`.
+ */
+int litenpu_exec_run_sync_cached_view(
+    litenpu_rt_model_t                    *model,
+    litenpu_rt_workspace_t                *ws,
+    litenpu_rt_sync_state_t               *sync_state,
+    const uint8_t                         *relocated_templates,
+    uint32_t                               templates_len,
+    const litenpu_binding_table_t         *bindings,
+    uint32_t                               preferred_core,
+    uint32_t                               flags,
+    uint32_t                               timeout_ms,
+    const litenpu_rt_slot_overrides_t     *slot_overrides,
+    litenpu_kernel_graph_entry_t          *kg_cache,
+    uint32_t                               kg_cache_cap,
+    const litenpu_template_key_cache_t    *template_cache,
+    const litenpu_rt_hot_view_t           *view_hint,
     litenpu_run_stats_t                   *stats_out);
 
 /* Optional test-only instrumentation counters (compiled out in production) --------------------- */

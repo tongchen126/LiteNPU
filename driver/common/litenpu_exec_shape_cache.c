@@ -174,17 +174,6 @@ size_t litenpu_exec_shape_cache_state_size(void)
     return sizeof(struct litenpu_exec_shape_cache_state);
 }
 
-litenpu_exec_shape_cache_state_t *litenpu_exec_shape_cache_state_init(void *storage)
-{
-    litenpu_exec_shape_cache_state_t *st = (litenpu_exec_shape_cache_state_t *)storage;
-
-    if (st == NULL) {
-        return NULL;
-    }
-    litenpu_drv_memzero(st, sizeof(*st));
-    return st;
-}
-
 /* Caller-zeroed core arena init (avoids re-zeroing storage already cleared by
  * the core block allocation path). */
 litenpu_exec_shape_cache_state_t *litenpu_exec_shape_cache_state_init_zeroed(
@@ -404,16 +393,6 @@ sess_shape_cache_entry_t *litenpu_exec_shape_cache_store(
     return e;
 }
 
-void litenpu_exec_shape_cache_entry_snapshot(
-    const sess_shape_cache_entry_t *e,
-    litenpu_exec_core_shape_cache_view_t *view_out)
-{
-    if (view_out == NULL) {
-        return;
-    }
-    core_shape_cache_fill_view(e, view_out);
-}
-
 void litenpu_exec_shape_cache_staging_get(
     const sess_shape_cache_entry_t *e,
     void **host_out,
@@ -618,37 +597,4 @@ bool litenpu_exec_core_shape_cache_peek(
     }
     core_shape_cache_fill_view(&st->entries[index], view_out);
     return view_out->valid;
-}
-
-bool litenpu_exec_core_shape_cache_find(
-    const litenpu_exec_core_t             *core,
-    uint8_t                                is_output,
-    uint32_t                               io_idx,
-    uint8_t                                dtype,
-    uint8_t                                layout,
-    litenpu_exec_core_shape_cache_view_t  *view_out)
-{
-    litenpu_exec_shape_cache_state_t *st;
-    uint32_t i;
-    if (view_out != NULL) {
-        litenpu_drv_memzero(view_out, sizeof(*view_out));
-    }
-    if (core == NULL) {
-        return false;
-    }
-    st = litenpu_exec_core_state_shape_cache(core);
-    if (st == NULL) {
-        return false;
-    }
-    for (i = 0u; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
-        const sess_shape_cache_entry_t *e = &st->entries[i];
-        if (e->valid && e->is_output == is_output && e->io_idx == io_idx &&
-            e->dtype == dtype && e->layout == layout) {
-            if (view_out != NULL) {
-                core_shape_cache_fill_view(e, view_out);
-            }
-            return true;
-        }
-    }
-    return false;
 }

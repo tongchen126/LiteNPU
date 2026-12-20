@@ -10,7 +10,8 @@ Ensures all non-legacy runtime layout/stride/tail/weight/tile/group geometry
 derivation lives in approved pure layout modules (`litenpu_layout*.c`) or is
 delegated to those primitives; module headers stay declaration-only. Legacy
 command-builder emitters (`litenpu_cmd_builder*.c`) are Phase 6 removal scope
-and intentionally excluded.
+and intentionally excluded. P6.S2 runner layout/static-capacity/dedicated-batch-state
+source contracts are locked here as well.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ def _c_function_body(src: str, name: str) -> str:
 
 
 _REQUIRED_HELPERS = {
-        "driver/common/litenpu_runner.c": (
+        "driver/common/litenpu_runner_io.c": (
             "lp_layout_io_logical_channels",
             "lp_layout_io_logical_rows",
             "lp_layout_io_storage_bytes",
@@ -65,6 +66,12 @@ _REQUIRED_HELPERS = {
             "lp_layout_copy_rows_pad",
             "lp_layout_copy_rows_compact",
         ),
+        # Remaining runner split modules are included in the hand-layout forbidden
+        # pattern scan without requiring a specific layout helper in each module.
+        "driver/common/litenpu_runner.c": (),
+        "driver/common/litenpu_runner_templates.c": (),
+        "driver/common/litenpu_runner_kg.c": (),
+        "driver/common/litenpu_runner_async.c": (),
         "driver/common/litenpu_liveness.c": (
             "lp_layout_row_geom_from_desc",
         ),
@@ -173,6 +180,7 @@ class TestLayoutRuntimeResiduals(unittest.TestCase):
             "driver/include/internal/litenpu_layout_view.h",
             "driver/include/internal/litenpu_runner.h",
             "driver/include/internal/litenpu_runner_internal.h",
+            "driver/include/internal/litenpu_runner_private.h",
             "driver/include/internal/litenpu_liveness.h",
             "driver/include/internal/litenpu_cpu_fallback_ops.h",
             "driver/include/internal/litenpu_cpu_step.h",
@@ -340,6 +348,107 @@ class TestLayoutRuntimeResiduals(unittest.TestCase):
             self._read("driver/include/internal/litenpu_liveness.h")
         )
         self.assertNotIn("LITENPU_LIVENESS_PACKED4", liveness_h)
+
+    def test_04_p6s2_layout_helper_batch_state_and_static_capacity_contract(self) -> None:
+        private_h = _strip_c_source(
+            self._read("driver/include/internal/litenpu_runner_private.h")
+        )
+        internal_h = _strip_c_source(
+            self._read("driver/include/internal/litenpu_runner_internal.h")
+        )
+        runner_c = _strip_c_source(self._read("driver/common/litenpu_runner.c"))
+        async_c = _strip_c_source(self._read("driver/common/litenpu_runner_async.c"))
+        kg_c = _strip_c_source(self._read("driver/common/litenpu_runner_kg.c"))
+
+        # Single compile-time layout/alignment/capacity source in the runner
+        # private header, with explicit worst-case static-scratch budget formula.
+        for token in (
+            "LITENPU_RUNNER_SCRATCH_ALIGN",
+            "LITENPU_RUNNER_DESC_ALIGN",
+            "LITENPU_RUNNER_BATCH_ALIGN",
+            "LITENPU_RUNNER_BATCH_STATE_HEADER_BYTES",
+            "LITENPU_RUNNER_BATCH_STATE_SLACK_BYTES",
+            "LITENPU_RUNNER_SCRATCH_WORST_CASE_BYTES",
+        ):
+            self.assertIn(token, private_h, token)
+        self.assertRegex(
+            private_h,
+            r"litenpu_runner_batch_state_t\s*\*\s*batch_state\s*;",
+            "runner private layout must hold dedicated batch_state pointer",
+        )
+        self.assertNotIn("batch_state_fast", private_h)
+        for decl in (
+            "size_t runner_batch_state_bytes_raw(",
+            "size_t runner_batch_state_bytes(",
+            "int runner_batch_state_init(",
+            "void runner_batch_state_fini(",
+            "void runner_batch_state_recover(",
+            "litenpu_runner_batch_state_t *runner_batch_state_get(",
+        ):
+            self.assertIn(decl, internal_h, f"runner internal header missing {decl!r}")
+
+        # Layout helper owns region offsets/capacities and the static-profile
+        # worst-case budget assert; async init no longer clamps slot capacity.
+        self.assertIn("LITENPU_RUNNER_SCRATCH_WORST_CASE_BYTES <=", async_c)
+        self.assertIn("LITENPU_RUNNER_STATIC_SCRATCH_BYTES", async_c)
+        async_init = _strip_c_source(
+            _c_function_body(self._read("driver/common/litenpu_runner_async.c"),
+                             "runner_async_state_init")
+        )
+        self.assertIn("litenpu_runner_scratch_layout_calc", async_init)
+        self.assertIn("LITENPU_RUNNER_ASYNC_MAX_SLOTS", async_init)
+        self.assertIn("LITENPU_ERR_ARENA_TOO_SMALL", async_init)
+        self.assertIsNone(re.search(r"\bfor\s*\(\s*n\b", async_init))
+        layout_body = _c_function_body(
+            self._read("driver/common/litenpu_runner_async.c"),
+            "litenpu_runner_scratch_layout_calc",
+        )
+        self.assertIn("runner_scratch_align_off", layout_body)
+        self.assertIn("runner_desc_strides", layout_body)
+        self.assertIn("out->required_bytes", layout_body)
+        self.assertIn("out->slots_bytes", layout_body)
+        self.assertIn("out->slice_bytes", layout_body)
+        self.assertIn("out->desc_bytes", layout_body)
+        self.assertIn("runner_static_scratch_fits_budget", async_c)
+        self.assertRegex(
+            async_c,
+            r"LITENPU_RUNNER_SCRATCH_WORST_CASE_BYTES\s*<=\s*"
+            r"\(size_t\)LITENPU_RUNNER_STATIC_SCRATCH_BYTES",
+        )
+
+        # Dedicated batch_state allocation/lifecycle (not an implicit kg_cache tail).
+        self.assertIn("runner_batch_state_init(r, batch_mem, batch_bytes)", runner_c)
+        self.assertIn("runner_batch_state_fini(runner)", runner_c)
+        self.assertIn("runner_host_free(dev, batch_mem)", runner_c)
+        self.assertIn("runner_host_alloc", runner_c)
+        for stripped in (runner_c, async_c, kg_c):
+            self.assertIsNone(
+                re.search(r"kg_cache\s*\+\s*runner_kg_capacity", stripped),
+                "batch state must not be addressed via kg_cache tail arithmetic",
+            )
+        get_body = _strip_c_source(
+            _c_function_body(self._read("driver/common/litenpu_runner_async.c"),
+                             "runner_batch_state_get")
+        )
+        self.assertIn("return r->batch_state;", get_body)
+        self.assertNotIn("kg_cache", get_body)
+        init_body = _strip_c_source(
+            _c_function_body(self._read("driver/common/litenpu_runner_async.c"),
+                             "runner_batch_state_init")
+        )
+        self.assertIn("r->batch_state = (litenpu_runner_batch_state_t *)storage;",
+                      init_body)
+        fini_body = _strip_c_source(
+            _c_function_body(self._read("driver/common/litenpu_runner_async.c"),
+                             "runner_batch_state_fini")
+        )
+        self.assertIn("r->batch_state = NULL;", fini_body)
+        self.assertIn("runner_batch_state_recover", async_c)
+        self.assertNotIn("sizeof(litenpu_runner_batch_state_t)", kg_c)
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 
 if __name__ == "__main__":

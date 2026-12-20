@@ -656,7 +656,187 @@ uint32_t litenpu_rt_workspace_sync_bind_version(
     return (sync != NULL) ? sync->bind_version : 0u;
 }
 
-bool litenpu_rt_workspace_sync_begin(const litenpu_rt_workspace_t *ws)
+/* Narrow Sync Sidecar Accessors / Mutators (P6.S2 ownership API) ------------------------------- */
+
+uint32_t litenpu_rt_sync_state_bind_version(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->bind_version : 0u;
+}
+
+uint32_t litenpu_rt_sync_state_mutation_generation(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->mutation_generation : 0u;
+}
+
+uint32_t litenpu_rt_sync_state_cache_bind_version(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->cache_bind_version : 0u;
+}
+
+uint32_t litenpu_rt_sync_state_range_used(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->range_used : 0u;
+}
+
+uint32_t litenpu_rt_sync_state_bind_slot_count(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->bind_slot_count : 0u;
+}
+
+bool litenpu_rt_sync_state_bind_valid(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->bind_valid : false;
+}
+
+uint32_t litenpu_rt_sync_state_bind_epoch_seen(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->bind_epoch_seen : 0u;
+}
+
+bool litenpu_rt_sync_state_bind_epoch_valid(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->bind_epoch_valid : false;
+}
+
+const litenpu_bo_t *litenpu_rt_sync_state_slot_bo(
+    const litenpu_rt_sync_state_t *sync,
+    uint32_t                       slot)
+{
+    if (sync == NULL || slot >= (uint32_t)LITENPU_RT_MAX_SLOTS) {
+        return NULL;
+    }
+    return sync->slot_bo[slot];
+}
+
+uint32_t litenpu_rt_sync_state_slot_generation(
+    const litenpu_rt_sync_state_t *sync,
+    uint32_t                       slot)
+{
+    if (sync == NULL || slot >= (uint32_t)LITENPU_RT_MAX_SLOTS) {
+        return 0u;
+    }
+    return sync->slot_generation[slot];
+}
+
+const litenpu_sync_cache_entry_t *litenpu_rt_sync_state_cache_entries_const(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->cache : NULL;
+}
+
+const litenpu_sync_cache_range_t *litenpu_rt_sync_state_ranges_const(
+    const litenpu_rt_sync_state_t *sync)
+{
+    return (sync != NULL) ? sync->ranges : NULL;
+}
+
+void litenpu_rt_sync_state_cache_prepare(litenpu_rt_sync_state_t *sync)
+{
+    if (sync == NULL) {
+        return;
+    }
+    if (sync->cache_bind_version != sync->bind_version) {
+        litenpu_drv_memzero(sync->cache, sizeof(sync->cache));
+        sync->range_used = 0u;
+        sync->cache_bind_version = sync->bind_version;
+    }
+}
+
+bool litenpu_rt_sync_state_cache_reserve(
+    litenpu_rt_sync_state_t *sync,
+    uint32_t                *entry_index_out,
+    uint32_t                *range_start_out)
+{
+    uint32_t i;
+    uint32_t use = 0u;
+    bool     found = false;
+
+    if (sync == NULL || entry_index_out == NULL || range_start_out == NULL) {
+        return false;
+    }
+    litenpu_rt_sync_state_cache_prepare(sync);
+    for (i = 0u; i < (uint32_t)LITENPU_SYNC_CACHE_ENTRIES; ++i) {
+        if (sync->cache[i].valid == 0u) {
+            use = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        litenpu_drv_memzero(sync->cache, sizeof(sync->cache));
+        sync->range_used = 0u;
+        use = 0u;
+    }
+    litenpu_drv_memzero(&sync->cache[use], sizeof(sync->cache[use]));
+    *entry_index_out = use;
+    *range_start_out = sync->range_used;
+    return true;
+}
+
+void litenpu_rt_sync_state_cache_entry_store(
+    litenpu_rt_sync_state_t          *sync,
+    uint32_t                          entry_index,
+    const litenpu_sync_cache_entry_t *entry)
+{
+    if (sync == NULL || entry == NULL ||
+        entry_index >= (uint32_t)LITENPU_SYNC_CACHE_ENTRIES) {
+        return;
+    }
+    litenpu_drv_memcpy(&sync->cache[entry_index], entry, sizeof(*entry));
+}
+
+void litenpu_rt_sync_state_cache_entry_invalidate(
+    litenpu_rt_sync_state_t *sync,
+    uint32_t                 entry_index)
+{
+    if (sync == NULL || entry_index >= (uint32_t)LITENPU_SYNC_CACHE_ENTRIES) {
+        return;
+    }
+    sync->cache[entry_index].valid = 0u;
+}
+
+void litenpu_rt_sync_state_range_store(
+    litenpu_rt_sync_state_t          *sync,
+    uint32_t                          range_index,
+    const litenpu_sync_cache_range_t *range)
+{
+    if (sync == NULL || range == NULL ||
+        range_index >= (uint32_t)LITENPU_SYNC_CACHE_RANGES) {
+        return;
+    }
+    litenpu_drv_memcpy(&sync->ranges[range_index], range, sizeof(*range));
+}
+
+void litenpu_rt_sync_state_set_range_used(
+    litenpu_rt_sync_state_t *sync,
+    uint32_t                 range_used)
+{
+    if (sync == NULL) {
+        return;
+    }
+    sync->range_used = range_used;
+}
+
+void litenpu_rt_sync_state_set_bind_valid(
+    litenpu_rt_sync_state_t *sync,
+    bool                     bind_valid)
+{
+    if (sync == NULL) {
+        return;
+    }
+    sync->bind_valid = bind_valid;
+}
+
+static inline __attribute__((always_inline))
+bool rt_workspace_sync_begin_impl(const litenpu_rt_workspace_t *ws)
 {
     litenpu_rt_workspace_t  *mws;
     litenpu_rt_sync_state_t *sync;
@@ -741,6 +921,38 @@ bool litenpu_rt_workspace_sync_begin(const litenpu_rt_workspace_t *ws)
     sync->bind_epoch_seen = epoch_before;
     sync->bind_epoch_valid = (ws->dev != NULL);
     return true;
+}
+
+bool litenpu_rt_workspace_sync_begin(const litenpu_rt_workspace_t *ws)
+{
+    return rt_workspace_sync_begin_impl(ws);
+}
+
+bool litenpu_rt_workspace_sync_begin_cache_view(
+    const litenpu_rt_workspace_t *ws,
+    litenpu_rt_sync_state_t      *sync_state,
+    litenpu_rt_sync_cache_view_t *out)
+{
+    bool ws_ok = rt_workspace_sync_begin_impl(ws);
+
+    if (out == NULL) {
+        return ws_ok;
+    }
+    if (sync_state == NULL) {
+        out->entries = NULL;
+        out->ranges = NULL;
+        out->bind_version = 0u;
+        return ws_ok;
+    }
+    if (sync_state->cache_bind_version != sync_state->bind_version) {
+        litenpu_drv_memzero(sync_state->cache, sizeof(sync_state->cache));
+        sync_state->range_used = 0u;
+        sync_state->cache_bind_version = sync_state->bind_version;
+    }
+    out->entries = sync_state->cache;
+    out->ranges = sync_state->ranges;
+    out->bind_version = sync_state->bind_version;
+    return ws_ok;
 }
 
 litenpu_bo_t *litenpu_rt_workspace_slot_bo_checked(
@@ -1463,66 +1675,12 @@ int litenpu_rt_model_attach_shared_templates(litenpu_rt_model_t *rt)
     return LITENPU_OK;
 }
 
-int litenpu_rt_model_create(
-    litenpu_device_t          *dev,
-    const void                *pkg_blob,
-    size_t                     pkg_bytes,
-    uint32_t                   preferred_core,
-    bool                       copy_pkg_blob,
-    litenpu_rt_model_t       **model_out)
-{
-    litenpu_rt_model_cfg_t cfg;
-    litenpu_rt_model_t *rt;
-    int rc;
-
-    if (model_out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    *model_out = NULL;
-    if (dev == NULL || pkg_blob == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (dev->hooks.host_alloc == NULL || dev->hooks.host_free == NULL) {
-        return LITENPU_ERR_NO_MEM;
-    }
-    rt = (litenpu_rt_model_t *)dev->hooks.host_alloc(
-        dev->hooks.user_ctx, sizeof(*rt), 64u);
-    if (rt == NULL) {
-        return LITENPU_ERR_NO_MEM;
-    }
-    litenpu_drv_memzero(rt, sizeof(*rt));
-    litenpu_rt_model_cfg_init_default(&cfg);
-    cfg.preferred_core = preferred_core;
-    cfg.copy_pkg_blob  = copy_pkg_blob;
-    rc = litenpu_rt_model_init(rt, dev, pkg_blob, pkg_bytes, &cfg);
-    if (rc != LITENPU_OK) {
-        dev->hooks.host_free(dev->hooks.user_ctx, rt);
-        return rc;
-    }
-    *model_out = rt;
-    return LITENPU_OK;
-}
-
 void litenpu_rt_model_fini(litenpu_rt_model_t *rt)
 {
     if (rt == NULL) {
         return;
     }
     rt_model_cleanup(rt, false);
-}
-
-void litenpu_rt_model_destroy(litenpu_rt_model_t *rt)
-{
-    litenpu_device_t *dev;
-
-    if (rt == NULL) {
-        return;
-    }
-    dev = rt->dev;
-    rt_model_cleanup(rt, false);
-    if (dev != NULL && dev->hooks.host_free != NULL) {
-        dev->hooks.host_free(dev->hooks.user_ctx, rt);
-    }
 }
 
 const lp_load_diag_t *litenpu_rt_model_get_diag(const litenpu_rt_model_t *rt)
@@ -1601,6 +1759,139 @@ int litenpu_rt_model_get_info(
     info_out->num_inputs         = rt->num_inputs;
     info_out->num_outputs        = rt->num_outputs;
     return LITENPU_OK;
+}
+
+/* Narrow Model Accessors / Mutators (P6.S2 ownership API) --------------------------------------- */
+
+bool litenpu_rt_model_is_initialized(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->initialized : false;
+}
+
+litenpu_device_t *litenpu_rt_model_get_device(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->dev : NULL;
+}
+
+const litenpu_v6_constants_header_t *litenpu_rt_model_get_constants_meta(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? &rt->constants_meta : NULL;
+}
+
+const uint8_t *litenpu_rt_model_get_pkg_blob(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->pkg_blob : NULL;
+}
+
+size_t litenpu_rt_model_get_pkg_bytes(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->pkg_bytes : (size_t)0u;
+}
+
+const litenpu_core_caps_t *litenpu_rt_model_get_caps(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? &rt->caps : NULL;
+}
+
+uint32_t litenpu_rt_model_get_core_id(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->core_id : 0u;
+}
+
+uint32_t litenpu_rt_model_get_preferred_core(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->preferred_core : 0u;
+}
+
+const litenpu_io_info_t *litenpu_rt_model_get_inputs(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->inputs : NULL;
+}
+
+const litenpu_io_info_t *litenpu_rt_model_get_outputs(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->outputs : NULL;
+}
+
+uint64_t litenpu_rt_model_get_onchip_required_bytes(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->onchip_required_bytes : 0ULL;
+}
+
+uint64_t litenpu_rt_model_get_model_bo_required_bytes(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->model_bo_required_bytes : 0ULL;
+}
+
+uint64_t litenpu_rt_model_get_load_available_bytes(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->load_available_bytes : 0ULL;
+}
+
+const uint8_t *litenpu_rt_model_get_shared_templates(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->shared_templates : NULL;
+}
+
+uint32_t litenpu_rt_model_get_shared_templates_bytes(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->shared_templates_bytes : 0u;
+}
+
+int32_t litenpu_rt_model_get_shared_templates_pool_slot(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->shared_templates_pool_slot : -1;
+}
+
+uint8_t litenpu_rt_model_get_shared_templates_state(
+    const litenpu_rt_model_t *rt)
+{
+    if (rt == NULL) {
+        return (uint8_t)LITENPU_RT_SHARED_TEMPLATES_NONE;
+    }
+    return rt->shared_templates_state;
+}
+
+const struct litenpu_plan_cache *litenpu_rt_model_get_plan_cache(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->loaded.plan_cache : NULL;
+}
+
+int32_t litenpu_rt_model_get_plan_cache_pool_slot(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->plan_cache_pool_slot : -1;
+}
+
+bool litenpu_rt_model_get_plan_cache_heap_allocated(
+    const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->plan_cache_heap_allocated : false;
+}
+
+void litenpu_rt_model_set_plan_cache(
+    litenpu_rt_model_t              *rt,
+    const struct litenpu_plan_cache *cache,
+    int32_t                          pool_slot,
+    bool                             heap_allocated)
+{
+    if (rt == NULL) {
+        return;
+    }
+    rt->loaded.plan_cache = cache;
+    rt->plan_cache_pool_slot = pool_slot;
+    rt->plan_cache_heap_allocated = heap_allocated;
 }
 
 uint32_t litenpu_rt_model_slot_count(const litenpu_rt_model_t *rt)
@@ -4441,6 +4732,187 @@ const litenpu_rt_slot_t *litenpu_rt_workspace_get_slot(
     return (slots != NULL) ? &slots[slot] : NULL;
 }
 
+/* Narrow Workspace Accessors (P6.S2 ownership API) --------------------------------------------- */
+
+bool litenpu_rt_workspace_is_initialized(const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->initialized : false;
+}
+
+uint8_t litenpu_rt_workspace_get_lifecycle_state(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->lifecycle_state : 0u;
+}
+
+litenpu_device_t *litenpu_rt_workspace_get_device(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->dev : NULL;
+}
+
+litenpu_rt_model_t *litenpu_rt_workspace_get_model(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->model : NULL;
+}
+
+uint32_t litenpu_rt_workspace_get_preferred_core(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->preferred_core : 0u;
+}
+
+uint32_t litenpu_rt_workspace_get_core_id(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->core_id : 0u;
+}
+
+const litenpu_core_caps_t *litenpu_rt_workspace_get_caps(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? &ws->caps : NULL;
+}
+
+uint32_t litenpu_rt_workspace_get_slot_count(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->slot_count : 0u;
+}
+
+uint64_t litenpu_rt_workspace_get_available_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->available_bytes : 0ULL;
+}
+
+uint64_t litenpu_rt_workspace_get_onchip_required_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_required_bytes : 0ULL;
+}
+
+uint64_t litenpu_rt_workspace_get_onchip_available_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_available_bytes : 0ULL;
+}
+
+uint64_t litenpu_rt_workspace_get_device_required_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->device_required_bytes : 0ULL;
+}
+
+uint64_t litenpu_rt_workspace_get_onchip_reserved_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_reserved_bytes : 0ULL;
+}
+
+uint64_t litenpu_rt_workspace_get_onchip_remaining_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_remaining_bytes : 0ULL;
+}
+
+uint64_t litenpu_rt_workspace_get_onchip_fallback_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_fallback_bytes : 0ULL;
+}
+
+uint64_t litenpu_rt_workspace_get_onchip_fallback_slot_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_fallback_slot_bytes : 0ULL;
+}
+
+uint32_t litenpu_rt_workspace_get_onchip_fallback_mask(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_fallback_mask : 0u;
+}
+
+uint8_t litenpu_rt_workspace_get_onchip_ddr_fallback(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_ddr_fallback : 0u;
+}
+
+uint8_t litenpu_rt_workspace_get_onchip_extra_skipped(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_extra_skipped : 0u;
+}
+
+uint8_t litenpu_rt_workspace_get_allow_onchip_ddr_fallback(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->allow_onchip_ddr_fallback : 0u;
+}
+
+const litenpu_bo_t *litenpu_rt_workspace_get_onchip_extra_bo(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_extra_bo : NULL;
+}
+
+uint32_t litenpu_rt_workspace_get_onchip_extra_generation(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_extra_generation : 0u;
+}
+
+uint8_t *litenpu_rt_workspace_get_scratch(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->scratch : NULL;
+}
+
+size_t litenpu_rt_workspace_get_scratch_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->scratch_bytes : (size_t)0u;
+}
+
+size_t litenpu_rt_workspace_get_scratch_required_bytes(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->scratch_required_bytes : (size_t)0u;
+}
+
+bool litenpu_rt_workspace_get_scratch_heap_allocated(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->scratch_heap_allocated : false;
+}
+
+uint32_t litenpu_rt_workspace_get_bo_epoch_seen(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->bo_epoch_seen : 0u;
+}
+
+bool litenpu_rt_workspace_get_bo_epoch_valid(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->bo_epoch_valid : false;
+}
+
+uint32_t litenpu_rt_workspace_get_onchip_owner_id(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_owner_id : 0u;
+}
+
+uint16_t litenpu_rt_workspace_get_onchip_owner_epoch(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->onchip_owner_epoch : (uint16_t)0u;
+}
+
 /* Slot Lookup, Bindings, Binding Table & Template Preparation ----------------------------------- */
 
 litenpu_bo_t *litenpu_rt_slot_bo(
@@ -4580,32 +5052,6 @@ litenpu_bo_t *litenpu_rt_slot_bo_ex_checked(
         return NULL;
     }
     return litenpu_rt_workspace_slot_bo_checked(ws, slot);
-}
-
-void *litenpu_rt_workspace_slot_host_ptr(
-    const litenpu_rt_workspace_t *ws,
-    uint32_t                      slot)
-{
-    litenpu_bo_t *bo;
-
-    if (ws == NULL || ws->model == NULL) {
-        return NULL;
-    }
-    bo = litenpu_rt_slot_bo(ws->model, ws, slot);
-    return (bo != NULL) ? bo->host_ptr : NULL;
-}
-
-litenpu_dev_addr_t litenpu_rt_workspace_slot_dev_addr(
-    const litenpu_rt_workspace_t *ws,
-    uint32_t                      slot)
-{
-    litenpu_bo_t *bo;
-
-    if (ws == NULL || ws->model == NULL) {
-        return LITENPU_DEV_ADDR_INVALID;
-    }
-    bo = litenpu_rt_slot_bo(ws->model, ws, slot);
-    return (bo != NULL) ? bo->dev_addr : LITENPU_DEV_ADDR_INVALID;
 }
 
 static int rt_workspace_binding_from_bo(
@@ -4776,17 +5222,6 @@ int litenpu_rt_workspace_get_slot_bindings_ex(
     }
     *binding_count_out = model->slot_count;
     return LITENPU_OK;
-}
-
-int litenpu_rt_workspace_get_slot_bindings(
-    const litenpu_rt_model_t     *model,
-    const litenpu_rt_workspace_t *ws,
-    lp_slot_binding_t            *out_bindings,
-    uint32_t                      binding_capacity,
-    uint32_t                     *binding_count_out)
-{
-    return litenpu_rt_workspace_get_slot_bindings_ex(
-        model, ws, NULL, out_bindings, binding_capacity, binding_count_out);
 }
 
 int litenpu_rt_workspace_build_binding_table_ex(
@@ -5172,4 +5607,232 @@ int litenpu_rt_workspace_prepare_templates(
 {
     return litenpu_rt_workspace_prepare_templates_ex(model, ws, NULL,
                                                      out_bytes, out_len);
+}
+
+/* Coalesced Hot-Path Read-Only Snapshot Accessors ---------------------------------------------- */
+
+void litenpu_rt_hot_view_get(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    litenpu_rt_hot_view_t        *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    if (model != NULL) {
+        out->loaded             = &model->loaded;
+        out->device             = model->dev;
+        out->model_slot_count   = model->slot_count;
+        out->model_initialized  = model->initialized ? 1u : 0u;
+    } else {
+        out->loaded             = NULL;
+        out->device             = NULL;
+        out->model_slot_count   = 0u;
+        out->model_initialized  = 0u;
+    }
+    if (ws != NULL) {
+        out->workspace_model       = ws->model;
+        out->workspace_slot_count  = ws->slot_count;
+        out->workspace_core_id     = ws->core_id;
+        out->workspace_initialized = ws->initialized ? 1u : 0u;
+        out->sync                  = ws->sync_state;
+        out->sync_mutation_generation =
+            (ws->sync_state != NULL)
+                ? ws->sync_state->mutation_generation : 0u;
+        out->sync_bind_version =
+            (ws->sync_state != NULL) ? ws->sync_state->bind_version : 0u;
+    } else {
+        out->workspace_model       = NULL;
+        out->workspace_slot_count  = 0u;
+        out->workspace_core_id     = 0u;
+        out->workspace_initialized = 0u;
+        out->sync                  = NULL;
+        out->sync_mutation_generation = 0u;
+        out->sync_bind_version = 0u;
+    }
+}
+
+void litenpu_rt_workspace_batch_view_get(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    litenpu_rt_batch_view_t      *out)
+{
+    const litenpu_rt_sync_state_t *sync = NULL;
+    size_t size_slot_bytes = 0u;
+
+    if (out == NULL) {
+        return;
+    }
+    out->workspace_model = (ws != NULL) ? ws->model : NULL;
+    out->slot_count = (model != NULL) ? model->slot_count : 0u;
+    out->workspace_slot_count = (ws != NULL) ? ws->slot_count : 0u;
+    out->mutation_generation = 0u;
+    out->onchip_fallback_mask = 0u;
+    out->onchip_fallback_slot_bytes = 0ULL;
+    out->onchip_fallback_bytes = 0ULL;
+    out->workspace_initialized =
+        (ws != NULL && ws->initialized) ? 1u : 0u;
+    out->onchip_ddr_fallback = 0u;
+    out->allow_onchip_ddr_fallback = 0u;
+    if (ws == NULL) {
+        return;
+    }
+    sync = ws->sync_state;
+    if (sync != NULL) {
+        out->mutation_generation = sync->mutation_generation;
+    }
+    out->onchip_fallback_mask = ws->onchip_fallback_mask;
+    size_slot_bytes = (size_t)ws->onchip_fallback_slot_bytes;
+    out->onchip_fallback_slot_bytes = (uint64_t)size_slot_bytes;
+    out->onchip_fallback_bytes = ws->onchip_fallback_bytes;
+    out->onchip_ddr_fallback = ws->onchip_ddr_fallback;
+    out->allow_onchip_ddr_fallback = ws->allow_onchip_ddr_fallback;
+}
+
+bool litenpu_rt_workspace_get_scratch_view(
+    const litenpu_rt_workspace_t *ws,
+    uint8_t                     **scratch_out,
+    size_t                       *scratch_bytes_out)
+{
+    if (scratch_out == NULL || scratch_bytes_out == NULL) {
+        return false;
+    }
+    *scratch_out = NULL;
+    *scratch_bytes_out = 0u;
+    if (ws == NULL || !ws->initialized || ws->scratch == NULL) {
+        return false;
+    }
+    *scratch_out = ws->scratch;
+    *scratch_bytes_out = ws->scratch_bytes;
+    return true;
+}
+
+void litenpu_rt_cache_ws_view_get(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    litenpu_rt_cache_ws_view_t   *out)
+{
+    const litenpu_rt_sync_state_t *sync = NULL;
+
+    if (out == NULL) {
+        return;
+    }
+    out->workspace_model = NULL;
+    out->workspace_slot_count = 0u;
+    out->model_slot_count = (model != NULL) ? model->slot_count : 0u;
+    out->sync_mutation_generation = 0u;
+    out->workspace_initialized = 0u;
+    if (ws == NULL) {
+        return;
+    }
+    sync = ws->sync_state;
+    out->workspace_model = ws->model;
+    out->workspace_slot_count = ws->slot_count;
+    out->workspace_initialized = ws->initialized ? 1u : 0u;
+    if (sync != NULL) {
+        out->sync_mutation_generation = sync->mutation_generation;
+    }
+}
+
+bool litenpu_rt_hot_view_get_bindings(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    bool                          cache_valid,
+    uint32_t                      cached_mutation,
+    uint32_t                      cached_version,
+    uint32_t                      cached_bo_epoch,
+    litenpu_rt_hot_view_t        *out)
+{
+    const litenpu_rt_sync_state_t *sync;
+    litenpu_device_t              *dev;
+    uint32_t                       epoch;
+    uint32_t                       slot_count;
+
+    litenpu_rt_hot_view_get(model, ws, out);
+    if (!cache_valid || model == NULL || ws == NULL || !ws->initialized ||
+        ws->dev == NULL ||
+        ws->lifecycle_state != (uint8_t)LITENPU_RT_WS_STATE_READY) {
+        return false;
+    }
+    sync = ws->sync_state;
+    if (sync == NULL ||
+        sync->mutation_generation != cached_mutation ||
+        sync->bind_version != cached_version) {
+        return false;
+    }
+    if (!ws->bo_epoch_valid || !sync->bind_epoch_valid || !sync->bind_valid) {
+        return false;
+    }
+    slot_count = ws->slot_count;
+    if (sync->bind_slot_count != slot_count ||
+        slot_count > (uint32_t)LITENPU_RT_MAX_SLOTS) {
+        return false;
+    }
+    dev = ws->dev;
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    return (ws->bo_epoch_seen == epoch &&
+            sync->bind_epoch_seen == epoch &&
+            cached_bo_epoch == epoch);
+}
+
+bool litenpu_rt_workspace_bindings_cached_valid(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      cached_mutation,
+    uint32_t                      cached_version,
+    uint32_t                      cached_bo_epoch)
+{
+    const litenpu_rt_sync_state_t *sync;
+    litenpu_device_t              *dev;
+    uint32_t                       epoch;
+    uint32_t                       slot_count;
+
+    if (ws == NULL || !ws->initialized || ws->dev == NULL ||
+        ws->lifecycle_state != (uint8_t)LITENPU_RT_WS_STATE_READY) {
+        return false;
+    }
+    sync = ws->sync_state;
+    if (sync == NULL ||
+        sync->mutation_generation != cached_mutation ||
+        sync->bind_version != cached_version) {
+        return false;
+    }
+    if (!ws->bo_epoch_valid || !sync->bind_epoch_valid || !sync->bind_valid) {
+        return false;
+    }
+    slot_count = ws->slot_count;
+    if (sync->bind_slot_count != slot_count ||
+        slot_count > (uint32_t)LITENPU_RT_MAX_SLOTS) {
+        return false;
+    }
+    dev = ws->dev;
+    epoch = litenpu_dev_bo_epoch_load(dev);
+    if (ws->bo_epoch_seen != epoch ||
+        sync->bind_epoch_seen != epoch ||
+        cached_bo_epoch != epoch) {
+        return false;
+    }
+    return true;
+}
+
+void litenpu_rt_sync_state_cache_view(
+    litenpu_rt_sync_state_t      *sync,
+    litenpu_rt_sync_cache_view_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    if (sync == NULL) {
+        out->entries = NULL;
+        out->ranges = NULL;
+        out->bind_version = 0u;
+        return;
+    }
+    if (sync->cache_bind_version != sync->bind_version) {
+        litenpu_drv_memzero(sync->cache, sizeof(sync->cache));
+        sync->range_used = 0u;
+        sync->cache_bind_version = sync->bind_version;
+    }
+    out->entries      = sync->cache;
+    out->ranges       = sync->ranges;
+    out->bind_version = sync->bind_version;
 }

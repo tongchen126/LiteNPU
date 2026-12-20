@@ -607,8 +607,14 @@ class TestRowPrepackMetadataCache(unittest.TestCase):
         cls.probe = _compile_driver_harness(_WORK_DIR, _PROBE_C)
 
     def test_01_static_hot_paths_use_cached_metadata_helpers(self) -> None:
-        runner_src = (_REPO_ROOT / "driver" / "common" / "litenpu_runner.c").read_text(
-            encoding="utf-8"
+        runner_paths = sorted(
+            (_REPO_ROOT / "driver" / "common").glob("litenpu_runner*.c")
+        )
+        runner_src = "\n".join(path.read_text(encoding="utf-8") for path in runner_paths)
+        runner_hot_call_src = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in runner_paths
+            if path.name != "litenpu_runner_rows.c"
         )
         exec_io_src = (
             _REPO_ROOT / "driver" / "common" / "litenpu_exec_io.c"
@@ -618,7 +624,7 @@ class TestRowPrepackMetadataCache(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("ltr_resolve_row_layout_cached", runner_src)
         self.assertIn("ltr_prepack_meta_cached", runner_src)
-        self.assertNotIn("ltr_resolve_row_layout(\n", runner_src)
+        self.assertNotIn("ltr_resolve_row_layout(\n", runner_hot_call_src)
         self.assertIn("ltr_runner_input_info", exec_io_src)
         self.assertIn("ltr_runner_input_prepack_meta", exec_io_src)
         self.assertIn("sess_cache_key_matches(", shape_cache_src)

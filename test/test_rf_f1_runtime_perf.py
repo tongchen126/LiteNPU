@@ -572,8 +572,9 @@ static int scenario_batch4(const char *pkg_path, const char *in_path,
         litenpu_rt_workspace_t ws;
         litenpu_rt_sync_state_t ws_sync;
         uint32_t slot4 = 0u, found4 = 0u;
-        CHECK(rt != NULL && rt->onchip_required_bytes > 0ULL, "onchip model req");
-        for (i = 0u; i < rt->slot_count; ++i) {
+        CHECK(rt != NULL && litenpu_rt_model_get_onchip_required_bytes(rt) > 0ULL,
+              "onchip model req");
+        for (i = 0u; i < litenpu_rt_model_slot_count(rt); ++i) {
             const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(rt, i);
             if (ms != NULL && !litenpu_rt_owner_is_model_owned(ms->owner_class) &&
                 ms->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
@@ -591,9 +592,10 @@ static int scenario_batch4(const char *pkg_path, const char *in_path,
         wcfg.allow_onchip_ddr_fallback = true;
         wcfg.sync_state = &ws_sync;
         rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
-        printf("auto_ws_rc=%d code=%d\n", rc, (int)ws.diag.code);
+        printf("auto_ws_rc=%d code=%d\n", rc, (int)litenpu_rt_workspace_get_diag(&ws)->code);
         CHECK(rc == LITENPU_OK, "auto ws init");
-        CHECK(ws.onchip_ddr_fallback == 0u && ws.onchip_reserved_bytes > 0u,
+        CHECK(litenpu_rt_workspace_get_onchip_ddr_fallback(&ws) == 0u &&
+              litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) > 0u,
               "auto workspace keeps ONCHIP");
         {
             litenpu_bo_t *sbo = litenpu_rt_slot_bo(rt, &ws, slot4);
@@ -611,11 +613,16 @@ static int scenario_batch4(const char *pkg_path, const char *in_path,
         wcfg.force_ddr_workspace = true;
         wcfg.sync_state = &ws_sync;
         rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
-        printf("force_ws_rc=%d code=%d\n", rc, (int)ws.diag.code);
+        printf("force_ws_rc=%d code=%d\n", rc,
+               (int)litenpu_rt_workspace_get_diag(&ws)->code);
         CHECK(rc == LITENPU_OK, "force_ddr ws init");
-        CHECK(ws.onchip_ddr_fallback == 1u && ws.onchip_reserved_bytes == 0ULL &&
-              ws.onchip_fallback_mask != 0u, "force_ddr maps ONCHIP to DDR");
-        CHECK(ws.required_bytes == ws.device_required_bytes, "force_ddr device bytes");
+        CHECK(litenpu_rt_workspace_get_onchip_ddr_fallback(&ws) == 1u &&
+              litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) == 0ULL &&
+              litenpu_rt_workspace_get_onchip_fallback_mask(&ws) != 0u,
+              "force_ddr maps ONCHIP to DDR");
+        CHECK(litenpu_rt_workspace_required_bytes(&ws) ==
+              litenpu_rt_workspace_get_device_required_bytes(&ws),
+              "force_ddr device bytes");
         {
             litenpu_bo_t *sbo = litenpu_rt_slot_bo(rt, &ws, slot4);
             lp_slot_binding_t sb;

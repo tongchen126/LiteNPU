@@ -103,9 +103,6 @@ LITENPU_API int  litenpu_model_get_load_diag(
     const litenpu_model_t *model,
     litenpu_load_diag_t   *diag_out);
 
-int  litenpu_model_get_header(
-    const litenpu_model_t *model,
-    lp_pkg_v6_header_t    *hdr_out);
 litenpu_device_t *litenpu_model_get_device(const litenpu_model_t *model);
 int  litenpu_model_get_cfg(
     const litenpu_model_t *model,
@@ -150,8 +147,6 @@ typedef struct {
 } litenpu_session_cfg_t;
 
 LITENPU_API void litenpu_session_cfg_init_default(litenpu_session_cfg_t *cfg);
-
-uint64_t litenpu_session_workspace_available_bytes(const litenpu_session_t *sess);
 
 LITENPU_API int  litenpu_session_create(
     const litenpu_model_t       *model,

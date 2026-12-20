@@ -146,17 +146,7 @@ void litenpu_range_sync_plan_reset(litenpu_range_sync_plan_t *plan);
  * Add a range relative to a compiler/runtime buffer slot. Requires the plan
  * to be bound to a model (and workspace for non-model-owned slots). Returns
  * `LITENPU_OK` for accepted ranges and deterministic skips; returns a
- * validation/admission error without mutating the plan otherwise.
- */
-int litenpu_range_sync_plan_add_slot(
-    litenpu_range_sync_plan_t *plan,
-    uint32_t                   slot,
-    uint64_t                   offset_bytes,
-    uint64_t                   size_bytes,
-    uint32_t                   dir);
-
-/*
- * Same slot-target semantics as `litenpu_range_sync_plan_add_slot`, but when
+ * validation/admission error without mutating the plan otherwise. When
  * `ws_validated` is true the workspace was validated once at operation entry
  * (`litenpu_rt_workspace_sync_begin()`), so slot lookups use the checked-
  * generation fast path without repeating per-add staleness scans.
@@ -170,12 +160,19 @@ int litenpu_range_sync_plan_add_slot_checked(
     bool                       ws_validated);
 
 /*
- * Append an already filtered/non-skipped resolved range (precomputed schedule
- * replay). Validates direction, live target, bounds and fixed capacity but
- * performs no model/slot/override resolution or immutable/onchip/zero skip
- * accounting.
+ * Hot-path variants for callers whose plan was initialized from an already
+ * validated model/workspace binding in the same operation (no repeated
+ * `workspace_get_model()` accessor calls). Public error semantics are otherwise
+ * identical to the checked additions above.
  */
-int litenpu_range_sync_plan_add_resolved(
+int litenpu_range_sync_plan_add_slot_prevalidated(
+    litenpu_range_sync_plan_t *plan,
+    uint32_t                   slot,
+    uint64_t                   offset_bytes,
+    uint64_t                   size_bytes,
+    uint32_t                   dir,
+    bool                       ws_validated);
+int litenpu_range_sync_plan_add_resolved_prevalidated(
     litenpu_range_sync_plan_t *plan,
     litenpu_bo_t              *bo,
     uint32_t                   slot,
@@ -206,8 +203,6 @@ int litenpu_range_sync_plan_execute(
     litenpu_range_sync_metrics_t     *metrics_out);
 
 /* Coalesced/Raw Plan Inspection ----------------------------------------------------------------- */
-
-uint32_t litenpu_range_sync_plan_count(const litenpu_range_sync_plan_t *plan);
 
 const litenpu_range_sync_range_t *litenpu_range_sync_plan_get_range(
     const litenpu_range_sync_plan_t *plan,

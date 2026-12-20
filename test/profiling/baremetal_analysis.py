@@ -270,6 +270,8 @@ def baremetal_topology() -> dict[str, Any]:
                 "driver/include/litenpu.h",
                 "driver/include/internal/litenpu_driver.h",
                 "driver/include/internal/litenpu_runner.h",
+                "driver/include/internal/litenpu_runner_internal.h",
+                "driver/include/internal/litenpu_runner_private.h",
                 "driver/include/internal/litenpu_session.h",
                 "driver/include/internal/litenpu_scheduler.h",
             ],
@@ -414,7 +416,13 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     internal_h = _read_text(root / "driver/common/litenpu_internal.h")
     runtime_config_h = _read_text(root / "driver/include/internal/litenpu_runtime_config.h")
     pool_h = _read_text(root / "driver/include/internal/litenpu_pool.h")
-    runner_c = _read_text(root / "driver/common/litenpu_runner.c")
+    # Runner split modules (P6.S1): aggregate all runner owner sources plus the
+    # private/internal runner headers so static checks stay complete across the split.
+    runner_sources = sorted((root / "driver/common").glob("litenpu_runner*.c"))
+    runner_headers = sorted((root / "driver/include/internal").glob("litenpu_runner*.h"))
+    runner_c = "\n".join(
+        _read_text(path) for path in (*runner_sources, *runner_headers)
+    )
     runner_code_compact = re.sub(r"\s+", "", _strip_c_comments_and_strings(runner_c))
     session_c = _read_text(root / "driver/common/litenpu_session.c")
     exec_core_c = _read_text(root / "driver/common/litenpu_exec_core.c")
@@ -568,7 +576,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
             "runner->desc_buf,runner->desc_cap" in runner_code_compact
         ),
         "descriptor_buffer_aliasing_note": (
-            "Shared driver/common/litenpu_runner.c keeps baked HW graph descriptors in "
+            "Shared driver/common/litenpu_runner*.c split owner modules keep baked HW graph descriptors in "
             "`runner->desc_buf` (explicit `litenpu_pool` runner-descriptor block, caller "
             "static desc buffer, or heap `r->heap_descs` on Linux/host) and runtime/hybrid "
             "streaming scratch in a disjoint `runner->stream_desc_buf` (per-runner explicit "
@@ -990,7 +998,7 @@ def analyze_baremetal(
             ),
             _b(
                 "linux_session_run_batch_async_fastpath",
-                "linux_only", "driver/common/litenpu_exec_async.c, driver/common/litenpu_exec_core.c, driver/common/litenpu_runner.c",
+                "linux_only", "driver/common/litenpu_exec_async.c, driver/common/litenpu_exec_core.c, driver/common/litenpu_runner*.c",
                 "Linux session run_batch/async fast path depends on pure_hw_single_seg; current bare-metal "
                 "main drives runner_run_batch_bo on its Wishbone batch path with raw quantized frames.",
                 active=not pure,
@@ -1005,7 +1013,7 @@ def analyze_baremetal(
         "baremetal_only": [
             _b(
                 "baremetal_main_backend_static_arena_and_pool_limits",
-                "baremetal_only", "driver/backends/backend_baremetal.c, driver/common/litenpu_runner.c, driver/common/litenpu_internal.h",
+                "baremetal_only", "driver/backends/backend_baremetal.c, driver/common/litenpu_runner*.c, driver/common/litenpu_internal.h",
                 f"Current bare-metal main uses shared driver/common static pools under LITENPU_PROFILE_BAREMETAL=1 "
                 f"({runner_slots_bm} runner/context slots, {session_models_bm} models, {session_sessions_bm} sessions, "
                 f"{session_async_bm} async slots/session, 64 BO / 32 job slots, 256 max layers / 32 max IO) plus "
@@ -1032,7 +1040,7 @@ def analyze_baremetal(
             ),
             _b(
                 "baremetal_main_static_descriptor_buffer_aliasing",
-                "baremetal_only", "driver/common/litenpu_runner.c",
+                "baremetal_only", "driver/common/litenpu_runner*.c",
                 "Baked HW graph descriptors (`runner->desc_buf`) and runtime/hybrid streaming scratch "
                 "(`runner->stream_desc_buf`) use disjoint storage on static bare-metal, caller-static-desc, "
                 "and heap/Linux/host paths; active only if source static audit detects stream emission reusing "
@@ -1050,7 +1058,7 @@ def analyze_baremetal(
         "shared": [
             _b(
                 "shared_compiler_cpu_hybrid_boundary_layers",
-                "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c",
+                "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner*.c",
                 "Compiler-inserted CPU/hybrid boundaries (legacy/fallback channel PAD, GAP/GEMM IM2COL_NEEDED, "
                 "non-pure-HW plan) affect Linux session/runner and current bare-metal runner paths. Package ABI v6 "
                 "removes the entry channel PAD CPU layer via runtime/session input prepack.",
@@ -1058,7 +1066,7 @@ def analyze_baremetal(
             ),
             _b(
                 "shared_input_prepack_runtime_boundary",
-                "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c, driver/common/litenpu_exec_io.c, driver/common/litenpu_exec_shape_cache.c",
+                "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner*.c, driver/common/litenpu_exec_io.c, driver/common/litenpu_exec_shape_cache.c",
                 (
                     "Package ABI v6 input prepack contract: runtime/session/emulator prepack logical input rows "
                     "into padded internal rows (trailing channels filled with input zero-point) with fused "
@@ -1069,7 +1077,7 @@ def analyze_baremetal(
             ),
             _b(
                 "shared_tile_padding_and_weight_quant",
-                "shared", "compiler/lowering.py, compiler/packer.py, driver/common/litenpu_runner.c",
+                "shared", "compiler/lowering.py, compiler/packer.py, driver/common/litenpu_runner*.c",
                 "Tile padding ratio, W4A8 online unpack/group quant and CPU-only op fallbacks are baked into the "
                 "package shared by Linux and bare-metal stacks.",
             ),

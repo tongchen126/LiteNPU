@@ -1862,13 +1862,15 @@ int litenpu_liveness_eval_model_io(
         }
         return LITENPU_ERR_NULL_PTR;
     }
-    if (!model->initialized) {
+    if (!litenpu_rt_model_is_initialized(model)) {
         lv_result_clear(out);
         lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
     }
-    return litenpu_liveness_eval_io(&model->loaded, &model->constants_meta,
-                                    is_output, io_idx, view_req, out);
+    return litenpu_liveness_eval_io(
+        litenpu_rt_model_get_loaded(model),
+        litenpu_rt_model_get_constants_meta(model),
+        is_output, io_idx, view_req, out);
 }
 
 int litenpu_liveness_eval_model_io_plan(
@@ -1887,7 +1889,7 @@ int litenpu_liveness_eval_model_io_plan(
         }
         return LITENPU_ERR_NULL_PTR;
     }
-    if (!model->initialized) {
+    if (!litenpu_rt_model_is_initialized(model)) {
         lv_result_clear(out);
         lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
@@ -1898,14 +1900,16 @@ int litenpu_liveness_eval_model_io_plan(
         return LITENPU_ERR_INVALID_ARG;
     }
     litenpu_drv_memzero(&sel, sizeof(sel));
-    rc = lv_select_io_record(&model->loaded, &model->constants_meta,
+    rc = lv_select_io_record(litenpu_rt_model_get_loaded(model),
+                             litenpu_rt_model_get_constants_meta(model),
                              is_output, io_idx, &sel);
     if (rc != LITENPU_OK) {
         lv_result_clear(out);
         lv_result_set_fail(out, LITENPU_LIVENESS_REASON_IO_INDEX_BOUNDS);
         return rc;
     }
-    return lv_eval_record_plan(&model->loaded, &model->constants_meta,
+    return lv_eval_record_plan(litenpu_rt_model_get_loaded(model),
+                               litenpu_rt_model_get_constants_meta(model),
                                sel.record_index, sel.input_index,
                                sel.output_index, &sel.rec, out);
 }

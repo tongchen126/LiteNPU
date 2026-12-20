@@ -47,7 +47,6 @@ typedef struct litenpu_exec_async_slot litenpu_exec_async_slot_t;
 
 litenpu_device_t *litenpu_exec_core_dev(const litenpu_exec_core_t *core);
 const litenpu_model_t *litenpu_exec_core_model(const litenpu_exec_core_t *core);
-litenpu_runner_t *litenpu_exec_core_get_runner(const litenpu_exec_core_t *core);
 const litenpu_session_cfg_t *litenpu_exec_core_get_cfg(const litenpu_exec_core_t *core);
 const litenpu_core_caps_t *litenpu_exec_core_get_caps(const litenpu_exec_core_t *core);
 uint32_t litenpu_exec_core_get_num_inputs(const litenpu_exec_core_t *core);
@@ -63,7 +62,6 @@ litenpu_exec_error_state_t *litenpu_exec_core_state_error(const litenpu_exec_cor
 /* Error Owner (litenpu_exec_error.c) ------------------------------------------------------------ */
 
 size_t litenpu_exec_error_state_size(void);
-litenpu_exec_error_state_t *litenpu_exec_error_state_init(void *storage);
 litenpu_exec_error_state_t *litenpu_exec_error_state_init_zeroed(void *storage);
 void litenpu_exec_error_session_set(
     litenpu_exec_core_t *core, const char *msg, int32_t rc);
@@ -80,7 +78,6 @@ const char *litenpu_exec_error_context_get(const litenpu_exec_core_t *core);
 /* Shape Cache Owner (litenpu_exec_shape_cache.c) ------------------------------------------------ */
 
 size_t litenpu_exec_shape_cache_state_size(void);
-litenpu_exec_shape_cache_state_t *litenpu_exec_shape_cache_state_init(void *storage);
 litenpu_exec_shape_cache_state_t *litenpu_exec_shape_cache_state_init_zeroed(
     void *storage);
 void litenpu_exec_shape_cache_fini(litenpu_exec_core_t *core);
@@ -108,9 +105,6 @@ sess_shape_cache_entry_t *litenpu_exec_shape_cache_store(
     uint32_t elem_count,
     uint32_t elem_bytes,
     uint64_t view_span_bytes);
-void litenpu_exec_shape_cache_entry_snapshot(
-    const sess_shape_cache_entry_t *e,
-    litenpu_exec_core_shape_cache_view_t *view_out);
 void litenpu_exec_shape_cache_staging_get(
     const sess_shape_cache_entry_t *e,
     void **host_out,
@@ -140,14 +134,8 @@ void litenpu_exec_shape_cache_ext_bo_set(
 /* IO Owner (litenpu_exec_io.c) ------------------------------------------------------------------ */
 
 size_t litenpu_exec_io_state_size(void);
-litenpu_exec_io_state_t *litenpu_exec_io_state_init(void *storage);
 litenpu_exec_io_state_t *litenpu_exec_io_state_init_zeroed(void *storage);
 size_t litenpu_exec_io_ctx_state_size(void);
-int litenpu_exec_io_ctx_state_init(
-    void *storage,
-    litenpu_device_t *dev,
-    uint32_t num_inputs,
-    uint32_t num_outputs);
 int litenpu_exec_io_ctx_state_init_zeroed(
     void *storage,
     litenpu_device_t *dev,
@@ -235,7 +223,6 @@ void *sess_view_host_ptr(const litenpu_tensor_view_t *view);
 /* Async Owner (litenpu_exec_async.c) ------------------------------------------------------------ */
 
 size_t litenpu_exec_async_state_size(void);
-litenpu_exec_async_state_t *litenpu_exec_async_state_init(void *storage);
 litenpu_exec_async_state_t *litenpu_exec_async_state_init_zeroed(void *storage);
 size_t litenpu_exec_async_slots_bytes(uint32_t slot_cap);
 void litenpu_exec_async_set_host_slots(
@@ -281,13 +268,6 @@ int sess_run_async_impl(
     bool allow_grow,
     litenpu_async_handle_t *handle_out,
     litenpu_exec_async_slot_t **slot_out);
-int sess_run_async_single_flight(
-    litenpu_exec_core_t *core,
-    const litenpu_tensor_view_t *inputs,
-    uint32_t num_in,
-    litenpu_tensor_view_t *outputs,
-    uint32_t num_out,
-    litenpu_async_handle_t *handle_out);
 bool litenpu_exec_async_slot_is_sync_fallback(const litenpu_exec_async_slot_t *slot);
 bool litenpu_exec_async_slot_failed_cleanup(const litenpu_exec_async_slot_t *slot);
 bool litenpu_exec_async_slot_poll_completed(const litenpu_exec_async_slot_t *slot);

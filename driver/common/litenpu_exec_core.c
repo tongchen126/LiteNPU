@@ -78,11 +78,6 @@ const litenpu_model_t *litenpu_exec_core_model(const litenpu_exec_core_t *core)
     return (core != NULL) ? core->model : NULL;
 }
 
-litenpu_runner_t *litenpu_exec_core_get_runner(const litenpu_exec_core_t *core)
-{
-    return (core != NULL) ? core->runner : NULL;
-}
-
 const litenpu_session_cfg_t *litenpu_exec_core_get_cfg(const litenpu_exec_core_t *core)
 {
     return (core != NULL) ? &core->cfg : NULL;
@@ -633,11 +628,6 @@ uint64_t litenpu_exec_core_workspace_available_bytes(const litenpu_exec_core_t *
 const litenpu_exec_core_t *litenpu_exec_session_core(const litenpu_session_t *sess)
 {
     return (sess != NULL) ? sess->core : NULL;
-}
-
-const litenpu_exec_core_t *litenpu_exec_context_core(const litenpu_context_t *ctx)
-{
-    return (ctx != NULL) ? ctx->core : NULL;
 }
 
 litenpu_runner_t *litenpu_exec_core_runner(const litenpu_exec_core_t *core)
@@ -1201,15 +1191,12 @@ int litenpu_exec_core_run_batch(
                 }
                 litenpu_exec_async_slot_set_waiting(batch_slots[c], true);
                 req = litenpu_exec_async_slot_req(batch_slots[c]);
-                rc = litenpu_sched_ensure_kernel_graph(
-                    core->dev, req->prepared_graph, &graph_handles[c]);
+                rc = litenpu_runner_kernel_graph_bind_request(
+                    core->runner, req, &graph_handles[c], &bt_copies[c]);
                 if (rc != LITENPU_OK) {
-                    litenpu_exec_error_session_set(core, "litenpu_sched_ensure_kernel_graph failed", rc);
+                    litenpu_exec_error_session_set(core, "litenpu_runner_kernel_graph_bind_request failed", rc);
                     break;
                 }
-                litenpu_runner_kernel_graph_commit_prepared(
-                    core->runner, req->prepared_graph);
-                bt_copies[c] = req->prepared_bindings;
                 bt_ptrs[c]   = (const void *)&bt_copies[c];
                 prepared    += 1u;
             }
@@ -1764,12 +1751,14 @@ static bool ctx_ws_required_bytes(
     uint64_t                 *required_out)
 {
     uint64_t required = 0ULL;
+    uint32_t slot_count;
     uint32_t i;
 
     if (rt == NULL || required_out == NULL) {
         return false;
     }
-    for (i = 0u; i < rt->slot_count; ++i) {
+    slot_count = litenpu_rt_model_slot_count(rt);
+    for (i = 0u; i < slot_count; ++i) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(rt, i);
         uint64_t total = 0ULL;
         uint64_t aligned = 0ULL;
@@ -1806,14 +1795,16 @@ static bool ctx_ws_onchip_required_bytes(
 {
     uint64_t want;
     uint64_t slot_total = 0ULL;
+    uint32_t slot_count;
     uint32_t i;
     bool have_slot = false;
 
     if (rt == NULL || required_out == NULL) {
         return false;
     }
-    want = rt->onchip_required_bytes;
-    for (i = 0u; i < rt->slot_count; ++i) {
+    slot_count = litenpu_rt_model_slot_count(rt);
+    want = litenpu_rt_model_get_onchip_required_bytes(rt);
+    for (i = 0u; i < slot_count; ++i) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(rt, i);
         uint64_t total = 0ULL;
         uint64_t aligned = 0ULL;
@@ -1850,7 +1841,7 @@ static bool ctx_ws_onchip_required_bytes(
             if (!ctx_pad64_safe(want, &want_aligned)) {
                 return false;
             }
-            for (i = 0u; i < rt->slot_count; ++i) {
+            for (i = 0u; i < slot_count; ++i) {
                 const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(rt, i);
                 uint64_t total = 0ULL;
                 uint64_t aligned = 0ULL;
@@ -1895,17 +1886,22 @@ static bool ctx_core_compatible_with_model(
     const litenpu_core_caps_t *caps,
     uint32_t                   feature_mask)
 {
-    const lp_hw_geometry_t *model_geom;
-    lp_hw_geometry_t        geom;
-    uint64_t                avail_features;
+    const lp_loaded_package_t *loaded;
+    const lp_hw_geometry_t    *model_geom;
+    lp_hw_geometry_t           geom;
+    uint64_t                   avail_features;
 
     if (rt == NULL || caps == NULL) {
+        return false;
+    }
+    loaded = litenpu_rt_model_get_loaded(rt);
+    if (loaded == NULL) {
         return false;
     }
     if (litenpu_v6_geometry_from_caps(caps, &geom) != LITENPU_OK) {
         return false;
     }
-    model_geom = &rt->loaded.header.hw_geometry;
+    model_geom = &loaded->header.hw_geometry;
     if (geom.tile_m != model_geom->tile_m ||
         geom.tile_n != model_geom->tile_n ||
         geom.tile_k != model_geom->tile_k ||
@@ -1916,7 +1912,7 @@ static bool ctx_core_compatible_with_model(
         return false;
     }
     avail_features = (uint64_t)(caps->feature_mask & feature_mask);
-    if (((uint64_t)rt->loaded.header.required_features & ~avail_features) != 0ULL) {
+    if (((uint64_t)loaded->header.required_features & ~avail_features) != 0ULL) {
         return false;
     }
     return true;
@@ -1969,9 +1965,10 @@ static bool ctx_ws_onchip_available_on_failure(
     }
 
     {
-        uint32_t start = (rt->preferred_core != LITENPU_CORE_ANY)
-                             ? rt->preferred_core
-                             : rt->core_id;
+        uint32_t preferred_core = litenpu_rt_model_get_preferred_core(rt);
+        uint32_t start = (preferred_core != LITENPU_CORE_ANY)
+                             ? preferred_core
+                             : litenpu_rt_model_get_core_id(rt);
         uint64_t max_avail = 0ULL;
         bool     any_compatible = false;
         uint32_t offset;
@@ -2129,9 +2126,11 @@ static void ctx_fill_session_failure_diag(
         scratch_need = litenpu_runner_required_scratch_bytes(rt);
         want_core = eff_cfg->preferred_core;
         if (want_core == LITENPU_CORE_ANY) {
-            want_core = (rt->preferred_core != LITENPU_CORE_ANY)
-                            ? rt->preferred_core
-                            : rt->core_id;
+            uint32_t preferred_core =
+                litenpu_rt_model_get_preferred_core(rt);
+            want_core = (preferred_core != LITENPU_CORE_ANY)
+                            ? preferred_core
+                            : litenpu_rt_model_get_core_id(rt);
         }
         if (dev != NULL &&
             want_core < litenpu_get_num_cores(dev) &&
@@ -2212,7 +2211,8 @@ static void ctx_fill_session_failure_diag(
             uint32_t free_slots = ctx_count_free_bo_slots(dev);
             uint64_t partial_free = free_before;
             bool starved = false;
-            for (i = 0u; i < rt->slot_count; ++i) {
+            uint32_t slot_count = litenpu_rt_model_slot_count(rt);
+            for (i = 0u; i < slot_count; ++i) {
                 const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(rt, i);
                 uint64_t total = 0ULL;
                 uint64_t aligned = 0ULL;
@@ -2249,10 +2249,12 @@ static void ctx_fill_session_failure_diag(
     if (rc == LITENPU_ERR_HW_CAPS_MISMATCH) {
         cause_override = LITENPU_LOAD_DIAG_CAUSE_HW_CAPS_MISMATCH;
         if (rt != NULL && have_caps && have_dinfo) {
+            const lp_loaded_package_t *rt_loaded =
+                litenpu_rt_model_get_loaded(rt);
             uint64_t avail_features =
                 (uint64_t)(caps.feature_mask & dinfo_before->feature_mask);
-            uint64_t req_features =
-                (uint64_t)rt->loaded.header.required_features;
+            uint64_t req_features = (rt_loaded != NULL)
+                ? (uint64_t)rt_loaded->header.required_features : 0ULL;
             if ((req_features & ~avail_features) != 0ULL) {
                 local.expected = req_features;
                 local.actual = avail_features;
@@ -2260,7 +2262,8 @@ static void ctx_fill_session_failure_diag(
                 lp_hw_geometry_t geom;
                 litenpu_drv_memzero(&geom, sizeof(geom));
                 if (litenpu_v6_geometry_from_caps(&caps, &geom) == LITENPU_OK) {
-                    local.expected = rt->loaded.header.hw_geometry.hash;
+                    local.expected = (rt_loaded != NULL)
+                        ? rt_loaded->header.hw_geometry.hash : 0ULL;
                     local.actual = geom.hash;
                 }
             }
@@ -2604,8 +2607,9 @@ int litenpu_exec_core_context_run_async(
         ctx_end(core);
         return rc;
     }
-    rc = sess_run_async_single_flight(
-        core, eff_in, eff_num_in, eff_out, eff_num_out, &handle);
+    rc = sess_run_async_impl(
+        core, eff_in, eff_num_in, eff_out, eff_num_out, 0u,
+        false, false, false, &handle, NULL);
     if (rc != LITENPU_OK) {
         litenpu_exec_error_context_from_session(core, "Context async submit failed", rc);
         ctx_end(core);

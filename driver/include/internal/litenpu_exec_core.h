@@ -84,7 +84,6 @@ typedef struct {
 /* Read-Only Core / Session / Context Accessors -------------------------------------------------- */
 
 const litenpu_exec_core_t *litenpu_exec_session_core(const litenpu_session_t *sess);
-const litenpu_exec_core_t *litenpu_exec_context_core(const litenpu_context_t *ctx);
 litenpu_runner_t *litenpu_exec_core_runner(const litenpu_exec_core_t *core);
 uint64_t litenpu_exec_core_cache_use_seq(const litenpu_exec_core_t *core);
 uint32_t litenpu_exec_core_shape_cache_valid_count(const litenpu_exec_core_t *core);
@@ -92,13 +91,6 @@ bool     litenpu_exec_core_shape_cache_all_unpinned(const litenpu_exec_core_t *c
 bool     litenpu_exec_core_shape_cache_peek(
     const litenpu_exec_core_t             *core,
     uint32_t                               index,
-    litenpu_exec_core_shape_cache_view_t  *view_out);
-bool     litenpu_exec_core_shape_cache_find(
-    const litenpu_exec_core_t             *core,
-    uint8_t                                is_output,
-    uint32_t                               io_idx,
-    uint8_t                                dtype,
-    uint8_t                                layout,
     litenpu_exec_core_shape_cache_view_t  *view_out);
 size_t   litenpu_exec_core_io_res_size(void);
 

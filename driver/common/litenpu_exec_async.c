@@ -67,7 +67,7 @@ static int sess_batch_stage_compute_caps(litenpu_exec_core_t    *core,
         int rc;
 
         litenpu_drv_memzero(&info, sizeof(info));
-        rc = litenpu_runner_get_input_info(litenpu_exec_core_get_runner(core), i, &info);
+        rc = litenpu_runner_get_input_info(litenpu_exec_core_runner(core), i, &info);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -92,7 +92,7 @@ static int sess_batch_stage_compute_caps(litenpu_exec_core_t    *core,
         int rc;
 
         litenpu_drv_memzero(&info, sizeof(info));
-        rc = litenpu_runner_get_output_info(litenpu_exec_core_get_runner(core), i, &info);
+        rc = litenpu_runner_get_output_info(litenpu_exec_core_runner(core), i, &info);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -208,21 +208,6 @@ int sess_batch_stage_alloc(
 size_t litenpu_exec_async_state_size(void)
 {
     return sizeof(struct litenpu_exec_async_state);
-}
-
-litenpu_exec_async_state_t *litenpu_exec_async_state_init(void *storage)
-{
-    litenpu_exec_async_state_t *st = (litenpu_exec_async_state_t *)storage;
-
-    if (st == NULL) {
-        return NULL;
-    }
-    litenpu_drv_memzero(st, sizeof(*st));
-    st->async_slots      = st->static_async_slots;
-    st->async_slot_cap   = (uint32_t)LITENPU_SESSION_STATIC_ASYNC_SLOTS;
-    st->async_slots_heap = false;
-    st->next_async_id    = 1ULL;
-    return st;
 }
 
 /* Caller-zeroed core arena init (avoids re-zeroing storage already cleared by
@@ -390,7 +375,7 @@ void litenpu_exec_async_retire(litenpu_exec_core_t *core)
         }
         if (!fetched) {
             dev = litenpu_exec_core_dev(core);
-            runner = litenpu_exec_core_get_runner(core);
+            runner = litenpu_exec_core_runner(core);
             fetched = true;
         }
         if (runner == NULL) {
@@ -646,7 +631,7 @@ int sess_run_async_locked(
         *slot_out = NULL;
     }
     st = litenpu_exec_core_state_async(core);
-    runner = litenpu_exec_core_get_runner(core);
+    runner = litenpu_exec_core_runner(core);
     model = litenpu_exec_core_model(core);
 
     if (num_in != litenpu_model_num_inputs(model) || num_out != litenpu_model_num_outputs(model)) {
@@ -891,20 +876,4 @@ int sess_run_async_impl(
         false, share_reusable_staging, allow_grow, 0u, handle_out, slot_out);
     litenpu_exec_core_unlock(core);
     return rc;
-}
-
-int sess_run_async_single_flight(
-    litenpu_exec_core_t           *core,
-    const litenpu_tensor_view_t *inputs,
-    uint32_t                     num_in,
-    litenpu_tensor_view_t       *outputs,
-    uint32_t                     num_out,
-    litenpu_async_handle_t      *handle_out)
-{
-    if (core == NULL || handle_out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    litenpu_drv_memzero(handle_out, sizeof(*handle_out));
-    return sess_run_async_impl(core, inputs, num_in, outputs, num_out, 0u,
-                               false, false, false, handle_out, NULL);
 }

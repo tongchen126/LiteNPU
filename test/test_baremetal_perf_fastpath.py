@@ -120,11 +120,28 @@ void flush_l2_cache_range(void *start_addr, size_t size)
 }
 void test_record_fence(void) { g_fence += 1u; }
 
-/* Unused runtime linkage stubs; the probe only drives `plan_execute` on direct BOs. */
+/* Runtime linkage stubs referenced by `litenpu_range_sync.c`; the probe only
+ * drives `plan_execute` on direct BOs and never reaches slot/model lookups, but
+ * the stubs keep the object linkable without `driver/common/litenpu_runtime.c`. */
+bool litenpu_rt_owner_is_model_owned(uint8_t owner_class)
+{
+    (void)owner_class;
+    return false;
+}
+uint32_t litenpu_rt_model_slot_count(const litenpu_rt_model_t *rt)
+{
+    (void)rt;
+    return 0u;
+}
 const litenpu_rt_slot_t *litenpu_rt_model_get_slot(const litenpu_rt_model_t *rt, uint32_t slot)
 {
     (void)rt;
     (void)slot;
+    return NULL;
+}
+litenpu_rt_model_t *litenpu_rt_workspace_get_model(const litenpu_rt_workspace_t *ws)
+{
+    (void)ws;
     return NULL;
 }
 litenpu_bo_t *litenpu_rt_slot_bo_ex(
@@ -137,6 +154,20 @@ litenpu_bo_t *litenpu_rt_slot_bo_ex(
     (void)ws;
     (void)slot;
     (void)overrides;
+    return NULL;
+}
+litenpu_bo_t *litenpu_rt_slot_bo_ex_checked(
+    const litenpu_rt_model_t *model,
+    const litenpu_rt_workspace_t *ws,
+    uint32_t slot,
+    const litenpu_rt_slot_overrides_t *overrides,
+    bool ws_ok)
+{
+    (void)model;
+    (void)ws;
+    (void)slot;
+    (void)overrides;
+    (void)ws_ok;
     return NULL;
 }
 

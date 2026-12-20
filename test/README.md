@@ -4,7 +4,7 @@ This directory contains the automated unit test suites, ABI/RTL contract checks,
 
 > **Phase 7 working-tree status (independently verified PASS — `V-STATIC-P7` `build/refactor/verify/P7/static/report.md` and split reports under `build/refactor/verify/P7/static/`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md` and split reports under `build/refactor/verify/P7/sim/`: 169 fresh test-runs (51 contract + 64 kernel-uapi + 32 runtime-cache + 22 baremetal-queue), 0 failures/errors/executed skips, 4 reused-with-hash suites in `.contract`; host-only verification — no board/hardware test performed, ORCH post-P7 hardware test pending/separate, board timing remains Phase 8 `V-HW-FINAL`; no Phase 7 commit hash claimed):** Phase 0/1/2/3A/3B are committed (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`); Phase 5 is committed at `0e4b5da` and independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`); Phase 6 was independently verified PASS at its exit (`V-STATIC-P6` `build/refactor/verify/P6/static/report.md`, `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`: 48 suite-runs/47 distinct modules, 350 test-runs/344 distinct tests, 0 failures/errors/skips; no Phase 6 commit hash claimed). Phase 7 implementation in the uncommitted working tree adds: generator structural invariants and dynamic capability features from `spec/plan_contract.json` with `align_semantics: metadata_only` (hardcoded `_HWD_FEATURE_NAMES` removed; generated Python/C artifacts refreshed; templates/golden unchanged); loader Option A production context (`lp_plan_validate_v6_package_ctx()`/`lp_pkg_load_and_validate_ctx()`) evaluating every template with generated full-config rules and deterministic error mapping while structural-only validation is available by clearing `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG`; compiler emitter final `evaluate_descriptor(check_config=True)` self-check (`EMITTED_DESCRIPTOR_CONTRACT`, emitted bytes unchanged) and read-only boot-ROM contract-parity tests; kernel table-driven generated full-config validator with the legacy lint exemption removed (`_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` empty; 107-case/307-row Python/C/kernel/mock parity matrix, 301 mock rows + 6 documented uint8-caps overflow skips); kernel UAPI ABI v3 + graph-create v2 structural relocs and address-free TILE/OP_SET_BASE/OP_NOP_FENCE binding (v1 remains TILE-only/zero-reloc reject), `NPU_BATCH_SPREAD` removed/reserved-rejected (`-EOPNOTSUPP`; unknown `-EINVAL`), `GROUP_WAIT` mapped to `NPU_BATCH_GROUP_FENCE`, kernel graph handle cache/lifecycle (warm create once, destroy/stale invalidation, 0 leaks); MF-22 kernel inline fence/allocation reduction + exact/coalesced range `BO_SYNC` + `wait_seq`/IRQ/10 ms wait slice preserved and bounded W=4 runtime kernel batch group submission (one `submit_batch_ext`/one group wait per chunk, in-place workspace root grow keeps 3 root BOs, warm heap/BO alloc 0, 5-item 4+1 chunks, bounded staged cold allocations 3 calls/1280 B, serial W=1 fallback without `submit_batch_ext`); MF-23 backend batch scratch reuse (warm alloc 0), hash BO lookup (2048 BOs ~1.16–1.21 probes/lookup), zero-size `BO_SYNC` skip, per-BO lifecycle unchanged at 3 ioctls + 1 mmap (`BO_MAP` retained for UAPI-safe mmap offset, disclosed), runtime/session metrics/rollback; MF-24 baremetal range-aware cache with full-flush fallback (reference LiteX VexRiscv exposes no range D-cache APIs) and optional L2 range/`flush_l2_cache`; MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate and multi-IO fixes. Measured host/mock §5.7 targets: pure 1-seg 3 sync runs 13 ioctl-class (1 graph create+3 submit+3 wait+6 sync; baseline 15), hybrid 3-seg 3 runs 39 (3+9+9+18; baseline 45), 3-item batch cold core 9 / warm 8; real-backend cold total 19 includes disclosed one-time workspace-slice grow (+10: 3 `BO_CREATE`+3 `BO_MAP`+3 `BO_DESTROY`+1 `QUERY_DEVICE`, 3 mmap; warm <=9) and one-time backend heap allocations (`backend_heap_alloc=6`: 5 `graph_create` temp arrays + 1 batch scratch; warm 0); model BOs 3 shared across contexts (delta 0), workspace 3 roots/context, 0 leaks, explicit range `BO_SYNC` (0 full-BO/zero-size sentinel); board timing remains Phase 8 `V-HW-FINAL`. The tree has **116 root `test/test_*.py` files** (13 Phase 7 suites, 11 later performance/hardening suites, and 2 Phase 2 validator/loader suites listed in `test/README.md`); `test/test_v4_mf01_runner_baking.py` has a minimal test-only correction for direct-BO binding-setup `OP_SET_BASE` mock cycles (0-ULP/stats assertions unchanged; fresh PASS in `V-SIM-P7` runtime-cache, superseding the earlier W6 log). Split-verification evidence registry: `build/refactor/P7/EVIDENCE_REGISTRY.md`. Per user directive, `doc/` was left untouched and excluded from this docs pass. Host-only verification performed no board/hardware test (ORCH post-P7 hardware test pending/separate). Phase 7 adds 13 new host-only suites and extends existing contract/runtime/kernel suites; see §2/§3 and `build/refactor/P7/EVIDENCE_REGISTRY.md` for the split `V-STATIC-P7`/`V-SIM-P7` reuse map.
 >
-> **Phase 7 runtime boundary (working tree):** The C runtime executes v6 packages through the production mechanical serial ExecutionPlan executor and runner/context APIs (declared step order only, real 64B `HWTileDesc` templates patched via loader/binder relocations, `engine_id` classification-only resource selection, static `waits_on` validation, approved pure layout modules owning runtime transforms with `litenpu_exec_io.c` as sole user-tensor boundary in the split five-owner execution core, and order/liveness-aware coalesced exact-range boundary sync). Phase 7 implementation adds loader Option A full-config context validation, kernel table-driven full-config descriptor validation with no legacy exemption, address-free kernel graph-create v2 relocs/OP_SET_BASE/NOP binding, UAPI ABI v3 (SPREAD removed/reserved-rejected, GROUP_WAIT mapped to GROUP_FENCE), cached kernel graph handles, MF-22 bounded W=4 kernel batch group submission/range sync/wait semantics, MF-23 backend scratch reuse/hash BO lookup/zero-size sync skip/runtime rollback, MF-24 baremetal range-aware cache with documented full-flush fallback, and MF-25 baremetal demo fixes. `-9 LITENPU_ERR_UNSUPPORTED_OP` remains only for genuine unsupported capability/contract gates (for example active `tile_loop.pipe_depth > 0`, `LITENPU_BATCH_FLAG_SPREAD` reserved/removed bit, or unsupported op/dtype/layout combinations), not general production execution. Phase 6 single-emitter state is retained (`litenpu_emit_*`/`litenpu_cmd_builder_ops.c`/`litenpu_cmd_builder_internal.h` removed; `litenpu_cmd_builder.c` is a 132-line graph container/reloc/finalize module; `compiler/plan_emitter.py` sole op→64B `HWTileDesc` emitter; 33 `driver/common/*.c` modules). Phase 5/6 independent verification PASS reports remain historical; Phase 7 was independently verified PASS host-only (`V-STATIC-P7` `build/refactor/verify/P7/static/report.md`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites; no Phase 7 commit hash claimed; no board/hardware test performed, ORCH post-P7 hardware test pending/separate).
+> **Phase 7 runtime boundary (working tree):** The C runtime executes v6 packages through the production mechanical serial ExecutionPlan executor and runner/context APIs (declared step order only, real 64B `HWTileDesc` templates patched via loader/binder relocations, `engine_id` classification-only resource selection, static `waits_on` validation, approved pure layout modules owning runtime transforms with `litenpu_exec_io.c` as sole user-tensor boundary in the split five-owner execution core, and order/liveness-aware coalesced exact-range boundary sync). Phase 7 implementation adds loader Option A full-config context validation, kernel table-driven full-config descriptor validation with no legacy exemption, address-free kernel graph-create v2 relocs/OP_SET_BASE/NOP binding, UAPI ABI v3 (SPREAD removed/reserved-rejected, GROUP_WAIT mapped to GROUP_FENCE), cached kernel graph handles, MF-22 bounded W=4 kernel batch group submission/range sync/wait semantics, MF-23 backend scratch reuse/hash BO lookup/zero-size sync skip/runtime rollback, MF-24 baremetal range-aware cache with documented full-flush fallback, and MF-25 baremetal demo fixes. `-9 LITENPU_ERR_UNSUPPORTED_OP` remains only for genuine unsupported capability/contract gates (for example active `tile_loop.pipe_depth > 0`, `LITENPU_BATCH_FLAG_SPREAD` reserved/removed bit, or unsupported op/dtype/layout combinations), not general production execution. Phase 6 single-emitter state is retained (`litenpu_emit_*`/`litenpu_cmd_builder_ops.c`/`litenpu_cmd_builder_internal.h` removed; `litenpu_cmd_builder.c` is a 132-line graph container/reloc/finalize module; `compiler/plan_emitter.py` sole op→64B `HWTileDesc` emitter; 37 `driver/common/*.c` modules including the P6.S1 split runner owner modules `litenpu_runner.c`/`_io`/`_templates`/`_kg`/`_async`/`_rows`). Phase 5/6 independent verification PASS reports remain historical; Phase 7 was independently verified PASS host-only (`V-STATIC-P7` `build/refactor/verify/P7/static/report.md`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites; no Phase 7 commit hash claimed; no board/hardware test performed, ORCH post-P7 hardware test pending/separate).
 
 > **Harness tier guardrails:**
 > - `--tiers all` is rejected with a clear error; pass explicit canonical tiers such as `--tiers ir,emulator` or `--tiers ir,emulator,mockplan`.
@@ -51,7 +51,7 @@ test/
 ├── profiling/                          # Static structural/catalog/adapter/bare-metal profiling helpers
 ├── stage/                              # Local untracked archive of historical one-off scripts (NO `__init__.py`)
 ├── test_architecture_boundaries.py     # Architecture boundary guard tests backed by `tools/check_layers.py`
-├── test_ownership_rules.py             # Ownership manifest/field/include-direction/header-matrix/session-shell/single-error-diag-owner guards + `tools/ownership_metrics.py` CLI/schema/activation tests (`OWNERSHIP_RULES`, synthetic positive/negative; P5.S2–P5.S4)
+├── test_ownership_rules.py             # Ownership manifest/field/include-direction/header-matrix/session-shell/single-error-diag-owner/runner-split/runtime-caller-allocated-accessor/P6.S3-runtime-probe/P6.S4-call-chain-wrapper guards + `tools/ownership_metrics.py` CLI/schema/activation tests (`OWNERSHIP_RULES`, synthetic positive/negative; P5.S2–P5.S4, P6.S1, P6.S2, P6.S3, P6.S4)
 ├── test_phase1_guardrails.py           # Boundary/removal guard tests for the cleaned tree
 ├── test_oracle_independence.py         # Clean-room v6 oracle/golden import-independence + shared-math symbol guard over `compiler/emulator.py` and private `compiler/emulator_math.py` (mirrors `oracle_shared_math_symbol`)
 ├── test_golden_corpus.py               # v6 frozen golden corpus read-only checks & manifest provenance
@@ -82,10 +82,10 @@ test/
 ├── test_model_residency.py             # Phase 5 model/workspace admission, public load diagnostics, shared model BOs, multi-model residency, workspace isolation, cumulative ONCHIP reservation/affinity, baremetal profile
 ├── test_bo_pin_lifecycle.py            # Phase 5 BO pin/refcount free->BUSY, scheduler submit/retire/cancel/reset/close cleanup, static pool compile/run
 ├── test_layout_rows_copy.py            # Phase 5 pure layout row-copy/pad overlap and independent reference parity tests
-├── test_layout_runtime_residuals.py    # Phase 5 approved layout ownership/declaration-only header + cross-module static hand-layout guards (Phase 6 single-emitter guards in test_phase6_lint_rules)
+├── test_layout_runtime_residuals.py    # Phase 5 approved layout ownership/declaration-only header + cross-module static hand-layout guards + P6.S2 runner single-layout-helper/worst-case static budget/dedicated `batch_state` lifecycle contract (Phase 6 single-emitter guards in test_phase6_lint_rules)
 ├── test_runtime_capabilities.py        # Phase 5/7 MF-14 runtime capability/diagnostic matrix (SPREAD reserved/removed UAPI v3, GROUP_WAIT mapping), context concurrency, placement/fallback gating, layout-only DISABLED acceptance
 ├── test_runtime_direct_io.py           # Phase 5 MF-15 def-use/liveness direct-IO eligibility, zero-copy external-BO paths, overlap rejects
-├── test_runtime_pool_config.py         # Phase 5 B-03 explicit pool policy/ops/regions, custom caller pool lifecycle + workspace recovery accounting, single runner scratch layout helper regions/bounds + unaligned-base absolute alignment/init-get parity (LP64 aligned totals 10,624/20,032 B, required 10,808/20,216 B, max unaligned totals 10,687/20,095 B; RV32 worst required 15,576 B), zero business mutable globals, baremetal budget
+├── test_runtime_pool_config.py         # Phase 5 B-03 + P6.S2 explicit pool policy/ops/regions, custom caller pool lifecycle + workspace recovery accounting, single runner scratch layout helper regions/offsets/capacities + unaligned-base absolute alignment/init-get parity + worst-case static 20,480 B budget/no-silent-shrink and oversized static arena rejection (LP64 aligned totals 10,624/20,032 B, required 10,808/20,216 B, max unaligned totals 10,687/20,095 B; RV32 worst required 15,576 B), zero business mutable globals, baremetal budget
 ├── test_onchip_reservation.py          # Phase 5 B-06 per-core ONCHIP mapping/alloc/cumulative reservation, affinity/diagnostics, rollback, binding, owner/epoch reset-preservation state machine, workspace lifecycle recovery (ONCHIP/DDR/mixed pair, grow/reinit/rollback/stress), 0-ULP execution
 ├── test_mixed_onchip_slot_fallback.py  # Mixed ONCHIP/DDR placement: slot4 ONCHIP subset + slot6 DDR sibling 0-ULP (emulator/mockplan) + capacity-limited partial + pure all-ONCHIP preservation
 ├── test_runner_destroy_dma_coherent.py # Phase 5 B-07/B-10 safe destroy lifetime with in-flight work; exact DMA_COHERENT_IO external-output sync-skip counts and 0-ULP
@@ -108,16 +108,16 @@ test/
 ├── test_loader_validation_context.py    # Phase 7 loader Option A context/full-config template validation, error mapping, diagnostics, structural-only context path
 ├── test_kernel_validator_parity_matrix.py # Phase 7 107-case/307-row Python/C/kernel/mock descriptor parity (ASAN/UBSAN; 301 mock rows + 6 documented uint8-caps overflow skips)
 ├── test_kernel_graph_reloc_binding.py   # Phase 7 kernel graph-create v2 address-free reloc/OP_SET_BASE/NOP matrix, bounds/error cleanup (ASAN/UBSAN)
-├── test_kernel_graph_cache.py           # Phase 7 kernel graph handle cache/lifecycle/invalidate/destroy + pure/hybrid counts (ASAN/UBSAN)
+├── test_kernel_graph_cache.py           # Phase 7 kernel graph handle cache/lifecycle/invalidate/destroy + pure/hybrid counts + P6.S2 dedicated batch-state attach/failure rollback (ASAN/UBSAN)
 ├── test_batch_flags_spread_group.py     # Phase 7 UAPI ABI v3 batch flags: SPREAD removed/reserved-rejected, unknown precedence, GROUP_WAIT->GROUP_FENCE, backend/session/runner
-├── test_batch_group_submission.py       # Phase 7 MF-22 runtime W=4 kernel batch group submission, workspace grow slices, staging 0-ULP/warm 0-alloc/rollback, 5-item 4+1
+├── test_batch_group_submission.py       # Phase 7 MF-22 runtime W=4 kernel batch group submission, workspace grow slices, staging 0-ULP/warm 0-alloc/rollback, 5-item 4+1, P6.S2 dedicated batch-state allocation/failure rollback
 ├── test_mf22_kernel_queue.py            # Phase 7 MF-22 kernel queue inline fence/alloc/range coalescing/group batch/IRQ/timeout/watchdog ASAN/UBSAN suite
 ├── test_mf23_backend_kernel.py          # Phase 7 MF-23 backend scratch reuse/hash BO lookup/zero-size sync + runtime §5.7 metrics + kernel queue/mem real BO group batch
 ├── test_mf23_runtime_session.py         # Phase 7 MF-23 runtime/session metrics, grow rollback, allocation-failure sweep, missing submit_batch_ext serial fallback
 ├── test_baremetal_range_cache.py        # Phase 7 MF-24 baremetal range-aware D-cache/L2/fence matrix, capability fallback, custom arena + RV32 compile
 ├── test_baremetal_demo_mf25.py          # Phase 7 MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate/scope, multi-IO, CRC protocol + RV32 compile
 ├── test_plan_cache_warm.py             # Immutable plan/decode cache warm counters, cached inspect_plan, plan-cache attach
-├── test_exec_sync_cache.py             # Static-binding exact-range sync schedule cache, per-workspace sidecar ownership/reset, warm counter stability, stateless executor guard, generation invalidation/recovery, grow/reinit counters, pure-HW fast path
+├── test_exec_sync_cache.py             # Static-binding exact-range sync schedule cache, per-workspace sidecar ownership/reset, warm counter stability, stateless executor guard, P6.S2/P6.S3 runtime.h full types + narrow accessor/mutator declarations and accessor-only sidecar/probe use, generation invalidation/recovery, grow/reinit counters, pure-HW fast path
 ├── test_prepack_copy_fusion.py         # Bulk row copy, fused prepack/FP32 view path, native prepacked storage BO, session sync/async/batch 0-ULP
 ├── test_row_prepack_metadata_cache.py  # Cached row layout/prepack metadata + session shape cache binding revalidation parity
 ├── test_identity_layout_folding.py     # Compiler identity reshape/layout folding + segment recovery/0-ULP parity across tiers
@@ -380,12 +380,53 @@ python3 tools/plan_budget.py --models micro_gemm_odd_m1 \
   `lp_load_diag_t` only `litenpu_rt_model.load_diag`/`litenpu_rt_workspace.diag` owner fields with
   const getters; one non-static pure converter `litenpu_exec_error_load_diag_convert()` in
   `litenpu_exec_error.c`; duplicate/wrong-file/static helpers, aliases, comments/strings and
-  multiline macro handling), and `tools/ownership_metrics.py --stage <id>` stage JSON gates
+  multiline macro handling), P6.S1 runner split ownership (`runner` owner group covers
+  `litenpu_runner.c`, `litenpu_runner_io.c`, `litenpu_runner_templates.c`,
+  `litenpu_runner_kg.c`, `litenpu_runner_async.c`, `litenpu_runner_rows.c`; declaration-only
+  `litenpu_runner_internal.h` allowed for runner modules plus existing core callers
+  `litenpu_exec_{core,io,async}.c`; owner-only declaration-only type layout
+  `litenpu_runner_private.h` with explicit `allowed_headers` edge to
+  `litenpu_runner_internal.h`; no function bodies/static inline logic/mutable globals; all new
+  runner `.c`/`.h` plus prefix `litenpu_runner_` covered by kernel forbidden basename/prefix
+  rules), P6.S2 runtime caller-allocated ownership (`runtime` owner group
+  `litenpu_runtime.c`/`litenpu_runtime_diag.c`; complete `litenpu_rt_sync_state_t`/
+  `litenpu_rt_model_t`/`litenpu_rt_workspace_t` definitions remain in shared internal
+  `litenpu_runtime.h` with accessor-backed `readonly_fields` vs owner-private mutable fields;
+  `runtime_caller_allocated` manifest verifies 88 required narrow accessor/mutator declarations in
+  `litenpu_runtime.h` and non-static definitions in `litenpu_runtime.c`; production non-owner
+  direct/value/deref/cast/alias/chained/accessor-return field accesses are rejected by
+  module-level type binding while `litenpu_runtime.h` remains include-allowed), P6.S3 runtime
+  probe guard (`runtime_probe_direct_field_access` scans embedded C harness strings in
+  `test/test_*.py`/`test/profiling/**/*.py` excluding `test/test_ownership_rules.py`; direct
+  field accesses on `litenpu_rt_model_t`/`litenpu_rt_workspace_t`/`litenpu_rt_sync_state_t`
+  including `*.sync_state->field` fail while full-type stack/static declarations, accessor
+  calls, and `litenpu_rt_workspace_cfg_t::sync_state` assignment are allowed; all §4.1 runtime
+  probes are migrated), P6.S4 representative call-chain audit (`call_chain_max_hops<=3`,
+  `direct_bypass_calls=0`, all 12 representative `call_chains[].complete=true`, no representative
+  `unresolved_calls`; selected-chain unresolved non-ops/external symbols fail
+  `call_chain_incomplete:<entry>`, auxiliary unknown symbols remain informational only;
+  `ownership_forwarding_only_wrapper_findings()` with
+  `OWNERSHIP_MANIFEST["call_chain_forwarding_wrapper_allowlist"]` rejects new forwarding-only
+  wrappers on representative chains; kernel graph handles are owned solely by the runner
+  (`litenpu_runner_kernel_graph_bind_request`/`commit_prepared`/`invalidate_active`)), and
+  `tools/ownership_metrics.py --stage <id>` stage JSON gates
   (`P5.S2` two metrics; `P5.S3` adds `session_shell_violations=0`; `P5.S4`/`P5` add
   `single_error_diag_owner_failures=0`, `last_error_storage_declarations==1`,
   `single_error_diag_owner_conversion_helpers`, recorded `call_chain_hop_baseline=3` with
-  `call_chain_max_hops<=3`, `direct_bypass_calls=0`, and complete representative chains, while
-  P5.S2/P5.S3 activation remains unchanged); `legacy_hardware_template_marker`, `phase3a_dynamic_hook_dispatch`,
+  `call_chain_max_hops<=3`, `direct_bypass_calls=0`, and complete representative chains;
+  `P6.S1` activates runner split include-direction/restricted-header edges while runner/runtime
+  private fields remain informational `pending_legacy` until `P6.S2`; `P6.S2` keeps the same
+  active metric keys/thresholds while activating runtime/runner/executor/liveness/layout/plan_cache/bo/backend/cmd_builder/cpu_fallback/diag_* owner-group field rules (scheduler-owned `litenpu_sched_job_slot_t` fields remain pending until P7.S2) and reporting informational
+  `metrics.runtime_caller_allocated_contract_failures`; `P6.S3` completes the runtime/workspace/
+  model/sync probe migration and activates `runtime_probe_direct_field_accesses=0` with
+  runtime/workspace `pending_legacy=[]`, `cross_layer_private_field_accesses=0`, and
+  `ownership_include_direction=0`; P6.S3/S4/P6/P7/P8/P10 retain it, P6.S2 keeps its original
+  active keys/thresholds, `P6.S4`/`P6` enforce the same 9-key P6 active set plus the final
+  representative call-chain audit (public Context/Session -> Tier1 execution core -> Tier2
+  runner/executor/scheduler/runtime helpers -> Tier3 `backend_ops`/backend leaf; scanner resolves
+  header-defined helpers, calls inside conditions/parentheses, and skips indirect function-pointer
+  calls; `ownership_forwarding_only_wrapper_findings()` rejects unallowlisted forwarding-only
+  wrappers on representative chains), and P5.S2/P5.S3 activation remains unchanged); `legacy_hardware_template_marker`, `phase3a_dynamic_hook_dispatch`,
   `layout_primitive_ownership`, `validator_layout_derivation`,
   `mock_hardware_overlap_claim`, `loader_layout_derivation`, `oracle_independence_import`,
   `oracle_shared_math_symbol`, `legacy_pkg_abi_version_min`, `legacy_v5_package_surface`,
@@ -406,17 +447,17 @@ python3 tools/plan_budget.py --models micro_gemm_odd_m1 \
   (declaration-only `litenpu_layout.h`/`litenpu_layout_view.h`; unapproved `litenpu_layout*.c/.h`
   paths rejected), plus `test/test_layout_runtime_residuals.py` for cross-module hand-layout
   static guards and wrapper delegation; B-01/B-02/B-04 pruned 6 stale source-list entries and
-  removed 12 live `getenv`/weak/platform-macro baseline entries (26 narrow live baseline entries after P5.S1 profile-source-list cleanup
-  remain). Phase 6 added active rules `descriptor_emitter_reintroduction`,
+  removed 12 live `getenv`/weak/platform-macro baseline entries (25 narrow live baseline entries after P6.S1 profiling-probe source-list cleanup
+  remain; P6.S1 also migrated the profiling probe backend list to `driver/sources.mk`). Phase 6 added active rules `descriptor_emitter_reintroduction`,
   `descriptor_bitfield_mirror`, and `kernel_handwritten_op_branch`; Phase 7 W1 rewrote
   `driver/kernel/core/npu_graph.c` table-driven so `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` is now
   empty and the full no-op-branch rule applies to all kernel sources (baseline
-  `tools/architecture_baseline.json` narrowed to 26 entries; `check_layers.py` `PASS: findings=102 baselined=102 non_baselined=0`) with
+  `tools/architecture_baseline.json` narrowed to 25 entries at P6.S1; `check_layers.py` `PASS: findings=101 baselined=101 non_baselined=0`) with
   `test/test_phase6_lint_rules.py`. Phase 7 W0 made the generated contract consume dynamic
-  capability features/structural spec invariants (`align_semantics: metadata_only`). Per-WP
-  checks logged `python3 tools/check_layers.py` `PASS: findings=102 baselined=102
-  non_baselined=0` and `python3 tools/gen_contracts.py --check` `Contract check OK` (latest fresh
-  final-tree checks under `build/refactor/P7/W6/` and `build/refactor/verify/P7/static/global/`;
+  capability features/structural spec invariants (`align_semantics: metadata_only`). Current-tree
+  checks log `python3 tools/check_layers.py` `PASS: findings=101 baselined=101
+  non_baselined=0` and `python3 tools/gen_contracts.py --check` `Contract check OK` (historical
+  Phase 7 per-WP checks under `build/refactor/P7/W6/` and `build/refactor/verify/P7/static/global/`;
   independent `V-STATIC-P7`/`V-SIM-P7` PASS host-only: 169 fresh test-runs, 0 failures/errors/
   executed skips, 4 reused-with-hash suites; no Phase 7 commit hash claimed; no board/hardware
   test performed, ORCH post-P7 hardware test pending/separate).

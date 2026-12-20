@@ -473,6 +473,7 @@ static int p_check_token_override_binding(const uint8_t *pkg, size_t pkg_len)
 {
     p_ctx_t c;
     litenpu_rt_model_t *rt;
+    const lp_loaded_package_t *loaded;
     litenpu_rt_workspace_cfg_t wcfg;
     litenpu_rt_workspace_t *ws = NULL;
     litenpu_rt_slot_overrides_t ov;
@@ -490,6 +491,8 @@ static int p_check_token_override_binding(const uint8_t *pkg, size_t pkg_len)
             "open token override ctx");
     rt = litenpu_model_get_rt_model(c.model);
     P_CHECK(rt != NULL, "token override rt model");
+    loaded = litenpu_rt_model_get_loaded(rt);
+    P_CHECK(loaded != NULL, "token override loaded view");
     rc = litenpu_rt_model_get_output_info(rt, 0u, &out_info);
     P_CHECK(rc == LITENPU_OK && out_info.arena_offset != 0u,
             "fixture needs nonzero output arena_offset");
@@ -534,8 +537,8 @@ static int p_check_token_override_binding(const uint8_t *pkg, size_t pkg_len)
             bt.base_addrs[LITENPU_SPACE_OUTPUT] == token,
             "token override binding table preserves encoded base");
 
-    tsize = rt->loaded.templates_bytes;
-    P_CHECK(tsize > 0u && rt->loaded.reloc_count > 0u,
+    tsize = loaded->templates_bytes;
+    P_CHECK(tsize > 0u && loaded->reloc_count > 0u,
             "token override fixture templates/relocs");
     base_t = (uint8_t *)malloc((size_t)tsize);
     ov_t   = (uint8_t *)malloc((size_t)tsize);
@@ -548,14 +551,14 @@ static int p_check_token_override_binding(const uint8_t *pkg, size_t pkg_len)
     P_CHECK(rc == LITENPU_OK && tlen == tsize, "token override templates");
     {
         uint32_t found = 0u;
-        for (i = 0u; i < rt->loaded.reloc_count; ++i) {
+        for (i = 0u; i < loaded->reloc_count; ++i) {
             lp_reloc_t rel;
             int rrc;
             uint32_t base_val;
             uint32_t ov_val;
 
             memset(&rel, 0, sizeof(rel));
-            rrc = lp_load_read_reloc(&rt->loaded, i, &rel);
+            rrc = lp_load_read_reloc(loaded, i, &rel);
             P_CHECK(rrc == LITENPU_OK, "token override read reloc");
             if (rel.width != 32u || rel.bo_slot != 5u) {
                 continue;

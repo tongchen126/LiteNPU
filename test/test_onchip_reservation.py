@@ -776,7 +776,7 @@ static uint32_t probe_active_bo_count(const litenpu_device_t *dev)
 static const litenpu_rt_slot_t *probe_find_onchip_slot(const litenpu_rt_workspace_t *ws)
 {
     uint32_t i;
-    for (i = 0u; i < ws->slot_count; ++i) {
+    for (i = 0u; i < litenpu_rt_workspace_get_slot_count(ws); ++i) {
         const litenpu_rt_slot_t *s = litenpu_rt_workspace_get_slot(ws, i);
         if (s != NULL && s->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
             return s;
@@ -791,10 +791,10 @@ static uint32_t probe_hw_segment_count(const litenpu_rt_model_t *rt)
     uint32_t n = 0u;
     uint32_t next_off = 0u;
     bool     prev_hw = false;
-    for (i = 0u; i < rt->loaded.step_count; ++i) {
+    for (i = 0u; i < litenpu_rt_model_get_loaded(rt)->step_count; ++i) {
         lp_step_t st;
         litenpu_drv_memzero(&st, sizeof(st));
-        if (lp_load_read_step(&rt->loaded, i, &st) != LITENPU_OK) {
+        if (lp_load_read_step(litenpu_rt_model_get_loaded(rt), i, &st) != LITENPU_OK) {
             return 0u;
         }
         if (st.kind == (uint8_t)LP_STEP_COMPUTE_HW) {
@@ -814,7 +814,7 @@ static uint32_t probe_ws_bo_count(const litenpu_rt_model_t *rt)
 {
     uint32_t i;
     uint32_t n = 0u;
-    for (i = 0u; i < rt->slot_count; ++i) {
+    for (i = 0u; i < litenpu_rt_model_slot_count(rt); ++i) {
         const litenpu_rt_slot_t *s = litenpu_rt_model_get_slot(rt, i);
         if (s != NULL && !litenpu_rt_owner_is_model_owned(s->owner_class) &&
             s->plan_size_bytes > 0ULL) {
@@ -920,7 +920,7 @@ static const litenpu_rt_slot_t *probe_find_owner_slot(
     uint8_t                       owner_class)
 {
     uint32_t i;
-    for (i = 0u; i < ws->slot_count; ++i) {
+    for (i = 0u; i < litenpu_rt_workspace_get_slot_count(ws); ++i) {
         const litenpu_rt_slot_t *s = litenpu_rt_workspace_get_slot(ws, i);
         if (s != NULL && !litenpu_rt_owner_is_model_owned(s->owner_class) &&
             s->owner_class == owner_class) {
@@ -934,7 +934,7 @@ static uint32_t probe_ws_live_root_count(const litenpu_rt_workspace_t *ws)
 {
     uint32_t i;
     uint32_t n = 0u;
-    for (i = 0u; i < ws->slot_count; ++i) {
+    for (i = 0u; i < litenpu_rt_workspace_get_slot_count(ws); ++i) {
         const litenpu_rt_slot_t *s = litenpu_rt_workspace_get_slot(ws, i);
         if (s == NULL || litenpu_rt_owner_is_model_owned(s->owner_class) ||
             s->bo == NULL) {
@@ -951,7 +951,7 @@ static uint32_t probe_ws_live_bo_count(const litenpu_rt_workspace_t *ws)
 {
     uint32_t i;
     uint32_t n = 0u;
-    for (i = 0u; i < ws->slot_count; ++i) {
+    for (i = 0u; i < litenpu_rt_workspace_get_slot_count(ws); ++i) {
         const litenpu_rt_slot_t *s = litenpu_rt_workspace_get_slot(ws, i);
         if (s == NULL || litenpu_rt_owner_is_model_owned(s->owner_class) ||
             s->bo == NULL) {
@@ -972,7 +972,7 @@ static void probe_find_arena_slots(
     uint32_t i;
     *fb_out = NULL;
     *sib_out = NULL;
-    for (i = 0u; i < ws->slot_count; ++i) {
+    for (i = 0u; i < litenpu_rt_workspace_get_slot_count(ws); ++i) {
         const litenpu_rt_slot_t *s = litenpu_rt_workspace_get_slot(ws, i);
         if (s == NULL || litenpu_rt_owner_is_model_owned(s->owner_class) ||
             s->space_id != (uint8_t)LITENPU_SPACE_ARENA ||
@@ -1027,7 +1027,7 @@ static int probe_direct_ws_run(
     if (rc != LITENPU_OK) {
         return PROBE_RESULT_FAIL;
     }
-    if (tlen != rt->loaded.templates_bytes) {
+    if (tlen != litenpu_rt_model_get_loaded(rt)->templates_bytes) {
         return PROBE_RESULT_FAIL;
     }
     rc = litenpu_rt_workspace_build_binding_table(rt, ws, &bt);
@@ -1035,9 +1035,9 @@ static int probe_direct_ws_run(
         return PROBE_RESULT_FAIL;
     }
     memset(&stats, 0, sizeof(stats));
-    rc = litenpu_exec_run_sync(rt, ws, ws->sync_state,
-                               (tlen > 0u) ? ws->scratch : NULL,
-                               tlen, &bt, ws->core_id, 0u,
+    rc = litenpu_exec_run_sync(rt, ws, litenpu_rt_workspace_sync_state(ws),
+                               (tlen > 0u) ? litenpu_rt_workspace_get_scratch(ws) : NULL,
+                               tlen, &bt, litenpu_rt_workspace_get_core_id(ws), 0u,
                                PROBE_WAIT_MS, &stats);
     if (rc != LITENPU_OK) {
         return PROBE_RESULT_FAIL;
@@ -1077,9 +1077,9 @@ static int probe_case_cumulative(const char *pkg_path, uint64_t req)
     CHECK(probe_load_pkg_file(dev, pkg_path, LITENPU_CORE_ANY, &model, NULL) == LITENPU_OK && model != NULL,
           "load onchip model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized, "rt model initialized");
-    CHECK(rt->core_id == PROBE_CORE_ZERO, "CORE_ANY model selects core0");
-    CHECK(rt->onchip_required_bytes == req, "model onchip requirement");
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "rt model initialized");
+    CHECK(litenpu_rt_model_get_core_id(rt) == PROBE_CORE_ZERO, "CORE_ANY model selects core0");
+    CHECK(litenpu_rt_model_get_onchip_required_bytes(rt) == req, "model onchip requirement");
     bo_model = probe_active_bo_count(dev);
     CHECK(bo_model == 3u, "model owns 3 BOs");
     CHECK(probe_active_bo_count(dev) == bo_model, "model load BO count");
@@ -1088,16 +1088,16 @@ static int probe_case_cumulative(const char *pkg_path, uint64_t req)
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.sync_state = &sync1;
     rc = litenpu_rt_workspace_init(&ws1, dev, rt, &wcfg);
-    CHECK(rc == LITENPU_OK && ws1.initialized, "ws1 init");
-    CHECK(ws1.preferred_core == LITENPU_CORE_ANY, "ws1 preferred CORE_ANY");
-    CHECK(ws1.core_id == PROBE_CORE_ZERO, "ws1 core0");
-    CHECK(ws1.onchip_required_bytes == req, "ws1 required");
-    CHECK(ws1.onchip_available_bytes == PROBE_ONCHIP_BYTES, "ws1 available before");
-    CHECK(ws1.onchip_reserved_bytes == req, "ws1 reserved");
-    CHECK(ws1.onchip_remaining_bytes == PROBE_ONCHIP_BYTES - req, "ws1 remaining");
-    CHECK(ws1.required_bytes == ws1.device_required_bytes,
+    CHECK(rc == LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws1), "ws1 init");
+    CHECK(litenpu_rt_workspace_get_preferred_core(&ws1) == LITENPU_CORE_ANY, "ws1 preferred CORE_ANY");
+    CHECK(litenpu_rt_workspace_get_core_id(&ws1) == PROBE_CORE_ZERO, "ws1 core0");
+    CHECK(litenpu_rt_workspace_get_onchip_required_bytes(&ws1) == req, "ws1 required");
+    CHECK(litenpu_rt_workspace_get_onchip_available_bytes(&ws1) == PROBE_ONCHIP_BYTES, "ws1 available before");
+    CHECK(litenpu_rt_workspace_get_onchip_reserved_bytes(&ws1) == req, "ws1 reserved");
+    CHECK(litenpu_rt_workspace_get_onchip_remaining_bytes(&ws1) == PROBE_ONCHIP_BYTES - req, "ws1 remaining");
+    CHECK(litenpu_rt_workspace_required_bytes(&ws1) == litenpu_rt_workspace_get_device_required_bytes(&ws1),
           "ws1 required bytes are device workspace charge");
-    CHECK(ws1.onchip_reserved_bytes == req, "ws1 onchip charge split");
+    CHECK(litenpu_rt_workspace_get_onchip_reserved_bytes(&ws1) == req, "ws1 onchip charge split");
     os = probe_find_onchip_slot(&ws1);
     CHECK(os != NULL && os->bo != NULL, "ws1 onchip slot BO");
     CHECK(os->space_id == (uint8_t)LITENPU_SPACE_ONCHIP && os->layout_onchip == 1u,
@@ -1127,8 +1127,8 @@ static int probe_case_cumulative(const char *pkg_path, uint64_t req)
     }
     CHECK(litenpu_rt_workspace_prepare_templates(rt, &ws1, NULL, NULL) == LITENPU_OK,
           "prepare ONCHIP templates");
-    scratch = ws1.scratch;
-    CHECK(scratch != NULL && ws1.scratch_bytes >= 128u, "template scratch present");
+    scratch = litenpu_rt_workspace_get_scratch(&ws1);
+    CHECK(scratch != NULL && litenpu_rt_workspace_get_scratch_bytes(&ws1) >= 128u, "template scratch present");
     {
         uint32_t w15;
         memcpy(&w15, scratch + LP_HW_TILE_DESC_W15_OFFSET, sizeof(w15));
@@ -1150,11 +1150,11 @@ static int probe_case_cumulative(const char *pkg_path, uint64_t req)
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.sync_state = &sync2;
     rc = litenpu_rt_workspace_init(&ws2, dev, rt, &wcfg);
-    CHECK(rc == LITENPU_OK && ws2.initialized, "ws2 init same core");
-    CHECK(ws2.core_id == PROBE_CORE_ZERO, "ws2 core0");
-    CHECK(ws2.onchip_available_bytes == PROBE_ONCHIP_BYTES - req, "ws2 available cumulative");
-    CHECK(ws2.onchip_reserved_bytes == req, "ws2 reserved");
-    CHECK(ws2.onchip_remaining_bytes == 0ULL, "ws2 remaining zero");
+    CHECK(rc == LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws2), "ws2 init same core");
+    CHECK(litenpu_rt_workspace_get_core_id(&ws2) == PROBE_CORE_ZERO, "ws2 core0");
+    CHECK(litenpu_rt_workspace_get_onchip_available_bytes(&ws2) == PROBE_ONCHIP_BYTES - req, "ws2 available cumulative");
+    CHECK(litenpu_rt_workspace_get_onchip_reserved_bytes(&ws2) == req, "ws2 reserved");
+    CHECK(litenpu_rt_workspace_get_onchip_remaining_bytes(&ws2) == 0ULL, "ws2 remaining zero");
     os = probe_find_onchip_slot(&ws2);
     CHECK(os != NULL && os->bo != NULL && os->bo->owner_core == PROBE_CORE_ZERO &&
           os->bo->dev_addr == req, "ws2 onchip offset cumulative");
@@ -1171,14 +1171,14 @@ static int probe_case_cumulative(const char *pkg_path, uint64_t req)
     wcfg.sync_state = &sync3;
     rc = litenpu_rt_workspace_init(&ws3, dev, rt, &wcfg);
     CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL, "ws3 deterministic ARENA_TOO_SMALL");
-    CHECK(ws3.initialized == false, "ws3 not initialized");
+    CHECK(litenpu_rt_workspace_is_initialized(&ws3) == false, "ws3 not initialized");
     CHECK(diag.code == LITENPU_ERR_ARENA_TOO_SMALL, "ws3 diag code");
     CHECK(diag.required_onchip_bytes == (uint32_t)req, "ws3 diag required onchip");
     CHECK(diag.available_onchip_bytes == 0u, "ws3 diag available onchip");
     CHECK(diag.required_bytes == req && diag.available_bytes == 0ULL, "ws3 diag required/available");
-    CHECK(ws3.diag.code == LITENPU_ERR_ARENA_TOO_SMALL &&
-          ws3.diag.required_onchip_bytes == (uint32_t)req &&
-          ws3.diag.available_onchip_bytes == 0u, "ws3 stored diag");
+    CHECK(litenpu_rt_workspace_get_diag(&ws3)->code == LITENPU_ERR_ARENA_TOO_SMALL &&
+          litenpu_rt_workspace_get_diag(&ws3)->required_onchip_bytes == (uint32_t)req &&
+          litenpu_rt_workspace_get_diag(&ws3)->available_onchip_bytes == 0u, "ws3 stored diag");
     CHECK(probe_active_bo_count(dev) == bo_after, "failed ws3 no BO leak");
     {
         litenpu_device_info_t info_after;
@@ -1195,10 +1195,10 @@ static int probe_case_cumulative(const char *pkg_path, uint64_t req)
     wcfg.preferred_core = PROBE_CORE_ONE;
     wcfg.sync_state = &sync4;
     rc = litenpu_rt_workspace_init(&ws4, dev, rt, &wcfg);
-    CHECK(rc == LITENPU_OK && ws4.initialized, "ws4 explicit core1 succeeds");
-    CHECK(ws4.core_id == PROBE_CORE_ONE, "ws4 core1");
-    CHECK(ws4.onchip_available_bytes == PROBE_ONCHIP_BYTES, "ws4 core1 full avail");
-    CHECK(ws4.onchip_remaining_bytes == PROBE_ONCHIP_BYTES - req, "ws4 remaining");
+    CHECK(rc == LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws4), "ws4 explicit core1 succeeds");
+    CHECK(litenpu_rt_workspace_get_core_id(&ws4) == PROBE_CORE_ONE, "ws4 core1");
+    CHECK(litenpu_rt_workspace_get_onchip_available_bytes(&ws4) == PROBE_ONCHIP_BYTES, "ws4 core1 full avail");
+    CHECK(litenpu_rt_workspace_get_onchip_remaining_bytes(&ws4) == PROBE_ONCHIP_BYTES - req, "ws4 remaining");
     os = probe_find_onchip_slot(&ws4);
     CHECK(os != NULL && os->bo != NULL && os->bo->owner_core == PROBE_CORE_ONE &&
           os->bo->dev_addr == 0ULL, "ws4 BO core1 offset0");
@@ -1211,7 +1211,7 @@ static int probe_case_cumulative(const char *pkg_path, uint64_t req)
     wcfg.sync_state = &sync5;
     rc = litenpu_rt_workspace_init(&ws5, dev, rt, &wcfg);
     CHECK(rc == LITENPU_ERR_INVALID_ARG, "invalid explicit core rejected");
-    CHECK(ws5.initialized == false && ws5.diag.code == LITENPU_ERR_INVALID_ARG,
+    CHECK(litenpu_rt_workspace_is_initialized(&ws5) == false && litenpu_rt_workspace_get_diag(&ws5)->code == LITENPU_ERR_INVALID_ARG,
           "invalid explicit core diag");
     CHECK(probe_active_bo_count(dev) == bo_after + 3u, "invalid core no BO leak");
 
@@ -1261,7 +1261,7 @@ static int probe_case_affinity(const char *pkg_path, const char *pkg_over_path, 
     CHECK(probe_load_pkg_file(dev, pkg_path, LITENPU_CORE_ANY, &model, NULL) == LITENPU_OK && model != NULL,
           "load affinity model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->core_id == PROBE_CORE_ZERO, "CORE_ANY model core0");
+    CHECK(rt != NULL && litenpu_rt_model_get_core_id(rt) == PROBE_CORE_ZERO, "CORE_ANY model core0");
 
     /* Fill core0 with two explicit workspaces. */
     litenpu_rt_workspace_cfg_init_default(&wcfg);
@@ -1277,16 +1277,16 @@ static int probe_case_affinity(const char *pkg_path, const char *pkg_over_path, 
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.sync_state = &sync_c;
     rc = litenpu_rt_workspace_init(&wsc, dev, rt, &wcfg);
-    CHECK(rc == LITENPU_OK && wsc.initialized, "wsc CORE_ANY fallback");
-    CHECK(wsc.core_id == PROBE_CORE_ONE, "wsc selected core1");
-    CHECK(wsc.onchip_available_bytes == PROBE_ONCHIP_BYTES, "wsc available core1");
-    CHECK(wsc.onchip_remaining_bytes == PROBE_ONCHIP_BYTES - req, "wsc remaining core1");
+    CHECK(rc == LITENPU_OK && litenpu_rt_workspace_is_initialized(&wsc), "wsc CORE_ANY fallback");
+    CHECK(litenpu_rt_workspace_get_core_id(&wsc) == PROBE_CORE_ONE, "wsc selected core1");
+    CHECK(litenpu_rt_workspace_get_onchip_available_bytes(&wsc) == PROBE_ONCHIP_BYTES, "wsc available core1");
+    CHECK(litenpu_rt_workspace_get_onchip_remaining_bytes(&wsc) == PROBE_ONCHIP_BYTES - req, "wsc remaining core1");
     os = probe_find_onchip_slot(&wsc);
     CHECK(os != NULL && os->bo != NULL && os->bo->owner_core == PROBE_CORE_ONE &&
           os->bo->dev_addr == 0ULL, "wsc BO core1 offset0");
     wcfg.sync_state = &sync_d;
     CHECK(litenpu_rt_workspace_init(&wsd, dev, rt, &wcfg) == LITENPU_OK, "wsd CORE_ANY core1");
-    CHECK(wsd.core_id == PROBE_CORE_ONE, "wsd selected core1");
+    CHECK(litenpu_rt_workspace_get_core_id(&wsd) == PROBE_CORE_ONE, "wsd selected core1");
     os = probe_find_onchip_slot(&wsd);
     CHECK(os != NULL && os->bo != NULL && os->bo->owner_core == PROBE_CORE_ONE &&
           os->bo->dev_addr == req, "wsd BO core1 offset req");
@@ -1300,7 +1300,7 @@ static int probe_case_affinity(const char *pkg_path, const char *pkg_over_path, 
     CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL, "all cores full ARENA_TOO_SMALL");
     CHECK(wdiag.required_onchip_bytes == (uint32_t)req && wdiag.available_onchip_bytes == 0u,
           "all cores full diag");
-    CHECK(wse.initialized == false, "wse not initialized");
+    CHECK(litenpu_rt_workspace_is_initialized(&wse) == false, "wse not initialized");
 
     litenpu_rt_workspace_fini(&wsa);
     litenpu_rt_workspace_fini(&wsb);
@@ -1316,16 +1316,16 @@ static int probe_case_affinity(const char *pkg_path, const char *pkg_over_path, 
     CHECK(probe_load_pkg_file(dev, pkg_path, PROBE_CORE_ONE, &model, NULL) == LITENPU_OK && model != NULL,
           "load model preferred core1");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->core_id == PROBE_CORE_ONE && rt->preferred_core == PROBE_CORE_ONE,
+    CHECK(rt != NULL && litenpu_rt_model_get_core_id(rt) == PROBE_CORE_ONE && litenpu_rt_model_get_preferred_core(rt) == PROBE_CORE_ONE,
           "model explicit core1 recorded");
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.sync_state = &sync_a;
-    CHECK(litenpu_rt_workspace_init(&wsa, dev, rt, &wcfg) == LITENPU_OK && wsa.core_id == PROBE_CORE_ONE,
+    CHECK(litenpu_rt_workspace_init(&wsa, dev, rt, &wcfg) == LITENPU_OK && litenpu_rt_workspace_get_core_id(&wsa) == PROBE_CORE_ONE,
           "CORE_ANY workspace inherits model core1");
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.preferred_core = PROBE_CORE_ZERO;
     wcfg.sync_state = &sync_b;
-    CHECK(litenpu_rt_workspace_init(&wsb, dev, rt, &wcfg) == LITENPU_OK && wsb.core_id == PROBE_CORE_ZERO,
+    CHECK(litenpu_rt_workspace_init(&wsb, dev, rt, &wcfg) == LITENPU_OK && litenpu_rt_workspace_get_core_id(&wsb) == PROBE_CORE_ZERO,
           "explicit context core0 overrides model preference");
     litenpu_rt_workspace_fini(&wsa);
     litenpu_rt_workspace_fini(&wsb);
@@ -1397,7 +1397,7 @@ static int probe_case_rollback(const char *pkg_path, uint64_t req)
     wcfg.sync_state = &ws_sync;
     rc = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
     CHECK(rc == LITENPU_ERR_POOL_EXHAUSTED, "partial allocation pool exhausted");
-    CHECK(ws.initialized == false, "failed workspace not initialized");
+    CHECK(litenpu_rt_workspace_is_initialized(&ws) == false, "failed workspace not initialized");
     CHECK(wdiag.code == LITENPU_ERR_POOL_EXHAUSTED, "rollback diag code");
     CHECK(wdiag.required_onchip_bytes == (uint32_t)req &&
           wdiag.available_onchip_bytes == (uint32_t)PROBE_ONCHIP_BYTES,
@@ -1576,8 +1576,8 @@ static int probe_case_reset(const char *pkg_path, uint64_t req)
     CHECK(os != NULL && os->bo != NULL, "workspace onchip BO reset case");
     CHECK(os->bo->onchip_owner == (uint8_t)LITENPU_ONCHIP_OWNER_WORKSPACE &&
           os->bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE &&
-          os->bo->onchip_owner_id != 0u && os->bo->onchip_owner_id == ws.onchip_owner_id &&
-          os->bo->onchip_owner_epoch != 0u && os->bo->onchip_owner_epoch == ws.onchip_owner_epoch,
+          os->bo->onchip_owner_id != 0u && os->bo->onchip_owner_id == litenpu_rt_workspace_get_onchip_owner_id(&ws) &&
+          os->bo->onchip_owner_epoch != 0u && os->bo->onchip_owner_epoch == litenpu_rt_workspace_get_onchip_owner_epoch(&ws),
           "workspace onchip BO records active owner id/epoch");
     CHECK(litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) == PROBE_ONCHIP_BYTES - req,
           "workspace onchip reserved");
@@ -1680,7 +1680,7 @@ static int probe_case_reset_alias(
     CHECK(probe_load_pkg_file(dev, pkg_path, PROBE_CORE_ZERO, &model, NULL) == LITENPU_OK && model != NULL,
           "load reset-alias model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->core_id == PROBE_CORE_ZERO && rt->onchip_required_bytes == req,
+    CHECK(rt != NULL && litenpu_rt_model_get_core_id(rt) == PROBE_CORE_ZERO && litenpu_rt_model_get_onchip_required_bytes(rt) == req,
           "reset-alias model core0/onchip requirement");
     bo_model = probe_active_bo_count(dev);
     CHECK(bo_model == 3u, "reset-alias model BO count");
@@ -1903,8 +1903,8 @@ static int probe_case_owner_isolation(
     CHECK(probe_load_pkg_file(dev, pkg_path, PROBE_CORE_ZERO, &model, NULL) == LITENPU_OK &&
           model != NULL, "load owner-isolation model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->core_id == PROBE_CORE_ZERO &&
-          rt->onchip_required_bytes == req, "owner-isolation model core/req");
+    CHECK(rt != NULL && litenpu_rt_model_get_core_id(rt) == PROBE_CORE_ZERO &&
+          litenpu_rt_model_get_onchip_required_bytes(rt) == req, "owner-isolation model core/req");
     bo_model = probe_active_bo_count(dev);
     CHECK(bo_model == 3u, "owner-isolation model BO count");
     in_bytes = probe_read_file(input_path, &in_len);
@@ -2120,15 +2120,15 @@ static int probe_case_owner_isolation(
     CHECK(os != NULL && os->bo != NULL && os->bo->in_use == 1u &&
           os->bo->onchip_owner == (uint8_t)LITENPU_ONCHIP_OWNER_WORKSPACE &&
           os->bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE &&
-          os->bo->onchip_owner_id == ws.onchip_owner_id &&
-          os->bo->onchip_owner_epoch == ws.onchip_owner_epoch,
+          os->bo->onchip_owner_id == litenpu_rt_workspace_get_onchip_owner_id(&ws) &&
+          os->bo->onchip_owner_epoch == litenpu_rt_workspace_get_onchip_owner_epoch(&ws),
           "workspace ONCHIP BO has owner id/epoch");
     os_gen = os->bo->generation;
-    CHECK(litenpu_onchip_bo_detach(dev, os->bo, ws.onchip_owner_id + 1u,
-                                   ws.onchip_owner_epoch, false) ==
+    CHECK(litenpu_onchip_bo_detach(dev, os->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws) + 1u,
+                                   litenpu_rt_workspace_get_onchip_owner_epoch(&ws), false) ==
           LITENPU_ERR_INVALID_ARG, "detach rejects wrong owner id");
-    CHECK(litenpu_onchip_bo_detach(dev, os->bo, ws.onchip_owner_id,
-                                   (uint16_t)(ws.onchip_owner_epoch + 1u), false) ==
+    CHECK(litenpu_onchip_bo_detach(dev, os->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws),
+                                   (uint16_t)(litenpu_rt_workspace_get_onchip_owner_epoch(&ws) + 1u), false) ==
           LITENPU_ERR_INVALID_ARG, "detach rejects wrong owner epoch");
     CHECK(litenpu_rt_workspace_build_binding_table(rt, &ws, &bt) == LITENPU_OK,
           "workspace binding valid before detach");
@@ -2155,8 +2155,8 @@ static int probe_case_owner_isolation(
     CHECK(litenpu_sched_validate_binding_table(dev, &sub_bt) == LITENPU_OK,
           "active subview binding table valid");
 
-    CHECK(litenpu_onchip_bo_detach(dev, os->bo, ws.onchip_owner_id,
-                                   ws.onchip_owner_epoch, false) == LITENPU_OK,
+    CHECK(litenpu_onchip_bo_detach(dev, os->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws),
+                                   litenpu_rt_workspace_get_onchip_owner_epoch(&ws), false) == LITENPU_OK,
           "detach workspace ONCHIP BO to RELEASED");
     CHECK(os->bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_RELEASED &&
           os->bo->in_use == 1u, "workspace ONCHIP BO RELEASED state");
@@ -2197,8 +2197,8 @@ static int probe_case_owner_isolation(
           litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) == PROBE_ONCHIP_BYTES,
           "RELEASED BO reclaimed preserving generation");
     {
-        uint32_t released_owner_id = ws.onchip_owner_id;
-        uint16_t released_owner_epoch = ws.onchip_owner_epoch;
+        uint32_t released_owner_id = litenpu_rt_workspace_get_onchip_owner_id(&ws);
+        uint16_t released_owner_epoch = litenpu_rt_workspace_get_onchip_owner_epoch(&ws);
         litenpu_binding_table_t recovered_bt;
         /* P4.S2: reclaimed workspace BO enters recoverable lifecycle and the
          * next use allocates a fresh ACTIVE owner incarnation on the same core. */
@@ -2216,9 +2216,9 @@ static int probe_case_owner_isolation(
               os->bo->onchip_owner_id != 0u &&
               os->bo->onchip_owner_id != released_owner_id &&
               os->bo->onchip_owner_epoch != released_owner_epoch &&
-              os->bo->onchip_owner_id == ws.onchip_owner_id &&
-              os->bo->onchip_owner_epoch == ws.onchip_owner_epoch &&
-              ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY &&
+              os->bo->onchip_owner_id == litenpu_rt_workspace_get_onchip_owner_id(&ws) &&
+              os->bo->onchip_owner_epoch == litenpu_rt_workspace_get_onchip_owner_epoch(&ws) &&
+              litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_READY &&
               litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) ==
                   PROBE_ONCHIP_BYTES - req,
               "recovered workspace ONCHIP BO fresh active owner/generation");
@@ -2237,16 +2237,16 @@ static int probe_case_owner_isolation(
     CHECK(os2 != NULL && os2->bo != NULL && os2->bo->in_use == 1u,
           "second workspace ONCHIP BO");
     os2_gen = os2->bo->generation;
-    CHECK(litenpu_onchip_bo_detach(dev, os2->bo, ws2.onchip_owner_id,
-                                   ws2.onchip_owner_epoch, true) == LITENPU_OK,
+    CHECK(litenpu_onchip_bo_detach(dev, os2->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws2),
+                                   litenpu_rt_workspace_get_onchip_owner_epoch(&ws2), true) == LITENPU_OK,
           "detach workspace ONCHIP BO to ABANDONED");
     CHECK(os2->bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_ABANDONED,
           "workspace ONCHIP BO ABANDONED state");
-    CHECK(litenpu_onchip_bo_detach(dev, os2->bo, ws2.onchip_owner_id,
-                                   ws2.onchip_owner_epoch, true) == LITENPU_OK,
+    CHECK(litenpu_onchip_bo_detach(dev, os2->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws2),
+                                   litenpu_rt_workspace_get_onchip_owner_epoch(&ws2), true) == LITENPU_OK,
           "ABANDONED detach idempotent");
-    CHECK(litenpu_onchip_bo_detach(dev, os2->bo, ws2.onchip_owner_id,
-                                   ws2.onchip_owner_epoch, false) ==
+    CHECK(litenpu_onchip_bo_detach(dev, os2->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws2),
+                                   litenpu_rt_workspace_get_onchip_owner_epoch(&ws2), false) ==
           LITENPU_ERR_INVALID_ARG, "ABANDONED->RELEASED transition rejected");
     CHECK(litenpu_soft_reset_core(dev, PROBE_CORE_ZERO) == LITENPU_OK,
           "reset reclaims unpinned ABANDONED workspace BO");
@@ -2361,14 +2361,14 @@ static int probe_case_execution(
     CHECK(probe_load_pkg_file(dev, pkg_path, PROBE_CORE_ONE, &model, NULL) == LITENPU_OK && model != NULL,
           "load execution model core1");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->core_id == PROBE_CORE_ONE && rt->onchip_required_bytes == req,
+    CHECK(rt != NULL && litenpu_rt_model_get_core_id(rt) == PROBE_CORE_ONE && litenpu_rt_model_get_onchip_required_bytes(rt) == req,
           "exec model core1/onchip req");
-    CHECK(rt->slot_count >= 5u &&
+    CHECK(litenpu_rt_model_slot_count(rt) >= 5u &&
           litenpu_rt_model_get_slot(rt, 4u) != NULL &&
           litenpu_rt_model_get_slot(rt, 4u)->layout_onchip == 1u &&
           litenpu_rt_model_get_slot(rt, 4u)->space_id == (uint8_t)LITENPU_SPACE_ONCHIP,
           "exec model slot4 retained ONCHIP mapping");
-    if (rt->slot_count >= 7u) {
+    if (litenpu_rt_model_slot_count(rt) >= 7u) {
         CHECK(litenpu_rt_model_get_slot(rt, 6u) != NULL &&
               litenpu_rt_model_get_slot(rt, 6u)->layout_onchip == 0u &&
               litenpu_rt_model_get_slot(rt, 6u)->space_id == (uint8_t)LITENPU_SPACE_ARENA,
@@ -2514,7 +2514,7 @@ static int probe_case_workspace_recovery(
     CHECK(probe_load_pkg_file(dev, pkg_path, PROBE_CORE_ZERO, &model, NULL) == LITENPU_OK &&
           model != NULL, "recovery load model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized && rt->onchip_required_bytes == req,
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt) && litenpu_rt_model_get_onchip_required_bytes(rt) == req,
           "recovery runtime model req");
     bo_model = probe_active_bo_count(dev);
     CHECK(bo_model == 3u, "recovery model BO count");
@@ -2536,8 +2536,8 @@ static int probe_case_workspace_recovery(
     wcfg.sync_state = &sync_ws;
     CHECK(litenpu_rt_workspace_init(&ws, dev, rt, &wcfg) == LITENPU_OK,
           "recovery workspace init");
-    CHECK(ws.initialized && ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY &&
-          ws.onchip_ddr_fallback == 0u && ws.onchip_reserved_bytes == req,
+    CHECK(litenpu_rt_workspace_is_initialized(&ws) && litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_READY &&
+          litenpu_rt_workspace_get_onchip_ddr_fallback(&ws) == 0u && litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) == req,
           "recovery initial lifecycle/onchip state");
     roots0 = probe_ws_live_root_count(&ws);
     CHECK(roots0 <= ws_bos, "recovery baseline workspace roots bounded by slots");
@@ -2550,10 +2550,10 @@ static int probe_case_workspace_recovery(
     os = probe_find_onchip_slot(&ws);
     if (os != NULL && os->bo != NULL) {
         old_gen = os->bo->generation;
-        old_owner_id = ws.onchip_owner_id;
-        old_owner_epoch = ws.onchip_owner_epoch;
-        CHECK(litenpu_onchip_bo_detach(dev, os->bo, ws.onchip_owner_id,
-                                       ws.onchip_owner_epoch, false) == LITENPU_OK,
+        old_owner_id = litenpu_rt_workspace_get_onchip_owner_id(&ws);
+        old_owner_epoch = litenpu_rt_workspace_get_onchip_owner_epoch(&ws);
+        CHECK(litenpu_onchip_bo_detach(dev, os->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws),
+                                       litenpu_rt_workspace_get_onchip_owner_epoch(&ws), false) == LITENPU_OK,
               "recovery detach ONCHIP workspace BO");
         CHECK(litenpu_soft_reset_core(dev, PROBE_CORE_ZERO) == LITENPU_OK,
               "recovery reset reclaims detached workspace BO");
@@ -2562,8 +2562,8 @@ static int probe_case_workspace_recovery(
               "recovery reclaimed owner BO");
         CHECK(litenpu_rt_workspace_sync_begin(&ws),
               "recovery sync_begin auto-recovers reclaimed ONCHIP BO");
-        CHECK(ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY &&
-              ws.diag.code == LITENPU_OK, "recovery state READY/diag clean");
+        CHECK(litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_READY &&
+              litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_OK, "recovery state READY/diag clean");
         CHECK(os->bo != NULL && os->bo->in_use == 1u &&
               os->bo->onchip_owner == (uint8_t)LITENPU_ONCHIP_OWNER_WORKSPACE &&
               os->bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE &&
@@ -2571,8 +2571,8 @@ static int probe_case_workspace_recovery(
               os->bo->onchip_owner_id != 0u &&
               os->bo->onchip_owner_id != old_owner_id &&
               os->bo->onchip_owner_epoch != old_owner_epoch &&
-              os->bo->onchip_owner_id == ws.onchip_owner_id &&
-              ws.onchip_reserved_bytes == req &&
+              os->bo->onchip_owner_id == litenpu_rt_workspace_get_onchip_owner_id(&ws) &&
+              litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) == req &&
               litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) ==
                   PROBE_ONCHIP_BYTES - req,
               "recovery fresh ACTIVE ONCHIP owner incarnation/accounting");
@@ -2582,15 +2582,15 @@ static int probe_case_workspace_recovery(
               PROBE_RESULT_OK, "recovery ONCHIP direct 0-ULP");
 
         /* Explicit recovery of a live detached (RELEASED) BO: BUSY until unpinned. */
-        CHECK(litenpu_onchip_bo_detach(dev, os->bo, ws.onchip_owner_id,
-                                       ws.onchip_owner_epoch, false) == LITENPU_OK,
+        CHECK(litenpu_onchip_bo_detach(dev, os->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws),
+                                       litenpu_rt_workspace_get_onchip_owner_epoch(&ws), false) == LITENPU_OK,
               "recovery detach live BO for explicit recover");
         CHECK(litenpu_bo_pin(dev, os->bo) == LITENPU_OK,
               "recovery pin detached BO");
         old_gen = os->bo->generation;
         rc = litenpu_rt_workspace_recover(&ws);
-        CHECK(rc == LITENPU_ERR_BUSY && ws.diag.code == LITENPU_ERR_BUSY &&
-              ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_INVALIDATED,
+        CHECK(rc == LITENPU_ERR_BUSY && litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_ERR_BUSY &&
+              litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_INVALIDATED,
               "recovery pinned detached BO returns retryable BUSY");
         CHECK(os->bo != NULL && os->bo->in_use == 1u &&
               os->bo->pin_count == 1u && os->bo->generation == old_gen &&
@@ -2598,11 +2598,11 @@ static int probe_case_workspace_recovery(
               "recovery BUSY leaves BO/workspace untouched");
         CHECK(litenpu_bo_unpin(dev, os->bo) == LITENPU_OK,
               "recovery unpin detached BO");
-        old_owner_id = ws.onchip_owner_id;
-        old_owner_epoch = ws.onchip_owner_epoch;
+        old_owner_id = litenpu_rt_workspace_get_onchip_owner_id(&ws);
+        old_owner_epoch = litenpu_rt_workspace_get_onchip_owner_epoch(&ws);
         CHECK(litenpu_rt_workspace_recover(&ws) == LITENPU_OK,
               "recovery explicit recover replaces detached live BO");
-        CHECK(ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY &&
+        CHECK(litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_READY &&
               os->bo != NULL && os->bo->in_use == 1u &&
               os->bo->onchip_state == (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE &&
               os->bo->generation > old_gen &&
@@ -2635,8 +2635,8 @@ static int probe_case_workspace_recovery(
         CHECK(probe_direct_ws_run(dev, rt, &ws_b, in_bytes, in_len, exp_bytes, exp_len) ==
               PROBE_RESULT_OK, "recovery cross-context B baseline 0-ULP");
 
-        CHECK(litenpu_onchip_bo_detach(dev, os->bo, ws.onchip_owner_id,
-                                       ws.onchip_owner_epoch, true) == LITENPU_OK,
+        CHECK(litenpu_onchip_bo_detach(dev, os->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws),
+                                       litenpu_rt_workspace_get_onchip_owner_epoch(&ws), true) == LITENPU_OK,
               "recovery detach A ABANDONED before cross reset");
         CHECK(litenpu_onchip_reset(dev, PROBE_CORE_ZERO) == LITENPU_OK,
               "recovery public onchip_reset reclaims only A");
@@ -2648,7 +2648,7 @@ static int probe_case_workspace_recovery(
         CHECK(litenpu_rt_workspace_sync_begin(&ws),
               "recovery cross-context A auto-recovers");
         CHECK(b_oc->in_use == 1u && b_oc->generation == b_gen &&
-              ws.onchip_reserved_bytes == req,
+              litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) == req,
               "recovery cross-context B untouched after A recovery");
         CHECK(probe_direct_ws_run(dev, rt, &ws_b, in_bytes, in_len, exp_bytes, exp_len) ==
               PROBE_RESULT_OK, "recovery cross-context B 0-ULP after A recovery");
@@ -2656,8 +2656,8 @@ static int probe_case_workspace_recovery(
               PROBE_RESULT_OK, "recovery cross-context A 0-ULP after recovery");
 
         /* ONCHIP OOM during recovery: deterministic retryable failure + rollback. */
-        CHECK(litenpu_onchip_bo_detach(dev, os->bo, ws.onchip_owner_id,
-                                       ws.onchip_owner_epoch, false) == LITENPU_OK,
+        CHECK(litenpu_onchip_bo_detach(dev, os->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws),
+                                       litenpu_rt_workspace_get_onchip_owner_epoch(&ws), false) == LITENPU_OK,
               "recovery detach A before OOM rollback");
         CHECK(litenpu_soft_reset_core(dev, PROBE_CORE_ZERO) == LITENPU_OK,
               "recovery reset reclaims A for OOM rollback");
@@ -2669,22 +2669,22 @@ static int probe_case_workspace_recovery(
               "recovery manual ONCHIP fillers consume core0");
         {
             uint32_t before_fail = probe_active_bo_count(dev);
-            uint32_t fail_owner = ws.onchip_owner_id;
-            uint16_t fail_epoch = ws.onchip_owner_epoch;
+            uint32_t fail_owner = litenpu_rt_workspace_get_onchip_owner_id(&ws);
+            uint16_t fail_epoch = litenpu_rt_workspace_get_onchip_owner_epoch(&ws);
             rc = litenpu_rt_workspace_recover(&ws);
             CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL &&
-                  ws.diag.code == LITENPU_ERR_ARENA_TOO_SMALL &&
-                  ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_INVALIDATED,
+                  litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_ERR_ARENA_TOO_SMALL &&
+                  litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_INVALIDATED,
                   "recovery ONCHIP OOM returns retryable ARENA_TOO_SMALL");
-            CHECK(ws.diag.required_onchip_bytes == (uint32_t)req &&
-                  ws.diag.available_onchip_bytes == 0u,
+            CHECK(litenpu_rt_workspace_get_diag(&ws)->required_onchip_bytes == (uint32_t)req &&
+                  litenpu_rt_workspace_get_diag(&ws)->available_onchip_bytes == 0u,
                   "recovery ONCHIP OOM diagnostic fields");
             CHECK(os->bo == NULL || os->bo->in_use == 0u,
                   "recovery OOM leaves slot BO invalidated");
             CHECK(probe_active_bo_count(dev) == before_fail,
                   "recovery OOM rollback leaks no BOs");
-            CHECK(ws.onchip_owner_id == fail_owner &&
-                  ws.onchip_owner_epoch == fail_epoch,
+            CHECK(litenpu_rt_workspace_get_onchip_owner_id(&ws) == fail_owner &&
+                  litenpu_rt_workspace_get_onchip_owner_epoch(&ws) == fail_epoch,
                   "recovery failed claim not committed to workspace");
         }
         CHECK(litenpu_bo_free(dev, manual) == LITENPU_OK &&
@@ -2693,8 +2693,8 @@ static int probe_case_workspace_recovery(
         manual = NULL;
         manual2 = NULL;
         CHECK(litenpu_rt_workspace_sync_begin(&ws) &&
-              ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY &&
-              ws.onchip_reserved_bytes == req &&
+              litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_READY &&
+              litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) == req &&
               litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) ==
                   PROBE_ONCHIP_BYTES - req,
               "recovery retry succeeds after ONCHIP resource freed");
@@ -2727,7 +2727,7 @@ static int probe_case_workspace_recovery(
               "recovery sync_begin auto-recovers DDR slot");
         CHECK(in_slot->bo != NULL && in_slot->bo->in_use == 1u &&
               in_slot->bo->generation > old_ddr_gen &&
-              ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY &&
+              litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_READY &&
               probe_active_bo_count(dev) == bo_model + ws_bos,
               "recovery DDR replacement fresh generation/count");
         CHECK(probe_direct_ws_run(dev, rt, &ws, in_bytes, in_len, exp_bytes, exp_len) ==
@@ -2742,18 +2742,18 @@ static int probe_case_workspace_recovery(
               litenpu_bo_free(dev, in_slot->bo) == LITENPU_OK,
               "recovery invalidate DDR slot before grow");
         if (os != NULL && os->bo != NULL && os->bo->in_use != 0u) {
-            CHECK(litenpu_onchip_bo_detach(dev, os->bo, ws.onchip_owner_id,
-                                           ws.onchip_owner_epoch, false) == LITENPU_OK &&
+            CHECK(litenpu_onchip_bo_detach(dev, os->bo, litenpu_rt_workspace_get_onchip_owner_id(&ws),
+                                           litenpu_rt_workspace_get_onchip_owner_epoch(&ws), false) == LITENPU_OK &&
                   litenpu_soft_reset_core(dev, PROBE_CORE_ZERO) == LITENPU_OK,
                   "recovery invalidate ONCHIP slot before grow");
         }
         rc = litenpu_rt_workspace_grow_slices(&ws, 2u);
-        CHECK(rc == LITENPU_OK && ws.diag.code == LITENPU_OK,
+        CHECK(rc == LITENPU_OK && litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_OK,
               "recovery grow slices after invalidation succeeds");
-        CHECK(ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY &&
-              ws.onchip_ddr_fallback == 1u && ws.onchip_reserved_bytes == 0ULL &&
-              ws.onchip_fallback_bytes == req &&
-              (ws.onchip_fallback_mask & (1u << 4)) != 0u,
+        CHECK(litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_READY &&
+              litenpu_rt_workspace_get_onchip_ddr_fallback(&ws) == 1u && litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) == 0ULL &&
+              litenpu_rt_workspace_get_onchip_fallback_bytes(&ws) == req &&
+              (litenpu_rt_workspace_get_onchip_fallback_mask(&ws) & (1u << 4)) != 0u,
               "recovery grow demotes/recover onchip accounting");
         CHECK(probe_ws_live_root_count(&ws) <= 3u &&
               probe_ws_live_bo_count(&ws) == ws_bos &&
@@ -2813,7 +2813,7 @@ static int probe_case_workspace_recovery(
                       sib->bo->ref_count == 2u &&
                       sib->bo->generation > root_gen0 &&
                       fb->bo->generation > sub_gen0 &&
-                      ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY &&
+                      litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_READY &&
                       probe_active_bo_count(dev) == bo_model + ws_bos,
                       "recovery mixed pair root+subview rebuilt fresh");
                 CHECK(litenpu_rt_workspace_prepare_templates(rt, &ws, NULL, NULL) ==
@@ -2858,8 +2858,8 @@ static int probe_case_workspace_recovery(
                                   &model_pool, NULL) == LITENPU_OK &&
               model_pool != NULL, "recovery static pool model load");
         rt_pool = litenpu_model_get_rt_model(model_pool);
-        CHECK(rt_pool != NULL && rt_pool->initialized &&
-              rt_pool->onchip_required_bytes == req,
+        CHECK(rt_pool != NULL && litenpu_rt_model_is_initialized(rt_pool) &&
+              litenpu_rt_model_get_onchip_required_bytes(rt_pool) == req,
               "recovery static pool runtime model");
         bo_model_p = probe_active_bo_count(dev_pool);
         ws_bos_p = probe_ws_bo_count(rt_pool);
@@ -2871,7 +2871,7 @@ static int probe_case_workspace_recovery(
         wcfg_pool.allow_onchip_ddr_fallback = true;
         wcfg_pool.sync_state = &sync_ws_pool;
         CHECK(litenpu_rt_workspace_init(&ws_pool, dev_pool, rt_pool, &wcfg_pool) ==
-              LITENPU_OK && ws_pool.initialized,
+              LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws_pool),
               "recovery static pool workspace init");
         CHECK(litenpu_rt_workspace_grow_slices(&ws_pool, 2u) == LITENPU_OK,
               "recovery static pool mixed grow");
@@ -2899,8 +2899,8 @@ static int probe_case_workspace_recovery(
         before_fail = probe_active_bo_count(dev_pool);
         rc = litenpu_rt_workspace_recover(&ws_pool);
         CHECK(rc == LITENPU_ERR_POOL_EXHAUSTED &&
-              ws_pool.diag.code == LITENPU_ERR_POOL_EXHAUSTED &&
-              ws_pool.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_INVALIDATED,
+              litenpu_rt_workspace_get_diag(&ws_pool)->code == LITENPU_ERR_POOL_EXHAUSTED &&
+              litenpu_rt_workspace_get_lifecycle_state(&ws_pool) == (uint8_t)LITENPU_RT_WS_STATE_INVALIDATED,
               "recovery pair partial alloc failure returns recoverable POOL_EXHAUSTED");
         CHECK(probe_active_bo_count(dev_pool) == before_fail &&
               before_fail == 15u,
@@ -2912,7 +2912,7 @@ static int probe_case_workspace_recovery(
               fb_p->bo->in_use == 1u && sib_p->bo->in_use == 1u &&
               fb_p->bo->is_subview != 0u && fb_p->bo->parent == sib_p->bo &&
               sib_p->bo->ref_count == 2u &&
-              ws_pool.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY,
+              litenpu_rt_workspace_get_lifecycle_state(&ws_pool) == (uint8_t)LITENPU_RT_WS_STATE_READY,
               "recovery static pool pair retry recovers both BOs");
         while (ndummy_p > 0u) {
             pdummy = pool_dummies[--ndummy_p];
@@ -2943,20 +2943,20 @@ static int probe_case_workspace_recovery(
     badcfg.static_scratch_buf = &tiny_scratch;
     badcfg.static_scratch_bytes = 1u;
     rc = litenpu_rt_workspace_reinit(&ws, dev, rt, &badcfg);
-    CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL && ws.initialized == 0u &&
-          ws.diag.code == LITENPU_ERR_ARENA_TOO_SMALL &&
+    CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL && litenpu_rt_workspace_is_initialized(&ws) == 0u &&
+          litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_ERR_ARENA_TOO_SMALL &&
           litenpu_rt_workspace_state(&ws) ==
               LITENPU_RT_WS_STATE_UNINITIALIZED,
           "recovery reinit failure leaves clean uninitialized state");
-    CHECK(ws.initialized == 0u && probe_active_bo_count(dev) == bo_model &&
+    CHECK(litenpu_rt_workspace_is_initialized(&ws) == 0u && probe_active_bo_count(dev) == bo_model &&
           litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) == PROBE_ONCHIP_BYTES,
           "recovery reinit failure releases all old workspace BOs");
     CHECK(litenpu_rt_workspace_reinit(&ws, dev, rt, &wcfg) == LITENPU_OK &&
-          ws.initialized != 0u &&
-          ws.lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY &&
-          ws.sync_state == &sync_ws && !ws.sync_state->bind_valid &&
-          ws.sync_state->mutation_generation == 1u &&
-          ws.onchip_ddr_fallback == 0u && ws.onchip_reserved_bytes == req &&
+          litenpu_rt_workspace_is_initialized(&ws) != 0u &&
+          litenpu_rt_workspace_get_lifecycle_state(&ws) == (uint8_t)LITENPU_RT_WS_STATE_READY &&
+          litenpu_rt_workspace_sync_state(&ws) == &sync_ws && !litenpu_rt_sync_state_bind_valid(litenpu_rt_workspace_sync_state(&ws)) &&
+          litenpu_rt_sync_state_mutation_generation(litenpu_rt_workspace_sync_state(&ws)) == 1u &&
+          litenpu_rt_workspace_get_onchip_ddr_fallback(&ws) == 0u && litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) == req &&
           probe_active_bo_count(dev) == bo_model + ws_bos,
           "recovery reinit re-admits fresh ownership/accounting/sidecar");
     CHECK(probe_direct_ws_run(dev, rt, &ws, in_bytes, in_len, exp_bytes, exp_len) ==
@@ -2967,8 +2967,8 @@ static int probe_case_workspace_recovery(
           ws_heap != NULL, "recovery heap workspace create");
     {
         const litenpu_rt_slot_t *heap_os = probe_find_onchip_slot(ws_heap);
-        uint32_t  heap_owner = ws_heap->onchip_owner_id;
-        uint16_t  heap_epoch = ws_heap->onchip_owner_epoch;
+        uint32_t  heap_owner = litenpu_rt_workspace_get_onchip_owner_id(ws_heap);
+        uint16_t  heap_epoch = litenpu_rt_workspace_get_onchip_owner_epoch(ws_heap);
         uint32_t  heap_gen;
         litenpu_bo_t *heap_bo;
         CHECK(heap_os != NULL && heap_os->bo != NULL && heap_os->bo->in_use == 1u,
@@ -2978,8 +2978,8 @@ static int probe_case_workspace_recovery(
         CHECK(litenpu_bo_pin(dev, heap_bo) == LITENPU_OK,
               "recovery pin heap workspace BO");
         litenpu_rt_workspace_destroy(ws_heap);
-        CHECK(ws_heap->initialized != 0u &&
-              ws_heap->diag.code == LITENPU_ERR_BUSY &&
+        CHECK(litenpu_rt_workspace_is_initialized(ws_heap) != 0u &&
+              litenpu_rt_workspace_get_diag(ws_heap)->code == LITENPU_ERR_BUSY &&
               heap_bo->in_use == 1u && heap_bo->pin_count == 1u &&
               heap_bo->generation == heap_gen &&
               heap_bo->onchip_owner_id == heap_owner &&
@@ -3039,8 +3039,8 @@ static void *probe_stress_worker(void *argp)
         if (a->failed == 0) {
             os = probe_find_onchip_slot(a->ws);
             if (os == NULL || os->bo == NULL || os->bo->in_use == 0u ||
-                litenpu_onchip_bo_detach(a->dev, os->bo, a->ws->onchip_owner_id,
-                                         a->ws->onchip_owner_epoch,
+                litenpu_onchip_bo_detach(a->dev, os->bo, litenpu_rt_workspace_get_onchip_owner_id(a->ws),
+                                         litenpu_rt_workspace_get_onchip_owner_epoch(a->ws),
                                          ((r & 1u) != 0u) ? true : false) !=
                     LITENPU_OK) {
                 a->failed = 1;
@@ -3077,9 +3077,9 @@ static void *probe_stress_worker(void *argp)
                         (uint8_t)LITENPU_ONCHIP_OWNER_WORKSPACE ||
                     os->bo->onchip_state !=
                         (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE ||
-                    os->bo->onchip_owner_id != a->ws->onchip_owner_id ||
+                    os->bo->onchip_owner_id != litenpu_rt_workspace_get_onchip_owner_id(a->ws) ||
                     os->bo->onchip_owner_epoch !=
-                        a->ws->onchip_owner_epoch) {
+                        litenpu_rt_workspace_get_onchip_owner_epoch(a->ws)) {
                     a->failed = 1;
                 }
             }
@@ -3120,7 +3120,7 @@ static int probe_case_workspace_stress(
     CHECK(probe_load_pkg_file(dev, pkg_path, PROBE_CORE_ZERO, &model, NULL) == LITENPU_OK &&
           model != NULL, "stress load model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized && rt->onchip_required_bytes == req,
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt) && litenpu_rt_model_get_onchip_required_bytes(rt) == req,
           "stress runtime model");
     bo_model = probe_active_bo_count(dev);
     ws_bos = probe_ws_bo_count(rt);
@@ -3137,10 +3137,10 @@ static int probe_case_workspace_stress(
         wcfg.sync_state = &sync[i];
         CHECK(litenpu_rt_workspace_init(&ws[i], dev, rt, &wcfg) == LITENPU_OK,
               "stress workspace init");
-        CHECK(ws[i].core_id == (i & 1u) && ws[i].onchip_reserved_bytes == req &&
-              ws[i].onchip_ddr_fallback == 0u &&
-              ws[i].sync_state == &sync[i] &&
-              ws[i].lifecycle_state == (uint8_t)LITENPU_RT_WS_STATE_READY,
+        CHECK(litenpu_rt_workspace_get_core_id(&ws[i]) == (i & 1u) && litenpu_rt_workspace_get_onchip_reserved_bytes(&ws[i]) == req &&
+              litenpu_rt_workspace_get_onchip_ddr_fallback(&ws[i]) == 0u &&
+              litenpu_rt_workspace_sync_state(&ws[i]) == &sync[i] &&
+              litenpu_rt_workspace_get_lifecycle_state(&ws[i]) == (uint8_t)LITENPU_RT_WS_STATE_READY,
               "stress workspace onchip affinity/reservation/sidecar");
         CHECK(probe_direct_ws_run(dev, rt, &ws[i], in_bytes, in_len,
                                   exp_bytes, exp_len) == PROBE_RESULT_OK,
@@ -3159,7 +3159,7 @@ static int probe_case_workspace_stress(
         args[i].dev = dev;
         args[i].rt = rt;
         args[i].ws = &ws[i];
-        args[i].core = ws[i].core_id;
+        args[i].core = litenpu_rt_workspace_get_core_id(&ws[i]);
         args[i].rounds = 8u;
         args[i].in_bytes = in_bytes;
         args[i].in_len = in_len;

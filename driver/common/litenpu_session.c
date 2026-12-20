@@ -58,12 +58,6 @@ const char *litenpu_session_last_error(const litenpu_session_t *sess)
     return litenpu_exec_core_session_last_error(sess);
 }
 
-uint64_t litenpu_session_workspace_available_bytes(const litenpu_session_t *sess)
-{
-    return litenpu_exec_core_workspace_available_bytes(
-        (sess != NULL) ? sess->core : NULL);
-}
-
 int litenpu_session_run(
     litenpu_session_t           *sess,
     const litenpu_tensor_view_t *inputs,

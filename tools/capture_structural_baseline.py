@@ -98,7 +98,7 @@ def _sanitize_message(message: str, repo_root: Path) -> str:
 
 
 def _estimate_bo_alloc(comp: dict[str, Any], tile_n: int) -> dict[str, Any]:
-    """Mirror `driver/common/litenpu_runner.c` default single-core BO allocations."""
+    """Mirror split `driver/common/litenpu_runner*.c` default single-core BO allocations."""
     weights = _align_up(int(comp.get("weights_bytes", 0)))
     epilogue_raw = int(comp.get("epilogue_bytes", 0))
     epilogue = _align_up(epilogue_raw + int(CHANNEL_EPILOGUE_BYTES) * max(int(tile_n), 1)) if epilogue_raw > 0 else 0
@@ -352,7 +352,7 @@ def build_structural_baseline(
         ),
         "configurations": list(configs),
         "bo_alloc_model": (
-            "Static mirror of driver/common/litenpu_runner.c default single-core allocation: "
+            "Static mirror of split driver/common/litenpu_runner*.c default single-core allocation: "
             "align64(weights), align64(epilogue_bytes + tile_n*12), 2x align64(arena_bytes), "
             "plus align64(onchip_bytes_used) fallback when nonzero."
         ),

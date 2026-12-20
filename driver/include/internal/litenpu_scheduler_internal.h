@@ -71,10 +71,6 @@ void sched_pin_set_release_locked(litenpu_device_t *dev, int32_t pin_set_idx);
 void sched_release_slot_pin_set_locked(
     litenpu_device_t         *dev,
     litenpu_sched_job_slot_t *slot);
-int sched_acquire_slot_pin_set_locked(
-    litenpu_device_t              *dev,
-    const litenpu_binding_table_t *bindings,
-    int32_t                       *pin_set_idx_out);
 int sched_acquire_pin_set_uniq_locked(
     litenpu_device_t *dev,
     litenpu_bo_t    **uniq,

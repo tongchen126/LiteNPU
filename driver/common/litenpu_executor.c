@@ -88,19 +88,24 @@ static uint64_t exec_udiv64(uint64_t num, uint64_t den)
 
 /* Immutable Plan-Cache Lookup Helpers ---------------------------------------------------------- */
 
-static int exec_model_step_ref(
-    const litenpu_rt_model_t *model,
-    uint32_t                  index,
-    const lp_step_t         **out,
-    lp_step_t                *scratch)
+static int exec_model_step_ref_loaded(
+    const litenpu_rt_model_t   *model,
+    const lp_loaded_package_t  *loaded,
+    uint32_t                    index,
+    const lp_step_t           **out,
+    lp_step_t                  *scratch)
 {
-    if (model->loaded.plan_cache != NULL &&
-        index < model->loaded.plan_cache->step_count) {
-        *out = &model->loaded.plan_cache->steps[index];
+    (void)model;
+    if (loaded == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (loaded->plan_cache != NULL &&
+        index < loaded->plan_cache->step_count) {
+        *out = &loaded->plan_cache->steps[index];
         return LITENPU_OK;
     }
     {
-        int rc = lp_load_read_step(&model->loaded, index, scratch);
+        int rc = lp_load_read_step(loaded, index, scratch);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -109,19 +114,34 @@ static int exec_model_step_ref(
     }
 }
 
+static int exec_model_step_ref(
+    const litenpu_rt_model_t *model,
+    uint32_t                  index,
+    const lp_step_t         **out,
+    lp_step_t                *scratch)
+{
+    return exec_model_step_ref_loaded(model,
+                                     litenpu_rt_model_get_loaded(model),
+                                     index, out, scratch);
+}
+
 static int exec_model_access_ref(
     const litenpu_rt_model_t *model,
     uint32_t                  index,
     const lp_access_t       **out,
     lp_access_t              *scratch)
 {
-    if (model->loaded.plan_cache != NULL &&
-        index < model->loaded.plan_cache->access_count) {
-        *out = &model->loaded.plan_cache->accesses[index];
+    const lp_loaded_package_t *loaded = litenpu_rt_model_get_loaded(model);
+    if (loaded == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (loaded->plan_cache != NULL &&
+        index < loaded->plan_cache->access_count) {
+        *out = &loaded->plan_cache->accesses[index];
         return LITENPU_OK;
     }
     {
-        int rc = lp_load_read_access(&model->loaded, index, scratch);
+        int rc = lp_load_read_access(loaded, index, scratch);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -136,15 +156,19 @@ static int exec_model_op_record_ref(
     const lp_op_record_t    **out,
     lp_op_record_t           *scratch)
 {
-    if (model->loaded.plan_cache != NULL &&
-        step_index < model->loaded.plan_cache->step_count &&
-        model->loaded.plan_cache->op_records[step_index].magic ==
+    const lp_loaded_package_t *loaded = litenpu_rt_model_get_loaded(model);
+    if (loaded == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (loaded->plan_cache != NULL &&
+        step_index < loaded->plan_cache->step_count &&
+        loaded->plan_cache->op_records[step_index].magic ==
             (uint32_t)LP_DEC_OP_RECORD_MAGIC) {
-        *out = &model->loaded.plan_cache->op_records[step_index];
+        *out = &loaded->plan_cache->op_records[step_index];
         return LITENPU_OK;
     }
     {
-        int rc = lp_decode_step_op_record(&model->loaded, step_index, scratch);
+        int rc = lp_decode_step_op_record(loaded, step_index, scratch);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -159,6 +183,7 @@ int litenpu_exec_inspect_plan(
     const litenpu_rt_model_t *model,
     litenpu_exec_plan_info_t *info_out)
 {
+    const lp_loaded_package_t *loaded;
     uint32_t i;
     uint32_t hw_layers = 0u;
     uint32_t cpu_layers = 0u;
@@ -179,30 +204,32 @@ int litenpu_exec_inspect_plan(
     }
     LITENPU_TEST_PLAN_CACHE_INC(litenpu_test_plan_inspect_plan_calls);
     litenpu_drv_memzero(info_out, sizeof(*info_out));
-    if (!model->initialized || model->loaded.pkg == NULL) {
+    loaded = litenpu_rt_model_get_loaded(model);
+    if (!litenpu_rt_model_is_initialized(model) ||
+        loaded == NULL || loaded->pkg == NULL) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (model->loaded.plan_cache != NULL) {
-        *info_out = model->loaded.plan_cache->plan_info;
+    if (loaded->plan_cache != NULL) {
+        *info_out = loaded->plan_cache->plan_info;
         return LITENPU_OK;
     }
-    templates_len = model->loaded.templates_bytes;
-    if (templates_len > 0u && model->loaded.templates_raw == NULL) {
+    templates_len = loaded->templates_bytes;
+    if (templates_len > 0u && loaded->templates_raw == NULL) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
 
-    for (i = 0u; i < model->loaded.step_count; ++i) {
+    for (i = 0u; i < loaded->step_count; ++i) {
         lp_step_t      step;
         lp_op_record_t oprec;
         bool           have_op = false;
 
-        rc = lp_load_read_step(&model->loaded, i, &step);
+        rc = lp_load_read_step(loaded, i, &step);
         if (rc != LITENPU_OK) {
             return rc;
         }
         litenpu_drv_memzero(&oprec, sizeof(oprec));
         if (step.kind != (uint8_t)LP_STEP_SYNC_RANGE) {
-            rc = lp_decode_step_op_record(&model->loaded, i, &oprec);
+            rc = lp_decode_step_op_record(loaded, i, &oprec);
             if (rc != LITENPU_OK) {
                 return rc;
             }
@@ -253,7 +280,7 @@ int litenpu_exec_inspect_plan(
         }
     }
 
-    info_out->total_layers        = model->loaded.step_count;
+    info_out->total_layers        = loaded->step_count;
     info_out->hw_layers           = hw_layers;
     info_out->cpu_fallback_layers = cpu_layers;
     info_out->layout_layers       = layout_layers;
@@ -353,12 +380,14 @@ static void exec_sync_recorder_capture(
     }
     for (i = 0u; i < plan->count; ++i) {
         const litenpu_range_sync_range_t *src = &plan->ranges[i];
-        litenpu_sync_cache_range_t       *dst =
-            &rec->sync->ranges[rec->range_start + rec->range_added + i];
-        dst->offset_bytes = src->offset_bytes;
-        dst->size_bytes   = src->size_bytes;
-        dst->slot         = src->slot;
-        dst->dir          = src->dir;
+        litenpu_sync_cache_range_t        range;
+
+        range.offset_bytes = src->offset_bytes;
+        range.size_bytes   = src->size_bytes;
+        range.slot         = src->slot;
+        range.dir          = src->dir;
+        litenpu_rt_sync_state_range_store(
+            rec->sync, rec->range_start + rec->range_added + i, &range);
     }
     rec->range_added += plan->count;
 }
@@ -477,7 +506,7 @@ static int exec_resolve_slot_host_range(
     if (model == NULL || ws == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (slot >= model->slot_count) {
+    if (slot >= litenpu_rt_model_slot_count(model)) {
         return LITENPU_ERR_BOUNDS;
     }
     ms = litenpu_rt_model_get_slot(model, slot);
@@ -524,6 +553,7 @@ static int exec_find_arena_slot(
     const litenpu_rt_model_t *model,
     uint32_t                 *slot_out)
 {
+    uint32_t slot_count;
     uint32_t i;
     uint32_t count = 0u;
     uint32_t found = 0u;
@@ -532,9 +562,10 @@ static int exec_find_arena_slot(
         return LITENPU_ERR_NULL_PTR;
     }
     *slot_out = 0u;
+    slot_count = litenpu_rt_model_slot_count(model);
     /* CPU IM2COL prepass needs the host-accessible DDR arena slot: in mixed plans
      * slot 4 is the ONCHIP slot and slot 6 is the DDR arena sibling. */
-    for (i = 0u; i < model->slot_count; ++i) {
+    for (i = 0u; i < slot_count; ++i) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(model, i);
         if (ms == NULL) {
             return LITENPU_ERR_BAD_PLAN;
@@ -553,7 +584,7 @@ static int exec_find_arena_slot(
     if (count == 0u) {
         return LITENPU_ERR_BAD_PLAN;
     }
-    if (EXEC_CANONICAL_ARENA_SLOT < model->slot_count) {
+    if (EXEC_CANONICAL_ARENA_SLOT < slot_count) {
         const litenpu_rt_slot_t *ms =
             litenpu_rt_model_get_slot(model, EXEC_CANONICAL_ARENA_SLOT);
         if (ms != NULL &&
@@ -630,6 +661,7 @@ static int exec_hw_prepass_materialize(
     const lp_step_t                   *step,
     const lp_op_record_t              *rec)
 {
+    litenpu_device_t           *dev;
     lp_layout_hw_prepass_t      req;
     lp_layout_hw_scratch_geom_t scratch_geom;
     litenpu_cpu_step_ctx_t      ctx;
@@ -655,8 +687,10 @@ static int exec_hw_prepass_materialize(
     if (model == NULL || ws == NULL || step == NULL || rec == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (model->dev == NULL || !model->initialized || !ws->initialized ||
-        ws->model != model) {
+    dev = litenpu_rt_model_get_device(model);
+    if (dev == NULL || !litenpu_rt_model_is_initialized(model) ||
+        !litenpu_rt_workspace_is_initialized(ws) ||
+        litenpu_rt_workspace_get_model(ws) != model) {
         return LITENPU_ERR_INVALID_ARG;
     }
     if (step->kind != (uint8_t)LP_STEP_COMPUTE_HW) {
@@ -680,11 +714,11 @@ static int exec_hw_prepass_materialize(
         return (rc != LITENPU_OK) ? rc : LITENPU_ERR_BOUNDS;
     }
     litenpu_drv_memzero(&ctx, sizeof(ctx));
-    ctx.caps       = &ws->caps;
-    ctx.loaded     = &model->loaded;
+    ctx.caps       = litenpu_rt_workspace_get_caps(ws);
+    ctx.loaded     = litenpu_rt_model_get_loaded(model);
     ctx.step       = step;
     ctx.slot_ptrs  = NULL;
-    ctx.slot_count = model->slot_count;
+    ctx.slot_count = litenpu_rt_model_slot_count(model);
 
     litenpu_drv_memzero(&in_lay, sizeof(in_lay));
     rc = cs_resolve_operand_layout(&ctx,
@@ -726,7 +760,7 @@ static int exec_hw_prepass_materialize(
         return rc;
     }
     if (sync_from) {
-        rc = litenpu_bo_sync_range(model->dev, in_rng.bo, in_rng.bo_off,
+        rc = litenpu_bo_sync_range(dev, in_rng.bo, in_rng.bo_off,
                                    in_need, (uint32_t)LITENPU_SYNC_FROM_DEV);
         if (rc != LITENPU_OK) {
             return rc;
@@ -816,7 +850,7 @@ static int exec_hw_prepass_materialize(
             return rc;
         }
     }
-    return litenpu_bo_sync_range(model->dev, dst_rng.bo, dst_rng.bo_off,
+    return litenpu_bo_sync_range(dev, dst_rng.bo, dst_rng.bo_off,
                                  scratch_geom.total_bytes,
                                  (uint32_t)LITENPU_SYNC_TO_DEV);
 }
@@ -844,7 +878,7 @@ static int exec_cpu_boundary_overlap(
         end   = hw_step_index;
     } else {
         start = hw_step_index + 1u;
-        end   = model->loaded.step_count;
+        end   = litenpu_rt_model_get_loaded(model)->step_count;
     }
     for (j = start; j < end; ++j) {
         const lp_step_t *step;
@@ -902,9 +936,10 @@ static int exec_fallback_slots_for_owner(
     bool                                  collect_metrics,
     exec_sync_recorder_t                 *rec)
 {
+    uint32_t slot_count = litenpu_rt_model_slot_count(model);
     uint32_t i;
 
-    for (i = 0u; i < model->slot_count; ++i) {
+    for (i = 0u; i < slot_count; ++i) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(model, i);
         litenpu_bo_t            *bo;
         int                      rc;
@@ -945,6 +980,7 @@ static int exec_cpu_boundary_add_spans(
     bool                          collect_metrics,
     exec_sync_recorder_t         *rec)
 {
+    uint32_t slot_count = litenpu_rt_model_slot_count(model);
     uint32_t start;
     uint32_t end;
     uint32_t j;
@@ -954,7 +990,7 @@ static int exec_cpu_boundary_add_spans(
         end   = hw_step_index;
     } else {
         start = hw_step_index + 1u;
-        end   = model->loaded.step_count;
+        end   = litenpu_rt_model_get_loaded(model)->step_count;
     }
     for (j = start; j < end; ++j) {
         const lp_step_t *step;
@@ -991,7 +1027,7 @@ static int exec_cpu_boundary_add_spans(
             if (!mode_match) {
                 continue;
             }
-            if ((uint32_t)access->buffer_slot >= model->slot_count) {
+            if ((uint32_t)access->buffer_slot >= slot_count) {
                 return LITENPU_ERR_BOUNDS;
             }
             ms = litenpu_rt_model_get_slot(model,
@@ -1236,7 +1272,7 @@ static int exec_trk_resolve_access(
     LITENPU_TEST_EXEC_SYNC_INC(litenpu_test_exec_trk_resolve_access_calls);
     litenpu_drv_memzero(out, sizeof(*out));
     slot = (uint32_t)access->buffer_slot;
-    if (slot >= model->slot_count) {
+    if (slot >= litenpu_rt_model_slot_count(model)) {
         return LITENPU_ERR_BOUNDS;
     }
     ms = litenpu_rt_model_get_slot(model, slot);
@@ -1506,7 +1542,8 @@ static int exec_trk_from_chunk(
 
     exec_trk_spans_init(&sp, chunk_start, chunk_end,
                         (uint8_t)EXEC_TRK_PEND_PENDING);
-    for (j = target_step + 1u; j < model->loaded.step_count; ++j) {
+    for (j = target_step + 1u;
+         j < litenpu_rt_model_get_loaded(model)->step_count; ++j) {
         const lp_step_t *step;
         lp_step_t        step_scratch;
         uint32_t         a;
@@ -1724,9 +1761,10 @@ static int exec_fallback_input_to_dev(
     exec_sync_recorder_t                 *rec)
 {
     uint32_t j;
+    uint32_t slot_count = litenpu_rt_model_slot_count(model);
     int      rc;
 
-    for (j = 0u; j < model->slot_count; ++j) {
+    for (j = 0u; j < slot_count; ++j) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(model, j);
         litenpu_bo_t            *bo;
         const litenpu_bo_t      *root;
@@ -1811,7 +1849,7 @@ static int exec_fallback_cpu_writes_to_dev(
                 continue;
             }
             slot = (uint32_t)access->buffer_slot;
-            if (slot >= model->slot_count) {
+            if (slot >= litenpu_rt_model_slot_count(model)) {
                 return LITENPU_ERR_BOUNDS;
             }
             ms = litenpu_rt_model_get_slot(model, slot);
@@ -1874,15 +1912,6 @@ static int exec_fallback_cpu_writes_to_dev(
 
 /* Precomputed Static-Binding Sync Cache Helpers ------------------------------------------------ */
 
-static void exec_sync_cache_prepare(litenpu_rt_sync_state_t *sync)
-{
-    if (sync->cache_bind_version != sync->bind_version) {
-        litenpu_drv_memzero(sync->cache, sizeof(sync->cache));
-        sync->range_used = 0u;
-        sync->cache_bind_version = sync->bind_version;
-    }
-}
-
 static uint64_t exec_sync_sig_mix(uint64_t h, uint64_t v)
 {
     h ^= v;
@@ -1891,8 +1920,8 @@ static uint64_t exec_sync_sig_mix(uint64_t h, uint64_t v)
 }
 
 static uint64_t exec_sync_override_signature(
-    const litenpu_rt_model_t          *model,
-    const litenpu_rt_slot_overrides_t *overrides)
+    const litenpu_rt_slot_overrides_t *overrides,
+    uint32_t                           slot_count)
 {
     uint64_t h = 14695981039346656037ULL;
     uint32_t limit = (uint32_t)LITENPU_RT_MAX_SLOTS;
@@ -1901,8 +1930,8 @@ static uint64_t exec_sync_override_signature(
     if (overrides == NULL) {
         return h;
     }
-    if (model != NULL && model->slot_count < limit) {
-        limit = model->slot_count;
+    if (slot_count < limit) {
+        limit = slot_count;
     }
     for (i = 0u; i < limit; ++i) {
         litenpu_bo_t *bo = overrides->slot_bos[i];
@@ -1945,7 +1974,7 @@ static litenpu_bo_t *exec_sync_slot_override_bo(
 static bool exec_sync_cache_entry_live(
     const litenpu_rt_model_t          *model,
     const litenpu_rt_workspace_t      *ws,
-    const litenpu_rt_sync_state_t     *sync,
+    const litenpu_sync_cache_range_t  *ranges,
     const litenpu_rt_slot_overrides_t *overrides,
     bool                               ws_ok,
     const litenpu_sync_cache_entry_t  *entry)
@@ -1958,9 +1987,12 @@ static bool exec_sync_cache_entry_live(
                               entry->range_off)) {
         return false;
     }
+    if (ranges == NULL) {
+        return false;
+    }
     for (i = 0u; i < entry->range_count; ++i) {
         const litenpu_sync_cache_range_t *r =
-            &sync->ranges[entry->range_off + i];
+            &ranges[entry->range_off + i];
         litenpu_bo_t *bo;
 
         if (r->size_bytes == 0ULL ||
@@ -1978,7 +2010,7 @@ static bool exec_sync_cache_entry_live(
     return true;
 }
 
-static litenpu_sync_cache_entry_t *exec_sync_cache_lookup(
+static const litenpu_sync_cache_entry_t *exec_sync_cache_lookup(
     litenpu_rt_sync_state_t *sync,
     const litenpu_rt_model_t *model,
     const litenpu_rt_workspace_t *ws,
@@ -1988,18 +2020,30 @@ static litenpu_sync_cache_entry_t *exec_sync_cache_lookup(
     uint32_t step_begin,
     uint32_t step_end,
     uint32_t dir_flags,
-    uint32_t skip_slot_mask)
+    uint32_t skip_slot_mask,
+    const lp_loaded_package_t *loaded,
+    const litenpu_rt_sync_cache_view_t *view,
+    const litenpu_sync_cache_range_t **ranges_out)
 {
-    uint32_t i;
+    const litenpu_sync_cache_entry_t *cache;
+    uint32_t                          bind_version;
+    uint32_t                          i;
 
-    exec_sync_cache_prepare(sync);
+    if (ranges_out != NULL) {
+        *ranges_out = view->ranges;
+    }
+    cache = view->entries;
+    if (cache == NULL) {
+        return NULL;
+    }
+    bind_version = view->bind_version;
     for (i = 0u; i < (uint32_t)LITENPU_SYNC_CACHE_ENTRIES; ++i) {
-        litenpu_sync_cache_entry_t *entry = &sync->cache[i];
+        const litenpu_sync_cache_entry_t *entry = &cache[i];
 
         if (entry->valid == 0u ||
             entry->model != model ||
-            entry->pkg != (const void *)model->loaded.pkg ||
-            entry->bind_version != sync->bind_version ||
+            entry->pkg != (const void *)((loaded != NULL) ? loaded->pkg : NULL) ||
+            entry->bind_version != bind_version ||
             entry->skip_sync_mask != skip_slot_mask ||
             entry->override_sig != override_sig ||
             entry->step_begin != step_begin ||
@@ -2007,9 +2051,9 @@ static litenpu_sync_cache_entry_t *exec_sync_cache_lookup(
             entry->dir_flags != dir_flags) {
             continue;
         }
-        if (!exec_sync_cache_entry_live(model, ws, sync, overrides, ws_ok,
-                                        entry)) {
-            entry->valid = 0u;
+        if (!exec_sync_cache_entry_live(model, ws, view->ranges, overrides,
+                                        ws_ok, entry)) {
+            litenpu_rt_sync_state_cache_entry_invalidate(sync, i);
             return NULL;
         }
         return entry;
@@ -2021,28 +2065,18 @@ static void exec_sync_cache_reserve(
     litenpu_rt_sync_state_t *sync,
     exec_sync_recorder_t    *rec)
 {
-    uint32_t i;
-    uint32_t use = 0u;
-    bool     found = false;
+    uint32_t entry_idx = 0u;
+    uint32_t range_start = 0u;
 
-    exec_sync_cache_prepare(sync);
-    for (i = 0u; i < (uint32_t)LITENPU_SYNC_CACHE_ENTRIES; ++i) {
-        if (sync->cache[i].valid == 0u) {
-            use = i;
-            found = true;
-            break;
-        }
+    if (sync == NULL ||
+        !litenpu_rt_sync_state_cache_reserve(sync, &entry_idx, &range_start)) {
+        litenpu_drv_memzero(rec, sizeof(*rec));
+        return;
     }
-    if (!found) {
-        litenpu_drv_memzero(sync->cache, sizeof(sync->cache));
-        sync->range_used = 0u;
-        use = 0u;
-    }
-    litenpu_drv_memzero(&sync->cache[use], sizeof(sync->cache[use]));
     litenpu_drv_memzero(rec, sizeof(*rec));
     rec->sync        = sync;
-    rec->entry_idx   = use;
-    rec->range_start = sync->range_used;
+    rec->entry_idx   = entry_idx;
+    rec->range_start = range_start;
     rec->active      = true;
 }
 
@@ -2050,7 +2084,7 @@ static void exec_sync_cache_abort(
     exec_sync_recorder_t *rec)
 {
     if (rec != NULL && rec->active && rec->sync != NULL) {
-        rec->sync->range_used = rec->range_start;
+        litenpu_rt_sync_state_set_range_used(rec->sync, rec->range_start);
         rec->active = false;
     }
 }
@@ -2083,41 +2117,51 @@ static bool exec_sync_cache_range_less(
  * pre-coalesce accepted range count in replay metrics.
  */
 static uint32_t exec_sync_cache_coalesce_ranges(
-    litenpu_sync_cache_range_t *ranges,
-    uint32_t                    count)
+    litenpu_rt_sync_state_t *sync,
+    uint32_t                 range_start,
+    uint32_t                 count)
 {
-    uint32_t i;
-    uint32_t out;
+    const litenpu_sync_cache_range_t *ranges;
+    uint32_t                          i;
+    uint32_t                          out;
 
-    if (ranges == NULL || count <= 1u) {
+    if (count <= 1u) {
+        return count;
+    }
+    ranges = litenpu_rt_sync_state_ranges_const(sync);
+    if (ranges == NULL) {
         return count;
     }
     for (i = 1u; i < count; ++i) {
-        litenpu_sync_cache_range_t key = ranges[i];
+        litenpu_sync_cache_range_t key = ranges[range_start + i];
         uint32_t                    j = i;
         while (j > 0u &&
-               exec_sync_cache_range_less(&key, &ranges[j - 1u])) {
-            ranges[j] = ranges[j - 1u];
+               exec_sync_cache_range_less(&key,
+                                          &ranges[range_start + j - 1u])) {
+            litenpu_sync_cache_range_t prev = ranges[range_start + j - 1u];
+            litenpu_rt_sync_state_range_store(sync, range_start + j, &prev);
             --j;
         }
-        ranges[j] = key;
+        litenpu_rt_sync_state_range_store(sync, range_start + j, &key);
     }
     out = 1u;
     for (i = 1u; i < count; ++i) {
-        litenpu_sync_cache_range_t cur = ranges[i];
-        litenpu_sync_cache_range_t *prev = &ranges[out - 1u];
-        if (prev->slot == cur.slot && prev->dir == cur.dir) {
-            uint64_t prev_end = prev->offset_bytes + prev->size_bytes;
+        litenpu_sync_cache_range_t cur = ranges[range_start + i];
+        litenpu_sync_cache_range_t prev = ranges[range_start + out - 1u];
+        if (prev.slot == cur.slot && prev.dir == cur.dir) {
+            uint64_t prev_end = prev.offset_bytes + prev.size_bytes;
             uint64_t cur_end  = cur.offset_bytes + cur.size_bytes;
-            if (prev_end >= prev->offset_bytes &&
+            if (prev_end >= prev.offset_bytes &&
                 cur.offset_bytes <= prev_end) {
                 if (cur_end > prev_end) {
-                    prev->size_bytes = cur_end - prev->offset_bytes;
+                    prev.size_bytes = cur_end - prev.offset_bytes;
+                    litenpu_rt_sync_state_range_store(
+                        sync, range_start + out - 1u, &prev);
                 }
                 continue;
             }
         }
-        ranges[out] = cur;
+        litenpu_rt_sync_state_range_store(sync, range_start + out, &cur);
         out += 1u;
     }
     return out;
@@ -2133,40 +2177,43 @@ static void exec_sync_cache_store(
     uint32_t skip_slot_mask)
 {
     litenpu_rt_sync_state_t    *sync;
-    litenpu_sync_cache_entry_t *entry;
+    litenpu_sync_cache_entry_t  entry;
+    const lp_loaded_package_t  *loaded;
 
     if (rec == NULL || !rec->active || rec->sync == NULL) {
         return;
     }
     sync = rec->sync;
     if (rec->overflow) {
-        sync->range_used = rec->range_start;
+        litenpu_rt_sync_state_set_range_used(sync, rec->range_start);
         rec->active = false;
         return;
     }
-    entry = &sync->cache[rec->entry_idx];
-    litenpu_drv_memzero(entry, sizeof(*entry));
+    litenpu_drv_memzero(&entry, sizeof(entry));
     if (rec->range_added > 0u) {
         rec->range_added = exec_sync_cache_coalesce_ranges(
-            &sync->ranges[rec->range_start], rec->range_added);
+            sync, rec->range_start, rec->range_added);
     }
-    entry->model             = model;
-    entry->pkg               = (const void *)model->loaded.pkg;
-    entry->bind_version      = sync->bind_version;
-    entry->skip_sync_mask    = skip_slot_mask;
-    entry->step_begin        = step_begin;
-    entry->step_end          = step_end;
-    entry->dir_flags         = dir_flags;
-    entry->override_sig      = override_sig;
-    entry->range_off         = rec->range_start;
-    entry->range_count       = rec->range_added;
-    entry->range_count_before = rec->range_count_before;
-    entry->skipped_immutable = rec->skipped_immutable;
-    entry->skipped_onchip    = rec->skipped_onchip;
-    entry->skipped_zero      = rec->skipped_zero;
-    entry->skipped_unused    = rec->skipped_unused;
-    entry->valid             = 1u;
-    sync->range_used         = rec->range_start + rec->range_added;
+    loaded = (model != NULL) ? litenpu_rt_model_get_loaded(model) : NULL;
+    entry.model             = model;
+    entry.pkg               = (const void *)((loaded != NULL) ? loaded->pkg : NULL);
+    entry.bind_version      = litenpu_rt_sync_state_bind_version(sync);
+    entry.skip_sync_mask    = skip_slot_mask;
+    entry.step_begin        = step_begin;
+    entry.step_end          = step_end;
+    entry.dir_flags         = dir_flags;
+    entry.override_sig      = override_sig;
+    entry.range_off         = rec->range_start;
+    entry.range_count       = rec->range_added;
+    entry.range_count_before = rec->range_count_before;
+    entry.skipped_immutable = rec->skipped_immutable;
+    entry.skipped_onchip    = rec->skipped_onchip;
+    entry.skipped_zero      = rec->skipped_zero;
+    entry.skipped_unused    = rec->skipped_unused;
+    entry.valid             = 1u;
+    litenpu_rt_sync_state_cache_entry_store(sync, rec->entry_idx, &entry);
+    litenpu_rt_sync_state_set_range_used(
+        sync, rec->range_start + rec->range_added);
     rec->active = false;
 }
 
@@ -2178,14 +2225,19 @@ static bool exec_sync_pure_hw_precheck(
     uint32_t                      dir,
     bool                          input_pre_synced)
 {
-    uint32_t j;
+    const lp_loaded_package_t *loaded = litenpu_rt_model_get_loaded(model);
+    uint32_t                   slot_count;
+    uint32_t                   j;
 
-    if (model->loaded.plan_cache == NULL ||
-        !model->loaded.plan_cache->plan_info.pure_hw_single_seg ||
-        model->slot_count > (uint32_t)LITENPU_RT_MAX_SLOTS) {
+    if (loaded == NULL || loaded->plan_cache == NULL ||
+        !loaded->plan_cache->plan_info.pure_hw_single_seg) {
         return false;
     }
-    for (j = 0u; j < model->loaded.step_count; ++j) {
+    slot_count = litenpu_rt_model_slot_count(model);
+    if (slot_count > (uint32_t)LITENPU_RT_MAX_SLOTS) {
+        return false;
+    }
+    for (j = 0u; j < loaded->step_count; ++j) {
         const lp_step_t *step;
         lp_step_t        step_scratch;
         uint32_t         a;
@@ -2212,7 +2264,7 @@ static bool exec_sync_pure_hw_precheck(
                 return false;
             }
             slot = (uint32_t)access->buffer_slot;
-            if (slot >= model->slot_count) {
+            if (slot >= slot_count) {
                 return false;
             }
             ms = litenpu_rt_model_get_slot(model, slot);
@@ -2290,6 +2342,7 @@ static int exec_sync_pure_hw_run(
     bool                                collect_metrics,
     exec_sync_recorder_t               *rec)
 {
+    uint32_t slot_count = litenpu_rt_model_slot_count(model);
     uint32_t i;
 
     for (i = step_begin; i < step_end; ++i) {
@@ -2318,7 +2371,7 @@ static int exec_sync_pure_hw_run(
                 return rc;
             }
             slot = (uint32_t)access->buffer_slot;
-            if (slot >= model->slot_count) {
+            if (slot >= slot_count) {
                 return LITENPU_ERR_BOUNDS;
             }
             ms = litenpu_rt_model_get_slot(model, slot);
@@ -2389,21 +2442,29 @@ static int exec_sync_workspace_steps_impl(
     bool                                  input_pre_synced,
     const litenpu_rt_slot_overrides_t    *slot_overrides,
     bool                                  ws_ok,
+    const litenpu_rt_hot_view_t      *view,
+    const litenpu_rt_sync_cache_view_t *cache_view,
     litenpu_range_sync_metrics_t         *metrics_out)
 {
-    litenpu_range_sync_plan_t     plan;
-    litenpu_range_sync_metrics_t  acc;
-    exec_sync_recorder_t          rec;
-    litenpu_sync_cache_entry_t   *cache_entry = NULL;
-    bool                          collect_metrics = (metrics_out != NULL);
-    bool                          cache_eligible;
-    bool                          cache_build = false;
-    bool                          use_fast_pure_hw = false;
-    uint64_t                      override_sig;
-    uint32_t                      skip_slot_mask = 0u;
-    uint32_t                      dir_flags;
-    uint32_t                      i;
-    int                           rc;
+    litenpu_range_sync_plan_t       plan;
+    litenpu_range_sync_metrics_t    acc;
+    exec_sync_recorder_t            rec;
+    litenpu_rt_hot_view_t       local_view = {0};
+    const litenpu_sync_cache_entry_t *cache_entry = NULL;
+    const litenpu_sync_cache_range_t *ranges = NULL;
+    const lp_loaded_package_t      *loaded;
+    litenpu_device_t               *dev;
+    bool                            collect_metrics = (metrics_out != NULL);
+    bool                            cache_eligible;
+    bool                            cache_build = false;
+    bool                            use_fast_pure_hw = false;
+    uint64_t                        override_sig;
+    uint32_t                        skip_slot_mask = 0u;
+    uint32_t                        dir_flags;
+    uint32_t                        model_slot_count;
+    uint32_t                        ws_slot_count;
+    uint32_t                        i;
+    int                             rc;
 
     LITENPU_TEST_EXEC_SYNC_INC(litenpu_test_exec_sync_workspace_steps_calls);
     if (metrics_out != NULL) {
@@ -2412,14 +2473,21 @@ static int exec_sync_workspace_steps_impl(
     if (model == NULL || ws == NULL) {
         return exec_sync_error(metrics_out, LITENPU_ERR_NULL_PTR);
     }
-    if (model->dev == NULL || !model->initialized || !ws->initialized ||
-        ws->model != model) {
+    if (view == NULL) {
+        litenpu_rt_hot_view_get(model, ws, &local_view);
+        view = &local_view;
+    }
+    loaded = view->loaded;
+    dev    = view->device;
+    if (dev == NULL || !view->model_initialized ||
+        loaded == NULL || !view->workspace_initialized ||
+        view->workspace_model != model) {
         return exec_sync_error(metrics_out, LITENPU_ERR_INVALID_ARG);
     }
     if (dir == 0u || (dir & ~EXEC_SYNC_DIR_MASK) != 0u) {
         return exec_sync_error(metrics_out, LITENPU_ERR_INVALID_ARG);
     }
-    if (step_begin > step_end || step_end > model->loaded.step_count) {
+    if (step_begin > step_end || step_end > loaded->step_count) {
         return exec_sync_error(metrics_out, LITENPU_ERR_INVALID_ARG);
     }
 
@@ -2432,29 +2500,43 @@ static int exec_sync_workspace_steps_impl(
     }
     dir_flags = dir |
         (input_pre_synced ? (uint32_t)EXEC_SYNC_CACHE_DIR_PRESYNCED : 0u);
-    override_sig = exec_sync_override_signature(model, slot_overrides);
+    model_slot_count = view->model_slot_count;
+    ws_slot_count    = view->workspace_slot_count;
+    override_sig = exec_sync_override_signature(slot_overrides,
+                                                model_slot_count);
     cache_eligible = ws_ok &&
-        ws->slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS &&
-        model->slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS;
+        ws_slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS &&
+        model_slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS;
 
     if (cache_eligible) {
+        litenpu_rt_sync_cache_view_t local_cache_view;
+
+        if (cache_view == NULL) {
+            litenpu_rt_sync_state_cache_view(sync_state, &local_cache_view);
+            cache_view = &local_cache_view;
+        }
         cache_entry = exec_sync_cache_lookup(sync_state, model, ws,
                                              slot_overrides, ws_ok,
                                              override_sig, step_begin, step_end,
-                                             dir_flags, skip_slot_mask);
+                                             dir_flags, skip_slot_mask,
+                                             loaded, cache_view, &ranges);
         if (cache_entry != NULL) {
             uint32_t ri;
 
             LITENPU_TEST_EXEC_SYNC_INC(litenpu_test_exec_sync_cache_hits);
-            litenpu_range_sync_plan_init_ex(&plan, model->dev, model, ws,
+            litenpu_range_sync_plan_init_ex(&plan, dev, model, ws,
                                             slot_overrides, skip_slot_mask);
             plan.skipped_immutable = cache_entry->skipped_immutable;
             plan.skipped_onchip    = cache_entry->skipped_onchip;
             plan.skipped_zero      = cache_entry->skipped_zero;
             plan.skipped_unused    = cache_entry->skipped_unused;
+            if (ranges == NULL) {
+                return exec_sync_finish(metrics_out, &acc,
+                                        LITENPU_ERR_INVALID_ARG);
+            }
             for (ri = 0u; ri < cache_entry->range_count; ++ri) {
                 const litenpu_sync_cache_range_t *r =
-                    &sync_state->ranges[cache_entry->range_off + ri];
+                    &ranges[cache_entry->range_off + ri];
                 litenpu_bo_t *bo = exec_sync_slot_override_bo(
                     model, ws, r->slot, slot_overrides, ws_ok);
 
@@ -2462,7 +2544,7 @@ static int exec_sync_workspace_steps_impl(
                     return exec_sync_finish(metrics_out, &acc,
                                             LITENPU_ERR_INVALID_ARG);
                 }
-                rc = litenpu_range_sync_plan_add_resolved(
+                rc = litenpu_range_sync_plan_add_resolved_prevalidated(
                     &plan, bo, r->slot, r->offset_bytes, r->size_bytes,
                     r->dir);
                 if (rc == LITENPU_ERR_POOL_EXHAUSTED) {
@@ -2472,7 +2554,7 @@ static int exec_sync_workspace_steps_impl(
                     if (rc != LITENPU_OK) {
                         return exec_sync_finish(metrics_out, &acc, rc);
                     }
-                    rc = litenpu_range_sync_plan_add_resolved(
+                    rc = litenpu_range_sync_plan_add_resolved_prevalidated(
                         &plan, bo, r->slot, r->offset_bytes, r->size_bytes,
                         r->dir);
                 }
@@ -2489,7 +2571,7 @@ static int exec_sync_workspace_steps_impl(
         cache_build = true;
         exec_sync_cache_reserve(sync_state, &rec);
     }
-    litenpu_range_sync_plan_init_ex(&plan, model->dev, model, ws,
+    litenpu_range_sync_plan_init_ex(&plan, dev, model, ws,
                                     slot_overrides, skip_slot_mask);
 
     /* First validation/skip-accounting pass: required for metrics or once when
@@ -2544,7 +2626,7 @@ static int exec_sync_workspace_steps_impl(
                                             LITENPU_ERR_BAD_PLAN);
                 }
                 slot = (uint32_t)access->buffer_slot;
-                if (slot >= model->slot_count) {
+                if (slot >= model_slot_count) {
                     if (cache_build) {
                         exec_sync_cache_abort(&rec);
                     }
@@ -2677,7 +2759,7 @@ static int exec_sync_workspace_steps_impl(
                     return exec_sync_finish(metrics_out, &acc, rc);
                 }
                 slot = (uint32_t)access->buffer_slot;
-                if (slot >= model->slot_count) {
+                if (slot >= model_slot_count) {
                     if (cache_build) {
                         exec_sync_cache_abort(&rec);
                     }
@@ -2899,13 +2981,47 @@ static int exec_sync_workspace_steps_impl(
 static bool exec_sync_sidecar_mismatch(
     const litenpu_rt_model_t     *model,
     const litenpu_rt_workspace_t *ws,
-    const litenpu_rt_sync_state_t *sync_state)
+    const litenpu_rt_sync_state_t *sync_state,
+    const litenpu_rt_hot_view_t  *view)
 {
-    if (model == NULL || ws == NULL || model->dev == NULL ||
-        !model->initialized || !ws->initialized || ws->model != model) {
+    if (model == NULL || ws == NULL || view->device == NULL ||
+        !view->model_initialized || !view->workspace_initialized ||
+        view->workspace_model != model) {
         return false;
     }
-    return (sync_state == NULL || ws->sync_state != sync_state);
+    return (sync_state == NULL ||
+            view->sync != (const litenpu_rt_sync_state_t *)sync_state);
+}
+
+static int exec_sync_steps_entry(
+    const litenpu_rt_model_t             *model,
+    const litenpu_rt_workspace_t         *ws,
+    litenpu_rt_sync_state_t              *sync_state,
+    uint32_t                              step_begin,
+    uint32_t                              step_end,
+    uint32_t                              dir,
+    const litenpu_rt_slot_overrides_t    *slot_overrides,
+    litenpu_range_sync_metrics_t         *metrics_out,
+    const litenpu_rt_hot_view_t          *view)
+{
+    litenpu_rt_hot_view_t local_view;
+    bool ws_ok;
+
+    if (view == NULL) {
+        litenpu_rt_hot_view_get(model, ws, &local_view);
+        view = &local_view;
+    }
+    ws_ok = (model != NULL && ws != NULL &&
+             view->model_initialized && view->workspace_initialized &&
+             view->workspace_model == model)
+        ? litenpu_rt_workspace_sync_begin(ws)
+        : false;
+    if (exec_sync_sidecar_mismatch(model, ws, sync_state, view)) {
+        return exec_sync_error(metrics_out, LITENPU_ERR_INVALID_ARG);
+    }
+    return exec_sync_workspace_steps_impl(model, ws, sync_state, step_begin,
+                                          step_end, dir, false, slot_overrides,
+                                          ws_ok, view, NULL, metrics_out);
 }
 
 int litenpu_exec_sync_workspace_steps_ex(
@@ -2918,16 +3034,8 @@ int litenpu_exec_sync_workspace_steps_ex(
     const litenpu_rt_slot_overrides_t    *slot_overrides,
     litenpu_range_sync_metrics_t         *metrics_out)
 {
-    bool ws_ok = (model != NULL && ws != NULL && model->initialized &&
-                  ws->initialized && ws->model == model)
-        ? litenpu_rt_workspace_sync_begin(ws)
-        : false;
-    if (exec_sync_sidecar_mismatch(model, ws, sync_state)) {
-        return exec_sync_error(metrics_out, LITENPU_ERR_INVALID_ARG);
-    }
-    return exec_sync_workspace_steps_impl(model, ws, sync_state, step_begin,
-                                          step_end, dir, false, slot_overrides,
-                                          ws_ok, metrics_out);
+    return exec_sync_steps_entry(model, ws, sync_state, step_begin, step_end,
+                                 dir, slot_overrides, metrics_out, NULL);
 }
 
 int litenpu_exec_sync_workspace_steps(
@@ -2939,16 +3047,8 @@ int litenpu_exec_sync_workspace_steps(
     uint32_t                      dir,
     litenpu_range_sync_metrics_t *metrics_out)
 {
-    bool ws_ok = (model != NULL && ws != NULL && model->initialized &&
-                  ws->initialized && ws->model == model)
-        ? litenpu_rt_workspace_sync_begin(ws)
-        : false;
-    if (exec_sync_sidecar_mismatch(model, ws, sync_state)) {
-        return exec_sync_error(metrics_out, LITENPU_ERR_INVALID_ARG);
-    }
-    return exec_sync_workspace_steps_impl(model, ws, sync_state, step_begin,
-                                          step_end, dir, false, NULL, ws_ok,
-                                          metrics_out);
+    return exec_sync_steps_entry(model, ws, sync_state, step_begin, step_end,
+                                 dir, NULL, metrics_out, NULL);
 }
 
 int litenpu_exec_sync_workspace_ex(
@@ -2958,29 +3058,21 @@ int litenpu_exec_sync_workspace_ex(
     uint32_t                              dir,
     const litenpu_rt_slot_overrides_t    *slot_overrides)
 {
+    litenpu_rt_hot_view_t view;
     uint32_t step_end = 0u;
 
-    if (model != NULL && model->initialized) {
-        step_end = model->loaded.step_count;
+    litenpu_rt_hot_view_get(model, ws, &view);
+    if (view.model_initialized && view.loaded != NULL) {
+        step_end = view.loaded->step_count;
     }
-    return litenpu_exec_sync_workspace_steps_ex(model, ws, sync_state, 0u,
-                                                step_end, dir, slot_overrides,
-                                                NULL);
-}
-
-int litenpu_exec_sync_workspace(
-    const litenpu_rt_model_t     *model,
-    const litenpu_rt_workspace_t *ws,
-    litenpu_rt_sync_state_t      *sync_state,
-    uint32_t                      dir)
-{
-    return litenpu_exec_sync_workspace_ex(model, ws, sync_state, dir, NULL);
+    return exec_sync_steps_entry(model, ws, sync_state, 0u, step_end, dir,
+                                 slot_overrides, NULL, &view);
 }
 
 /* Segment Graph Build & Cache Helpers ---------------------------------------------------------- */
 
 static void exec_build_segment_graph(
-    const litenpu_rt_model_t      *model,
+    const lp_loaded_package_t     *loaded,
     const uint8_t                 *relocated_templates,
     uint32_t                       seg_off,
     uint32_t                       seg_len,
@@ -2997,14 +3089,15 @@ static void exec_build_segment_graph(
     graph_out->relocs              = NULL;
     graph_out->num_relocs          = 0u;
     graph_out->max_relocs          = 0u;
-    graph_out->required_features   = model->loaded.header.required_features;
+    graph_out->required_features   =
+        loaded->header.required_features;
     graph_out->used_space_mask     = (uint32_t)bindings->valid_mask;
     graph_out->finalized           = true;
     graph_out->kernel_graph_handle = kernel_graph_handle_in;
 }
 
 static void exec_kernel_graph_key_build(
-    const litenpu_rt_model_t *model,
+    const lp_loaded_package_t *loaded,
     const uint8_t            *relocated_templates,
     uint32_t                  seg_off,
     uint32_t                  seg_len,
@@ -3015,7 +3108,8 @@ static void exec_kernel_graph_key_build(
     key_out->template_offset   = seg_off;
     key_out->template_size     = seg_len;
     key_out->num_descs         = seg_len / (uint32_t)LP_HW_TILE_DESC_BYTES;
-    key_out->required_features = model->loaded.header.required_features;
+    key_out->required_features =
+        loaded->header.required_features;
     key_out->used_space_mask   = (uint32_t)bindings->valid_mask;
     key_out->desc_crc32        = litenpu_runner_crc32(relocated_templates + seg_off,
                                                        (size_t)seg_len);
@@ -3039,7 +3133,7 @@ static bool exec_kernel_graph_key_match(
  * Returns true when `key_out` was populated from `cache_entry` without CRC.
  */
 static bool exec_kernel_graph_key_cached(
-    const litenpu_rt_model_t            *model,
+    const lp_loaded_package_t           *loaded,
     uint32_t                             seg_off,
     uint32_t                             seg_len,
     const litenpu_binding_table_t       *bindings,
@@ -3059,7 +3153,7 @@ static bool exec_kernel_graph_key_cached(
         cache_entry->key.num_descs !=
             (seg_len / (uint32_t)LP_HW_TILE_DESC_BYTES) ||
         cache_entry->key.required_features !=
-            model->loaded.header.required_features ||
+            loaded->header.required_features ||
         cache_entry->key.used_space_mask != (uint32_t)bindings->valid_mask) {
         return false;
     }
@@ -3078,6 +3172,7 @@ int litenpu_exec_build_hw_graph_cached(
     litenpu_cmd_graph_t           *graph_out)
 {
     litenpu_exec_plan_info_t info;
+    const lp_loaded_package_t *loaded;
     uint32_t                 tbytes;
     uint64_t                 seg_end;
     int                      rc;
@@ -3086,12 +3181,16 @@ int litenpu_exec_build_hw_graph_cached(
         return LITENPU_ERR_NULL_PTR;
     }
     litenpu_drv_memzero(graph_out, sizeof(*graph_out));
-    tbytes = model->loaded.templates_bytes;
+    loaded = litenpu_rt_model_get_loaded(model);
+    if (loaded == NULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    tbytes = loaded->templates_bytes;
     if (templates_len != tbytes || (tbytes > 0u && relocated_templates == NULL)) {
         return LITENPU_ERR_BAD_PLAN;
     }
-    if (model->loaded.plan_cache != NULL) {
-        info = model->loaded.plan_cache->plan_info;
+    if (loaded->plan_cache != NULL) {
+        info = loaded->plan_cache->plan_info;
     } else {
         rc = litenpu_exec_inspect_plan(model, &info);
         if (rc != LITENPU_OK) {
@@ -3108,28 +3207,16 @@ int litenpu_exec_build_hw_graph_cached(
         (info.first_segment_bytes % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u) {
         return LITENPU_ERR_BAD_PLAN;
     }
-    exec_build_segment_graph(model, relocated_templates,
+    exec_build_segment_graph(loaded, relocated_templates,
                              info.first_segment_offset_bytes,
                              info.first_segment_bytes,
                              bindings, kernel_graph_handle_in, graph_out);
     return LITENPU_OK;
 }
 
-int litenpu_exec_build_hw_graph(
-    const litenpu_rt_model_t      *model,
-    const uint8_t                 *relocated_templates,
-    uint32_t                       templates_len,
-    const litenpu_binding_table_t *bindings,
-    litenpu_cmd_graph_t           *graph_out)
-{
-    return litenpu_exec_build_hw_graph_cached(model, relocated_templates,
-                                              templates_len, bindings, 0u,
-                                              graph_out);
-}
-
 /* Serial Execution ----------------------------------------------------------------------------- */
 
-int litenpu_exec_run_sync_cached_ex(
+int litenpu_exec_run_sync_cached_view(
     litenpu_rt_model_t                    *model,
     litenpu_rt_workspace_t                *ws,
     litenpu_rt_sync_state_t               *sync_state,
@@ -3143,9 +3230,11 @@ int litenpu_exec_run_sync_cached_ex(
     litenpu_kernel_graph_entry_t          *kg_cache,
     uint32_t                               kg_cache_cap,
     const litenpu_template_key_cache_t    *template_cache,
+    const litenpu_rt_hot_view_t           *view_hint,
     litenpu_run_stats_t                   *stats_out)
 {
     litenpu_device_t         *dev;
+    const lp_loaded_package_t *loaded;
     litenpu_exec_plan_info_t  info;
     uint32_t                  tbytes;
     uint32_t                  eff_timeout_ms;
@@ -3157,8 +3246,13 @@ int litenpu_exec_run_sync_cached_ex(
     bool                      force_cpu;
     bool                      input_pre_synced;
     bool                      ws_ok;
+    uint32_t                  nslots;
     uint32_t                  i;
     uint32_t                  seg_cache_idx = 0u;
+    litenpu_rt_hot_view_t local_view;
+    const litenpu_rt_hot_view_t *view_ptr;
+    litenpu_rt_sync_cache_view_t cache_view;
+    bool                      cache_view_ready;
     int                       rc;
 
     if (stats_out != NULL) {
@@ -3175,17 +3269,26 @@ int litenpu_exec_run_sync_cached_ex(
     input_pre_synced =
         !force_cpu &&
         ((flags & (uint32_t)LITENPU_EXEC_FLAG_INPUT_PRE_SYNCED) != 0u);
-    if (model->dev == NULL || !model->initialized || !ws->initialized ||
-        ws->model != model) {
+    if (view_hint != NULL) {
+        view_ptr = view_hint;
+    } else {
+        litenpu_rt_hot_view_get(model, ws, &local_view);
+        view_ptr = &local_view;
+    }
+    loaded = view_ptr->loaded;
+    dev    = view_ptr->device;
+    if (dev == NULL || !view_ptr->model_initialized ||
+        loaded == NULL || !view_ptr->workspace_initialized ||
+        view_ptr->workspace_model != model) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (ws->sync_state != sync_state) {
+    if (view_ptr->sync != (const litenpu_rt_sync_state_t *)sync_state) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    dev    = model->dev;
-    tbytes = model->loaded.templates_bytes;
-    if (model->loaded.plan_cache != NULL) {
-        info = model->loaded.plan_cache->plan_info;
+    nslots = view_ptr->model_slot_count;
+    tbytes = loaded->templates_bytes;
+    if (loaded->plan_cache != NULL) {
+        info = loaded->plan_cache->plan_info;
     } else {
         rc = litenpu_exec_inspect_plan(model, &info);
         if (rc != LITENPU_OK) {
@@ -3210,7 +3313,13 @@ int litenpu_exec_run_sync_cached_ex(
             return LITENPU_ERR_BAD_PLAN;
         }
     }
-    ws_ok = litenpu_rt_workspace_sync_begin(ws);
+    cache_view_ready =
+        view_ptr->workspace_slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS &&
+        view_ptr->model_slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS;
+    ws_ok = litenpu_rt_workspace_sync_begin_cache_view(
+        ws, cache_view_ready ? sync_state : NULL,
+        cache_view_ready ? &cache_view : NULL);
+    cache_view_ready = ws_ok && cache_view_ready;
     eff_timeout_ms = (timeout_ms != 0u)
         ? timeout_ms
         : ((dev->default_timeout_ms != 0u)
@@ -3221,11 +3330,11 @@ int litenpu_exec_run_sync_cached_ex(
         : 0ULL;
 
     i = 0u;
-    while (i < model->loaded.step_count) {
+    while (i < loaded->step_count) {
         const lp_step_t *step;
         lp_step_t        step_scratch;
 
-        rc = exec_model_step_ref(model, i, &step, &step_scratch);
+        rc = exec_model_step_ref_loaded(model, loaded, i, &step, &step_scratch);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -3253,7 +3362,7 @@ int litenpu_exec_run_sync_cached_ex(
                     return LITENPU_ERR_BAD_PLAN;
                 }
                 seg_len = info.first_segment_bytes;
-                j = model->loaded.step_count;
+                j = loaded->step_count;
                 first_needs_prepass = false;
             } else {
                 rc = exec_model_op_record_ref(model, i, &first_rec,
@@ -3266,7 +3375,7 @@ int litenpu_exec_run_sync_cached_ex(
                 if (rc != LITENPU_OK) {
                     return rc;
                 }
-                while (j < model->loaded.step_count) {
+                while (j < loaded->step_count) {
                     const lp_step_t *next;
                     lp_step_t        next_scratch;
                     const lp_op_record_t *next_rec;
@@ -3315,16 +3424,19 @@ int litenpu_exec_run_sync_cached_ex(
             rc = exec_sync_workspace_steps_impl(model, ws, sync_state, i, j,
                                                 LITENPU_SYNC_TO_DEV,
                                                 input_pre_synced,
-                                                slot_overrides, ws_ok, NULL);
+                                                slot_overrides, ws_ok, view_ptr,
+                                                cache_view_ready
+                                                    ? &cache_view : NULL,
+                                                NULL);
             if (rc != LITENPU_OK) {
                 return rc;
             }
             if (kg_cache != NULL && seg_cache_idx < kg_cache_cap) {
                 cache_entry = &kg_cache[seg_cache_idx];
-                if (!exec_kernel_graph_key_cached(model, seg_off, seg_len,
+                if (!exec_kernel_graph_key_cached(loaded, seg_off, seg_len,
                                                   bindings, cache_entry,
                                                   template_cache, &cache_key)) {
-                    exec_kernel_graph_key_build(model, relocated_templates,
+                    exec_kernel_graph_key_build(loaded, relocated_templates,
                                                 seg_off, seg_len, bindings,
                                                 &cache_key);
                 }
@@ -3351,11 +3463,11 @@ int litenpu_exec_run_sync_cached_ex(
                 }
             }
             seg_cache_idx += 1u;
-            exec_build_segment_graph(model, relocated_templates, seg_off,
+            exec_build_segment_graph(loaded, relocated_templates, seg_off,
                                      seg_len, bindings, handle_in, &graph);
             litenpu_submit_opts_init_default(&opts);
             opts.preferred_core = (preferred_core == LITENPU_CORE_ANY)
-                ? ws->core_id
+                ? view_ptr->workspace_core_id
                 : preferred_core;
             opts.flags          = (uint32_t)LITENPU_SUBMIT_FLAG_KEEP_BASES;
             litenpu_drv_memzero(&fence, sizeof(fence));
@@ -3385,6 +3497,9 @@ int litenpu_exec_run_sync_cached_ex(
             rc = exec_sync_workspace_steps_impl(model, ws, sync_state, i, j,
                                                 LITENPU_SYNC_FROM_DEV,
                                                 false, slot_overrides, ws_ok,
+                                                view_ptr,
+                                                cache_view_ready
+                                                    ? &cache_view : NULL,
                                                 NULL);
             if (rc != LITENPU_OK) {
                 return rc;
@@ -3406,7 +3521,6 @@ int litenpu_exec_run_sync_cached_ex(
             const uint8_t             *slot_ptrs[EXEC_MAX_CPU_SLOTS];
             litenpu_cpu_step_ctx_t     ctx;
             uint32_t                   k;
-            uint32_t                   nslots = model->slot_count;
 
             rc = exec_model_op_record_ref(model, i, &oprec, &oprec_scratch);
             if (rc != LITENPU_OK) {
@@ -3435,8 +3549,8 @@ int litenpu_exec_run_sync_cached_ex(
             }
             ctx.slot_ptrs  = slot_ptrs;
             ctx.slot_count = nslots;
-            ctx.caps       = &ws->caps;
-            ctx.loaded     = &model->loaded;
+            ctx.caps       = litenpu_rt_workspace_get_caps(ws);
+            ctx.loaded     = loaded;
             ctx.step       = step;
             rc = litenpu_cpu_step_exec(oprec, &ctx);
             if (rc != LITENPU_OK) {
@@ -3468,6 +3582,31 @@ int litenpu_exec_run_sync_cached_ex(
         }
     }
     return LITENPU_OK;
+}
+
+int litenpu_exec_run_sync_cached_ex(
+    litenpu_rt_model_t                    *model,
+    litenpu_rt_workspace_t                *ws,
+    litenpu_rt_sync_state_t               *sync_state,
+    const uint8_t                         *relocated_templates,
+    uint32_t                               templates_len,
+    const litenpu_binding_table_t         *bindings,
+    uint32_t                               preferred_core,
+    uint32_t                               flags,
+    uint32_t                               timeout_ms,
+    const litenpu_rt_slot_overrides_t     *slot_overrides,
+    litenpu_kernel_graph_entry_t          *kg_cache,
+    uint32_t                               kg_cache_cap,
+    const litenpu_template_key_cache_t    *template_cache,
+    litenpu_run_stats_t                   *stats_out)
+{
+    return litenpu_exec_run_sync_cached_view(model, ws, sync_state,
+                                             relocated_templates,
+                                             templates_len, bindings,
+                                             preferred_core, flags, timeout_ms,
+                                             slot_overrides, kg_cache,
+                                             kg_cache_cap, template_cache, NULL,
+                                             stats_out);
 }
 
 int litenpu_exec_run_sync_cached(

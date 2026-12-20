@@ -155,7 +155,44 @@ python3 tools/gen_contracts.py --check
 python3 tools/check_layers.py
 python3 tools/ownership_metrics.py --stage P5.S4 --out build/refactor/swstack2/P5/S4/static/ownership_metrics.json
 python3 tools/ownership_metrics.py --stage P5 --out build/refactor/swstack2/P5/static/ownership_metrics.json
+# P6.S1 runner-split, P6.S2 runtime/runner field thresholds + runtime accessor contract,
+# P6.S3 runtime probe migration/probe-guard metric, and P6.S4 final representative call-chain audit
+python3 tools/ownership_metrics.py --stage P6.S1 --out build/refactor/swstack2/P6/S1/static/ownership_metrics.json
+python3 tools/ownership_metrics.py --stage P6.S2 --out build/refactor/swstack2/P6/S2/static/ownership_metrics.json
+python3 tools/ownership_metrics.py --stage P6.S3 --out build/refactor/swstack2/P6/S3/static/ownership_metrics.json
+python3 tools/ownership_metrics.py --stage P6.S4 --out build/refactor/swstack2/P6/S4/static/ownership_metrics.json
+python3 tools/ownership_metrics.py --stage P6 --out build/refactor/swstack2/P6/static/ownership_metrics.json
 ```
+
+`--stage P6.S2` keeps the P5/P6.S1 active metric keys/thresholds and activates the
+runtime/runner/executor/liveness/layout/plan_cache/bo/backend/cmd_builder/cpu_fallback/diag_* owner-group private-field guards (scheduler-owned `litenpu_sched_job_slot_t` fields remain pending until P7.S2)
+(`cross_layer_private_field_accesses=0`, `ownership_include_direction=0`) plus the informational
+`metrics.runtime_caller_allocated_contract_failures` check: the complete caller-allocated
+`litenpu_rt_sync_state_t`/`litenpu_rt_model_t`/`litenpu_rt_workspace_t` definitions remain in
+the shared internal `litenpu_runtime.h`, non-owners must use the 88 narrow accessor/mutator
+APIs implemented by the `runtime` owner (`litenpu_runtime.c`/`litenpu_runtime_diag.c`), and
+runner scratch layout/kernel batch state/static-profile capacity have explicit single definitions
+(`litenpu_runner_scratch_layout_calc()` + compile-time worst-case assertions, dedicated
+`batch_state`, no silent capacity reduction). `--stage P6.S3` adds the active
+`runtime_probe_direct_field_accesses=0` threshold after completing the runtime/workspace/
+model/sync test-probe migration: embedded C harness strings in `test/test_*.py` and
+`test/profiling/**/*.py` are scanned by `runtime_probe_direct_field_access` (only the guard's
+synthetic-fixture suite `test/test_ownership_rules.py` is exempt) while full-type stack/static
+allocation, accessor calls, and `litenpu_rt_workspace_cfg_t::sync_state` assignment remain
+allowed; runtime/workspace `pending_legacy=[]`, `cross_layer_private_field_accesses=0`, and
+`ownership_include_direction=0`. P6.S2 active keys/thresholds stay unchanged. `--stage P6.S4`/`--stage P6`
+enforce the same 9-key P6 active set and final representative call-chain audit:
+`call_chain_max_hops<=3` (recorded baseline 3), `direct_bypass_calls=0`, all 12 representative
+`call_chains[].complete=true` (public Context/Session -> Tier1 execution core -> Tier2
+runner/executor/scheduler/runtime helpers -> Tier3 `backend_ops`/backend leaf), and representative
+`unresolved_calls=[]`; selected-chain unresolved non-ops/external symbols record `unresolved_calls`
+and fail `call_chain_incomplete:<entry>`, while non-representative auxiliary unknown symbols remain
+informational only. `tools/check_layers.py` resolves header-defined helpers, calls in
+conditions/parentheses, and skips indirect function-pointer calls; `ownership_forwarding_only_wrapper_findings()`
+with `OWNERSHIP_MANIFEST["call_chain_forwarding_wrapper_allowlist"]` rejects new forwarding-only
+wrappers on representative chains, and kernel graph handles are owned solely by the runner
+(`litenpu_runner_kernel_graph_bind_request`/`commit_prepared`/`invalidate_active`; core/entry never
+directly dereference `prepared_graph`/`kernel_graph_handle`).
 
 The Phase 5 tests cover declared-order serial executor/CommandRing 0-ULP execution, `engine_id` classification-only and static `waits_on`/conflict-closure validation, context concurrency/lifecycle/bound `IO`, exact `DMA_COHERENT_IO` external output-BO publish-sync skipping with internal workspace sync preserved, runtime scheduler queues/priority/aging/cancel/reset/watchdog/fence-outcome retention/cap edges, model residency/shared model-owned BO admission/public load diagnostics, cumulative per-core ONCHIP reservation/affinity/binding/reclaim with BO metadata generation/binding `onchip_generation` reset isolation (ONCHIP allocations emitted only when slot 4 can be exclusively ONCHIP, otherwise deterministic all-DDR fallback with `total_onchip_bytes=0` preserving pure all-ONCHIP plans; `layout_normalize` rejects mixed/multiple ONCHIP slots; runtime B-06 single-slot-space invariant; demo `mlp_gemm_chain` space-7 ONCHIP BO binding/error checks), context workspace isolation, BO pin/free `BUSY` lifecycle and destroy-with-inflight safety, explicit pool configuration, kernel shared-subset/UAPI consistency, runner frozen-descriptor row resolution, order/liveness-aware boundary sync, compiler mixed ONCHIP/DDR slot4 deterministic all-DDR fallback/pure all-ONCHIP preservation (`test_mixed_onchip_slot_fallback.py`), and approved layout ownership/residual static guards. Phase 5 was independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`; `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`) and is committed at `0e4b5da`. Phase 6 tests exercise the thin adapters/partitioner rules/three-way consistency/generated descriptor contract/lint rules/quant parity/CPU-fallback packed weights/HW im2col prepass/grouped scratch/alloc reuse/direct-IO zero-copy; they were independently verified PASS at Phase 6 exit (`V-STATIC-P6` `build/refactor/verify/P6/static/report.md`; `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`). Phase 7 tests exercise generator structural invariants/dynamic features/align metadata-only, loader Option A/full-config context, emitter self-check, read-only boot-ROM parity, kernel table-driven parity/UAPI v3 graph v2 reloc/address-free binding, SPREAD removal/GROUP_WAIT mapping, graph cache, MF-22/23/24/25 and §5.7 host/mock metrics; independently verified PASS by `V-STATIC-P7` (`build/refactor/verify/P7/static/report.md`) and `V-SIM-P7` (`build/refactor/verify/P7/sim/report.md`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites; no Phase 7 commit hash claimed; host-only, no board/hardware test performed, ORCH post-P7 hardware test pending/separate; evidence registry `build/refactor/P7/EVIDENCE_REGISTRY.md`). No board tests are performed before Phase 8 `V-HW-FINAL`.
 

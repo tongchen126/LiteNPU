@@ -110,7 +110,7 @@ int ltr_resolve_row_layout(
         out->resolved = true;
         return LITENPU_OK;
     }
-    loaded = &rt->loaded;
+    loaded = litenpu_rt_model_get_loaded(rt);
     if (loaded->tensors_raw == NULL || loaded->tensor_count == 0u) {
         return LITENPU_ERR_BAD_PLAN;
     }

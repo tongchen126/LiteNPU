@@ -594,8 +594,8 @@ static int probe_load_sync(
     wcfg.static_scratch_bytes = sizeof(g_scratch);
     wcfg.sync_state = ws_sync;
     rc = litenpu_rt_workspace_init(ws, dev, rt, &wcfg);
-    if (rc != LITENPU_OK || ws->sync_state != ws_sync ||
-        litenpu_rt_workspace_sync_state(ws) != ws_sync) {
+    if (rc != LITENPU_OK || litenpu_rt_workspace_sync_state(ws) != ws_sync ||
+        litenpu_rt_workspace_sync_state_const(ws) != ws_sync) {
         litenpu_rt_workspace_fini(ws);
         litenpu_rt_model_fini(rt);
         litenpu_close(dev);
@@ -621,7 +621,7 @@ static void probe_unload_sync(
 
 static int probe_sync_steps(
     const litenpu_rt_model_t *rt,
-    const litenpu_rt_workspace_t *ws,
+    litenpu_rt_workspace_t *ws,
     uint32_t begin,
     uint32_t end,
     uint32_t dir,
@@ -629,7 +629,7 @@ static int probe_sync_steps(
 {
     int rc;
     litenpu_drv_memzero(metrics, sizeof(*metrics));
-    rc = litenpu_exec_sync_workspace_steps(rt, ws, ws->sync_state, begin, end, dir, metrics);
+    rc = litenpu_exec_sync_workspace_steps(rt, ws, litenpu_rt_workspace_sync_state(ws), begin, end, dir, metrics);
     return rc;
 }
 

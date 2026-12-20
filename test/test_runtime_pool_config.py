@@ -13,7 +13,9 @@ Verifies the runtime metadata pool contract introduced for B-03:
   (`litenpu_bo.c`, `litenpu_context.c`, `litenpu_exec_core.c`,
   `litenpu_exec_io.c`, `litenpu_exec_shape_cache.c`, `litenpu_exec_async.c`,
   `litenpu_exec_error.c`, `litenpu_model.c`, `litenpu_runner.c`,
-  `litenpu_session.c`) contain no hidden
+  `litenpu_runner_io.c`, `litenpu_runner_templates.c`,
+  `litenpu_runner_kg.c`, `litenpu_runner_async.c`,
+  `litenpu_runner_rows.c`, `litenpu_session.c`) contain no hidden
   `g_static_*`/pool-spin/`g_backend_registry`/`inited` mutable globals and
   expose zero mutable global symbols in freestanding objects; default backing
   storage is owned only by `litenpu_pool.c`;
@@ -26,7 +28,11 @@ Verifies the runtime metadata pool contract introduced for B-03:
 * the `LITENPU_PROFILE_BAREMETAL=1` default profile keeps the device + BO +
   job-slot static budget within 16 KiB and preserves documented capacities;
 * workspace lifecycle recovery/grow/reinit under the explicit custom pool preserves
-  BO/device accounting and claims no additional pool slots.
+  BO/device accounting and claims no additional pool slots;
+* P6.S2 runner scratch layout helper records explicit region offsets/capacities,
+  absolute alignment, worst-case static-profile budget (32/32/16/4 <= 20,480 B), keeps
+  the full 4-slot async capacity on valid static models, and rejects undersized static
+  arenas explicitly instead of silently shrinking capacity.
 """
 
 from __future__ import annotations
@@ -66,6 +72,11 @@ _BUSINESS_TU_STEMS = (
     "litenpu_exec_error",
     "litenpu_model",
     "litenpu_runner",
+    "litenpu_runner_io",
+    "litenpu_runner_templates",
+    "litenpu_runner_kg",
+    "litenpu_runner_async",
+    "litenpu_runner_rows",
     "litenpu_session",
 )
 _POOL_OWNER_TU_STEMS = (
@@ -362,6 +373,23 @@ static int test_scratch_layout_helper(void)
     CHECK(a.in_stride >= sizeof(litenpu_runner_in_t) &&
           a.out_stride >= sizeof(litenpu_runner_out_t),
           "descriptor strides");
+    CHECK(a.in_stride % 16u == 0u && a.out_stride % 16u == 0u,
+          "descriptor strides are 16B-aligned");
+    CHECK(a.header_bytes % 64u == 0u && a.slot_stride % 64u == 0u,
+          "header/slot stride are 64B-aligned");
+    CHECK(a.total_bytes == a.async_off + a.async_bytes,
+          "total bytes = async offset + async bytes");
+    CHECK(a.slots_off == a.async_off + a.header_bytes,
+          "slots follow async header without implicit padding");
+    CHECK(a.async_bytes ==
+              (a.slots_off - a.async_off) + a.slots_bytes +
+              (a.slice_off - (a.slots_off + a.slots_bytes)) +
+              a.slice_bytes +
+              (a.desc_off - (a.slice_off + a.slice_bytes)) +
+              a.desc_bytes,
+          "explicit region offset/capacity sum");
+    CHECK(a.required_bytes == a.cache_bytes + a.async_bytes + (size_t)192u,
+          "baseline required bytes single formula");
     /* Region offsets are non-overlapping and monotonically ordered. */
     CHECK(a.cache_off + a.cache_bytes <= a.async_off &&
           a.async_off + a.header_bytes <= a.slots_off &&
@@ -460,6 +488,19 @@ static int test_scratch_layout_helper(void)
     CHECK(rc == LITENPU_OK, "layout worst-case calc");
     CHECK(b.required_bytes <= (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES,
           "layout worst-case within static scratch budget");
+    CHECK(b.slot_cap == 4u && b.total_bytes <= (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES,
+          "worst-case static profile keeps all 4 async slots");
+    rc = litenpu_runner_scratch_layout_calc(storage, sizeof(storage),
+                                            32u, 32u, 16u, 4u, &b);
+    CHECK(rc == LITENPU_OK &&
+          b.total_bytes <= sizeof(storage) &&
+          b.required_bytes <= (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES &&
+          b.total_bytes == b.async_off + b.async_bytes,
+          "worst-case layout fits fixed 20KiB static scratch explicitly");
+    rc = litenpu_runner_scratch_layout_calc(storage, b.total_bytes - 1u,
+                                            32u, 32u, 16u, 4u, &b);
+    CHECK(rc == LITENPU_ERR_BOUNDS,
+          "worst-case layout rejects undersized static scratch");
 
     rc = litenpu_runner_scratch_layout_calc(NULL, 1024u, 1u, 1u, 6u, 5u, &b);
     CHECK(rc == LITENPU_ERR_INVALID_ARG, "layout rejects excess async cap");
@@ -735,12 +776,12 @@ static int test_runtime_custom_pool(const char *pkg_path)
     {
         litenpu_rt_model_t *rt = litenpu_model_get_rt_model(model);
         CHECK(rt != NULL, "runtime model pointer");
-        CHECK(rt->shared_templates == NULL &&
-              rt->shared_templates_state == LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED,
+        CHECK(litenpu_rt_model_get_shared_templates(rt) == NULL &&
+              litenpu_rt_model_get_shared_templates_state(rt) == LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED,
               "missing template pool recorded as attach failure");
         CHECK(litenpu_rt_model_attach_shared_templates(rt) == LITENPU_ERR_POOL_EXHAUSTED,
               "shared template attach reports pool exhaustion");
-        CHECK(rt->shared_templates_state == LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED,
+        CHECK(litenpu_rt_model_get_shared_templates_state(rt) == LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED,
               "attach failure state stable");
         CHECK(litenpu_rt_model_get_loaded(rt)->plan_cache == NULL,
               "absent plan-cache pool region falls back to wire decode");
@@ -794,8 +835,8 @@ static int test_runtime_custom_pool(const char *pkg_path)
         uint32_t model_bos;
         int r;
 
-        CHECK(rt != NULL && rt->initialized, "recovery rt model");
-        CHECK(rt->loaded.templates_bytes <= sizeof(ws_scratch),
+        CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt), "recovery rt model");
+        CHECK(litenpu_rt_model_get_loaded(rt)->templates_bytes <= sizeof(ws_scratch),
               "recovery scratch sufficient");
         litenpu_get_device_info(dev, &dinfo_before);
         model_bos = probe_pool_active_bos(dev);
@@ -806,8 +847,8 @@ static int test_runtime_custom_pool(const char *pkg_path)
         wcfg.static_scratch_bytes = sizeof(ws_scratch);
         wcfg.sync_state = &ws_sync;
         r = litenpu_rt_workspace_init(&ws, dev, rt, &wcfg);
-        CHECK(r == LITENPU_OK && ws.initialized &&
-              ws.sync_state == &ws_sync &&
+        CHECK(r == LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws) &&
+              litenpu_rt_workspace_sync_state(&ws) == &ws_sync &&
               litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY,
               "recovery pool workspace init/sidecar link");
         active0 = probe_pool_active_bos(dev);
@@ -821,7 +862,7 @@ static int test_runtime_custom_pool(const char *pkg_path)
               "recovery free workspace slot BO");
         CHECK(litenpu_rt_workspace_sync_begin(&ws) &&
               litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY &&
-              ws.diag.code == LITENPU_OK,
+              litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_OK,
               "recovery sync_begin recovers under custom pool");
         slot0 = litenpu_rt_slot_bo(rt, &ws, 0u);
         CHECK(slot0 != NULL && slot0->in_use != 0u &&
@@ -839,19 +880,44 @@ static int test_runtime_custom_pool(const char *pkg_path)
               probe_pool_active_bos(dev) == active_after_init,
               "recovery grow after invalidation restores accounting");
         r = litenpu_rt_workspace_reinit(&ws, dev, rt, &wcfg);
-        CHECK(r == LITENPU_OK && ws.initialized &&
-              ws.sync_state == &ws_sync && !ws.sync_state->bind_valid &&
-              ws.sync_state->mutation_generation == 1u &&
+        CHECK(r == LITENPU_OK && litenpu_rt_workspace_is_initialized(&ws) &&
+              litenpu_rt_workspace_sync_state(&ws) == &ws_sync && !litenpu_rt_sync_state_bind_valid(litenpu_rt_workspace_sync_state(&ws)) &&
+              litenpu_rt_sync_state_mutation_generation(litenpu_rt_workspace_sync_state(&ws)) == 1u &&
               litenpu_rt_workspace_state(&ws) == LITENPU_RT_WS_STATE_READY &&
               probe_pool_active_bos(dev) == active_after_init,
               "recovery reinit under custom pool resets sidecar");
         litenpu_rt_workspace_fini(&ws);
-        CHECK(ws.sync_state == NULL &&
+        CHECK(litenpu_rt_workspace_sync_state(&ws) == NULL &&
               probe_pool_active_bos(dev) == model_bos,
               "recovery workspace fini leaves model BOs only and clears sidecar link");
         litenpu_get_device_info(dev, &dinfo_after);
         CHECK(dinfo_after.mem_free_bytes == dinfo_before.mem_free_bytes,
               "recovery workspace fini restores device memory");
+    }
+
+    /* Static profile capacity is explicit: an undersized caller static arena
+     * is rejected deterministically instead of silently shrinking capacity,
+     * and releases all claimed pool slots on failure. */
+    {
+        uint8_t tiny_static[1024] __attribute__((aligned(64)));
+        litenpu_runner_cfg_t tcfg;
+        litenpu_runner_t *tiny_runner = NULL;
+        int trc;
+
+        litenpu_runner_cfg_init_default(&tcfg);
+        tcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+        tcfg.preferred_core = LITENPU_CORE_ANY;
+        tcfg.static_arena_buf = tiny_static;
+        tcfg.static_arena_bytes = sizeof(tiny_static);
+        trc = litenpu_runner_create_from_model(dev, model, &tcfg, &tiny_runner);
+        CHECK(trc == LITENPU_ERR_ARENA_TOO_SMALL && tiny_runner == NULL,
+              "undersized static arena rejected explicitly");
+        CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER, &cap, &used) ==
+                  LITENPU_OK && used == 0u,
+              "undersized static arena failure leaks no runner slot");
+        CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_RUNNER_SCRATCH, &cap, &used) ==
+                  LITENPU_OK && used == 0u,
+              "undersized static arena failure leaks no scratch slot");
     }
 
     /* Unaligned static arena: helper/fast-path/init agreement and async
@@ -881,7 +947,7 @@ static int test_runtime_custom_pool(const char *pkg_path)
 
             CHECK(litenpu_runner_scratch_layout_calc(
                       base, sizeof(scratch_storage) - off,
-                      rt->num_inputs, rt->num_outputs, rt->slot_count, 4u,
+                      litenpu_rt_model_num_inputs(rt), litenpu_rt_model_num_outputs(rt), litenpu_rt_model_slot_count(rt), 4u,
                       &lay) == LITENPU_OK,
                   "unaligned runner layout");
             CHECK(lay.cache_off == (64u - off), "unaligned runner cache_off");
@@ -950,6 +1016,19 @@ static int test_runtime_custom_pool(const char *pkg_path)
                                                &out_desc, 1u, 0u, &req);
             CHECK(rrc == LITENPU_OK && req.active,
                   "unaligned runner async prepare");
+            litenpu_runner_abort_prepared_async(runner);
+            /* Static profile must not silently shrink the canonical 4-slot
+             * async capacity: slot 3 is valid and slot 4 rejects. */
+            memset(&req, 0, sizeof(req));
+            rrc = litenpu_runner_prepare_async(runner, 4u, &in_desc, 1u,
+                                               &out_desc, 1u, 0u, &req);
+            CHECK(rrc == LITENPU_ERR_INVALID_ARG,
+                  "static runner rejects slot_idx beyond 4-slot cap");
+            memset(&req, 0, sizeof(req));
+            rrc = litenpu_runner_prepare_async(runner, 3u, &in_desc, 1u,
+                                               &out_desc, 1u, 0u, &req);
+            CHECK(rrc == LITENPU_OK && req.active && req.slot_idx == 3u,
+                  "static runner keeps full 4-slot async capacity");
             litenpu_runner_abort_prepared_async(runner);
             free(in_buf);
             free(out_buf);
@@ -1040,6 +1119,13 @@ static int rv_check(void)
         out.required_bytes !=
             out.cache_bytes + out.async_bytes + (size_t)192u) {
         return 4;
+    }
+    rc = litenpu_runner_scratch_layout_calc(NULL, (size_t)(~(size_t)0u),
+                                            32u, 32u, 16u, 4u, &out);
+    if (rc != LITENPU_OK || out.slot_cap != 4u ||
+        out.required_bytes > (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES ||
+        out.total_bytes > out.required_bytes) {
+        return 12;
     }
     {
         static uint8_t rv_scratch[20480] __attribute__((aligned(64)));
@@ -1279,6 +1365,11 @@ class TestRuntimePoolConfig(unittest.TestCase):
             "-Wl,-e,_start",
             str(probe_src),
             str(com_dir / "litenpu_runner.c"),
+            str(com_dir / "litenpu_runner_io.c"),
+            str(com_dir / "litenpu_runner_templates.c"),
+            str(com_dir / "litenpu_runner_kg.c"),
+            str(com_dir / "litenpu_runner_async.c"),
+            str(com_dir / "litenpu_runner_rows.c"),
             str(com_dir / "litenpu_exec_io.c"),
             str(com_dir / "litenpu_exec_shape_cache.c"),
             str(com_dir / "litenpu_exec_async.c"),

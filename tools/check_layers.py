@@ -114,6 +114,13 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
     state-cache/error-buffer/direct-call bans, context bound IO/batch storage only in
     `exec_io`/`exec_async`, and the <=150-line necessary condition for
     `litenpu_session.c`.
+  - P6.S3 `runtime_probe_direct_field_access` (rule registered at P6.S3): Python
+    test/profiling probes (`test/test_*.py`, `test/profiling/**/*.py`, excluding the
+    guard's own synthetic-fixture suite `test/test_ownership_rules.py`) must not
+    contain embedded C strings that directly access private fields of
+    `litenpu_rt_model_t`/`litenpu_rt_workspace_t`/`litenpu_rt_sync_state_t`; mixed
+    full-type stack/static declarations, accessor calls, and the
+    `litenpu_rt_workspace_cfg_t::sync_state` pointer API remain allowed.
   - P5.S4 `single_error_diag_owner_failures` (rule registered at P5.S4): single
     per-core `char last_error[` storage member in
     `driver/include/internal/litenpu_exec_error_internal.h` (`struct
@@ -216,6 +223,7 @@ RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS = "ownership_private_field_access"
 RULE_OWNERSHIP_INCLUDE_DIRECTION = "ownership_include_direction"
 RULE_SESSION_SHELL_OWNERSHIP = "session_shell_ownership"
 RULE_SINGLE_ERROR_DIAG_OWNER = "single_error_diag_owner_failures"
+RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS = "runtime_probe_direct_field_access"
 
 # Backward-compatible canonical aliases used by existing Phase 6 tests/importers.
 DESC_EMITTER_RULE = RULE_DESCRIPTOR_EMITTER_REINTRODUCTION
@@ -256,6 +264,7 @@ OWNERSHIP_RULES = (
     RULE_OWNERSHIP_INCLUDE_DIRECTION,
     RULE_SESSION_SHELL_OWNERSHIP,
     RULE_SINGLE_ERROR_DIAG_OWNER,
+    RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
 )
 LEGACY_BAN_RULES = (
     RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
@@ -590,6 +599,13 @@ KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_internal.h",
     "litenpu_runner.h",
     "litenpu_runner.c",
+    "litenpu_runner_rows.c",
+    "litenpu_runner_io.c",
+    "litenpu_runner_templates.c",
+    "litenpu_runner_kg.c",
+    "litenpu_runner_async.c",
+    "litenpu_runner_internal.h",
+    "litenpu_runner_private.h",
     "litenpu_session.h",
     "litenpu_session.c",
     "litenpu_exec_core.h",
@@ -620,12 +636,20 @@ KERNEL_CORE_FORBIDDEN_COMMON_PREFIXES = (
     "litenpu_exec_",
     "litenpu_model_",
     "litenpu_model.",
+    "litenpu_runner_",
 )
 
 KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_internal.h",
     "litenpu_runner.c",
     "litenpu_runner.h",
+    "litenpu_runner_rows.c",
+    "litenpu_runner_io.c",
+    "litenpu_runner_templates.c",
+    "litenpu_runner_kg.c",
+    "litenpu_runner_async.c",
+    "litenpu_runner_internal.h",
+    "litenpu_runner_private.h",
     "litenpu_session.c",
     "litenpu_session.h",
     "litenpu_exec_core.c",
@@ -656,6 +680,7 @@ KERNEL_BUS_FORBIDDEN_COMMON_PREFIXES = (
     "litenpu_exec_",
     "litenpu_model_",
     "litenpu_model.",
+    "litenpu_runner_",
 )
 
 _LEGACY_LXSL_REF_RE = re.compile(
@@ -793,6 +818,11 @@ _KNOWN_COMMON_SRC = frozenset({
     "litenpu_exec_error.c",
     "litenpu_model.c",
     "litenpu_runner.c",
+    "litenpu_runner_rows.c",
+    "litenpu_runner_io.c",
+    "litenpu_runner_templates.c",
+    "litenpu_runner_kg.c",
+    "litenpu_runner_async.c",
     "litenpu_scheduler.c",
     "litenpu_session.c",
 })
@@ -817,10 +847,13 @@ _EXCLUDED_REL_PREFIXES = ("test/stage/",)
 _SOURCE_LIST_SKIP_PREFIXES = ("test/stage/", "doc/", "docs/")
 
 
-# Ownership Manifest & Stage Policy (P5.S2+) ---------------------------------------------------------
+# Ownership Manifest & Stage Policy (P5.S2+ / P6.S1+) -------------------------------------------------
 # Single source of truth for production C ownership groups, private structs, pointer edges,
 # header matrix, and include-direction rules. Consumed by `tools/check_layers.py`,
 # `tools/ownership_metrics.py`, and the ownership guard tests (never duplicated there).
+# P6.S1 splits the runner owner group into `litenpu_runner*.c` modules behind the
+# declaration-only `litenpu_runner_internal.h` (shared with existing core callers) and
+# owner-only private layout header `litenpu_runner_private.h`.
 
 OWNERSHIP_SHARED_HEADERS = frozenset({
     "litenpu_types.h",
@@ -845,12 +878,159 @@ CORE_OWNER_FILES = (
     "driver/common/litenpu_exec_error.c",
 )
 
+# Runner split modules (P6.S1): all owned by the single `runner` owner group. The
+# private layout header is owner-only; the declaration-only shared helper header is
+# additionally included by the existing core owners that call `ltr_runner_*` helpers.
+RUNNER_OWNER_FILES = (
+    "driver/common/litenpu_runner.c",
+    "driver/common/litenpu_runner_io.c",
+    "driver/common/litenpu_runner_templates.c",
+    "driver/common/litenpu_runner_kg.c",
+    "driver/common/litenpu_runner_async.c",
+    "driver/common/litenpu_runner_rows.c",
+)
+RUNNER_PRIVATE_HEADER = "driver/include/internal/litenpu_runner_private.h"
+RUNNER_INTERNAL_HEADER = "driver/include/internal/litenpu_runner_internal.h"
+RUNNER_INTERNAL_HEADER_CORE_CALLERS = (
+    "driver/common/litenpu_exec_core.c",
+    "driver/common/litenpu_exec_io.c",
+    "driver/common/litenpu_exec_async.c",
+)
+
 CORE_SUBMODULE_INTERNAL_HEADERS = {
     "litenpu_exec_io_internal.h": "driver/common/litenpu_exec_io.c",
     "litenpu_exec_shape_cache_internal.h": "driver/common/litenpu_exec_shape_cache.c",
     "litenpu_exec_async_internal.h": "driver/common/litenpu_exec_async.c",
     "litenpu_exec_error_internal.h": "driver/common/litenpu_exec_error.c",
 }
+
+# Runtime caller-allocated contract (P6.S2 / H1): the complete struct definitions stay in
+# the shared internal `litenpu_runtime.h` (stack/static allocation and the public
+# `litenpu_rt_workspace_cfg_t.sync_state` pointer API are unchanged), the runtime owner
+# exposes narrow read-only accessors/mutators, and production non-owners are guarded by
+# module-level type binding + the runtime owner-group field rule.
+RUNTIME_CALLER_ALLOCATED_HEADER = "driver/include/internal/litenpu_runtime.h"
+RUNTIME_CALLER_ALLOCATED_IMPL = "driver/common/litenpu_runtime.c"
+RUNTIME_CALLER_ALLOCATED_STRUCTS = (
+    "litenpu_rt_sync_state_t",
+    "litenpu_rt_model_t",
+    "litenpu_rt_workspace_t",
+)
+RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS = {
+    "model": (
+        "litenpu_rt_model_get_diag",
+        "litenpu_rt_model_get_loaded",
+        "litenpu_rt_model_get_header",
+        "litenpu_rt_model_num_inputs",
+        "litenpu_rt_model_num_outputs",
+        "litenpu_rt_model_get_input_info",
+        "litenpu_rt_model_get_output_info",
+        "litenpu_rt_model_get_info",
+        "litenpu_rt_model_slot_count",
+        "litenpu_rt_model_get_slot",
+        "litenpu_rt_model_is_initialized",
+        "litenpu_rt_model_get_device",
+        "litenpu_rt_model_get_constants_meta",
+        "litenpu_rt_model_get_pkg_blob",
+        "litenpu_rt_model_get_pkg_bytes",
+        "litenpu_rt_model_get_caps",
+        "litenpu_rt_model_get_core_id",
+        "litenpu_rt_model_get_preferred_core",
+        "litenpu_rt_model_get_inputs",
+        "litenpu_rt_model_get_outputs",
+        "litenpu_rt_model_get_onchip_required_bytes",
+        "litenpu_rt_model_get_model_bo_required_bytes",
+        "litenpu_rt_model_get_load_available_bytes",
+        "litenpu_rt_model_get_shared_templates",
+        "litenpu_rt_model_get_shared_templates_bytes",
+        "litenpu_rt_model_get_shared_templates_pool_slot",
+        "litenpu_rt_model_get_shared_templates_state",
+        "litenpu_rt_model_get_plan_cache",
+        "litenpu_rt_model_get_plan_cache_pool_slot",
+        "litenpu_rt_model_get_plan_cache_heap_allocated",
+        "litenpu_rt_model_set_plan_cache",
+    ),
+    "workspace": (
+        "litenpu_rt_workspace_state",
+        "litenpu_rt_workspace_required_bytes",
+        "litenpu_rt_workspace_get_diag",
+        "litenpu_rt_workspace_get_slot",
+        "litenpu_rt_workspace_mutation_generation",
+        "litenpu_rt_workspace_sync_state",
+        "litenpu_rt_workspace_sync_state_const",
+        "litenpu_rt_workspace_sync_bind_version",
+        "litenpu_rt_workspace_is_initialized",
+        "litenpu_rt_workspace_get_lifecycle_state",
+        "litenpu_rt_workspace_get_device",
+        "litenpu_rt_workspace_get_model",
+        "litenpu_rt_workspace_get_preferred_core",
+        "litenpu_rt_workspace_get_core_id",
+        "litenpu_rt_workspace_get_caps",
+        "litenpu_rt_workspace_get_slot_count",
+        "litenpu_rt_workspace_get_available_bytes",
+        "litenpu_rt_workspace_get_onchip_required_bytes",
+        "litenpu_rt_workspace_get_onchip_available_bytes",
+        "litenpu_rt_workspace_get_device_required_bytes",
+        "litenpu_rt_workspace_get_onchip_reserved_bytes",
+        "litenpu_rt_workspace_get_onchip_remaining_bytes",
+        "litenpu_rt_workspace_get_onchip_fallback_bytes",
+        "litenpu_rt_workspace_get_onchip_fallback_slot_bytes",
+        "litenpu_rt_workspace_get_onchip_fallback_mask",
+        "litenpu_rt_workspace_get_onchip_ddr_fallback",
+        "litenpu_rt_workspace_get_onchip_extra_skipped",
+        "litenpu_rt_workspace_get_allow_onchip_ddr_fallback",
+        "litenpu_rt_workspace_get_onchip_extra_bo",
+        "litenpu_rt_workspace_get_onchip_extra_generation",
+        "litenpu_rt_workspace_get_scratch",
+        "litenpu_rt_workspace_get_scratch_bytes",
+        "litenpu_rt_workspace_get_scratch_required_bytes",
+        "litenpu_rt_workspace_get_scratch_heap_allocated",
+        "litenpu_rt_workspace_get_bo_epoch_seen",
+        "litenpu_rt_workspace_get_bo_epoch_valid",
+        "litenpu_rt_workspace_get_onchip_owner_id",
+        "litenpu_rt_workspace_get_onchip_owner_epoch",
+    ),
+    "sync_state": (
+        "litenpu_rt_sync_state_bind_version",
+        "litenpu_rt_sync_state_mutation_generation",
+        "litenpu_rt_sync_state_cache_bind_version",
+        "litenpu_rt_sync_state_range_used",
+        "litenpu_rt_sync_state_bind_slot_count",
+        "litenpu_rt_sync_state_bind_valid",
+        "litenpu_rt_sync_state_bind_epoch_seen",
+        "litenpu_rt_sync_state_bind_epoch_valid",
+        "litenpu_rt_sync_state_slot_bo",
+        "litenpu_rt_sync_state_slot_generation",
+        "litenpu_rt_sync_state_cache_entries_const",
+        "litenpu_rt_sync_state_ranges_const",
+        "litenpu_rt_sync_state_cache_prepare",
+        "litenpu_rt_sync_state_cache_reserve",
+        "litenpu_rt_sync_state_cache_entry_store",
+        "litenpu_rt_sync_state_cache_entry_invalidate",
+        "litenpu_rt_sync_state_range_store",
+        "litenpu_rt_sync_state_set_range_used",
+        "litenpu_rt_sync_state_set_bind_valid",
+    ),
+}
+# Accessor-returned private handles: explicit lightweight call-expression type edges for the
+# module-level field binder (no guessing of arbitrary function return types).
+RUNTIME_FUNCTION_RETURN_TYPES = {
+    "litenpu_rt_workspace_get_model": "litenpu_rt_model_t",
+    "litenpu_rt_workspace_sync_state": "litenpu_rt_sync_state_t",
+    "litenpu_rt_workspace_sync_state_const": "litenpu_rt_sync_state_t",
+    "litenpu_model_get_rt_model": "litenpu_rt_model_t",
+}
+
+# Runtime probe guard (P6.S3): test/profiling Python probes embed C harness source in
+# string literals. They must use the narrow runtime accessors/mutators rather than direct
+# private field access on `litenpu_rt_model_t`/`litenpu_rt_workspace_t`/
+# `litenpu_rt_sync_state_t` (full-type stack/static declarations and the
+# `litenpu_rt_workspace_cfg_t::sync_state` pointer API remain allowed). The guard's own
+# synthetic fixture suite is exempt because its negative strings intentionally contain
+# direct field accesses.
+RUNTIME_PROBE_GUARD_ACTIVATION = "P6.S3"
+RUNTIME_PROBE_GUARD_SCAN_GLOBS = ("test/test_*.py", "test/profiling/**/*.py")
+RUNTIME_PROBE_GUARD_EXEMPT_FILES = frozenset({"test/test_ownership_rules.py"})
 
 VALIDATOR_OWNER_FILES = (
     "driver/common/litenpu_plan_validator.c",
@@ -970,10 +1150,7 @@ OWNERSHIP_MANIFEST = {
         "exec_async": frozenset({"driver/common/litenpu_exec_async.c"}),
         "exec_error": frozenset({"driver/common/litenpu_exec_error.c"}),
         "model_api": frozenset({"driver/common/litenpu_model.c"}),
-        "runner": frozenset({
-            "driver/common/litenpu_runner.c",
-            "driver/common/litenpu_runner_rows.c",
-        }),
+        "runner": frozenset(RUNNER_OWNER_FILES),
         "runtime": frozenset({
             "driver/common/litenpu_runtime.c",
             "driver/common/litenpu_runtime_diag.c",
@@ -1077,6 +1254,30 @@ OWNERSHIP_MANIFEST = {
         "conversion_helper_count": SINGLE_ERROR_DIAG_OWNER_CONVERSION_HELPER_COUNT,
     },
     "call_chain_hop_baseline": CALL_CHAIN_HOP_BASELINE,
+    # Existing non-entry same-tier adapter wrappers permitted on representative
+    # call chains; any new forwarding-only wrapper function on a representative
+    # chain is rejected by `ownership_forwarding_only_wrapper_findings()`.
+    "call_chain_forwarding_wrapper_allowlist": frozenset({
+        "litenpu_exec_async_clear_slot",
+        "litenpu_bo_alloc",
+        "litenpu_range_sync_plan_add_slot_checked",
+    }),
+    "runtime_caller_allocated": {
+        "activation": "P6.S2",
+        "owner_group": "runtime",
+        "header": RUNTIME_CALLER_ALLOCATED_HEADER,
+        "implementation": RUNTIME_CALLER_ALLOCATED_IMPL,
+        "shared_header": True,
+        "complete_type_structs": RUNTIME_CALLER_ALLOCATED_STRUCTS,
+        "required_accessors": RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS,
+    },
+    "runtime_probe_guard": {
+        "activation": RUNTIME_PROBE_GUARD_ACTIVATION,
+        "rule": RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
+        "owner_group": "runtime",
+        "scan_globs": RUNTIME_PROBE_GUARD_SCAN_GLOBS,
+        "exempt_files": RUNTIME_PROBE_GUARD_EXEMPT_FILES,
+    },
     "shared_headers": OWNERSHIP_SHARED_HEADERS,
     "core_owner_files": CORE_OWNER_FILES,
     "validator_owner_files": VALIDATOR_OWNER_FILES,
@@ -1112,6 +1313,23 @@ OWNERSHIP_MANIFEST = {
             "activation": "P5.S2",
             "owner_group": "model_api",
             "declaration_only": False,
+        },
+        "litenpu_runner_internal.h": {
+            "allowed": frozenset((
+                *RUNNER_OWNER_FILES,
+                *RUNNER_INTERNAL_HEADER_CORE_CALLERS,
+            )),
+            "allowed_headers": frozenset({RUNNER_PRIVATE_HEADER}),
+            "activation": "P6.S1",
+            "owner_group": "runner",
+            "declaration_only": True,
+        },
+        "litenpu_runner_private.h": {
+            "allowed": frozenset(RUNNER_OWNER_FILES),
+            "activation": "P6.S1",
+            "owner_group": "runner",
+            "declaration_only": True,
+            "allow_type_definitions": True,
         },
         "litenpu_plan_validator_internal.h": {
             "allowed": frozenset(VALIDATOR_OWNER_FILES),
@@ -1301,7 +1519,7 @@ OWNERSHIP_MANIFEST = {
         "litenpu_runner_t": {
             "struct_tag": "litenpu_runner",
             "owner_group": "runner",
-            "header": "driver/common/litenpu_runner.c",
+            "header": "driver/include/internal/litenpu_runner_private.h",
             "fields": (
                 "dev", "cfg", "caps", "effective_core", "num_cores",
                 "rt_owned", "rt_model", "owns_rt_model", "rt_ready",
@@ -1335,7 +1553,7 @@ OWNERSHIP_MANIFEST = {
                 "baked_sig_mutation", "baked_sig_bo_epoch",
                 "bindings_cache_mutation", "bindings_cache_version",
                 "bindings_cache_bo_epoch", "bindings_cache_valid",
-                "baked_sig_valid", "cache_fast", "batch_state_fast",
+                "baked_sig_valid", "cache_fast", "batch_state",
             ),
             "readonly_fields": (),
         },
@@ -1352,7 +1570,8 @@ OWNERSHIP_MANIFEST = {
             "readonly_fields": (
                 "bind_epoch_seen", "bind_version", "mutation_generation",
                 "bind_slot_count", "bind_valid", "bind_epoch_valid",
-                "cache_bind_version", "range_used",
+                "slot_bo", "slot_generation", "cache_bind_version",
+                "range_used", "cache", "ranges",
             ),
         },
         "litenpu_rt_model_t": {
@@ -1373,14 +1592,15 @@ OWNERSHIP_MANIFEST = {
                 "initialized",
             ),
             "readonly_fields": (
-                "loaded", "constants_meta", "pkg_blob", "pkg_bytes", "caps",
-                "core_id", "preferred_core", "load_diag",
-                "num_inputs", "num_outputs",
+                "dev", "loaded", "constants_meta", "pkg_blob", "pkg_bytes",
+                "caps", "core_id", "preferred_core", "load_diag",
+                "num_inputs", "num_outputs", "inputs", "outputs",
                 "slot_count", "onchip_required_bytes",
                 "model_bo_required_bytes", "load_available_bytes",
-                "plan_cache_pool_slot", "shared_templates",
-                "shared_templates_bytes", "shared_templates_pool_slot",
-                "shared_templates_state", "initialized",
+                "plan_cache_pool_slot", "plan_cache_heap_allocated",
+                "shared_templates", "shared_templates_bytes",
+                "shared_templates_pool_slot", "shared_templates_state",
+                "initialized",
             ),
         },
         "litenpu_rt_workspace_t": {
@@ -1404,15 +1624,19 @@ OWNERSHIP_MANIFEST = {
                 "initialized", "onchip_owner_epoch", "sync_state",
             ),
             "readonly_fields": (
-                "lifecycle_state", "onchip_fallback_bytes",
-                "onchip_fallback_slot_bytes", "onchip_fallback_mask",
-                "onchip_ddr_fallback", "onchip_extra_skipped",
-                "onchip_required_bytes", "onchip_available_bytes",
+                "dev", "model", "preferred_core", "core_id", "caps",
+                "slot_count", "bo_epoch_seen", "required_bytes",
+                "available_bytes", "onchip_required_bytes",
+                "onchip_available_bytes", "device_required_bytes",
                 "onchip_reserved_bytes", "onchip_remaining_bytes",
-                "onchip_owner_id", "onchip_owner_epoch", "scratch",
-                "scratch_bytes", "scratch_required_bytes", "sync_state",
-                "diag", "initialized", "slot_count", "required_bytes",
-                "available_bytes", "device_required_bytes",
+                "onchip_fallback_bytes", "onchip_fallback_slot_bytes",
+                "onchip_fallback_mask", "onchip_ddr_fallback",
+                "onchip_extra_skipped", "allow_onchip_ddr_fallback",
+                "onchip_extra_bo", "onchip_extra_generation", "scratch",
+                "scratch_bytes", "scratch_required_bytes",
+                "scratch_heap_allocated", "bo_epoch_valid",
+                "lifecycle_state", "onchip_owner_id", "diag",
+                "initialized", "onchip_owner_epoch", "sync_state",
             ),
         },
         "litenpu_sched_job_slot_t": {
@@ -1472,6 +1696,7 @@ OWNERSHIP_MANIFEST = {
             "sync_state": "litenpu_rt_sync_state_t",
         },
     },
+    "function_return_types": RUNTIME_FUNCTION_RETURN_TYPES,
     "include_group_rules": {
         "entry": {
             "activation": "P5.S2",
@@ -1502,7 +1727,7 @@ OWNERSHIP_MANIFEST = {
                 "litenpu_session_internal.h",
                 "litenpu_plan_validator_internal.h",
             }),
-            "forbidden_prefixes": ("litenpu_runner_internal", "litenpu_plan_validator_"),
+            "forbidden_prefixes": ("litenpu_runner_", "litenpu_plan_validator_"),
         },
         "core": {
             "activation": "P5.S2",
@@ -1557,6 +1782,7 @@ OWNERSHIP_MANIFEST = {
                 "litenpu_context.h",
                 "litenpu_runner.h",
                 "litenpu_runner_internal.h",
+                "litenpu_runner_private.h",
                 "litenpu_plan_validator_internal.h",
                 "litenpu_exec_core_internal.h",
                 "litenpu_exec_core_private.h",
@@ -1576,6 +1802,7 @@ OWNERSHIP_MANIFEST = {
                 "litenpu_context.h",
                 "litenpu_runner.h",
                 "litenpu_runner_internal.h",
+                "litenpu_runner_private.h",
                 "litenpu_exec_core.h",
                 "litenpu_exec_core_internal.h",
                 "litenpu_exec_core_private.h",
@@ -1594,6 +1821,7 @@ OWNERSHIP_MANIFEST = {
                 "litenpu_context.h",
                 "litenpu_runner.h",
                 "litenpu_runner_internal.h",
+                "litenpu_runner_private.h",
                 "litenpu_exec_core.h",
                 "litenpu_exec_core_internal.h",
                 "litenpu_exec_core_private.h",
@@ -1615,12 +1843,13 @@ OWNERSHIP_MANIFEST = {
                 "litenpu_context.h",
                 "litenpu_runner.h",
                 "litenpu_runner_internal.h",
+                "litenpu_runner_private.h",
                 "litenpu_exec_core.h",
                 "litenpu_exec_core_internal.h",
                 "litenpu_model_internal.h",
                 "litenpu_backend.h",
             }),
-            "forbidden_prefixes": ("litenpu_plan_validator_",),
+            "forbidden_prefixes": ("litenpu_runner_", "litenpu_plan_validator_"),
         },
     },
     "call_chain_representative_entries": (
@@ -5578,7 +5807,7 @@ def ownership_stage_active(stage: str | None, activation: str) -> bool:
     """Return True when `stage` has reached the requested activation stage.
 
     `stage=None` means "all manifest rules" for low-level scanners; the repo-wide
-    `check_layers.py` pass explicitly uses stage `"P5.S2"` and
+    `check_layers.py` pass explicitly uses stage `"P6.S2"` and
     `ownership_metrics.py` passes the requested activation stage.
     """
     if stage is None:
@@ -5973,6 +6202,220 @@ def _session_shell_struct_completeness_failures(
     return failures
 
 
+def _runtime_caller_allocated_manifest_failures(data: dict[str, Any]) -> list[str]:
+    """Validate the P6.S2 runtime caller-allocated contract manifest section."""
+    failures: list[str] = []
+    section = data.get("runtime_caller_allocated")
+    if not isinstance(section, dict):
+        return ["runtime_caller_allocated: manifest section missing"]
+    expected_exact = (
+        ("activation", "P6.S2"),
+        ("owner_group", "runtime"),
+        ("header", RUNTIME_CALLER_ALLOCATED_HEADER),
+        ("implementation", RUNTIME_CALLER_ALLOCATED_IMPL),
+        ("shared_header", True),
+    )
+    for key, expected in expected_exact:
+        if section.get(key) != expected:
+            failures.append(
+                f"runtime_caller_allocated: {key} must be {expected!r} "
+                f"(got {section.get(key)!r})"
+            )
+    structs = tuple(section.get("complete_type_structs", ()))
+    if structs != RUNTIME_CALLER_ALLOCATED_STRUCTS:
+        failures.append(
+            "runtime_caller_allocated: complete_type_structs must be "
+            f"{list(RUNTIME_CALLER_ALLOCATED_STRUCTS)!r} (got {list(structs)!r})"
+        )
+    accessors = section.get("required_accessors")
+    if not isinstance(accessors, dict):
+        failures.append(
+            "runtime_caller_allocated: required_accessors mapping missing"
+        )
+    else:
+        if set(accessors) != set(RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS):
+            failures.append(
+                "runtime_caller_allocated: required_accessors groups must be "
+                f"{sorted(RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS)} "
+                f"(got {sorted(accessors)})"
+            )
+        for group in sorted(RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS):
+            expected = tuple(RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS[group])
+            actual = tuple(accessors.get(group, ()))
+            if actual != expected:
+                failures.append(
+                    "runtime_caller_allocated: required_accessors "
+                    f"{group} must be exactly {list(expected)!r} (got {list(actual)!r})"
+                )
+    private_structs = data.get("private_structs", {})
+    for key in RUNTIME_CALLER_ALLOCATED_STRUCTS:
+        spec = private_structs.get(key)
+        if not isinstance(spec, dict):
+            failures.append(
+                f"runtime_caller_allocated: private_structs entry missing for {key}"
+            )
+            continue
+        if spec.get("owner_group") != "runtime":
+            failures.append(
+                f"runtime_caller_allocated: {key} owner_group must be 'runtime' "
+                f"(got {spec.get('owner_group')!r})"
+            )
+        if spec.get("header") != RUNTIME_CALLER_ALLOCATED_HEADER:
+            failures.append(
+                f"runtime_caller_allocated: {key} header must be "
+                f"{RUNTIME_CALLER_ALLOCATED_HEADER!r} (got {spec.get('header')!r})"
+            )
+        readonly = list(spec.get("readonly_fields", ()))
+        fields = list(spec.get("fields", ()))
+        if not set(readonly).issubset(set(fields)):
+            failures.append(
+                f"runtime_caller_allocated: {key} readonly_fields not in fields"
+            )
+    shared = data.get("shared_headers", ())
+    if "litenpu_runtime.h" not in shared:
+        failures.append(
+            "runtime_caller_allocated: litenpu_runtime.h must remain a shared header"
+        )
+    if "litenpu_runtime.h" in data.get("restricted_private_headers", {}):
+        failures.append(
+            "runtime_caller_allocated: litenpu_runtime.h must not be a restricted "
+            "private header (complete caller-allocated types remain visible)"
+        )
+    return failures
+
+
+def _runtime_probe_guard_manifest_failures(data: dict[str, Any]) -> list[str]:
+    """Validate the P6.S3 runtime test-probe guard manifest section."""
+    failures: list[str] = []
+    section = data.get("runtime_probe_guard")
+    if not isinstance(section, dict):
+        return ["runtime_probe_guard: manifest section missing"]
+    for key, expected in (
+        ("activation", RUNTIME_PROBE_GUARD_ACTIVATION),
+        ("rule", RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS),
+        ("owner_group", "runtime"),
+    ):
+        if section.get(key) != expected:
+            failures.append(
+                f"runtime_probe_guard: {key} must be {expected!r} "
+                f"(got {section.get(key)!r})"
+            )
+    globs = tuple(section.get("scan_globs", ()))
+    if globs != RUNTIME_PROBE_GUARD_SCAN_GLOBS:
+        failures.append(
+            "runtime_probe_guard: scan_globs must be "
+            f"{list(RUNTIME_PROBE_GUARD_SCAN_GLOBS)!r} (got {list(globs)!r})"
+        )
+    exempt = section.get("exempt_files", ())
+    if not isinstance(exempt, (frozenset, set, tuple, list)):
+        exempt = ()
+    exempt_set = {Path(p).as_posix() for p in exempt}
+    if exempt_set != set(RUNTIME_PROBE_GUARD_EXEMPT_FILES):
+        failures.append(
+            "runtime_probe_guard: exempt_files must be exactly "
+            f"{sorted(RUNTIME_PROBE_GUARD_EXEMPT_FILES)} "
+            f"(got {sorted(exempt_set)})"
+        )
+    if RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS not in OWNERSHIP_RULES:
+        failures.append(
+            "runtime_probe_guard: rule must be registered in OWNERSHIP_RULES"
+        )
+    if section.get("rule") not in RULE_NAMES:
+        failures.append(
+            "runtime_probe_guard: rule must be registered in RULE_NAMES"
+        )
+    return failures
+
+
+def ownership_runtime_caller_allocated_contract_failures(
+    repo_root: Path = REPO_ROOT,
+    manifest: dict[str, Any] | None = None,
+) -> list[str]:
+    """Check the H1 runtime contract: complete types + narrow accessor declarations/defs.
+
+    Informational helper for P6.S2 metrics and synthetic guard tests. Returns a
+    deterministic list of contract failure strings (empty when the complete
+    caller-allocated type definitions remain in `litenpu_runtime.h`, every
+    required narrow accessor/mutator is declared there, and `litenpu_runtime.c`
+    provides non-static definitions).
+    """
+    data = manifest or OWNERSHIP_MANIFEST
+    root = Path(repo_root)
+    failures = list(_runtime_caller_allocated_manifest_failures(data))
+    header_path = root / RUNTIME_CALLER_ALLOCATED_HEADER
+    impl_path = root / RUNTIME_CALLER_ALLOCATED_IMPL
+    header_text = ""
+    impl_text = ""
+    if not header_path.is_file():
+        failures.append(
+            f"runtime_caller_allocated: missing header {RUNTIME_CALLER_ALLOCATED_HEADER}"
+        )
+    else:
+        try:
+            header_text = header_path.read_text(encoding="utf-8")
+        except OSError:
+            failures.append(
+                f"runtime_caller_allocated: unreadable header {RUNTIME_CALLER_ALLOCATED_HEADER}"
+            )
+    if not impl_path.is_file():
+        failures.append(
+            f"runtime_caller_allocated: missing implementation {RUNTIME_CALLER_ALLOCATED_IMPL}"
+        )
+    else:
+        try:
+            impl_text = impl_path.read_text(encoding="utf-8")
+        except OSError:
+            failures.append(
+                f"runtime_caller_allocated: unreadable implementation {RUNTIME_CALLER_ALLOCATED_IMPL}"
+            )
+    if header_text:
+        for key in RUNTIME_CALLER_ALLOCATED_STRUCTS:
+            spec = data.get("private_structs", {}).get(key, {})
+            definition = _find_struct_definition_in_text(header_text, key, spec)
+            if definition is None:
+                failures.append(
+                    "runtime_caller_allocated: complete type definition missing for "
+                    f"{key} in {RUNTIME_CALLER_ALLOCATED_HEADER}"
+                )
+        stripped_header = _blank_c_preprocessor_lines(
+            _strip_c_comments_and_strings(header_text)
+        )
+        for group in sorted(RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS):
+            for name in RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS[group]:
+                if not re.search(
+                    r"\b" + re.escape(name) + r"\s*\([^;{}]*\)\s*;",
+                    stripped_header,
+                    flags=re.DOTALL,
+                ):
+                    failures.append(
+                        "runtime_caller_allocated: accessor declaration missing: "
+                        f"{name} (in {RUNTIME_CALLER_ALLOCATED_HEADER})"
+                    )
+    if impl_text:
+        stripped_impl = _blank_c_preprocessor_lines(
+            _strip_c_comments_and_strings(impl_text)
+        )
+        defs = {
+            name: is_static
+            for name, is_static, _line, _bstart, _bend in _c_function_definitions(
+                stripped_impl
+            )
+        }
+        for group in sorted(RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS):
+            for name in RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS[group]:
+                if name not in defs:
+                    failures.append(
+                        "runtime_caller_allocated: accessor definition missing: "
+                        f"{name} (in {RUNTIME_CALLER_ALLOCATED_IMPL})"
+                    )
+                elif defs[name]:
+                    failures.append(
+                        "runtime_caller_allocated: accessor definition must be "
+                        f"non-static: {name} (in {RUNTIME_CALLER_ALLOCATED_IMPL})"
+                    )
+    return sorted(set(failures))
+
+
 def ownership_manifest_completeness_failures(
     repo_root: Path = REPO_ROOT,
     manifest: dict[str, Any] | None = None,
@@ -6041,6 +6484,9 @@ def ownership_manifest_completeness_failures(
     failures.extend(ownership_manifest_consistency_failures(
         repo_root=root, manifest=data
     ))
+    failures.extend(ownership_runtime_caller_allocated_contract_failures(
+        root, manifest=data
+    ))
     return failures
 
 
@@ -6053,6 +6499,7 @@ def ownership_manifest_consistency_failures(
     failures: list[str] = []
     failures.extend(_session_shell_manifest_failures(data))
     failures.extend(_single_error_diag_manifest_failures(data))
+    failures.extend(_runtime_probe_guard_manifest_failures(data))
     file_owner: dict[str, str] = {}
     owner_groups = data.get("owner_groups", {})
     for group in sorted(owner_groups):
@@ -6098,6 +6545,15 @@ def ownership_manifest_consistency_failures(
             if rel not in file_owner:
                 failures.append(
                     f"restricted header {hdr} allowed file has no owner group: {rel}"
+                )
+        for rel in sorted(spec.get("allowed_headers", frozenset())):
+            if not rel.endswith(".h"):
+                failures.append(
+                    f"restricted header {hdr} allowed_headers entry is not a header: {rel}"
+                )
+            if rel == hdr:
+                failures.append(
+                    f"restricted header {hdr} allowed_headers must not include itself"
                 )
     root = Path(repo_root)
     driver_root = root / "driver"
@@ -6281,6 +6737,30 @@ def _ownership_tokens_match_cast(
     return canonical
 
 
+def _ownership_skip_subscripts(
+    tokens: list[tuple[str, str, int, int]],
+    start: int,
+    end: int,
+) -> int:
+    """Skip balanced `[...]` subscript groups starting at `start` (bounded by `end`)."""
+    i = start
+    while i < end and tokens[i][1] == "[":
+        depth = 0
+        j = i
+        while j < end:
+            if tokens[j][1] == "[":
+                depth += 1
+            elif tokens[j][1] == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if j >= end or tokens[j][1] != "]":
+            break
+        i = j + 1
+    return i
+
+
 def _ownership_infer_expr_type(
     tokens: list[tuple[str, str, int, int]],
     start: int,
@@ -6289,10 +6769,12 @@ def _ownership_infer_expr_type(
     type_index: dict[str, str],
     pointer_edges: dict[str, dict[str, str]],
     depth: int = 0,
+    function_returns: dict[str, str] | None = None,
 ) -> str | None:
     """Infer a manifest private-struct type from a simple C RHS expression."""
     if depth > 6 or start >= end:
         return None
+    fn_returns = function_returns or {}
     # Strip outer balanced parentheses when they wrap the full expression.
     while start < end and tokens[start][1] == "(":
         close = _c_matching_paren(tokens, start)
@@ -6304,9 +6786,13 @@ def _ownership_infer_expr_type(
         return None
     # Unary address/reference/deref.
     if tokens[start][1] == "&":
-        return _ownership_infer_expr_type(tokens, start + 1, end, lookup, type_index, pointer_edges, depth + 1)
+        return _ownership_infer_expr_type(
+            tokens, start + 1, end, lookup, type_index, pointer_edges, depth + 1, fn_returns
+        )
     if tokens[start][1] == "*":
-        return _ownership_infer_expr_type(tokens, start + 1, end, lookup, type_index, pointer_edges, depth + 1)
+        return _ownership_infer_expr_type(
+            tokens, start + 1, end, lookup, type_index, pointer_edges, depth + 1, fn_returns
+        )
     # Cast expression `(T *)expr`.
     if tokens[start][1] == "(":
         close = _c_matching_paren(tokens, start)
@@ -6317,17 +6803,26 @@ def _ownership_infer_expr_type(
                     return cast_type
                 return cast_type
             inner = _ownership_infer_expr_type(
-                tokens, start + 1, close, lookup, type_index, pointer_edges, depth + 1
+                tokens, start + 1, close, lookup, type_index, pointer_edges, depth + 1, fn_returns
             )
             if inner is not None and close == end - 1:
                 return inner
     if tokens[start][0] == "ident":
+        current: str | None
         if start + 1 < end and tokens[start + 1][1] == "(":
-            return None
-        current = lookup(start)
-        if current is None:
-            return None
-        i = start + 1
+            close = _c_matching_paren(tokens, start + 1)
+            if close is None:
+                return None
+            current = fn_returns.get(tokens[start][1])
+            if current is None:
+                return None
+            i = close + 1
+        else:
+            current = lookup(start)
+            if current is None:
+                return None
+            i = start + 1
+        i = _ownership_skip_subscripts(tokens, i, end)
         while i + 1 < end and tokens[i][1] in ("->", ".") and tokens[i + 1][0] == "ident":
             field = tokens[i + 1][1]
             nxt = pointer_edges.get(current, {}).get(field)
@@ -6381,12 +6876,18 @@ def _ownership_scan_region(
     initial_bindings: dict[int, dict[str, str]] | None = None,
     param_bindings: dict[str, str] | None = None,
     global_bindings: dict[str, str] | None = None,
+    function_return_types: dict[str, str] | None = None,
 ) -> list[OwnershipFieldAccess]:
     """Bind declaration/alias/cast types and collect non-owner private field accesses."""
     if not tokens:
         return []
     n = len(tokens)
     pointer_edges = manifest.get("pointer_edges", {})
+    function_returns = (
+        function_return_types
+        if function_return_types is not None
+        else manifest.get("function_return_types", {})
+    )
     file_group = ownership_owner_group(rel_path)
     # Build block scopes and `scope_at` map.
     scope_parent: list[int] = [0]
@@ -6499,7 +7000,7 @@ def _ownership_scan_region(
             inferred = _ownership_infer_expr_type(
                 tokens, rhs_start, rhs_end,
                 lambda idx, _ti=token_idx: lookup_at(idx, tokens[idx][1]) if tokens[idx][0] == "ident" else None,
-                type_index, pointer_edges,
+                type_index, pointer_edges, function_returns=function_returns,
             )
             if inferred is not None and lookup_at(token_idx, name) != inferred:
                 bind_at(token_idx, name, inferred)
@@ -6508,7 +7009,7 @@ def _ownership_scan_region(
             inferred = _ownership_infer_expr_type(
                 tokens, rhs_start, rhs_end,
                 lambda idx, _ti=token_idx: lookup_at(idx, tokens[idx][1]) if tokens[idx][0] == "ident" else None,
-                type_index, pointer_edges,
+                type_index, pointer_edges, function_returns=function_returns,
             )
             if inferred is not None and lookup_at(token_idx, name) != inferred:
                 # Only bind explicit casts/aliases; never guess an unknown declaration type.
@@ -6529,18 +7030,34 @@ def _ownership_scan_region(
             base_type = lookup_at(i, tok[1])
             next_idx = i + 1
             if next_idx < n and tokens[next_idx][1] == "(":
-                base_type = None
+                close = _c_matching_paren(tokens, next_idx)
+                if close is not None:
+                    base_type = function_returns.get(tok[1])
+                    next_idx = close + 1
+                else:
+                    base_type = None
         elif tok[1] == "(":
-            close = _c_matching_paren(tokens, i)
+            prev_tok = tokens[i - 1] if i > 0 else None
+            is_call_paren = (
+                prev_tok is not None
+                and prev_tok[0] == "ident"
+                and prev_tok[1] not in (
+                    "return", "if", "while", "for", "switch",
+                    "sizeof", "case", "do", "else",
+                )
+            )
+            close = None if is_call_paren else _c_matching_paren(tokens, i)
             if close is not None:
                 inner_type = _ownership_infer_expr_type(
                     tokens, i + 1, close,
                     lambda idx: lookup_at(idx, tokens[idx][1]) if tokens[idx][0] == "ident" else None,
-                    type_index, pointer_edges,
+                    type_index, pointer_edges, function_returns=function_returns,
                 )
                 if inner_type is not None:
                     base_type = inner_type
                     next_idx = close + 1
+        if base_type is not None:
+            next_idx = _ownership_skip_subscripts(tokens, next_idx, n)
         if base_type is not None and next_idx < n and tokens[next_idx][1] in ("->", "."):
             cur_type = base_type
             k = next_idx
@@ -6623,22 +7140,85 @@ def _ownership_top_level_comma(
     return None
 
 
-def collect_ownership_private_field_accesses(
+def _ownership_extend_type_index_with_typedef_aliases(
+    tokens: list[tuple[str, str, int, int]],
+    type_index: dict[str, str],
+) -> dict[str, str]:
+    """Add file-local `typedef <private_type> <alias>;` spellings to a type index."""
+    extended = dict(type_index)
+    n = len(tokens)
+    for _ in range(4):
+        changed = False
+        for i, tok in enumerate(tokens):
+            if tok[1] != "typedef":
+                continue
+            prev = tokens[i - 1][1] if i > 0 else None
+            if prev not in (None, ";", "{", "}"):
+                continue
+            resolved = _resolve_ownership_type_tokens(tokens, i + 1, extended)
+            if resolved is None:
+                continue
+            canonical, j = resolved
+            while j < n and tokens[j][1] in (
+                "*", "const", "volatile", "restrict", "__restrict"
+            ):
+                j += 1
+            if j >= n or tokens[j][0] != "ident" or tokens[j][1] in _C_FN_KEYWORDS:
+                continue
+            alias = tokens[j][1]
+            if alias not in extended:
+                extended[alias] = canonical
+                changed = True
+        if not changed:
+            break
+    return extended
+
+
+def _ownership_local_function_return_types(
+    tokens: list[tuple[str, str, int, int]],
+    type_index: dict[str, str],
+    manifest: dict[str, Any],
+) -> dict[str, str]:
+    """Combine manifest accessor return types with local function declarations/definitions."""
+    returns = dict(manifest.get("function_return_types", {}))
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        prev = tokens[i - 1][1] if i > 0 else None
+        if prev not in (None, ";", "{", "}"):
+            continue
+        if tok[1] in _C_FN_KEYWORDS:
+            continue
+        parsed = _ownership_decl_type_and_declarator(tokens, i, type_index)
+        if parsed is None:
+            continue
+        canonical, _stars, name, next_idx = parsed
+        if (
+            next_idx < n
+            and tokens[next_idx][1] == "("
+            and tokens[next_idx - 1][1] == name
+        ):
+            returns.setdefault(name, canonical)
+    return returns
+
+
+def _collect_ownership_private_field_accesses_in_text(
     rel_path: str,
     text: str,
-    *,
-    manifest: dict[str, Any] | None = None,
+    data: dict[str, Any],
 ) -> list[OwnershipFieldAccess]:
-    """Collect every non-owner private-struct field access in a production C/H file."""
-    if not is_ownership_field_scan_target(rel_path):
-        return []
-    data = manifest or OWNERSHIP_MANIFEST
+    """Type-bind `text` and collect non-owner private-struct field accesses."""
     type_index = ownership_struct_index(data)
     if not type_index:
         return []
     stripped = _strip_c_comments_and_strings(text)
     blanked = _blank_c_preprocessor_lines(stripped)
     all_tokens = _c_tokenize_ownership(blanked)
+    type_index = _ownership_extend_type_index_with_typedef_aliases(
+        all_tokens, type_index
+    )
+    function_returns = _ownership_local_function_return_types(
+        all_tokens, type_index, data
+    )
     token_offsets = [tok[2] for tok in all_tokens]
     defs = _c_function_definitions(blanked)
     prepared: list[tuple[list[tuple[str, str, int, int]], dict[str, str]]] = []
@@ -6669,7 +7249,7 @@ def collect_ownership_private_field_accesses(
                     if parsed is not None:
                         canonical, _stars, pname, next_p = parsed
                         params[pname] = canonical
-                        h = next_p + 1
+                        h = next_p
                     else:
                         h += 1
                     while h < j and all_tokens[h][1] != ",":
@@ -6700,6 +7280,7 @@ def collect_ownership_private_field_accesses(
             manifest=data,
             param_bindings=params,
             global_bindings=global_bindings,
+            function_return_types=function_returns,
         ))
     if global_scope_tokens:
         accesses.extend(_ownership_scan_region(
@@ -6707,12 +7288,26 @@ def collect_ownership_private_field_accesses(
             rel_path=rel_path,
             type_index=type_index,
             manifest=data,
+            function_return_types=function_returns,
         ))
     unique = {
         (a.path, a.line, a.struct, a.field, a.symbol, a.owner_group, a.file_group): a
         for a in accesses
     }
     return [unique[k] for k in sorted(unique)]
+
+
+def collect_ownership_private_field_accesses(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> list[OwnershipFieldAccess]:
+    """Collect every non-owner private-struct field access in a production C/H file."""
+    if not is_ownership_field_scan_target(rel_path):
+        return []
+    data = manifest or OWNERSHIP_MANIFEST
+    return _collect_ownership_private_field_accesses_in_text(rel_path, text, data)
 
 
 def scan_ownership_private_field_access(
@@ -6728,7 +7323,7 @@ def scan_ownership_private_field_access(
     activated at that stage are reported as violations (earlier accesses remain
     informational `pending_legacy` in `tools/ownership_metrics.py`). The default
     `None` reports every manifest private struct non-owner access; the repo-wide
-    `check_layers.py` pass explicitly uses `active_stage="P5.S2"`.
+    `check_layers.py` pass explicitly uses `active_stage="P6.S2"`.
     """
     data = manifest or OWNERSHIP_MANIFEST
     activations = data.get("group_activation", OWNERSHIP_GROUP_ACTIVATION)
@@ -6748,6 +7343,230 @@ def scan_ownership_private_field_access(
                 f"{access.struct}.{access.field} owned by {access.owner_group}"
             ),
         ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+# Runtime probe direct-field guard (P6.S3) ----------------------------------------------------------
+
+def _runtime_probe_exempt_files(manifest: dict[str, Any] | None = None) -> frozenset[str]:
+    data = manifest or OWNERSHIP_MANIFEST
+    section = data.get("runtime_probe_guard", {})
+    if not isinstance(section, dict):
+        section = {}
+    exempt = section.get("exempt_files", RUNTIME_PROBE_GUARD_EXEMPT_FILES)
+    return frozenset(Path(p).as_posix() for p in exempt)
+
+
+def is_runtime_probe_scan_target(
+    rel_path: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> bool:
+    """Return True for Python test/profiling probe sources covered by P6.S3."""
+    path = Path(rel_path).as_posix()
+    if path in _runtime_probe_exempt_files(manifest):
+        return False
+    if path.startswith("test/profiling/") and path.endswith(".py"):
+        return True
+    if path.startswith("test/test_") and path.endswith(".py") and path.count("/") == 1:
+        return True
+    return False
+
+
+def _python_docstring_constant_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = getattr(node, "body", ())
+            if body and isinstance(body[0], ast.Expr):
+                value = body[0].value
+                if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    ids.add(id(value))
+    return ids
+
+
+def collect_runtime_probe_direct_field_accesses_in_python(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    tree: ast.AST | None = None,
+) -> list[OwnershipFieldAccess]:
+    """Collect direct runtime private-field accesses embedded in a Python test source.
+
+    Only string-literal C code that references the manifest runtime types/accessors is
+    scanned (docstrings excluded). Full-type stack/static declarations and the
+    `litenpu_rt_workspace_cfg_t::sync_state` pointer API are declarations/assignments and
+    are not flagged; any direct member access on the three runtime structs (including
+    `*.sync_state->field` dereference) is reported with mapped Python source line.
+    """
+    data = manifest or OWNERSHIP_MANIFEST
+    path = Path(rel_path).as_posix()
+    if tree is None:
+        try:
+            tree = ast.parse(text, filename=path)
+        except SyntaxError:
+            return []
+    runtime_fields: dict[str, set[str]] = {}
+    all_fields: set[str] = set()
+    for key in RUNTIME_CALLER_ALLOCATED_STRUCTS:
+        spec = data.get("private_structs", {}).get(key, {})
+        fields = set(spec.get("fields", ()))
+        runtime_fields[key] = fields
+        all_fields.update(fields)
+    if not all_fields:
+        return []
+    field_re = re.compile(
+        r"\b(?:" + "|".join(re.escape(name) for name in sorted(all_fields)) + r")\b"
+    )
+    sync_fields = runtime_fields.get("litenpu_rt_sync_state_t", set())
+    sync_deref_re = re.compile(
+        r"(?:\.|->)\s*sync_state\s*(?:\.|->)\s*([A-Za-z_][A-Za-z0-9_]*)"
+    )
+    docstring_ids = _python_docstring_constant_ids(tree)
+    accesses: dict[tuple[int, str, str, str], OwnershipFieldAccess] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+            continue
+        if id(node) in docstring_ids:
+            continue
+        fragment = node.value
+        if "->" not in fragment and "." not in fragment:
+            continue
+        if (
+            "litenpu_rt_" not in fragment
+            and "litenpu_model_get_rt_model" not in fragment
+        ):
+            continue
+        if field_re.search(fragment) is None:
+            continue
+        base_line = int(getattr(node, "lineno", 1) or 1)
+        for access in _collect_ownership_private_field_accesses_in_text(
+            path, fragment, data
+        ):
+            if (
+                access.owner_group != "runtime"
+                or access.struct not in RUNTIME_CALLER_ALLOCATED_STRUCTS
+            ):
+                continue
+            mapped_line = base_line + int(access.line) - 1
+            key = (mapped_line, access.struct, access.field, access.symbol)
+            if key in accesses:
+                continue
+            accesses[key] = OwnershipFieldAccess(
+                path=path,
+                line=mapped_line,
+                symbol=access.symbol,
+                struct=access.struct,
+                field=access.field,
+                owner_group="runtime",
+                file_group=None,
+            )
+        stripped = _strip_c_comments_and_strings(fragment)
+        for match in sync_deref_re.finditer(stripped):
+            field = match.group(1)
+            if field not in sync_fields:
+                continue
+            rel_line = stripped[: match.start()].count("\n") + 1
+            mapped_line = base_line + rel_line - 1
+            key = (mapped_line, "litenpu_rt_sync_state_t", field, field)
+            if key in accesses:
+                continue
+            accesses[key] = OwnershipFieldAccess(
+                path=path,
+                line=mapped_line,
+                symbol=field,
+                struct="litenpu_rt_sync_state_t",
+                field=field,
+                owner_group="runtime",
+                file_group=None,
+            )
+    return [accesses[key] for key in sorted(accesses)]
+
+
+def scan_runtime_probe_python_source(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    tree: ast.AST | None = None,
+) -> list[Violation]:
+    """Return P6.S3 violations for direct runtime field accesses in test/profiling probes."""
+    if not is_runtime_probe_scan_target(rel_path, manifest=manifest):
+        return []
+    findings: list[Violation] = []
+    for access in collect_runtime_probe_direct_field_accesses_in_python(
+        rel_path, text, manifest=manifest, tree=tree
+    ):
+        findings.append(Violation(
+            rule=RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
+            path=access.path,
+            line=access.line,
+            symbol=access.symbol,
+            message=(
+                "test/profiling probe must use runtime accessors instead of direct "
+                f"private field {access.struct}.{access.field}"
+            ),
+        ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def collect_runtime_probe_direct_field_accesses(
+    repo_root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> list[OwnershipFieldAccess]:
+    """Collect direct runtime private-field accesses across test/profiling Python files."""
+    root = Path(repo_root)
+    data = manifest or OWNERSHIP_MANIFEST
+    accesses: list[OwnershipFieldAccess] = []
+    for rel in list_working_files(root):
+        if not is_runtime_probe_scan_target(rel, manifest=data):
+            continue
+        path = root / rel
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        accesses.extend(
+            collect_runtime_probe_direct_field_accesses_in_python(
+                rel, text, manifest=data
+            )
+        )
+    unique = {
+        (a.path, a.line, a.struct, a.field, a.symbol, a.owner_group): a
+        for a in accesses
+    }
+    return [unique[k] for k in sorted(unique)]
+
+
+def scan_runtime_probe_direct_field_access(
+    repo_root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = "P6.S3",
+) -> list[Violation]:
+    """Repo-level P6.S3 probe guard (`stage=None`/active P6.S3+ only)."""
+    data = manifest or OWNERSHIP_MANIFEST
+    if stage is not None and not ownership_stage_active(
+        stage, RUNTIME_PROBE_GUARD_ACTIVATION
+    ):
+        return []
+    findings = [
+        Violation(
+            rule=RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
+            path=access.path,
+            line=access.line,
+            symbol=access.symbol,
+            message=(
+                "test/profiling probe must use runtime accessors instead of direct "
+                f"private field {access.struct}.{access.field}"
+            ),
+        )
+        for access in collect_runtime_probe_direct_field_accesses(
+            repo_root, manifest=data
+        )
+    ]
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
@@ -6867,11 +7686,13 @@ def ownership_forbidden_include_reason(
             if not ownership_stage_active(stage, restricted.get("activation", "P5.S2")):
                 return None
             allowed = restricted.get("allowed", frozenset())
-            if file_path not in allowed:
+            allowed_headers = restricted.get("allowed_headers", frozenset())
+            if file_path not in allowed and file_path not in allowed_headers:
                 return (
                     True,
                     restricted.get("owner_group", source_group or "unmapped"),
-                    f"private header {base} may only be included by {sorted(allowed)}",
+                    f"private header {base} may only be included by "
+                    f"{sorted(allowed)}/{sorted(allowed_headers)}",
                 )
         # Validator internal header prefix is reserved to the five validator owner C files once active.
         if base.startswith("litenpu_plan_validator_") and base.endswith(".h"):
@@ -6969,15 +7790,18 @@ def _ownership_header_body_violations(
         if not ownership_stage_active(stage, activation):
             return findings
         # No struct/union/enum definitions with bodies (opaque forward declarations allowed).
-        for m in re.finditer(r"\b(?:struct|union)\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", stripped):
-            line = stripped[:m.start()].count("\n") + 1
-            findings.append(Violation(
-                rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
-                path=path,
-                line=line,
-                symbol="struct-definition",
-                message=f"{name} is declaration-only; struct definitions are forbidden",
-            ))
+        # Private layout headers that explicitly permit inline type definitions (runner split
+        # layout header) still forbid function bodies, static inline logic, and mutable globals.
+        if not restricted.get("allow_type_definitions", False):
+            for m in re.finditer(r"\b(?:struct|union)\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", stripped):
+                line = stripped[:m.start()].count("\n") + 1
+                findings.append(Violation(
+                    rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                    path=path,
+                    line=line,
+                    symbol="struct-definition",
+                    message=f"{name} is declaration-only; struct definitions are forbidden",
+                ))
         # No static inline / function bodies.
         for m in re.finditer(r"\bstatic\s+inline\b", stripped):
             line = stripped[:m.start()].count("\n") + 1
@@ -6987,6 +7811,17 @@ def _ownership_header_body_violations(
                 line=line,
                 symbol="static inline",
                 message=f"{name} is declaration-only; static inline bodies are forbidden",
+            ))
+        for m in re.finditer(
+            r"\b[A-Za-z_][A-Za-z0-9_]*\s*\([^;{}]*\)\s*\{", stripped
+        ):
+            line = stripped[:m.start()].count("\n") + 1
+            findings.append(Violation(
+                rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                path=path,
+                line=line,
+                symbol="function-body",
+                message=f"{name} is declaration-only; function bodies are forbidden",
             ))
         # No mutable global definitions at file scope. Split top-level `;` statements;
         # allow preprocessor/include-guard lines, typedefs, opaque struct/union forward
@@ -7148,6 +7983,13 @@ def ownership_include_closure_violations(
 _OWNERSHIP_CALL_KEYWORDS = frozenset({
     "if", "for", "while", "switch", "case", "return", "else", "do", "sizeof",
     "typeof", "__typeof__", "_Alignof", "alignof", "offsetof", "defined",
+    # C declaration/type keywords are never direct callees (they can precede a
+    # syntactic `(` in declarations such as `int (*fn)(void)`).
+    "auto", "bool", "char", "const", "double", "enum", "extern", "float",
+    "inline", "int", "long", "register", "restrict", "short", "signed",
+    "static", "struct", "typedef", "union", "unsigned", "void", "volatile",
+    "_Bool", "_Static_assert", "static_assert", "__attribute__",
+    "__extension__", "asm", "__asm__",
 })
 
 
@@ -7167,7 +8009,13 @@ def _ownership_call_tier(rel_path: str, manifest: dict[str, Any]) -> int:
 
 
 def _ownership_collect_header_inline_symbols(root: Path) -> frozenset[str]:
-    """Collect static inline helper names defined in production driver headers."""
+    """Collect production function names defined in driver headers.
+
+    This covers both `static inline` helpers and the few shared implementation
+    headers (for example `litenpu_pool_impl.h`) that define out-of-line helpers
+    included by common `.c` modules. Those names are known resolved symbols, not
+    unresolved external calls, for the representative call-chain audit.
+    """
     root = Path(root)
     symbols: set[str] = set()
     driver_root = root / "driver"
@@ -7181,11 +8029,16 @@ def _ownership_collect_header_inline_symbols(root: Path) -> frozenset[str]:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        blanked = _blank_c_preprocessor_lines(_strip_c_comments_and_strings(text))
+        raw = _strip_c_comments_and_strings(text)
+        blanked = _blank_c_preprocessor_lines(raw)
+        for name, _is_static, _line, _body_start, _body_end in _c_function_definitions(blanked):
+            symbols.add(name)
+        # Keep the explicit static-inline regex as a fallback for unusual
+        # declarations the generic top-level definition scanner may skip.
         for match in re.finditer(
             r"\bstatic\s+inline\b[^;{}()]*?\b([A-Za-z_][A-Za-z0-9_]*)\s*\("
             r"[^;{}]*\)\s*\{",
-            blanked,
+            raw,
         ):
             symbols.add(match.group(1))
     return frozenset(symbols)
@@ -7218,6 +8071,17 @@ def _ownership_collect_call_graph(
         token_offsets = [t[2] for t in tokens]
         spans = _c_function_definitions(blanked)
         tier = _ownership_call_tier(rel, data)
+        # Local/parameter function-pointer names (`(*fn)(...)`) are invoked
+        # indirectly; they are not unresolved direct symbol calls.
+        indirect_fp_names: set[str] = set()
+        for idx in range(len(tokens) - 3):
+            if (
+                tokens[idx][1] == "("
+                and tokens[idx + 1][1] == "*"
+                and tokens[idx + 2][0] == "ident"
+                and tokens[idx + 3][1] == ")"
+            ):
+                indirect_fp_names.add(tokens[idx + 2][1])
         for name, is_static, line, body_start, body_end in spans:
             calls: list[dict[str, Any]] = []
             # Tokenize only body tokens for call extraction.
@@ -7229,13 +8093,26 @@ def _ownership_collect_call_graph(
                     continue
                 if tok[1].isupper() or tok[1].startswith("LITENPU_"):
                     continue
-                # Direct call: identifier `(`.
+                # Direct call: identifier `(`. Calls may appear after `(` or `)`
+                # (conditions, parens, `(void)` expressions); only member calls
+                # (`->`/`.`) and known indirect function-pointer variables are skipped.
                 if idx + 1 < len(body_tokens) and body_tokens[idx + 1][1] == "(":
                     prev = body_tokens[idx - 1][1] if idx > 0 else None
                     if prev in ("->", "."):
                         continue
-                    # Skip declarations/function pointer patterns/casts like `(void)`.
-                    if prev in ("(", ")"):
+                    if tok[1] in indirect_fp_names:
+                        continue
+                    # Function-pointer declaration type prefix:
+                    # `ret_type (*name)(args)` must not be read as a call to
+                    # `ret_type(...)`.
+                    if (
+                        idx + 5 < len(body_tokens)
+                        and body_tokens[idx + 1][1] == "("
+                        and body_tokens[idx + 2][1] == "*"
+                        and body_tokens[idx + 3][0] == "ident"
+                        and body_tokens[idx + 4][1] == ")"
+                        and body_tokens[idx + 5][1] == "("
+                    ):
                         continue
                     calls.append({
                         "callee": tok[1],
@@ -7243,14 +8120,11 @@ def _ownership_collect_call_graph(
                         "kind": "direct",
                         "indirect": None,
                     })
-                # Backend ops leaf marker: `...->ops->submit(...)` / `kops->submit(...)`.
-                if idx + 2 < len(body_tokens) and body_tokens[idx + 1][1] == "->" and body_tokens[idx + 2][1] == "ops":
-                    pass
-            # Detect `dev->ops->...(` and `kops->...(` leaf markers by scanning token window.
+            # Detect `dev->ops->...(` / `...->kops->...(` / `kops->...(` leaf markers.
             for idx in range(len(body_tokens) - 3):
                 if (
                     body_tokens[idx + 1][1] == "->"
-                    and body_tokens[idx + 2][1] == "ops"
+                    and body_tokens[idx + 2][1] in ("ops", "kops")
                     and body_tokens[idx + 3][1] == "->"
                 ):
                     if idx + 5 < len(body_tokens) and body_tokens[idx + 4][0] == "ident" and body_tokens[idx + 5][1] == "(":
@@ -7270,6 +8144,21 @@ def _ownership_collect_call_graph(
                 ):
                     calls.append({
                         "callee": f"kops->{body_tokens[idx + 2][1]}",
+                        "line": body_tokens[idx + 2][3],
+                        "kind": "backend_ops",
+                        "indirect": None,
+                    })
+            # Direct `ops->field(...)` on a locally named backend-ops table.
+            for idx in range(len(body_tokens) - 3):
+                if (
+                    body_tokens[idx][1] == "ops"
+                    and body_tokens[idx + 1][1] == "->"
+                    and (idx == 0 or body_tokens[idx - 1][1] != ">")
+                    and body_tokens[idx + 2][0] == "ident"
+                    and body_tokens[idx + 3][1] == "("
+                ):
+                    calls.append({
+                        "callee": f"backend_ops->{body_tokens[idx + 2][1]}",
                         "line": body_tokens[idx + 2][3],
                         "kind": "backend_ops",
                         "indirect": None,
@@ -7377,6 +8266,11 @@ def analyze_ownership_call_chains(
                     continue
                 targets = defs.get(callee, [])
                 if not targets:
+                    if callee in header_inline_symbols:
+                        # Header-defined helper (static inline or shared impl
+                        # header): a known resolved symbol, not an unresolved
+                        # external call.
+                        continue
                     if callee and not callee.startswith(("backend_ops", "kops")) and not callee.startswith("__"):
                         unresolved_key = (
                             entry_name, cur["name"], callee, cur["path"], call["line"],
@@ -7391,8 +8285,7 @@ def analyze_ownership_call_chains(
                             "chain": [c.get("symbol", c.get("name", "")) for c in chain],
                             "reason": "unresolved_symbol",
                         })
-                        if callee not in header_inline_symbols:
-                            unresolved_external.append(callee)
+                        unresolved_external.append(callee)
                     continue
                 same_file = [d for d in targets if d["path"] == cur["path"]]
                 target = sorted(same_file or targets, key=lambda d: (d["path"], d["line"], d["name"]))[0]
@@ -7471,6 +8364,23 @@ def analyze_ownership_call_chains(
         } for d in chain_defs]
         final_tier = int(chain_defs[-1].get("tier", 2))
         complete = bool(leaf_complete and (final_tier >= 2))
+        # Any unresolved non-ops/external symbol encountered on a function of
+        # the selected representative chain (before reaching the Tier2/Tier3
+        # leaf) makes that representative chain incomplete. Unresolved symbols
+        # only in non-representative auxiliary branches remain informational in
+        # `unresolved_calls`.
+        chain_node_keys = {
+            (d["path"], d["name"])
+            for d in chain_defs
+            if not d.get("backend_leaf")
+        }
+        on_chain_unresolved = any(
+            rec["entry"] == entry_name
+            and (rec["path"], rec["caller"]) in chain_node_keys
+            for rec in unresolved.values()
+        )
+        if on_chain_unresolved:
+            complete = False
         call_chains.append({
             "entry": entry_name,
             "chain": chain_records,
@@ -7486,6 +8396,82 @@ def analyze_ownership_call_chains(
         "direct_bypass_calls": direct_bypass,
         "unresolved_calls": unresolved_list,
     }
+
+
+def ownership_forwarding_only_wrapper_findings(
+    root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Report unallowlisted forwarding-only wrappers on representative call chains.
+
+    Public Tier0 entry thin-shell wrappers (`litenpu_context_*`/`litenpu_session_*`)
+    are expected by design. Any other chain node whose entire body is a single
+    direct call/return-forward to another production function is a forwarding-only
+    wrapper layer; existing meaningful adapter wrappers are explicitly allowlisted
+    in `OWNERSHIP_MANIFEST["call_chain_forwarding_wrapper_allowlist"]`.
+    """
+    data = manifest or OWNERSHIP_MANIFEST
+    root = Path(root)
+    allowlist = frozenset(data.get("call_chain_forwarding_wrapper_allowlist", ()))
+    analysis = analyze_ownership_call_chains(root, manifest=data)
+    findings: list[dict[str, Any]] = []
+    body_cache: dict[str, list[tuple[str, int, int, int]]] = {}
+    for chain in analysis["call_chains"]:
+        nodes = chain.get("chain", [])
+        for index, node in enumerate(nodes[1:], start=1):
+            if int(node.get("tier", 2)) >= 3:
+                continue
+            symbol = node["symbol"]
+            if symbol in allowlist:
+                continue
+            rel = node["path"]
+            if rel not in body_cache:
+                try:
+                    raw = (root / rel).read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    body_cache[rel] = []
+                else:
+                    stripped = _blank_c_preprocessor_lines(
+                        _strip_c_comments_and_strings(raw)
+                    )
+                    body_cache[rel] = list(_c_function_definitions(stripped))
+            candidate_defs = [
+                d for d in body_cache[rel] if d[0] == symbol
+            ]
+            if not candidate_defs:
+                continue
+            exact = [d for d in candidate_defs if d[2] == int(node.get("line", 0))]
+            name, _is_static, line, body_start, body_end = (
+                exact[0] if exact else candidate_defs[0]
+            )
+            try:
+                raw = (root / rel).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            stripped = _blank_c_preprocessor_lines(
+                _strip_c_comments_and_strings(raw)
+            )
+            body = stripped[body_start:body_end].strip()
+            match = re.fullmatch(
+                r"(?:return\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\([^{};]*\)\s*;?",
+                body,
+                re.S,
+            )
+            if not match:
+                continue
+            findings.append({
+                "entry": chain["entry"],
+                "path": rel,
+                "line": int(line),
+                "symbol": symbol,
+                "target": match.group(1),
+            })
+    unique = {
+        (f["entry"], f["path"], f["line"], f["symbol"], f["target"]): f
+        for f in findings
+    }
+    return [unique[k] for k in sorted(unique)]
 
 
 # Session shell scanner (P5.S3; RULE_SESSION_SHELL_OWNERSHIP) --------------------------------------
@@ -9090,10 +10076,10 @@ def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[V
         findings.extend(scan_phase3a_dynamic_dispatch(rel_path, text))
         findings.extend(scan_cpu_fallback_freeze(rel_path, text))
         findings.extend(scan_ownership_private_field_access(
-            rel_path, text, active_stage="P5.S2"
+            rel_path, text, active_stage="P6.S2"
         ))
         findings.extend(scan_ownership_include_direction(
-            rel_path, text, stage="P5.S2"
+            rel_path, text, stage="P6.S2"
         ))
     return findings
 
@@ -9421,6 +10407,7 @@ def check_repo(
         if suffix == ".py":
             need_import = _python_import_scan_needed(rel, text)
             need_phase3a_dynamic = is_phase3a_approved_layout_plan_module(rel)
+            need_runtime_probe = is_runtime_probe_scan_target(rel)
             need_source_list = (
                 not rel.startswith(_SOURCE_LIST_SKIP_PREFIXES)
                 and bool(source_list_prefilter.search(text))
@@ -9430,6 +10417,7 @@ def check_repo(
                 or need_source_list
                 or need_phase3a_dynamic
                 or need_phase4_v6_only
+                or need_runtime_probe
             ):
                 try:
                     parsed_tree = ast.parse(text, filename=rel)
@@ -9451,6 +10439,12 @@ def check_repo(
                         findings.extend(scan_phase3a_dynamic_dispatch(
                             rel, text, tree=parsed_tree
                         ))
+            elif need_runtime_probe and parse_failed is not None:
+                findings.append(parse_failed)
+            if need_runtime_probe and parsed_tree is not None:
+                findings.extend(scan_runtime_probe_python_source(
+                    rel, text, tree=parsed_tree
+                ))
             if rel.startswith("core/"):
                 findings.extend(scan_core_rtl_source(rel, text))
             if need_source_list and parsed_tree is not None:

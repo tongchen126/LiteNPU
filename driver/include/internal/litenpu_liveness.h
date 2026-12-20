@@ -269,19 +269,6 @@ int litenpu_liveness_analyze_plan(
     uint32_t                             capacity,
     uint32_t                            *count_out);
 
-/*
- * Conservative caller-view overlap check for two IO views sharing direct
- * external/BO memory: returns true when their logical byte spans overlap
- * (same BO or same non-NULL host data pointer with overlapping ranges).
- * Deterministic and allocation-free; implemented in the execution-core user-tensor boundary
- * module so the liveness analyzer consumes only normalized view metadata.
- */
-bool litenpu_liveness_views_alias(
-    const litenpu_tensor_view_t *a,
-    uint32_t                     a_bytes,
-    const litenpu_tensor_view_t *b,
-    uint32_t                     b_bytes);
-
 #ifdef __cplusplus
 }
 #endif

@@ -139,7 +139,7 @@
  * for arbitrary (including unaligned) scratch bases (20,216 B LP64 / 15,576 B
  * RV32 required_bytes <= 20,480 B, computed by
  * `litenpu_runner_scratch_layout_calc()` and compile-time bounded in
- * `litenpu_runner.c`; unaligned-base `total_bytes` remains below
+ * `litenpu_runner_async.c`; unaligned-base `total_bytes` remains below
  * `required_bytes`). Hosted builds allocate exact scratch via host hooks.
  */
 #ifndef LITENPU_RUNNER_STATIC_SCRATCH_BYTES

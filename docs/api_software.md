@@ -203,8 +203,8 @@ Consolidated limits:
 | `CommandRing v2` order / default | 5..16 (`32 … 65536` descriptors), default 10 | `software/include/litenpu_abi.h:80-83` |
 | Fence wait timeout default | 5000 ms | `driver/common/litenpu_internal.h:82-83` |
 | Hardware DMA timeout default | `0x00100000` cycles | `software/include/litenpu_abi.h:50-51` |
-| Async slot bookkeeping capacity per session | 8 with host allocator; 4 without; 2 in bare-metal profile. A context permits one active in-flight request; a session may hold multiple in-flight async requests across lazily grown runner arena slices up to its async-slot/runner-arena capacity (deterministic `LITENPU_ERR_BUSY` when exhausted; kernel graph-cache, ONCHIP, and mixed shared-root slices are supported up to achieved capacity; compatible width-32 windows, including demoted-ONCHIP batch4, share the single baked descriptor copy and one graph handle with per-item bindings, while only shifted/mixed shared-root windows use independent per-slot stream templates and graph handles per distinct window; ONCHIP workspaces demote to DDR ARENA fallback when admitted with fallback enabled; width-64 relocation, strict ONCHIP without fallback admission, and non-host-visible workspace roots stay depth-1/serial) | `driver/common/litenpu_exec_async.c`, `driver/common/litenpu_exec_core.c`, `driver/common/litenpu_runner.c` |
-| Zero-malloc pools: models / sessions / delegates / contexts / runners | 4 / 4 / 4 / 4 / 4 (bare-metal profile defaults 2 models / 4 sessions / 1 delegate / 4 contexts / 4 runners) | `driver/common/litenpu_exec_core.c`, `driver/common/litenpu_exec_async.c`, `driver/common/litenpu_model.c`, `driver/common/litenpu_runner.c` |
+| Async slot bookkeeping capacity per session | 8 with host allocator; 4 without; 2 in bare-metal profile. A context permits one active in-flight request; a session may hold multiple in-flight async requests across lazily grown runner arena slices up to its async-slot/runner-arena capacity (deterministic `LITENPU_ERR_BUSY` when exhausted; kernel graph-cache, ONCHIP, and mixed shared-root slices are supported up to achieved capacity; compatible width-32 windows, including demoted-ONCHIP batch4, share the single baked descriptor copy and one graph handle with per-item bindings, while only shifted/mixed shared-root windows use independent per-slot stream templates and graph handles per distinct window; ONCHIP workspaces demote to DDR ARENA fallback when admitted with fallback enabled; width-64 relocation, strict ONCHIP without fallback admission, and non-host-visible workspace roots stay depth-1/serial) | `driver/common/litenpu_exec_async.c`, `driver/common/litenpu_exec_core.c`, `driver/common/litenpu_runner.c`, `driver/common/litenpu_runner_async.c` |
+| Zero-malloc pools: models / sessions / delegates / contexts / runners | 4 / 4 / 4 / 4 / 4 (bare-metal profile defaults 2 models / 4 sessions / 1 delegate / 4 contexts / 4 runners) | `driver/common/litenpu_exec_core.c`, `driver/common/litenpu_exec_async.c`, `driver/common/litenpu_model.c`, `driver/common/litenpu_runner.c`, `driver/common/litenpu_runner_templates.c` |
 | Static I/O arrays without a host allocator | 16 per model/session/context | `driver/common/litenpu_exec_io.c`, `driver/common/litenpu_exec_async.c`, `driver/common/litenpu_exec_core.c` |
 
 Status codes (`litenpu.h:52-77`; strings from `litenpu_strerror()`, `driver/common/litenpu_bo.c:1230-1261`):
@@ -588,6 +588,40 @@ bytes) and are built as internal `lp_load_diag_t` values (from model slot metada
 availability) then filled through the same single conversion helper with no stored public
 snapshot.
 
+**Runtime caller-allocated types and narrow accessor API (P6.S2 / P6.S3):** the three
+caller-allocated runtime structs `litenpu_rt_sync_state_t`, `litenpu_rt_model_t`, and
+`litenpu_rt_workspace_t` remain complete type definitions in the shared internal
+`driver/include/internal/litenpu_runtime.h` so stack/static allocation, the
+`litenpu_rt_workspace_cfg_t::sync_state` pointer API, and the zero-heap/static-pool/RV32 profile
+stay unchanged (no opaque creation API). Non-owner code reads runtime state through the narrow
+accessors/mutators declared in `litenpu_runtime.h` and implemented in `litenpu_runtime.c`
+(31 model accessors/setters, 38 workspace accessors, 19 sync-sidecar read accessors/mutators):
+model getters such as `litenpu_rt_model_get_loaded()`/`get_diag()`/`get_header()`/
+`get_pkg_blob()`/`get_pkg_bytes()`/`get_constants_meta()`/`get_shared_templates*()`/
+`get_plan_cache*()`/`get_caps()`/`get_core_id()`/`get_preferred_core()`/`get_inputs()`/
+`get_outputs()`/`get_onchip_required_bytes()`/`get_model_bo_required_bytes()`/
+`get_load_available_bytes()`/`is_initialized()` plus `litenpu_rt_model_set_plan_cache()`;
+workspace getters such as `litenpu_rt_workspace_state()`/`required_bytes()`/`get_diag()`/
+`is_initialized()`/`get_lifecycle_state()`/`get_scratch*()`/`get_onchip_*()`/
+`get_sync_state*()`/`get_slot_count()`/`get_caps()`/`get_device()`/`get_model()`; and
+sync-sidecar getters plus targeted mutators (`litenpu_rt_sync_state_bind_version()`,
+`mutation_generation()`, `cache_bind_version()`, `range_used()`, `bind_valid()`,
+`bind_epoch_seen()`, `bind_epoch_valid()`, `cache_entries_const()`, `ranges_const()`,
+`cache_prepare()`, `cache_reserve()`, `cache_entry_store()`, `cache_entry_invalidate()`,
+`range_store()`, `set_range_used()`, `set_bind_valid()`). The `OWNERSHIP_MANIFEST`
+`runtime_caller_allocated` contract lists the complete structs, required accessor
+declarations/definitions, and readonly views vs owner-private mutable fields; production
+non-owners that directly access runtime fields (direct/value/deref/cast/alias/chained/
+accessor-return expressions) fail the ownership guard, while `litenpu_runtime.h` remains a
+shared-include header. In P6.S3 all runtime/workspace/model/sync test and profiling probes
+are migrated to these accessors/mutators while continuing to compile against the complete
+types for stack/static allocation and the `litenpu_rt_workspace_cfg_t::sync_state` pointer
+API; the new `runtime_probe_direct_field_access` rule detects direct field access in embedded
+C harness strings (including comments/strings exclusion, declaration/parameter/cast/alias/
+chain/accessor-return binding, and `*.sync_state->field` dereference) across
+`test/test_*.py`/`test/profiling/**/*.py` (only the guard fixture suite is exempt), and no
+test field-exposing header or macro is permitted.
+
 `litenpu_session_create()` and `litenpu_model_create_context()` call
 `litenpu_runner_create_from_model()`, sharing the model's immutable runtime model and immutable
 model-owned BOs without duplicating weights/epilogue/constants. Each session/context allocates
@@ -739,9 +773,19 @@ and bumps `bind_version`/`mutation_generation` so cached ranges are reset lazily
 sync via `cache_bind_version != bind_version`.
 Runner scratch regions (per-runner cache, async header, async slot states, slice BO views, and
 async input/output descriptor areas) are computed by one internal layout helper
-(`litenpu_runner_scratch_layout_calc()` in `litenpu_runner.c`, declared in
-`litenpu_runner_internal.h`) used for cache lookup, async init, required-scratch sizing,
-runner creation, and layout/bounds validation. Offsets are relative to the supplied scratch
+(`litenpu_runner_scratch_layout_calc()` in `litenpu_runner_async.c`, declared in
+`litenpu_runner_internal.h`; runner split layout types and alignment/capacity constants live in
+`litenpu_runner_private.h`) used for cache lookup, async init, required-scratch sizing,
+runner creation, and layout/bounds validation; shared `runner_scratch_align_off()` (helper and
+hot-path async lookup) and `runner_desc_strides()` (layout helper and batch-state sizing/init)
+own alignment/stride arithmetic once, explicit region-order/non-overlap/capacity invariants and
+compile-time `LITENPU_RUNNER_SCRATCH_WORST_CASE_BYTES <= LITENPU_RUNNER_STATIC_SCRATCH_BYTES`
+assertions bind the helper to the static profile capacity (an oversized static-profile request
+returns `LITENPU_ERR_ARENA_TOO_SMALL` instead of silently reducing async slots), and kernel
+batch group-submission state lives in a dedicated explicit `batch_state` substructure with
+independent host-allocation/lifecycle (not an implicit `kg_cache` tail; eligible host runners
+allocate `kg_cache` and `batch_state` separately, with warm inference allocation behavior
+unchanged). Offsets are relative to the supplied scratch
 base, and every region start (`base + cache_off`, `base + async_off`, `base + slots_off`,
 `base + slice_off`, `base + desc_off`) is 64-byte aligned in absolute memory for arbitrary
 bases, including unaligned caller scratch buffers: with base misalignment `m`, `cache_off =
@@ -754,9 +798,9 @@ header alignment). Measured LP64 contract: aligned 1/1/6/4 `async_off=5504`,
 (`async_bytes=14,528`), `total_bytes=20,032`, `required_bytes=20,216`; max unaligned
 `total_bytes=10,687` (1/1/6/4) / `20,095` (32/32/16/4), all <= `required_bytes`; RV32
 worst-case `required_bytes=15,576`. The async header hot-path lookup computes the same absolute
-64-byte-aligned cache-end address (`align_up(cache + sizeof(cache), 64)`) directly instead of
-re-evaluating the full layout helper per async item, so init/get/helper agree for aligned and
-unaligned bases.
+64-byte-aligned cache-end address via the shared `runner_scratch_align_off()` primitive instead
+of re-evaluating the full layout helper per async item, so init/get/helper agree for aligned
+and unaligned bases.
 
 **Input/output staging and prepack (Phase 5):** FP32 inputs with strided views or `NCHW`/`NCL`
 layout transforms are fused-quantized and re-laid-out in one pass into staging by
@@ -786,16 +830,18 @@ approved `lp_layout_*` helpers. In the current tree the legacy descriptor emitte
 removed: `litenpu_emit_*` definitions/calls and `litenpu_cmd_builder_ops.c`/
 `litenpu_cmd_builder_internal.h` are gone, `compiler/plan_emitter.py` is the sole op→64B
 `HWTileDesc` emitter, and `litenpu_cmd_builder.c` is a 132-line graph container/reloc/finalize
-module (33 `driver/common/*.c` modules; literal §5.7 raw grep 21/33 is informational only, not an
+module (37 `driver/common/*.c` modules including the P6.S1 split runner owner modules;
+literal §5.7 raw grep 24/37 is informational only, not an
 acceptance claim). Ownership/declaration-only header rules and the Phase 6 descriptor guards
 (`descriptor_emitter_reintroduction`, `descriptor_bitfield_mirror`,
-`kernel_handwritten_op_branch`; baseline 26 entries after P5.S1 source-list cleanup) are enforced by
+`kernel_handwritten_op_branch`; baseline 25 entries after P6.S1 profiling-probe source-list cleanup) are enforced by
 `tools/check_layers.py` + `test_p3a_boundary_rules.py` + `test_phase6_lint_rules.py` and
 cross-module static body/pattern guards (including `test_layout_runtime_residuals.py`).
-P5.S2–P5.S4 ownership guards add `OWNERSHIP_MANIFEST`/`OWNERSHIP_RULES`
+P5.S2–P5.S4, P6.S1, P6.S2, P6.S3, and P6.S4 ownership guards add `OWNERSHIP_MANIFEST`/`OWNERSHIP_RULES`
 (`ownership_private_field_access`, `ownership_include_direction`,
-`session_shell_ownership`, `single_error_diag_owner_failures`; never baselined) plus
-`tools/ownership_metrics.py --stage P5.S2`/`--stage P5.S3`/`--stage P5.S4`/`--stage P5`
+`session_shell_ownership`, `single_error_diag_owner_failures`,
+`runtime_probe_direct_field_access`; never baselined) plus
+`tools/ownership_metrics.py --stage P5.S2`/`--stage P5.S3`/`--stage P5.S4`/`--stage P5`/`--stage P6.S1`/`--stage P6.S2`/`--stage P6.S3`/`--stage P6.S4`/`--stage P6`
 deterministic JSON gates and `test/test_ownership_rules.py` synthetic positive/negative tests.
 P5.S4 `single_error_diag_owner_failures` enforces the single per-core `last_error[]` storage
 member in `litenpu_exec_error_internal.h` (`struct litenpu_exec_error_state`, which also holds
@@ -809,7 +855,69 @@ helpers, aliases, and multiline macros fail). `--stage P5.S4`/`--stage P5` activ
 `single_error_diag_owner_failures=0`, `last_error_storage_declarations==1`,
 `call_chain_max_hops<=3` with recorded `call_chain_hop_baseline=3`, `direct_bypass_calls=0`,
 and complete representative call chains alongside the P5.S2/P5.S3 metrics; P5.S2/P5.S3
-activation stays unchanged. P5.S3 makes
+activation stays unchanged. `--stage P6.S1` keeps those P5 metrics active and adds the runner
+split include-direction/restricted-header edges (runtime/runner private-field thresholds stay
+informational `pending_legacy` until `--stage P6.S2`). `--stage P6.S2` keeps the same active
+metric keys/thresholds and activates the `runtime`/`runner`/`executor`/`liveness`/`layout`/
+`plan_cache`/`bo`/`backend`/`cmd_builder`/`cpu_fallback`/`diag_*` owner-group field rules (the
+scheduler owner group's `litenpu_sched_job_slot_t` fields remain pending until P7.S2):
+non-owner direct mutable-private accesses to runner/workspace/runtime fields must be zero (`cross_layer_private_field_accesses=0`,
+`ownership_include_direction=0`), and metrics reports the informational H1 runtime contract
+`runtime_caller_allocated_contract_failures` (complete caller-allocated type definitions plus
+all required narrow accessor/mutator declarations in `litenpu_runtime.h` and non-static
+definitions in `litenpu_runtime.c`; checked fail-closed by
+`ownership_manifest_completeness_failures`/`test_ownership_rules.py`). The manifest
+`runtime_caller_allocated` section registers the `runtime` owner group (`litenpu_runtime.c`/
+`litenpu_runtime_diag.c`), complete structs `litenpu_rt_sync_state_t`/`litenpu_rt_model_t`/
+`litenpu_rt_workspace_t`, readonly accessor views, and required accessor/mutator lists; the
+scanner binds declarations/parameters/casts/aliases/chains and accessor-call return types via
+`function_return_types` while `litenpu_runtime.h` remains shared-include allowed. P6.S2 adds
+runtime-owned hot-path snapshot/predicate/preparation helpers alongside the 88 required narrow
+accessors (`litenpu_rt_hot_view_get`, `litenpu_rt_hot_view_get_bindings`,
+`litenpu_rt_cache_ws_view_get`, `litenpu_rt_workspace_get_scratch_view`,
+`litenpu_rt_workspace_batch_view_get`, `litenpu_rt_workspace_sync_begin_cache_view`,
+`litenpu_rt_sync_state_cache_view`, `litenpu_rt_workspace_bindings_cached_valid`) plus
+range-sync prevalidated add fast paths and the internal `litenpu_exec_run_sync_cached_view()`
+executor entry so production callers keep using runtime-owned accessors without direct field
+access while preserving P6.S1 timing (<5% regression vs P5/P6.S1); all snapshot/view outputs are
+caller-owned by-value copies/views and the runtime owner remains the sole field reader.
+P6.S3 completes the runtime probe migration and adds the active
+`runtime_probe_direct_field_accesses=0` metric and `runtime_probe_direct_field_access` rule:
+`test/test_*.py` and `test/profiling/**/*.py` embedded C harness strings are parsed with
+docstring/comment/string exclusions and type-bound field detection (only
+`test/test_ownership_rules.py` synthetic fixtures are exempt); allowed usage is accessor-only
+reading/mutation plus full-type stack/static declarations and `wcfg.sync_state` assignment.
+The `runtime_caller_allocated` manifest completeness tests validate every complete runtime
+struct field and its readonly vs owner-private mutable split, required accessor declarations
+in `litenpu_runtime.h`, and non-static definitions in `litenpu_runtime.c`; runtime/workspace
+`pending_legacy` stays empty. P6.S3/S4/P6/P7/P8/P10 retain the probe threshold (P6.S2 keeps its
+original eight active keys/thresholds). `--stage P6.S4`/`--stage P6` complete the
+forwarding-wrapper/jump-chain convergence, graph-handle ownership unification, and final
+call-chain audit with the same 9-key P6 active set: `call_chain_max_hops<=3` (recorded
+baseline 3), `direct_bypass_calls=0`, all 12 representative `call_chains[].complete=true`
+(public `litenpu_context_*`/`litenpu_session_*` -> Tier1 execution core -> Tier2
+runner/executor/scheduler/runtime helpers -> Tier3 `backend_ops`/backend leaf), and
+representative `unresolved_calls=[]`; any unresolved non-ops/external symbol on a selected
+representative chain records `unresolved_calls` and fails `call_chain_incomplete:<entry>`,
+while non-representative auxiliary unknown symbols remain informational only. The call-graph
+scanner resolves header-defined helpers, calls inside conditions/parentheses, and skips
+indirect function-pointer calls; `ownership_forwarding_only_wrapper_findings()` with
+`OWNERSHIP_MANIFEST["call_chain_forwarding_wrapper_allowlist"]` rejects new forwarding-only
+wrappers on representative chains, and kernel graph handles are owned solely by the runner
+(`litenpu_runner_kernel_graph_bind_request`/`commit_prepared`/`invalidate_active`; core/entry
+never directly dereference `prepared_graph`/`kernel_graph_handle`). Future P7/P8 metrics
+remain fail-closed. P6.S1 splits the single `runner` owner group into
+`litenpu_runner.c` (lifecycle/init/destroy, host/device helpers, introspection),
+`litenpu_runner_io.c` (IO/prepack/cache/direct-IO/pinning/copies plus hot IO stats/workspace-sync
+helpers), `litenpu_runner_templates.c` (templates/reloc/baking), `litenpu_runner_kg.c`
+(kernel graph cache/CRC/bindings), `litenpu_runner_async.c` (synchronous/async/batch execution
+orchestration, scratch layout/async slots/batch, hot execution helpers/flag validation),
+and retained `litenpu_runner_rows.c`; `litenpu_runner_internal.h` is declaration-only and
+allowed for runner modules plus existing core callers `litenpu_exec_{core,io,async}.c`, while
+owner-only `litenpu_runner_private.h` is declaration-only type layout (no function bodies/static
+inline/mutable globals; explicit `allowed_headers` edge to `litenpu_runner_internal.h`). All
+new runner `.c`/`.h` plus prefix `litenpu_runner_` are in kernel forbidden basename/prefix sets
+(unchanged public exports / `litenpu_runner.c` no longer monolithic). P5.S3 makes
 Session/Context thin shells: only `litenpu_session.c`/`litenpu_session.h` are allowed
 for the session prefix (`litenpu_session_internal.h` is deleted), handle structs expose
 only `{core, owns_heap_struct, static_slot}`, function-like/member/call macros and shell
@@ -1423,10 +1531,12 @@ were not introduced by Phase 6 and 3 Phase 6 suites carry conditional host-compi
 > (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`; Phase 5 committed at `0e4b5da`).** Derived from
 > `driver/common/` (`litenpu_internal.h`, `litenpu_pool.c`, `litenpu_bo.c`, `litenpu_context.c`,
 > `litenpu_exec_core.c`, `litenpu_exec_io.c`, `litenpu_exec_shape_cache.c`,
-> `litenpu_exec_async.c`, `litenpu_exec_error.c`, `litenpu_runner.c`, `litenpu_session.c`,
+> `litenpu_exec_async.c`, `litenpu_exec_error.c`, `litenpu_runner.c`, `litenpu_runner_io.c`,
+> `litenpu_runner_templates.c`, `litenpu_runner_kg.c`, `litenpu_runner_async.c`,
+> `litenpu_runner_rows.c`, `litenpu_session.c`,
 > `litenpu_model.c`, `litenpu_plan_loader.c`, `litenpu_runtime.c`) and `driver/include/internal/` (`litenpu_runtime_config.h`,
 > `litenpu_pool.h`/`litenpu_pool_impl.h`, `litenpu_cmd_builder.h`, `litenpu_runtime.h`,
-> `litenpu_runner.h`, `litenpu_plan_loader.h`) plus
+> `litenpu_runner.h`, `litenpu_runner_internal.h`, `litenpu_runner_private.h`, `litenpu_plan_loader.h`) plus
 > `compiler/{layout_normalize.py,plan_builder.py,plan_emitter.py}`; current-tree size/symbol
 > probes are under `build/refactor/P5/FIX_M02_DOCS/capacity/` (earlier Phase 5 worksheet under
 > `build/refactor/P5/FORMULA/`). Numbers below are the default `LITENPU_PROFILE_BAREMETAL=1` host
@@ -1517,7 +1627,7 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
   `total_bytes` `10,624 B` (1/1/6/4) / `20,032 B` (32/32/16/4), `required_bytes` `10,808 B` /
   `20,216 B`, max unaligned `total_bytes` `10,687 B` / `20,095 B` <= required; RV32 worst-case
   `required_bytes` `15,576 B`; all <= `20,480 B` static scratch budget, compile-time bounded in
-  `litenpu_runner.c` and exercised by `test_runtime_pool_config.py` test_04/05 including
+  `litenpu_runner_async.c` (assertion `runner_static_scratch_fits_budget`) and exercised by `test_runtime_pool_config.py` test_04/05 including
   unaligned-base helper/fast-path/init parity); relocated templates are never staged at
   `scratch[0]`. Static IO arrays are 16 per
   model/session/context and 32 active I/O per runner. Baking-enabled non-shared static runners

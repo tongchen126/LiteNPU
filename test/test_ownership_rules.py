@@ -31,6 +31,8 @@ _TMP_ROOT = (
 )
 _ENTRY_CONTEXT_REL = "driver/common/" + "litenpu_context.c"
 _ENTRY_SESSION_REL = "driver/common/" + "litenpu_session.c"
+_RUNTIME_OWNER_REL = "driver/common/" + "litenpu_runtime.c"
+_RUNTIME_DIAG_REL = "driver/common/" + "litenpu_runtime_diag.c"
 
 
 @contextlib.contextmanager
@@ -138,6 +140,41 @@ def _single_error_clean_files() -> dict[str, str]:
     }
 
 
+def _runtime_contract_header_text() -> str:
+    spec = cl.OWNERSHIP_MANIFEST["private_structs"]
+    lines = ["#ifndef LITENPU_DRV_RUNTIME_H", "#define LITENPU_DRV_RUNTIME_H"]
+    for key in cl.RUNTIME_CALLER_ALLOCATED_STRUCTS:
+        tag = spec[key]["struct_tag"]
+        lines.append(f"typedef struct {tag} {{")
+        for field in spec[key]["fields"]:
+            field_type = "lp_load_diag_t" if field in ("load_diag", "diag") else "uint32_t"
+            lines.append(f"    {field_type} {field};")
+        lines.append(f"}} {key};")
+    lines.append("typedef struct litenpu_rt_workspace_cfg {")
+    lines.append("    lp_load_diag_t *diag_out;")
+    lines.append("} litenpu_rt_workspace_cfg_t;")
+    for group in sorted(cl.RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS):
+        for name in cl.RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS[group]:
+            lines.append(f"void {name}(void);")
+    lines.append("#endif")
+    return "\n".join(lines) + "\n"
+
+
+def _runtime_contract_impl_text() -> str:
+    lines = ['#include "litenpu_runtime.h"']
+    for group in sorted(cl.RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS):
+        for name in cl.RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS[group]:
+            lines.append(f"void {name}(void) {{ }}")
+    return "\n".join(lines) + "\n"
+
+
+def _runtime_clean_files(files: dict[str, str]) -> dict[str, str]:
+    out = dict(files)
+    out[cl.RUNTIME_CALLER_ALLOCATED_HEADER] = _runtime_contract_header_text()
+    out[cl.RUNTIME_CALLER_ALLOCATED_IMPL] = _runtime_contract_impl_text()
+    return out
+
+
 class TestOwnershipManifestAndFields(unittest.TestCase):
     def test_00_manifest_completeness_and_required_shapes(self):
         failures = cl.ownership_manifest_completeness_failures(cl.REPO_ROOT)
@@ -209,6 +246,7 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
             "litenpu_exec_io_internal.h", "litenpu_exec_shape_cache_internal.h",
             "litenpu_exec_async_internal.h", "litenpu_exec_error_internal.h",
             "litenpu_model_internal.h",
+            "litenpu_runner_internal.h", "litenpu_runner_private.h",
         ):
             self.assertIn(header, restricted)
         self.assertEqual(
@@ -219,6 +257,142 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
             restricted["litenpu_exec_io_internal.h"]["allowed"],
             frozenset({"driver/common/litenpu_exec_io.c"}),
         )
+        # P6.S1 runner split ownership/header matrix: all split modules belong to the
+        # single `runner` owner group; private layout header is runner-owner-only, while
+        # the declaration-only helper header also serves the existing core callers.
+        self.assertEqual(
+            set(owner_groups["runner"]),
+            set(cl.RUNNER_OWNER_FILES),
+        )
+        for rel in cl.RUNNER_OWNER_FILES:
+            self.assertEqual(cl.ownership_owner_group(rel), "runner", rel)
+        self.assertEqual(
+            restricted["litenpu_runner_private.h"]["allowed"],
+            frozenset(cl.RUNNER_OWNER_FILES),
+        )
+        self.assertTrue(restricted["litenpu_runner_private.h"]["declaration_only"])
+        self.assertTrue(restricted["litenpu_runner_private.h"]["allow_type_definitions"])
+        self.assertEqual(
+            restricted["litenpu_runner_internal.h"]["allowed"],
+            frozenset((
+                *cl.RUNNER_OWNER_FILES,
+                *cl.RUNNER_INTERNAL_HEADER_CORE_CALLERS,
+            )),
+        )
+        self.assertEqual(
+            restricted["litenpu_runner_internal.h"]["allowed_headers"],
+            frozenset({cl.RUNNER_PRIVATE_HEADER}),
+        )
+        self.assertTrue(restricted["litenpu_runner_internal.h"]["declaration_only"])
+        self.assertEqual(
+            manifest["private_structs"]["litenpu_runner_t"]["header"],
+            cl.RUNNER_PRIVATE_HEADER,
+        )
+        # P6.S2 runtime caller-allocated contract (H1): complete types remain in the
+        # shared internal runtime header; narrow accessors/mutators are declared there
+        # and implemented by the runtime owner; fields are split into accessor-backed
+        # readonly views vs owner-private mutable state.
+        runtime_contract = manifest["runtime_caller_allocated"]
+        self.assertEqual(runtime_contract["activation"], "P6.S2")
+        self.assertEqual(runtime_contract["owner_group"], "runtime")
+        self.assertEqual(
+            runtime_contract["header"], cl.RUNTIME_CALLER_ALLOCATED_HEADER
+        )
+        self.assertEqual(
+            runtime_contract["implementation"], cl.RUNTIME_CALLER_ALLOCATED_IMPL
+        )
+        self.assertTrue(runtime_contract["shared_header"])
+        self.assertEqual(
+            tuple(runtime_contract["complete_type_structs"]),
+            cl.RUNTIME_CALLER_ALLOCATED_STRUCTS,
+        )
+        self.assertEqual(
+            {
+                group: tuple(names)
+                for group, names in runtime_contract["required_accessors"].items()
+            },
+            {
+                group: tuple(names)
+                for group, names in cl.RUNTIME_CALLER_ALLOCATED_REQUIRED_ACCESSORS.items()
+            },
+        )
+        self.assertIn(_RUNTIME_OWNER_REL, owner_groups["runtime"])
+        self.assertIn(_RUNTIME_DIAG_REL, owner_groups["runtime"])
+        self.assertIn("litenpu_runtime.h", shared)
+        self.assertNotIn(
+            "litenpu_runtime.h", manifest["restricted_private_headers"]
+        )
+        self.assertEqual(
+            cl.ownership_runtime_caller_allocated_contract_failures(cl.REPO_ROOT),
+            [],
+        )
+        runtime_h_text = (
+            cl.REPO_ROOT / cl.RUNTIME_CALLER_ALLOCATED_HEADER
+        ).read_text(encoding="utf-8")
+        parsed_runtime_h = {
+            d["typedef"]: d for d in cl.parse_c_struct_definitions(runtime_h_text)
+        }
+        runtime_readonly = {
+            "litenpu_rt_sync_state_t": {
+                "bind_epoch_seen", "bind_version", "mutation_generation",
+                "bind_slot_count", "bind_valid", "bind_epoch_valid",
+                "slot_bo", "slot_generation", "cache_bind_version",
+                "range_used", "cache", "ranges",
+            },
+            "litenpu_rt_model_t": {
+                "dev", "loaded", "constants_meta", "pkg_blob", "pkg_bytes",
+                "caps", "core_id", "preferred_core", "load_diag",
+                "num_inputs", "num_outputs", "inputs", "outputs",
+                "slot_count", "onchip_required_bytes",
+                "model_bo_required_bytes", "load_available_bytes",
+                "plan_cache_pool_slot", "plan_cache_heap_allocated",
+                "shared_templates", "shared_templates_bytes",
+                "shared_templates_pool_slot", "shared_templates_state",
+                "initialized",
+            },
+            "litenpu_rt_workspace_t": {
+                "dev", "model", "preferred_core", "core_id", "caps",
+                "slot_count", "bo_epoch_seen", "required_bytes",
+                "available_bytes", "onchip_required_bytes",
+                "onchip_available_bytes", "device_required_bytes",
+                "onchip_reserved_bytes", "onchip_remaining_bytes",
+                "onchip_fallback_bytes", "onchip_fallback_slot_bytes",
+                "onchip_fallback_mask", "onchip_ddr_fallback",
+                "onchip_extra_skipped", "allow_onchip_ddr_fallback",
+                "onchip_extra_bo", "onchip_extra_generation", "scratch",
+                "scratch_bytes", "scratch_required_bytes",
+                "scratch_heap_allocated", "bo_epoch_valid",
+                "lifecycle_state", "onchip_owner_id", "diag",
+                "initialized", "onchip_owner_epoch", "sync_state",
+            },
+        }
+        for key, expected_readonly in runtime_readonly.items():
+            spec = structs[key]
+            self.assertEqual(spec["owner_group"], "runtime", key)
+            self.assertEqual(
+                spec["header"], cl.RUNTIME_CALLER_ALLOCATED_HEADER, key
+            )
+            self.assertIn(key, parsed_runtime_h, key)
+            self.assertTrue(parsed_runtime_h[key]["fields"], key)
+            self.assertEqual(
+                set(spec["readonly_fields"]), expected_readonly, key
+            )
+            self.assertEqual(
+                set(spec["fields"]) - expected_readonly,
+                {
+                    "litenpu_rt_sync_state_t": set(),
+                    "litenpu_rt_model_t": {
+                        "owned_blob", "static_inputs", "static_outputs",
+                        "io_heap_allocated", "slots_static", "slots_dyn",
+                        "slots_heap_allocated",
+                    },
+                    "litenpu_rt_workspace_t": {
+                        "lifecycle_reserved", "slots_static", "slots_dyn",
+                        "slots_heap_allocated",
+                    },
+                }[key],
+                key,
+            )
         for rel, required in cl.OWNERSHIP_MANIFEST["core_owner_required_includes"].items():
             includes = {
                 Path(inc).name
@@ -239,10 +413,13 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
             "driver/include/internal/litenpu_exec_async_internal.h",
             "driver/include/internal/litenpu_exec_error_internal.h",
             "driver/include/internal/litenpu_model_internal.h",
+            "driver/include/internal/litenpu_runner_internal.h",
+            "driver/include/internal/litenpu_runner_private.h",
         ):
             self.assertEqual(
                 cl._ownership_header_body_violations(
-                    rel, (cl.REPO_ROOT / rel).read_text(encoding="utf-8")
+                    rel, (cl.REPO_ROOT / rel).read_text(encoding="utf-8"),
+                    stage="P6.S1",
                 ),
                 [],
                 rel,
@@ -322,6 +499,89 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
         )
         self.assertNotIn("load_diag", cl.OWNERSHIP_MANIFEST["private_structs"]["litenpu_runner_t"]["fields"])
 
+    def test_00b_runtime_contract_declarations_defs_and_type_visibility(self):
+        with _synthetic_tree(_runtime_clean_files({})) as root:
+            self.assertEqual(
+                cl.ownership_runtime_caller_allocated_contract_failures(root), []
+            )
+            header = (root / cl.RUNTIME_CALLER_ALLOCATED_HEADER).read_text(
+                encoding="utf-8"
+            )
+            impl = (root / cl.RUNTIME_CALLER_ALLOCATED_IMPL).read_text(
+                encoding="utf-8"
+            )
+        self.assertEqual(
+            cl.ownership_runtime_caller_allocated_contract_failures(cl.REPO_ROOT),
+            [],
+        )
+
+        # Missing accessor declaration in runtime.h fails closed.
+        missing_decl_header = header.replace(
+            "void litenpu_rt_model_get_shared_templates_state(void);\n", ""
+        )
+        with _synthetic_tree({
+            cl.RUNTIME_CALLER_ALLOCATED_HEADER: missing_decl_header,
+            cl.RUNTIME_CALLER_ALLOCATED_IMPL: impl,
+        }) as root:
+            failures = cl.ownership_runtime_caller_allocated_contract_failures(root)
+        self.assertTrue(any(
+            "accessor declaration missing: "
+            "litenpu_rt_model_get_shared_templates_state" in f
+            for f in failures
+        ), failures)
+
+        # Static accessor definition in runtime.c fails closed.
+        static_impl = impl.replace(
+            "void litenpu_rt_sync_state_set_bind_valid(void) { }",
+            "static void litenpu_rt_sync_state_set_bind_valid(void) { }",
+        )
+        with _synthetic_tree({
+            cl.RUNTIME_CALLER_ALLOCATED_HEADER: header,
+            cl.RUNTIME_CALLER_ALLOCATED_IMPL: static_impl,
+        }) as root:
+            failures = cl.ownership_runtime_caller_allocated_contract_failures(root)
+        self.assertTrue(any(
+            "accessor definition must be non-static: "
+            "litenpu_rt_sync_state_set_bind_valid" in f
+            for f in failures
+        ), failures)
+
+        # Removing the complete caller-allocated type definition (H1) fails closed.
+        start = header.index("typedef struct litenpu_rt_model {")
+        end = header.index("} litenpu_rt_model_t;", start) + len("} litenpu_rt_model_t;")
+        missing_struct_header = header[:start] + header[end:]
+        with _synthetic_tree({
+            cl.RUNTIME_CALLER_ALLOCATED_HEADER: missing_struct_header,
+            cl.RUNTIME_CALLER_ALLOCATED_IMPL: impl,
+        }) as root:
+            failures = cl.ownership_runtime_caller_allocated_contract_failures(root)
+        self.assertTrue(any(
+            "complete type definition missing for litenpu_rt_model_t" in f
+            for f in failures
+        ), failures)
+
+        # Tampered manifest section (requirement list/shared-header flag) fails closed.
+        bad_manifest = copy.deepcopy(cl.OWNERSHIP_MANIFEST)
+        bad_manifest["runtime_caller_allocated"]["shared_header"] = False
+        bad_manifest["runtime_caller_allocated"]["required_accessors"]["model"] = (
+            bad_manifest["runtime_caller_allocated"]["required_accessors"]["model"][:-1]
+        )
+        bad_manifest["private_structs"]["litenpu_rt_model_t"]["readonly_fields"] = (
+            *bad_manifest["private_structs"]["litenpu_rt_model_t"]["readonly_fields"],
+            "nonexistent_view",
+        )
+        with _synthetic_tree({
+            cl.RUNTIME_CALLER_ALLOCATED_HEADER: header,
+            cl.RUNTIME_CALLER_ALLOCATED_IMPL: impl,
+        }) as root:
+            failures = cl.ownership_runtime_caller_allocated_contract_failures(
+                root, manifest=bad_manifest
+            )
+        joined = "\n".join(failures)
+        self.assertIn("shared_header must be True", joined)
+        self.assertIn("required_accessors model must be exactly", joined)
+        self.assertIn("readonly_fields not in fields", joined)
+
     def test_01_manifest_completeness_rejects_unregistered_field(self):
         with _synthetic_tree({
             "driver/include/internal/litenpu_probe_internal.h": textwrap.dedent(
@@ -348,6 +608,147 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
             joined = "\n".join(failures)
             self.assertIn("new_unregistered", joined)
             self.assertIn("readonly_fields not in fields", joined)
+
+    def test_01aa_runtime_manifest_completeness_rejects_field_drift(self):
+        base_header = _runtime_contract_header_text()
+        extra_field_header = base_header.replace(
+            "    uint32_t initialized;",
+            "    uint32_t initialized;\n    uint32_t unregistered_extra;",
+            1,
+        )
+        with _synthetic_tree({
+            cl.RUNTIME_CALLER_ALLOCATED_HEADER: extra_field_header,
+            cl.RUNTIME_CALLER_ALLOCATED_IMPL: _runtime_contract_impl_text(),
+        }) as root:
+            failures = cl.ownership_manifest_completeness_failures(root)
+        self.assertTrue(any(
+            "litenpu_rt_model_t: unregistered depth-1 field(s): "
+            "['unregistered_extra']" in f
+            for f in failures
+        ), failures)
+
+        dropped_field_header = base_header.replace(
+            "    uint32_t scratch_bytes;\n", "", 1
+        )
+        with _synthetic_tree({
+            cl.RUNTIME_CALLER_ALLOCATED_HEADER: dropped_field_header,
+            cl.RUNTIME_CALLER_ALLOCATED_IMPL: _runtime_contract_impl_text(),
+        }) as root:
+            failures = cl.ownership_manifest_completeness_failures(root)
+        self.assertTrue(any(
+            "litenpu_rt_workspace_t: manifest field(s) absent from definition" in f
+            and "['scratch_bytes']" in f
+            for f in failures
+        ), failures)
+
+    def test_01ab_p6s3_runtime_probe_guard_and_field_manifest_completeness(self):
+        manifest = cl.OWNERSHIP_MANIFEST
+        guard = manifest["runtime_probe_guard"]
+        self.assertEqual(guard["activation"], "P6.S3")
+        self.assertEqual(guard["rule"], cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS)
+        self.assertEqual(guard["owner_group"], "runtime")
+        self.assertEqual(
+            tuple(guard["scan_globs"]), cl.RUNTIME_PROBE_GUARD_SCAN_GLOBS
+        )
+        self.assertEqual(
+            set(guard["exempt_files"]), set(cl.RUNTIME_PROBE_GUARD_EXEMPT_FILES)
+        )
+        self.assertEqual(cl.RUNTIME_PROBE_GUARD_ACTIVATION, "P6.S3")
+        self.assertEqual(
+            cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
+            "runtime_probe_direct_field_access",
+        )
+        self.assertIn(
+            cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS, cl.OWNERSHIP_RULES
+        )
+        self.assertIn(
+            cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS, cl.RULE_NAMES
+        )
+        self.assertEqual(
+            cl.ownership_runtime_caller_allocated_contract_failures(cl.REPO_ROOT),
+            [],
+        )
+        header_text = (
+            cl.REPO_ROOT / cl.RUNTIME_CALLER_ALLOCATED_HEADER
+        ).read_text(encoding="utf-8")
+        definitions = {
+            d["typedef"]: d for d in cl.parse_c_struct_definitions(header_text)
+        }
+        expected_mutable_fields = {
+            "litenpu_rt_sync_state_t": set(),
+            "litenpu_rt_model_t": {
+                "owned_blob", "static_inputs", "static_outputs",
+                "io_heap_allocated", "slots_static", "slots_dyn",
+                "slots_heap_allocated",
+            },
+            "litenpu_rt_workspace_t": {
+                "lifecycle_reserved", "slots_static", "slots_dyn",
+                "slots_heap_allocated",
+            },
+        }
+        for key in cl.RUNTIME_CALLER_ALLOCATED_STRUCTS:
+            spec = manifest["private_structs"][key]
+            fields = tuple(spec["fields"])
+            readonly = tuple(spec["readonly_fields"])
+            self.assertEqual(len(fields), len(set(fields)), key)
+            self.assertEqual(len(readonly), len(set(readonly)), key)
+            self.assertTrue(set(readonly).issubset(set(fields)), key)
+            self.assertEqual(
+                set(fields) - set(readonly),
+                expected_mutable_fields[key],
+                key,
+            )
+            self.assertIn(key, definitions, key)
+            self.assertEqual(
+                set(definitions[key]["fields"]), set(fields), key
+            )
+            self.assertEqual(len(definitions[key]["fields"]), len(set(fields)), key)
+
+        # Synthetic extra workspace field is rejected by manifest completeness.
+        extra_header = _runtime_contract_header_text().replace(
+            "    uint32_t sync_state;\n",
+            "    uint32_t sync_state;\n    uint32_t extra_ws_field;\n",
+            1,
+        )
+        self.assertIn("extra_ws_field", extra_header)
+        with _synthetic_tree({
+            cl.RUNTIME_CALLER_ALLOCATED_HEADER: extra_header,
+            cl.RUNTIME_CALLER_ALLOCATED_IMPL: _runtime_contract_impl_text(),
+        }) as root:
+            failures = cl.ownership_manifest_completeness_failures(root)
+        self.assertTrue(any(
+            "litenpu_rt_workspace_t: unregistered depth-1 field(s): "
+            "['extra_ws_field']" in f
+            for f in failures
+        ), failures)
+
+        # Manifest drift without touching the real header still fails completeness.
+        dropped_manifest = copy.deepcopy(manifest)
+        dropped_manifest["private_structs"]["litenpu_rt_workspace_t"]["fields"] = tuple(
+            f for f in dropped_manifest["private_structs"]["litenpu_rt_workspace_t"]["fields"]
+            if f != "scratch_bytes"
+        )
+        with _synthetic_tree({}) as root:
+            failures = cl.ownership_manifest_completeness_failures(
+                root, manifest=dropped_manifest
+            )
+        self.assertTrue(any(
+            "litenpu_rt_workspace_t" in f and "scratch_bytes" in f
+            for f in failures
+        ), failures)
+
+        # Tampered P6.S3 probe-guard manifest section fails consistency closed.
+        bad_guard = copy.deepcopy(manifest)
+        bad_guard["runtime_probe_guard"]["activation"] = "P6.S2"
+        bad_guard["runtime_probe_guard"]["exempt_files"] = frozenset({
+            "test/test_other.py",
+        })
+        failures = cl.ownership_manifest_consistency_failures(
+            cl.REPO_ROOT, manifest=bad_guard
+        )
+        joined = "\n".join(failures)
+        self.assertIn("runtime_probe_guard: activation must be 'P6.S3'", joined)
+        self.assertIn("runtime_probe_guard: exempt_files must be exactly", joined)
 
     def test_01b_manifest_consistency_rejects_duplicate_group_and_missing_activation(self):
         bad_manifest = {
@@ -538,6 +939,187 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
             cl.collect_ownership_private_field_accesses("driver/common/probe.c", clean),
             [],
         )
+
+    def test_02aa_runtime_caller_allocated_field_access_binding(self):
+        # Runtime owner's own files may access runtime struct fields.
+        owner_text = textwrap.dedent(
+            """
+            int runtime_owner(litenpu_rt_workspace_t *ws,
+                              litenpu_rt_model_t *rt,
+                              litenpu_rt_sync_state_t *sync)
+            {
+                return (int)(ws->lifecycle_state + ws->onchip_fallback_mask +
+                             ws->scratch_bytes + ws->sync_state->bind_version +
+                             rt->loaded.templates_bytes + rt->initialized +
+                             rt->shared_templates_bytes + sync->range_used);
+            }
+            """
+        )
+        for rel in (_RUNTIME_OWNER_REL, _RUNTIME_DIAG_REL):
+            with self.subTest(owner=rel):
+                self.assertEqual(
+                    cl.collect_ownership_private_field_accesses(rel, owner_text),
+                    [],
+                )
+
+        # Non-owner production direct/value/deref/cast/alias/chain/accessor-call forms.
+        non_owner_cases = {
+            "direct_model": textwrap.dedent(
+                """
+                int p(litenpu_rt_model_t *rt)
+                {
+                    return rt->loaded.templates_bytes != 0;
+                }
+                """
+            ),
+            "direct_workspace": textwrap.dedent(
+                """
+                int p(litenpu_rt_workspace_t *ws)
+                {
+                    return ws->lifecycle_state + ws->onchip_fallback_mask +
+                           ws->scratch_bytes;
+                }
+                """
+            ),
+            "direct_sync": textwrap.dedent(
+                """
+                int p(litenpu_rt_sync_state_t *sync)
+                {
+                    return (int)(sync->bind_version + sync->range_used +
+                                 sync->bind_valid);
+                }
+                """
+            ),
+            "value_dot": textwrap.dedent(
+                """
+                int p(litenpu_rt_workspace_t ws)
+                {
+                    return ws.diag.code + ws.initialized;
+                }
+                """
+            ),
+            "deref": textwrap.dedent(
+                """
+                int p(litenpu_rt_sync_state_t *sync)
+                {
+                    return (int)(*sync).bind_epoch_seen;
+                }
+                """
+            ),
+            "cast": textwrap.dedent(
+                """
+                int p(void *raw)
+                {
+                    return ((litenpu_rt_model_t *)raw)->slot_count;
+                }
+                """
+            ),
+            "alias": textwrap.dedent(
+                """
+                int p(litenpu_rt_workspace_t *ws)
+                {
+                    litenpu_rt_sync_state_t *sync = ws->sync_state;
+                    return (int)sync->cache_bind_version;
+                }
+                """
+            ),
+            "struct_tag": textwrap.dedent(
+                """
+                int p(struct litenpu_rt_model *rt)
+                {
+                    return rt->core_id;
+                }
+                """
+            ),
+            "chain": textwrap.dedent(
+                """
+                int p(litenpu_runner_t *runner)
+                {
+                    return (int)(runner->ws->model->slot_count +
+                                 runner->rt_model->onchip_required_bytes);
+                }
+                """
+            ),
+            "function_return_chain": textwrap.dedent(
+                """
+                int p(litenpu_rt_workspace_t *ws, litenpu_model *m)
+                {
+                    return (int)(litenpu_rt_workspace_get_model(ws)->slot_count +
+                                 litenpu_model_get_rt_model(m)->loaded.templates_bytes);
+                }
+                """
+            ),
+        }
+        for label, text in non_owner_cases.items():
+            with self.subTest(case=label):
+                hits = cl.collect_ownership_private_field_accesses(
+                    "driver/common/litenpu_exec_core.c", text
+                )
+                self.assertTrue(hits, (label, text))
+                self.assertTrue(
+                    all(a.owner_group in ("runtime", "runner") for a in hits), hits
+                )
+                self.assertTrue(
+                    any(a.owner_group == "runtime" for a in hits), hits
+                )
+                self.assertTrue(
+                    all(a.file_group == "core" for a in hits), hits
+                )
+
+        # Expected exact fields for the two-hop / accessor-return forms.
+        chain_hits = cl.collect_ownership_private_field_accesses(
+            "driver/common/litenpu_exec_core.c",
+            "#include \"litenpu_runtime.h\"\n"
+            "int p(litenpu_runner_t *runner, litenpu_rt_workspace_t *ws)\n"
+            "{ return (int)(runner->ws->model->slot_count + "
+            "litenpu_rt_workspace_get_model(ws)->core_id); }\n",
+        )
+        self.assertEqual(
+            {(a.struct, a.field) for a in chain_hits},
+            {
+                ("litenpu_runner_t", "ws"),
+                ("litenpu_rt_workspace_t", "model"),
+                ("litenpu_rt_model_t", "slot_count"),
+                ("litenpu_rt_model_t", "core_id"),
+            },
+        )
+
+        # Comments/strings and unknown types never guess runtime ownership.
+        clean = textwrap.dedent(
+            """
+            /* rt->loaded ws->lifecycle_state sync->bind_version
+               litenpu_rt_workspace_get_model(ws)->slot_count */
+            static const char *s = "rt->slot_count ws->scratch sync->cache";
+            struct unknown_type *p;
+            int f(struct unknown_type *q, litenpu_rt_workspace_cfg_t *cfg)
+            {
+                return q->loaded + (cfg->sync_state != 0);
+            }
+            """
+        )
+        self.assertEqual(
+            cl.collect_ownership_private_field_accesses(
+                "driver/common/litenpu_exec_core.c", clean
+            ),
+            [],
+        )
+        # The shared runtime header is include-allowed for non-entry production modules
+        # (field access remains guarded), while entry still may not include it.
+        self.assertEqual(
+            cl.scan_ownership_include_direction(
+                "driver/common/litenpu_runner.c",
+                '#include "litenpu_runtime.h"\n',
+                stage="P6.S2",
+            ),
+            [],
+        )
+        entry_hits = cl.scan_ownership_include_direction(
+            "driver/common/litenpu_context.c",
+            '#include "litenpu_runtime.h"\n',
+            stage="P6.S2",
+        )
+        self.assertTrue(entry_hits)
+        self.assertEqual(entry_hits[0].symbol, "litenpu_runtime.h")
 
     def test_02b_multiline_macros_preserve_tokens_fields_and_call_graph(self):
         macro_src = textwrap.dedent(
@@ -827,6 +1409,79 @@ class TestOwnershipIncludes(unittest.TestCase):
         self.assertTrue(hits)
         self.assertEqual(hits[0].symbol, "litenpu_plan_validator_internal.h")
 
+        # P6.S1 runner split header matrix: all runner modules may include the
+        # declaration-only internal/private headers; non-owner callers are rejected.
+        for rel in cl.RUNNER_OWNER_FILES:
+            with self.subTest(runner_owner=rel):
+                self.assertEqual(
+                    cl.scan_ownership_include_direction(
+                        rel,
+                        '#include "litenpu_runner_internal.h"\n'
+                        '#include "litenpu_runner_private.h"\n',
+                        stage="P6.S1",
+                    ),
+                    [],
+                )
+        for rel in cl.RUNNER_INTERNAL_HEADER_CORE_CALLERS:
+            with self.subTest(core_caller=rel):
+                self.assertEqual(
+                    cl.scan_ownership_include_direction(
+                        rel,
+                        '#include "litenpu_runner_internal.h"\n',
+                        stage="P6.S1",
+                    ),
+                    [],
+                )
+                hits = cl.scan_ownership_include_direction(
+                    rel,
+                    '#include "litenpu_runner_private.h"\n',
+                    stage="P6.S1",
+                )
+                self.assertTrue(hits, rel)
+                self.assertEqual(hits[0].symbol, "litenpu_runner_private.h")
+        non_runner_common_stems = (
+            "litenpu_context",
+            "litenpu_model",
+            "litenpu_exec_shape_cache",
+            "litenpu_runner_extra",
+        )
+        non_runner_paths = [
+            "driver/common/" + stem + ".c" for stem in non_runner_common_stems
+        ] + ["driver/kernel/core/npu_probe.c"]
+        for rel in non_runner_paths:
+            with self.subTest(non_runner=rel):
+                hits = cl.scan_ownership_include_direction(
+                    rel,
+                    '#include "litenpu_runner_internal.h"\n'
+                    '#include "litenpu_runner_private.h"\n',
+                    stage="P6.S1",
+                )
+                self.assertTrue(hits, rel)
+                # Private header is owner-only for every non-runner file.
+                self.assertIn(
+                    "litenpu_runner_private.h",
+                    {v.symbol for v in hits},
+                    (rel, [v.symbol for v in hits]),
+                )
+        # Private header may include the shared declaration-only runner header.
+        self.assertEqual(
+            cl.scan_ownership_include_direction(
+                cl.RUNNER_PRIVATE_HEADER,
+                '#include "litenpu_runner_internal.h"\n',
+                stage="P6.S1",
+            ),
+            [],
+        )
+        # Direct restricted private-header include from another private header is
+        # rejected unless explicitly listed in allowed_headers.
+        hits = cl.scan_ownership_include_direction(
+            "driver/include/internal/litenpu_session.h",
+            '#include "litenpu_runner_internal.h"\n',
+            stage="P6.S1",
+        )
+        self.assertTrue(hits)
+        self.assertEqual(hits[0].symbol, "litenpu_runner_internal.h")
+
     def test_01_core_owner_forbidden_edges_and_comments(self):
         core_bad = textwrap.dedent(
             """
@@ -903,6 +1558,56 @@ class TestOwnershipIncludes(unittest.TestCase):
         self.assertEqual(
             cl._ownership_header_body_violations(
                 "driver/include/internal/litenpu_exec_core_internal.h", internal_clean
+            ),
+            [],
+        )
+
+        # P6.S1 runner private layout header may define types, but still forbids
+        # function bodies, static inline logic, and mutable globals.
+        runner_private_clean = textwrap.dedent(
+            """
+            struct litenpu_runner_probe {
+                int field;
+            };
+            typedef struct { int x; } litenpu_runner_probe_t;
+            int litenpu_runner_probe_fn(void *p);
+            """
+        )
+        self.assertEqual(
+            cl._ownership_header_body_violations(
+                cl.RUNNER_PRIVATE_HEADER, runner_private_clean, stage="P6.S1"
+            ),
+            [],
+        )
+        runner_private_bad = textwrap.dedent(
+            """
+            struct litenpu_runner_probe { int field; };
+            static inline int probe_inline(int v) { return v + 1; }
+            int probe_body(int v) { return v + 1; }
+            int probe_mutable_global = 1;
+            """
+        )
+        hits = cl._ownership_header_body_violations(
+            cl.RUNNER_PRIVATE_HEADER, runner_private_bad, stage="P6.S1"
+        )
+        symbols = {v.symbol for v in hits}
+        self.assertNotIn("struct-definition", symbols)
+        self.assertIn("static inline", symbols)
+        self.assertIn("function-body", symbols)
+        self.assertIn("global-variable", symbols)
+        self.assertTrue(all(v.rule == cl.RULE_OWNERSHIP_INCLUDE_DIRECTION for v in hits))
+        # Shared runner helper header remains strict declaration-only (no named struct defs).
+        hits = cl._ownership_header_body_violations(
+            cl.RUNNER_INTERNAL_HEADER,
+            "struct litenpu_runner_probe { int field; };\n",
+            stage="P6.S1",
+        )
+        self.assertTrue(hits)
+        self.assertEqual({v.symbol for v in hits}, {"struct-definition"})
+        # Header body checks are gated until P6.S1 activation.
+        self.assertEqual(
+            cl._ownership_header_body_violations(
+                cl.RUNNER_PRIVATE_HEADER, runner_private_bad, stage="P5.S4"
             ),
             [],
         )
@@ -2379,6 +3084,1534 @@ class TestOwnershipMetricsP5S4Activation(unittest.TestCase):
             ))
 
 
+class TestOwnershipMetricsP6S1Activation(unittest.TestCase):
+    def _runner_clean_files(self) -> dict[str, str]:
+        files = TestOwnershipMetricsCLI()._minimal_clean_repo_files()
+        files["driver/include/internal/litenpu_runner_internal.h"] = textwrap.dedent(
+            """
+            struct litenpu_runner;
+            int runner_probe(void);
+            """
+        )
+        files["driver/include/internal/litenpu_runner_private.h"] = textwrap.dedent(
+            """
+            struct litenpu_runner { int effective_core; };
+            """
+        )
+        files["driver/common/litenpu_runner_io.c"] = textwrap.dedent(
+            """
+            #include "litenpu_runner_internal.h"
+            #include "litenpu_runner_private.h"
+            int runner_probe(void) { return 0; }
+            """
+        )
+        files["driver/common/litenpu_runner_templates.c"] = (
+            '#include "litenpu_runner_internal.h"\n'
+        )
+        files["driver/common/litenpu_runner_kg.c"] = (
+            '#include "litenpu_runner_internal.h"\n'
+        )
+        files["driver/common/litenpu_runner_async.c"] = (
+            '#include "litenpu_runner_internal.h"\n'
+        )
+        files["driver/common/litenpu_runner_rows.c"] = (
+            '#include "litenpu_runner_internal.h"\n'
+        )
+        return files
+
+    def test_00_p6s1_activation_clean_and_deterministic(self):
+        from tools import ownership_metrics as om
+
+        with _synthetic_tree(self._runner_clean_files()) as root:
+            p61 = om.build_metrics_payload("P6.S1", repo_root=root)
+            self.assertEqual(p61["stage"], "P6.S1")
+            self.assertEqual(p61["threshold_failures"], [])
+            self.assertEqual(p61["violations"], [])
+            self.assertEqual(p61["pending_legacy"], [])
+            self.assertEqual(
+                p61["active_metrics"],
+                [
+                    "call_chain_max_hops",
+                    "cross_layer_private_field_accesses",
+                    "direct_bypass_calls",
+                    "last_error_storage_declarations",
+                    "ownership_include_direction",
+                    "representative_call_chains_incomplete",
+                    "session_shell_violations",
+                    "single_error_diag_owner_failures",
+                ],
+            )
+            self.assertEqual(
+                p61["active_thresholds"],
+                {
+                    "call_chain_max_hops": 3,
+                    "cross_layer_private_field_accesses": 0,
+                    "direct_bypass_calls": 0,
+                    "last_error_storage_declarations": 1,
+                    "ownership_include_direction": 0,
+                    "representative_call_chains_incomplete": 0,
+                    "session_shell_violations": 0,
+                    "single_error_diag_owner_failures": 0,
+                },
+            )
+            first = _run_metrics([
+                "--stage", "P6.S1", "--repo-root", str(root),
+            ])
+            second = _run_metrics([
+                "--stage", "P6.S1", "--repo-root", str(root),
+            ])
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, second.stdout)
+            self.assertEqual(json.loads(first.stdout), p61)
+
+    def test_01_p6s1_include_edges_active_and_runner_fields_deferred_to_p6s2(self):
+        from tools import ownership_metrics as om
+
+        def mutate_runner_group_include(files: dict[str, str]) -> None:
+            files["driver/common/litenpu_runner_io.c"] += (
+                '#include "litenpu_session.h"\n'
+            )
+
+        def mutate_foreign_private_include(files: dict[str, str]) -> None:
+            files["driver/common/litenpu_exec_io.c"] += (
+                '#include "litenpu_runner_private.h"\n'
+            )
+
+        def mutate_header_body(files: dict[str, str]) -> None:
+            files["driver/include/internal/litenpu_runner_private.h"] += (
+                "static inline int runner_inline_logic(void) { return 1; }\n"
+            )
+
+        def mutate_runner_field_access(files: dict[str, str]) -> None:
+            files["driver/common/litenpu_exec_core.c"] += textwrap.dedent(
+                """
+                int runner_field_probe(litenpu_runner_t *runner)
+                {
+                    return runner->effective_core;
+                }
+                """
+            )
+
+        runner_io_rel = "driver/common/" + "litenpu_runner_io" + ".c"
+        exec_io_rel = "driver/common/" + "litenpu_exec_io" + ".c"
+        include_cases = {
+            "runner_group_include": mutate_runner_group_include,
+            "foreign_private_include": mutate_foreign_private_include,
+            "header_body": mutate_header_body,
+        }
+        for label, mutate in include_cases.items():
+            with self.subTest(case=label):
+                files = self._runner_clean_files()
+                mutate(files)
+                with _synthetic_tree(files) as root:
+                    # Inactive before P6.S1 (P5 phases remain unchanged).
+                    p54 = om.build_metrics_payload("P5.S4", repo_root=root)
+                    self.assertEqual(p54["threshold_failures"], [], label)
+                    self.assertEqual(p54["violations"], [], label)
+                    # Active at P6.S1: include-direction threshold fails closed.
+                    p61 = om.build_metrics_payload("P6.S1", repo_root=root)
+                    self.assertTrue(
+                        any(
+                            failure.startswith("ownership_include_direction:")
+                            for failure in p61["threshold_failures"]
+                        ),
+                        (label, p61["threshold_failures"]),
+                    )
+                    self.assertTrue(p61["violations"], label)
+                    self.assertTrue(
+                        all(
+                            v["rule"] == cl.RULE_OWNERSHIP_INCLUDE_DIRECTION
+                            for v in p61["violations"]
+                        ),
+                        (label, p61["violations"]),
+                    )
+                    allowed_violation_paths = {
+                        runner_io_rel, exec_io_rel, cl.RUNNER_PRIVATE_HEADER,
+                    }
+                    self.assertTrue(all(
+                        v["path"] in allowed_violation_paths
+                        for v in p61["violations"]
+                    ), (label, p61["violations"]))
+
+        # Runner private fields stay informational/pending at P6.S1 and become active at P6.S2.
+        files = self._runner_clean_files()
+        mutate_runner_field_access(files)
+        with _synthetic_tree(files) as root:
+            p61 = om.build_metrics_payload("P6.S1", repo_root=root)
+            self.assertEqual(p61["threshold_failures"], [])
+            self.assertEqual(p61["violations"], [])
+            self.assertTrue(
+                any(
+                    p["owner_group"] == "runner"
+                    and p["field"] == "effective_core"
+                    and p["path"] == "driver/common/litenpu_exec_core.c"
+                    for p in p61["pending_legacy"]
+                ),
+                p61["pending_legacy"],
+            )
+            p62 = om.build_metrics_payload("P6.S2", repo_root=root)
+            self.assertTrue(
+                any(
+                    failure.startswith("cross_layer_private_field_accesses:")
+                    for failure in p62["threshold_failures"]
+                ),
+                p62["threshold_failures"],
+            )
+            self.assertTrue(any(
+                v["rule"] == cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS
+                and v["owner_group"] == "runner"
+                and v["path"] == "driver/common/litenpu_exec_core.c"
+                for v in p62["violations"]
+            ), p62["violations"])
+
+        # CLI rc=1 still writes JSON for P6.S1 failures.
+        files = self._runner_clean_files()
+        mutate_runner_group_include(files)
+        with _synthetic_tree(files) as root:
+            out_path = root / "p6s1_failed.json"
+            proc = _run_metrics([
+                "--stage", "P6.S1", "--repo-root", str(root), "--out", str(out_path),
+            ])
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(out_path.is_file())
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(payload["threshold_failures"])
+            self.assertTrue(payload["violations"])
+
+
+class TestOwnershipMetricsP6S2Activation(unittest.TestCase):
+    def _clean_files(self) -> dict[str, str]:
+        return _runtime_clean_files(
+            TestOwnershipMetricsCLI()._minimal_clean_repo_files()
+        )
+
+    def test_00_p6s2_activation_clean_contract_and_determinism(self):
+        from tools import ownership_metrics as om
+
+        expected_metrics = [
+            "call_chain_max_hops",
+            "cross_layer_private_field_accesses",
+            "direct_bypass_calls",
+            "last_error_storage_declarations",
+            "ownership_include_direction",
+            "representative_call_chains_incomplete",
+            "session_shell_violations",
+            "single_error_diag_owner_failures",
+        ]
+        expected_thresholds = {
+            "call_chain_max_hops": 3,
+            "cross_layer_private_field_accesses": 0,
+            "direct_bypass_calls": 0,
+            "last_error_storage_declarations": 1,
+            "ownership_include_direction": 0,
+            "representative_call_chains_incomplete": 0,
+            "session_shell_violations": 0,
+            "single_error_diag_owner_failures": 0,
+        }
+        expected_p6s3_metrics = sorted([
+            *expected_metrics,
+            "runtime_probe_direct_field_accesses",
+        ])
+        expected_p6s3_thresholds = {
+            **expected_thresholds,
+            "runtime_probe_direct_field_accesses": 0,
+        }
+        with _synthetic_tree(self._clean_files()) as root:
+            p62 = om.build_metrics_payload("P6.S2", repo_root=root)
+            self.assertEqual(p62["stage"], "P6.S2")
+            self.assertEqual(p62["active_metrics"], expected_metrics)
+            self.assertEqual(p62["active_thresholds"], expected_thresholds)
+            self.assertEqual(p62["threshold_failures"], [])
+            self.assertEqual(p62["violations"], [])
+            self.assertEqual(p62["pending_legacy"], [])
+            self.assertEqual(
+                p62["metrics"]["cross_layer_private_field_accesses"], 0
+            )
+            self.assertEqual(
+                p62["metrics"]["ownership_include_direction"], 0
+            )
+            self.assertEqual(
+                p62["metrics"]
+                ["runtime_caller_allocated_contract_failures"],
+                0,
+            )
+            self.assertEqual(
+                p62["metrics"]["runtime_probe_direct_field_accesses"], 0
+            )
+            for stage in ("P6.S3", "P6.S4", "P6"):
+                with self.subTest(stage=stage):
+                    payload = om.build_metrics_payload(stage, repo_root=root)
+                    self.assertEqual(payload["stage"], stage)
+                    self.assertEqual(
+                        payload["active_metrics"], expected_p6s3_metrics
+                    )
+                    self.assertEqual(
+                        payload["active_thresholds"], expected_p6s3_thresholds
+                    )
+                    self.assertEqual(payload["threshold_failures"], [])
+                    self.assertEqual(payload["violations"], [])
+                    self.assertEqual(payload["pending_legacy"], [])
+                    self.assertEqual(
+                        payload["metrics"]["cross_layer_private_field_accesses"], 0
+                    )
+                    self.assertEqual(
+                        payload["metrics"]["ownership_include_direction"], 0
+                    )
+                    self.assertEqual(
+                        payload["metrics"]
+                        ["runtime_caller_allocated_contract_failures"],
+                        0,
+                    )
+                    self.assertEqual(
+                        payload["metrics"]["runtime_probe_direct_field_accesses"],
+                        0,
+                    )
+            first = _run_metrics([
+                "--stage", "P6.S2", "--repo-root", str(root),
+            ])
+            second = _run_metrics([
+                "--stage", "P6.S2", "--repo-root", str(root),
+            ])
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, second.stdout)
+            self.assertEqual(
+                json.loads(first.stdout),
+                om.build_metrics_payload("P6.S2", repo_root=root),
+            )
+            # P6.S1 activation/behavior remains unchanged (runtime fields are still
+            # informational pending_legacy at P6.S1).
+            p61 = om.build_metrics_payload("P6.S1", repo_root=root)
+            self.assertEqual(p61["threshold_failures"], [])
+            self.assertEqual(p61["violations"], [])
+
+    def test_01_p6s2_runtime_runner_field_activation_fail_closed(self):
+        from tools import ownership_metrics as om
+
+        mutations = {
+            "direct_core": (
+                "driver/common/litenpu_exec_core.c",
+                "int runtime_probe(litenpu_rt_workspace_t *ws) "
+                "{ return ws->lifecycle_state; }\n",
+                {"lifecycle_state"},
+            ),
+            "alias_runner": (
+                "driver/common/litenpu_runner.c",
+                "int runtime_probe(litenpu_rt_workspace_t *ws) "
+                "{ litenpu_rt_sync_state_t *s = ws->sync_state; "
+                "return (int)s->bind_version; }\n",
+                {"sync_state", "bind_version"},
+            ),
+            "cast_executor": (
+                "driver/common/litenpu_executor.c",
+                "int runtime_probe(void *raw) "
+                "{ return ((litenpu_rt_model_t *)raw)->slot_count; }\n",
+                {"slot_count"},
+            ),
+            "chain_entry": (
+                "driver/common/litenpu_context.c",
+                "int runtime_probe(litenpu_runner_t *r) "
+                "{ return (int)r->ws->model->slot_count; }\n",
+                {"ws", "model", "slot_count"},
+            ),
+            "function_return_liveness": (
+                "driver/common/litenpu_liveness.c",
+                "int runtime_probe(litenpu_rt_workspace_t *ws) "
+                "{ return (int)litenpu_rt_workspace_get_model(ws)->core_id; }\n",
+                {"core_id"},
+            ),
+            "model_api_alias": (
+                "driver/common/litenpu_model.c",
+                "int runtime_probe(litenpu_rt_model_t *rt) "
+                "{ const litenpu_rt_model_t *alias = rt; "
+                "return alias->initialized; }\n",
+                {"initialized"},
+            ),
+        }
+        for label, (rel, snippet, expected_fields) in mutations.items():
+            with self.subTest(case=label):
+                files = self._clean_files()
+                files[rel] = files.get(rel, "") + "\n" + textwrap.dedent(snippet)
+                with _synthetic_tree(files) as root:
+                    p61 = om.build_metrics_payload("P6.S1", repo_root=root)
+                    self.assertEqual(p61["threshold_failures"], [], label)
+                    self.assertEqual(p61["violations"], [], label)
+                    self.assertTrue(any(
+                        p["path"] == rel and p["field"] in expected_fields
+                        and p["owner_group"] == "runtime"
+                        for p in p61["pending_legacy"]
+                    ), (label, p61["pending_legacy"]))
+                    p62 = om.build_metrics_payload("P6.S2", repo_root=root)
+                    self.assertTrue(any(
+                        failure.startswith("cross_layer_private_field_accesses:")
+                        for failure in p62["threshold_failures"]
+                    ), (label, p62["threshold_failures"]))
+                    runtime_hits = [
+                        v for v in p62["violations"]
+                        if v["path"] == rel and v["owner_group"] == "runtime"
+                        and v["symbol"] in expected_fields
+                    ]
+                    self.assertTrue(runtime_hits, (label, p62["violations"]))
+                    self.assertTrue(all(
+                        v["rule"] == cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS
+                        for v in runtime_hits
+                    ), (label, runtime_hits))
+                    self.assertFalse(any(
+                        p["path"] == rel and p["owner_group"] == "runtime"
+                        for p in p62["pending_legacy"]
+                    ), (label, p62["pending_legacy"]))
+
+        # Runtime owner itself remains allowed to access its private fields.
+        files = self._clean_files()
+        files[cl.RUNTIME_CALLER_ALLOCATED_IMPL] += textwrap.dedent(
+            """
+            int runtime_owner_probe(litenpu_rt_workspace_t *ws,
+                                    litenpu_rt_model_t *rt,
+                                    litenpu_rt_sync_state_t *sync)
+            {
+                return (int)(ws->lifecycle_state + rt->initialized +
+                             sync->range_used);
+            }
+            """
+        )
+        with _synthetic_tree(files) as root:
+            p62 = om.build_metrics_payload("P6.S2", repo_root=root)
+            self.assertEqual(p62["threshold_failures"], [])
+            self.assertEqual(p62["violations"], [])
+            self.assertEqual(p62["pending_legacy"], [])
+            self.assertEqual(
+                p62["metrics"]["runtime_caller_allocated_contract_failures"], 0
+            )
+
+        # CLI failure writes JSON and returns rc=1 for P6.S2.
+        files = self._clean_files()
+        files["driver/common/litenpu_exec_core.c"] += (
+            "\nint runtime_probe(litenpu_rt_model_t *rt) { return rt->initialized; }\n"
+        )
+        with _synthetic_tree(files) as root:
+            out_path = root / "p6s2_failed.json"
+            proc = _run_metrics([
+                "--stage", "P6.S2", "--repo-root", str(root), "--out", str(out_path),
+            ])
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(out_path.is_file())
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(any(
+                failure.startswith("cross_layer_private_field_accesses:")
+                for failure in payload["threshold_failures"]
+            ), payload["threshold_failures"])
+            self.assertTrue(any(
+                v["rule"] == cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS
+                and v["owner_group"] == "runtime"
+                and v["symbol"] == "initialized"
+                for v in payload["violations"]
+            ), payload["violations"])
+
+    def test_02_runtime_accessor_contract_metric_is_informational(self):
+        from tools import ownership_metrics as om
+
+        files = self._clean_files()
+        files[cl.RUNTIME_CALLER_ALLOCATED_HEADER] = files[
+            cl.RUNTIME_CALLER_ALLOCATED_HEADER
+        ].replace(
+            "void litenpu_rt_model_get_shared_templates_state(void);\n", ""
+        )
+        with _synthetic_tree(files) as root:
+            p62 = om.build_metrics_payload("P6.S2", repo_root=root)
+            self.assertEqual(
+                p62["metrics"]["runtime_caller_allocated_contract_failures"], 1
+            )
+            # Informational only: field/include thresholds remain independent and green;
+            # manifest completeness/contract tests fail closed on missing accessors.
+            self.assertEqual(p62["threshold_failures"], [])
+            self.assertEqual(p62["violations"], [])
+            failures = cl.ownership_runtime_caller_allocated_contract_failures(root)
+            self.assertTrue(any(
+                "accessor declaration missing: "
+                "litenpu_rt_model_get_shared_templates_state" in f
+                for f in failures
+            ), failures)
+
+    def test_03_repo_p6s2_metrics_gate_and_no_pending_runtime(self):
+        from tools import ownership_metrics as om
+
+        self.assertEqual(
+            cl.ownership_runtime_caller_allocated_contract_failures(cl.REPO_ROOT),
+            [],
+        )
+        expected_active_p6s2 = [
+            "call_chain_max_hops",
+            "cross_layer_private_field_accesses",
+            "direct_bypass_calls",
+            "last_error_storage_declarations",
+            "ownership_include_direction",
+            "representative_call_chains_incomplete",
+            "session_shell_violations",
+            "single_error_diag_owner_failures",
+        ]
+        expected_active_p6s3 = sorted([
+            *expected_active_p6s2,
+            "runtime_probe_direct_field_accesses",
+        ])
+        for stage in ("P6.S2", "P6.S3", "P6.S4", "P6"):
+            with self.subTest(stage=stage):
+                payload = om.build_metrics_payload(stage, repo_root=cl.REPO_ROOT)
+                self.assertEqual(payload["stage"], stage)
+                expected_active = (
+                    expected_active_p6s2 if stage == "P6.S2"
+                    else expected_active_p6s3
+                )
+                self.assertEqual(payload["active_metrics"], expected_active)
+                self.assertEqual(payload["threshold_failures"], [])
+                self.assertEqual(payload["violations"], [])
+                self.assertEqual(
+                    payload["metrics"]["cross_layer_private_field_accesses"], 0
+                )
+                self.assertEqual(
+                    payload["metrics"]["ownership_include_direction"], 0
+                )
+                self.assertEqual(
+                    payload["metrics"]
+                    ["runtime_caller_allocated_contract_failures"],
+                    0,
+                )
+                self.assertEqual(
+                    payload["metrics"]["runtime_probe_direct_field_accesses"], 0
+                )
+                # P6.S2 production migration must leave no runtime/runner
+                # pending legacy accesses; only future-stage groups (P7/P8)
+                # may remain informational.
+                self.assertFalse(any(
+                    p["owner_group"] in (
+                        "runtime", "runner", "executor", "liveness", "layout",
+                        "plan_cache", "bo", "backend", "entry", "core",
+                        "model_api",
+                    )
+                    for p in payload["pending_legacy"]
+                ), payload["pending_legacy"])
+                self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+
+
+class TestOwnershipMetricsP6S3Activation(unittest.TestCase):
+    def _clean_files(self) -> dict[str, str]:
+        return _runtime_clean_files(
+            TestOwnershipMetricsCLI()._minimal_clean_repo_files()
+        )
+
+    @staticmethod
+    def _probe_python_source(c_code: str) -> str:
+        return 'PROBE_C = r"""\n' + textwrap.dedent(c_code) + '\n"""\n'
+
+    def test_00_runtime_probe_scanner_positives_negatives_and_scope(self):
+        negative_cases = {
+            "workspace_direct": (
+                """
+                void f(litenpu_rt_workspace_t *ws)
+                {
+                    int a = ws->initialized;
+                    int b = ws->diag.code;
+                    int c = ws->scratch_bytes;
+                }
+                """,
+                {"initialized", "diag", "scratch_bytes"},
+            ),
+            "sync_chain": (
+                """
+                void f(litenpu_rt_workspace_t *ws)
+                {
+                    int a = ws->sync_state->bind_valid;
+                }
+                """,
+                {"sync_state", "bind_valid"},
+            ),
+            "model_alias_chain": (
+                """
+                int f(litenpu_rt_model_t *rt)
+                {
+                    litenpu_rt_model_t *alias = rt;
+                    return alias->loaded.templates_bytes;
+                }
+                """,
+                {"loaded"},
+            ),
+            "cast_param": (
+                """
+                int f(void *raw)
+                {
+                    return ((litenpu_rt_model_t *)raw)->slot_count;
+                }
+                """,
+                {"slot_count"},
+            ),
+            "accessor_return_model": (
+                """
+                int f(litenpu_rt_workspace_t *ws)
+                {
+                    return litenpu_rt_workspace_get_model(ws)->core_id;
+                }
+                """,
+                {"core_id"},
+            ),
+            "accessor_return_rt_model": (
+                """
+                int f(litenpu_model_t *model)
+                {
+                    return litenpu_model_get_rt_model(model)->initialized;
+                }
+                """,
+                {"initialized"},
+            ),
+            "accessor_return_sync": (
+                """
+                int f(litenpu_rt_workspace_t *ws)
+                {
+                    return litenpu_rt_workspace_sync_state(ws)->bind_version;
+                }
+                """,
+                {"bind_version"},
+            ),
+            "wcfg_sync_deref": (
+                """
+                int f(litenpu_rt_workspace_cfg_t *wcfg,
+                      litenpu_rt_sync_state_t *sync)
+                {
+                    wcfg->sync_state = sync;
+                    return wcfg->sync_state->bind_version;
+                }
+                """,
+                {"bind_version"},
+            ),
+            "sync_mutation": (
+                """
+                void f(litenpu_rt_sync_state_t *sync)
+                {
+                    sync->bind_valid = false;
+                }
+                """,
+                {"bind_valid"},
+            ),
+            "array_subscript": (
+                """
+                int f(void)
+                {
+                    litenpu_rt_workspace_t ws[2];
+                    return ws[1].initialized;
+                }
+                """,
+                {"initialized"},
+            ),
+            "array_pointer_subscript": (
+                """
+                uint64_t f(void)
+                {
+                    litenpu_rt_workspace_t *ws[2];
+                    return ws[1]->scratch_bytes;
+                }
+                """,
+                {"scratch_bytes"},
+            ),
+            "typedef_alias": (
+                """
+                typedef litenpu_rt_model_t rt_alias_t;
+                int f(rt_alias_t *rt)
+                {
+                    return rt->core_id;
+                }
+                """,
+                {"core_id"},
+            ),
+            "local_helper_return": (
+                """
+                static litenpu_rt_sync_state_t *probe_sync(void);
+                int f(void)
+                {
+                    return probe_sync()->bind_version;
+                }
+                """,
+                {"bind_version"},
+            ),
+        }
+        for label, (c_code, expected_symbols) in negative_cases.items():
+            with self.subTest(case=label):
+                source = self._probe_python_source(c_code)
+                hits = cl.scan_runtime_probe_python_source(
+                    "test/test_runtime_probe.py", source
+                )
+                self.assertTrue(hits, label)
+                self.assertTrue(
+                    expected_symbols.issubset({v.symbol for v in hits}),
+                    (label, expected_symbols, [v.symbol for v in hits]),
+                )
+                self.assertTrue(all(
+                    v.rule == cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS
+                    for v in hits
+                ), hits)
+                self.assertTrue(all(v.path == "test/test_runtime_probe.py" for v in hits))
+                self.assertGreaterEqual(min(v.line for v in hits), 1)
+
+        # Comments and C string literals inside embedded harness code are ignored.
+        comment_only = self._probe_python_source(
+            """
+            void f(litenpu_rt_workspace_t *ws)
+            {
+                /* ws->initialized; ws->sync_state->bind_valid; */
+                const char *message = "rt->initialized ws->diag";
+                (void)message;
+                (void)ws;
+            }
+            """
+        )
+        self.assertEqual(
+            cl.scan_runtime_probe_python_source(
+                "test/test_comment_probe.py", comment_only
+            ),
+            [],
+        )
+
+        # Allowed full-type stack/static declarations, accessor-only reads/mutators,
+        # non-runtime getter return values, and `wcfg.sync_state` pointer assignment.
+        allowed_c = r"""
+        #include "litenpu_runtime.h"
+        void allowed_probe(litenpu_rt_model_t *rt, litenpu_rt_workspace_t *ws,
+                           litenpu_rt_sync_state_t *sync,
+                           litenpu_rt_workspace_cfg_t *wcfg)
+        {
+            litenpu_rt_model_t rt_stack;
+            litenpu_rt_workspace_t ws_stack;
+            litenpu_rt_workspace_t ws_arr[2];
+            litenpu_rt_sync_state_t sync_stack;
+            litenpu_rt_sync_state_t sync_arr[2];
+            litenpu_rt_workspace_cfg_t wcfg_stack;
+            typedef litenpu_rt_workspace_t ws_alias_t;
+            ws_alias_t ws_alias;
+            wcfg->sync_state = sync;
+            wcfg_stack.sync_state = &sync_stack;
+            int a = litenpu_rt_model_is_initialized(rt);
+            int b = litenpu_rt_workspace_is_initialized(ws);
+            int c = litenpu_rt_workspace_is_initialized(&ws_stack);
+            int d = litenpu_rt_sync_state_bind_valid(sync);
+            uint64_t e = litenpu_rt_model_get_loaded(rt)->templates_bytes;
+            uint64_t f = litenpu_rt_workspace_get_diag(ws)->required_bytes;
+            uint32_t g = litenpu_rt_workspace_sync_bind_version(ws);
+            int h = litenpu_rt_workspace_is_initialized(&ws_arr[0]);
+            int i = litenpu_rt_workspace_is_initialized(&ws_alias);
+            int j = litenpu_rt_sync_state_bind_valid(&sync_arr[1]);
+            litenpu_rt_sync_state_set_bind_valid(
+                litenpu_rt_workspace_sync_state(&ws_stack), false);
+            litenpu_rt_sync_state_set_bind_valid(
+                litenpu_rt_workspace_sync_state_const(ws), false);
+            (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g;
+            (void)h; (void)i; (void)j;
+            (void)rt_stack; (void)sync_stack; (void)ws_alias;
+        }
+        static litenpu_rt_sync_state_t *probe_sync_alias(
+            litenpu_rt_workspace_t *ws)
+        {
+            return litenpu_rt_workspace_sync_state(ws);
+        }
+        void allowed_helper_probe(litenpu_rt_workspace_t *ws)
+        {
+            int k = litenpu_rt_sync_state_bind_valid(probe_sync_alias(ws));
+            (void)k;
+        }
+        """
+        allowed_source = self._probe_python_source(allowed_c)
+        self.assertEqual(
+            cl.scan_runtime_probe_python_source(
+                "test/test_allowed_probe.py", allowed_source
+            ),
+            [],
+        )
+        # Also exercise repository-level collection on a synthetic tree.
+        with _synthetic_tree({
+            "test/test_allowed_probe.py": allowed_source,
+        }) as root:
+            self.assertEqual(
+                cl.collect_runtime_probe_direct_field_accesses(root), []
+            )
+            self.assertEqual(
+                cl.scan_runtime_probe_direct_field_access(root, stage="P6.S3"), []
+            )
+
+        # Docstrings are skipped; only Python test/profiling files are scanned; the
+        # guard's own synthetic fixture suite is explicitly exempt.
+        doc_source = (
+            '"""Synthetic negative example: '
+            'int f(litenpu_rt_model_t *rt) { return rt->initialized; }"""\n'
+            "VALUE = 1\n"
+        )
+        self.assertEqual(
+            cl.scan_runtime_probe_python_source("test/test_doc_probe.py", doc_source),
+            [],
+        )
+        self.assertEqual(
+            cl.scan_runtime_probe_python_source(
+                "test/test_ownership_rules.py", self._probe_python_source(negative_cases["workspace_direct"][0])
+            ),
+            [],
+        )
+        self.assertEqual(
+            cl.scan_runtime_probe_python_source(
+                "test/helper.py", self._probe_python_source(negative_cases["workspace_direct"][0])
+            ),
+            [],
+        )
+        self.assertTrue(
+            cl.scan_runtime_probe_python_source(
+                "test/profiling/sub/dir/probe.py",
+                self._probe_python_source(negative_cases["workspace_direct"][0]),
+            )
+        )
+
+        # Synthetic repo integration: `check_repo` reports the new non-baselined rule.
+        files = self._clean_files()
+        files["test/test_runtime_probe.py"] = self._probe_python_source(
+            negative_cases["workspace_direct"][0]
+        )
+        with _synthetic_tree(files) as root:
+            result = cl.check_repo(root, baseline={"exceptions": []}, use_git=False)
+            probe_findings = [
+                v for v in result.findings
+                if v.rule == cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS
+            ]
+            self.assertTrue(probe_findings)
+            self.assertTrue(all(
+                v.path == "test/test_runtime_probe.py" and v in result.non_baselined
+                for v in probe_findings
+            ), probe_findings)
+            repo_hits = cl.scan_runtime_probe_direct_field_access(
+                root, stage="P6.S3"
+            )
+            self.assertEqual(
+                [(v.path, v.symbol) for v in repo_hits],
+                [(v.path, v.symbol) for v in probe_findings],
+            )
+            self.assertEqual(
+                cl.scan_runtime_probe_direct_field_access(root, stage="P6.S2"),
+                [],
+            )
+
+    def test_01_p6s3_activation_probe_metric_and_fail_closed(self):
+        from tools import ownership_metrics as om
+
+        expected_p6s2_metrics = [
+            "call_chain_max_hops",
+            "cross_layer_private_field_accesses",
+            "direct_bypass_calls",
+            "last_error_storage_declarations",
+            "ownership_include_direction",
+            "representative_call_chains_incomplete",
+            "session_shell_violations",
+            "single_error_diag_owner_failures",
+        ]
+        expected_p6s3_metrics = sorted([
+            *expected_p6s2_metrics,
+            "runtime_probe_direct_field_accesses",
+        ])
+        allowed_files = self._clean_files()
+        allowed_files["test/test_allowed_probe.py"] = self._probe_python_source(
+            """
+            void allowed(litenpu_rt_model_t *rt)
+            {
+                int a = litenpu_rt_model_is_initialized(rt);
+                (void)a;
+            }
+            """
+        )
+        with _synthetic_tree(allowed_files) as root:
+            for stage in ("P6.S2", "P6.S1"):
+                payload = om.build_metrics_payload(stage, repo_root=root)
+                self.assertEqual(payload["active_metrics"], expected_p6s2_metrics)
+                self.assertEqual(payload["threshold_failures"], [])
+                self.assertEqual(payload["violations"], [])
+            for stage in ("P6.S3", "P6.S4", "P6"):
+                payload = om.build_metrics_payload(stage, repo_root=root)
+                self.assertEqual(payload["active_metrics"], expected_p6s3_metrics)
+                self.assertEqual(
+                    payload["active_thresholds"][
+                        "runtime_probe_direct_field_accesses"
+                    ],
+                    0,
+                )
+                self.assertEqual(payload["threshold_failures"], [])
+                self.assertEqual(payload["violations"], [])
+                self.assertEqual(
+                    payload["metrics"]["runtime_probe_direct_field_accesses"], 0
+                )
+            proc = _run_metrics([
+                "--stage", "P6.S3", "--repo-root", str(root),
+            ])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                json.loads(proc.stdout),
+                om.build_metrics_payload("P6.S3", repo_root=root),
+            )
+
+        # Probe direct access is informational at P6.S2/P6.S1 (key/threshold behavior
+        # preserved: no probe violation/rc failure) and fail-closed at P6.S3+.
+        files = self._clean_files()
+        files["test/test_runtime_probe.py"] = self._probe_python_source(
+            """
+            void probe(litenpu_rt_workspace_t *ws)
+            {
+                int a = ws->initialized;
+                (void)a;
+            }
+            """
+        )
+        with _synthetic_tree(files) as root:
+            p62 = om.build_metrics_payload("P6.S2", repo_root=root)
+            self.assertEqual(p62["active_metrics"], expected_p6s2_metrics)
+            self.assertEqual(p62["threshold_failures"], [])
+            self.assertEqual(p62["violations"], [])
+            self.assertGreater(
+                p62["metrics"]["runtime_probe_direct_field_accesses"], 0
+            )
+            p61 = om.build_metrics_payload("P6.S1", repo_root=root)
+            self.assertEqual(p61["threshold_failures"], [])
+            self.assertEqual(p61["violations"], [])
+            for stage in ("P6.S3", "P6.S4", "P6"):
+                with self.subTest(stage=stage):
+                    payload = om.build_metrics_payload(stage, repo_root=root)
+                    self.assertEqual(
+                        payload["active_metrics"], expected_p6s3_metrics
+                    )
+                    self.assertTrue(any(
+                        failure.startswith(
+                            "runtime_probe_direct_field_accesses:"
+                        )
+                        for failure in payload["threshold_failures"]
+                    ), payload["threshold_failures"])
+                    hits = [
+                        v for v in payload["violations"]
+                        if v["rule"] == cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS
+                    ]
+                    self.assertTrue(hits, payload["violations"])
+                    self.assertTrue(all(
+                        v["path"] == "test/test_runtime_probe.py"
+                        and v["symbol"] == "initialized"
+                        and v["owner_group"] == "runtime"
+                        for v in hits
+                    ), hits)
+                    self.assertFalse(any(
+                        p["owner_group"] in ("runtime", "workspace", "model")
+                        for p in payload["pending_legacy"]
+                    ), payload["pending_legacy"])
+            # CLI failure still writes complete JSON and returns rc=1 for P6.S3.
+            out_path = root / "p6s3_probe_failed.json"
+            proc = _run_metrics([
+                "--stage", "P6.S3", "--repo-root", str(root),
+                "--out", str(out_path),
+            ])
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(out_path.is_file())
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(any(
+                f.startswith("runtime_probe_direct_field_accesses:")
+                for f in payload["threshold_failures"]
+            ), payload["threshold_failures"])
+            # P6.S2 CLI stays green for the same probe source (behavior preserved).
+            p62_proc = _run_metrics([
+                "--stage", "P6.S2", "--repo-root", str(root),
+            ])
+            self.assertEqual(p62_proc.returncode, 0, p62_proc.stderr)
+            self.assertEqual(
+                json.loads(p62_proc.stdout)["threshold_failures"], []
+            )
+
+            # Production runtime direct access remains active alongside probe guard.
+            files_prod = dict(files)
+            files_prod["driver/common/litenpu_exec_core.c"] = (
+                files_prod["driver/common/litenpu_exec_core.c"]
+                + "\nint runtime_prod_probe(litenpu_rt_model_t *rt) "
+                  "{ return rt->initialized; }\n"
+            )
+        with _synthetic_tree(files_prod) as root:
+            payload = om.build_metrics_payload("P6.S3", repo_root=root)
+            failures = set(payload["threshold_failures"])
+            self.assertTrue(any(
+                f.startswith("cross_layer_private_field_accesses:")
+                for f in failures
+            ), failures)
+            self.assertTrue(any(
+                f.startswith("runtime_probe_direct_field_accesses:")
+                for f in failures
+            ), failures)
+            self.assertTrue(any(
+                v["path"] == "driver/common/litenpu_exec_core.c"
+                and v["rule"] == cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS
+                for v in payload["violations"]
+            ), payload["violations"])
+            # No runtime/workspace/model entries leak into pending_legacy.
+            self.assertFalse(any(
+                p["owner_group"] in ("runtime", "workspace", "model")
+                for p in payload["pending_legacy"]
+            ), payload["pending_legacy"])
+
+    def test_02_repo_p6s3_probe_migration_and_metrics_gate(self):
+        from tools import ownership_metrics as om
+
+        self.assertEqual(
+            cl.collect_runtime_probe_direct_field_accesses(cl.REPO_ROOT),
+            [],
+        )
+        self.assertEqual(
+            cl.scan_runtime_probe_direct_field_access(cl.REPO_ROOT, stage="P6.S3"),
+            [],
+        )
+        expected_p6s2_metrics = [
+            "call_chain_max_hops",
+            "cross_layer_private_field_accesses",
+            "direct_bypass_calls",
+            "last_error_storage_declarations",
+            "ownership_include_direction",
+            "representative_call_chains_incomplete",
+            "session_shell_violations",
+            "single_error_diag_owner_failures",
+        ]
+        expected_p6s3_metrics = sorted([
+            *expected_p6s2_metrics,
+            "runtime_probe_direct_field_accesses",
+        ])
+        p62 = om.build_metrics_payload("P6.S2", repo_root=cl.REPO_ROOT)
+        self.assertEqual(p62["active_metrics"], expected_p6s2_metrics)
+        self.assertEqual(p62["threshold_failures"], [])
+        self.assertEqual(p62["violations"], [])
+        self.assertEqual(p62["metrics"]["runtime_probe_direct_field_accesses"], 0)
+        for stage in ("P6.S3", "P6.S4", "P6"):
+            with self.subTest(stage=stage):
+                payload = om.build_metrics_payload(stage, repo_root=cl.REPO_ROOT)
+                self.assertEqual(payload["stage"], stage)
+                self.assertEqual(
+                    payload["active_metrics"], expected_p6s3_metrics
+                )
+                self.assertEqual(
+                    payload["active_thresholds"][
+                        "runtime_probe_direct_field_accesses"
+                    ],
+                    0,
+                )
+                self.assertEqual(payload["threshold_failures"], [])
+                self.assertEqual(payload["violations"], [])
+                self.assertEqual(
+                    payload["metrics"]["runtime_probe_direct_field_accesses"], 0
+                )
+                self.assertEqual(
+                    payload["metrics"]["cross_layer_private_field_accesses"], 0
+                )
+                self.assertEqual(
+                    payload["metrics"]["ownership_include_direction"], 0
+                )
+                self.assertFalse(any(
+                    p["owner_group"] in ("runtime", "workspace", "model")
+                    for p in payload["pending_legacy"]
+                ), payload["pending_legacy"])
+                self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+
+
+class TestOwnershipMetricsP6S4Activation(unittest.TestCase):
+    def _clean_files(self) -> dict[str, str]:
+        return _runtime_clean_files(
+            TestOwnershipMetricsCLI()._minimal_clean_repo_files()
+        )
+
+    @staticmethod
+    def _expected_metrics() -> list[str]:
+        return sorted([
+            "call_chain_max_hops",
+            "cross_layer_private_field_accesses",
+            "direct_bypass_calls",
+            "last_error_storage_declarations",
+            "ownership_include_direction",
+            "representative_call_chains_incomplete",
+            "runtime_probe_direct_field_accesses",
+            "session_shell_violations",
+            "single_error_diag_owner_failures",
+        ])
+
+    @staticmethod
+    def _expected_thresholds() -> dict[str, int]:
+        return {
+            "call_chain_max_hops": 3,
+            "cross_layer_private_field_accesses": 0,
+            "direct_bypass_calls": 0,
+            "last_error_storage_declarations": 1,
+            "ownership_include_direction": 0,
+            "representative_call_chains_incomplete": 0,
+            "runtime_probe_direct_field_accesses": 0,
+            "session_shell_violations": 0,
+            "single_error_diag_owner_failures": 0,
+        }
+
+    @staticmethod
+    def _replace_once(files: dict[str, str], rel: str, old: str, new: str) -> None:
+        assert old in files[rel], (rel, old)
+        files[rel] = files[rel].replace(old, new, 1)
+
+    def test_00_p6s4_activation_complete_chains_and_determinism(self):
+        from tools import ownership_metrics as om
+
+        files = self._clean_files()
+        with _synthetic_tree(files) as root:
+            first = _run_metrics(["--stage", "P6.S4", "--repo-root", str(root)])
+            second = _run_metrics(["--stage", "P6.S4", "--repo-root", str(root)])
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, second.stdout, "deterministic P6.S4 JSON")
+            payload = json.loads(first.stdout)
+            self.assertEqual(
+                set(payload),
+                {
+                    "schema_version", "stage", "base_commit", "head_commit",
+                    "active_metrics", "active_thresholds", "metrics",
+                    "violations", "include_closure_violations", "call_chains",
+                    "max_public_to_leaf_hops", "direct_bypass_calls",
+                    "unresolved_calls", "pending_legacy", "threshold_failures",
+                },
+            )
+            self.assertEqual(payload["stage"], "P6.S4")
+            self.assertEqual(payload["active_metrics"], self._expected_metrics())
+            self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
+            self.assertEqual(payload["threshold_failures"], [])
+            self.assertEqual(payload["violations"], [])
+            self.assertEqual(payload["unresolved_calls"], [])
+            self.assertEqual(payload["metrics"]["call_chain_hop_baseline"], 3)
+            self.assertEqual(payload["metrics"]["call_chain_max_hops"], 2)
+            self.assertEqual(payload["metrics"]["direct_bypass_calls"], 0)
+            self.assertEqual(
+                payload["metrics"]["representative_call_chains_incomplete"], 0
+            )
+            self.assertEqual(
+                payload["metrics"]["runtime_caller_allocated_contract_failures"], 0
+            )
+            self.assertEqual(
+                payload["metrics"]["runtime_probe_direct_field_accesses"], 0
+            )
+            self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+            self.assertTrue(all(c["hops"] <= 3 for c in payload["call_chains"]))
+            for chain in payload["call_chains"]:
+                tiers = [node["tier"] for node in chain["chain"]]
+                self.assertEqual(tiers[0], 0)
+                self.assertIn(1, tiers)
+                self.assertIn(2, tiers)
+                self.assertEqual(chain["chain"][0]["symbol"], chain["entry"])
+
+            out_path = root / "p6s4.json"
+            written = _run_metrics([
+                "--stage", "P6.S4", "--repo-root", str(root),
+                "--out", str(out_path),
+            ])
+            self.assertEqual(written.returncode, 0, written.stderr)
+            self.assertEqual(written.stdout, "")
+            self.assertEqual(json.loads(out_path.read_text(encoding="utf-8")), payload)
+
+            # P6 phase exit uses the same P6.S4 active metric set/thresholds,
+            # and P6.S3/P6.S2 sets remain unchanged.
+            p6 = om.build_metrics_payload("P6", repo_root=root)
+            self.assertEqual(p6["stage"], "P6")
+            self.assertEqual(p6["active_metrics"], self._expected_metrics())
+            self.assertEqual(p6["active_thresholds"], self._expected_thresholds())
+            self.assertEqual(p6["threshold_failures"], [])
+            p63 = om.build_metrics_payload("P6.S3", repo_root=root)
+            self.assertEqual(p63["active_metrics"], self._expected_metrics())
+            self.assertEqual(p63["active_thresholds"], self._expected_thresholds())
+            p62 = om.build_metrics_payload("P6.S2", repo_root=root)
+            self.assertEqual(len(p62["active_metrics"]), 8)
+            self.assertNotIn("runtime_probe_direct_field_accesses", p62["active_metrics"])
+
+    def test_01_p6s4_hop_and_direct_bypass_fail_closed(self):
+        from tools import ownership_metrics as om
+
+        # 0 -> 1 -> 2 -> 1 -> 2 = 4 cross-tier hops (> baseline 3).
+        hop_files = self._clean_files()
+        self._replace_once(
+            hop_files,
+            "driver/common/litenpu_exec_core.c",
+            "int litenpu_exec_core_run(void) { return lp_probe_leaf(); }",
+            "int core_bounce(void) { return runner_leaf(); }\n"
+            "int litenpu_exec_core_run(void) { return runner_hop(); }",
+        )
+        self._replace_once(
+            hop_files,
+            "driver/common/litenpu_runner.c",
+            "int lp_probe_leaf(void) { return 0; }",
+            "int runner_hop(void) { return core_bounce(); }\n"
+            "int runner_leaf(void) { return 0; }",
+        )
+        with _synthetic_tree(hop_files) as root:
+            out_path = root / "p6s4_hop_failed.json"
+            proc = _run_metrics([
+                "--stage", "P6.S4", "--repo-root", str(root), "--out", str(out_path),
+            ])
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(out_path.is_file())
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["metrics"]["call_chain_max_hops"], 4)
+            self.assertEqual(payload["max_public_to_leaf_hops"], 4)
+            self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+            self.assertEqual(payload["unresolved_calls"], [])
+            self.assertTrue(any(
+                f.startswith("call_chain_max_hops:") for f in payload["threshold_failures"]
+            ), payload["threshold_failures"])
+
+        # Representative public entry directly calling a Tier2 engine function
+        # (and directly invoking backend ops) counts as direct bypass.
+        bypass_files = self._clean_files()
+        self._replace_once(
+            bypass_files,
+            "driver/common/litenpu_context.c",
+            "int litenpu_context_run(void) { return litenpu_exec_core_run(); }",
+            "int litenpu_context_run(void) { return lp_probe_leaf(); }",
+        )
+        with _synthetic_tree(bypass_files) as root:
+            payload = om.build_metrics_payload("P6.S4", repo_root=root)
+            self.assertGreaterEqual(payload["metrics"]["direct_bypass_calls"], 1)
+            self.assertGreaterEqual(payload["direct_bypass_calls"], 1)
+            self.assertTrue(any(
+                f.startswith("direct_bypass_calls:")
+                for f in payload["threshold_failures"]
+            ), payload["threshold_failures"])
+
+        backend_bypass = {
+            "driver/common/litenpu_context.c": (
+                "int litenpu_context_run(void *dev) { return dev->ops->now_us(dev); }\n"
+            ),
+            "driver/common/litenpu_exec_core.c": "int litenpu_exec_core_probe(void) { return 0; }\n",
+            "driver/common/litenpu_runner.c": "int lp_probe_leaf(void) { return 0; }\n",
+        }
+        with _synthetic_tree(backend_bypass) as root:
+            res = cl.analyze_ownership_call_chains(
+                root, manifest=cl.OWNERSHIP_MANIFEST
+            )
+            chain = next(
+                c for c in res["call_chains"] if c["entry"] == "litenpu_context_run"
+            )
+            self.assertEqual(chain["chain"][-1]["symbol"], "backend_ops->now_us")
+            self.assertGreaterEqual(res["direct_bypass_calls"], 1)
+
+    def test_02_p6s4_incomplete_and_unresolved_representative_fail_closed(self):
+        from tools import ownership_metrics as om
+
+        # Terminal Tier2 with an unresolved external makes the representative
+        # chain incomplete and records the unresolved call.
+        incomplete_files = self._clean_files()
+        self._replace_once(
+            incomplete_files,
+            "driver/common/litenpu_runner.c",
+            "int lp_probe_leaf(void) { return 0; }",
+            "int lp_probe_leaf(void) { return unknown_external(); }",
+        )
+        with _synthetic_tree(incomplete_files) as root:
+            payload = om.build_metrics_payload("P6.S4", repo_root=root)
+            self.assertGreater(
+                payload["metrics"]["representative_call_chains_incomplete"], 0
+            )
+            self.assertTrue(any(
+                f == "call_chain_incomplete:litenpu_context_run"
+                for f in payload["threshold_failures"]
+            ), payload["threshold_failures"])
+            self.assertGreaterEqual(len(payload["unresolved_calls"]), 1)
+            entry_unresolved = [
+                u for u in payload["unresolved_calls"]
+                if u["entry"] == "litenpu_context_run"
+            ]
+            self.assertTrue(entry_unresolved)
+            self.assertTrue(all(
+                u["caller"] == "lp_probe_leaf"
+                and u["callee"] == "unknown_external"
+                and u["path"] == "driver/common/litenpu_runner.c"
+                and u["line"] > 0
+                and "litenpu_context_run" in u["chain"]
+                for u in entry_unresolved
+            ), entry_unresolved)
+            chain = next(
+                c for c in payload["call_chains"]
+                if c["entry"] == "litenpu_context_run"
+            )
+            self.assertFalse(chain["complete"])
+
+        # Even when a leaf is reachable, an unresolved non-ops/external symbol
+        # on a representative-chain caller makes the chain incomplete.
+        unresolved_chain_files = self._clean_files()
+        self._replace_once(
+            unresolved_chain_files,
+            "driver/common/litenpu_exec_core.c",
+            "int litenpu_exec_core_run(void) { return lp_probe_leaf(); }",
+            "int litenpu_exec_core_run(void) "
+            "{ (void)representative_unknown(); return lp_probe_leaf(); }",
+        )
+        with _synthetic_tree(unresolved_chain_files) as root:
+            payload = om.build_metrics_payload("P6.S4", repo_root=root)
+            self.assertGreater(
+                payload["metrics"]["representative_call_chains_incomplete"], 0
+            )
+            self.assertTrue(any(
+                f == "call_chain_incomplete:litenpu_context_run"
+                for f in payload["threshold_failures"]
+            ), payload["threshold_failures"])
+            self.assertLessEqual(payload["metrics"]["call_chain_max_hops"], 3)
+            entry_unresolved = [
+                u for u in payload["unresolved_calls"]
+                if u["entry"] == "litenpu_context_run"
+            ]
+            self.assertTrue(any(
+                u["caller"] == "litenpu_exec_core_run"
+                and u["callee"] == "representative_unknown"
+                for u in entry_unresolved
+            ), entry_unresolved)
+            chain = next(
+                c for c in payload["call_chains"]
+                if c["entry"] == "litenpu_context_run"
+            )
+            self.assertFalse(chain["complete"])
+
+        # CLI writes JSON and returns rc=1 on call-chain failure.
+        out_path_root = None
+        with _synthetic_tree(incomplete_files) as root:
+            out_path = root / "p6s4_incomplete.json"
+            proc = _run_metrics([
+                "--stage", "P6.S4", "--repo-root", str(root), "--out", str(out_path),
+            ])
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(out_path.is_file())
+            out_path_root = out_path
+        self.assertIsNotNone(out_path_root)
+
+    def test_03_p6s4_auxiliary_unresolved_info_and_scanner_regressions(self):
+        from tools import ownership_metrics as om
+
+        # Unresolved calls in a reachable but non-selected auxiliary branch are
+        # informational only and do not make the representative chain incomplete.
+        auxiliary_files = self._clean_files()
+        self._replace_once(
+            auxiliary_files,
+            "driver/common/litenpu_exec_core.c",
+            "int litenpu_exec_core_run(void) { return lp_probe_leaf(); }",
+            "int auxiliary_branch(void) { return auxiliary_unknown(); }\n"
+            "int litenpu_exec_core_run(void) "
+            "{ auxiliary_branch(); return lp_probe_leaf(); }",
+        )
+        with _synthetic_tree(auxiliary_files) as root:
+            payload = om.build_metrics_payload("P6.S4", repo_root=root)
+            self.assertEqual(payload["threshold_failures"], [])
+            self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+            self.assertTrue(any(
+                u["caller"] == "auxiliary_branch"
+                and u["callee"] == "auxiliary_unknown"
+                for u in payload["unresolved_calls"]
+            ), payload["unresolved_calls"])
+
+        # Scanner regressions: header-defined helpers (including non-static
+        # shared-impl functions), calls inside conditions/parenthesized
+        # expressions, and local indirect function pointers must resolve
+        # without spurious unresolved entries.
+        scanner_files = self._clean_files()
+        scanner_files["driver/common/litenpu_runner.c"] = textwrap.dedent(
+            """
+            int lp_probe_leaf(void)
+            {
+                uint32_t (*rd)(void *) = 0;
+                int (*wait_fn)(void) = 0;
+                if (rd != 0) {
+                    return 0;
+                }
+                if (shared_header_helper()) {
+                    return 0;
+                }
+                (void)shared_header_helper();
+                if (wait_fn != 0) {
+                    return wait_fn();
+                }
+                return 0;
+            }
+            """
+        )
+        scanner_files["driver/include/internal/shared_impl.h"] = (
+            "int shared_header_helper(void) { return 0; }\n"
+        )
+        with _synthetic_tree(scanner_files) as root:
+            graph = cl._ownership_collect_call_graph(
+                root, manifest=cl.OWNERSHIP_MANIFEST
+            )
+            runner_defs = graph["defs"].get("lp_probe_leaf", [])
+            self.assertTrue(runner_defs)
+            callees = [c["callee"] for c in runner_defs[0]["calls"]]
+            self.assertGreaterEqual(callees.count("shared_header_helper"), 2)
+            self.assertNotIn("uint32_t", callees)
+            self.assertNotIn("rd", callees)
+            self.assertNotIn("wait_fn", callees)
+            res = cl.analyze_ownership_call_chains(
+                root, manifest=cl.OWNERSHIP_MANIFEST
+            )
+            self.assertEqual(res["unresolved_calls"], [])
+            chain = next(
+                c for c in res["call_chains"]
+                if c["entry"] == "litenpu_context_run"
+            )
+            self.assertTrue(chain["complete"])
+            self.assertEqual(chain["chain"][-1]["symbol"], "lp_probe_leaf")
+
+    def test_04_repo_p6s4_metrics_gate_and_final_call_chains(self):
+        from tools import ownership_metrics as om
+
+        for stage in ("P6.S4", "P6"):
+            with self.subTest(stage=stage):
+                payload = om.build_metrics_payload(stage, repo_root=cl.REPO_ROOT)
+                self.assertEqual(payload["stage"], stage)
+                self.assertEqual(payload["active_metrics"], self._expected_metrics())
+                self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
+                self.assertEqual(payload["threshold_failures"], [])
+                self.assertEqual(payload["violations"], [])
+                self.assertEqual(payload["unresolved_calls"], [])
+                self.assertEqual(payload["metrics"]["cross_layer_private_field_accesses"], 0)
+                self.assertEqual(payload["metrics"]["ownership_include_direction"], 0)
+                self.assertEqual(
+                    payload["metrics"]["runtime_caller_allocated_contract_failures"], 0
+                )
+                self.assertEqual(
+                    payload["metrics"]["runtime_probe_direct_field_accesses"], 0
+                )
+                self.assertEqual(payload["metrics"]["call_chain_hop_baseline"], 3)
+                self.assertLessEqual(payload["metrics"]["call_chain_max_hops"], 3)
+                self.assertEqual(payload["metrics"]["direct_bypass_calls"], 0)
+                self.assertEqual(
+                    payload["metrics"]["representative_call_chains_incomplete"], 0
+                )
+                self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+                chains_by_entry = {
+                    chain["entry"]: chain for chain in payload["call_chains"]
+                }
+                for chain in payload["call_chains"]:
+                    tiers = [node["tier"] for node in chain["chain"]]
+                    self.assertEqual(tiers[0], 0)
+                    self.assertIn(1, tiers)
+                    self.assertEqual(tiers[-1], 3)
+                    self.assertTrue(
+                        chain["chain"][-1]["symbol"].startswith("backend_ops->"),
+                        chain,
+                    )
+                # The canonical run/poll/wait paths traverse Tier2 engine code
+                # before the Tier3 backend leaf; run_batch may reach a backend
+                # leaf directly from Tier1 core within the 2-hop budget.
+                for entry in (
+                    "litenpu_context_run",
+                    "litenpu_context_run_async",
+                    "litenpu_context_poll",
+                    "litenpu_context_wait",
+                    "litenpu_session_run",
+                    "litenpu_session_run_async",
+                    "litenpu_session_poll",
+                    "litenpu_session_wait",
+                ):
+                    tiers = [node["tier"] for node in chains_by_entry[entry]["chain"]]
+                    self.assertIn(2, tiers, (entry, chains_by_entry[entry]))
+                self.assertEqual(
+                    len(payload["call_chains"]),
+                    len(cl.OWNERSHIP_MANIFEST["call_chain_representative_entries"]),
+                )
+
+
+    def test_05_p6s4_forwarding_only_wrapper_guard(self):
+        # The current tree has no unallowlisted forwarding-only wrapper on any
+        # representative public-entry call chain.
+        self.assertEqual(
+            cl.ownership_forwarding_only_wrapper_findings(cl.REPO_ROOT),
+            [],
+        )
+
+        clean_files = self._clean_files()
+        self._replace_once(
+            clean_files,
+            "driver/common/litenpu_exec_core.c",
+            "int litenpu_exec_core_run(void) { return lp_probe_leaf(); }",
+            "int litenpu_exec_core_run(void) "
+            "{ int v = 0; (void)v; return lp_probe_leaf(); }",
+        )
+        with _synthetic_tree(clean_files) as root:
+            self.assertEqual(
+                cl.ownership_forwarding_only_wrapper_findings(
+                    root, manifest=cl.OWNERSHIP_MANIFEST
+                ),
+                [],
+            )
+
+        # Synthetic Tier1 core pass-through wrapper introduced between core_run
+        # and the Tier2 engine is detected by the wrapper guard.
+        core_files = self._clean_files()
+        self._replace_once(
+            core_files,
+            "driver/common/litenpu_exec_core.c",
+            "int litenpu_exec_core_run(void) { return lp_probe_leaf(); }",
+            "int core_pass_through(void) { return lp_probe_leaf(); }\n"
+            "int litenpu_exec_core_run(void) { return core_pass_through(); }",
+        )
+        with _synthetic_tree(core_files) as root:
+            findings = cl.ownership_forwarding_only_wrapper_findings(
+                root, manifest=cl.OWNERSHIP_MANIFEST
+            )
+            self.assertTrue(any(
+                f["symbol"] == "core_pass_through"
+                and f["target"] == "lp_probe_leaf"
+                and f["path"] == "driver/common/litenpu_exec_core.c"
+                for f in findings
+            ), findings)
+
+        # Synthetic extra Tier0 entry-layer pass-through wrapper is detected
+        # (the representative public entry itself remains allowed as thin shell).
+        entry_files = self._clean_files()
+        self._replace_once(
+            entry_files,
+            "driver/common/litenpu_context.c",
+            "int litenpu_context_run(void) { return litenpu_exec_core_run(); }",
+            "int context_entry_wrapper(void) { return litenpu_exec_core_run(); }\n"
+            "int litenpu_context_run(void) { return context_entry_wrapper(); }",
+        )
+        with _synthetic_tree(entry_files) as root:
+            findings = cl.ownership_forwarding_only_wrapper_findings(
+                root, manifest=cl.OWNERSHIP_MANIFEST
+            )
+            self.assertTrue(any(
+                f["symbol"] == "context_entry_wrapper"
+                and f["entry"] == "litenpu_context_run"
+                and f["path"] == "driver/common/litenpu_context.c"
+                for f in findings
+            ), findings)
+
+
+    def test_06_p6s4_graph_handle_owner_boundary(self):
+        # Core/entry code must not directly dereference prepared-graph or
+        # kernel-graph-handle state; the runner owns the bind/commit/invalidate
+        # lifecycle through the narrow runner API.
+        for stem in (
+            "litenpu_context", "litenpu_session",
+            "litenpu_exec_core", "litenpu_exec_io",
+            "litenpu_exec_async", "litenpu_exec_shape_cache",
+            "litenpu_exec_error",
+        ):
+            rel = "driver/common/" + stem + ".c"
+            text = (cl.REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("prepared_graph", text, rel)
+            self.assertNotIn("kernel_graph_handle", text, rel)
+        for rel in (
+            "driver/include/internal/litenpu_exec_core.h",
+            "driver/include/internal/litenpu_exec_core_internal.h",
+        ):
+            text = (cl.REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("prepared_graph", text, rel)
+            self.assertNotIn("kernel_graph_handle", text, rel)
+        core_text = (
+            cl.REPO_ROOT / "driver/common/litenpu_exec_core.c"
+        ).read_text(encoding="utf-8")
+        self.assertIn("litenpu_runner_kernel_graph_bind_request", core_text)
+        runner_h = (
+            cl.REPO_ROOT / "driver/include/internal/litenpu_runner.h"
+        ).read_text(encoding="utf-8")
+        for symbol in (
+            "litenpu_runner_kernel_graph_bind_request",
+            "litenpu_runner_kernel_graph_commit_prepared",
+            "litenpu_runner_kernel_graph_invalidate_active",
+        ):
+            self.assertIn(symbol, runner_h)
+
+
 class TestKernelCoreModelPrefixGuards(unittest.TestCase):
     def test_00_kernel_forbidden_lists_include_all_core_split_files(self):
         new_basenames = tuple(sorted({
@@ -2387,20 +4620,33 @@ class TestKernelCoreModelPrefixGuards(unittest.TestCase):
                 for path in cl.CORE_OWNER_FILES
             ),
             *(
+                path.split("/")[-1]
+                for path in cl.RUNNER_OWNER_FILES
+            ),
+            *(
                 header
                 for header in cl.OWNERSHIP_MANIFEST["restricted_private_headers"]
-                if header.startswith("litenpu_exec_") or header == "litenpu_model_internal.h"
+                if header.startswith("litenpu_exec_")
+                or header == "litenpu_model_internal.h"
+                or header.startswith("litenpu_runner_")
             ),
         }))
         for name in new_basenames:
             self.assertIn(name, cl.KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES)
             self.assertIn(name, cl.KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES)
-        for path in cl.CORE_OWNER_FILES:
+        for path in (*cl.CORE_OWNER_FILES, *cl.RUNNER_OWNER_FILES):
             self.assertIn(path.split("/")[-1], cl._KNOWN_COMMON_SRC)
-        probe = "".join(f'#include "{name}"\n' for name in new_basenames)
+        self.assertIn("litenpu_runner_", cl.KERNEL_CORE_FORBIDDEN_COMMON_PREFIXES)
+        self.assertIn("litenpu_runner_", cl.KERNEL_BUS_FORBIDDEN_COMMON_PREFIXES)
+        probe_names = (
+            *new_basenames,
+            "litenpu_runner_future_probe.c",
+            "litenpu_runner_future_probe.h",
+        )
+        probe = "".join(f'#include "{name}"\n' for name in probe_names)
         core_hits = cl.scan_kernel_core_source("driver/kernel/core/probe.c", probe)
         bus_hits = cl.scan_kernel_bus_source("driver/kernel/bus/probe.c", probe)
-        expected = set(new_basenames)
+        expected = set(probe_names)
         self.assertEqual(
             {v.symbol for v in core_hits if v.rule == cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE},
             expected,

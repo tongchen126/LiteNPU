@@ -1144,9 +1144,23 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 '#include "litenpu_exec_io_internal.h"\n'
                 "int probe(litenpu_exec_io_state_t *io) { return io->ctx_io; }\n"
             ),
+            "driver/common/litenpu_runner_io.c": (
+                '#include "litenpu_session.h"\n'
+            ),
+            "driver/common/litenpu_exec_io.c": (
+                '#include "litenpu_runner_private.h"\n'
+            ),
             "driver/common/litenpu_probe_diag.c": (
                 "static char last_error[64];\n"
                 "struct litenpu_probe_diag { litenpu_load_diag_t diag; };\n"
+            ),
+            "test/test_probe_p6s3.py": (
+                "PROBE = "
+                + repr(
+                    "int probe(litenpu_rt_model_t *rt) { return rt->"
+                    + "initialized; }\n"
+                )
+                + "\n"
             ),
         }
         with _synthetic_tree(files) as root:
@@ -1167,6 +1181,24 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertTrue(any(
             finding.rule == cl.RULE_SINGLE_ERROR_DIAG_OWNER
             and finding.path == "driver/common/litenpu_probe_diag.c"
+            for finding in new_findings
+        ), new_findings)
+        self.assertTrue(any(
+            finding.rule == cl.RULE_OWNERSHIP_INCLUDE_DIRECTION
+            and finding.path == "driver/common/litenpu_runner_io.c"
+            and finding.symbol == "litenpu_session.h"
+            for finding in new_findings
+        ), new_findings)
+        self.assertTrue(any(
+            finding.rule == cl.RULE_OWNERSHIP_INCLUDE_DIRECTION
+            and finding.path == "driver/common/litenpu_exec_io.c"
+            and finding.symbol == "litenpu_runner_private.h"
+            for finding in new_findings
+        ), new_findings)
+        self.assertTrue(any(
+            finding.rule == cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS
+            and finding.path == "test/test_probe_p6s3.py"
+            and finding.symbol == "initialized"
             for finding in new_findings
         ), new_findings)
         baselined, non_baselined = cl.classify_findings(

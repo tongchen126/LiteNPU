@@ -132,17 +132,6 @@ size_t litenpu_exec_io_state_size(void)
     return sizeof(struct litenpu_exec_io_state);
 }
 
-litenpu_exec_io_state_t *litenpu_exec_io_state_init(void *storage)
-{
-    litenpu_exec_io_state_t *io = (litenpu_exec_io_state_t *)storage;
-
-    if (io == NULL) {
-        return NULL;
-    }
-    litenpu_drv_memzero(io, sizeof(*io));
-    return io;
-}
-
 /* Caller-zeroed core arena init (avoids re-zeroing storage already cleared by
  * the core block allocation path). */
 litenpu_exec_io_state_t *litenpu_exec_io_state_init_zeroed(void *storage)
@@ -377,15 +366,6 @@ static int io_ctx_state_init_common(
     return LITENPU_OK;
 }
 
-int litenpu_exec_io_ctx_state_init(
-    void *storage,
-    litenpu_device_t *dev,
-    uint32_t num_inputs,
-    uint32_t num_outputs)
-{
-    return io_ctx_state_init_common(storage, dev, num_inputs, num_outputs, false);
-}
-
 int litenpu_exec_io_ctx_state_init_zeroed(
     void *storage,
     litenpu_device_t *dev,
@@ -584,7 +564,7 @@ int litenpu_exec_io_slot_prepare_input(
         return LITENPU_ERR_NULL_PTR;
     }
     dev = litenpu_exec_core_dev(core);
-    runner = litenpu_exec_core_get_runner(core);
+    runner = litenpu_exec_core_runner(core);
     tr = &io->async_tracking[slot_idx];
     rc = sess_prepare_input_binding(
         core, dev, io, runner, io_idx, in_view, share_reusable_staging,
@@ -628,7 +608,7 @@ int litenpu_exec_io_slot_prepare_output(
         return LITENPU_ERR_NULL_PTR;
     }
     dev = litenpu_exec_core_dev(core);
-    runner = litenpu_exec_core_get_runner(core);
+    runner = litenpu_exec_core_runner(core);
     tr = &io->async_tracking[slot_idx];
     rc = sess_prepare_output_binding(
         core, dev, io, runner, io_idx, out_view, true, share_reusable_staging,
@@ -1491,7 +1471,7 @@ static int sess_unpack_output_view(
         float eff_scale = 0.0f;
         int32_t eff_zp = 0;
 
-        info = ltr_runner_output_info(litenpu_exec_core_get_runner(core), io_idx);
+        info = ltr_runner_output_info(litenpu_exec_core_runner(core), io_idx);
         if (info == NULL) {
             rc = LITENPU_ERR_BOUNDS;
             litenpu_exec_error_session_set(core, "Failed to query output info for dequantize", rc);
@@ -2690,7 +2670,7 @@ static bool sess_eval_direct_liveness(
         lv_out = &local;
     }
     litenpu_drv_memzero(lv_out, sizeof(*lv_out));
-    if (core == NULL || litenpu_exec_core_model(core) == NULL || litenpu_exec_core_get_runner(core) == NULL ||
+    if (core == NULL || litenpu_exec_core_model(core) == NULL || litenpu_exec_core_runner(core) == NULL ||
         view == NULL || info == NULL || io_res == NULL) {
         return false;
     }
@@ -2703,7 +2683,7 @@ static bool sess_eval_direct_liveness(
     req.require_ext_phys = require_ext_phys;
     req.allow_padded_canonicalize = allow_padded_canonicalize;
     req.required_align_bytes = (uint32_t)LITENPU_ALIGN_BYTES;
-    return litenpu_runner_liveness_cached(litenpu_exec_core_get_runner(core), is_output, io_idx,
+    return litenpu_runner_liveness_cached(litenpu_exec_core_runner(core), is_output, io_idx,
                                           view, info, &req, lv_out);
 }
 
@@ -2868,89 +2848,6 @@ static int sess_prepare_output_binding(
 }
 
 
-static bool sess_alias_add_u64(uint64_t a, uint64_t b, uint64_t *out)
-{
-    if (out == NULL || a > (0xFFFFFFFFFFFFFFFFULL - b)) {
-        return false;
-    }
-    *out = a + b;
-    return true;
-}
-
-
-static bool sess_alias_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
-{
-    return a0 < b1 && b0 < a1;
-}
-
-
-bool litenpu_liveness_views_alias(
-    const litenpu_tensor_view_t *a,
-    uint32_t                     a_bytes,
-    const litenpu_tensor_view_t *b,
-    uint32_t                     b_bytes)
-{
-    uint64_t a_end;
-    uint64_t b_end;
-
-    if (a == NULL || b == NULL || a_bytes == 0u || b_bytes == 0u) {
-        return false;
-    }
-    if (a->bo != NULL && b->bo != NULL) {
-        litenpu_bo_t *ar = (a->bo->is_subview != 0u && a->bo->parent != NULL)
-            ? a->bo->parent : a->bo;
-        litenpu_bo_t *br = (b->bo->is_subview != 0u && b->bo->parent != NULL)
-            ? b->bo->parent : b->bo;
-        if (ar != br) {
-            return false;
-        }
-        if (!sess_alias_add_u64(a->bo->dev_addr, (uint64_t)a_bytes, &a_end) ||
-            !sess_alias_add_u64(b->bo->dev_addr, (uint64_t)b_bytes, &b_end)) {
-            return true;
-        }
-        return sess_alias_overlap(a->bo->dev_addr, a_end, b->bo->dev_addr, b_end);
-    }
-    if (a->bo == NULL && b->bo == NULL && a->data != NULL && b->data != NULL) {
-        uintptr_t ah = (uintptr_t)a->data;
-        uintptr_t bh = (uintptr_t)b->data;
-        if (ah > bh) {
-            uint64_t diff = (uint64_t)(ah - bh);
-            uint64_t bu;
-            if (diff >= (uint64_t)b_bytes) {
-                return false;
-            }
-            bu = (uint64_t)bh;
-            if (!sess_alias_add_u64(bu, (uint64_t)b_bytes, &b_end)) {
-                return true;
-            }
-            return (uint64_t)ah < b_end;
-        }
-        if (bh > ah) {
-            uint64_t diff = (uint64_t)(bh - ah);
-            uint64_t au;
-            if (diff >= (uint64_t)a_bytes) {
-                return false;
-            }
-            au = (uint64_t)ah;
-            if (!sess_alias_add_u64(au, (uint64_t)a_bytes, &a_end)) {
-                return true;
-            }
-            return (uint64_t)bh < a_end;
-        }
-        return true;
-    }
-    if (a->phys_addr != LITENPU_DEV_ADDR_INVALID &&
-        b->phys_addr != LITENPU_DEV_ADDR_INVALID) {
-        if (!sess_alias_add_u64(a->phys_addr, (uint64_t)a_bytes, &a_end) ||
-            !sess_alias_add_u64(b->phys_addr, (uint64_t)b_bytes, &b_end)) {
-            return true;
-        }
-        return sess_alias_overlap(a->phys_addr, a_end, b->phys_addr, b_end);
-    }
-    return false;
-}
-
-
 int sess_run_locked(
     litenpu_exec_core_t           *core,
     const litenpu_tensor_view_t *inputs,
@@ -2983,7 +2880,7 @@ int sess_run_locked(
     model = litenpu_exec_core_model(core);
     dev = litenpu_exec_core_dev(core);
     io = litenpu_exec_core_state_io(core);
-    runner = litenpu_exec_core_get_runner(core);
+    runner = litenpu_exec_core_runner(core);
     if (num_in != litenpu_model_num_inputs(model) ||
         num_out != litenpu_model_num_outputs(model)) {
         litenpu_exec_error_session_set(core, "Input/output tensor count mismatch", LITENPU_ERR_INVALID_ARG);
@@ -3109,7 +3006,7 @@ int litenpu_exec_io_test_prepare_legacy_input(
     }
     dev = litenpu_exec_core_dev(core);
     io = litenpu_exec_core_state_io(core);
-    runner = litenpu_exec_core_get_runner(core);
+    runner = litenpu_exec_core_runner(core);
     litenpu_drv_memzero(&rin, sizeof(rin));
     litenpu_drv_memzero(&pb, sizeof(pb));
     litenpu_drv_memzero(&res, sizeof(res));

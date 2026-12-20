@@ -210,7 +210,7 @@ _KERNEL_GRAPH_CACHE_HARNESS_C = r"""
 #define HARNESS_FAIL          1
 
 /* CRC call instrumentation: production `litenpu_runner_crc32` callers resolve
- * to this counting wrapper (the test-build copy of `litenpu_runner.c` renames
+ * to this counting wrapper (the test-build copy of `litenpu_runner_kg.c` renames
  * its definition to `_real`), while the fake backend's own descriptor hashing
  * calls `_real` so only driver hot-path CRC work is counted. */
 static uint64_t g_crc_calls = 0u;
@@ -2045,6 +2045,8 @@ static int scenario_prepare_failure_and_partial_init(const char *pure_path)
     rcfg.timeout_ms = 1000u;
     rc = litenpu_runner_create(e.dev, e.pkg, e.pkg_len, &rcfg, &runner);
     HARNESS_CHECK(rc == LITENPU_OK && runner != NULL, "runner create prepare failure");
+    HARNESS_CHECK(litenpu_runner_batch_capacity(runner) == 4u,
+                  "pure-hw runner create attaches dedicated batch state");
     HARNESS_CHECK(litenpu_runner_run_multi(runner, &rin, 1u, &rout, 1u, NULL) == LITENPU_OK,
                   "runner warm before prepare failure");
     HARNESS_CHECK(e.fc.c.graph_create == 1u && e.fc.c.graph_live == 1u, "warm handle before failure");
@@ -2391,21 +2393,21 @@ def _compile_probe(work_dir: Path) -> Path:
     work_dir.mkdir(parents=True, exist_ok=True)
     _PROBE_SRC.write_text(_KERNEL_GRAPH_CACHE_HARNESS_C, encoding="utf-8")
     # Instrument the sole CRC definition in a test-build copy so every production
-    # caller (executor + runner) resolves through the probe's counting wrapper.
-    runner_orig = com_dir / "litenpu_runner.c"
-    runner_text = runner_orig.read_text(encoding="utf-8")
+    # caller (executor + runner split modules) resolves through the probe's counting wrapper.
+    runner_kg_orig = com_dir / "litenpu_runner_kg.c"
+    runner_kg_text = runner_kg_orig.read_text(encoding="utf-8")
     crc_def = "uint32_t litenpu_runner_crc32(const uint8_t *data, size_t len)\n{"
     crc_def_real = (
         "uint32_t litenpu_runner_crc32_real(const uint8_t *data, size_t len)\n{"
     )
-    if runner_text.count(crc_def) != 1:
-        raise AssertionError("unexpected litenpu_runner.c CRC definition shape")
+    if runner_kg_text.count(crc_def) != 1:
+        raise AssertionError("unexpected litenpu_runner_kg.c CRC definition shape")
     runner_probe = work_dir / "litenpu_runner_crc_probe.c"
-    runner_probe.write_text(runner_text.replace(crc_def, crc_def_real), encoding="utf-8")
+    runner_probe.write_text(runner_kg_text.replace(crc_def, crc_def_real), encoding="utf-8")
     common_srcs = sorted(com_dir.glob("*.c"))
     srcs = [_PROBE_SRC]
     for src in common_srcs:
-        srcs.append(runner_probe if src.name == "litenpu_runner.c" else src)
+        srcs.append(runner_probe if src.name == "litenpu_runner_kg.c" else src)
     obj_dir = work_dir / "objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
     base_flags = [

@@ -883,7 +883,7 @@ static int probe_inspect_plan(
     litenpu_exec_plan_info_t  *info_out)
 {
     litenpu_rt_model_t *rt = litenpu_model_get_rt_model(model);
-    if (rt == NULL || !rt->initialized || info_out == NULL) {
+    if (rt == NULL || !litenpu_rt_model_is_initialized(rt) || info_out == NULL) {
         return PROBE_RESULT_FAIL;
     }
     return (litenpu_exec_inspect_plan(rt, info_out) == LITENPU_OK)
@@ -908,7 +908,7 @@ static int probe_snapshot_model_bos(
     }
     memset(snap, PROBE_ZERO, sizeof(*snap));
     rt = litenpu_model_get_rt_model(model);
-    if (rt == NULL || !rt->initialized) {
+    if (rt == NULL || !litenpu_rt_model_is_initialized(rt)) {
         return PROBE_RESULT_FAIL;
     }
     for (i = PROBE_ZERO; i < litenpu_rt_model_slot_count(rt); ++i) {
@@ -1800,7 +1800,8 @@ static int test_multicore(const char *fixdir)
     CHECK(probe_load_model_fixture(dev, fixdir, PROBE_FIX_PURE, &model) == LITENPU_OK &&
           model != NULL, "load multicore model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized && rt->core_id == PROBE_CORE_ZERO,
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt) &&
+          litenpu_rt_model_get_core_id(rt) == PROBE_CORE_ZERO,
           "CORE_ANY model load selects deterministic core 0");
     CHECK(probe_load_variant(fixdir, PROBE_FIX_PURE, PROBE_ZERO, &variant) ==
           PROBE_RESULT_OK, "load multicore variant");
@@ -1875,8 +1876,9 @@ static int test_multicore(const char *fixdir)
     CHECK(probe_load_model_fixture(dev, fixdir, PROBE_FIX_ONCHIP, &model) == LITENPU_OK &&
           model != NULL, "load onchip model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized && rt->onchip_required_bytes > PROBE_U64_ZERO &&
-          rt->onchip_required_bytes <= PROBE_ONCHIP_BYTES,
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt) &&
+          litenpu_rt_model_get_onchip_required_bytes(rt) > PROBE_U64_ZERO &&
+          litenpu_rt_model_get_onchip_required_bytes(rt) <= PROBE_ONCHIP_BYTES,
           "onchip model requirement recorded");
     CHECK(probe_load_variant(fixdir, PROBE_FIX_ONCHIP, PROBE_ZERO, &variant) ==
           PROBE_RESULT_OK, "load onchip variant");

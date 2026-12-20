@@ -4,11 +4,29 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Ownership/complexity metrics gate for `LiteNPU` (P5.S2+).
+"""Ownership/complexity metrics gate for `LiteNPU` (P5.S2+ / P6.S1+).
 
 Stdlib-only CLI that imports the shared `OWNERSHIP_MANIFEST`, scanners, and rule
 constants from `tools/check_layers.py` (no rule logic is duplicated here).
-Outputs deterministic JSON with a fixed schema and no timestamps.
+Outputs deterministic JSON with a fixed schema and no timestamps. P6.S1 activates
+the runner split include-direction/restricted-header matrix edges (manifest
+`runner` owner group / P6.S1 include rules); runner private-field thresholds remain
+informational `pending_legacy` until P6.S2. P6.S2 activates the `runtime`/`runner`
+owner-group private-field thresholds (core/runner/executor/scheduler/backends/
+entry/liveness/model_api -> runner/workspace/runtime mutable private fields) and
+reports the informational H1 runtime caller-allocated complete-type/narrow-accessor
+contract check (`metrics.runtime_caller_allocated_contract_failures`). P6.S3 adds the
+active `runtime_probe_direct_field_accesses=0` threshold: embedded C harness strings in
+`test/test_*.py`/`test/profiling/**/*.py` must not directly read/write runtime private
+fields (the guard's synthetic-fixture suite is exempt); P6.S3/S4/P6/P7/P8/P10 keep the
+probe metric active together with the P5/P6.S2 metrics. P6.S4 finalizes the representative
+public-entry call-chain audit (`call_chain_max_hops<=3` with recorded baseline 3,
+`direct_bypass_calls=0`, `representative_call_chains_incomplete=0`): public
+Context/Session entries resolve through Tier1 execution core into Tier2
+runner/executor/scheduler/runtime helpers and a Tier3 backend_ops/backend leaf; any
+unresolved non-ops/external symbol on a selected representative chain makes that chain
+incomplete (`call_chain_incomplete:<entry>`), while non-representative auxiliary unknown
+symbols remain informational in `unresolved_calls` only.
 
 Stage activation follows plan section 1.5.3. Metrics that are not active for a
 stage are computed only for information where available or reported as `null`
@@ -59,14 +77,31 @@ _P5_S4 = {
     "direct_bypass_calls": 0,
     "representative_call_chains_incomplete": 0,
 }
+# P6.S1 keeps the P5 metrics active and adds the runner split include-direction /
+# restricted-header edges via manifest activation (runner group fields: P6.S2).
+# P6.S2 keeps the same active threshold keys while the runtime/runner/executor/
+# scheduler/entry(liveness,model_api,backends...) owner-group field activations take
+# effect via OWNERSHIP_GROUP_ACTIVATION, and reports the informational H1 runtime
+# caller-allocated complete-type/narrow-accessor contract check.
 _P6_BASE = dict(_P5_S4)
+# P6.S3 activates the test/profiling probe audit metric (direct private-field access
+# inside embedded C harness strings must be zero; P6.S2 keeps the original key set).
+_P6_S3 = {
+    **_P6_BASE,
+    "runtime_probe_direct_field_accesses": 0,
+}
+# P6.S4 finalizes the representative call-chain/direct-bypass audit already
+# recorded from P5.S4 with the same active P6 metric set (the call-chain scanner
+# now resolves header-defined helpers, detects calls inside conditions/parens,
+# and treats representative-chain unresolved symbols as incomplete chains).
+_P6_S4 = dict(_P6_S3)
 _P7_EXTRA = {
     "prepared_graph_cross_layer_ptrs": 0,
     "session_executor_direct_kops": 0,
     "graph_handle_owner_violations": 0,
 }
 _P8_S4 = {
-    **_P6_BASE,
+    **_P6_S3,
     "validator_submodule_violations": 0,
 }
 _P8_S7 = {
@@ -89,16 +124,16 @@ STAGE_THRESHOLDS: dict[str, dict[str, int]] = {
     "P5": dict(_P5_S4),
     "P6.S1": dict(_P6_BASE),
     "P6.S2": dict(_P6_BASE),
-    "P6.S3": dict(_P6_BASE),
-    "P6.S4": dict(_P6_BASE),
-    "P6": dict(_P6_BASE),
-    "P7.S1": dict(_P6_BASE),
-    "P7.S2": dict(_P6_BASE),
-    "P7.S3": {**_P6_BASE, **_P7_EXTRA},
-    "P7": {**_P6_BASE, **_P7_EXTRA},
-    "P8.S1": {**_P6_BASE, **_P7_EXTRA},
-    "P8.S2": {**_P6_BASE, **_P7_EXTRA},
-    "P8.S3": {**_P6_BASE, **_P7_EXTRA},
+    "P6.S3": dict(_P6_S3),
+    "P6.S4": dict(_P6_S4),
+    "P6": dict(_P6_S4),
+    "P7.S1": dict(_P6_S3),
+    "P7.S2": dict(_P6_S3),
+    "P7.S3": {**_P6_S3, **_P7_EXTRA},
+    "P7": {**_P6_S3, **_P7_EXTRA},
+    "P8.S1": {**_P6_S3, **_P7_EXTRA},
+    "P8.S2": {**_P6_S3, **_P7_EXTRA},
+    "P8.S3": {**_P6_S3, **_P7_EXTRA},
     "P8.S4": {**_P8_S4, **_P7_EXTRA},
     "P8.S5": {**_P8_S4, **_P7_EXTRA},
     "P8.S6": {**_P8_S4, **_P7_EXTRA},
@@ -239,6 +274,12 @@ def build_metrics_payload(
     error_findings = list(error_analysis["findings"])
     call_graph = cl.analyze_ownership_call_chains(root, manifest=manifest)
     incomplete_chains = [c["entry"] for c in call_graph["call_chains"] if not c["complete"]]
+    runtime_contract_failures = cl.ownership_runtime_caller_allocated_contract_failures(
+        root, manifest=manifest
+    )
+    runtime_probe_accesses = cl.collect_runtime_probe_direct_field_accesses(
+        root, manifest=manifest
+    )
 
     violations: list[dict[str, Any]] = []
     for access in active_field:
@@ -277,6 +318,13 @@ def build_metrics_payload(
                 "rule": violation.rule,
                 "owner_group": _single_error_owner_group(violation.path),
             })
+    # P6.S3 test/profiling probe guard is active from P6.S3 onward; computed informationally
+    # (metrics.runtime_probe_direct_field_accesses) before activation and never a fake 0.
+    if cl.ownership_stage_active(stage, cl.RUNTIME_PROBE_GUARD_ACTIVATION):
+        for access in runtime_probe_accesses:
+            violations.append(_field_access_payload(
+                access, rule=cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS
+            ))
     violations.sort(key=lambda v: (
         str(v["path"]), int(v["line"]), str(v["rule"]),
         str(v["symbol"]), str(v["owner_group"]),
@@ -306,6 +354,8 @@ def build_metrics_payload(
         "call_chain_hop_baseline": int(cl.CALL_CHAIN_HOP_BASELINE),
         "direct_bypass_calls": int(call_graph["direct_bypass_calls"]),
         "representative_call_chains_incomplete": len(incomplete_chains),
+        "runtime_caller_allocated_contract_failures": len(runtime_contract_failures),
+        "runtime_probe_direct_field_accesses": len(runtime_probe_accesses),
         "validator_submodule_violations": _METRIC_UNIMPLEMENTED,
         "operator_registry_parity_failures": _METRIC_UNIMPLEMENTED,
         "operator_metadata_manual_mirror_findings": _METRIC_UNIMPLEMENTED,

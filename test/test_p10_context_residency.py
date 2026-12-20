@@ -455,7 +455,7 @@ static int probe_public_case(const char *pkg_path, const char *in_path,
     CHECK(probe_load(dev, pkg_path, &model) == LITENPU_OK && model != NULL, "load public model");
     CHECK(litenpu_get_device_info(dev, &info_model) == LITENPU_OK, "public info model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized && rt->onchip_required_bytes == req, "public onchip req");
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt) && litenpu_rt_model_get_onchip_required_bytes(rt) == req, "public onchip req");
     CHECK(litenpu_model_get_input_info(model, 0u, &in_info) == LITENPU_OK, "public in info");
     CHECK(litenpu_model_get_output_info(model, 0u, &out_info) == LITENPU_OK, "public out info");
     CHECK((size_t)in_info.byte_size == in_len && (size_t)out_info.byte_size == exp_len, "public fixture sizes");
@@ -535,7 +535,7 @@ static int probe_runtime_fallback(const char *pkg_path, uint64_t req, int mixed)
     CHECK(probe_open_mock(&dev, 1u) == LITENPU_OK && dev != NULL, "open runtime mock");
     CHECK(probe_load(dev, pkg_path, &model) == LITENPU_OK && model != NULL, "load runtime model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->onchip_required_bytes == req, "runtime req");
+    CHECK(rt != NULL && litenpu_rt_model_get_onchip_required_bytes(rt) == req, "runtime req");
     bo_model = probe_active_bos(dev, -1);
     memset(&ws0, 0, sizeof(ws0));
     memset(&ws1, 0, sizeof(ws1));
@@ -545,20 +545,20 @@ static int probe_runtime_fallback(const char *pkg_path, uint64_t req, int mixed)
     wcfg.allow_onchip_ddr_fallback = true;
     wcfg.sync_state = &sync0;
     CHECK(litenpu_rt_workspace_init(&ws0, dev, rt, &wcfg) == LITENPU_OK, "ws0 init");
-    CHECK(ws0.onchip_ddr_fallback == 0u && ws0.onchip_reserved_bytes == req, "ws0 onchip");
+    CHECK(litenpu_rt_workspace_get_onchip_ddr_fallback(&ws0) == 0u && litenpu_rt_workspace_get_onchip_reserved_bytes(&ws0) == req, "ws0 onchip");
     wcfg.sync_state = &sync1;
     CHECK(litenpu_rt_workspace_init(&ws1, dev, rt, &wcfg) == LITENPU_OK, "ws1 init");
-    CHECK(ws1.onchip_ddr_fallback == 0u && ws1.onchip_reserved_bytes == req, "ws1 onchip");
+    CHECK(litenpu_rt_workspace_get_onchip_ddr_fallback(&ws1) == 0u && litenpu_rt_workspace_get_onchip_reserved_bytes(&ws1) == req, "ws1 onchip");
     CHECK(litenpu_onchip_avail_bytes(dev, 0u) == 0ULL, "onchip full");
     wcfg.sync_state = &sync3;
     CHECK(litenpu_rt_workspace_init(&ws3, dev, rt, &wcfg) == LITENPU_OK, "ws3 fallback init");
-    CHECK(ws3.initialized, "ws3 initialized");
-    CHECK(ws3.onchip_ddr_fallback == 1u, "ws3 fallback flag");
-    CHECK(ws3.onchip_reserved_bytes == 0ULL, "ws3 onchip reserved zero");
-    CHECK(ws3.onchip_fallback_bytes == req, "ws3 fallback bytes");
-    CHECK(ws3.onchip_fallback_mask != 0u, "ws3 fallback mask");
-    CHECK(ws3.required_bytes == ws3.device_required_bytes, "ws3 device required");
-    for (i = 0u; i < ws3.slot_count; ++i) {
+    CHECK(litenpu_rt_workspace_is_initialized(&ws3), "ws3 initialized");
+    CHECK(litenpu_rt_workspace_get_onchip_ddr_fallback(&ws3) == 1u, "ws3 fallback flag");
+    CHECK(litenpu_rt_workspace_get_onchip_reserved_bytes(&ws3) == 0ULL, "ws3 onchip reserved zero");
+    CHECK(litenpu_rt_workspace_get_onchip_fallback_bytes(&ws3) == req, "ws3 fallback bytes");
+    CHECK(litenpu_rt_workspace_get_onchip_fallback_mask(&ws3) != 0u, "ws3 fallback mask");
+    CHECK(litenpu_rt_workspace_required_bytes(&ws3) == litenpu_rt_workspace_get_device_required_bytes(&ws3), "ws3 device required");
+    for (i = 0u; i < litenpu_rt_workspace_get_slot_count(&ws3); ++i) {
         s = litenpu_rt_workspace_get_slot(&ws3, i);
         CHECK(s != NULL, "ws3 slot");
         if (s->space_id == (uint8_t)LITENPU_SPACE_ARENA) {
@@ -596,19 +596,19 @@ static int probe_runtime_fallback(const char *pkg_path, uint64_t req, int mixed)
               "pure fallback binding base");
     }
     {
-        uint32_t tlen = (uint32_t)(sizeof(tmp) < rt->loaded.templates_bytes ? sizeof(tmp) : rt->loaded.templates_bytes);
-        if (tlen == rt->loaded.templates_bytes) {
+        uint32_t tlen = (uint32_t)(sizeof(tmp) < litenpu_rt_model_get_loaded(rt)->templates_bytes ? sizeof(tmp) : litenpu_rt_model_get_loaded(rt)->templates_bytes);
+        if (tlen == litenpu_rt_model_get_loaded(rt)->templates_bytes) {
             CHECK(litenpu_rt_workspace_prepare_templates(rt, &ws3, tmp, &len) == LITENPU_OK,
                   "fallback prepare templates");
-            CHECK(len == rt->loaded.templates_bytes, "fallback template length");
+            CHECK(len == litenpu_rt_model_get_loaded(rt)->templates_bytes, "fallback template length");
         }
     }
     CHECK(litenpu_rt_workspace_grow_slices(&ws3, 2u) == LITENPU_OK,
           "fallback grow slices 2");
-    CHECK(ws3.required_bytes == ws3.device_required_bytes,
+    CHECK(litenpu_rt_workspace_required_bytes(&ws3) == litenpu_rt_workspace_get_device_required_bytes(&ws3),
           "fallback grow required bytes");
-    CHECK(ws3.onchip_fallback_bytes == req, "fallback grow preserves reservation bytes");
-    CHECK(ws3.onchip_reserved_bytes == 0ULL, "fallback grow keeps onchip reserved zero");
+    CHECK(litenpu_rt_workspace_get_onchip_fallback_bytes(&ws3) == req, "fallback grow preserves reservation bytes");
+    CHECK(litenpu_rt_workspace_get_onchip_reserved_bytes(&ws3) == 0ULL, "fallback grow keeps onchip reserved zero");
     CHECK(litenpu_rt_workspace_build_binding_table(rt, &ws3, &bt) == LITENPU_OK,
           "fallback grow binding table");
     if (mixed) {
@@ -620,11 +620,11 @@ static int probe_runtime_fallback(const char *pkg_path, uint64_t req, int mixed)
               "pure fallback grow root");
     }
     {
-        uint32_t tlen = (uint32_t)(sizeof(tmp) < rt->loaded.templates_bytes ? sizeof(tmp) : rt->loaded.templates_bytes);
-        if (tlen == rt->loaded.templates_bytes) {
+        uint32_t tlen = (uint32_t)(sizeof(tmp) < litenpu_rt_model_get_loaded(rt)->templates_bytes ? sizeof(tmp) : litenpu_rt_model_get_loaded(rt)->templates_bytes);
+        if (tlen == litenpu_rt_model_get_loaded(rt)->templates_bytes) {
             CHECK(litenpu_rt_workspace_prepare_templates(rt, &ws3, tmp, &len) == LITENPU_OK,
                   "fallback grow prepare templates");
-            CHECK(len == rt->loaded.templates_bytes, "fallback grow template length");
+            CHECK(len == litenpu_rt_model_get_loaded(rt)->templates_bytes, "fallback grow template length");
         }
     }
     litenpu_rt_workspace_fini(&ws3);
@@ -677,7 +677,7 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
     CHECK(probe_open_mock(&dev, 1u) == LITENPU_OK && dev != NULL, "open reorder mock");
     CHECK(probe_load(dev, pkg_path, &model) == LITENPU_OK && model != NULL, "load reorder model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->onchip_required_bytes == req, "reorder runtime req");
+    CHECK(rt != NULL && litenpu_rt_model_get_onchip_required_bytes(rt) == req, "reorder runtime req");
     bo_model = probe_active_bos(dev, -1);
     memset(&ws0, 0, sizeof(ws0));
     memset(&ws1, 0, sizeof(ws1));
@@ -692,11 +692,11 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
     bo_before_ws3 = probe_active_bos(dev, -1);
     wcfg.sync_state = &sync3;
     CHECK(litenpu_rt_workspace_init(&ws3, dev, rt, &wcfg) == LITENPU_OK, "reorder ws3 fallback init");
-    CHECK(ws3.onchip_ddr_fallback == 1u && ws3.onchip_reserved_bytes == 0ULL,
+    CHECK(litenpu_rt_workspace_get_onchip_ddr_fallback(&ws3) == 1u && litenpu_rt_workspace_get_onchip_reserved_bytes(&ws3) == 0ULL,
           "reorder fallback flags");
-    CHECK(ws3.onchip_fallback_bytes == req, "reorder fallback bytes");
-    CHECK((ws3.onchip_fallback_mask & (1u << 4)) != 0u, "reorder fallback mask slot4");
-    for (i = 0u; i < ws3.slot_count; ++i) {
+    CHECK(litenpu_rt_workspace_get_onchip_fallback_bytes(&ws3) == req, "reorder fallback bytes");
+    CHECK((litenpu_rt_workspace_get_onchip_fallback_mask(&ws3) & (1u << 4)) != 0u, "reorder fallback mask slot4");
+    for (i = 0u; i < litenpu_rt_workspace_get_slot_count(&ws3); ++i) {
         const litenpu_rt_slot_t *sl = litenpu_rt_workspace_get_slot(&ws3, i);
         CHECK(sl != NULL, "reorder slot");
         if (sl->space_id == (uint8_t)LITENPU_SPACE_ARENA) {
@@ -724,11 +724,11 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
     old_sib_alloc = old_sib->alloc_bytes;
     old_sib_bsize = sib_slot->bo_size_bytes;
     old_sib_abytes = sib_slot->alloc_bytes;
-    old_dev_req = ws3.device_required_bytes;
-    old_req = ws3.required_bytes;
-    old_fb_bytes = ws3.onchip_fallback_bytes;
-    old_res_avail = ws3.onchip_remaining_bytes;
-    old_mask = ws3.onchip_fallback_mask;
+    old_dev_req = litenpu_rt_workspace_get_device_required_bytes(&ws3);
+    old_req = litenpu_rt_workspace_required_bytes(&ws3);
+    old_fb_bytes = litenpu_rt_workspace_get_onchip_fallback_bytes(&ws3);
+    old_res_avail = litenpu_rt_workspace_get_onchip_remaining_bytes(&ws3);
+    old_mask = litenpu_rt_workspace_get_onchip_fallback_mask(&ws3);
     bo_after_init = probe_active_bos(dev, -1);
 
     /* Grow rollback under memory shortage: state and accounting stay untouched. */
@@ -748,7 +748,7 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
     CHECK(dinfo.mem_free_bytes < 1024ULL, "reorder memory filled below grow need");
     rc = litenpu_rt_workspace_grow_slices(&ws3, 2u);
     CHECK(rc == LITENPU_ERR_NO_MEM, "reorder grow admission rejects NO_MEM");
-    CHECK(ws3.diag.code == LITENPU_ERR_NO_MEM, "reorder grow NO_MEM diagnostic");
+    CHECK(litenpu_rt_workspace_get_diag(&ws3)->code == LITENPU_ERR_NO_MEM, "reorder grow NO_MEM diagnostic");
     CHECK(fb_slot->bo == old_fb && sib_slot->bo == old_sib,
           "reorder rollback preserves BO pointers");
     CHECK(old_fb->size_bytes == old_fb_size && old_fb->alloc_bytes == old_fb_alloc &&
@@ -756,11 +756,11 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
           old_sib->size_bytes == old_sib_size && old_sib->alloc_bytes == old_sib_alloc &&
           sib_slot->bo_size_bytes == old_sib_bsize && sib_slot->alloc_bytes == old_sib_abytes,
           "reorder rollback preserves BO sizes");
-    CHECK(ws3.device_required_bytes == old_dev_req && ws3.required_bytes == old_req &&
-          ws3.onchip_fallback_bytes == old_fb_bytes &&
-          ws3.onchip_reserved_bytes == 0ULL &&
-          ws3.onchip_remaining_bytes == old_res_avail &&
-          ws3.onchip_fallback_mask == old_mask,
+    CHECK(litenpu_rt_workspace_get_device_required_bytes(&ws3) == old_dev_req && litenpu_rt_workspace_required_bytes(&ws3) == old_req &&
+          litenpu_rt_workspace_get_onchip_fallback_bytes(&ws3) == old_fb_bytes &&
+          litenpu_rt_workspace_get_onchip_reserved_bytes(&ws3) == 0ULL &&
+          litenpu_rt_workspace_get_onchip_remaining_bytes(&ws3) == old_res_avail &&
+          litenpu_rt_workspace_get_onchip_fallback_mask(&ws3) == old_mask,
           "reorder rollback preserves accounting");
     CHECK(probe_active_bos(dev, -1) == bo_after_init + 1u,
           "reorder rollback leaks no BOs beyond dummy");
@@ -774,9 +774,9 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
           "reorder sibling plan geometry");
     rc = litenpu_rt_workspace_grow_slices(&ws3, 2u);
     CHECK(rc == LITENPU_OK, "reorder grow slices 2");
-    CHECK(ws3.diag.code == LITENPU_OK, "reorder grow clears diagnostic");
+    CHECK(litenpu_rt_workspace_get_diag(&ws3)->code == LITENPU_OK, "reorder grow clears diagnostic");
     base_s = ms_s->plan_size_bytes * (uint64_t)ms_s->copies;
-    base_f = ws3.onchip_fallback_slot_bytes;
+    base_f = litenpu_rt_workspace_get_onchip_fallback_slot_bytes(&ws3);
     CHECK(base_f == req, "reorder grow fallback base bytes");
     pad_s = PROBE_PAD64(base_s);
     pad_f = PROBE_PAD64(base_f);
@@ -798,7 +798,7 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
           "reorder grow subview addresses");
     {
         uint64_t sum_roots = 0ULL;
-        for (i = 0u; i < ws3.slot_count; ++i) {
+        for (i = 0u; i < litenpu_rt_workspace_get_slot_count(&ws3); ++i) {
             const litenpu_rt_slot_t *sl = litenpu_rt_workspace_get_slot(&ws3, i);
             const litenpu_rt_slot_t *ms_i = litenpu_rt_model_get_slot(rt, i);
             CHECK(sl != NULL && ms_i != NULL, "reorder sum slot");
@@ -810,15 +810,15 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
             CHECK(sum_roots <= UINT64_MAX - sl->bo->alloc_bytes, "reorder sum overflow");
             sum_roots += sl->bo->alloc_bytes;
         }
-        CHECK(ws3.device_required_bytes == sum_roots,
+        CHECK(litenpu_rt_workspace_get_device_required_bytes(&ws3) == sum_roots,
               "reorder grow device accounting equals live root allocations");
     }
-    CHECK(ws3.device_required_bytes >= old_dev_req + (target - old_sib_alloc),
+    CHECK(litenpu_rt_workspace_get_device_required_bytes(&ws3) >= old_dev_req + (target - old_sib_alloc),
           "reorder grow includes mixed root delta");
-    CHECK(ws3.required_bytes == ws3.device_required_bytes, "reorder grow required mirror");
-    CHECK(ws3.onchip_fallback_bytes == old_fb_bytes &&
-          ws3.onchip_reserved_bytes == 0ULL &&
-          ws3.onchip_fallback_mask == old_mask,
+    CHECK(litenpu_rt_workspace_required_bytes(&ws3) == litenpu_rt_workspace_get_device_required_bytes(&ws3), "reorder grow required mirror");
+    CHECK(litenpu_rt_workspace_get_onchip_fallback_bytes(&ws3) == old_fb_bytes &&
+          litenpu_rt_workspace_get_onchip_reserved_bytes(&ws3) == 0ULL &&
+          litenpu_rt_workspace_get_onchip_fallback_mask(&ws3) == old_mask,
           "reorder grow onchip accounting preserved");
     CHECK(probe_active_bos(dev, -1) == bo_after_init, "reorder grow BO count stable");
 
@@ -885,12 +885,12 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
           sb_f.base_addr64 == sib_slot->bo->dev_addr &&
           sb_f.window_offset == stride + pad_s,
           "reorder shared slice relocation windows");
-    if (rt->loaded.templates_bytes > 0u) {
-        tbuf = (uint8_t *)malloc((size_t)rt->loaded.templates_bytes);
+    if (litenpu_rt_model_get_loaded(rt)->templates_bytes > 0u) {
+        tbuf = (uint8_t *)malloc((size_t)litenpu_rt_model_get_loaded(rt)->templates_bytes);
         CHECK(tbuf != NULL, "reorder templates buffer");
-        tlen = rt->loaded.templates_bytes;
+        tlen = litenpu_rt_model_get_loaded(rt)->templates_bytes;
         CHECK(litenpu_rt_workspace_prepare_templates_ex(rt, &ws3, &ov, tbuf, &tlen) ==
-              LITENPU_OK && tlen == rt->loaded.templates_bytes,
+              LITENPU_OK && tlen == litenpu_rt_model_get_loaded(rt)->templates_bytes,
               "reorder shared slice prepare templates");
         free(tbuf);
         tbuf = NULL;
@@ -899,7 +899,7 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
     /* Pinned shared root blocks teardown without dropping handles/metadata; retry succeeds. */
     CHECK(litenpu_bo_pin(dev, sib_slot->bo) == LITENPU_OK, "reorder pin shared root");
     litenpu_rt_workspace_fini(&ws3);
-    CHECK(ws3.initialized != 0u && ws3.diag.code == LITENPU_ERR_BUSY,
+    CHECK(litenpu_rt_workspace_is_initialized(&ws3) != 0u && litenpu_rt_workspace_get_diag(&ws3)->code == LITENPU_ERR_BUSY,
           "reorder pinned fini reports BUSY and keeps workspace");
     CHECK(probe_active_bos(dev, -1) == bo_after_init,
           "reorder pinned fini leaks nothing");
@@ -907,7 +907,7 @@ static int probe_runtime_mixed_grow(const char *pkg_path, uint64_t req)
 
     /* Teardown frees subview (slot4) before root (slot6) regardless of order. */
     litenpu_rt_workspace_fini(&ws3);
-    CHECK(ws3.initialized == 0u, "reorder ws3 fini complete");
+    CHECK(litenpu_rt_workspace_is_initialized(&ws3) == 0u, "reorder ws3 fini complete");
     CHECK(probe_active_bos(dev, -1) == bo_before_ws3, "reorder ws3 fini frees all BOs");
     litenpu_rt_workspace_fini(&ws1);
     litenpu_rt_workspace_fini(&ws0);
@@ -949,7 +949,7 @@ static int probe_strict_explicit(const char *pkg_path, uint64_t req)
     CHECK(probe_open_mock(&dev, 2u) == LITENPU_OK && dev != NULL, "open 2-core strict mock");
     CHECK(probe_load(dev, pkg_path, &model) == LITENPU_OK && model != NULL, "load strict model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->onchip_required_bytes == req, "strict req");
+    CHECK(rt != NULL && litenpu_rt_model_get_onchip_required_bytes(rt) == req, "strict req");
     litenpu_context_cfg_init_default(&ccfg);
     ccfg.preferred_core = 0u;
     CHECK(litenpu_model_create_context(model, &ccfg, &ctx1) == LITENPU_OK && ctx1 != NULL, "ctx1 core0");
@@ -994,7 +994,7 @@ static int probe_pair_from_onchip(const char *pkg_path, uint64_t req)
     CHECK(probe_load(dev, pkg_path, &model) == LITENPU_OK && model != NULL,
           "pair_from_onchip load model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->initialized && rt->onchip_required_bytes == req,
+    CHECK(rt != NULL && litenpu_rt_model_is_initialized(rt) && litenpu_rt_model_get_onchip_required_bytes(rt) == req,
           "pair_from_onchip runtime req");
     bo_model = probe_active_bos(dev, -1);
     memset(&ws, 0, sizeof(ws));
@@ -1003,7 +1003,7 @@ static int probe_pair_from_onchip(const char *pkg_path, uint64_t req)
     wcfg.sync_state = &ws_sync;
     CHECK(litenpu_rt_workspace_init(&ws, dev, rt, &wcfg) == LITENPU_OK,
           "pair_from_onchip ws init");
-    CHECK(ws.onchip_ddr_fallback == 0u && ws.onchip_reserved_bytes == req,
+    CHECK(litenpu_rt_workspace_get_onchip_ddr_fallback(&ws) == 0u && litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) == req,
           "pair_from_onchip initial ONCHIP reservation");
     ms4 = litenpu_rt_model_get_slot(rt, 4u);
     ms6 = litenpu_rt_model_get_slot(rt, 6u);
@@ -1030,11 +1030,11 @@ static int probe_pair_from_onchip(const char *pkg_path, uint64_t req)
     target_alloc = PROBE_PAD64(target);
     rc = litenpu_rt_workspace_grow_slices(&ws, 2u);
     CHECK(rc == LITENPU_OK, "pair_from_onchip grow slices 2");
-    CHECK(ws.diag.code == LITENPU_OK, "pair_from_onchip grow clears diag");
-    CHECK(ws.onchip_ddr_fallback == 1u, "pair_from_onchip sets fallback flag");
-    CHECK(ws.onchip_reserved_bytes == 0ULL, "pair_from_onchip releases reservation");
-    CHECK(ws.onchip_fallback_bytes == req, "pair_from_onchip fallback bytes");
-    CHECK((ws.onchip_fallback_mask & (1u << 4)) != 0u,
+    CHECK(litenpu_rt_workspace_get_diag(&ws)->code == LITENPU_OK, "pair_from_onchip grow clears diag");
+    CHECK(litenpu_rt_workspace_get_onchip_ddr_fallback(&ws) == 1u, "pair_from_onchip sets fallback flag");
+    CHECK(litenpu_rt_workspace_get_onchip_reserved_bytes(&ws) == 0ULL, "pair_from_onchip releases reservation");
+    CHECK(litenpu_rt_workspace_get_onchip_fallback_bytes(&ws) == req, "pair_from_onchip fallback bytes");
+    CHECK((litenpu_rt_workspace_get_onchip_fallback_mask(&ws) & (1u << 4)) != 0u,
           "pair_from_onchip fallback mask slot4");
     CHECK(s4->space_id == (uint8_t)LITENPU_SPACE_ARENA &&
           s4->layout_onchip == 0u && s4->reserved1 == 1u,
@@ -1051,7 +1051,7 @@ static int probe_pair_from_onchip(const char *pkg_path, uint64_t req)
           s4->bo->host_ptr ==
               (void *)((uint8_t *)s6->bo->host_ptr + (size_t)pad_s),
           "pair_from_onchip subview address");
-    CHECK(ws.required_bytes == ws.device_required_bytes,
+    CHECK(litenpu_rt_workspace_required_bytes(&ws) == litenpu_rt_workspace_get_device_required_bytes(&ws),
           "pair_from_onchip accounting mirror");
     CHECK(litenpu_rt_workspace_build_binding_table(rt, &ws, &bt) == LITENPU_OK,
           "pair_from_onchip binding table");
@@ -1063,18 +1063,18 @@ static int probe_pair_from_onchip(const char *pkg_path, uint64_t req)
     CHECK(sb6.base_addr64 == s6->bo->dev_addr && sb6.window_offset == 0ULL &&
           sb4.base_addr64 == s6->bo->dev_addr && sb4.window_offset == pad_s,
           "pair_from_onchip binding windows");
-    if (rt->loaded.templates_bytes > 0u) {
-        tbuf = (uint8_t *)malloc((size_t)rt->loaded.templates_bytes);
+    if (litenpu_rt_model_get_loaded(rt)->templates_bytes > 0u) {
+        tbuf = (uint8_t *)malloc((size_t)litenpu_rt_model_get_loaded(rt)->templates_bytes);
         CHECK(tbuf != NULL, "pair_from_onchip template buffer");
-        tlen = rt->loaded.templates_bytes;
+        tlen = litenpu_rt_model_get_loaded(rt)->templates_bytes;
         CHECK(litenpu_rt_workspace_prepare_templates(rt, &ws, tbuf, &tlen) ==
-              LITENPU_OK && tlen == rt->loaded.templates_bytes,
+              LITENPU_OK && tlen == litenpu_rt_model_get_loaded(rt)->templates_bytes,
               "pair_from_onchip prepare templates");
         free(tbuf);
         tbuf = NULL;
     }
     litenpu_rt_workspace_fini(&ws);
-    CHECK(ws.initialized == 0u, "pair_from_onchip fini");
+    CHECK(litenpu_rt_workspace_is_initialized(&ws) == 0u, "pair_from_onchip fini");
     CHECK(probe_active_bos(dev, -1) == bo_model,
           "pair_from_onchip fini restores BOs");
     litenpu_model_destroy(model);

@@ -254,15 +254,17 @@ int litenpu_model_load_buffer_ex(
         int attach_rc = litenpu_rt_model_attach_shared_templates(&m->rt);
         (void)attach_rc;
     }
-    m->pkg_blob   = m->rt.pkg_blob;
-    m->pkg_bytes  = m->rt.pkg_bytes;
-    m->num_inputs = m->rt.num_inputs;
-    m->num_outputs = m->rt.num_outputs;
+    m->pkg_blob   = litenpu_rt_model_get_pkg_blob(&m->rt);
+    m->pkg_bytes  = litenpu_rt_model_get_pkg_bytes(&m->rt);
+    m->num_inputs = litenpu_rt_model_num_inputs(&m->rt);
+    m->num_outputs = litenpu_rt_model_num_outputs(&m->rt);
     *model_out = m;
     if (diag_out != NULL) {
         litenpu_drv_memzero(&diag_in, sizeof(diag_in));
-        diag_in.required_bytes  = m->rt.model_bo_required_bytes;
-        diag_in.available_bytes = m->rt.load_available_bytes;
+        diag_in.required_bytes  =
+            litenpu_rt_model_get_model_bo_required_bytes(&m->rt);
+        diag_in.available_bytes =
+            litenpu_rt_model_get_load_available_bytes(&m->rt);
         litenpu_exec_error_load_diag_convert(
             diag_out, &diag_in, LITENPU_OK,
             LITENPU_LOAD_DIAG_CAUSE_NONE, dev);
@@ -375,21 +377,12 @@ int litenpu_model_get_load_diag(
         litenpu_drv_memzero(&diag_in, sizeof(diag_in));
     }
     if (rc == LITENPU_OK && diag_in.required_bytes == 0ULL) {
-        diag_in.required_bytes = model->rt.model_bo_required_bytes;
+        diag_in.required_bytes =
+            litenpu_rt_model_get_model_bo_required_bytes(&model->rt);
     }
     litenpu_exec_error_load_diag_convert(
         diag_out, &diag_in, rc, LITENPU_LOAD_DIAG_CAUSE_NONE, model->dev);
     return LITENPU_OK;
-}
-
-int litenpu_model_get_header(
-    const litenpu_model_t *model,
-    lp_pkg_v6_header_t    *hdr_out)
-{
-    if (model == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    return litenpu_rt_model_get_header(&model->rt, hdr_out);
 }
 
 /* Baremetal Batch Convenience API -------------------------------------------------------------- */

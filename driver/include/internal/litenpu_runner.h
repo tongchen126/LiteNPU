@@ -173,7 +173,6 @@ typedef struct {
 /* Runner Lifecycle, Introspection, Execution & Hardware Feasibility APIs ----------------------- */
 
 void     litenpu_runner_cfg_init_default(litenpu_runner_cfg_t *cfg);
-size_t   litenpu_runner_struct_size(void);
 uint32_t litenpu_runner_crc32(const uint8_t *data, size_t len);
 
 int      litenpu_runner_create(
@@ -312,13 +311,21 @@ int      ltr_runner_prepare_async_ex(
     litenpu_runner_async_t                   *req_out);
 
 /*
- * Internal kernel-graph cache helpers used by the session batch kernel path.
- * `commit_active` transfers a handle created on `runner->active_graph` (e.g. by
- * `litenpu_sched_ensure_kernel_graph`) into the runner's active cache entry.
- * `invalidate_active` destroys and zeroes the active graph handle/cache entry
- * exactly once after a stale-handle submit failure.
+ * Single runner-owned kernel-graph handle lifecycle interface. The runner
+ * (kg cache + per-request prepared graph entries) is the sole owner of kernel
+ * graph handles; core/entry code never dereferences `prepared_graph` or
+ * `kernel_graph_handle` directly. `bind_request` ensures the kernel graph for
+ * a prepared async/batch request, commits prepared-cache ownership, and copies
+ * the request bindings for batch submission. `commit_prepared` commits a
+ * caller-held prepared graph handle (test/diagnostic path), and
+ * `invalidate_active` retires active + prepared handles exactly once after a
+ * stale-handle batch submit failure.
  */
-void     litenpu_runner_kernel_graph_commit_active(litenpu_runner_t *runner);
+int      litenpu_runner_kernel_graph_bind_request(
+    litenpu_runner_t        *runner,
+    litenpu_runner_async_t  *request,
+    uint32_t                *handle_out,
+    litenpu_binding_table_t *bindings_out);
 void     litenpu_runner_kernel_graph_commit_prepared(
     litenpu_runner_t          *runner,
     const litenpu_cmd_graph_t *graph);
@@ -421,20 +428,6 @@ int      litenpu_runner_run_batch_bo(
     uint32_t             batch_size,
     uint32_t             flags,
     litenpu_run_stats_t *stats_out);
-
-bool     litenpu_can_accel_op(
-    litenpu_device_t *dev,
-    litenpu_op_type_t op_type,
-    uint8_t           in_dtype,
-    uint8_t           w_dtype,
-    uint8_t           out_dtype,
-    bool              asym_w_zp,
-    bool              fused_lut,
-    uint32_t          in_c,
-    uint32_t          kh,
-    uint32_t          kw,
-    uint32_t          sh,
-    uint32_t          sw);
 
 #ifdef __cplusplus
 }

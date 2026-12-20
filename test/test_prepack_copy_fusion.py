@@ -1694,8 +1694,11 @@ class TestPrepackCopyFusion(unittest.TestCase):
         )
         self.assertIn("lp_layout_prepack_view_u8", runtime)
         self.assertIn("lrt_bulk_fill_u8", runtime)
-        runner = (_REPO_ROOT / "driver" / "common" / "litenpu_runner.c").read_text(
-            encoding="utf-8"
+        runner = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in sorted(
+                (_REPO_ROOT / "driver" / "common").glob("litenpu_runner*.c")
+            )
         )
         self.assertIn("ltr_runner_run_multi_flags_ex", runner)
         self.assertIn("ltr_runner_prepare_async_ex", runner)

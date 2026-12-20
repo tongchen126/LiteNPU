@@ -173,7 +173,7 @@ static void pc_free_block(litenpu_rt_model_t *rt, void *mem, int32_t pool_slot,
     if (mem == NULL) {
         return;
     }
-    dev = (rt != NULL) ? rt->dev : NULL;
+    dev = (rt != NULL) ? litenpu_rt_model_get_device(rt) : NULL;
     if (heap_allocated) {
         if (dev != NULL && dev->hooks.host_free != NULL) {
             dev->hooks.host_free(dev->hooks.user_ctx, mem);
@@ -185,7 +185,7 @@ static void pc_free_block(litenpu_rt_model_t *rt, void *mem, int32_t pool_slot,
 
 static int pc_fill_cache(litenpu_rt_model_t *rt, litenpu_plan_cache_t *cache)
 {
-    const lp_loaded_package_t *loaded = &rt->loaded;
+    const lp_loaded_package_t *loaded = litenpu_rt_model_get_loaded(rt);
     uint32_t                   hw_layers = 0u;
     uint32_t                   cpu_layers = 0u;
     uint32_t                   layout_layers = 0u;
@@ -316,11 +316,11 @@ int litenpu_plan_cache_attach(litenpu_rt_model_t *rt)
     litenpu_plan_cache_t      *cache;
     int                        rc;
 
-    if (rt == NULL || rt->dev == NULL || rt->loaded.pkg == NULL) {
+    loaded = litenpu_rt_model_get_loaded(rt);
+    dev = (rt != NULL) ? litenpu_rt_model_get_device(rt) : NULL;
+    if (rt == NULL || dev == NULL || loaded == NULL || loaded->pkg == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    loaded = &rt->loaded;
-    dev = rt->dev;
     if (loaded->plan_cache != NULL) {
         return LITENPU_OK;
     }
@@ -375,9 +375,7 @@ int litenpu_plan_cache_attach(litenpu_rt_model_t *rt)
         pc_free_block(rt, mem, pool_slot, heap_allocated);
         return rc;
     }
-    rt->loaded.plan_cache = cache;
-    rt->plan_cache_pool_slot = pool_slot;
-    rt->plan_cache_heap_allocated = heap_allocated;
+    litenpu_rt_model_set_plan_cache(rt, cache, pool_slot, heap_allocated);
     return LITENPU_OK;
 }
 
@@ -385,26 +383,27 @@ void litenpu_plan_cache_release(litenpu_rt_model_t *rt)
 {
     litenpu_plan_cache_t *cache;
     litenpu_device_t     *dev;
+    int32_t               pool_slot;
+    bool                  heap_allocated;
 
     if (rt == NULL) {
         return;
     }
-    cache = (litenpu_plan_cache_t *)rt->loaded.plan_cache;
+    cache = (litenpu_plan_cache_t *)(uintptr_t)litenpu_rt_model_get_plan_cache(rt);
     if (cache == NULL) {
-        rt->plan_cache_pool_slot = -1;
-        rt->plan_cache_heap_allocated = false;
+        litenpu_rt_model_set_plan_cache(rt, NULL, -1, false);
         return;
     }
-    dev = rt->dev;
-    if (rt->plan_cache_heap_allocated) {
+    dev             = litenpu_rt_model_get_device(rt);
+    pool_slot       = litenpu_rt_model_get_plan_cache_pool_slot(rt);
+    heap_allocated  = litenpu_rt_model_get_plan_cache_heap_allocated(rt);
+    if (heap_allocated) {
         if (dev != NULL && dev->hooks.host_free != NULL) {
             dev->hooks.host_free(dev->hooks.user_ctx, cache);
         }
-    } else if (rt->plan_cache_pool_slot >= 0 && dev != NULL) {
+    } else if (pool_slot >= 0 && dev != NULL) {
         litenpu_pool_release(dev->pool, LITENPU_POOL_MODEL_PLAN_CACHE,
-                             rt->plan_cache_pool_slot);
+                             pool_slot);
     }
-    rt->loaded.plan_cache = NULL;
-    rt->plan_cache_pool_slot = -1;
-    rt->plan_cache_heap_allocated = false;
+    litenpu_rt_model_set_plan_cache(rt, NULL, -1, false);
 }

@@ -36,6 +36,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any
@@ -51,6 +52,17 @@ def _cache_dir() -> Path:
     return get_build_dir("profiling", "_cache", "baremetal_runner_probe")
 
 
+def _manifest_source_paths(manifest_path: Path, var_name: str) -> list[Path]:
+    text = manifest_path.read_text(encoding="utf-8").replace("\\\n", " ")
+    match = re.search(rf"(?m)^\s*{re.escape(var_name)}\s*:?=\s*(.+)$", text)
+    if match is None:
+        raise RuntimeError(f"{var_name} missing from canonical driver/sources.mk")
+    rels = re.findall(r"(?:common|backends)/[A-Za-z0-9_]+\.c", match.group(1))
+    if not rels:
+        raise RuntimeError(f"{var_name} lists no C sources in canonical driver/sources.mk")
+    return [manifest_path.parent / rel for rel in rels]
+
+
 def _sources() -> tuple[list[Path], list[Path]]:
     root = repo_root()
     inc = root / "driver" / "include"
@@ -58,9 +70,10 @@ def _sources() -> tuple[list[Path], list[Path]]:
     common = root / "driver" / "common"
     backends = root / "driver" / "backends"
     include_dirs = [inc, int_inc, common, backends]
+    manifest = root / "driver" / "sources.mk"
     srcs = (
         sorted(common.glob("*.c"))
-        + [backends / "backend_mock.c", backends / "mock_tile_exec.c"]
+        + _manifest_source_paths(manifest, "LITENPU_DRIVER_BACKEND_MOCK_SRCS")
     )
     return include_dirs, srcs
 

@@ -35,7 +35,10 @@ Verifies:
     reuse, no BO pins, and fresh-handle release on non-stale async submit failure;
   * ONCHIP sync bake -> lazy async grow demotion -> batch -> sync 0-ULP with
     rebaked ARENA descriptors, memory-tight 2-item batch achieved 2-slice growth,
-    and bounded slot-4 slice BO ``owner_dev`` metadata.
+    and bounded slot-4 slice BO ``owner_dev`` metadata;
+  * P6.S2 dedicated batch-state host allocation (separate from ``kg_cache``) with
+    independent init/fini lifecycle and clean rollback on every initial host-allocation
+    failure offset (no host/BO/graph leaks).
 """
 
 from __future__ import annotations
@@ -2710,7 +2713,7 @@ static uint64_t estimate_pure_grow_need(const env_t *e, uint32_t slices)
         return 0ULL;
     }
     rt = litenpu_model_get_rt_model(e->model);
-    if (rt == NULL || !rt->initialized) {
+    if (rt == NULL || !litenpu_rt_model_is_initialized(rt)) {
         return 0ULL;
     }
     n = litenpu_rt_model_slot_count(rt);
@@ -3280,6 +3283,91 @@ static int scenario_direct_batch_grow_guard(const char *pure_path)
     return HARNESS_OK;
 }
 
+/* 16. Dedicated batch-state allocation/lifecycle (independent of kg_cache tail) ----------------- */
+
+static int scenario_batch_state_independent_lifecycle(const char *pure_path)
+{
+    env_t e;
+    litenpu_runner_cfg_t rcfg;
+    litenpu_runner_t *runner = NULL;
+    uint32_t base_calls;
+    uint32_t create_allocs;
+    uint32_t active_before;
+    uint32_t pinned_before;
+    int64_t  base_live;
+    uint32_t fail_offset;
+    bool saw_fail = false;
+    bool saw_success = false;
+    int rc;
+
+    HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK,
+                  "env batch-state lifecycle");
+    active_before = count_active_bos(&e.fc);
+    pinned_before = count_pinned_bos(e.dev);
+    base_live = e.fc.host_live;
+    base_calls = e.fc.host_alloc_calls;
+
+    litenpu_runner_cfg_init_default(&rcfg);
+    rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    rcfg.timeout_ms = 1000u;
+    rc = litenpu_runner_create_from_model(e.dev, e.model, &rcfg, &runner);
+    HARNESS_CHECK(rc == LITENPU_OK && runner != NULL,
+                  "dedicated batch-state runner create");
+    create_allocs = e.fc.host_alloc_calls - base_calls;
+    /* Runner struct + kg_cache + dedicated batch_state + workspace host block;
+     * the batch state must not share the kg_cache allocation. */
+    HARNESS_CHECK(create_allocs >= 4u && create_allocs <= 6u,
+                  "runner create allocates dedicated batch state block");
+    HARNESS_CHECK(litenpu_runner_is_pure_hw_single_seg(runner) &&
+                  litenpu_runner_batch_capacity(runner) == 4u,
+                  "pure-hw runner exposes dedicated batch state capacity");
+    litenpu_runner_destroy(runner);
+    runner = NULL;
+    HARNESS_CHECK(e.fc.host_live == base_live,
+                  "runner destroy frees dedicated batch state host block");
+    HARNESS_CHECK(count_active_bos(&e.fc) == active_before &&
+                  count_pinned_bos(e.dev) == pinned_before,
+                  "runner destroy frees workspace BOs/pins");
+    HARNESS_CHECK(e.fc.c.graph_live == 0u,
+                  "runner destroy leaks no graph handles");
+
+    /* Every host-allocation failure offset during runner create (including the
+     * dedicated batch-state block) must roll back cleanly with no host/BO/graph leak. */
+    for (fail_offset = 1u; fail_offset <= 12u; ++fail_offset) {
+        e.fc.host_alloc_calls = base_calls;
+        e.fc.host_alloc_fail_at = base_calls + fail_offset;
+        rc = litenpu_runner_create_from_model(e.dev, e.model, &rcfg, &runner);
+        if (rc == LITENPU_OK && runner != NULL) {
+            e.fc.host_alloc_fail_at = 0u;
+            saw_success = true;
+            HARNESS_CHECK(litenpu_runner_batch_capacity(runner) == 4u,
+                          "batch-state capacity after create retry");
+            litenpu_runner_destroy(runner);
+            runner = NULL;
+            break;
+        }
+        saw_fail = true;
+        HARNESS_CHECK(runner == NULL, "failed runner create returns NULL");
+        e.fc.host_alloc_fail_at = 0u;
+        HARNESS_CHECK(e.fc.host_live == base_live,
+                      "failed batch-state init leaks no host blocks");
+        HARNESS_CHECK(count_active_bos(&e.fc) == active_before &&
+                      count_pinned_bos(e.dev) == pinned_before,
+                      "failed batch-state init leaks no BOs/pins");
+        HARNESS_CHECK(e.fc.c.graph_live == 0u,
+                      "failed batch-state init leaks no graph handles");
+    }
+    HARNESS_CHECK(saw_fail && saw_success,
+                  "batch-state allocation failure sweep hit failures then success");
+    HARNESS_CHECK(e.fc.host_live == base_live,
+                  "batch-state sweep leaves host allocation count unchanged");
+
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u && e.fc.host_live == 0,
+                  "batch-state lifecycle close cleanup");
+    return HARNESS_OK;
+}
+
 static uint64_t parse_u64_arg(const char *s)
 {
     char *end = NULL;
@@ -3357,6 +3445,7 @@ int main(int argc, char **argv)
     failures += scenario_batch4_noop_async_grow_batch2(onchip_path, 65536ULL, 0);
     failures += scenario_batch4_noop_async_grow_batch2(mixed_vit_path, 1024ULL, 1);
     failures += scenario_direct_batch_grow_guard(pure_path);
+    failures += scenario_batch_state_independent_lifecycle(pure_path);
     if (failures != 0) {
         fprintf(stderr, "FAILURES %d\n", failures);
         return HARNESS_FAIL;

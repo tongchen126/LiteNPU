@@ -25,9 +25,13 @@ No FPGA or proprietary runtime SDK is required:
   (execution-core lifecycle/mode orchestration), ``driver/common/litenpu_exec_async.c``
   (async slots/batch orchestration), ``driver/common/litenpu_exec_error.c``
   (per-core error state), ``driver/common/litenpu_session.c`` (public session
-  entry wrappers/defaults), and ``driver/common/litenpu_runner.c`` +
-  ``litenpu_runner_rows.c`` (staging -> arena input copy and arena -> staging
-  output copy; direct-BO zero-copy is skipped when layout != NONE or no BO).
+  entry wrappers/defaults), and the split runner owner modules
+  (``litenpu_runner.c`` lifecycle/introspection + ``litenpu_runner_io.c``
+  IO/prepack/cache/copies/hot sync helpers + ``litenpu_runner_templates.c`` +
+  ``litenpu_runner_kg.c`` + ``litenpu_runner_async.c`` synchronous/async/batch +
+  ``litenpu_runner_rows.c``; staging -> arena
+  input copy and arena -> staging output copy live in the rows module, while
+  direct-BO zero-copy is skipped when layout != NONE or no BO).
   The ORT ``KernelComputeV2`` and ET
   ``BackendInterface::execute`` wrappers build LOGICAL host views without a BO;
   the direct C / ET standalone tensor-view APIs forward caller views unchanged
@@ -121,7 +125,7 @@ _SOURCE_PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("runner_input_memcpy_to_arena", "driver/common/litenpu_runner_rows.c", r"int ltr_copy_input_rows\("),
     ("runner_output_copy_from_arena", "driver/common/litenpu_runner_rows.c", r"int ltr_copy_output_logical\("),
     ("runner_pure_hw_single_seg_check", "driver/common/litenpu_runner.c", r"bool litenpu_runner_is_pure_hw_single_seg"),
-    ("runner_async_requires_pure_hw", "driver/common/litenpu_runner.c", r"if \(!litenpu_runner_is_pure_hw_single_seg\(runner\)\)"),
+    ("runner_async_requires_pure_hw", "driver/common/litenpu_runner_async.c", r"if \(!litenpu_runner_is_pure_hw_single_seg\(runner\)\)"),
 )
 
 _SOURCE_AUDIT_CACHE: dict[str, Any] | None = None
@@ -647,7 +651,8 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
         "note": (
             "Mirrors driver/common/litenpu_exec_io.c LOGICAL-view handling (fused single-pass "
             "FP32 quantize/dequantize + layout staging per MF-17, no trailing FP32 temp) and "
-            "driver/common/litenpu_runner.c + litenpu_runner_rows.c staging/arena copies. "
+            "the split runner owner modules (litenpu_runner.c/io/templates/kg/async) plus "
+            "litenpu_runner_rows.c staging/arena copies. "
             "Phase 6 thin adapters execute via the public litenpu_context_* API; the framework "
             "wrappers (ORT KernelComputeV2 / ET BackendInterface::execute) pass FP32 for float "
             "QDQ boundaries with LOGICAL host views and no BO, while direct C/ET standalone "

@@ -242,6 +242,13 @@ class TestArchitectureBoundaries(unittest.TestCase):
 
         bus_common_probes = (
             '#include "../../common/litenpu_runner.c"\n'
+            '#include "../../common/litenpu_runner_io.c"\n'
+            '#include "../../common/litenpu_runner_templates.c"\n'
+            '#include "../../common/litenpu_runner_kg.c"\n'
+            '#include "../../common/litenpu_runner_async.c"\n'
+            '#include "../../common/litenpu_runner_rows.c"\n'
+            '#include "litenpu_runner_internal.h"\n'
+            '#include "litenpu_runner_private.h"\n'
             '#include "../../common/litenpu_session.c"\n'
             '#include "../common/litenpu_cpu_fallback.c"\n'
             '#include "../../common/litenpu_internal.h"\n'
@@ -265,7 +272,11 @@ class TestArchitectureBoundaries(unittest.TestCase):
         )
         hits = cl.scan_kernel_bus_source("driver/kernel/bus/common_bad.c", bus_common_probes)
         expected_bus_bad = (
-            "../../common/litenpu_runner.c,../../common/litenpu_session.c,"
+            "../../common/litenpu_runner.c,../../common/litenpu_runner_io.c,"
+            "../../common/litenpu_runner_templates.c,../../common/litenpu_runner_kg.c,"
+            "../../common/litenpu_runner_async.c,../../common/litenpu_runner_rows.c,"
+            "litenpu_runner_internal.h,litenpu_runner_private.h,"
+            "../../common/litenpu_session.c,"
             "../common/litenpu_cpu_fallback.c,../../common/litenpu_internal.h,"
             "../../common/litenpu_exec_core.c,../../common/litenpu_exec_io.c,"
             "../../common/litenpu_exec_shape_cache.c,../../common/litenpu_exec_async.c,"
@@ -285,6 +296,13 @@ class TestArchitectureBoundaries(unittest.TestCase):
             '#include "uapi/litenpu.h"\n'
             '#include "../backends/backend_mock.c"\n'
             '#include "../../common/litenpu_runner.c"\n'
+            '#include "../../common/litenpu_runner_io.c"\n'
+            '#include "../../common/litenpu_runner_templates.c"\n'
+            '#include "../../common/litenpu_runner_kg.c"\n'
+            '#include "../../common/litenpu_runner_async.c"\n'
+            '#include "../../common/litenpu_runner_rows.c"\n'
+            '#include "litenpu_runner_internal.h"\n'
+            '#include "litenpu_runner_private.h"\n'
             '#include "litenpu_session.h"\n'
             '#include "litenpu_internal.h"\n'
             '#include "../../common/litenpu_exec_core.c"\n'
@@ -308,6 +326,10 @@ class TestArchitectureBoundaries(unittest.TestCase):
         hits = cl.scan_c_source("driver/kernel/core/npu_probe.c", core_probe)
         expected_core_bad = (
             "../backends/backend_mock.c,../../common/litenpu_runner.c,"
+            "../../common/litenpu_runner_io.c,"
+            "../../common/litenpu_runner_templates.c,../../common/litenpu_runner_kg.c,"
+            "../../common/litenpu_runner_async.c,../../common/litenpu_runner_rows.c,"
+            "litenpu_runner_internal.h,litenpu_runner_private.h,"
             "litenpu_session.h,litenpu_internal.h,"
             "../../common/litenpu_exec_core.c,../../common/litenpu_exec_io.c,"
             "../../common/litenpu_exec_shape_cache.c,../../common/litenpu_exec_async.c,"
@@ -729,6 +751,14 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 "software/src/legacy_removed.c": "int placeholder;\n",
                 "deploy/legacy_lxsl.py": "PLACEHOLDER = 1\n",
                 "test/c_fixtures/embedded_model_smoke.c": "int placeholder;\n",
+                "test/test_runtime_probe_negative.py": (
+                    "PROBE = "
+                    + repr(
+                        "int probe(litenpu_rt_model_t *rt) { return rt->"
+                        + "initialized; }\n"
+                    )
+                    + "\n"
+                ),
             }
             for rel, text in files.items():
                 path = root / rel
@@ -757,6 +787,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
                 cl.RULE_SESSION_SHELL_OWNERSHIP,
                 cl.RULE_SINGLE_ERROR_DIAG_OWNER,
+                cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
             }
             self.assertTrue(
                 expected.issubset(rules),
@@ -875,6 +906,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
             cl.RULE_SESSION_SHELL_OWNERSHIP,
             cl.RULE_SINGLE_ERROR_DIAG_OWNER,
+            cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
         }
         self.assertEqual(set(cl.RULE_NAMES), expected_rules)
         for rules in (

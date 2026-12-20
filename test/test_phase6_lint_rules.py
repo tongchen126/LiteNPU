@@ -90,11 +90,11 @@ class TestPhase6LintRules(unittest.TestCase):
         )
         self.assertTrue(result.ok)
         self.assertEqual(len(result.findings), len(result.baselined))
-        # P5.S1 baseline: 102 baselined findings (source-list profile manifest entry pruned),
-        # 0 non-baselined, no new baseline entries.
-        self.assertEqual(len(result.findings), 102)
+        # P6.S1 baseline: 101 baselined findings (profiling probe source-list entry migrated to
+        # driver/sources.mk and removed from the baseline), 0 non-baselined, no new entries.
+        self.assertEqual(len(result.findings), 101)
         summary = result.summary()
-        self.assertEqual(summary["baselined"], 102)
+        self.assertEqual(summary["baselined"], 101)
         self.assertEqual(summary["non_baselined"], 0)
         for rule in _NEW_PHASE6_RULES:
             self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)

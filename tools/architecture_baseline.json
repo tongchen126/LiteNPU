@@ -36,11 +36,6 @@
       "match": "backends/*.c,common/*.c"
     },
     {
-      "rule": "source_list_duplicate",
-      "path": "test/profiling/baremetal_runner_probe.py",
-      "match": "backend_mock.c,mock_tile_exec.c"
-    },
-    {
       "rule": "absolute_path",
       "path": "bench/run_hw_test.py",
       "matches": [

@@ -247,6 +247,7 @@ static int test_attach_reloc_failed(const char *pkg_path)
     litenpu_model_t *target = NULL;
     litenpu_rt_model_t *hrt;
     litenpu_rt_model_t *trt;
+    const lp_loaded_package_t *loaded;
     uint8_t *pkg;
     size_t pkg_len = 0u;
     uint32_t cap = 0u, used = 0u;
@@ -266,8 +267,9 @@ static int test_attach_reloc_failed(const char *pkg_path)
     rc = litenpu_model_load_buffer_ex(dev, pkg, pkg_len, &mcfg_model, &holder, &load_diag);
     CHECK(rc == LITENPU_OK && holder != NULL, "load holder model");
     hrt = litenpu_model_get_rt_model(holder);
-    CHECK(hrt != NULL && hrt->shared_templates != NULL &&
-          hrt->shared_templates_state == LITENPU_RT_SHARED_TEMPLATES_ATTACHED,
+    CHECK(hrt != NULL && litenpu_rt_model_get_shared_templates(hrt) != NULL &&
+          litenpu_rt_model_get_shared_templates_state(hrt) ==
+              LITENPU_RT_SHARED_TEMPLATES_ATTACHED,
           "holder shared templates attached");
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) == LITENPU_OK &&
           used == 1u, "holder claimed template slot");
@@ -276,8 +278,9 @@ static int test_attach_reloc_failed(const char *pkg_path)
     rc = litenpu_model_load_buffer_ex(dev, pkg, pkg_len, &mcfg_model, &target, &load_diag);
     CHECK(rc == LITENPU_OK && target != NULL, "load target model with fallback");
     trt = litenpu_model_get_rt_model(target);
-    CHECK(trt != NULL && trt->shared_templates == NULL &&
-          trt->shared_templates_state == LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED,
+    CHECK(trt != NULL && litenpu_rt_model_get_shared_templates(trt) == NULL &&
+          litenpu_rt_model_get_shared_templates_state(trt) ==
+              LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED,
           "target shared attach pool failure recorded");
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) == LITENPU_OK &&
           used == 1u, "template slot still held by holder");
@@ -287,24 +290,27 @@ static int test_attach_reloc_failed(const char *pkg_path)
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) == LITENPU_OK &&
           used == 0u, "destroyed holder released template slot");
 
-    CHECK(trt->loaded.relocs_raw != NULL && trt->loaded.reloc_count > 0u,
+    loaded = litenpu_rt_model_get_loaded(trt);
+    CHECK(loaded != NULL && loaded->relocs_raw != NULL && loaded->reloc_count > 0u,
           "target has relocations");
-    relocs_raw = (uint8_t *)(uintptr_t)trt->loaded.relocs_raw;
+    relocs_raw = (uint8_t *)(uintptr_t)loaded->relocs_raw;
     saved_byte = relocs_raw[6];
     relocs_raw[6] = 1u; /* reserved byte must be zero -> apply_relocs BAD_PACKAGE */
 
     rc = litenpu_rt_model_attach_shared_templates(trt);
     CHECK(rc == LITENPU_ERR_BAD_PACKAGE, "corrupt reloc attach fails BAD_PACKAGE");
-    CHECK(trt->shared_templates == NULL &&
-          trt->shared_templates_state == LITENPU_RT_SHARED_TEMPLATES_RELOC_FAILED,
+    CHECK(litenpu_rt_model_get_shared_templates(trt) == NULL &&
+          litenpu_rt_model_get_shared_templates_state(trt) ==
+              LITENPU_RT_SHARED_TEMPLATES_RELOC_FAILED,
           "RELOC_FAILED state recorded");
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) == LITENPU_OK &&
           used == 0u, "failed relocation released claimed template slot");
 
     relocs_raw[6] = saved_byte;
     rc = litenpu_rt_model_attach_shared_templates(trt);
-    CHECK(rc == LITENPU_OK && trt->shared_templates != NULL &&
-          trt->shared_templates_state == LITENPU_RT_SHARED_TEMPLATES_ATTACHED,
+    CHECK(rc == LITENPU_OK && litenpu_rt_model_get_shared_templates(trt) != NULL &&
+          litenpu_rt_model_get_shared_templates_state(trt) ==
+              LITENPU_RT_SHARED_TEMPLATES_ATTACHED,
           "subsequent valid attach succeeds");
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) == LITENPU_OK &&
           used == 1u, "recovered attach claimed template slot");
@@ -370,7 +376,7 @@ static int test_lazy_stream_claim(const char *pkg_path)
     rc = litenpu_model_load_buffer_ex(dev, pkg, pkg_len, &mcfg_model, &model, &load_diag);
     CHECK(rc == LITENPU_OK && model != NULL, "load width64 model");
     rt = litenpu_model_get_rt_model(model);
-    CHECK(rt != NULL && rt->shared_templates == NULL,
+    CHECK(rt != NULL && litenpu_rt_model_get_shared_templates(rt) == NULL,
           "width64 relocations are not shared-template eligible");
     CHECK(litenpu_pool_usage(&pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) == LITENPU_OK &&
           used == 0u, "no shared template slot claimed for width64 model");

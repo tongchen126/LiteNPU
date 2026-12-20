@@ -18,7 +18,10 @@ running slow RTL simulation:
 * reports canonical compiler logical vs padded ops and padding ratio.
 
 The lowering and op-count formulas are reused from the public compiler package.
-Runner-plan mirroring follows ``driver/common/litenpu_runner.c`` semantics.
+Runner-plan mirroring follows the split runner owner modules' semantics
+(lifecycle/introspection in ``driver/common/litenpu_runner.c``; synchronous/async/batch
+execution and template/signature paths in ``litenpu_runner_async.c``/
+``litenpu_runner_templates.c``).
 """
 
 from __future__ import annotations
@@ -234,7 +237,7 @@ def _is_noop_alias(desc: LayerDesc) -> bool:
     )
 
 
-# Runner Plan Mirror (driver/common/litenpu_runner.c) ---------------------------------------------
+# Runner Plan Mirror (driver/common/litenpu_runner*.c split modules) ------------------------------
 
 def _bmm_dims(desc: LayerDesc) -> tuple[int, int]:
     aux_b = int(desc.aux_u16)
@@ -425,7 +428,7 @@ def _estimate_layer_descs(desc: LayerDesc, cfg: HardwareConfig) -> int:
 
 
 def compute_runner_plan(layer_descs: list[LayerDesc], hw_config: HardwareConfig) -> dict[str, Any]:
-    """Mirror ``driver/common/litenpu_runner.c`` layer kinds and step coalescing."""
+    """Mirror ``driver/common/litenpu_runner*.c`` layer kinds and step coalescing."""
     kinds: list[str] = []
     hw_layers = 0
     cpu_layers = 0
@@ -525,7 +528,8 @@ def compute_runner_plan(layer_descs: list[LayerDesc], hw_config: HardwareConfig)
         "estimated_total_tile_descriptors": est_descs,
         "pure_hw_single_seg": pure_hw_single_seg,
         "note": (
-            "Runner plan mirrors driver/common/litenpu_runner.c with default enable_hw_baking=true; "
+            "Runner plan mirrors the split driver/common/litenpu_runner*.c owner modules "
+            "with default enable_hw_baking=true; "
             "hybrid steps are GEMM/CONV2D IM2COL_NEEDED prepasses or HW post-compact passes."
         ),
     }

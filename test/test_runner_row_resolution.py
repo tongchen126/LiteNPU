@@ -761,15 +761,25 @@ class TestRunnerRowResolution(unittest.TestCase):
         common_dir = _REPO_ROOT / "driver" / "common"
         internal_dir = _REPO_ROOT / "driver" / "include" / "internal"
         internal_header = internal_dir / "litenpu_runner_internal.h"
+        private_header = internal_dir / "litenpu_runner_private.h"
         runner_header = internal_dir / "litenpu_runner.h"
-        rows_src = (common_dir / "litenpu_runner_rows.c").read_text(encoding="utf-8")
-        runner_src = (common_dir / "litenpu_runner.c").read_text(encoding="utf-8")
+        runner_src_paths = sorted(common_dir.glob("litenpu_runner*.c"))
+        runner_sources = {
+            path.name: path.read_text(encoding="utf-8") for path in runner_src_paths
+        }
+        rows_src = runner_sources["litenpu_runner_rows.c"]
+        io_src = runner_sources["litenpu_runner_io.c"]
+        runner_src = runner_sources["litenpu_runner.c"]
         runtime_src = (common_dir / "litenpu_runtime.c").read_text(encoding="utf-8")
         header_txt = internal_header.read_text(encoding="utf-8")
+        private_hdr_txt = private_header.read_text(encoding="utf-8")
         public_hdr_txt = runner_header.read_text(encoding="utf-8")
         rows_stripped = _strip_c_source(rows_src)
+        io_stripped = _strip_c_source(io_src)
         runner_stripped = _strip_c_source(runner_src)
         public_hdr_stripped = _strip_c_source(public_hdr_txt)
+        internal_hdr_stripped = _strip_c_source(header_txt)
+        private_hdr_stripped = _strip_c_source(private_hdr_txt)
         forbidden = (
             "ltr_row_candidate_better",
             "ltr_row_layout_priority",
@@ -781,24 +791,32 @@ class TestRunnerRowResolution(unittest.TestCase):
             "ltr_desc_row_geometry",
             "ltr_info_row_geometry",
         )
-        for label, text in (
-            ("litenpu_runner_rows.c", rows_stripped),
-            ("litenpu_runner.c", runner_stripped),
+        scan_targets = [
+            (path.name, _strip_c_source(text))
+            for path, text in sorted(
+                (common_dir / name, text)
+                for name, text in runner_sources.items()
+            )
+        ]
+        scan_targets.extend((
             ("litenpu_runtime.c", _strip_c_source(runtime_src)),
-            ("litenpu_runner_internal.h", _strip_c_source(header_txt)),
+            ("litenpu_runner_internal.h", internal_hdr_stripped),
+            ("litenpu_runner_private.h", private_hdr_stripped),
             ("litenpu_runner.h", public_hdr_stripped),
-        ):
+        ))
+        for label, text in scan_targets:
             for token in forbidden:
                 self.assertNotIn(
                     token, text,
                     f"{label} must not contain heuristic ranking/derivation token {token!r}",
                 )
-        for src in sorted(common_dir.glob("litenpu_runner*.c")):
-            text = _strip_c_source(src.read_text(encoding="utf-8"))
-            self.assertNotIn("ltr_row_candidate_better", text, src.name)
-            self.assertNotIn("ltr_row_layout_priority", text, src.name)
         # Module headers must remain declaration-only (no layout logic bodies).
-        self.assertNotIn("static inline", public_hdr_stripped)
+        for hdr_stripped, hdr_label in (
+            (public_hdr_stripped, "litenpu_runner.h"),
+            (internal_hdr_stripped, "litenpu_runner_internal.h"),
+            (private_hdr_stripped, "litenpu_runner_private.h"),
+        ):
+            self.assertNotIn("static inline", hdr_stripped, hdr_label)
         for bad_hdr in ("info->shape[", "info->row_stride", "rows %", ">> 1",
                         "info->layout ==", "info->prepack_kind !="):
             self.assertNotIn(bad_hdr, public_hdr_stripped,
@@ -817,16 +835,22 @@ class TestRunnerRowResolution(unittest.TestCase):
             ("litenpu_io_logical_rows", "lp_layout_io_logical_rows"),
             ("litenpu_io_storage_bytes", "lp_layout_io_storage_bytes"),
         ):
-            body = _strip_c_source(_c_function_body(runner_src, fn))
+            body = _strip_c_source(_c_function_body(io_src, fn))
             self.assertIn(helper, body)
             for bad in ("shape[", "%", "/", ">>", "info->layout =="):
                 self.assertNotIn(bad, body,
                                  f"{fn} must not hand-derive IO layout geometry via {bad!r}")
-        self.assertIsNone(
-            re.search(r"\bvoid\s+litenpu_drv_prepack_rows_u8\s*\(", runner_stripped),
-            "prepack row copy implementation must not remain in litenpu_runner.c",
-        )
-        self.assertIn("litenpu_drv_prepack_rows_u8", runner_stripped)
+        for name, text in runner_sources.items():
+            if name == "litenpu_runner_rows.c":
+                continue
+            self.assertIsNone(
+                re.search(
+                    r"\bvoid\s+litenpu_drv_prepack_rows_u8\s*\(",
+                    _strip_c_source(text),
+                ),
+                f"prepack row copy implementation must remain in litenpu_runner_rows.c, not {name}",
+            )
+        self.assertIn("litenpu_drv_prepack_rows_u8", io_stripped)
         # Prepack row copy helper is a thin wrapper over approved layout primitive.
         prep_body = _strip_c_source(
             _c_function_body(rows_src, "litenpu_drv_prepack_rows_u8")
@@ -855,8 +879,8 @@ class TestRunnerRowResolution(unittest.TestCase):
         self.assertIn("lp_layout_copy_rows_pad", rows_stripped)
         self.assertIn("lp_layout_copy_rows_compact", rows_stripped)
         self.assertIn("ltr_resolve_row_layout", rows_stripped)
-        self.assertIn("ltr_row_span_bytes", runner_stripped)
-        self.assertIn("ltr_copy_input_rows", runner_stripped)
+        self.assertIn("ltr_row_span_bytes", io_stripped)
+        self.assertIn("ltr_copy_input_rows", io_stripped)
 
     def test_01_exact_descriptor_resolution_models_and_aliases(self) -> None:
         """Models A/B/C/D (padded, compact, INT32, aliased, multi-IO) 0-ULP."""
