@@ -162,6 +162,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             baseline_rules,
             "stale LXSL target comments were cleaned; no legacy baseline entry remains",
         )
+        self.assertNotIn(
+            cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
+            baseline_rules,
+            "P7.S2 removed the kernel_core_userspace_include baseline exception",
+        )
         baseline_paths = {entry.get("path") for entry in baseline_entries}
         self.assertNotIn("software/__init__.py", baseline_paths)
         for removed_path in (
@@ -1143,6 +1148,14 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "driver/common/litenpu_exec_core.c": (
                 '#include "litenpu_exec_io_internal.h"\n'
                 "int probe(litenpu_exec_io_state_t *io) { return io->ctx_io; }\n"
+                "int probe_prepared(void *r) { return ((struct req *)r)->prepared_graph != 0; }\n"
+            ),
+            "driver/common/litenpu_executor.c": (
+                "int probe_kops(const litenpu_kernel_backend_ops_t *kops) "
+                "{ return (kops != 0); }\n"
+            ),
+            "driver/include/internal/litenpu_executor.h": (
+                "typedef struct { int handle; } litenpu_kernel_graph_entry_t;\n"
             ),
             "driver/common/litenpu_runner_io.c": (
                 '#include "litenpu_session.h"\n'

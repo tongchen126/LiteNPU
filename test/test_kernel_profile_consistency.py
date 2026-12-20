@@ -119,7 +119,10 @@ def _require_manifest_stem(sources: list[Path], stem: str) -> None:
         raise AssertionError(f"canonical driver/sources.mk missing required source stem {stem}")
 
 
-for _required_stem in ("litenpu_bo", "litenpu_scheduler", "litenpu_scheduler_wait"):
+for _required_stem in (
+    "litenpu_bo", "litenpu_reloc_binding", "litenpu_scheduler",
+    "litenpu_scheduler_wait",
+):
     _require_manifest_stem(_KERNEL_SHARED_SOURCES, _required_stem)
 for _required_stem in ("backend_mock", "mock_tile_exec"):
     _require_manifest_stem(_MOCK_BACKEND_SOURCES, _required_stem)

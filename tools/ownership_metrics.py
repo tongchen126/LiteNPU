@@ -28,6 +28,36 @@ unresolved non-ops/external symbol on a selected representative chain makes that
 incomplete (`call_chain_incomplete:<entry>`), while non-representative auxiliary unknown
 symbols remain informational in `unresolved_calls` only.
 
+P7.S1 activates no new metric keys: it retains the 9-key P6.S3/P6.S4/P6 active
+set and thresholds unchanged (relocation/binding single-authority evidence is
+reported by the stage report/tests; scheduler/kernel owner-group activations
+remain at P7.S2 and P7.S3/P8/P10 thresholds stay inactive/fail-closed until
+their stages are reached).
+
+P7.S2 keeps the same fixed 9-key active metric set/thresholds (no fake new
+metrics) and activates the kernel/userspace scheduler/runner/session boundary:
+scheduler/kernel_core/kernel_bus owner groups and the kernel-restricted
+`litenpu_device_t`/`litenpu_core_state_t` scheduler state plus session/context
+handle fields become threshold-enforced, kernel core/bus include-direction rules
+(no `litenpu_internal.h`/scheduler-private/runner/session headers) become active,
+and scheduler-owned `pending_legacy` entries become zero (empty at P7.S2).
+P7.S1 output semantics remain unchanged (same thresholds, informational
+pending_legacy while scheduler/kernel groups are not yet active).
+
+P7.S3 activates the kernel batch/fence/graph-handle single-owner boundary:
+`prepared_graph_cross_layer_ptrs=0` (core/entry/session/executor production
+files must not use `prepared_graph`/`prepared_bindings`/`kernel_graph_handle`
+internal pointers), `session_executor_direct_kops=0` (session.c/executor.c must
+not reference `litenpu_kernel_backend_ops_t`/`kops` directly), and
+`graph_handle_owner_violations=0` (runner kg cache is the single owner of graph
+handle cache state/lifecycle; no duplicate cache/commit/invalidate ownership;
+`backend_npu_dev.c`/`linux_file_io.c` include-direction residual edges removed).
+P7.S3/P7 and P8.S1-P8.S3 keep the 9-key P6 active set plus these 3 P7 keys (12
+active metrics for P7.S3/P7/P8.S1-S3); P7.S1/P7.S2 keep the 9-key set/thresholds
+with the P7 keys computed informationally (never `null`). P8.S4/P8/P10 add their
+validator/operator/mirror keys when implemented and remain fail closed until
+their scanners land.
+
 Stage activation follows plan section 1.5.3. Metrics that are not active for a
 stage are computed only for information where available or reported as `null`
 (never as a fake `0` PASS); stage-required metrics whose scanner is not yet
@@ -127,7 +157,11 @@ STAGE_THRESHOLDS: dict[str, dict[str, int]] = {
     "P6.S3": dict(_P6_S3),
     "P6.S4": dict(_P6_S4),
     "P6": dict(_P6_S4),
+    # P7.S1 has no new active thresholds (retains P5/P6 active metrics; info-only).
     "P7.S1": dict(_P6_S3),
+    # P7.S2 keeps the same 9-key active metric set/thresholds; scheduler/kernel_core/
+    # kernel_bus owner-group and kernel-restricted field activations plus kernel
+    # include-direction rules take effect via the manifest activation/group stage.
     "P7.S2": dict(_P6_S3),
     "P7.S3": {**_P6_S3, **_P7_EXTRA},
     "P7": {**_P6_S3, **_P7_EXTRA},
@@ -148,9 +182,6 @@ STAGE_THRESHOLDS: dict[str, dict[str, int]] = {
 
 # Metrics whose scanners are not implemented yet; active threshold checks fail closed.
 _UNIMPLEMENTED_METRICS = frozenset({
-    "prepared_graph_cross_layer_ptrs",
-    "session_executor_direct_kops",
-    "graph_handle_owner_violations",
     "validator_submodule_violations",
     "operator_registry_parity_failures",
     "operator_metadata_manual_mirror_findings",
@@ -250,7 +281,9 @@ def build_metrics_payload(
         if not cl.is_ownership_field_scan_target(rel):
             continue
         for access in cl.collect_ownership_private_field_accesses(rel, text, manifest=manifest):
-            activation = cl.OWNERSHIP_GROUP_ACTIVATION.get(access.owner_group)
+            activation = cl.ownership_private_field_access_activation(
+                access, manifest=manifest
+            )
             if activation is not None and cl.ownership_stage_active(stage, activation):
                 active_field.append(access)
             else:
@@ -278,6 +311,15 @@ def build_metrics_payload(
         root, manifest=manifest
     )
     runtime_probe_accesses = cl.collect_runtime_probe_direct_field_accesses(
+        root, manifest=manifest
+    )
+    prepared_graph_findings = cl.collect_prepared_graph_cross_layer_ptr_violations(
+        root, manifest=manifest
+    )
+    kops_findings = cl.collect_session_executor_direct_kops_violations(
+        root, manifest=manifest
+    )
+    graph_handle_findings = cl.collect_graph_handle_owner_violations(
         root, manifest=manifest
     )
 
@@ -325,6 +367,37 @@ def build_metrics_payload(
             violations.append(_field_access_payload(
                 access, rule=cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS
             ))
+    # P7.S3 kernel batch/fence/graph-handle single-owner findings are active from
+    # P7.S3 onward; at P7.S1/P7.S2 the same real scanner output is informational
+    # in metrics only (never null/fake-zero, never threshold-checked).
+    if cl.ownership_stage_active(stage, "P7.S3"):
+        for violation in prepared_graph_findings:
+            owner_group = cl.ownership_owner_group(violation.path) or "core"
+            violations.append({
+                "path": violation.path,
+                "line": int(violation.line),
+                "symbol": violation.symbol,
+                "rule": violation.rule,
+                "owner_group": owner_group,
+            })
+        for violation in kops_findings:
+            owner_group = cl.ownership_owner_group(violation.path) or "executor"
+            violations.append({
+                "path": violation.path,
+                "line": int(violation.line),
+                "symbol": violation.symbol,
+                "rule": violation.rule,
+                "owner_group": owner_group,
+            })
+        for violation in graph_handle_findings:
+            owner_group = cl.ownership_owner_group(violation.path) or "runner"
+            violations.append({
+                "path": violation.path,
+                "line": int(violation.line),
+                "symbol": violation.symbol,
+                "rule": violation.rule,
+                "owner_group": owner_group,
+            })
     violations.sort(key=lambda v: (
         str(v["path"]), int(v["line"]), str(v["rule"]),
         str(v["symbol"]), str(v["owner_group"]),
@@ -359,9 +432,9 @@ def build_metrics_payload(
         "validator_submodule_violations": _METRIC_UNIMPLEMENTED,
         "operator_registry_parity_failures": _METRIC_UNIMPLEMENTED,
         "operator_metadata_manual_mirror_findings": _METRIC_UNIMPLEMENTED,
-        "prepared_graph_cross_layer_ptrs": _METRIC_UNIMPLEMENTED,
-        "session_executor_direct_kops": _METRIC_UNIMPLEMENTED,
-        "graph_handle_owner_violations": _METRIC_UNIMPLEMENTED,
+        "prepared_graph_cross_layer_ptrs": len(prepared_graph_findings),
+        "session_executor_direct_kops": len(kops_findings),
+        "graph_handle_owner_violations": len(graph_handle_findings),
     }
 
     thresholds = STAGE_THRESHOLDS[stage]

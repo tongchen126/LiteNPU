@@ -19,6 +19,7 @@
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
 #include "litenpu_hw_desc_contract_gen.h"
+#include "litenpu_reloc_binding.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +41,12 @@ typedef enum {
 #define LITENPU_SUBMIT_FLAG_NONE         0u
 #define LITENPU_SUBMIT_FLAG_SINGLE_TILE  (1u << 0) /* Force CSR single-tile dispatch (A/B debug) */
 #define LITENPU_SUBMIT_FLAG_KEEP_BASES   (1u << 1) /* Elide `OP_SET_BASE` when `BASE_REG[s]` already matches */
+
+/* Public session batch flags (mapped by backends; SPREAD removed in UAPI v3). */
+#define LITENPU_BATCH_FLAG_DMA_COHERENT_IO (1u << 0)
+/* Reserved/removed SPREAD bit (UAPI v3): explicitly rejected with UNSUPPORTED_OP. */
+#define LITENPU_BATCH_FLAG_SPREAD          (1u << 1)
+#define LITENPU_BATCH_FLAG_GROUP_WAIT      (1u << 2)
 
 /* 64-Bit Logical Address Space Binding Table (`AddrSpaceID 0..7`, incl. per-core ONCHIP) ------- */
 
@@ -83,7 +90,7 @@ static inline int litenpu_binding_set_addr(
     if (bt == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (space_id >= LITENPU_NUM_BASE_REG_SPACES) {
+    if (!lp_reloc_binding_space_set_base_valid((uint32_t)space_id)) {
         return LITENPU_ERR_INVALID_ARG;
     }
     bt->base_addrs[space_id] = base_addr;
@@ -102,7 +109,7 @@ static inline int litenpu_binding_set_bo(
     if (bt == NULL || bo == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (space_id >= LITENPU_NUM_BINDABLE_SPACES) {
+    if (!lp_reloc_binding_space_valid((uint32_t)space_id)) {
         return LITENPU_ERR_INVALID_ARG;
     }
     if (bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
@@ -150,6 +157,12 @@ typedef struct {
     uint32_t reserved;
 } litenpu_fence_t;
 
+/* Job Slot Internal Dispatch State (`litenpu_sched_job_slot_t.reserved[0]`) -------------------- */
+
+#define LITENPU_JOB_SLOT_DISPATCHED   0u
+#define LITENPU_JOB_SLOT_QUEUED       1u
+#define LITENPU_JOB_SLOT_STREAMING    2u
+
 /*
  * Static job/fence tracking slot (`litenpu_sched_job_slot_t`).
  * Exposed transparently so bare-metal callers can inject static arrays via `litenpu_pool_cfg_t.job_slots`.
@@ -173,6 +186,76 @@ struct litenpu_sched_job_slot {
 typedef struct litenpu_sched_job_slot litenpu_sched_job_slot_t;
 #endif
 
+/*
+ * Job-slot packed-link/pin-set helpers (`reserved[2..5]` packed byte storage).
+ * Kept in the scheduler header so scheduler-owned state is not touched by the shared
+ * userspace internal header; byte-wise copy preserves arbitrary aligned/unaligned storage.
+ */
+static inline int32_t litenpu_job_slot_get_next(const litenpu_sched_job_slot_t *slot)
+{
+    int32_t next_idx;
+    uint8_t *p = (uint8_t *)&next_idx;
+    size_t i;
+
+    if (slot == NULL) {
+        return -1;
+    }
+    for (i = 0u; i < sizeof(next_idx); ++i) {
+        p[i] = slot->reserved[2u + i];
+    }
+    return next_idx;
+}
+
+static inline void litenpu_job_slot_set_next(litenpu_sched_job_slot_t *slot, int32_t next_idx)
+{
+    const uint8_t *p = (const uint8_t *)&next_idx;
+    size_t i;
+
+    if (slot == NULL) {
+        return;
+    }
+    for (i = 0u; i < sizeof(next_idx); ++i) {
+        slot->reserved[2u + i] = p[i];
+    }
+}
+
+/*
+ * In-use pending job slots reuse `reserved[2..5]` for the pin-set index while free/retired
+ * slots use the same bytes for the free/retired intrusive `next` link. Encoding `0` = no pins
+ * keeps zero-initialized pending slots safe; actual pin-set index `i` encodes as `i + 1`.
+ */
+static inline int32_t litenpu_job_slot_get_pin_set(const litenpu_sched_job_slot_t *slot)
+{
+    uint32_t enc;
+    uint8_t *p = (uint8_t *)&enc;
+    size_t i;
+
+    if (slot == NULL) {
+        return -1;
+    }
+    for (i = 0u; i < sizeof(enc); ++i) {
+        p[i] = slot->reserved[2u + i];
+    }
+    if (enc == 0u) {
+        return -1;
+    }
+    return (int32_t)(enc - 1u);
+}
+
+static inline void litenpu_job_slot_set_pin_set(litenpu_sched_job_slot_t *slot, int32_t pin_set_idx)
+{
+    uint32_t enc = (pin_set_idx < 0) ? 0u : ((uint32_t)pin_set_idx + 1u);
+    const uint8_t *p = (const uint8_t *)&enc;
+    size_t i;
+
+    if (slot == NULL) {
+        return;
+    }
+    for (i = 0u; i < sizeof(enc); ++i) {
+        slot->reserved[2u + i] = p[i];
+    }
+}
+
 typedef struct {
     litenpu_sched_prio_t priority;       /* `LITENPU_PRIO_LOW`, `NORMAL` (default), or `HIGH` */
     uint32_t             preferred_core; /* `0..num_cores-1` or `LITENPU_CORE_ANY` (load-balanced) */
@@ -190,6 +273,34 @@ static inline void litenpu_submit_opts_init_default(litenpu_submit_opts_t *opts)
 }
 
 /* Non-Stop Streaming Job Submission & Fence Wait / Poll APIs ----------------------------------- */
+
+/* True when `dev` exposes kernel backend ops (graph-create / kernel submit). */
+bool litenpu_sched_is_kernel_backend(const litenpu_device_t *dev);
+
+/* True when the kernel backend exposes both submit_batch_ext and wait_fence_ext. */
+bool litenpu_sched_kernel_batch_supported(const litenpu_device_t *dev);
+
+/*
+ * Thin kernel-batch submission/wait wrappers used by execution-core batch
+ * orchestration: forward to `kops->submit_batch_ext` / `kops->wait_fence_ext`
+ * with argument validation and `LITENPU_ERR_BACKEND` when the backend hook is
+ * unavailable, keeping userspace core/executor code free of direct kernel-ops
+ * references.
+ */
+int litenpu_sched_submit_batch_ext(
+    litenpu_device_t  *dev,
+    const uint32_t    *graph_handles,
+    const void *const *bindings_arr,
+    uint32_t           num_items,
+    uint32_t           flags,
+    litenpu_fence_t   *group_fence_out);
+
+int litenpu_sched_wait_fence_ext(
+    litenpu_device_t      *dev,
+    const litenpu_fence_t *fence,
+    uint32_t               timeout_ms,
+    uint64_t              *hw_cycles_out,
+    uint64_t              *stall_cycles_out);
 
 /*
  * Release a cached kernel-backend graph handle held in `graph->kernel_graph_handle`.
@@ -287,6 +398,55 @@ int litenpu_wait_idle(litenpu_device_t *dev, uint32_t core_id, uint32_t timeout_
  *     arguments: `LITENPU_ERR_NULL_PTR` / `LITENPU_ERR_INVALID_ARG`.
  */
 int litenpu_sched_cancel(litenpu_device_t *dev, litenpu_fence_t fence);
+
+/*
+ * Narrow kernel/host lifecycle accessors & transactional cleanup APIs (`P7.S2`).
+ * These are the only supported way for the Linux kernel core wrapper to inspect runtime
+ * scheduler policy/timeouts, progress-watchdog state, or cancel/reap/retire pending jobs on
+ * file release without reaching into private `litenpu_device_t`/slot/queue state.
+ */
+
+/* Configured default fence wait timeout in milliseconds (`0` when unset; never locks). */
+uint32_t litenpu_sched_default_timeout_ms(const litenpu_device_t *dev);
+
+/*
+ * Cooperative per-core progress-watchdog step (acquires/releases the device lock):
+ *   - validates `dev`/`reset_out` (`LITENPU_ERR_NULL_PTR`) and `core_id`
+ *     (`LITENPU_ERR_INVALID_ARG`), and requires a readable backend (`LITENPU_ERR_BACKEND`);
+ *   - returns `LITENPU_OK` with `*reset_out == false` when the core is idle, made progress,
+ *     or has not exceeded the stall threshold yet;
+ *   - when stalled, records timeout telemetry, invokes the per-core watchdog soft reset
+ *     (`is_watchdog=true`, `LITENPU_ERR_HAL_TIMEOUT`, fault wptr), and returns `LITENPU_OK`
+ *     with `*reset_out == true` (caller wakes waiters/IRQ waiters).
+ * Caller must not hold the device lock.
+ */
+int litenpu_sched_watchdog_poll(
+    litenpu_device_t *dev,
+    uint32_t          core_id,
+    bool             *reset_out);
+
+/*
+ * Atomic file-release/kill cleanup transaction (device-lock ownership pair):
+ *   1. `litenpu_sched_release_begin(dev)` acquires the device lock (`LITENPU_ERR_NULL_PTR`
+ *      for NULL `dev`; on `LITENPU_OK` caller now owns the release transaction).
+ *   2. For every still-pending fence, call `litenpu_sched_release_fence_locked(dev, fence,
+ *      &dirty_core_mask)` while holding the lock:
+ *        - a deferred/queued job is removed from queue/descriptor accounting, retired with
+ *          `LITENPU_ERR_CORE_RESET`, BO pins released, and made recyclable immediately;
+ *        - a ring-committed/dispatched/streaming pending job marks its core bit in
+ *          `dirty_core_mask` (caller must reset those cores before unlocking);
+ *        - unknown/already-retired fences are ignored.
+ *   3. `litenpu_sched_release_finish(dev, dirty_core_mask)` resets every marked core with
+ *      `is_watchdog=false`, `LITENPU_ERR_CORE_RESET`, then releases the device lock.
+ * `litenpu_sched_release_finish` must be called exactly once for a successful begin, even
+ * with a zero mask.
+ */
+int  litenpu_sched_release_begin(litenpu_device_t *dev);
+void litenpu_sched_release_fence_locked(
+    litenpu_device_t      *dev,
+    const litenpu_fence_t *fence,
+    uint32_t              *dirty_core_mask);
+void litenpu_sched_release_finish(litenpu_device_t *dev, uint32_t dirty_core_mask);
 
 /* Scheduler Throughput & Per-Core Watchdog Recovery Telemetry ---------------------------------- */
 

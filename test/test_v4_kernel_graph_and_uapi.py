@@ -1280,6 +1280,7 @@ int main(int argc, char **argv)
 
 QUEUE_HARNESS_C = r'''/* Host harness: fence lifetime + batch-submit error unwinding in npu_queue.c (kernel shim). */
 #include "npu_queue.c"
+#include "litenpu_internal.h"
 
 unsigned long jiffies;
 
@@ -1345,6 +1346,95 @@ int litenpu_get_device_info(litenpu_device_t *d, litenpu_device_info_t *i) { (vo
 int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s) { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
 int litenpu_sched_reset_core_locked(litenpu_device_t *d, uint32_t c, bool w, int32_t e, uint32_t f, bool h)
 { (void)d; (void)c; (void)w; (void)e; (void)f; (void)h; return 0; }
+
+/* P7.S2 narrow scheduler lifecycle API stubs (harness has no scheduler job slots/backend ops). */
+uint32_t litenpu_get_num_cores(const litenpu_device_t *d) { return d ? d->num_cores : 0u; }
+int litenpu_get_core_caps(const litenpu_device_t *d, uint32_t c, litenpu_core_caps_t *o)
+{
+	if (!d || !o || c >= d->num_cores)
+		return LITENPU_ERR_INVALID_ARG;
+	*o = d->cores[c].caps;
+	return LITENPU_OK;
+}
+uint32_t litenpu_sched_default_timeout_ms(const litenpu_device_t *d)
+{
+	return d ? d->default_timeout_ms : 0u;
+}
+int litenpu_sched_watchdog_poll(litenpu_device_t *d, uint32_t cid, bool *reset_out)
+{
+	litenpu_core_state_t *core;
+	u64 now_us;
+	u64 stall_thresh_us;
+	u32 cur_rptr;
+	u32 cur_perf;
+
+	if (!d || !reset_out)
+		return LITENPU_ERR_NULL_PTR;
+	*reset_out = false;
+	if (cid >= d->num_cores)
+		return LITENPU_ERR_INVALID_ARG;
+	if (!d->ops || !d->ops->reg_read32 || !d->ops->now_us)
+		return LITENPU_ERR_BACKEND;
+	litenpu_dev_lock(d);
+	core = &d->cores[cid];
+	if (core->active_jobs == 0u) {
+		litenpu_dev_unlock(d);
+		return LITENPU_OK;
+	}
+	cur_rptr = d->ops->reg_read32(d->bctx, cid, LITENPU_REG_CMDQ_RPTR);
+	cur_perf = d->ops->reg_read32(d->bctx, cid, LITENPU_REG_PERF_CYCLES);
+	now_us = d->ops->now_us(d->bctx);
+	if (cur_rptr != core->wd_last_rptr || cur_perf != core->wd_last_perf_cyc) {
+		core->wd_last_rptr = cur_rptr;
+		core->wd_last_perf_cyc = cur_perf;
+		core->wd_last_progress_us = now_us;
+		litenpu_dev_unlock(d);
+		return LITENPU_OK;
+	}
+	stall_thresh_us = (d->watchdog_stall_ms > 0u) ?
+		((u64)d->watchdog_stall_ms * 1000ULL) :
+		((u64)d->default_timeout_ms * 1000ULL);
+	if (stall_thresh_us == 0ULL)
+		stall_thresh_us = 5000000ULL;
+	if (now_us > core->wd_last_progress_us &&
+	    (now_us - core->wd_last_progress_us) >= stall_thresh_us) {
+		core->stats.dma_timeout_count += 1u;
+		core->stats.last_err_idx = cur_rptr;
+		core->stats.last_cmdq_status = d->ops->reg_read32(
+			d->bctx, cid, LITENPU_REG_CMDQ_STATUS);
+		(void)litenpu_sched_reset_core_locked(
+			d, cid, true, LITENPU_ERR_HAL_TIMEOUT, cur_rptr, true);
+		*reset_out = true;
+	}
+	litenpu_dev_unlock(d);
+	return LITENPU_OK;
+}
+int litenpu_sched_release_begin(litenpu_device_t *d)
+{
+	if (!d)
+		return LITENPU_ERR_NULL_PTR;
+	litenpu_dev_lock(d);
+	return LITENPU_OK;
+}
+void litenpu_sched_release_fence_locked(litenpu_device_t *d, const litenpu_fence_t *f,
+					uint32_t *dirty_mask)
+{
+	(void)d; (void)f; (void)dirty_mask;
+	/* No scheduler job slots exist in this harness: unknown pending fences are ignored. */
+}
+void litenpu_sched_release_finish(litenpu_device_t *d, uint32_t dirty_mask)
+{
+	u32 c;
+
+	if (!d)
+		return;
+	for (c = 0u; c < d->num_cores; ++c) {
+		if (dirty_mask & (1u << c))
+			(void)litenpu_sched_reset_core_locked(
+				d, c, false, LITENPU_ERR_CORE_RESET, 0u, false);
+	}
+	litenpu_dev_unlock(d);
+}
 
 static int g_irq_surprise_ff;
 static int g_irq_always_pending;

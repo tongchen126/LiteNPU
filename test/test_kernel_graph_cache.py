@@ -37,6 +37,7 @@ kernel backend (``litenpu_kernel_backend_ops_t`` + strong
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 import os
 from pathlib import Path
 import re
@@ -48,7 +49,7 @@ import unittest
 import numpy as np
 
 from litenpu.common import DType, HWFeature, HardwareConfig, get_build_dir, get_tool_env
-from litenpu.compiler import compile_onnx_to_package
+from litenpu.compiler import compile_onnx_to_package, plan_schema as ps
 from litenpu.driver import (
     get_driver_common_dir,
     get_driver_include_dir,
@@ -142,6 +143,17 @@ def _write_fixtures() -> dict[str, int]:
     pure_sb = compile_onnx_to_package(
         _make_pure_model(), hw_config=cfg, binding_mode="op_set_base"
     )
+    sb_relocs = tuple(pure_sb.parsed.plan.relocs)
+    sb_w64_count = sum(1 for r in sb_relocs if int(r.width) == 64)
+    first_w64 = next(i for i, r in enumerate(sb_relocs) if int(r.width) == 64)
+    sb_delta_relocs = tuple(
+        replace(r, kind=int(ps.RelocKind.BASE_PLUS_OFFSET), bo_byte_offset=0x1000)
+        if i == first_w64 else r
+        for i, r in enumerate(sb_relocs)
+    )
+    pure_sb_delta = ps.build_v6_package(
+        replace(pure_sb.parsed.plan, relocs=sb_delta_relocs)
+    )
     p_seg, p_descs, p_hw, p_cpu = _hw_segments(pure.parsed)
     h_seg, h_descs, h_hw, h_cpu = _hw_segments(hybrid.parsed)
     t_seg, t_descs, t_hw, t_cpu = _hw_segments(two_out.parsed)
@@ -158,10 +170,12 @@ def _write_fixtures() -> dict[str, int]:
     hybrid_path = _FIXTURE_DIR / "hybrid.pkg.bin"
     two_out_path = _FIXTURE_DIR / "two_out.pkg.bin"
     pure_sb_path = _FIXTURE_DIR / "pure_sb.pkg.bin"
+    pure_sb_delta_path = _FIXTURE_DIR / "pure_sb_delta.pkg.bin"
     pure_path.write_bytes(pure.pkg_bytes)
     hybrid_path.write_bytes(hybrid.pkg_bytes)
     two_out_path.write_bytes(two_out.pkg_bytes)
     pure_sb_path.write_bytes(pure_sb.pkg_bytes)
+    pure_sb_delta_path.write_bytes(pure_sb_delta)
     return {
         "pure_descs": p_descs,
         "pure_bytes": p_descs * 64,
@@ -172,6 +186,7 @@ def _write_fixtures() -> dict[str, int]:
         "two_out_bytes": t_descs * 64,
         "pure_sb_descs": sb_descs,
         "pure_sb_bytes": sb_descs * 64,
+        "pure_sb_w64_relocs": sb_w64_count,
     }
 
 
@@ -246,6 +261,11 @@ typedef struct {
     uint64_t poll_fence;
     uint64_t mem_sync;
     uint64_t submit_bindings_spaces;
+    uint64_t uapi_reloc_graphs;
+    uint64_t uapi_relocs_total;
+    uint64_t uapi_relocs_w64;
+    uint64_t uapi_relocs_bpo;
+    uint64_t setbase_descs_total;
 } fake_counters_t;
 
 typedef struct {
@@ -259,7 +279,9 @@ typedef struct {
     bool used;
     uint32_t handle;
     uint8_t *descs_copy;
+    lp_reloc_binding_reloc_t *relocs_copy;
     uint32_t num_descs;
+    uint32_t num_relocs;
     uint32_t required_features;
     uint32_t used_space_mask;
     uint32_t desc_crc32;
@@ -286,6 +308,8 @@ typedef struct {
     uint32_t last_submit_crc;
     uint32_t last_submit_batch_handle;
     uint32_t last_submit_batch_crc;
+    uint32_t last_graph_num_relocs;
+    uint32_t last_graph_num_descs;
 } fake_ctx_t;
 
 static void *harness_host_alloc(void *user_ctx, size_t size, size_t align)
@@ -502,6 +526,65 @@ static int harness_graph_create(void *bctx, const void *cmd_graph_ptr, uint32_t 
     if ((cg->required_features & ~HARNESS_FEATURE_MASK) != 0u) {
         return LITENPU_ERR_INVALID_ARG;
     }
+    if (cg->num_uapi_relocs > 0u && cg->uapi_relocs == NULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (cg->num_uapi_relocs == 0u && cg->uapi_relocs != NULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (cg->num_uapi_relocs > 0u &&
+        lp_reloc_binding_validate_reloc_table(
+            cg->uapi_relocs, cg->num_uapi_relocs, cg->num_descs,
+            (const uint8_t *)(const void *)cg->descs,
+            cg->num_descs * (uint32_t)LP_HWD_BYTES,
+            LP_RELOC_BINDING_CHECK_SPACE_BINDABLE |
+            LP_RELOC_BINDING_CHECK_SET_BASE_ZERO_PAYLOAD,
+            NULL) != LP_RELOC_BINDING_OK) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    {
+        uint32_t setbase_count = 0u;
+        uint32_t w64_count = 0u;
+        for (i = 0u; i < cg->num_descs; ++i) {
+            uint32_t words[LP_HWD_FIELD_COUNT];
+            uint32_t w15;
+            uint32_t opcode;
+            lp_hwd_desc_unpack((const uint8_t *)(const void *)&cg->descs[i], words);
+            w15 = lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_ADDR_SPACE_CFG_WORD);
+            opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
+            if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+                setbase_count++;
+                if (lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_IN_BASE_WORD) != 0u ||
+                    lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_WEIGHT_BASE_WORD) != 0u) {
+                    return LITENPU_ERR_INVALID_ARG;
+                }
+            }
+        }
+        for (i = 0u; i < cg->num_uapi_relocs; ++i) {
+            const lp_reloc_binding_reloc_t *r = &cg->uapi_relocs[i];
+            if (r->width != (uint8_t)LP_RELOC_WIDTH_64 ||
+                r->field_offset != (uint32_t)LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET ||
+                r->flags != 0u || r->reserved != 0u ||
+                r->template_index >= cg->num_descs) {
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            w64_count++;
+            if (r->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
+                fc->c.uapi_relocs_bpo++;
+            }
+        }
+        if (w64_count != setbase_count) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        fc->c.setbase_descs_total += setbase_count;
+        if (cg->num_uapi_relocs > 0u) {
+            fc->c.uapi_reloc_graphs++;
+        }
+        fc->c.uapi_relocs_total += cg->num_uapi_relocs;
+        fc->c.uapi_relocs_w64 += w64_count;
+        fc->last_graph_num_relocs = cg->num_uapi_relocs;
+        fc->last_graph_num_descs = cg->num_descs;
+    }
     for (i = 0u; i < HARNESS_MAX_GRAPHS; ++i) {
         if (!fc->graphs[i].used) {
             slot = (int)i;
@@ -537,7 +620,19 @@ static int harness_graph_create(void *bctx, const void *cmd_graph_ptr, uint32_t 
         return LITENPU_ERR_NO_MEM;
     }
     memcpy(fc->graphs[slot].descs_copy, cg->descs, (size_t)cg->num_descs * 64u);
+    if (cg->num_uapi_relocs > 0u) {
+        fc->graphs[slot].relocs_copy = (lp_reloc_binding_reloc_t *)calloc(
+            (size_t)cg->num_uapi_relocs, sizeof(lp_reloc_binding_reloc_t));
+        if (fc->graphs[slot].relocs_copy == NULL) {
+            free(fc->graphs[slot].descs_copy);
+            memset(&fc->graphs[slot], 0, sizeof(fc->graphs[slot]));
+            return LITENPU_ERR_NO_MEM;
+        }
+        memcpy(fc->graphs[slot].relocs_copy, cg->uapi_relocs,
+               (size_t)cg->num_uapi_relocs * sizeof(lp_reloc_binding_reloc_t));
+    }
     fc->graphs[slot].num_descs = cg->num_descs;
+    fc->graphs[slot].num_relocs = cg->num_uapi_relocs;
     fc->graphs[slot].required_features = cg->required_features;
     fc->graphs[slot].used_space_mask = cg->used_space_mask;
     fc->graphs[slot].desc_crc32 = fake_crc32_bytes(
@@ -560,6 +655,7 @@ static void harness_graph_destroy(void *bctx, uint32_t handle)
     fc->c.graph_destroy += 1u;
     for (i = 0u; i < HARNESS_MAX_GRAPHS; ++i) {
         if (fc->graphs[i].used && fc->graphs[i].handle == handle) {
+            free(fc->graphs[i].relocs_copy);
             free(fc->graphs[i].descs_copy);
             memset(&fc->graphs[i], 0, sizeof(fc->graphs[i]));
             if (fc->c.graph_live > 0u) {
@@ -599,6 +695,7 @@ static bool fake_external_destroy_one(fake_ctx_t *fc, uint32_t handle)
     uint32_t i;
     for (i = 0u; i < HARNESS_MAX_GRAPHS; ++i) {
         if (fc->graphs[i].used && fc->graphs[i].handle == handle) {
+            free(fc->graphs[i].relocs_copy);
             free(fc->graphs[i].descs_copy);
             memset(&fc->graphs[i], 0, sizeof(fc->graphs[i]));
             if (fc->c.graph_live > 0u) {
@@ -732,6 +829,7 @@ static void harness_close(void *bctx)
     fc->c.graph_live_at_close = fc->c.graph_live;
     for (i = 0u; i < HARNESS_MAX_GRAPHS; ++i) {
         if (fc->graphs[i].used) {
+            free(fc->graphs[i].relocs_copy);
             free(fc->graphs[i].descs_copy);
             memset(&fc->graphs[i], 0, sizeof(fc->graphs[i]));
         }
@@ -1552,9 +1650,12 @@ static int scenario_cmd_graph_negative(void)
                   "init_bo nonzero handle BUSY");
     HARNESS_CHECK(g.kernel_graph_handle == h && g.num_descs == 3u && g.finalized,
                   "init_bo BUSY unchanged");
+    g.uapi_relocs = (const lp_reloc_binding_reloc_t *)(const void *)desc;
+    g.num_uapi_relocs = 1u;
     litenpu_cmd_graph_reset(&g);
-    HARNESS_CHECK(g.kernel_graph_handle == h && g.num_descs == 0u && !g.finalized,
-                  "reset preserves non-zero handle and clears descriptor state");
+    HARNESS_CHECK(g.kernel_graph_handle == h && g.num_descs == 0u && !g.finalized &&
+                  g.uapi_relocs == NULL && g.num_uapi_relocs == 0u,
+                  "reset preserves non-zero handle, clears descriptor state and uapi_relocs");
     HARNESS_CHECK(litenpu_cmd_graph_init(&g, desc, 3u, NULL, 0u) == LITENPU_ERR_BUSY,
                   "init after reset still BUSY");
     HARNESS_CHECK(litenpu_sched_kernel_graph_release(NULL, &g) == LITENPU_ERR_NULL_PTR &&
@@ -2214,6 +2315,7 @@ static int scenario_direct_binding_crc(const char *pkg_path)
     litenpu_bo_t *in_bo2 = NULL;
     litenpu_bo_t *out_bo = NULL;
     uint32_t crc1 = 0u;
+    uint32_t handle1 = 0u;
     uint64_t crc_base;
     int rc;
 
@@ -2252,42 +2354,349 @@ static int scenario_direct_binding_crc(const char *pkg_path)
                   ios.direct_output_binding_count == 1u,
                   "direct overrides actually active");
     crc1 = e.fc.last_submit_crc;
-    HARNESS_CHECK(crc1 != 0u, "direct run1 crc captured");
+    handle1 = e.fc.last_submit_handle;
+    HARNESS_CHECK(crc1 != 0u && handle1 != 0u, "direct run1 crc/handle captured");
 
     HARNESS_CHECK(litenpu_runner_run_multi(runner, &rin, 1u, &rout, 1u, NULL) == LITENPU_OK,
                   "direct run2 warm same BOs");
     HARNESS_CHECK(e.fc.c.graph_create == 1u && g_crc_calls == crc_base + 1u,
                   "direct warm same bindings reuses graph and CRC");
 
-    /* Switching the direct input BO changes width-64 OP_SET_BASE template bytes:
-     * binding signature must invalidate the cached key, recompute CRC, release
-     * the old handle, and submit descriptors matching the new binding. */
+    /* Switching the direct input BO changes the binding signature, so the key
+     * CRC is recomputed (g_crc_calls +1); however P7.S1 canonicalizes templates
+     * before CRC and forwards address-free OP_SET_BASE descriptors + canonical
+     * width64 relocs, so the canonical descriptor CRC/key is unchanged and the
+     * cached kernel graph handle is reused without a graph recreate. */
     rin.bo_opt = in_bo2;
     rin.data = in_bo2->host_ptr;
     HARNESS_CHECK(litenpu_runner_run_multi(runner, &rin, 1u, &rout, 1u, NULL) == LITENPU_OK,
                   "direct run3 changed in BO");
     HARNESS_CHECK(g_crc_calls == crc_base + 2u,
                   "direct run3 recomputes CRC for changed binding generation");
-    HARNESS_CHECK(e.fc.c.graph_create == 2u && e.fc.c.graph_destroy == 1u &&
-                  e.fc.c.graph_live == 1u, "direct run3 replaces cached handle");
-    HARNESS_CHECK(e.fc.last_submit_crc != crc1,
-                  "direct run3 submitted relocated descriptor CRC");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && e.fc.c.graph_destroy == 0u &&
+                  e.fc.c.graph_live == 1u &&
+                  e.fc.last_submit_handle == handle1 &&
+                  e.fc.last_submit_crc == crc1,
+                  "direct run3 reuses canonical cached handle and CRC");
 
     HARNESS_CHECK(litenpu_runner_run_multi(runner, &rin, 1u, &rout, 1u, NULL) == LITENPU_OK,
                   "direct run4 warm new BO");
-    HARNESS_CHECK(e.fc.c.graph_create == 2u && g_crc_calls == crc_base + 2u,
-                  "direct run4 reuses new graph and cached CRC");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && g_crc_calls == crc_base + 2u,
+                  "direct run4 reuses graph and cached CRC");
 
     litenpu_runner_destroy(runner);
     runner = NULL;
-    HARNESS_CHECK(e.fc.c.graph_destroy == 2u && e.fc.c.graph_live == 0u,
-                  "direct binding teardown releases handles");
+    HARNESS_CHECK(e.fc.c.graph_destroy == 1u && e.fc.c.graph_live == 0u,
+                  "direct binding teardown releases handle");
     HARNESS_CHECK(litenpu_bo_free(e.dev, in_bo) == LITENPU_OK &&
                   litenpu_bo_free(e.dev, in_bo2) == LITENPU_OK &&
                   litenpu_bo_free(e.dev, out_bo) == LITENPU_OK,
                   "free direct BOs");
     env_teardown(&e);
     HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u, "direct binding live 0 close");
+    return HARNESS_OK;
+}
+
+/* 14. Kernel-mode producer canonical UAPI reloc contract ----------------------- */
+
+static int scenario_op_set_base_uapi_relocs(const char *name,
+                                            const char *pkg_path,
+                                            uint64_t expected_descs,
+                                            uint64_t expected_w64,
+                                            uint8_t expect_bpo)
+{
+    harness_env_t e;
+    litenpu_context_t *ctx = NULL;
+    litenpu_tensor_view_t iv, ov;
+    uint8_t *in_buf = NULL;
+    uint8_t *out_buf = NULL;
+    uint32_t h;
+    const fake_graph_t *g;
+    uint32_t setbase_count = 0u;
+    uint32_t matched = 0u;
+    uint32_t bpo_count = 0u;
+    uint32_t i;
+    int rc;
+
+    HARNESS_CHECK(env_setup(&e, pkg_path) == LITENPU_OK, "env setup op_set_base relocs");
+    rc = ctx_create(&e, true, 1000u, &ctx);
+    HARNESS_CHECK(rc == LITENPU_OK && ctx != NULL, "ctx op_set_base relocs");
+    in_buf = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+    out_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(in_buf != NULL && out_buf != NULL, "alloc op_set_base io");
+    make_view(&e.in_info, in_buf, &iv);
+    make_view(&e.out_info, out_buf, &ov);
+    HARNESS_CHECK(litenpu_context_run(ctx, &iv, 1u, &ov, 1u, NULL) == LITENPU_OK,
+                  "op_set_base relocs run1");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && e.fc.c.graph_live == 1u,
+                  "op_set_base relocs graph create");
+    HARNESS_CHECK(e.fc.last_graph_num_descs == expected_descs,
+                  "op_set_base relocs descriptor count");
+    HARNESS_CHECK(expected_w64 > 0u &&
+                  e.fc.last_graph_num_relocs == expected_w64 &&
+                  e.fc.c.uapi_reloc_graphs == 1u &&
+                  e.fc.c.uapi_relocs_total == expected_w64 &&
+                  e.fc.c.uapi_relocs_w64 == expected_w64,
+                  "op_set_base relocs populated");
+    if (expect_bpo != 0u) {
+        HARNESS_CHECK(e.fc.c.uapi_relocs_bpo >= 1u, "op_set_base delta kind preserved");
+    } else {
+        HARNESS_CHECK(e.fc.c.uapi_relocs_bpo == 0u, "op_set_base abs kind");
+    }
+    h = fake_first_live_handle(&e.fc);
+    g = (h != 0u) ? fake_find_graph(&e.fc, h) : NULL;
+    HARNESS_CHECK(g != NULL && g->num_relocs == expected_w64 &&
+                  g->relocs_copy != NULL, "op_set_base graph relocs copy");
+    for (i = 0u; i < g->num_descs; ++i) {
+        uint32_t words[LP_HWD_FIELD_COUNT];
+        uint32_t w15;
+        uint32_t opcode;
+        uint32_t space;
+        uint32_t j;
+        int found = 0;
+
+        lp_hwd_desc_unpack((const uint8_t *)(const void *)&g->descs_copy[i * 64u], words);
+        w15 = lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_ADDR_SPACE_CFG_WORD);
+        opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
+        if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+            continue;
+        }
+        setbase_count++;
+        HARNESS_CHECK(lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_IN_BASE_WORD) == 0u &&
+                      lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_WEIGHT_BASE_WORD) == 0u,
+                      "op_set_base descriptor payload zero");
+        space = lp_hwd_get_addr_space_cfg_op_space_id(w15);
+        for (j = 0u; j < g->num_relocs; ++j) {
+            const lp_reloc_binding_reloc_t *r = &g->relocs_copy[j];
+            if (r->template_index != i) {
+                continue;
+            }
+            found++;
+            matched++;
+            HARNESS_CHECK(r->width == (uint8_t)LP_RELOC_WIDTH_64 &&
+                          r->field_offset ==
+                              (uint32_t)LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET &&
+                          r->space_id == (uint8_t)space &&
+                          r->flags == 0u && r->reserved == 0u,
+                          "op_set_base canonical reloc fields");
+            if (r->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
+                bpo_count++;
+                HARNESS_CHECK(r->offset == 0x1000ULL, "op_set_base delta offset");
+            } else {
+                HARNESS_CHECK(r->kind == (uint8_t)LP_RELOC_KIND_ABS_BASE &&
+                              r->offset == 0ULL, "op_set_base abs offset");
+            }
+        }
+        HARNESS_CHECK(found == 1, "op_set_base one reloc per set_base descriptor");
+    }
+    HARNESS_CHECK(setbase_count == expected_w64 && matched == expected_w64,
+                  "op_set_base relocs cover every set_base descriptor");
+    if (expect_bpo != 0u) {
+        HARNESS_CHECK(bpo_count >= 1u, "op_set_base delta reloc count");
+    } else {
+        HARNESS_CHECK(bpo_count == 0u, "op_set_base no delta reloc count");
+    }
+    /* Warm run reuses the cached graph/reloc table and stays accepted. */
+    HARNESS_CHECK(litenpu_context_run(ctx, &iv, 1u, &ov, 1u, NULL) == LITENPU_OK,
+                  "op_set_base relocs run2");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && e.fc.c.graph_live == 1u,
+                  "op_set_base relocs warm reuse");
+    print_summary(name, &e.fc);
+    litenpu_context_destroy(ctx);
+    ctx = NULL;
+    HARNESS_CHECK(e.fc.c.graph_destroy == 1u && e.fc.c.graph_live == 0u,
+                  "op_set_base relocs destroy graph");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u, "op_set_base relocs live 0 close");
+    free(in_buf);
+    free(out_buf);
+    return HARNESS_OK;
+}
+
+static int validate_op_set_base_graph_fields(const fake_graph_t *g,
+                                                uint64_t expected_w64,
+                                                uint8_t expect_bpo)
+{
+    uint32_t setbase_count = 0u;
+    uint32_t matched = 0u;
+    uint32_t bpo_count = 0u;
+    uint32_t i;
+    uint32_t j;
+
+    if (g == NULL || g->num_relocs != (uint32_t)expected_w64 ||
+        g->relocs_copy == NULL) {
+        return 0;
+    }
+    for (i = 0u; i < g->num_descs; ++i) {
+        uint32_t words[LP_HWD_FIELD_COUNT];
+        uint32_t w15;
+        uint32_t opcode;
+        uint32_t space;
+        uint32_t found = 0u;
+
+        lp_hwd_desc_unpack((const uint8_t *)(const void *)&g->descs_copy[i * 64u],
+                           words);
+        w15 = lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_ADDR_SPACE_CFG_WORD);
+        opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
+        if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+            continue;
+        }
+        setbase_count++;
+        if (lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_IN_BASE_WORD) != 0u ||
+            lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_WEIGHT_BASE_WORD) != 0u) {
+            return 0;
+        }
+        space = lp_hwd_get_addr_space_cfg_op_space_id(w15);
+        for (j = 0u; j < g->num_relocs; ++j) {
+            const lp_reloc_binding_reloc_t *r = &g->relocs_copy[j];
+            if (r->template_index != i) {
+                continue;
+            }
+            found++;
+            matched++;
+            if (r->width != (uint8_t)LP_RELOC_WIDTH_64 ||
+                r->field_offset !=
+                    (uint32_t)LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET ||
+                r->space_id != (uint8_t)space ||
+                r->flags != 0u || r->reserved != 0u) {
+                return 0;
+            }
+            if (r->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
+                bpo_count++;
+                if (r->offset != 0x1000ULL) {
+                    return 0;
+                }
+            } else if (r->kind != (uint8_t)LP_RELOC_KIND_ABS_BASE ||
+                       r->offset != 0ULL) {
+                return 0;
+            }
+        }
+        if (found != 1u) {
+            return 0;
+        }
+    }
+    if (setbase_count != (uint32_t)expected_w64 ||
+        matched != (uint32_t)expected_w64) {
+        return 0;
+    }
+    if (expect_bpo != 0u) {
+        return bpo_count >= 1u;
+    }
+    return bpo_count == 0u;
+}
+
+static int scenario_static_desc_op_set_base(const char *pure_sb_path,
+                                             uint64_t expected_descs,
+                                             uint64_t expected_w64)
+{
+    fake_ctx_t fc;
+    litenpu_device_t *dev = NULL;
+    litenpu_runner_t *runner = NULL;
+    litenpu_runner_cfg_t rcfg;
+    litenpu_io_info_t in_info, out_info;
+    uint8_t *pkg = NULL;
+    size_t pkg_len = 0u;
+    uint8_t *in_buf = NULL, *out_buf = NULL;
+    static litenpu_hw_tile_desc_t descs[HARNESS_MAX_STATIC_DESC] __attribute__((aligned(64)));
+    uint8_t *desc_bytes = (uint8_t *)descs;
+    size_t expected_bytes;
+    size_t i;
+    uint32_t handle1 = 0u;
+    uint32_t crc1 = 0u;
+    const fake_graph_t *g;
+    bool sentinel_ok = true;
+    int rc;
+
+    if (expected_descs == 0u || expected_descs > HARNESS_MAX_STATIC_DESC ||
+        expected_w64 == 0u) {
+        return HARNESS_FAIL;
+    }
+    expected_bytes = (size_t)expected_descs * (size_t)LP_HWD_BYTES;
+    memset(&fc, 0, sizeof(fc));
+    fc.poll_rc = LITENPU_POLL_DONE;
+    pkg = harness_read_file(pure_sb_path, &pkg_len);
+    HARNESS_CHECK(pkg != NULL, "read pure_sb pkg static exact desc");
+    HARNESS_CHECK(harness_open(&fc, &dev) == LITENPU_OK,
+                  "open fake static exact desc");
+    memset(desc_bytes, 0xA5, sizeof(descs));
+    litenpu_runner_cfg_init_default(&rcfg);
+    rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    rcfg.timeout_ms = 1000u;
+    rcfg.static_desc_buf = descs;
+    rcfg.static_desc_cap = (uint32_t)expected_descs;
+    rc = litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner);
+    HARNESS_CHECK(rc == LITENPU_OK && runner != NULL,
+                  "runner create static exact desc width64");
+    for (i = expected_bytes; i < sizeof(descs); ++i) {
+        if (desc_bytes[i] != 0xA5u) {
+            sentinel_ok = false;
+            break;
+        }
+    }
+    HARNESS_CHECK(sentinel_ok, "exact static_desc caller tail untouched at create");
+    memset(&in_info, 0, sizeof(in_info));
+    memset(&out_info, 0, sizeof(out_info));
+    HARNESS_CHECK(litenpu_runner_get_input_info(runner, 0u, &in_info) == LITENPU_OK &&
+                  litenpu_runner_get_output_info(runner, 0u, &out_info) == LITENPU_OK,
+                  "static exact desc IO info");
+    in_buf = (uint8_t *)calloc(1u, in_info.byte_size ? in_info.byte_size : 1u);
+    out_buf = (uint8_t *)calloc(1u, out_info.byte_size ? out_info.byte_size : 1u);
+    HARNESS_CHECK(in_buf != NULL && out_buf != NULL, "alloc static exact desc io");
+
+    HARNESS_CHECK(litenpu_runner_run(runner, in_buf, in_info.byte_size,
+                                     out_buf, out_info.byte_size, NULL) == LITENPU_OK,
+                  "static exact desc width64 first run");
+    HARNESS_CHECK(fc.c.graph_create == 1u && fc.c.graph_live == 1u &&
+                  fc.c.desc_bytes_copied == (uint64_t)expected_bytes &&
+                  fc.c.desc_validated == expected_descs &&
+                  fc.last_graph_num_descs == (uint32_t)expected_descs &&
+                  fc.last_graph_num_relocs == (uint32_t)expected_w64 &&
+                  fc.c.uapi_reloc_graphs == 1u &&
+                  fc.c.uapi_relocs_total == expected_w64 &&
+                  fc.c.uapi_relocs_w64 == expected_w64 &&
+                  fc.c.uapi_relocs_bpo == 0u,
+                  "static exact desc width64 graph/relocs created once");
+    handle1 = fc.last_submit_handle;
+    crc1 = fc.last_submit_crc;
+    g = (handle1 != 0u) ? fake_find_graph(&fc, handle1) : NULL;
+    HARNESS_CHECK(g != NULL &&
+                  g->num_descs == (uint32_t)expected_descs &&
+                  validate_op_set_base_graph_fields(g, expected_w64, 0u),
+                  "static exact desc fake kernel reloc/descriptor validation");
+
+    HARNESS_CHECK(litenpu_runner_run(runner, in_buf, in_info.byte_size,
+                                     out_buf, out_info.byte_size, NULL) == LITENPU_OK,
+                  "static exact desc width64 warm run");
+    HARNESS_CHECK(fc.c.graph_create == 1u && fc.c.graph_destroy == 0u &&
+                  fc.c.graph_live == 1u &&
+                  fc.c.desc_bytes_copied == (uint64_t)expected_bytes &&
+                  fc.c.desc_validated == expected_descs &&
+                  fc.c.uapi_reloc_graphs == 1u &&
+                  fc.c.uapi_relocs_total == expected_w64 &&
+                  fc.c.uapi_relocs_w64 == expected_w64 &&
+                  fc.last_submit_handle == handle1 &&
+                  fc.last_submit_crc == crc1,
+                  "static exact desc width64 warm handle/crc reused");
+    sentinel_ok = true;
+    for (i = expected_bytes; i < sizeof(descs); ++i) {
+        if (desc_bytes[i] != 0xA5u) {
+            sentinel_ok = false;
+            break;
+        }
+    }
+    HARNESS_CHECK(sentinel_ok, "exact static_desc caller tail untouched after runs");
+
+    litenpu_runner_destroy(runner);
+    runner = NULL;
+    HARNESS_CHECK(fc.c.graph_destroy == 1u && fc.c.graph_live == 0u &&
+                  fc.c.graph_destroy_missing == 0u,
+                  "static exact desc destroy releases graph");
+    litenpu_close(dev);
+    dev = NULL;
+    HARNESS_CHECK(fc.c.graph_live_at_close == 0u,
+                  "static exact desc live 0 at close");
+    print_summary("static_desc_op_set_base", &fc);
+    free(in_buf); free(out_buf); free(pkg);
     return HARNESS_OK;
 }
 
@@ -2315,33 +2724,36 @@ int main(int argc, char **argv)
     const char *two_out_path;
     uint64_t two_out_bytes, two_out_descs;
     const char *pure_sb_path;
-    uint64_t pure_sb_bytes, pure_sb_descs;
+    const char *pure_sb_delta_path;
+    uint64_t pure_sb_bytes, pure_sb_descs, pure_sb_w64;
 
-    if (argc != 14) {
+    if (argc != 16) {
         fprintf(stderr, "Usage: %s <pure.pkg> <hybrid.pkg> <two_out.pkg> "
-                        "<pure_sb.pkg> <pure_bytes> <pure_descs> "
+                        "<pure_sb.pkg> <pure_sb_delta.pkg> <pure_bytes> <pure_descs> "
                         "<hybrid_bytes> <hybrid_descs> <hybrid_segments> "
                         "<two_out_bytes> <two_out_descs> "
-                        "<pure_sb_bytes> <pure_sb_descs>\n", argv[0]);
+                        "<pure_sb_bytes> <pure_sb_descs> <pure_sb_w64>\n", argv[0]);
         return 2;
     }
     pure_path = argv[1];
     hybrid_path = argv[2];
     two_out_path = argv[3];
     pure_sb_path = argv[4];
-    pure_bytes = parse_u64_arg(argv[5]);
-    pure_descs = parse_u64_arg(argv[6]);
-    hybrid_bytes = parse_u64_arg(argv[7]);
-    hybrid_descs = parse_u64_arg(argv[8]);
-    hybrid_segments = parse_u64_arg(argv[9]);
-    two_out_bytes = parse_u64_arg(argv[10]);
-    two_out_descs = parse_u64_arg(argv[11]);
-    pure_sb_bytes = parse_u64_arg(argv[12]);
-    pure_sb_descs = parse_u64_arg(argv[13]);
+    pure_sb_delta_path = argv[5];
+    pure_bytes = parse_u64_arg(argv[6]);
+    pure_descs = parse_u64_arg(argv[7]);
+    hybrid_bytes = parse_u64_arg(argv[8]);
+    hybrid_descs = parse_u64_arg(argv[9]);
+    hybrid_segments = parse_u64_arg(argv[10]);
+    two_out_bytes = parse_u64_arg(argv[11]);
+    two_out_descs = parse_u64_arg(argv[12]);
+    pure_sb_bytes = parse_u64_arg(argv[13]);
+    pure_sb_descs = parse_u64_arg(argv[14]);
+    pure_sb_w64 = parse_u64_arg(argv[15]);
     if (pure_bytes == 0ULL || pure_descs == 0ULL || hybrid_bytes == 0ULL ||
         hybrid_descs == 0ULL || hybrid_segments == 0ULL ||
         two_out_bytes == 0ULL || two_out_descs == 0ULL ||
-        pure_sb_bytes == 0ULL || pure_sb_descs == 0ULL) {
+        pure_sb_bytes == 0ULL || pure_sb_descs == 0ULL || pure_sb_w64 == 0ULL) {
         fprintf(stderr, "FAIL invalid expected metadata args\n");
         return 2;
     }
@@ -2368,6 +2780,13 @@ int main(int argc, char **argv)
     failures += scenario_prepare_failure_and_partial_init(pure_path);
     failures += scenario_reset_and_no_cache(pure_path, pure_bytes, pure_descs);
     failures += scenario_direct_binding_crc(pure_sb_path);
+    failures += scenario_op_set_base_uapi_relocs(
+        "op_set_base_relocs", pure_sb_path, pure_sb_descs, pure_sb_w64, 0u);
+    failures += scenario_op_set_base_uapi_relocs(
+        "op_set_base_relocs_delta", pure_sb_delta_path, pure_sb_descs,
+        pure_sb_w64, 1u);
+    failures += scenario_static_desc_op_set_base(
+        pure_sb_path, pure_sb_descs, pure_sb_w64);
     if (failures != 0) {
         fprintf(stderr, "FAILURES %d\n", failures);
         return HARNESS_FAIL;
@@ -2471,14 +2890,16 @@ class TestKernelGraphCache(unittest.TestCase):
         hybrid = _FIXTURE_DIR / "hybrid.pkg.bin"
         two_out = _FIXTURE_DIR / "two_out.pkg.bin"
         pure_sb = _FIXTURE_DIR / "pure_sb.pkg.bin"
+        pure_sb_delta = _FIXTURE_DIR / "pure_sb_delta.pkg.bin"
         argv = [
             str(self.probe_bin), str(pure), str(hybrid), str(two_out),
-            str(pure_sb),
+            str(pure_sb), str(pure_sb_delta),
             str(self.meta["pure_bytes"]), str(self.meta["pure_descs"]),
             str(self.meta["hybrid_bytes"]), str(self.meta["hybrid_descs"]),
             str(self.meta["hybrid_segments"]),
             str(self.meta["two_out_bytes"]), str(self.meta["two_out_descs"]),
             str(self.meta["pure_sb_bytes"]), str(self.meta["pure_sb_descs"]),
+            str(self.meta["pure_sb_w64_relocs"]),
         ]
         proc = subprocess.run(
             argv, cwd=str(_REPO_ROOT), env=self.env, capture_output=True, text=True,
@@ -2514,6 +2935,7 @@ class TestKernelGraphCache(unittest.TestCase):
             ),
             "two_contexts": (2, 2, 0),
             "static_desc_mutation": (2, 2, 0),
+            "static_desc_op_set_base": (1, 1, 0),
         }
         for name, (exp_create, exp_destroy, exp_live) in expected.items():
             self.assertIn(name, summaries, f"missing summary {name}\n{proc.stdout}")
@@ -2539,6 +2961,14 @@ class TestKernelGraphCache(unittest.TestCase):
         self.assertEqual(summaries["pure_batch"]["batch_items_total"], 6)
         self.assertEqual(summaries["pure_batch"]["batch_max_items"], 3)
         self.assertEqual(summaries["pure_batch"]["wait_fence"], 2)
+        self.assertEqual(
+            summaries["static_desc_op_set_base"]["desc_bytes_copied"],
+            self.meta["pure_sb_bytes"],
+        )
+        self.assertEqual(
+            summaries["static_desc_op_set_base"]["desc_validated"],
+            self.meta["pure_sb_descs"],
+        )
 
 
 if __name__ == "__main__":

@@ -87,6 +87,7 @@ def _compile_probe(binary_name: str) -> Path | None:
         f"-I{_REPO_ROOT / 'driver' / 'include' / 'internal'}",
         str(_PROBE_SRC),
         str(_VALIDATOR_SRC),
+        str(_REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
         "-o",
         str(out),
     ]

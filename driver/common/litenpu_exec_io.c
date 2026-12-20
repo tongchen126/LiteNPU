@@ -2719,7 +2719,7 @@ static bool sess_is_zero_copy_eligible(
     }
     dev = litenpu_exec_core_dev(core);
     if (dev == NULL ||
-        litenpu_get_kernel_backend_ops(dev->ops) != NULL ||
+        litenpu_sched_is_kernel_backend(dev) ||
         (*litenpu_exec_core_get_caps(core)).mem_is_device_local != 0u) {
         if (lv_out != NULL) {
             litenpu_drv_memzero(lv_out, sizeof(*lv_out));

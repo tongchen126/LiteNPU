@@ -25,6 +25,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from litenpu.common import get_build_dir, get_tool_env  # noqa: E402
+from tools import check_layers as cl  # noqa: E402
 
 
 def _make_var(text: str, name: str) -> str:
@@ -159,7 +160,8 @@ class TestPhase1Guardrails(unittest.TestCase):
             (
                 "LITENPU_DRIVER_KERNEL_SHARED_SRCS",
                 "common",
-                "litenpu_bo.c,litenpu_scheduler.c,litenpu_scheduler_wait.c",
+                "litenpu_bo.c,litenpu_reloc_binding.c,litenpu_scheduler.c,"
+                "litenpu_scheduler_wait.c",
             ),
             (
                 "LITENPU_DRIVER_KERNEL_SHARED_HDRS",
@@ -178,6 +180,27 @@ class TestPhase1Guardrails(unittest.TestCase):
                     (_REPO_ROOT / "driver" / subdir / name).is_file(),
                     f"{var} references missing file driver/{subdir}/{name}",
                 )
+
+        internal_rhs = _make_var(
+            manifest, "LITENPU_DRIVER_KERNEL_SHARED_INTERNAL_HDRS"
+        )
+        self.assertTrue(
+            internal_rhs,
+            "LITENPU_DRIVER_KERNEL_SHARED_INTERNAL_HDRS missing from driver/sources.mk",
+        )
+        self.assertNotIn("wildcard", internal_rhs)
+        internal_names = re.findall(
+            r"include/internal/([A-Za-z0-9_]+\.h)\b", internal_rhs
+        )
+        self.assertEqual(
+            sorted(internal_names),
+            sorted(cl.KERNEL_SHARED_ALLOWED_INTERNAL_HEADERS),
+        )
+        for name in internal_names:
+            self.assertTrue(
+                (_REPO_ROOT / "driver" / "include" / "internal" / name).is_file(),
+                f"kernel shared internal header missing: driver/include/internal/{name}",
+            )
 
         prod_rhs = _make_var(manifest, "LITENPU_DRIVER_BACKEND_PROD_SRCS")
         self.assertNotIn("mock", prod_rhs)
@@ -198,6 +221,7 @@ class TestPhase1Guardrails(unittest.TestCase):
             "driver/kernel/Makefile": (
                 "LITENPU_DRIVER_KERNEL_SHARED_SRCS",
                 "LITENPU_DRIVER_KERNEL_SHARED_HDRS",
+                "LITENPU_DRIVER_KERNEL_SHARED_INTERNAL_HDRS",
             ),
         }
         for rel, required_vars in makefile_vars.items():

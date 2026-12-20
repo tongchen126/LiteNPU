@@ -4552,6 +4552,7 @@ static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 
 static void check_submit_flags(const char *uri, uint8_t device_local, bool expect_no_sync)
 {
+    (void)expect_no_sync;
     const litenpu_backend_ops_t *ops = litenpu_backend_npu_dev_ops();
     const litenpu_kernel_backend_ops_t *kops = litenpu_npu_dev_match_kernel_ops(ops);
     void *bctx = NULL;
@@ -4590,16 +4591,9 @@ static void check_submit_flags(const char *uri, uint8_t device_local, bool expec
     assert(kops->submit_graph_ext(bctx, ghandle, &bt, NULL, &fence) == LITENPU_OK);
     assert(g_cap_nbinds == 4u);
     for (i = 0u; i < g_cap_nbinds; ++i) {
-        bool has_no_sync = (g_cap_binds[i].flags & NPU_BIND_NO_SYNC) != 0u;
-        assert(has_no_sync == expect_no_sync);
-        if (g_cap_binds[i].space_id == NPU_SPACE_OUTPUT) {
-            assert((g_cap_binds[i].flags & NPU_BIND_WRITE) != 0u);
-        } else if (g_cap_binds[i].space_id == NPU_SPACE_ARENA) {
-            assert((g_cap_binds[i].flags & (NPU_BIND_READ | NPU_BIND_WRITE)) ==
-                   (NPU_BIND_READ | NPU_BIND_WRITE));
-        } else {
-            assert((g_cap_binds[i].flags & NPU_BIND_READ) != 0u);
-        }
+        /* P7.S1: backend forwards BO identity/offset only; kernel derives
+         * READ/WRITE/NO_SYNC from validated descriptor access. */
+        assert(g_cap_binds[i].flags == 0u);
     }
 
     gh_arr[0] = ghandle;
@@ -4608,7 +4602,7 @@ static void check_submit_flags(const char *uri, uint8_t device_local, bool expec
     assert(kops->submit_batch_ext(bctx, gh_arr, bt_arr, 1u, 0u, &fence) == LITENPU_OK);
     assert(g_cap_batch_nbinds == 4u);
     for (i = 0u; i < g_cap_batch_nbinds; ++i) {
-        assert(((g_cap_batch_binds[i].flags & NPU_BIND_NO_SYNC) != 0u) == expect_no_sync);
+        assert(g_cap_batch_binds[i].flags == 0u);
     }
 
     kops->graph_destroy(bctx, ghandle);
@@ -4665,6 +4659,7 @@ static void check_onchip_and_token_bindings(const char *uri)
     onchip_bo.generation = 3u;
     onchip_bo.space_id   = (uint8_t)LP_HWD_SPACE_ONCHIP;
     onchip_bo.partition  = (uint8_t)LITENPU_BO_ONCHIP;
+    onchip_bo.onchip_state = (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE;
 
     litenpu_binding_init(&bt);
     assert(litenpu_binding_set_addr(&bt, NPU_SPACE_WEIGHTS, tok_w) == LITENPU_OK);
@@ -4727,6 +4722,8 @@ static void check_graph_create_v2_translation(const char *uri)
     litenpu_hw_tile_desc_t descs[3];
     litenpu_cmd_graph_t cg;
     litenpu_graph_reloc_t crel;
+    lp_reloc_binding_reloc_t urels[4];
+    lp_reloc_binding_reloc_t bad_rel;
     uint32_t words[16];
     uint32_t ghandle = 0u;
     const uint64_t token = (0x1234ULL << 36) | 0x40ULL;
@@ -4748,78 +4745,116 @@ static void check_graph_create_v2_translation(const char *uri)
     assert(memcmp(g_last_graph_v2_descs, &descs[0], 64u) == 0);
     kops->graph_destroy(bctx, ghandle);
 
-    /* 2. Compiler-emitted OP_SET_BASE token payload is sanitized + translated. */
+    /* 2. Canonical width64 OP_SET_BASE template + raw UAPI-layout reloc is
+     * validated and forwarded verbatim (no runtime->v2 dialect translation). */
     memset(descs, 0, sizeof(descs));
-    lp_hwd_desc_make_set_base(words, (uint8_t)NPU_SPACE_ARENA, token, 0u);
+    lp_hwd_desc_make_set_base(words, (uint8_t)NPU_SPACE_ARENA, 0ULL, 0u);
     memcpy(&descs[0], words, sizeof(words));
     lp_hwd_desc_make_nop_fence(words, 0u);
     memcpy(&descs[1], words, sizeof(words));
+    memset(urels, 0, sizeof(urels));
+    urels[0].template_index = 0u;
+    urels[0].field_offset = LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET;
+    urels[0].offset = 0x1000ULL;
+    urels[0].width = (uint8_t)LP_RELOC_WIDTH_64;
+    urels[0].kind = (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET;
+    urels[0].space_id = (uint8_t)NPU_SPACE_ARENA;
     memset(&cg, 0, sizeof(cg));
     cg.descs = descs;
     cg.num_descs = 2u;
+    cg.uapi_relocs = urels;
+    cg.num_uapi_relocs = 1u;
     assert(kops->graph_create(bctx, &cg, &ghandle) == LITENPU_OK && ghandle != 0u);
     assert(g_last_graph_v2.num_descs == 2u && g_last_graph_v2.num_relocs == 1u);
     assert(g_last_graph_v2.relocs_ptr != 0ULL);
-    lp_hwd_desc_unpack(g_last_graph_v2_descs, words);
-    assert(lp_hwd_get_addr_space_cfg_opcode(
-               lp_hwd_get_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD)) ==
-           LP_HWD_DESC_OPCODE_OP_SET_BASE);
-    assert(lp_hwd_get_field_word(words, LP_HWD_FIELD_IN_BASE_WORD) == 0u);
-    assert(lp_hwd_get_field_word(words, LP_HWD_FIELD_WEIGHT_BASE_WORD) == 0u);
+    assert(memcmp(g_last_graph_v2_descs, descs, 2u * 64u) == 0);
     assert(g_last_graph_v2_relocs[0].template_index == 0u);
-    assert(g_last_graph_v2_relocs[0].field_offset == LP_HWD_FIELD_IN_BASE_OFFSET);
-    assert(g_last_graph_v2_relocs[0].offset == 0ULL);
-    assert(g_last_graph_v2_relocs[0].width == NPU_GRAPH_RELOC_WIDTH_64);
-    assert(g_last_graph_v2_relocs[0].kind == NPU_GRAPH_RELOC_KIND_ABS_BASE);
+    assert(g_last_graph_v2_relocs[0].field_offset == LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET);
+    assert(g_last_graph_v2_relocs[0].offset == 0x1000ULL);
+    assert(g_last_graph_v2_relocs[0].width == (uint8_t)LP_RELOC_WIDTH_64);
+    assert(g_last_graph_v2_relocs[0].kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET);
     assert(g_last_graph_v2_relocs[0].space_id == NPU_SPACE_ARENA);
     assert(g_last_graph_v2_relocs[0].flags == 0u);
     assert(g_last_graph_v2_relocs[0].reserved == 0u);
     kops->graph_destroy(bctx, ghandle);
 
-    /* 3. cg->relocs translates base_delta/irq/space into width-64 v2 relocs. */
+    /* 3. Canonical width32 TILE field reloc forwarded verbatim. */
+    memset(descs, 0, sizeof(descs));
+    lp_hwd_words_zero(words);
+    words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD] = lp_hwd_pack_addr_space_cfg(
+        (uint8_t)NPU_SPACE_INPUT, (uint8_t)NPU_SPACE_WEIGHTS,
+        (uint8_t)NPU_SPACE_AUX_KV, (uint8_t)NPU_SPACE_OUTPUT,
+        (uint8_t)LP_HWD_SPACE_LUT, (uint8_t)LP_HWD_SPACE_LUT,
+        0u, 0u, (uint8_t)LP_HWD_DESC_OPCODE_TILE);
+    memcpy(&descs[0], words, sizeof(words));
+    memset(urels, 0, sizeof(urels));
+    urels[0].template_index = 0u;
+    urels[0].field_offset = LP_HWD_FIELD_OUT_BASE_OFFSET;
+    urels[0].offset = 0x40ULL;
+    urels[0].width = (uint8_t)LP_RELOC_WIDTH_32;
+    urels[0].kind = (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET;
+    urels[0].space_id = (uint8_t)NPU_SPACE_OUTPUT;
+    memset(&cg, 0, sizeof(cg));
+    cg.descs = descs;
+    cg.num_descs = 1u;
+    cg.uapi_relocs = urels;
+    cg.num_uapi_relocs = 1u;
+    assert(kops->graph_create(bctx, &cg, &ghandle) == LITENPU_OK && ghandle != 0u);
+    assert(g_last_graph_v2.num_descs == 1u && g_last_graph_v2.num_relocs == 1u);
+    assert(g_last_graph_v2_relocs[0].template_index == 0u);
+    assert(g_last_graph_v2_relocs[0].field_offset == LP_HWD_FIELD_OUT_BASE_OFFSET);
+    assert(g_last_graph_v2_relocs[0].offset == 0x40ULL);
+    assert(g_last_graph_v2_relocs[0].width == (uint8_t)LP_RELOC_WIDTH_32);
+    assert(g_last_graph_v2_relocs[0].kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET);
+    assert(g_last_graph_v2_relocs[0].space_id == NPU_SPACE_OUTPUT);
+    kops->graph_destroy(bctx, ghandle);
+
+    /* 4. Legacy runtime scheduler reloc dialect is rejected locally (never translated). */
     memset(descs, 0, sizeof(descs));
     lp_hwd_desc_make_set_base(words, (uint8_t)NPU_SPACE_WEIGHTS, 0xDEADBEEF00000000ULL, 0u);
     memcpy(&descs[1], words, sizeof(words));
     memset(&crel, 0, sizeof(crel));
     crel.desc_index = 1u;
     crel.space_id = (uint8_t)NPU_SPACE_OUTPUT;
-    crel.irq_fence = 1u;
     crel.base_delta = 0x1000ULL;
     memset(&cg, 0, sizeof(cg));
     cg.descs = descs;
     cg.num_descs = 2u;
     cg.relocs = &crel;
     cg.num_relocs = 1u;
-    assert(kops->graph_create(bctx, &cg, &ghandle) == LITENPU_OK && ghandle != 0u);
-    assert(g_last_graph_v2.num_relocs == 1u);
-    lp_hwd_desc_unpack(&g_last_graph_v2_descs[64], words);
-    assert(lp_hwd_get_addr_space_cfg_opcode(
-               lp_hwd_get_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD)) ==
-           LP_HWD_DESC_OPCODE_OP_SET_BASE);
-    assert(lp_hwd_get_addr_space_cfg_op_space_id(
-               lp_hwd_get_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD)) ==
-           NPU_SPACE_OUTPUT);
-    assert(lp_hwd_get_addr_space_cfg_irq_fence(
-               lp_hwd_get_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD)) == 1u);
-    assert(lp_hwd_get_field_word(words, LP_HWD_FIELD_IN_BASE_WORD) == 0u);
-    assert(lp_hwd_get_field_word(words, LP_HWD_FIELD_WEIGHT_BASE_WORD) == 0u);
-    assert(g_last_graph_v2_relocs[0].template_index == 1u);
-    assert(g_last_graph_v2_relocs[0].width == NPU_GRAPH_RELOC_WIDTH_64);
-    assert(g_last_graph_v2_relocs[0].kind == NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET);
-    assert(g_last_graph_v2_relocs[0].offset == 0x1000ULL);
-    assert(g_last_graph_v2_relocs[0].space_id == NPU_SPACE_OUTPUT);
-    kops->graph_destroy(bctx, ghandle);
+    assert(kops->graph_create(bctx, &cg, &ghandle) == LITENPU_ERR_INVALID_ARG);
 
-    /* 4. Invalid cg reloc/descs inputs rejected locally. */
+    /* 5. Invalid descriptors/relocs rejected locally by shared helper validation. */
     memset(&cg, 0, sizeof(cg));
     assert(kops->graph_create(bctx, &cg, &ghandle) == LITENPU_ERR_INVALID_ARG);
     cg.descs = descs;
     cg.num_descs = 1u;
-    cg.num_relocs = 1u;
-    cg.relocs = NULL;
+    cg.num_uapi_relocs = 1u;
+    cg.uapi_relocs = NULL;
     assert(kops->graph_create(bctx, &cg, &ghandle) == LITENPU_ERR_INVALID_ARG);
-    crel.desc_index = 9u;
-    cg.relocs = &crel;
+    /* Non-zero OP_SET_BASE payload rejected by CHECK_SET_BASE_ZERO_PAYLOAD. */
+    lp_hwd_desc_make_set_base(words, (uint8_t)NPU_SPACE_ARENA, token, 0u);
+    memcpy(&descs[0], words, sizeof(words));
+    memset(urels, 0, sizeof(urels));
+    urels[0].template_index = 0u;
+    urels[0].field_offset = LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET;
+    urels[0].offset = 0u;
+    urels[0].width = (uint8_t)LP_RELOC_WIDTH_64;
+    urels[0].kind = (uint8_t)LP_RELOC_KIND_ABS_BASE;
+    urels[0].space_id = (uint8_t)NPU_SPACE_ARENA;
+    memset(&cg, 0, sizeof(cg));
+    cg.descs = descs;
+    cg.num_descs = 1u;
+    cg.uapi_relocs = urels;
+    cg.num_uapi_relocs = 1u;
+    assert(kops->graph_create(bctx, &cg, &ghandle) == LITENPU_ERR_INVALID_ARG);
+    /* Non-zero reloc flags rejected locally. */
+    lp_hwd_desc_make_set_base(words, (uint8_t)NPU_SPACE_ARENA, 0ULL, 0u);
+    memcpy(&descs[0], words, sizeof(words));
+    bad_rel = urels[0];
+    bad_rel.flags = 1u;
+    cg.uapi_relocs = &bad_rel;
+    cg.num_uapi_relocs = 1u;
     assert(kops->graph_create(bctx, &cg, &ghandle) == LITENPU_ERR_INVALID_ARG);
 
     ops->close(bctx);
@@ -4903,6 +4938,7 @@ int main(void)
                 f"-I{drv_dir / 'backends'}",
                 f"-I{drv_dir / 'kernel' / 'include'}",
                 str(harness_c),
+                str(drv_dir / "common" / "litenpu_reloc_binding.c"),
                 "-pthread",
                 "-o",
                 str(bin_path),
@@ -5795,7 +5831,8 @@ int main(void)
                 f"-I{drv_dir / 'include'}", f"-I{drv_dir / 'include' / 'internal'}",
                 f"-I{drv_dir / 'common'}", f"-I{drv_dir / 'backends'}",
                 f"-I{drv_dir / 'kernel' / 'include'}",
-                str(npu_mc_c), "-pthread", "-o", str(npu_mc_bin),
+                str(npu_mc_c), str(drv_dir / "common" / "litenpu_reloc_binding.c"),
+                "-pthread", "-o", str(npu_mc_bin),
             ],
             capture_output=True, text=True, check=False,
         )

@@ -27,6 +27,7 @@
 #include "uapi/litenpu.h"
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
+#include "litenpu_reloc_binding.h"
 #include "litenpu_scheduler.h"
 
 #ifdef CONFIG_DEBUG_FS
@@ -206,6 +207,8 @@ struct npu_graph {
 	u32                     num_relocs;
 	u32                     required_features;
 	u32                     used_space_mask;
+	u8                      space_access_flags[LITENPU_NUM_BINDABLE_SPACES];
+	u8                      space_access_valid;
 	u64                     min_space_bytes[LITENPU_NUM_BINDABLE_SPACES];
 	u64                     max_reloc_delta[LITENPU_NUM_BINDABLE_SPACES];
 	litenpu_hw_tile_desc_t *descs;

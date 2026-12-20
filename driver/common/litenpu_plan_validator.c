@@ -19,6 +19,7 @@
 #include "litenpu_package.h"
 #include "litenpu_plan.h"
 #include "litenpu_reloc.h"
+#include "litenpu_reloc_binding.h"
 #include "litenpu_hw_desc_contract_gen.h"
 #include "litenpu_hw_regs.h"
 #include "litenpu_plan_loader_internal.h"
@@ -652,37 +653,26 @@ int lp_plan_build_dispatch_order(
 
 /* Relocation Validation and Application -------------------------------------------------------- */
 
-static int lp_pv_reloc32_field_allowed(uint32_t intra)
-{
-    return (intra == LP_HWD_FIELD_IN_BASE_OFFSET ||
-            intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET ||
-            intra == LP_HWD_FIELD_EPI_BASE_OFFSET ||
-            intra == LP_HWD_FIELD_OUT_BASE_OFFSET ||
-            intra == LP_HWD_FIELD_IN2_BASE_OFFSET ||
-            intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET) ? 1 : 0;
-}
-
 static int lp_pv_reloc_validate_template_target(
     const lp_reloc_t *r,
     const uint8_t    *templates,
     uint32_t          templates_bytes)
 {
+    uint32_t words[LP_HWD_FIELD_COUNT];
+    lp_reloc_binding_reloc_t hrel;
+    lp_reloc_binding_target_t target;
     uint32_t nbytes;
     uint64_t start;
     uint64_t end;
     uint64_t desc_start;
     uint32_t intra;
-    uint32_t w15;
-    uint32_t opcode;
 
     if (r == NULL || templates == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (r->width != (uint8_t)LP_RELOC_WIDTH_32 &&
-        r->width != (uint8_t)LP_RELOC_WIDTH_64) {
+    if (lp_reloc_binding_width_bytes(r->width, &nbytes) != LP_RELOC_BINDING_OK) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
-    nbytes = (uint32_t)r->width / 8u;
     start  = (uint64_t)r->template_byte_offset;
     end    = start + (uint64_t)nbytes;
     if (end > (uint64_t)templates_bytes) {
@@ -697,28 +687,18 @@ static int lp_pv_reloc_validate_template_target(
         return LITENPU_ERR_BAD_PACKAGE;
     }
     intra = (uint32_t)(start - desc_start);
-    w15 = lp_hwd_load_le32(templates + (size_t)desc_start +
-                           LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
-    opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
-    if (r->width == (uint8_t)LP_RELOC_WIDTH_32) {
-        if ((intra % 4u) != 0u || lp_pv_reloc32_field_allowed(intra) == 0) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_TILE) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-    } else {
-        uint32_t space_id;
-        if (intra != (uint32_t)LP_HWD_FIELD_IN_BASE_OFFSET) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        space_id = lp_hwd_get_addr_space_cfg_op_space_id(w15);
-        if (space_id > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
+    lp_hwd_desc_unpack(templates + (size_t)desc_start, words);
+    hrel.template_index = 0u;
+    hrel.field_offset   = intra;
+    hrel.offset         = 0ULL;
+    hrel.width          = r->width;
+    hrel.kind           = r->kind;
+    hrel.space_id       = (uint8_t)LP_RELOC_BINDING_SPACE_ANY;
+    hrel.flags          = 0u;
+    hrel.reserved       = 0u;
+    if (lp_reloc_binding_resolve_target(words, &hrel, 0u, &target) !=
+        LP_RELOC_BINDING_OK) {
+        return LITENPU_ERR_BAD_PACKAGE;
     }
     return LITENPU_OK;
 }
@@ -766,21 +746,18 @@ static int lp_pv_reloc_validate_core(
                 return LITENPU_ERR_BAD_PACKAGE;
             }
         }
-        if (r->width != (uint8_t)LP_RELOC_WIDTH_32 &&
-            r->width != (uint8_t)LP_RELOC_WIDTH_64) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        if (r->kind != (uint8_t)LP_RELOC_KIND_ABS_BASE &&
-            r->kind != (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        if (r->flags != 0u) {
+        if (lp_reloc_binding_validate_fields(r->width, r->kind,
+                                             (uint32_t)r->flags, 0u) !=
+            LP_RELOC_BINDING_OK) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
         if ((uint32_t)r->bo_slot >= buffer_slot_count) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        nbytes = (uint32_t)r->width / 8u;
+        if (lp_reloc_binding_width_bytes(r->width, &nbytes) !=
+            LP_RELOC_BINDING_OK) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
         start  = (uint64_t)r->template_byte_offset;
         end    = start + (uint64_t)nbytes;
         if (end > (uint64_t)templates_bytes) {
@@ -810,12 +787,21 @@ static int lp_pv_reloc_validate_core(
         }
     }
     for (i = 0u; i < reloc_count; ++i) {
+        uint32_t bytes_i = 0u;
+        uint32_t bytes_j = 0u;
         uint64_t start_i = (uint64_t)relocs[i].template_byte_offset;
-        uint64_t end_i   = start_i + (uint64_t)((uint32_t)relocs[i].width / 8u);
+        if (lp_reloc_binding_width_bytes(relocs[i].width, &bytes_i) !=
+            LP_RELOC_BINDING_OK) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
         for (j = i + 1u; j < reloc_count; ++j) {
             uint64_t start_j = (uint64_t)relocs[j].template_byte_offset;
-            uint64_t end_j   = start_j + (uint64_t)((uint32_t)relocs[j].width / 8u);
-            if (start_i < end_j && start_j < end_i) {
+            if (lp_reloc_binding_width_bytes(relocs[j].width, &bytes_j) !=
+                LP_RELOC_BINDING_OK) {
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
+            if (lp_reloc_binding_ranges_overlap(start_i, bytes_i,
+                                                start_j, bytes_j) != 0) {
                 return LITENPU_ERR_BAD_PACKAGE;
             }
         }
@@ -866,34 +852,22 @@ int lp_reloc_apply(
     }
     for (i = 0u; i < reloc_count; ++i) {
         const lp_reloc_t *r = &relocs[i];
-        uint64_t          value;
+        uint64_t          value = 0ULL;
         uint32_t          slot = (uint32_t)r->bo_slot;
-        uint32_t          nbytes = (uint32_t)r->width / 8u;
         if (slot >= bo_base_count || bo_bases == NULL) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        if (r->kind == (uint8_t)LP_RELOC_KIND_ABS_BASE) {
-            value = bo_bases[slot];
-        } else if (r->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
-            if (bo_bases[slot] > (UINT64_MAX - (uint64_t)r->bo_byte_offset)) {
-                return LITENPU_ERR_BAD_PACKAGE;
-            }
-            value = bo_bases[slot] + (uint64_t)r->bo_byte_offset;
-        } else {
+        if (lp_reloc_binding_resolve_value(
+                r->width, r->kind, bo_bases[slot],
+                (uint64_t)r->bo_byte_offset, 0, &value) !=
+            LP_RELOC_BINDING_OK) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        if (r->width == (uint8_t)LP_RELOC_WIDTH_32) {
-            if (value > 0xFFFFFFFFULL) {
-                return LITENPU_ERR_BAD_PACKAGE;
-            }
-            lp_hwd_store_le32(template_copy + r->template_byte_offset,
-                              (uint32_t)value);
-        } else if (r->width == (uint8_t)LP_RELOC_WIDTH_64) {
-            lp_ldi_wr64(template_copy + r->template_byte_offset, value);
-        } else {
+        if (lp_reloc_binding_store_template_value(
+                template_copy, template_size, r->template_byte_offset,
+                r->width, value) != LP_RELOC_BINDING_OK) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        (void)nbytes;
     }
     return LITENPU_OK;
 }
@@ -1333,29 +1307,6 @@ static int lp_pv_validate_name_ref(uint32_t value, uint32_t name_count)
     return LITENPU_OK;
 }
 
-static int lp_pv_reloc_zone_for_intra(uint32_t intra)
-{
-    if (intra == (uint32_t)LP_HWD_FIELD_IN_BASE_OFFSET) {
-        return 0;
-    }
-    if (intra == (uint32_t)LP_HWD_FIELD_WEIGHT_BASE_OFFSET) {
-        return 1;
-    }
-    if (intra == (uint32_t)LP_HWD_FIELD_EPI_BASE_OFFSET) {
-        return 2;
-    }
-    if (intra == (uint32_t)LP_HWD_FIELD_OUT_BASE_OFFSET) {
-        return 3;
-    }
-    if (intra == (uint32_t)LP_HWD_FIELD_IN2_BASE_OFFSET) {
-        return 4;
-    }
-    if (intra == (uint32_t)LP_HWD_FIELD_IN2_STRIDE_OFFSET) {
-        return 5;
-    }
-    return -1;
-}
-
 static int lp_pv_reloc_covers_zone(
     const uint8_t *reloc_raw,
     uint32_t       zone,
@@ -1368,8 +1319,10 @@ static int lp_pv_reloc_covers_zone(
     uint32_t intra = (uint32_t)(start % (uint64_t)LP_HWD_BYTES);
 
     if (width == (uint8_t)LP_RELOC_WIDTH_32) {
-        int z = lp_pv_reloc_zone_for_intra(intra);
-        if (z < 0 || (uint32_t)z != zone) {
+        uint8_t index = 0u;
+        if (lp_reloc_binding_reloc32_field_index(intra, &index) !=
+                LP_RELOC_BINDING_OK ||
+            (uint32_t)index != zone) {
             return 0;
         }
     } else if (width == (uint8_t)LP_RELOC_WIDTH_64) {
@@ -1466,16 +1419,14 @@ static int lp_pv_validate_relocs_raw(
             }
             width = p[LP_RELOC_OFFSET_WIDTH];
             kind  = p[LP_RELOC_OFFSET_KIND];
-            if (width != (uint8_t)LP_RELOC_WIDTH_32 &&
-                width != (uint8_t)LP_RELOC_WIDTH_64) {
+            if (!lp_reloc_binding_width_valid(width)) {
                 return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
                                    LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
                                    LP_LOAD_INDEX_NONE,
                                    pos + LP_RELOC_OFFSET_WIDTH,
                                    (uint64_t)LP_RELOC_WIDTH_32, width);
             }
-            if (kind != (uint8_t)LP_RELOC_KIND_ABS_BASE &&
-                kind != (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
+            if (!lp_reloc_binding_kind_valid(kind)) {
                 return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
                                    LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
                                    LP_LOAD_INDEX_NONE,
@@ -1483,7 +1434,7 @@ static int lp_pv_validate_relocs_raw(
                                    (uint64_t)LP_RELOC_KIND_ABS_BASE, kind);
             }
             flags = lp_ldi_rd16(p + LP_RELOC_OFFSET_FLAGS);
-            if (flags != 0u) {
+            if (!lp_reloc_binding_flags_valid((uint32_t)flags)) {
                 return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
                                    LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
                                    LP_LOAD_INDEX_NONE,
@@ -1498,7 +1449,14 @@ static int lp_pv_validate_relocs_raw(
                                    pos + LP_RELOC_OFFSET_BO_SLOT,
                                    (uint64_t)buffer_count, slot);
             }
-            nbytes = (uint32_t)width / 8u;
+            if (lp_reloc_binding_width_bytes(width, &nbytes) !=
+                LP_RELOC_BINDING_OK) {
+                return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
+                                   LP_SECTION_ID_RELOCS, LP_LOAD_INDEX_NONE,
+                                   LP_LOAD_INDEX_NONE,
+                                   pos + LP_RELOC_OFFSET_WIDTH,
+                                   (uint64_t)LP_RELOC_WIDTH_32, width);
+            }
             end = (uint64_t)start + (uint64_t)nbytes;
             if (end > (uint64_t)templates_size) {
                 return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
@@ -1558,20 +1516,15 @@ static int lp_pv_validate_relocs_raw(
                                    LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
             opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
             if (width == (uint8_t)LP_RELOC_WIDTH_32) {
-                int allowed = (intra == LP_HWD_FIELD_IN_BASE_OFFSET ||
-                               intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET ||
-                               intra == LP_HWD_FIELD_EPI_BASE_OFFSET ||
-                               intra == LP_HWD_FIELD_OUT_BASE_OFFSET ||
-                               intra == LP_HWD_FIELD_IN2_BASE_OFFSET ||
-                               intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET);
-                if ((intra % 4u) != 0u || allowed == 0) {
+                if (!lp_reloc_binding_field_offset_aligned(width, intra) ||
+                    !lp_reloc_binding_reloc32_field_allowed(intra)) {
                     return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
                                        LP_SECTION_ID_RELOCS, owner_step,
                                        tile_index,
                                        pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
                                        0u, intra);
                 }
-                if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_TILE) {
+                if (!lp_reloc_binding_opcode_valid(width, opcode)) {
                     return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
                                        LP_SECTION_ID_RELOCS, owner_step,
                                        tile_index,
@@ -1581,7 +1534,7 @@ static int lp_pv_validate_relocs_raw(
                 }
             } else {
                 uint32_t space_id;
-                if (intra != (uint32_t)LP_HWD_FIELD_IN_BASE_OFFSET) {
+                if (intra != (uint32_t)LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET) {
                     return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
                                        LP_SECTION_ID_RELOCS, owner_step,
                                        tile_index,
@@ -1589,7 +1542,7 @@ static int lp_pv_validate_relocs_raw(
                                        (uint64_t)LP_HWD_FIELD_IN_BASE_OFFSET,
                                        intra);
                 }
-                if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+                if (!lp_reloc_binding_opcode_valid(width, opcode)) {
                     return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
                                        LP_SECTION_ID_RELOCS, owner_step,
                                        tile_index,
@@ -1598,7 +1551,7 @@ static int lp_pv_validate_relocs_raw(
                                        opcode);
                 }
                 space_id = lp_hwd_get_addr_space_cfg_op_space_id(w15);
-                if (space_id > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
+                if (!lp_reloc_binding_space_set_base_valid(space_id)) {
                     return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
                                        LP_SECTION_ID_RELOCS, owner_step,
                                        tile_index,
@@ -4090,7 +4043,7 @@ static int lp_pv_validate_v6_package_ctx_diag(
         }
         if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
             uint32_t space_id = lp_hwd_get_addr_space_cfg_op_space_id(w15);
-            if (space_id > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
+            if (!lp_reloc_binding_space_set_base_valid(space_id)) {
                 return lp_ldi_fail(diag, LITENPU_ERR_BAD_PACKAGE,
                                    LP_SECTION_ID_TEMPLATES,
                                    LP_LOAD_INDEX_NONE, i,

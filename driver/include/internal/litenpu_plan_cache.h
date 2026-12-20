@@ -79,6 +79,7 @@ typedef struct {
  * fall back to wire decoding without failing model load.
  */
 #define LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC 0x1u
+#define LITENPU_PLAN_CACHE_FLAG_OP_SET_BASE   0x2u
 
 typedef struct litenpu_plan_cache {
     litenpu_exec_plan_info_t plan_info;

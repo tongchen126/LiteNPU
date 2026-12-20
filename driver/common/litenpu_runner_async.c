@@ -1937,6 +1937,8 @@ static int runner_prepare_async_single(
     if (rc == LITENPU_OK) {
         litenpu_kernel_graph_key_t key;
         uint32_t                   handle_in = 0u;
+        lp_reloc_binding_reloc_t  *uapi_reloc_buf = NULL;
+        uint32_t                   uapi_reloc_cap = 0u;
 
         if (kg_cap > 0u) {
             rc = runner_kernel_key_build(runner, loaded, templates,
@@ -1953,12 +1955,20 @@ static int runner_prepare_async_single(
             handle_in = runner_kg_prepare_active(runner, NULL, NULL);
         }
         if (rc == LITENPU_OK) {
+            if (runner->has_width64_reloc != 0u) {
+                uapi_reloc_buf = runner_kernel_reloc_scratch(runner,
+                                                             &uapi_reloc_cap);
+            }
             rc = litenpu_exec_build_hw_graph_cached(runner->rt_model,
                                                     templates,
                                                     templates_len,
                                                     &effective_bindings,
-                                                    handle_in,
+                                                    uapi_reloc_buf,
+                                                    uapi_reloc_cap,
                                                     &runner->active_graph);
+            if (rc == LITENPU_OK) {
+                runner->active_graph.kernel_graph_handle = handle_in;
+            }
         }
     }
     if (rc != LITENPU_OK) {
@@ -2225,6 +2235,8 @@ int ltr_runner_prepare_batch_item_ex(
     }
     {
         uint32_t handle_in = 0u;
+        lp_reloc_binding_reloc_t *uapi_reloc_buf = NULL;
+        uint32_t uapi_reloc_cap = 0u;
 
         if (kg_cap > 0u) {
             rc = runner_kg_prepare_prepared(runner, templates, templates_len,
@@ -2238,14 +2250,18 @@ int ltr_runner_prepare_batch_item_ex(
         } else {
             handle_in = runner_kg_prepare_active(runner, NULL, NULL);
         }
+        if (runner->has_width64_reloc != 0u) {
+            uapi_reloc_buf = runner_kernel_reloc_scratch(runner, &uapi_reloc_cap);
+        }
         rc = litenpu_exec_build_hw_graph_cached(runner->rt_model,
                                                 templates, templates_len,
                                                 &it->bindings,
-                                                handle_in,
+                                                uapi_reloc_buf, uapi_reloc_cap,
                                                 &it->graph);
         if (rc != LITENPU_OK) {
             goto fail;
         }
+        it->graph.kernel_graph_handle = handle_in;
         if (kg_cap > 0u &&
             runner_has_kernel_ops(runner->dev)) {
             rc = runner_kg_ensure_prepared_graph(runner, &it->graph,
@@ -2938,6 +2954,8 @@ static int runner_prepare_async_multi(
     }
     {
         uint32_t handle_in = 0u;
+        lp_reloc_binding_reloc_t *uapi_reloc_buf = NULL;
+        uint32_t uapi_reloc_cap = 0u;
 
         if (kg_cap > 0u) {
             rc = runner_kg_prepare_prepared(runner, templates, templates_len,
@@ -2951,13 +2969,18 @@ static int runner_prepare_async_multi(
         } else {
             handle_in = runner_kg_prepare_active(runner, NULL, NULL);
         }
+        if (runner->has_width64_reloc != 0u) {
+            uapi_reloc_buf = runner_kernel_reloc_scratch(runner, &uapi_reloc_cap);
+        }
         rc = litenpu_exec_build_hw_graph_cached(runner->rt_model,
                                                 templates, templates_len,
-                                                &st->bindings, handle_in,
+                                                &st->bindings,
+                                                uapi_reloc_buf, uapi_reloc_cap,
                                                 &st->graph);
         if (rc != LITENPU_OK) {
             goto fail;
         }
+        st->graph.kernel_graph_handle = handle_in;
         if (kg_cap > 0u &&
             runner_has_kernel_ops(runner->dev)) {
             rc = runner_kg_ensure_prepared_graph(runner, &st->graph,
@@ -3835,10 +3858,11 @@ int runner_run_multi_impl(
     const litenpu_binding_table_t *exec_bindings = NULL;
     uint32_t            pin_in_done = 0u;
     uint32_t            pin_out_done = 0u;
-    litenpu_kernel_graph_entry_t *kg_cache = NULL;
     uint32_t            kg_cache_cap = 0u;
     const lp_loaded_package_t *loaded;
     litenpu_rt_hot_view_t hot_view;
+    lp_reloc_binding_reloc_t *uapi_reloc_buf = NULL;
+    uint32_t            uapi_reloc_cap = 0u;
     uint64_t            t0;
     litenpu_run_stats_t local_stats;
     int                 rc;
@@ -3962,7 +3986,9 @@ int runner_run_multi_impl(
                 goto cleanup;
             }
         }
-        kg_cache     = runner->kg_cache;
+    }
+    if (runner->has_width64_reloc != 0u) {
+        uapi_reloc_buf = runner_kernel_reloc_scratch(runner, &uapi_reloc_cap);
     }
     rc = litenpu_exec_run_sync_cached_view(runner->rt_model,
                                            runner->ws,
@@ -3974,10 +4000,11 @@ int runner_run_multi_impl(
                                            exec_flags,
                                            runner->cfg.timeout_ms,
                                            &overrides,
-                                           kg_cache,
-                                           kg_cache_cap,
+                                           runner,
                                            &tkey,
                                            &hot_view,
+                                           uapi_reloc_buf,
+                                           uapi_reloc_cap,
                                            &local_stats);
     if (rc != LITENPU_OK) {
         goto cleanup;
@@ -4137,10 +4164,7 @@ void runner_build_stats(
 
 bool runner_has_kernel_ops(const litenpu_device_t *dev)
 {
-    if (dev == NULL || dev->ops == NULL) {
-        return false;
-    }
-    return litenpu_get_kernel_backend_ops(dev->ops) != NULL;
+    return litenpu_sched_is_kernel_backend(dev);
 }
 
 /* Flag Validation Helper (co-located with sync/async/batch entrypoints) ------------------------ */

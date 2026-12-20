@@ -382,6 +382,11 @@ int runner_kernel_key_build(
     const litenpu_kernel_graph_entry_t  *cache_entry,
     const litenpu_template_key_cache_t  *template_cache,
     litenpu_kernel_graph_key_t          *out);
+size_t runner_reloc_scratch_bytes(const litenpu_runner_t *r, uint32_t templates_bytes);
+size_t runner_desc_alloc_bytes(const litenpu_runner_t *r, uint32_t templates_bytes);
+lp_reloc_binding_reloc_t *runner_kernel_reloc_scratch(
+    const litenpu_runner_t *r,
+    uint32_t               *cap_out);
 uint32_t runner_kg_capacity(const litenpu_runner_t *r);
 uint32_t runner_kg_prepared_count(const litenpu_runner_t *r);
 litenpu_kernel_graph_entry_t *runner_kg_prepared_entry_at(

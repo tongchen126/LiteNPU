@@ -1,6 +1,6 @@
 {
   "_comment": "Architecture boundary baseline exceptions for tools/check_layers.py. Each entry is deliberately narrow: matched by rule + repo-relative path + exact symbol/token (no line numbers, no whole-directory ignores). New violations must fail the gate. Absolute path symbols omit the leading slash so this baseline file contains no absolute path literals.",
-  "_todo": "Phase 3B pruned removed legacy LXSL/software/src/firmware surfaces and resolved stale absolute-path/source-list exceptions. Phase 5 B-01/B-02 pruned stale source-list entries and moved driver/common platform/profile/hook leaks to centralized internal config and explicit link-time registry entries (no weak symbols, getenv(), or platform macros in driver/common). Remaining work: migrate remaining test/profiling source lists, remove the driver/kernel/core litenpu_internal.h include leak, replace fixed device/module defaults with environment variables or explicit arguments; then delete corresponding baseline entries.",
+  "_todo": "Phase 3B pruned removed legacy LXSL/software/src/firmware surfaces and resolved stale absolute-path/source-list exceptions. Phase 5 B-01/B-02 pruned stale source-list entries and moved driver/common platform/profile/hook leaks to centralized internal config and explicit link-time registry entries (no weak symbols, getenv(), or platform macros in driver/common). P7.S2 removed the driver/kernel/core npu_queue.c litenpu_internal.h include leak and its baseline exception. Remaining work: migrate remaining test/profiling source lists and replace fixed device/module defaults with environment variables or explicit arguments; then delete corresponding baseline entries.",
   "rule_notes": {
     "absolute_path": {
       "reason": "Existing fixed device/sysfs/tool defaults, policy path templates, and test literals predating the generalized slash-prefixed path guard.",
@@ -13,10 +13,6 @@
     "source_list_duplicate": {
       "reason": "Remaining hardcoded driver source lists in setup.py package_data and profiling/test scripts.",
       "todo": "Unify remaining builds/profiling onto the single source manifest and remove duplicate lists."
-    },
-    "kernel_core_userspace_include": {
-      "reason": "Existing kernel core npu_queue.c include of user-space driver/common/litenpu_internal.h.",
-      "todo": "Replace with kernel-local error/UAPI contract header (Phase 2/6)."
     }
   },
   "exceptions": [
@@ -187,11 +183,6 @@
       "rule": "absolute_path",
       "path": "driver/tools/litenpu_diag.c",
       "match": "dev/%s"
-    },
-    {
-      "rule": "kernel_core_userspace_include",
-      "path": "driver/kernel/core/npu_queue.c",
-      "match": "litenpu_internal.h"
     }
   ]
 }

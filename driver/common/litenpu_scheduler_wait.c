@@ -394,6 +394,161 @@ int litenpu_sched_cancel(litenpu_device_t *dev, litenpu_fence_t fence)
     return LITENPU_OK;
 }
 
+/* Narrow Kernel/Host Lifecycle Accessors & Release Transaction APIs ---------------------------- */
+
+uint32_t litenpu_sched_default_timeout_ms(const litenpu_device_t *dev)
+{
+    if (dev == NULL) {
+        return 0u;
+    }
+    return dev->default_timeout_ms;
+}
+
+int litenpu_sched_watchdog_poll(
+    litenpu_device_t *dev,
+    uint32_t          core_id,
+    bool             *reset_out)
+{
+    litenpu_core_state_t *core;
+    uint64_t now_us;
+    uint64_t stall_thresh_us;
+    uint32_t cur_rptr;
+    uint32_t cur_perf;
+
+    if (dev == NULL || reset_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *reset_out = false;
+    if (core_id >= dev->num_cores) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (dev->ops == NULL || dev->ops->reg_read32 == NULL || dev->ops->now_us == NULL) {
+        return LITENPU_ERR_BACKEND;
+    }
+
+    litenpu_dev_lock(dev);
+    core = &dev->cores[core_id];
+    if (core->active_jobs == 0u) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_OK;
+    }
+
+    cur_rptr = dev->ops->reg_read32(dev->bctx, core_id, LITENPU_REG_CMDQ_RPTR);
+    cur_perf = dev->ops->reg_read32(dev->bctx, core_id, LITENPU_REG_PERF_CYCLES);
+    now_us   = dev->ops->now_us(dev->bctx);
+
+    if (cur_rptr != core->wd_last_rptr || cur_perf != core->wd_last_perf_cyc) {
+        core->wd_last_rptr        = cur_rptr;
+        core->wd_last_perf_cyc    = cur_perf;
+        core->wd_last_progress_us = now_us;
+        litenpu_dev_unlock(dev);
+        return LITENPU_OK;
+    }
+
+    stall_thresh_us = (dev->watchdog_stall_ms > 0u)
+        ? ((uint64_t)dev->watchdog_stall_ms * 1000ULL)
+        : ((uint64_t)dev->default_timeout_ms * 1000ULL);
+    if (stall_thresh_us == 0ULL) {
+        stall_thresh_us = 5000000ULL;
+    }
+
+    if (now_us > core->wd_last_progress_us &&
+        (now_us - core->wd_last_progress_us) >= stall_thresh_us) {
+        core->stats.dma_timeout_count += 1u;
+        core->stats.last_err_idx       = cur_rptr;
+        core->stats.last_cmdq_status   = dev->ops->reg_read32(
+            dev->bctx, core_id, LITENPU_REG_CMDQ_STATUS);
+        (void)litenpu_sched_reset_core_locked(
+            dev, core_id, true, LITENPU_ERR_HAL_TIMEOUT, cur_rptr, true);
+        *reset_out = true;
+    }
+    litenpu_dev_unlock(dev);
+    return LITENPU_OK;
+}
+
+int litenpu_sched_release_begin(litenpu_device_t *dev)
+{
+    if (dev == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_dev_lock(dev);
+    return LITENPU_OK;
+}
+
+void litenpu_sched_release_fence_locked(
+    litenpu_device_t      *dev,
+    const litenpu_fence_t *fence,
+    uint32_t              *dirty_core_mask)
+{
+    litenpu_core_state_t *core;
+    litenpu_sched_job_slot_t *slot;
+    uint32_t slot_idx;
+    uint32_t qi;
+    int32_t q_idx = -1;
+
+    if (dev == NULL || fence == NULL || dirty_core_mask == NULL) {
+        return;
+    }
+    if (fence->job_id == 0ULL || fence->core_id >= dev->num_cores) {
+        return;
+    }
+    slot = sched_find_job_slot_locked(dev, fence->job_id, 0u);
+    if (slot == NULL || slot->status_rc != LITENPU_POLL_PENDING) {
+        return;
+    }
+    slot_idx = (uint32_t)(slot - dev->job_slots);
+    if (slot_idx >= dev->job_slot_cap) {
+        return;
+    }
+    if (slot->reserved[0] != LITENPU_JOB_SLOT_QUEUED) {
+        *dirty_core_mask |= (1u << fence->core_id);
+        return;
+    }
+
+    core = &dev->cores[fence->core_id];
+    if (dev->deferred_queue != NULL) {
+        for (qi = 0u; qi < dev->deferred_queue_cap; ++qi) {
+            const litenpu_deferred_job_t *dj = &dev->deferred_queue[qi];
+            if (dj->in_use == 1u &&
+                dj->job_id == slot->job_id &&
+                dj->core_id == slot->core_id &&
+                dj->job_slot_idx == slot_idx) {
+                q_idx = (int32_t)qi;
+                break;
+            }
+        }
+    }
+    if (q_idx >= 0) {
+        uint32_t desc_count = dev->deferred_queue[(uint32_t)q_idx].desc_count;
+        if (core->queued_descs >= desc_count) {
+            core->queued_descs -= desc_count;
+        } else {
+            core->queued_descs = 0u;
+        }
+        sched_deferred_remove_at_locked(dev, (uint32_t)q_idx);
+    }
+
+    /* Retire queued work with the deterministic release outcome and make it recyclable now. */
+    sched_retire_slot_locked(dev, core, slot, slot_idx, (int32_t)LITENPU_ERR_CORE_RESET);
+    sched_observe_slot_locked(dev, slot);
+}
+
+void litenpu_sched_release_finish(litenpu_device_t *dev, uint32_t dirty_core_mask)
+{
+    uint32_t c;
+
+    if (dev == NULL) {
+        return;
+    }
+    for (c = 0u; c < dev->num_cores; ++c) {
+        if ((dirty_core_mask & (1u << c)) != 0u) {
+            (void)litenpu_sched_reset_core_locked(
+                dev, c, false, LITENPU_ERR_CORE_RESET, 0u, false);
+        }
+    }
+    litenpu_dev_unlock(dev);
+}
+
 static int sched_poll_locked(litenpu_device_t *dev, litenpu_fence_t fence)
 {
     litenpu_core_state_t *core;

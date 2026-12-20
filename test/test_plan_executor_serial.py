@@ -134,6 +134,11 @@ def compile_v6_mock_ring_probe() -> Path:
             [*strict_c99, "-I", str(_INTERNAL_INC)],
         ),
         (
+            _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c",
+            _BUILD_DIR / "litenpu_reloc_binding.o",
+            [*strict_c99, "-I", str(_INTERNAL_INC)],
+        ),
+        (
             _BACKEND_MOCK_SRC,
             _BUILD_DIR / "backend_mock.o",
             [

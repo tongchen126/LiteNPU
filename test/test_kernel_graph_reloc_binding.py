@@ -247,6 +247,30 @@ int main(void)
 	      g->relocs[0].irq_fence == 0u &&
 	      g->relocs[0].base_delta == 0ULL &&
 	      g->max_reloc_delta[NPU_SPACE_OUTPUT] == 0ULL);
+	{
+		/* Independent fixed-role table for the validated filler descriptor:
+		 * only its OUT operand is used (WRITE on OUTPUT); OP_SET_BASE/NOP add
+		 * no data access. Do not derive this expectation via the helper. */
+		static const u8 expected[LP_RELOC_BINDING_SPACE_COUNT] = {
+			[NPU_SPACE_OUTPUT] = NPU_BIND_WRITE
+		};
+
+		CHECK("v2_positive_space_access_derived",
+		      g != NULL && g->space_access_valid == 1u &&
+		      memcmp(g->space_access_flags, expected,
+			     sizeof(expected)) == 0 &&
+		      lp_reloc_binding_binding_flags_for_space(
+			      g->space_access_flags, NPU_SPACE_OUTPUT, 0u) ==
+			      NPU_BIND_WRITE &&
+		      lp_reloc_binding_binding_flags_for_space(
+			      g->space_access_flags, NPU_SPACE_OUTPUT, 1u) ==
+			      (NPU_BIND_WRITE | NPU_BIND_NO_SYNC) &&
+		      lp_reloc_binding_binding_flags_for_space(
+			      g->space_access_flags, NPU_SPACE_INPUT, 0u) == 0u &&
+		      lp_reloc_binding_binding_flags_for_space(
+			      g->space_access_flags, NPU_SPACE_ARENA, 1u) ==
+			      NPU_BIND_NO_SYNC);
+	}
 	CHECK("v2_positive_width32_patch",
 	      desc_field(&g->descs[0], LP_HWD_FIELD_OUT_BASE_WORD) == 64u &&
 	      g->min_space_bytes[NPU_SPACE_OUTPUT] == 128ULL);
@@ -328,6 +352,18 @@ int main(void)
 	      desc_field(&g->descs[0], LP_HWD_FIELD_IN2_BASE_WORD) == 0u &&
 	      desc_field(&g->descs[0], LP_HWD_FIELD_IN2_STRIDE_WORD) == 32u &&
 	      g->min_space_bytes[NPU_SPACE_OUTPUT] == 128ULL);
+	{
+		/* Independent fixed-role table: the filler op uses only OUT (WRITE on
+		 * OUTPUT) even though all six TILE width32 fields are relocated. */
+		static const u8 expected[LP_RELOC_BINDING_SPACE_COUNT] = {
+			[NPU_SPACE_OUTPUT] = NPU_BIND_WRITE
+		};
+
+		CHECK("v2_positive_all_fields_space_access",
+		      g != NULL && g->space_access_valid == 1u &&
+		      memcmp(g->space_access_flags, expected,
+			     sizeof(expected)) == 0);
+	}
 	(void)v2_destroy(nf, h);
 
 	/* OP_SET_BASE IRQ_FENCE preserved on width64 reloc; NOP_FENCE irq accepted. */
@@ -507,10 +543,12 @@ class TestKernelGraphRelocBinding(KernelHostTestBase):
         out = self._build_run("graph_v2_reloc_matrix", GRAPH_V2_HARNESS_C)
         for name in (
             "v2_positive_create_ok", "v2_positive_graph_copy_fields",
+            "v2_positive_space_access_derived",
             "v2_positive_width32_patch", "v2_positive_setbase_zero_payload",
             "v2_positive_user_template_unchanged", "v2_zero_toctou_kernel_copy_immutable",
             "v2_positive_abs_base_writes_zero", "v2_positive_abs_base_value",
             "v2_positive_all_fields_spaces_create", "v2_positive_all_fields_spaces_patch",
+            "v2_positive_all_fields_space_access",
             "v2_positive_setbase_irq_fence_create", "v2_positive_setbase_irq_fence_reloc",
             "v2_reject_flags", "v2_reject_bad_abi", "v2_reject_bad_struct_size",
             "v2_reject_reserved0", "v2_reject_reserved1", "v2_reject_zero_descs",

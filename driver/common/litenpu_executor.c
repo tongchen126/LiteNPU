@@ -3071,15 +3071,289 @@ int litenpu_exec_sync_workspace_ex(
 
 /* Segment Graph Build & Cache Helpers ---------------------------------------------------------- */
 
-static void exec_build_segment_graph(
+static bool exec_device_is_kernel_backend(const litenpu_device_t *dev)
+{
+    return litenpu_sched_is_kernel_backend(dev);
+}
+
+#define EXEC_PLAN_KERNEL_RELOC_MASK \
+    ((uint32_t)LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC | \
+     (uint32_t)LITENPU_PLAN_CACHE_FLAG_OP_SET_BASE)
+
+static uint32_t exec_loaded_kernel_reloc_flags_slow(
+    const lp_loaded_package_t *loaded)
+{
+    uint32_t flags = 0u;
+    uint32_t i;
+
+    if (loaded == NULL) {
+        return 0u;
+    }
+    for (i = 0u; i < loaded->reloc_count; ++i) {
+        lp_reloc_t rel;
+        litenpu_drv_memzero(&rel, sizeof(rel));
+        if (lp_load_read_reloc(loaded, i, &rel) == LITENPU_OK &&
+            rel.width == (uint8_t)LP_RELOC_WIDTH_64) {
+            flags |= (uint32_t)LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC;
+            return flags;
+        }
+    }
+    if (loaded->templates_raw != NULL &&
+        (loaded->templates_bytes % (uint32_t)LP_HWD_BYTES) == 0u) {
+        uint32_t count = loaded->templates_bytes / (uint32_t)LP_HWD_BYTES;
+        for (i = 0u; i < count; ++i) {
+            const uint8_t *desc = loaded->templates_raw +
+                (size_t)i * (size_t)LP_HWD_BYTES;
+            uint32_t w15 = lp_hwd_load_le32(
+                desc + (size_t)LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+            if (lp_hwd_get_addr_space_cfg_opcode(w15) ==
+                (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+                flags |= (uint32_t)LITENPU_PLAN_CACHE_FLAG_OP_SET_BASE;
+                break;
+            }
+        }
+    }
+    return flags;
+}
+
+static inline uint32_t exec_loaded_kernel_reloc_flags(
+    const lp_loaded_package_t *loaded)
+{
+    if (loaded != NULL && loaded->plan_cache != NULL) {
+        return loaded->plan_cache->flags & EXEC_PLAN_KERNEL_RELOC_MASK;
+    }
+    return exec_loaded_kernel_reloc_flags_slow(loaded);
+}
+
+static void exec_desc_strip_set_base_payload(uint8_t *desc)
+{
+    uint32_t words[LP_HWD_FIELD_COUNT];
+
+    lp_hwd_desc_unpack(desc, words);
+    if (lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_IN_BASE_WORD) != 0u ||
+        lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_WEIGHT_BASE_WORD) != 0u) {
+        lp_hwd_set_field_word(words, (uint32_t)LP_HWD_FIELD_IN_BASE_WORD, 0u);
+        lp_hwd_set_field_word(words, (uint32_t)LP_HWD_FIELD_WEIGHT_BASE_WORD, 0u);
+        lp_hwd_desc_pack(words, desc);
+    }
+}
+
+int litenpu_exec_canonicalize_kernel_templates(
+    const litenpu_rt_model_t *model,
+    uint8_t                  *templates,
+    uint32_t                  templates_len)
+{
+    const lp_loaded_package_t *loaded;
+    uint32_t                   num_descs;
+    uint32_t                   i;
+
+    if (model == NULL || templates == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    loaded = litenpu_rt_model_get_loaded(model);
+    if (loaded == NULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (!exec_device_is_kernel_backend(litenpu_rt_model_get_device(model))) {
+        return LITENPU_OK;
+    }
+    if (templates_len != loaded->templates_bytes) {
+        return LITENPU_ERR_BAD_PLAN;
+    }
+    if ((templates_len % (uint32_t)LP_HWD_BYTES) != 0u) {
+        return LITENPU_ERR_BAD_PLAN;
+    }
+    num_descs = templates_len / (uint32_t)LP_HWD_BYTES;
+    for (i = 0u; i < num_descs; ++i) {
+        uint8_t *desc = templates + (size_t)i * (size_t)LP_HWD_BYTES;
+        uint32_t raw_w15 = lp_hwd_load_le32(
+            desc + (size_t)LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+        if (lp_hwd_get_addr_space_cfg_opcode(raw_w15) ==
+            (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+            exec_desc_strip_set_base_payload(desc);
+        }
+    }
+    return LITENPU_OK;
+}
+
+static bool exec_reloc_buf_find_entry(
+    lp_reloc_binding_reloc_t *relocs,
+    uint32_t                  count,
+    uint32_t                  template_index,
+    uint32_t                 *slot_out)
+{
+    uint32_t lo = 0u;
+    uint32_t hi = count;
+
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        uint32_t idx = relocs[mid].template_index;
+        if (idx == template_index) {
+            *slot_out = mid;
+            return true;
+        }
+        if (idx < template_index) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return false;
+}
+
+/*
+ * Populate the canonical raw UAPI graph reloc table for a kernel-mode
+ * segment. Runtime-relocated width32 TILE fields are already binding-relative
+ * and are NOT re-emitted (no double translation). Every OP_SET_BASE template
+ * carries one canonical width64 reloc; the compiler template's address payload
+ * is stripped to address-free zero (the kernel resolves the base from the
+ * submit binding + optional BASE_PLUS_OFFSET window delta). Plan width64 reloc
+ * kind/offset semantics are preserved for ABS_BASE / BASE_PLUS_OFFSET.
+ */
+static int exec_prepare_kernel_uapi_relocs(
+    const lp_loaded_package_t     *loaded,
+    const uint8_t                 *relocated_templates,
+    uint32_t                       seg_off,
+    uint32_t                       seg_len,
+    lp_reloc_binding_reloc_t      *reloc_buf,
+    uint32_t                       reloc_cap,
+    uint32_t                      *reloc_count_out)
+{
+    uint32_t num_descs;
+    uint32_t set_base_count = 0u;
+    uint32_t slot = 0u;
+    uint32_t i;
+    int      rc;
+
+    if (reloc_count_out != NULL) {
+        *reloc_count_out = 0u;
+    }
+    if (loaded == NULL || relocated_templates == NULL ||
+        (seg_off % (uint32_t)LP_HWD_BYTES) != 0u ||
+        (seg_len % (uint32_t)LP_HWD_BYTES) != 0u) {
+        return LITENPU_ERR_BAD_PLAN;
+    }
+    num_descs = seg_len / (uint32_t)LP_HWD_BYTES;
+    if (num_descs == 0u) {
+        return LITENPU_OK;
+    }
+    /* Pass 1: cheap w15 scan/count of OP_SET_BASE descriptors (no mutation). */
+    for (i = 0u; i < num_descs; ++i) {
+        const uint8_t *desc = relocated_templates +
+            (size_t)(seg_off + i * (uint32_t)LP_HWD_BYTES);
+        uint32_t w15 = lp_hwd_load_le32(
+            desc + (size_t)LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+        uint32_t opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
+
+        if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+            uint32_t space = lp_hwd_get_addr_space_cfg_op_space_id(w15);
+            if (!lp_reloc_binding_space_bindable(space)) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            if (set_base_count == 0xFFFFFFFFu) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            set_base_count++;
+        }
+    }
+    if (set_base_count == 0u) {
+        return LITENPU_OK;
+    }
+    if (reloc_buf == NULL || set_base_count > reloc_cap) {
+        return LITENPU_ERR_NO_MEM;
+    }
+    /* Pass 2: descriptor-order canonical placeholders + strip address payload. */
+    slot = 0u;
+    for (i = 0u; i < num_descs; ++i) {
+        uint8_t *desc = (uint8_t *)(uintptr_t)(
+            relocated_templates + (size_t)(seg_off + i * (uint32_t)LP_HWD_BYTES));
+        uint32_t raw_w15 = lp_hwd_load_le32(
+            desc + (size_t)LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+        uint32_t opcode = lp_hwd_get_addr_space_cfg_opcode(raw_w15);
+        uint32_t words[LP_HWD_FIELD_COUNT];
+        uint32_t w15;
+        uint32_t space;
+
+        if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+            continue;
+        }
+        lp_hwd_desc_unpack(desc, words);
+        w15 = lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_ADDR_SPACE_CFG_WORD);
+        space = lp_hwd_get_addr_space_cfg_op_space_id(w15);
+        litenpu_drv_memzero(&reloc_buf[slot], sizeof(reloc_buf[slot]));
+        reloc_buf[slot].template_index = i;
+        reloc_buf[slot].field_offset =
+            (uint32_t)LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET;
+        reloc_buf[slot].offset = 0ULL;
+        reloc_buf[slot].width = (uint8_t)LP_RELOC_WIDTH_64;
+        reloc_buf[slot].kind = (uint8_t)LP_RELOC_KIND_ABS_BASE;
+        reloc_buf[slot].space_id = (uint8_t)space;
+        reloc_buf[slot].flags = 0u;
+        reloc_buf[slot].reserved = 0u;
+        slot++;
+        if (lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_IN_BASE_WORD) != 0u ||
+            lp_hwd_get_field_word(words, (uint32_t)LP_HWD_FIELD_WEIGHT_BASE_WORD) != 0u) {
+            lp_hwd_set_field_word(words, (uint32_t)LP_HWD_FIELD_IN_BASE_WORD, 0u);
+            lp_hwd_set_field_word(words, (uint32_t)LP_HWD_FIELD_WEIGHT_BASE_WORD, 0u);
+            lp_hwd_desc_pack(words, desc);
+        }
+    }
+    /* Pass 3: apply plan width64 relocation kind / BASE_PLUS_OFFSET delta. */
+    for (i = 0u; i < loaded->reloc_count; ++i) {
+        lp_reloc_t rel;
+        uint64_t   rel_off;
+
+        litenpu_drv_memzero(&rel, sizeof(rel));
+        rc = lp_load_read_reloc(loaded, i, &rel);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        if (rel.width != (uint8_t)LP_RELOC_WIDTH_64) {
+            continue;
+        }
+        rel_off = (uint64_t)rel.template_byte_offset;
+        if (rel_off < (uint64_t)seg_off ||
+            rel_off >= (uint64_t)seg_off + (uint64_t)seg_len) {
+            continue;
+        }
+        {
+            uint64_t seg_rel = rel_off - (uint64_t)seg_off;
+            uint32_t desc_index = (uint32_t)(seg_rel / (uint64_t)LP_HWD_BYTES);
+            uint32_t field_offset = (uint32_t)(seg_rel % (uint64_t)LP_HWD_BYTES);
+            if (desc_index >= num_descs ||
+                field_offset != (uint32_t)LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET ||
+                !lp_reloc_binding_kind_valid(rel.kind) ||
+                rel.flags != 0u ||
+                !exec_reloc_buf_find_entry(reloc_buf, set_base_count,
+                                           desc_index, &slot)) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            reloc_buf[slot].kind = (uint8_t)rel.kind;
+            reloc_buf[slot].offset =
+                (rel.kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET)
+                    ? (uint64_t)rel.bo_byte_offset : 0ULL;
+        }
+    }
+    if (reloc_count_out != NULL) {
+        *reloc_count_out = set_base_count;
+    }
+    return LITENPU_OK;
+}
+
+static int exec_build_segment_graph(
     const lp_loaded_package_t     *loaded,
     const uint8_t                 *relocated_templates,
     uint32_t                       seg_off,
     uint32_t                       seg_len,
     const litenpu_binding_table_t *bindings,
-    uint32_t                       kernel_graph_handle_in,
+    bool                           kernel_backend,
+    lp_reloc_binding_reloc_t      *uapi_reloc_buf,
+    uint32_t                       uapi_reloc_cap,
     litenpu_cmd_graph_t           *graph_out)
 {
+    uint32_t reloc_count = 0u;
+    int      rc;
+
     litenpu_drv_memzero(graph_out, sizeof(*graph_out));
     graph_out->descs = (litenpu_hw_tile_desc_t *)(const void *)(
         relocated_templates + seg_off);
@@ -3093,72 +3367,21 @@ static void exec_build_segment_graph(
         loaded->header.required_features;
     graph_out->used_space_mask     = (uint32_t)bindings->valid_mask;
     graph_out->finalized           = true;
-    graph_out->kernel_graph_handle = kernel_graph_handle_in;
-}
-
-static void exec_kernel_graph_key_build(
-    const lp_loaded_package_t *loaded,
-    const uint8_t            *relocated_templates,
-    uint32_t                  seg_off,
-    uint32_t                  seg_len,
-    const litenpu_binding_table_t *bindings,
-    litenpu_kernel_graph_key_t *key_out)
-{
-    litenpu_drv_memzero(key_out, sizeof(*key_out));
-    key_out->template_offset   = seg_off;
-    key_out->template_size     = seg_len;
-    key_out->num_descs         = seg_len / (uint32_t)LP_HW_TILE_DESC_BYTES;
-    key_out->required_features =
-        loaded->header.required_features;
-    key_out->used_space_mask   = (uint32_t)bindings->valid_mask;
-    key_out->desc_crc32        = litenpu_runner_crc32(relocated_templates + seg_off,
-                                                       (size_t)seg_len);
-}
-
-static bool exec_kernel_graph_key_match(
-    const litenpu_kernel_graph_key_t *a,
-    const litenpu_kernel_graph_key_t *b)
-{
-    return (a->template_offset == b->template_offset) &&
-           (a->template_size == b->template_size) &&
-           (a->num_descs == b->num_descs) &&
-           (a->required_features == b->required_features) &&
-           (a->used_space_mask == b->used_space_mask) &&
-           (a->desc_crc32 == b->desc_crc32);
-}
-
-/*
- * Reuse a cached key only when the template-generation stamp and every
- * non-CRC key field match the current segment; otherwise recompute the CRC.
- * Returns true when `key_out` was populated from `cache_entry` without CRC.
- */
-static bool exec_kernel_graph_key_cached(
-    const lp_loaded_package_t           *loaded,
-    uint32_t                             seg_off,
-    uint32_t                             seg_len,
-    const litenpu_binding_table_t       *bindings,
-    const litenpu_kernel_graph_entry_t  *cache_entry,
-    const litenpu_template_key_cache_t  *template_cache,
-    litenpu_kernel_graph_key_t          *key_out)
-{
-    if (cache_entry == NULL || template_cache == NULL ||
-        template_cache->cacheable == 0u ||
-        cache_entry->key_valid == 0u ||
-        cache_entry->template_sig_valid == 0u ||
-        cache_entry->template_sig != template_cache->signature) {
-        return false;
+    if (!kernel_backend) {
+        return LITENPU_OK;
     }
-    if (cache_entry->key.template_offset != seg_off ||
-        cache_entry->key.template_size != seg_len ||
-        cache_entry->key.num_descs !=
-            (seg_len / (uint32_t)LP_HW_TILE_DESC_BYTES) ||
-        cache_entry->key.required_features !=
-            loaded->header.required_features ||
-        cache_entry->key.used_space_mask != (uint32_t)bindings->valid_mask) {
-        return false;
+    rc = exec_prepare_kernel_uapi_relocs(loaded, relocated_templates,
+                                         seg_off, seg_len,
+                                         uapi_reloc_buf, uapi_reloc_cap,
+                                         &reloc_count);
+    if (rc != LITENPU_OK) {
+        return rc;
     }
-    *key_out = cache_entry->key;
-    return true;
+    if (reloc_count > 0u) {
+        graph_out->uapi_relocs = uapi_reloc_buf;
+        graph_out->num_uapi_relocs = reloc_count;
+    }
+    return LITENPU_OK;
 }
 
 /* Pure-HW Single-Segment Graph Build ----------------------------------------------------------- */
@@ -3168,13 +3391,16 @@ int litenpu_exec_build_hw_graph_cached(
     const uint8_t                 *relocated_templates,
     uint32_t                       templates_len,
     const litenpu_binding_table_t *bindings,
-    uint32_t                       kernel_graph_handle_in,
+    lp_reloc_binding_reloc_t      *uapi_reloc_buf,
+    uint32_t                       uapi_reloc_cap,
     litenpu_cmd_graph_t           *graph_out)
 {
     litenpu_exec_plan_info_t info;
     const lp_loaded_package_t *loaded;
+    litenpu_device_t         *dev;
     uint32_t                 tbytes;
     uint64_t                 seg_end;
+    bool                     kernel_backend;
     int                      rc;
 
     if (model == NULL || bindings == NULL || graph_out == NULL) {
@@ -3207,11 +3433,31 @@ int litenpu_exec_build_hw_graph_cached(
         (info.first_segment_bytes % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u) {
         return LITENPU_ERR_BAD_PLAN;
     }
-    exec_build_segment_graph(loaded, relocated_templates,
-                             info.first_segment_offset_bytes,
-                             info.first_segment_bytes,
-                             bindings, kernel_graph_handle_in, graph_out);
-    return LITENPU_OK;
+    kernel_backend = false;
+    {
+        uint32_t reloc_flags = exec_loaded_kernel_reloc_flags(loaded);
+        if ((reloc_flags & EXEC_PLAN_KERNEL_RELOC_MASK) != 0u) {
+            dev = litenpu_rt_model_get_device(model);
+            kernel_backend = exec_device_is_kernel_backend(dev);
+            if (kernel_backend &&
+                (reloc_flags & (uint32_t)LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC) != 0u &&
+                templates_len > 0u) {
+                rc = litenpu_exec_canonicalize_kernel_templates(
+                    model, (uint8_t *)(uintptr_t)relocated_templates,
+                    templates_len);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+            }
+        }
+    }
+    rc = exec_build_segment_graph(loaded, relocated_templates,
+                                  info.first_segment_offset_bytes,
+                                  info.first_segment_bytes,
+                                  bindings, kernel_backend,
+                                  uapi_reloc_buf, uapi_reloc_cap,
+                                  graph_out);
+    return rc;
 }
 
 /* Serial Execution ----------------------------------------------------------------------------- */
@@ -3227,10 +3473,11 @@ int litenpu_exec_run_sync_cached_view(
     uint32_t                               flags,
     uint32_t                               timeout_ms,
     const litenpu_rt_slot_overrides_t     *slot_overrides,
-    litenpu_kernel_graph_entry_t          *kg_cache,
-    uint32_t                               kg_cache_cap,
+    litenpu_runner_t                      *graph_cache_owner,
     const litenpu_template_key_cache_t    *template_cache,
     const litenpu_rt_hot_view_t           *view_hint,
+    lp_reloc_binding_reloc_t              *uapi_reloc_buf,
+    uint32_t                               uapi_reloc_cap,
     litenpu_run_stats_t                   *stats_out)
 {
     litenpu_device_t         *dev;
@@ -3245,6 +3492,7 @@ int litenpu_exec_run_sync_cached_view(
     uint64_t                  g100;
     bool                      force_cpu;
     bool                      input_pre_synced;
+    bool                      kernel_backend = false;
     bool                      ws_ok;
     uint32_t                  nslots;
     uint32_t                  i;
@@ -3313,6 +3561,22 @@ int litenpu_exec_run_sync_cached_view(
             return LITENPU_ERR_BAD_PLAN;
         }
     }
+    if (!force_cpu && info.hw_layers > 0u && tbytes > 0u) {
+        uint32_t reloc_flags = exec_loaded_kernel_reloc_flags(loaded);
+        if ((reloc_flags & EXEC_PLAN_KERNEL_RELOC_MASK) != 0u) {
+            kernel_backend = exec_device_is_kernel_backend(dev);
+            if (kernel_backend &&
+                (reloc_flags & (uint32_t)LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC) != 0u) {
+                /* Canonicalize before any kernel graph-key CRC computation so warm
+                 * caller-static/non-cacheable descriptor buffers produce a stable key. */
+                rc = litenpu_exec_canonicalize_kernel_templates(
+                    model, (uint8_t *)(uintptr_t)relocated_templates, templates_len);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+            }
+        }
+    }
     cache_view_ready =
         view_ptr->workspace_slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS &&
         view_ptr->model_slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS;
@@ -3350,9 +3614,7 @@ int litenpu_exec_run_sync_cached_view(
             litenpu_fence_t      fence;
             uint64_t             seg_hw = 0ULL;
             uint64_t             seg_stl = 0ULL;
-            litenpu_kernel_graph_key_t    cache_key;
-            litenpu_kernel_graph_entry_t *cache_entry = NULL;
-            uint32_t             handle_in = 0u;
+            uint32_t             cache_ordinal = seg_cache_idx;
 
             if (info.pure_hw_single_seg) {
                 /* Single contiguous pure-HW segment with no prepasses is
@@ -3431,66 +3693,50 @@ int litenpu_exec_run_sync_cached_view(
             if (rc != LITENPU_OK) {
                 return rc;
             }
-            if (kg_cache != NULL && seg_cache_idx < kg_cache_cap) {
-                cache_entry = &kg_cache[seg_cache_idx];
-                if (!exec_kernel_graph_key_cached(loaded, seg_off, seg_len,
-                                                  bindings, cache_entry,
-                                                  template_cache, &cache_key)) {
-                    exec_kernel_graph_key_build(loaded, relocated_templates,
-                                                seg_off, seg_len, bindings,
-                                                &cache_key);
-                }
-                if (cache_entry->key_valid != 0u &&
-                    exec_kernel_graph_key_match(&cache_entry->key, &cache_key)) {
-                    handle_in = cache_entry->handle;
-                } else {
-                    if (cache_entry->handle != 0u) {
-                        (void)litenpu_sched_kernel_graph_release_handle(
-                            dev, &cache_entry->handle);
-                    }
-                    cache_entry->key       = cache_key;
-                    cache_entry->key_valid = 1u;
-                    cache_entry->handle    = 0u;
-                    handle_in              = 0u;
-                }
-                if (template_cache != NULL &&
-                    template_cache->cacheable != 0u) {
-                    cache_entry->template_sig       = template_cache->signature;
-                    cache_entry->template_sig_valid = 1u;
-                } else {
-                    cache_entry->template_sig       = 0ULL;
-                    cache_entry->template_sig_valid = 0u;
-                }
-            }
             seg_cache_idx += 1u;
-            exec_build_segment_graph(loaded, relocated_templates, seg_off,
-                                     seg_len, bindings, handle_in, &graph);
-            litenpu_submit_opts_init_default(&opts);
-            opts.preferred_core = (preferred_core == LITENPU_CORE_ANY)
-                ? view_ptr->workspace_core_id
-                : preferred_core;
-            opts.flags          = (uint32_t)LITENPU_SUBMIT_FLAG_KEEP_BASES;
-            litenpu_drv_memzero(&fence, sizeof(fence));
-            rc = litenpu_submit_graph(dev, &graph, bindings, &opts, &fence);
-            if (cache_entry != NULL) {
-                /* Persist the created/validated handle (0 if stale/released). */
-                cache_entry->handle = graph.kernel_graph_handle;
-            } else if (rc != LITENPU_OK) {
-                if (graph.kernel_graph_handle != 0u) {
-                    (void)litenpu_sched_kernel_graph_release(dev, &graph);
+            rc = exec_build_segment_graph(
+                loaded, relocated_templates, seg_off, seg_len, bindings,
+                kernel_backend,
+                uapi_reloc_buf, uapi_reloc_cap, &graph);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+            {
+                bool cache_entry_present = false;
+                bool handle_reused = false;
+                rc = litenpu_runner_kernel_graph_cache_prepare(
+                    dev, graph_cache_owner, cache_ordinal,
+                    relocated_templates, templates_len, seg_off, seg_len,
+                    bindings, template_cache, loaded,
+                    &cache_entry_present, &handle_reused, &graph);
+                if (rc != LITENPU_OK) {
+                    return rc;
                 }
-                return rc;
-            }
-            if (rc != LITENPU_OK) {
-                return rc;
-            }
-            rc = litenpu_wait_with_stats(dev, fence, eff_timeout_ms,
-                                         &seg_hw, &seg_stl);
-            if (cache_entry == NULL && graph.kernel_graph_handle != 0u) {
-                (void)litenpu_sched_kernel_graph_release(dev, &graph);
-            }
-            if (rc != LITENPU_OK) {
-                return rc;
+                litenpu_submit_opts_init_default(&opts);
+                opts.preferred_core = (preferred_core == LITENPU_CORE_ANY)
+                    ? view_ptr->workspace_core_id
+                    : preferred_core;
+                opts.flags          = (uint32_t)LITENPU_SUBMIT_FLAG_KEEP_BASES;
+                litenpu_drv_memzero(&fence, sizeof(fence));
+                rc = litenpu_submit_graph(dev, &graph, bindings, &opts, &fence);
+                if (rc != LITENPU_OK) {
+                    litenpu_runner_kernel_graph_cache_commit(
+                        dev, graph_cache_owner, cache_ordinal, &graph, rc);
+                    return rc;
+                }
+                if (cache_entry_present && !handle_reused) {
+                    litenpu_runner_kernel_graph_cache_commit(
+                        dev, graph_cache_owner, cache_ordinal, &graph, rc);
+                }
+                rc = litenpu_wait_with_stats(dev, fence, eff_timeout_ms,
+                                             &seg_hw, &seg_stl);
+                if (!cache_entry_present) {
+                    litenpu_runner_kernel_graph_cache_release_uncached(
+                        dev, graph_cache_owner, cache_ordinal, &graph);
+                }
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
             }
             hw_cyc  += seg_hw;
             stl_cyc += seg_stl;
@@ -3595,8 +3841,7 @@ int litenpu_exec_run_sync_cached_ex(
     uint32_t                               flags,
     uint32_t                               timeout_ms,
     const litenpu_rt_slot_overrides_t     *slot_overrides,
-    litenpu_kernel_graph_entry_t          *kg_cache,
-    uint32_t                               kg_cache_cap,
+    litenpu_runner_t                      *graph_cache_owner,
     const litenpu_template_key_cache_t    *template_cache,
     litenpu_run_stats_t                   *stats_out)
 {
@@ -3604,9 +3849,9 @@ int litenpu_exec_run_sync_cached_ex(
                                              relocated_templates,
                                              templates_len, bindings,
                                              preferred_core, flags, timeout_ms,
-                                             slot_overrides, kg_cache,
-                                             kg_cache_cap, template_cache, NULL,
-                                             stats_out);
+                                             slot_overrides, graph_cache_owner,
+                                             template_cache, NULL,
+                                             NULL, 0u, stats_out);
 }
 
 int litenpu_exec_run_sync_cached(
@@ -3620,16 +3865,15 @@ int litenpu_exec_run_sync_cached(
     uint32_t                               flags,
     uint32_t                               timeout_ms,
     const litenpu_rt_slot_overrides_t     *slot_overrides,
-    litenpu_kernel_graph_entry_t          *kg_cache,
-    uint32_t                               kg_cache_cap,
+    litenpu_runner_t                      *graph_cache_owner,
     litenpu_run_stats_t                   *stats_out)
 {
     return litenpu_exec_run_sync_cached_ex(model, ws, sync_state,
                                             relocated_templates,
                                             templates_len, bindings,
                                             preferred_core, flags, timeout_ms,
-                                            slot_overrides, kg_cache,
-                                            kg_cache_cap, NULL, stats_out);
+                                            slot_overrides, graph_cache_owner,
+                                            NULL, stats_out);
 }
 
 int litenpu_exec_run_sync(
@@ -3667,5 +3911,5 @@ int litenpu_exec_run_sync_ex(
                                         relocated_templates,
                                         templates_len, bindings, preferred_core,
                                         flags, timeout_ms, slot_overrides,
-                                        NULL, 0u, stats_out);
+                                        NULL, stats_out);
 }

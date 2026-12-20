@@ -789,21 +789,34 @@ int main(void)
           g_last_graph_ioc.struct_size == sizeof(g_last_graph_ioc));
     kops->graph_destroy(bctx, gh);
 
-    /* Compiler-emitted OP_SET_BASE token payload is stripped; reloc is width64. */
+    /* P7.S1: canonical raw UAPI reloc + zero-payload OP_SET_BASE template is
+     * forwarded verbatim after shared-helper validation; legacy runtime reloc
+     * dialect and non-zero OP_SET_BASE payload are rejected locally. */
     {
         uint32_t words[16];
+        lp_reloc_binding_reloc_t uapi_rel;
+        lp_reloc_binding_reloc_t bad_rel;
         memset(&desc, 0, sizeof(desc));
-        lp_hwd_desc_make_set_base(words, (uint8_t)NPU_SPACE_ARENA,
-                                  (0x1234ULL << 36) | 0x40ULL, 0u);
+        lp_hwd_desc_make_set_base(words, (uint8_t)NPU_SPACE_ARENA, 0ULL, 0u);
         memcpy(&desc, words, sizeof(words));
+        memset(&uapi_rel, 0, sizeof(uapi_rel));
+        uapi_rel.template_index = 0u;
+        uapi_rel.field_offset = LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET;
+        uapi_rel.offset = 0x1000ULL;
+        uapi_rel.width = (uint8_t)LP_RELOC_WIDTH_64;
+        uapi_rel.kind = (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET;
+        uapi_rel.space_id = (uint8_t)NPU_SPACE_ARENA;
         memset(&cg, 0, sizeof(cg));
         cg.descs = &desc;
         cg.num_descs = 1u;
+        cg.uapi_relocs = &uapi_rel;
+        cg.num_uapi_relocs = 1u;
         gh = 0u;
         mc_reset_ops();
         rc = kops->graph_create(bctx, &cg, &gh);
         CHECK("graph_create_v2_setbase_ok",
-              rc == LITENPU_OK && gh != 0u && g_last_graph_nrelocs == 1u);
+              rc == LITENPU_OK && gh != 0u && g_last_graph_nrelocs == 1u &&
+              g_last_graph_ioc.relocs_ptr != 0ULL);
         {
             uint32_t ow[16];
             lp_hwd_desc_unpack(g_last_graph_descs, ow);
@@ -811,11 +824,51 @@ int main(void)
                   lp_hwd_get_field_word(ow, LP_HWD_FIELD_IN_BASE_WORD) == 0u &&
                   lp_hwd_get_field_word(ow, LP_HWD_FIELD_WEIGHT_BASE_WORD) == 0u &&
                   g_last_graph_relocs[0].template_index == 0u &&
-                  g_last_graph_relocs[0].width == NPU_GRAPH_RELOC_WIDTH_64 &&
-                  g_last_graph_relocs[0].kind == NPU_GRAPH_RELOC_KIND_ABS_BASE &&
+                  g_last_graph_relocs[0].field_offset ==
+                      LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET &&
+                  g_last_graph_relocs[0].offset == 0x1000ULL &&
+                  g_last_graph_relocs[0].width == (uint8_t)LP_RELOC_WIDTH_64 &&
+                  g_last_graph_relocs[0].kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET &&
                   g_last_graph_relocs[0].space_id == NPU_SPACE_ARENA);
         }
         kops->graph_destroy(bctx, gh);
+        gh = 0u;
+
+        /* Legacy runtime fixup dialect rejected without translation. */
+        {
+            litenpu_graph_reloc_t legacy;
+            memset(&legacy, 0, sizeof(legacy));
+            legacy.desc_index = 0u;
+            legacy.space_id = (uint8_t)NPU_SPACE_ARENA;
+            legacy.base_delta = 0x1000ULL;
+            memset(&cg, 0, sizeof(cg));
+            cg.descs = &desc;
+            cg.num_descs = 1u;
+            cg.relocs = &legacy;
+            cg.num_relocs = 1u;
+            CHECK("graph_create_v2_legacy_reloc_rejected",
+                  kops->graph_create(bctx, &cg, &gh) ==
+                      LITENPU_ERR_INVALID_ARG);
+        }
+        /* Non-zero OP_SET_BASE payload rejected by shared helper validation. */
+        lp_hwd_desc_make_set_base(words, (uint8_t)NPU_SPACE_ARENA,
+                                  (0x1234ULL << 36) | 0x40ULL, 0u);
+        memcpy(&desc, words, sizeof(words));
+        memset(&cg, 0, sizeof(cg));
+        cg.descs = &desc;
+        cg.num_descs = 1u;
+        cg.uapi_relocs = &uapi_rel;
+        cg.num_uapi_relocs = 1u;
+        CHECK("graph_create_v2_nonzero_setbase_rejected",
+              kops->graph_create(bctx, &cg, &gh) == LITENPU_ERR_INVALID_ARG);
+        /* Non-zero reloc flags rejected locally. */
+        lp_hwd_desc_make_set_base(words, (uint8_t)NPU_SPACE_ARENA, 0ULL, 0u);
+        memcpy(&desc, words, sizeof(words));
+        bad_rel = uapi_rel;
+        bad_rel.flags = 1u;
+        cg.uapi_relocs = &bad_rel;
+        CHECK("graph_create_v2_bad_reloc_flags_rejected",
+              kops->graph_create(bctx, &cg, &gh) == LITENPU_ERR_INVALID_ARG);
     }
 
     /* Create persistent graph for submit tests. */
@@ -1334,13 +1387,11 @@ int main(void)
               rc == LITENPU_OK && g_last_submit_nbinds == 4u);
         CHECK("local_binds_nosync_flags",
               find_bind(g_last_submit_binds, 4u, NPU_SPACE_INPUT, &b) &&
-              (b.flags & NPU_BIND_NO_SYNC) != 0u &&
+              b.flags == 0u &&
               find_bind(g_last_submit_binds, 4u, NPU_SPACE_OUTPUT, &b) &&
-              (b.flags & NPU_BIND_NO_SYNC) != 0u &&
-              (b.flags & NPU_BIND_WRITE) != 0u &&
+              b.flags == 0u &&
               find_bind(g_last_submit_binds, 4u, NPU_SPACE_ARENA, &b) &&
-              (b.flags & (NPU_BIND_READ | NPU_BIND_WRITE | NPU_BIND_NO_SYNC)) ==
-              (NPU_BIND_READ | NPU_BIND_WRITE | NPU_BIND_NO_SYNC));
+              b.flags == 0u);
         /* Explicit exact sync still works on device-local memory. */
         mc_reset_ops();
         rc = ops->mem_sync64(bctx_loc, lda_i + 32ULL, (uint8_t *)lhp_i + 32,
@@ -2241,6 +2292,7 @@ _KERNEL_HARNESS_C = r"""
 #define KSHIM_ALLOC_COUNTERS 1
 #include "npu_mem.c"
 #include "npu_queue.c"
+#include "litenpu_internal.h"
 
 unsigned long jiffies;
 
@@ -2406,6 +2458,95 @@ int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s)
 int litenpu_sched_reset_core_locked(litenpu_device_t *d, uint32_t c, bool w,
 				    int32_t e, uint32_t f, bool h)
 { (void)d; (void)c; (void)w; (void)e; (void)f; (void)h; return 0; }
+
+/* P7.S2 narrow scheduler lifecycle API stubs (harness has no scheduler job slots/backend ops). */
+uint32_t litenpu_get_num_cores(const litenpu_device_t *d) { return d ? d->num_cores : 0u; }
+int litenpu_get_core_caps(const litenpu_device_t *d, uint32_t c, litenpu_core_caps_t *o)
+{
+	if (!d || !o || c >= d->num_cores)
+		return LITENPU_ERR_INVALID_ARG;
+	*o = d->cores[c].caps;
+	return LITENPU_OK;
+}
+uint32_t litenpu_sched_default_timeout_ms(const litenpu_device_t *d)
+{
+	return d ? d->default_timeout_ms : 0u;
+}
+int litenpu_sched_watchdog_poll(litenpu_device_t *d, uint32_t cid, bool *reset_out)
+{
+	litenpu_core_state_t *core;
+	u64 now_us;
+	u64 stall_thresh_us;
+	u32 cur_rptr;
+	u32 cur_perf;
+
+	if (!d || !reset_out)
+		return LITENPU_ERR_NULL_PTR;
+	*reset_out = false;
+	if (cid >= d->num_cores)
+		return LITENPU_ERR_INVALID_ARG;
+	if (!d->ops || !d->ops->reg_read32 || !d->ops->now_us)
+		return LITENPU_ERR_BACKEND;
+	litenpu_dev_lock(d);
+	core = &d->cores[cid];
+	if (core->active_jobs == 0u) {
+		litenpu_dev_unlock(d);
+		return LITENPU_OK;
+	}
+	cur_rptr = d->ops->reg_read32(d->bctx, cid, LITENPU_REG_CMDQ_RPTR);
+	cur_perf = d->ops->reg_read32(d->bctx, cid, LITENPU_REG_PERF_CYCLES);
+	now_us = d->ops->now_us(d->bctx);
+	if (cur_rptr != core->wd_last_rptr || cur_perf != core->wd_last_perf_cyc) {
+		core->wd_last_rptr = cur_rptr;
+		core->wd_last_perf_cyc = cur_perf;
+		core->wd_last_progress_us = now_us;
+		litenpu_dev_unlock(d);
+		return LITENPU_OK;
+	}
+	stall_thresh_us = (d->watchdog_stall_ms > 0u) ?
+		((u64)d->watchdog_stall_ms * 1000ULL) :
+		((u64)d->default_timeout_ms * 1000ULL);
+	if (stall_thresh_us == 0ULL)
+		stall_thresh_us = 5000000ULL;
+	if (now_us > core->wd_last_progress_us &&
+	    (now_us - core->wd_last_progress_us) >= stall_thresh_us) {
+		core->stats.dma_timeout_count += 1u;
+		core->stats.last_err_idx = cur_rptr;
+		core->stats.last_cmdq_status = d->ops->reg_read32(
+			d->bctx, cid, LITENPU_REG_CMDQ_STATUS);
+		(void)litenpu_sched_reset_core_locked(
+			d, cid, true, LITENPU_ERR_HAL_TIMEOUT, cur_rptr, true);
+		*reset_out = true;
+	}
+	litenpu_dev_unlock(d);
+	return LITENPU_OK;
+}
+int litenpu_sched_release_begin(litenpu_device_t *d)
+{
+	if (!d)
+		return LITENPU_ERR_NULL_PTR;
+	litenpu_dev_lock(d);
+	return LITENPU_OK;
+}
+void litenpu_sched_release_fence_locked(litenpu_device_t *d, const litenpu_fence_t *f,
+					uint32_t *dirty_mask)
+{
+	(void)d; (void)f; (void)dirty_mask;
+	/* No scheduler job slots exist in this harness: unknown pending fences are ignored. */
+}
+void litenpu_sched_release_finish(litenpu_device_t *d, uint32_t dirty_mask)
+{
+	u32 c;
+
+	if (!d)
+		return;
+	for (c = 0u; c < d->num_cores; ++c) {
+		if (dirty_mask & (1u << c))
+			(void)litenpu_sched_reset_core_locked(
+				d, c, false, LITENPU_ERR_CORE_RESET, 0u, false);
+	}
+	litenpu_dev_unlock(d);
+}
 static u32 reg_read(struct npu_dev *nd, u32 c, u32 o)
 { (void)nd; (void)c; (void)o; return 0u; }
 static void reg_write(struct npu_dev *nd, u32 c, u32 o, u32 v)
@@ -2869,7 +3010,9 @@ class TestMf23BackendKernel(unittest.TestCase):
                 "-std=gnu99", "-O1", "-g", "-fno-omit-frame-pointer",
                 "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-function", "-Wno-unused-parameter",
-                *cls.san, *cls.inc, str(src), "-pthread", "-o", str(exe),
+                *cls.san, *cls.inc,
+                str(src), str(_REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
+                "-pthread", "-o", str(exe),
             ]
         )
         return exe
@@ -2958,6 +3101,9 @@ class TestMf23BackendKernel(unittest.TestCase):
             "bo_ioctl_per_bo_counts",
             "graph_create_v2_zero_reloc_ok",
             "graph_create_v2_setbase_strips_token",
+            "graph_create_v2_legacy_reloc_rejected",
+            "graph_create_v2_nonzero_setbase_rejected",
+            "graph_create_v2_bad_reloc_flags_rejected",
             "flag_unknown_rejected",
             "flag_spread_rejected",
             "flag_spread_group_rejected",

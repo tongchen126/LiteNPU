@@ -22,6 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import struct
@@ -69,10 +70,504 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUILD_DIR = get_build_dir("refactor", "P3A", "contract_tests_1")
 _PROBE_SRC = _REPO_ROOT / "test" / "c_fixtures" / "plan_contract_probe.c"
 _VALIDATOR_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
+_SHARED_BINDING_SRC = (
+    _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"
+)
 
 _TEMPLATE_BYTES = int(ps.LP_HW_TILE_DESC_BYTES)
 _RELOC_BYTES = int(ps.LP_RELOC_BYTES)
 _STEP_BYTES = int(ps.LP_STEP_BYTES)
+
+_RELOC_BINDING_PROBE_SRC = r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "litenpu_reloc_binding.h"
+
+static int g_fail;
+
+#define CHECK(name, cond) do { \
+    if (cond) printf("PASS %s\n", name); \
+    else { printf("FAIL %s line %d\n", name, __LINE__); g_fail++; } \
+} while (0)
+
+int main(void)
+{
+    uint32_t words[LP_HWD_FIELD_COUNT];
+    uint32_t w15;
+    uint32_t nbytes;
+    uint8_t space;
+    uint32_t cfg;
+    uint64_t value;
+    uint64_t span;
+    uint8_t access[LP_RELOC_BINDING_SPACE_COUNT];
+    uint8_t templates[2u * LP_HWD_BYTES];
+    lp_reloc_binding_reloc_t rel;
+    lp_reloc_binding_reloc_t table[2];
+    lp_reloc_binding_target_t target;
+    lp_hwd_eval_result_t eval;
+    uint32_t used_mask;
+    int rc;
+
+    CHECK("flag_parity_with_uapi",
+          LP_RELOC_BINDING_FLAG_READ == 1u &&
+          LP_RELOC_BINDING_FLAG_WRITE == 2u &&
+          LP_RELOC_BINDING_FLAG_NO_SYNC == 4u &&
+          LP_RELOC_BINDING_FLAG_MASK == 7u &&
+          LP_RELOC_BINDING_SPACE_COUNT == 8u);
+
+    CHECK("width_kind_flags_validators",
+          lp_reloc_binding_width_valid((uint8_t)LP_RELOC_WIDTH_32) == 1 &&
+          lp_reloc_binding_width_valid((uint8_t)LP_RELOC_WIDTH_64) == 1 &&
+          lp_reloc_binding_width_valid(16u) == 0 &&
+          lp_reloc_binding_kind_valid((uint8_t)LP_RELOC_KIND_ABS_BASE) == 1 &&
+          lp_reloc_binding_kind_valid((uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) == 1 &&
+          lp_reloc_binding_kind_valid(2u) == 0 &&
+          lp_reloc_binding_flags_valid(0u) == 1 &&
+          lp_reloc_binding_flags_valid(1u) == 0 &&
+          lp_reloc_binding_expected_opcode(
+              (uint8_t)LP_RELOC_WIDTH_32, &cfg) == LP_RELOC_BINDING_OK &&
+          cfg == LP_HWD_DESC_OPCODE_TILE &&
+          lp_reloc_binding_expected_opcode(
+              (uint8_t)LP_RELOC_WIDTH_64, &cfg) == LP_RELOC_BINDING_OK &&
+          cfg == LP_HWD_DESC_OPCODE_OP_SET_BASE &&
+          lp_reloc_binding_expected_opcode(16u, &cfg) ==
+              LP_RELOC_BINDING_ERR_INVALID &&
+          lp_reloc_binding_expected_opcode(
+              (uint8_t)LP_RELOC_WIDTH_32, 0) ==
+              LP_RELOC_BINDING_ERR_INVALID &&
+          lp_reloc_binding_opcode_valid(
+              (uint8_t)LP_RELOC_WIDTH_32,
+              (uint32_t)LP_HWD_DESC_OPCODE_TILE) == 1 &&
+          lp_reloc_binding_opcode_valid(
+              (uint8_t)LP_RELOC_WIDTH_32,
+              (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) == 0 &&
+          lp_reloc_binding_opcode_valid(
+              (uint8_t)LP_RELOC_WIDTH_64,
+              (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) == 1 &&
+          lp_reloc_binding_opcode_valid(
+              (uint8_t)LP_RELOC_WIDTH_64,
+              (uint32_t)LP_HWD_DESC_OPCODE_TILE) == 0 &&
+          lp_reloc_binding_opcode_valid(16u, 0u) == 0);
+    CHECK("width_bytes_32_64",
+          lp_reloc_binding_width_bytes((uint8_t)LP_RELOC_WIDTH_32, &nbytes) ==
+              LP_RELOC_BINDING_OK && nbytes == 4u &&
+          lp_reloc_binding_width_bytes((uint8_t)LP_RELOC_WIDTH_64, &nbytes) ==
+              LP_RELOC_BINDING_OK && nbytes == 8u &&
+          lp_reloc_binding_width_bytes(16u, &nbytes) ==
+              LP_RELOC_BINDING_ERR_INVALID &&
+          lp_reloc_binding_width_bytes((uint8_t)LP_RELOC_WIDTH_32, 0) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+    CHECK("validate_fields_structural",
+          lp_reloc_binding_validate_fields((uint8_t)LP_RELOC_WIDTH_32,
+              (uint8_t)LP_RELOC_KIND_ABS_BASE, 0u, 0u) == LP_RELOC_BINDING_OK &&
+          lp_reloc_binding_validate_fields((uint8_t)LP_RELOC_WIDTH_64,
+              (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET, 0u, 0u) ==
+              LP_RELOC_BINDING_OK &&
+          lp_reloc_binding_validate_fields((uint8_t)LP_RELOC_WIDTH_32,
+              (uint8_t)LP_RELOC_KIND_ABS_BASE, 1u, 0u) ==
+              LP_RELOC_BINDING_ERR_INVALID &&
+          lp_reloc_binding_validate_fields((uint8_t)LP_RELOC_WIDTH_64,
+              (uint8_t)LP_RELOC_KIND_ABS_BASE, 0u, 1u) ==
+              LP_RELOC_BINDING_ERR_INVALID &&
+          lp_reloc_binding_validate_fields(48u,
+              (uint8_t)LP_RELOC_KIND_ABS_BASE, 0u, 0u) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+    CHECK("space_policy",
+          lp_reloc_binding_space_valid(0u) == 1 &&
+          lp_reloc_binding_space_valid(7u) == 1 &&
+          lp_reloc_binding_space_valid(8u) == 0 &&
+          lp_reloc_binding_space_bindable(0u) == 0 &&
+          lp_reloc_binding_space_bindable(1u) == 1 &&
+          lp_reloc_binding_space_bindable(6u) == 1 &&
+          lp_reloc_binding_space_bindable(7u) == 0 &&
+          lp_reloc_binding_space_set_base_valid(0u) == 1 &&
+          lp_reloc_binding_space_set_base_valid(6u) == 1 &&
+          lp_reloc_binding_space_set_base_valid(7u) == 0);
+    CHECK("alignment_and_fit",
+          lp_reloc_binding_field_offset_aligned(
+              (uint8_t)LP_RELOC_WIDTH_32, 16u) == 1 &&
+          lp_reloc_binding_field_offset_aligned(
+              (uint8_t)LP_RELOC_WIDTH_32, 18u) == 0 &&
+          lp_reloc_binding_field_offset_aligned(
+              (uint8_t)LP_RELOC_WIDTH_64, 4u) == 1 &&
+          lp_reloc_binding_target_fits(56u, (uint8_t)LP_RELOC_WIDTH_64) == 1 &&
+          lp_reloc_binding_target_fits(60u, (uint8_t)LP_RELOC_WIDTH_64) == 0 &&
+          lp_reloc_binding_target_fits(61u, (uint8_t)LP_RELOC_WIDTH_32) == 0);
+
+    CHECK("width32_field_whitelist",
+          lp_reloc_binding_reloc32_field_allowed(
+              LP_HWD_FIELD_IN_BASE_OFFSET) == 1 &&
+          lp_reloc_binding_reloc32_field_allowed(
+              LP_HWD_FIELD_WEIGHT_BASE_OFFSET) == 1 &&
+          lp_reloc_binding_reloc32_field_allowed(
+              LP_HWD_FIELD_EPI_BASE_OFFSET) == 1 &&
+          lp_reloc_binding_reloc32_field_allowed(
+              LP_HWD_FIELD_OUT_BASE_OFFSET) == 1 &&
+          lp_reloc_binding_reloc32_field_allowed(
+              LP_HWD_FIELD_IN2_BASE_OFFSET) == 1 &&
+          lp_reloc_binding_reloc32_field_allowed(
+              LP_HWD_FIELD_IN2_STRIDE_OFFSET) == 1 &&
+          lp_reloc_binding_reloc32_field_allowed(
+              LP_HWD_FIELD_IN_ROW_STRIDE_OFFSET) == 0 &&
+          lp_reloc_binding_reloc32_field_allowed(
+              LP_HWD_FIELD_K_LEN_OFFSET) == 0);
+    {
+        uint8_t index = 0xFFu;
+        CHECK("width32_field_index_mapping",
+              lp_reloc_binding_reloc32_field_index(
+                  LP_HWD_FIELD_IN_BASE_OFFSET, &index) ==
+                  LP_RELOC_BINDING_OK && index == 0u &&
+              lp_reloc_binding_reloc32_field_index(
+                  LP_HWD_FIELD_WEIGHT_BASE_OFFSET, &index) ==
+                  LP_RELOC_BINDING_OK && index == 1u &&
+              lp_reloc_binding_reloc32_field_index(
+                  LP_HWD_FIELD_EPI_BASE_OFFSET, &index) ==
+                  LP_RELOC_BINDING_OK && index == 2u &&
+              lp_reloc_binding_reloc32_field_index(
+                  LP_HWD_FIELD_OUT_BASE_OFFSET, &index) ==
+                  LP_RELOC_BINDING_OK && index == 3u &&
+              lp_reloc_binding_reloc32_field_index(
+                  LP_HWD_FIELD_IN2_BASE_OFFSET, &index) ==
+                  LP_RELOC_BINDING_OK && index == 4u &&
+              lp_reloc_binding_reloc32_field_index(
+                  LP_HWD_FIELD_IN2_STRIDE_OFFSET, &index) ==
+                  LP_RELOC_BINDING_OK && index == 5u &&
+              lp_reloc_binding_reloc32_field_index(
+                  LP_HWD_FIELD_K_LEN_OFFSET, &index) ==
+                  LP_RELOC_BINDING_ERR_INVALID &&
+              lp_reloc_binding_reloc32_field_index(
+                  LP_HWD_FIELD_IN_BASE_OFFSET, 0) ==
+                  LP_RELOC_BINDING_ERR_INVALID);
+    }
+
+    w15 = lp_hwd_pack_addr_space_cfg(
+        (uint8_t)LP_HWD_SPACE_INPUT, (uint8_t)LP_HWD_SPACE_WEIGHTS,
+        (uint8_t)LP_HWD_SPACE_LUT, (uint8_t)LP_HWD_SPACE_OUTPUT,
+        (uint8_t)LP_HWD_SPACE_ARENA, (uint8_t)LP_HWD_SPACE_AUX_KV,
+        0u, 0u, (uint8_t)LP_HWD_DESC_OPCODE_TILE);
+    CHECK("width32_space_mapping",
+          lp_reloc_binding_reloc32_space_get(
+              w15, LP_HWD_FIELD_IN_BASE_OFFSET, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_INPUT &&
+          lp_reloc_binding_reloc32_space_get(
+              w15, LP_HWD_FIELD_WEIGHT_BASE_OFFSET, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_WEIGHTS &&
+          lp_reloc_binding_reloc32_space_get(
+              w15, LP_HWD_FIELD_EPI_BASE_OFFSET, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_LUT &&
+          lp_reloc_binding_reloc32_space_get(
+              w15, LP_HWD_FIELD_OUT_BASE_OFFSET, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_OUTPUT &&
+          lp_reloc_binding_reloc32_space_get(
+              w15, LP_HWD_FIELD_IN2_BASE_OFFSET, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_ARENA &&
+          lp_reloc_binding_reloc32_space_get(
+              w15, LP_HWD_FIELD_IN2_STRIDE_OFFSET, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_AUX_KV &&
+          lp_reloc_binding_reloc32_space_get(
+              w15, LP_HWD_FIELD_K_LEN_OFFSET, &space) ==
+              LP_RELOC_BINDING_ERR_INVALID &&
+          lp_reloc_binding_reloc32_space_get(
+              w15, LP_HWD_FIELD_IN_BASE_OFFSET, 0) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+    CHECK("width32_space_set_roundtrip",
+          lp_reloc_binding_reloc32_space_set(
+              w15, LP_HWD_FIELD_IN2_STRIDE_OFFSET,
+              (uint8_t)LP_HWD_SPACE_ONCHIP, &cfg) == LP_RELOC_BINDING_OK &&
+          lp_hwd_get_addr_space_cfg_lut_space(cfg) == LP_HWD_SPACE_ONCHIP &&
+          lp_reloc_binding_reloc32_space_set(
+              w15, LP_HWD_FIELD_K_LEN_OFFSET, 1u, &cfg) ==
+              LP_RELOC_BINDING_ERR_INVALID &&
+          lp_reloc_binding_reloc32_space_set(
+              w15, LP_HWD_FIELD_OUT_BASE_OFFSET, 8u, &cfg) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+    CHECK("desc_slot_space_mapping",
+          lp_reloc_binding_desc_slot_space_get(w15, 0u, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_INPUT &&
+          lp_reloc_binding_desc_slot_space_get(w15, 1u, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_WEIGHTS &&
+          lp_reloc_binding_desc_slot_space_get(w15, 2u, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_LUT &&
+          lp_reloc_binding_desc_slot_space_get(w15, 3u, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_OUTPUT &&
+          lp_reloc_binding_desc_slot_space_get(w15, 4u, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_ARENA &&
+          lp_reloc_binding_desc_slot_space_get(w15, 5u, &space) ==
+              LP_RELOC_BINDING_OK && space == LP_HWD_SPACE_AUX_KV &&
+          lp_reloc_binding_desc_slot_space_get(w15, 6u, &space) ==
+              LP_RELOC_BINDING_ERR_INVALID &&
+          lp_reloc_binding_desc_slot_space_get(w15, 0u, 0) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+
+    lp_hwd_words_zero(words);
+    words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD] = w15;
+    words[LP_HWD_FIELD_OUT_BASE_WORD] = 123u;
+    memset(&rel, 0, sizeof(rel));
+    rel.field_offset = LP_HWD_FIELD_OUT_BASE_OFFSET;
+    rel.width = (uint8_t)LP_RELOC_WIDTH_32;
+    rel.kind = (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET;
+    rel.space_id = (uint8_t)LP_HWD_SPACE_OUTPUT;
+    rel.offset = 64u;
+    rc = lp_reloc_binding_resolve_target(words, &rel, 0u, &target);
+    CHECK("width32_base_plus_offset_resolve",
+          rc == LP_RELOC_BINDING_OK && target.width == LP_RELOC_WIDTH_32 &&
+          target.opcode == LP_HWD_DESC_OPCODE_TILE &&
+          target.space_id == LP_HWD_SPACE_OUTPUT &&
+          target.is_set_base == 0u && target.field_word ==
+              LP_HWD_FIELD_OUT_BASE_WORD && target.value == 64u);
+    CHECK("width32_patch_words",
+          lp_reloc_binding_patch_words(words, &target) ==
+              LP_RELOC_BINDING_OK &&
+          lp_hwd_get_field_word(words, LP_HWD_FIELD_OUT_BASE_WORD) == 64u);
+    rel.kind = (uint8_t)LP_RELOC_KIND_ABS_BASE;
+    rel.offset = 0x1234u;
+    rc = lp_reloc_binding_resolve_target(words, &rel, 0u, &target);
+    CHECK("width32_abs_base_resolve_zero",
+          rc == LP_RELOC_BINDING_OK && target.value == 0ULL &&
+          lp_reloc_binding_patch_words(words, &target) ==
+              LP_RELOC_BINDING_OK &&
+          lp_hwd_get_field_word(words, LP_HWD_FIELD_OUT_BASE_WORD) == 0u);
+    rel.space_id = (uint8_t)LP_HWD_SPACE_ARENA;
+    CHECK("width32_space_mismatch_reject",
+          lp_reloc_binding_resolve_target(words, &rel, 0u, &target) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+    rel.space_id = LP_RELOC_BINDING_SPACE_ANY;
+    CHECK("width32_space_any_accept",
+          lp_reloc_binding_resolve_target(words, &rel, 0u, &target) ==
+              LP_RELOC_BINDING_OK);
+    rel.space_id = (uint8_t)LP_HWD_SPACE_OUTPUT;
+    rel.offset = 0x100000000ULL;
+    CHECK("width32_offset_u32_reject",
+          lp_reloc_binding_resolve_target(words, &rel, 0u, &target) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+    rel.offset = 0u;
+    rel.field_offset = LP_HWD_FIELD_K_LEN_OFFSET;
+    CHECK("width32_disallowed_field_reject",
+          lp_reloc_binding_resolve_target(words, &rel, 0u, &target) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+
+    lp_hwd_desc_make_set_base(words, (uint8_t)LP_HWD_SPACE_OUTPUT, 0ULL, 1u);
+    memset(&rel, 0, sizeof(rel));
+    rel.field_offset = LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET;
+    rel.width = (uint8_t)LP_RELOC_WIDTH_64;
+    rel.kind = (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET;
+    rel.space_id = (uint8_t)LP_HWD_SPACE_OUTPUT;
+    rel.offset = 0x200ULL;
+    rc = lp_reloc_binding_resolve_target(
+        words, &rel,
+        LP_RELOC_BINDING_CHECK_SPACE_BINDABLE |
+        LP_RELOC_BINDING_CHECK_SET_BASE_ZERO_PAYLOAD, &target);
+    CHECK("width64_set_base_resolve",
+          rc == LP_RELOC_BINDING_OK && target.width == LP_RELOC_WIDTH_64 &&
+          target.opcode == LP_HWD_DESC_OPCODE_OP_SET_BASE &&
+          target.space_id == LP_HWD_SPACE_OUTPUT &&
+          target.irq_fence == 1u && target.is_set_base == 1u &&
+          target.value == 0x200ULL);
+    CHECK("width64_patch_noop",
+          lp_reloc_binding_patch_words(words, &target) == LP_RELOC_BINDING_OK &&
+          lp_hwd_get_addr_space_cfg_opcode(
+              lp_hwd_get_field_word(
+                  words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD)) ==
+              LP_HWD_DESC_OPCODE_OP_SET_BASE);
+    {
+        uint32_t emit_words[LP_HWD_FIELD_COUNT];
+        uint32_t ref_words[LP_HWD_FIELD_COUNT];
+        lp_hwd_words_zero(emit_words);
+        lp_hwd_words_zero(ref_words);
+        lp_reloc_binding_emit_set_base(
+            emit_words, (uint8_t)LP_HWD_SPACE_OUTPUT, 0x200ULL, 0u);
+        lp_hwd_desc_make_set_base(
+            ref_words, (uint8_t)LP_HWD_SPACE_OUTPUT, 0x200ULL, 0u);
+        CHECK("width64_emit_set_base_wrapper",
+              memcmp(emit_words, ref_words, sizeof(emit_words)) == 0);
+    }
+    words[LP_HWD_FIELD_IN_BASE_WORD] = 1u;
+    CHECK("width64_nonzero_payload_reject",
+          lp_reloc_binding_resolve_target(
+              words, &rel,
+              LP_RELOC_BINDING_CHECK_SPACE_BINDABLE |
+              LP_RELOC_BINDING_CHECK_SET_BASE_ZERO_PAYLOAD, &target) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+    memset(words, 0, sizeof(words));
+    words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD] = w15;
+    rel.width = (uint8_t)LP_RELOC_WIDTH_64;
+    rel.field_offset = LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET;
+    CHECK("width64_on_tile_reject",
+          lp_reloc_binding_resolve_target(words, &rel, 0u, &target) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+    rel.width = (uint8_t)LP_RELOC_WIDTH_32;
+    rel.field_offset = LP_HWD_FIELD_OUT_BASE_OFFSET;
+    lp_hwd_desc_make_set_base(words, (uint8_t)LP_HWD_SPACE_OUTPUT, 0ULL, 0u);
+    CHECK("width32_on_set_base_reject",
+          lp_reloc_binding_resolve_target(words, &rel, 0u, &target) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+
+    CHECK("resolve_value_abs_plus_offset_bias",
+          lp_reloc_binding_resolve_value(
+              (uint8_t)LP_RELOC_WIDTH_64, (uint8_t)LP_RELOC_KIND_ABS_BASE,
+              0x1000ULL, 0x200ULL, -0x80, &value) == LP_RELOC_BINDING_OK &&
+          value == 0x0F80ULL &&
+          lp_reloc_binding_resolve_value(
+              (uint8_t)LP_RELOC_WIDTH_64,
+              (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET,
+              0x1000ULL, 0x200ULL, 0x10, &value) == LP_RELOC_BINDING_OK &&
+          value == 0x1210ULL &&
+          lp_reloc_binding_resolve_value(
+              (uint8_t)LP_RELOC_WIDTH_32, (uint8_t)LP_RELOC_KIND_ABS_BASE,
+              0x100000000ULL, 0ULL, 0, &value) ==
+              LP_RELOC_BINDING_ERR_BOUNDS &&
+          lp_reloc_binding_resolve_value(
+              (uint8_t)LP_RELOC_WIDTH_64,
+              (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET,
+              0xFFFFFFFFFFFFFFF0ULL, 0x20ULL, 0, &value) ==
+              LP_RELOC_BINDING_ERR_BOUNDS &&
+          lp_reloc_binding_resolve_value(
+              (uint8_t)LP_RELOC_WIDTH_32, (uint8_t)LP_RELOC_KIND_ABS_BASE,
+              0u, 0u, -1, &value) == LP_RELOC_BINDING_ERR_BOUNDS);
+
+    {
+        uint8_t tpl[LP_HWD_BYTES];
+        memset(tpl, 0, sizeof(tpl));
+        CHECK("template_store_le32_le64",
+              lp_reloc_binding_store_template_value(
+                  tpl, (uint32_t)sizeof(tpl), 16u,
+                  (uint8_t)LP_RELOC_WIDTH_32, 0x11223344ULL) ==
+                  LP_RELOC_BINDING_OK &&
+              lp_hwd_load_le32(tpl + 16u) == 0x11223344u &&
+              lp_reloc_binding_store_template_value(
+                  tpl, (uint32_t)sizeof(tpl), 4u,
+                  (uint8_t)LP_RELOC_WIDTH_64, 0x5566778899AABBCCULL) ==
+                  LP_RELOC_BINDING_OK &&
+              lp_hwd_load_le32(tpl + 4u) == 0x99AABBCCu &&
+              lp_hwd_load_le32(tpl + 8u) == 0x55667788u &&
+              lp_reloc_binding_store_template_value(
+                  tpl, (uint32_t)sizeof(tpl), 60u,
+                  (uint8_t)LP_RELOC_WIDTH_64, 1ULL) ==
+                  LP_RELOC_BINDING_ERR_BOUNDS &&
+              lp_reloc_binding_store_template_value(
+                  tpl, (uint32_t)sizeof(tpl), 0u,
+                  (uint8_t)LP_RELOC_WIDTH_32, 0x100000000ULL) ==
+                  LP_RELOC_BINDING_ERR_BOUNDS);
+    }
+
+    CHECK("overlap_bounds_addr_span",
+          lp_reloc_binding_ranges_overlap(0ULL, 4u, 4ULL, 4u) == 0 &&
+          lp_reloc_binding_ranges_overlap(0ULL, 4u, 3ULL, 4u) == 1 &&
+          lp_reloc_binding_ranges_overlap(
+              0xFFFFFFFFFFFFFFFCULL, 8u, 0ULL, 1u) == 0 &&
+          lp_reloc_binding_ranges_overlap(0ULL, 0u, 0ULL, 0u) == 0 &&
+          lp_reloc_binding_bounds_check(0ULL, 128ULL, 64ULL, 64ULL) ==
+              LP_RELOC_BINDING_OK &&
+          lp_reloc_binding_bounds_check(1ULL, 128ULL, 64ULL, 64ULL) ==
+              LP_RELOC_BINDING_ERR_BOUNDS &&
+          lp_reloc_binding_bounds_check(128ULL, 128ULL, 0ULL, 0ULL) ==
+              LP_RELOC_BINDING_ERR_BOUNDS &&
+          lp_reloc_binding_range_fits(0ULL, 0ULL, 0ULL) == 1 &&
+          lp_reloc_binding_range_fits(10ULL, 0ULL, 10ULL) == 1 &&
+          lp_reloc_binding_range_fits(10ULL, 1ULL, 10ULL) == 0 &&
+          lp_reloc_binding_range_fits(11ULL, 0ULL, 10ULL) == 0 &&
+          lp_reloc_binding_range_fits(
+              0ULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL) == 1 &&
+          lp_reloc_binding_span_bytes(64ULL, 64ULL, &span) ==
+              LP_RELOC_BINDING_OK && span == 128ULL &&
+          lp_reloc_binding_span_bytes(
+              0xFFFFFFFFFFFFFFFFULL, 1ULL, &span) ==
+              LP_RELOC_BINDING_ERR_BOUNDS &&
+          lp_reloc_binding_addr_fits(0ULL, 0x100ULL, 48u) == 1 &&
+          lp_reloc_binding_addr_fits(0xFFFFFFFFFFFFULL, 1ULL, 48u) == 1 &&
+          lp_reloc_binding_addr_fits(0xFFFFFFFFFFFFULL, 2ULL, 48u) == 0 &&
+          lp_reloc_binding_addr_fits(0x1000000000000ULL, 1ULL, 48u) == 0 &&
+          lp_reloc_binding_addr_fits(0xFFFFFFFFFFFFFFFFULL, 1ULL, 64u) == 1);
+
+    /* Table-level validation shared by kernel-shared/userspace callers. */
+    lp_hwd_words_zero(words);
+    words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD] = w15;
+    words[LP_HWD_FIELD_OUT_BASE_WORD] = 0u;
+    lp_hwd_desc_pack(words, templates);
+    lp_hwd_desc_make_set_base(words, (uint8_t)LP_HWD_SPACE_OUTPUT, 0ULL, 0u);
+    lp_hwd_desc_pack(words, templates + LP_HWD_BYTES);
+    memset(table, 0, sizeof(table));
+    table[0].template_index = 0u;
+    table[0].field_offset = LP_HWD_FIELD_OUT_BASE_OFFSET;
+    table[0].offset = 64u;
+    table[0].width = (uint8_t)LP_RELOC_WIDTH_32;
+    table[0].kind = (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET;
+    table[0].space_id = (uint8_t)LP_HWD_SPACE_OUTPUT;
+    table[1].template_index = 1u;
+    table[1].field_offset = LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET;
+    table[1].offset = 0x200u;
+    table[1].width = (uint8_t)LP_RELOC_WIDTH_64;
+    table[1].kind = (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET;
+    table[1].space_id = (uint8_t)LP_HWD_SPACE_OUTPUT;
+    used_mask = 0u;
+    rc = lp_reloc_binding_validate_reloc_table(
+        table, 2u, 2u, templates, (uint32_t)sizeof(templates),
+        LP_RELOC_BINDING_CHECK_SPACE_BINDABLE |
+        LP_RELOC_BINDING_CHECK_SET_BASE_ZERO_PAYLOAD, &used_mask);
+    CHECK("table_validate_ok",
+          rc == LP_RELOC_BINDING_OK &&
+          used_mask == (1u << LP_HWD_SPACE_OUTPUT));
+    table[1].field_offset = 8u;
+    CHECK("table_validate_width64_field_reject",
+          lp_reloc_binding_validate_reloc_table(
+              table, 2u, 2u, templates, (uint32_t)sizeof(templates),
+              LP_RELOC_BINDING_CHECK_SPACE_BINDABLE, &used_mask) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+    table[1] = table[0];
+    CHECK("table_validate_overlap_reject",
+          lp_reloc_binding_validate_reloc_table(
+              table, 2u, 2u, templates, (uint32_t)sizeof(templates),
+              LP_RELOC_BINDING_CHECK_SPACE_BINDABLE, &used_mask) ==
+              LP_RELOC_BINDING_ERR_OVERLAP);
+    table[0].space_id = 0u;
+    CHECK("table_validate_space_reject",
+          lp_reloc_binding_validate_reloc_table(
+              table, 1u, 2u, templates, (uint32_t)sizeof(templates),
+              LP_RELOC_BINDING_CHECK_SPACE_BINDABLE, &used_mask) ==
+              LP_RELOC_BINDING_ERR_INVALID);
+
+    memset(access, 0, sizeof(access));
+    memset(&eval, 0, sizeof(eval));
+    eval.used_operands = (1u << LP_HWD_ROLE_IN) |
+                         (1u << LP_HWD_ROLE_WEIGHT) |
+                         (1u << LP_HWD_ROLE_OUT) |
+                         (1u << LP_HWD_ROLE_LUT);
+    eval.operand_space[LP_HWD_ROLE_IN] = (uint8_t)LP_HWD_SPACE_INPUT;
+    eval.operand_space[LP_HWD_ROLE_WEIGHT] = (uint8_t)LP_HWD_SPACE_WEIGHTS;
+    eval.operand_space[LP_HWD_ROLE_OUT] = (uint8_t)LP_HWD_SPACE_OUTPUT;
+    eval.operand_space[LP_HWD_ROLE_LUT] = (uint8_t)LP_HWD_SPACE_LUT;
+    lp_reloc_binding_note_descriptor_access(access, &eval);
+    CHECK("access_derivation_roles",
+          access[LP_HWD_SPACE_INPUT] == LP_RELOC_BINDING_FLAG_READ &&
+          access[LP_HWD_SPACE_WEIGHTS] == LP_RELOC_BINDING_FLAG_READ &&
+          access[LP_HWD_SPACE_OUTPUT] == LP_RELOC_BINDING_FLAG_WRITE &&
+          access[LP_HWD_SPACE_LUT] == LP_RELOC_BINDING_FLAG_READ &&
+          access[LP_HWD_SPACE_ARENA] == 0u &&
+          lp_reloc_binding_binding_flags_for_space(
+              access, (uint8_t)LP_HWD_SPACE_OUTPUT, 0u) ==
+              LP_RELOC_BINDING_FLAG_WRITE &&
+          lp_reloc_binding_binding_flags_for_space(
+              access, (uint8_t)LP_HWD_SPACE_OUTPUT, 1u) ==
+              (LP_RELOC_BINDING_FLAG_WRITE | LP_RELOC_BINDING_FLAG_NO_SYNC) &&
+          lp_reloc_binding_binding_flags_for_space(
+              access, (uint8_t)LP_HWD_SPACE_ARENA, 0u) == 0u &&
+          lp_reloc_binding_binding_flags_for_space(
+              access, (uint8_t)LP_HWD_SPACE_ARENA, 1u) ==
+              LP_RELOC_BINDING_FLAG_NO_SYNC &&
+          lp_reloc_binding_binding_flags_for_space(
+              access, 99u, 0u) == 0u &&
+          lp_reloc_binding_binding_flags(
+              LP_RELOC_BINDING_FLAG_READ |
+              LP_RELOC_BINDING_FLAG_WRITE, 1u) ==
+              (LP_RELOC_BINDING_FLAG_READ | LP_RELOC_BINDING_FLAG_WRITE |
+               LP_RELOC_BINDING_FLAG_NO_SYNC));
+
+    printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
+    return g_fail ? 1 : 0;
+}
+'''
 
 _EXPECTED_SLOT_SPACE = {
     BUFFER_SLOT_INPUT: int(AddrSpaceID.INPUT),
@@ -115,6 +610,7 @@ def _compile_probe(binary_name: str) -> Path | None:
         f"-I{_REPO_ROOT / 'driver' / 'include' / 'internal'}",
         str(_PROBE_SRC),
         str(_VALIDATOR_SRC),
+        str(_SHARED_BINDING_SRC),
         "-o",
         str(out),
     ]
@@ -1454,6 +1950,227 @@ class TestRelocContract(unittest.TestCase):
             c_rc, c_patched = self._probe_apply(case.templates, case.relocs, bases)
             self.assertEqual(c_rc, 0)
             self.assertEqual(c_patched, py_patched)
+
+    def test_c_shared_reloc_binding_helper_single_authority_contract(self) -> None:
+        cc = _find_cc()
+        if not cc:
+            self.skipTest("no C compiler ($CC / gcc) available")
+        _BUILD_DIR.mkdir(parents=True, exist_ok=True)
+        probe_src = _BUILD_DIR / "reloc_binding_contract_probe.c"
+        probe_src.write_text(_RELOC_BINDING_PROBE_SRC, encoding="utf-8")
+        probe_bin = _BUILD_DIR / "reloc_binding_contract_probe"
+        cmd = [
+            *cc,
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            f"-I{_REPO_ROOT / 'driver' / 'include' / 'internal'}",
+            str(probe_src),
+            str(_SHARED_BINDING_SRC),
+            "-o",
+            str(probe_bin),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        self.assertEqual(
+            proc.returncode,
+            0,
+            "failed to compile shared reloc/binding helper probe:\n"
+            + proc.stdout + proc.stderr,
+        )
+        run = subprocess.run(
+            [str(probe_bin)], capture_output=True, text=True, timeout=60
+        )
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("RESULT OK", run.stdout)
+        self.assertNotIn("FAIL ", run.stdout)
+        # Single-authority helper registration/ownership (P7.S1).
+        helper_h = (
+            _REPO_ROOT / "driver" / "include" / "internal"
+            / "litenpu_reloc_binding.h"
+        ).read_text(encoding="utf-8")
+        for symbol in (
+            "lp_reloc_binding_validate_fields",
+            "lp_reloc_binding_width_bytes",
+            "lp_reloc_binding_reloc32_field_allowed",
+            "lp_reloc_binding_reloc32_space_get",
+            "lp_reloc_binding_reloc32_space_set",
+            "lp_reloc_binding_resolve_target",
+            "lp_reloc_binding_patch_words",
+            "lp_reloc_binding_resolve_value",
+            "lp_reloc_binding_store_template_value",
+            "lp_reloc_binding_bounds_check",
+            "lp_reloc_binding_span_bytes",
+            "lp_reloc_binding_addr_fits",
+            "lp_reloc_binding_emit_set_base",
+            "lp_reloc_binding_note_descriptor_access",
+            "lp_reloc_binding_binding_flags",
+            "lp_reloc_binding_binding_flags_for_space",
+        ):
+            self.assertIn(symbol, helper_h)
+        self.assertIn(
+            "lp_reloc_binding_validate_reloc_table",
+            _SHARED_BINDING_SRC.read_text(encoding="utf-8"),
+        )
+
+    def test_shared_reloc_binding_single_authority_static_guard(self) -> None:
+        helper_h_rel = "driver/include/internal/litenpu_reloc_binding.h"
+        helper_c_rel = "driver/common/litenpu_reloc_binding.c"
+        driver_root = _REPO_ROOT / "driver"
+        prod_files: dict[str, str] = {}
+        for path in sorted(driver_root.rglob("*")):
+            if not path.is_file() or path.suffix not in (".c", ".h"):
+                continue
+            rel = path.relative_to(_REPO_ROOT).as_posix()
+            if "/build/" in rel or "/_stage/" in rel:
+                continue
+            prod_files[rel] = path.read_text(encoding="utf-8")
+        self.assertIn(helper_h_rel, prod_files)
+        self.assertIn(helper_c_rel, prod_files)
+        # No legacy/duplicate relocation field/space/flag helper dialects remain.
+        legacy_duplicate_names = (
+            "lp_pv_reloc32_field_allowed",
+            "lp_ld_reloc32_space",
+            "lp_ld_desc_space_slot",
+            "lp_ld_add_reloc_bias",
+            "rt_reloc32_operand_shift",
+            "npu_reloc_field_space",
+            "lp_hv_reloc32_field_allowed",
+            "lp_hd_desc_space_slot",
+            "sched_desc_make_set_base",
+        )
+        legacy_re = re.compile(
+            r"\b(?:" + "|".join(re.escape(n) for n in legacy_duplicate_names) + r")\b"
+        )
+        for rel, text in prod_files.items():
+            self.assertIsNone(
+                legacy_re.search(text),
+                f"duplicate legacy reloc/binding helper remains in {rel}",
+            )
+        # Only the shared helper header/implementation define lp_reloc_binding_*,
+        # and the implementation exports only the shared table validator.
+        def_re = re.compile(
+            r"\b(?:static\s+)?(?:inline\s+)?"
+            r"(?:int|void|uint8_t|uint32_t|uint64_t|bool)\s+"
+            r"(lp_reloc_binding_[A-Za-z0-9_]+)\s*\("
+        )
+        defined_by_file = {
+            rel: set(def_re.findall(text))
+            for rel, text in prod_files.items()
+            if def_re.search(text)
+        }
+        self.assertEqual(
+            set(defined_by_file), {helper_h_rel, helper_c_rel}
+        )
+        self.assertEqual(
+            defined_by_file[helper_c_rel],
+            {"lp_reloc_binding_validate_reloc_table"},
+        )
+        for required in (
+            "lp_reloc_binding_validate_fields",
+            "lp_reloc_binding_reloc32_field_allowed",
+            "lp_reloc_binding_reloc32_field_index",
+            "lp_reloc_binding_reloc32_space_get",
+            "lp_reloc_binding_reloc32_space_set",
+            "lp_reloc_binding_resolve_target",
+            "lp_reloc_binding_patch_words",
+            "lp_reloc_binding_resolve_value",
+            "lp_reloc_binding_store_template_value",
+            "lp_reloc_binding_bounds_check",
+            "lp_reloc_binding_span_bytes",
+            "lp_reloc_binding_range_fits",
+            "lp_reloc_binding_addr_fits",
+            "lp_reloc_binding_emit_set_base",
+            "lp_reloc_binding_note_descriptor_access",
+            "lp_reloc_binding_binding_flags",
+            "lp_reloc_binding_binding_flags_for_space",
+        ):
+            self.assertIn(required, defined_by_file[helper_h_rel], required)
+        # OP_SET_BASE descriptor emission is only wrapped by the shared helper.
+        for rel, text in prod_files.items():
+            if rel in (
+                helper_h_rel,
+                helper_c_rel,
+                "driver/include/internal/litenpu_hw_desc_contract_gen.h",
+            ):
+                continue
+            self.assertNotIn(
+                "lp_hwd_desc_make_set_base(", text,
+                f"{rel} must emit OP_SET_BASE via lp_reloc_binding_emit_set_base",
+            )
+        include_re = re.compile(
+            r'^\s*#\s*include\s*"litenpu_reloc_binding\.h"', re.MULTILINE
+        )
+        required_c_includer_stems = (
+            "driver/common/litenpu_reloc_binding",
+            "driver/common/litenpu_plan_validator",
+            "driver/common/litenpu_plan_loader",
+            "driver/common/litenpu_runtime",
+            "driver/common/litenpu_scheduler",
+            "driver/backends/backend_npu_dev",
+        )
+        required_includers = tuple(
+            stem + ".c" for stem in required_c_includer_stems
+        ) + (
+            "driver/include/internal/litenpu_cmd_builder.h",
+            "driver/include/internal/litenpu_scheduler.h",
+            "driver/kernel/core/npu_drv.h",
+        )
+        for rel in required_includers:
+            self.assertRegex(
+                prod_files[rel], include_re,
+                f"{rel} must include the shared reloc/binding helper",
+            )
+        required_calls = {
+            "driver/common/litenpu_plan_validator.c": (
+                "lp_reloc_binding_resolve_target(",
+                "lp_reloc_binding_validate_fields(",
+            ),
+            "driver/common/litenpu_plan_loader.c": (
+                "lp_reloc_binding_reloc32_space_get(",
+                "lp_reloc_binding_resolve_value(",
+            ),
+            "driver/common/litenpu_runtime.c": (
+                "lp_reloc_binding_reloc32_space_get(",
+                "lp_reloc_binding_reloc32_space_set(",
+            ),
+            "driver/common/litenpu_scheduler.c": (
+                "lp_reloc_binding_resolve_value(",
+                "lp_reloc_binding_emit_set_base(",
+                "lp_reloc_binding_addr_fits(",
+            ),
+            "driver/backends/backend_npu_dev.c": (
+                "lp_reloc_binding_bounds_check(",
+            ),
+            "driver/kernel/core/npu_graph.c": (
+                "lp_reloc_binding_resolve_target(",
+                "lp_reloc_binding_note_descriptor_access(",
+            ),
+            "driver/kernel/core/npu_queue.c": (
+                "lp_reloc_binding_binding_flags_for_space(",
+                "lp_reloc_binding_bounds_check(",
+                "lp_reloc_binding_span_bytes(",
+            ),
+        }
+        for rel, calls in required_calls.items():
+            for call in calls:
+                self.assertIn(call, prod_files[rel], f"{rel} missing {call}")
+        # Kernel binding flags are independently derived; backend only forwards
+        # BO identity/offset and does not synthesize READ/WRITE/NO_SYNC semantics.
+        backend_text = prod_files["driver/backends/backend_npu_dev.c"]
+        for token in ("NPU_BIND_READ", "NPU_BIND_WRITE", "NPU_BIND_NO_SYNC"):
+            self.assertNotIn(token, backend_text)
+        for token in ("cg->uapi_relocs", "ioc.relocs_ptr", "ioc.num_relocs"):
+            self.assertIn(token, backend_text)
+        self.assertIn("if (cg->num_relocs > 0u)", backend_text)
+        graph_text = prod_files["driver/kernel/core/npu_graph.c"]
+        for token in (
+            "LP_RELOC_BINDING_FLAG_READ == NPU_BIND_READ",
+            "LP_RELOC_BINDING_FLAG_WRITE == NPU_BIND_WRITE",
+            "LP_RELOC_BINDING_FLAG_NO_SYNC == NPU_BIND_NO_SYNC",
+        ):
+            self.assertIn(token, graph_text)
 
     def test_c_probe_negative_validate_and_apply_parity(self) -> None:
         self._require_probe()

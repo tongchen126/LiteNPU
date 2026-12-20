@@ -54,6 +54,7 @@ _INCLUDE_DIR = _REPO_ROOT / "driver" / "include" / "internal"
 _SOURCES = (
     ("litenpu_plan_loader", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"),
     ("litenpu_plan_validator", _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"),
+    ("litenpu_reloc_binding", _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
 )
 
 _PROBE_SRC = r'''

@@ -1398,6 +1398,7 @@ class TileLoopCValidatorParityTests(_PlanErrorAssertions, unittest.TestCase):
                 "-I",
                 str(include),
                 str(src),
+                str(_REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
                 "-o",
                 str(lib_path),
             ],

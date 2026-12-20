@@ -18,6 +18,7 @@
 #include "litenpu_backend.h"
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
+#include "litenpu_reloc_binding.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,9 +47,11 @@ typedef struct {
     litenpu_bo_t           *desc_bo;           /* Optional BO backing `descs` */
     uint32_t                num_descs;         /* Number of recorded 64B descriptors */
     uint32_t                max_descs;         /* Capacity of `descs` in descriptors */
-    litenpu_graph_reloc_t  *relocs;            /* Optional caller-provided `>4GB` relocation fixup array */
-    uint32_t                num_relocs;        /* Number of recorded relocation fixups */
+    litenpu_graph_reloc_t  *relocs;            /* Optional runtime scheduler `>4GB` OP_SET_BASE fixup array */
+    uint32_t                num_relocs;        /* Number of recorded runtime fixups */
     uint32_t                max_relocs;        /* Capacity of `relocs` */
+    const lp_reloc_binding_reloc_t *uapi_relocs; /* Optional canonical UAPI graph_reloc_v2-layout relocs (passed raw to kernel backend) */
+    uint32_t                num_uapi_relocs;   /* Number of canonical structural relocations in `uapi_relocs` */
     uint32_t                required_features; /* Accumulated `LITENPU_FEAT_*` mask */
     uint32_t                used_space_mask;   /* Bitmask of `AddrSpaceID`s referenced (`bits 0..7`) */
     bool                    finalized;         /* True after `litenpu_cmd_graph_finalize` succeeds */

@@ -90,11 +90,13 @@ class TestPhase6LintRules(unittest.TestCase):
         )
         self.assertTrue(result.ok)
         self.assertEqual(len(result.findings), len(result.baselined))
-        # P6.S1 baseline: 101 baselined findings (profiling probe source-list entry migrated to
-        # driver/sources.mk and removed from the baseline), 0 non-baselined, no new entries.
-        self.assertEqual(len(result.findings), 101)
+        # P7.S2 baseline: 100 baselined findings (profiling probe source-list entry
+        # migrated to driver/sources.mk at P6.S1; the kernel_core_userspace_include
+        # npu_queue.c litenpu_internal.h exception removed at P7.S2), 0 non-baselined,
+        # no new entries.
+        self.assertEqual(len(result.findings), 100)
         summary = result.summary()
-        self.assertEqual(summary["baselined"], 101)
+        self.assertEqual(summary["baselined"], 100)
         self.assertEqual(summary["non_baselined"], 0)
         for rule in _NEW_PHASE6_RULES:
             self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)

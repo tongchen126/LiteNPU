@@ -47,7 +47,7 @@ static sess_batch_runtime_t *sess_batch_runtime_get(litenpu_exec_core_t *core)
     dev = litenpu_exec_core_dev(core);
     if (st == NULL || st->async_slots == NULL || !st->async_slots_heap ||
         dev == NULL || dev->ops == NULL ||
-        litenpu_get_kernel_backend_ops(dev->ops) == NULL) {
+        !litenpu_sched_is_kernel_backend(dev)) {
         return NULL;
     }
     return &st->batch_runtime;

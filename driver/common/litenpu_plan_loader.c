@@ -18,6 +18,7 @@
 #include "litenpu_hw_desc_contract_gen.h"
 #include "litenpu_plan.h"
 #include "litenpu_reloc.h"
+#include "litenpu_reloc_binding.h"
 #include "litenpu_plan_loader.h"
 #include "litenpu_plan_loader_internal.h"
 #include "litenpu_plan_cache.h"
@@ -468,79 +469,6 @@ int lp_pkg_check_admission(
 
 /* Binding & Relocation Application ------------------------------------------------------------- */
 
-static uint32_t lp_ld_desc_space_slot(uint32_t w15, uint32_t slot)
-{
-    switch (slot) {
-    case 0u:
-        return lp_hwd_get_addr_space_cfg_in_space(w15);
-    case 1u:
-        return lp_hwd_get_addr_space_cfg_weight_space(w15);
-    case 2u:
-        return lp_hwd_get_addr_space_cfg_epi_space(w15);
-    case 3u:
-        return lp_hwd_get_addr_space_cfg_out_space(w15);
-    case 4u:
-        return lp_hwd_get_addr_space_cfg_in2_space(w15);
-    case 5u:
-        return lp_hwd_get_addr_space_cfg_lut_space(w15);
-    default:
-        return 0u;
-    }
-}
-
-static int lp_ld_reloc32_space(const uint8_t *desc, uint32_t intra, uint32_t *space_out)
-{
-    uint32_t w15 = lp_hwd_load_le32(desc + LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
-
-    if (intra == LP_HWD_FIELD_IN_BASE_OFFSET) {
-        *space_out = lp_hwd_get_addr_space_cfg_in_space(w15);
-    } else if (intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET) {
-        *space_out = lp_hwd_get_addr_space_cfg_weight_space(w15);
-    } else if (intra == LP_HWD_FIELD_EPI_BASE_OFFSET) {
-        *space_out = lp_hwd_get_addr_space_cfg_epi_space(w15);
-    } else if (intra == LP_HWD_FIELD_OUT_BASE_OFFSET) {
-        *space_out = lp_hwd_get_addr_space_cfg_out_space(w15);
-    } else if (intra == LP_HWD_FIELD_IN2_BASE_OFFSET) {
-        *space_out = lp_hwd_get_addr_space_cfg_in2_space(w15);
-    } else if (intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET) {
-        /* `in2_stride` carries the LUT base pointer in fused-LUT modes (engine w15[17:15]). */
-        *space_out = lp_hwd_get_addr_space_cfg_lut_space(w15);
-    } else {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    return LITENPU_OK;
-}
-
-static bool lp_ld_add_reloc_bias(
-    uint64_t  base,
-    uint64_t  offset,
-    int64_t   bias,
-    uint64_t *value_out)
-{
-    uint64_t sum;
-    uint64_t mag;
-
-    if (base > UINT64_MAX - offset) {
-        return false;
-    }
-    sum = base + offset;
-    if (bias < 0) {
-        /* Compute |bias| without negating INT64_MIN (C99 UB). */
-        mag = (uint64_t)(-(bias + 1)) + 1ULL;
-        if (sum < mag) {
-            return false;
-        }
-        *value_out = sum - mag;
-        return true;
-    }
-    mag = (uint64_t)bias;
-    if (sum > UINT64_MAX - mag) {
-        return false;
-    }
-    *value_out = sum + mag;
-    return true;
-}
-
 static int lp_ld_apply_value(
     const lp_slot_binding_t *bindings,
     uint32_t                 binding_count,
@@ -557,7 +485,8 @@ static int lp_ld_apply_value(
     uint32_t opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
     uint32_t slot = (uint32_t)rel->bo_slot;
     const lp_slot_binding_t *b;
-    uint64_t value;
+    uint64_t value = 0ULL;
+    uint32_t expected_opcode = 0u;
 
     if (slot >= binding_count || bindings == NULL || bindings[slot].valid == 0u) {
         *lhs_out = slot;
@@ -565,70 +494,69 @@ static int lp_ld_apply_value(
         return LITENPU_ERR_BAD_PACKAGE;
     }
     b = &bindings[slot];
-    if (b->space_id > (uint8_t)LP_HWD_SPACE_ONCHIP) {
+    if (!lp_reloc_binding_space_valid((uint32_t)b->space_id)) {
         *lhs_out = LP_HWD_SPACE_ONCHIP;
         *rhs_out = b->space_id;
         return LITENPU_ERR_BAD_PACKAGE;
     }
+    if (!lp_reloc_binding_width_valid(rel->width)) {
+        *lhs_out = LP_RELOC_WIDTH_32;
+        *rhs_out = rel->width;
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    if (lp_reloc_binding_expected_opcode(rel->width, &expected_opcode) !=
+        LP_RELOC_BINDING_OK) {
+        *lhs_out = LP_RELOC_WIDTH_32;
+        *rhs_out = rel->width;
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    if (!lp_reloc_binding_opcode_valid(rel->width, opcode)) {
+        *lhs_out = expected_opcode;
+        *rhs_out = opcode;
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
     if (rel->width == (uint8_t)LP_RELOC_WIDTH_32) {
         uint32_t intra = (uint32_t)(rel->template_byte_offset % LP_HWD_BYTES);
-        uint32_t space = 0u;
-        int rc;
-        if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_TILE) {
-            *lhs_out = LP_HWD_DESC_OPCODE_TILE;
-            *rhs_out = opcode;
+        uint8_t space8 = 0u;
+        uint32_t space;
+        uint64_t base;
+        uint64_t byte_offset;
+        if (lp_reloc_binding_reloc32_space_get(w15, intra, &space8) !=
+            LP_RELOC_BINDING_OK) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        rc = lp_ld_reloc32_space(desc, intra, &space);
-        if (rc != LITENPU_OK) {
-            return rc;
-        }
+        space = (uint32_t)space8;
         if (space != (uint32_t)b->space_id) {
             *lhs_out = space;
             *rhs_out = b->space_id;
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        if (rel->kind == (uint8_t)LP_RELOC_KIND_ABS_BASE) {
-            if (!lp_ld_add_reloc_bias(b->window_offset, 0ULL,
-                                      b->reloc_bias, &value)) {
-                *lhs_out = 0xFFFFFFFFu;
-                *rhs_out = 0xFFFFFFFFu;
-                return LITENPU_ERR_BAD_PACKAGE;
-            }
-        } else if (rel->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
-            if (!lp_ld_add_reloc_bias(b->window_offset,
-                                      (uint64_t)rel->bo_byte_offset,
-                                      b->reloc_bias, &value)) {
-                *lhs_out = 0xFFFFFFFFu;
-                *rhs_out = 0xFFFFFFFFu;
-                return LITENPU_ERR_BAD_PACKAGE;
-            }
-        } else {
+        if (!lp_reloc_binding_kind_valid(rel->kind)) {
             *lhs_out = LP_RELOC_KIND_ABS_BASE;
             *rhs_out = rel->kind;
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        if (value > 0xFFFFFFFFULL) {
+        base = b->window_offset;
+        byte_offset = (rel->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET)
+            ? (uint64_t)rel->bo_byte_offset : 0ULL;
+        if (lp_reloc_binding_resolve_value(rel->width, rel->kind, base,
+                                           byte_offset, b->reloc_bias,
+                                           &value) != LP_RELOC_BINDING_OK) {
             *lhs_out = 0xFFFFFFFFu;
-            *rhs_out = (uint32_t)(value > 0xFFFFFFFFULL ? 0xFFFFFFFFULL : value);
+            *rhs_out = 0xFFFFFFFFu;
             return LITENPU_ERR_BAD_PACKAGE;
         }
         *value_out = value;
         return LITENPU_OK;
     }
-    if (rel->width == (uint8_t)LP_RELOC_WIDTH_64) {
+    {
         uint32_t space = lp_hwd_get_addr_space_cfg_op_space_id(w15);
-        if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
-            *lhs_out = LP_HWD_DESC_OPCODE_OP_SET_BASE;
-            *rhs_out = opcode;
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        if (space > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
+        if (!lp_reloc_binding_space_set_base_valid(space)) {
             *lhs_out = LP_HWD_MAX_SET_BASE_SPACE_ID;
             *rhs_out = space;
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        if (b->space_id > (uint8_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
+        if (!lp_reloc_binding_space_set_base_valid((uint32_t)b->space_id)) {
             *lhs_out = LP_HWD_MAX_SET_BASE_SPACE_ID;
             *rhs_out = b->space_id;
             return LITENPU_ERR_BAD_PACKAGE;
@@ -636,6 +564,11 @@ static int lp_ld_apply_value(
         if (space != (uint32_t)b->space_id) {
             *lhs_out = space;
             *rhs_out = b->space_id;
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        if (!lp_reloc_binding_kind_valid(rel->kind)) {
+            *lhs_out = LP_RELOC_KIND_ABS_BASE;
+            *rhs_out = rel->kind;
             return LITENPU_ERR_BAD_PACKAGE;
         }
         /*
@@ -644,26 +577,17 @@ static int lp_ld_apply_value(
          * `base + tile_offset`). Keep the preserved base (plus any structural
          * BASE_PLUS_OFFSET window delta) free of `reloc_bias`.
          */
-        if (rel->kind == (uint8_t)LP_RELOC_KIND_ABS_BASE) {
-            value = b->base_addr64;
-        } else if (rel->kind == (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) {
-            if (b->base_addr64 > UINT64_MAX - (uint64_t)rel->bo_byte_offset) {
-                *lhs_out = 0xFFFFFFFFu;
-                *rhs_out = 0xFFFFFFFFu;
-                return LITENPU_ERR_BAD_PACKAGE;
-            }
-            value = b->base_addr64 + (uint64_t)rel->bo_byte_offset;
-        } else {
-            *lhs_out = LP_RELOC_KIND_ABS_BASE;
-            *rhs_out = rel->kind;
+        if (lp_reloc_binding_resolve_value(
+                rel->width, rel->kind, b->base_addr64,
+                (uint64_t)rel->bo_byte_offset, 0, &value) !=
+            LP_RELOC_BINDING_OK) {
+            *lhs_out = 0xFFFFFFFFu;
+            *rhs_out = 0xFFFFFFFFu;
             return LITENPU_ERR_BAD_PACKAGE;
         }
         *value_out = value;
         return LITENPU_OK;
     }
-    *lhs_out = LP_RELOC_WIDTH_32;
-    *rhs_out = rel->width;
-    return LITENPU_ERR_BAD_PACKAGE;
 }
 
 int lp_binding_apply_relocs(
@@ -724,7 +648,7 @@ int lp_binding_apply_relocs(
         }
         if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
             uint32_t space = lp_hwd_get_addr_space_cfg_op_space_id(w15);
-            if (space > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
+            if (!lp_reloc_binding_space_set_base_valid(space)) {
                 d->code = LITENPU_ERR_BAD_PACKAGE;
                 d->section_id = LP_SECTION_ID_TEMPLATES;
                 d->tile_index = i;
@@ -748,9 +672,14 @@ int lp_binding_apply_relocs(
             continue;
         }
         for (s = 0u; s < 6u; ++s) {
-            uint32_t space = lp_ld_desc_space_slot(w15, s);
-            if (space == LP_HWD_SPACE_RAW ||
-                space > LP_HWD_ACCOUNT_BINDABLE_SPACE_MAX) {
+            uint8_t space8 = 0u;
+            uint32_t space;
+            if (lp_reloc_binding_desc_slot_space_get(w15, s, &space8) !=
+                LP_RELOC_BINDING_OK) {
+                continue;
+            }
+            space = (uint32_t)space8;
+            if (!lp_reloc_binding_space_bindable(space)) {
                 continue;
             }
             if (first_set_base[space] != LP_LOAD_INDEX_NONE &&
@@ -787,18 +716,22 @@ int lp_binding_apply_relocs(
             return LITENPU_ERR_BAD_PACKAGE;
         }
         lp_load_unpack_reloc(p, &rel);
-        if ((rel.width != (uint8_t)LP_RELOC_WIDTH_32 &&
-             rel.width != (uint8_t)LP_RELOC_WIDTH_64) ||
-            (rel.kind != (uint8_t)LP_RELOC_KIND_ABS_BASE &&
-             rel.kind != (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET) ||
-            rel.flags != 0u ||
+        if (lp_reloc_binding_validate_fields(rel.width, rel.kind,
+                                             (uint32_t)rel.flags, 0u) !=
+                LP_RELOC_BINDING_OK ||
             (uint32_t)rel.bo_slot >= buffer_count) {
             d->code = LITENPU_ERR_BAD_PACKAGE;
             d->section_id = LP_SECTION_ID_RELOCS;
             d->field_offset = lp_ld_pkg_offset(pkg, p);
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        nbytes = (uint32_t)rel.width / 8u;
+        if (lp_reloc_binding_width_bytes(rel.width, &nbytes) !=
+            LP_RELOC_BINDING_OK) {
+            d->code = LITENPU_ERR_BAD_PACKAGE;
+            d->section_id = LP_SECTION_ID_RELOCS;
+            d->field_offset = lp_ld_pkg_offset(pkg, p);
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
         end = (uint64_t)rel.template_byte_offset + (uint64_t)nbytes;
         if (end > (uint64_t)pkg->templates_bytes) {
             d->code = LITENPU_ERR_BAD_PACKAGE;
@@ -855,13 +788,8 @@ int lp_binding_apply_relocs(
         }
         intra = rel.template_byte_offset % LP_HWD_BYTES;
         if (rel.width == (uint8_t)LP_RELOC_WIDTH_32) {
-            int allowed = (intra == LP_HWD_FIELD_IN_BASE_OFFSET ||
-                           intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET ||
-                           intra == LP_HWD_FIELD_EPI_BASE_OFFSET ||
-                           intra == LP_HWD_FIELD_OUT_BASE_OFFSET ||
-                           intra == LP_HWD_FIELD_IN2_BASE_OFFSET ||
-                           intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET);
-            if ((intra % 4u) != 0u || allowed == 0) {
+            if (!lp_reloc_binding_field_offset_aligned(rel.width, intra) ||
+                !lp_reloc_binding_reloc32_field_allowed(intra)) {
                 d->code = LITENPU_ERR_BAD_PACKAGE;
                 d->section_id = LP_SECTION_ID_RELOCS;
                 d->step_index = owner_step;
@@ -875,23 +803,29 @@ int lp_binding_apply_relocs(
             {
                 const uint8_t *desc = pkg->templates_raw +
                                       (size_t)desc_index * LP_HWD_BYTES;
-                uint32_t rel_space = 0u;
-                if (lp_ld_reloc32_space(desc, intra, &rel_space) == LITENPU_OK &&
-                    rel_space <= LP_HWD_ACCOUNT_BINDABLE_SPACE_MAX &&
-                    first_set_base[rel_space] != LP_LOAD_INDEX_NONE &&
-                    first_set_base[rel_space] > desc_index) {
-                    d->code = LITENPU_ERR_BAD_PACKAGE;
-                    d->section_id = LP_SECTION_ID_RELOCS;
-                    d->step_index = owner_step;
-                    d->tile_index = desc_index;
-                    d->field_offset = lp_ld_pkg_offset(pkg, p) +
-                                      LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET;
-                    d->expected = first_set_base[rel_space];
-                    d->actual = desc_index;
-                    return LITENPU_ERR_BAD_PACKAGE;
+                uint32_t w15 = lp_hwd_load_le32(
+                    desc + LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+                uint8_t rel_space8 = 0u;
+                uint32_t rel_space;
+                if (lp_reloc_binding_reloc32_space_get(w15, intra, &rel_space8) ==
+                        LP_RELOC_BINDING_OK) {
+                    rel_space = (uint32_t)rel_space8;
+                    if (lp_reloc_binding_space_set_base_valid(rel_space) &&
+                        first_set_base[rel_space] != LP_LOAD_INDEX_NONE &&
+                        first_set_base[rel_space] > desc_index) {
+                        d->code = LITENPU_ERR_BAD_PACKAGE;
+                        d->section_id = LP_SECTION_ID_RELOCS;
+                        d->step_index = owner_step;
+                        d->tile_index = desc_index;
+                        d->field_offset = lp_ld_pkg_offset(pkg, p) +
+                                          LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET;
+                        d->expected = first_set_base[rel_space];
+                        d->actual = desc_index;
+                        return LITENPU_ERR_BAD_PACKAGE;
+                    }
                 }
             }
-        } else if (intra != LP_HWD_FIELD_IN_BASE_OFFSET) {
+        } else if (intra != (uint32_t)LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET) {
             d->code = LITENPU_ERR_BAD_PACKAGE;
             d->section_id = LP_SECTION_ID_RELOCS;
             d->step_index = owner_step;
@@ -939,11 +873,13 @@ int lp_binding_apply_relocs(
             d->actual = rhs;
             return rc;
         }
-        if (rel.width == (uint8_t)LP_RELOC_WIDTH_32) {
-            lp_hwd_store_le32(template_copy + rel.template_byte_offset,
-                              (uint32_t)value);
-        } else {
-            lp_ldi_wr64(template_copy + rel.template_byte_offset, value);
+        if (lp_reloc_binding_store_template_value(
+                template_copy, template_size, rel.template_byte_offset,
+                rel.width, value) != LP_RELOC_BINDING_OK) {
+            d->code = LITENPU_ERR_BAD_PACKAGE;
+            d->section_id = LP_SECTION_ID_RELOCS;
+            d->tile_index = desc_index;
+            return LITENPU_ERR_BAD_PACKAGE;
         }
     }
     return LITENPU_OK;

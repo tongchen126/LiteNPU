@@ -25,6 +25,7 @@ uint32_t litenpu_test_runtime_stale_full_scans = 0u;
 uint32_t litenpu_test_runtime_slot_bo_ex_calls = 0u;
 #endif
 #include "litenpu_hw_desc_contract_gen.h"
+#include "litenpu_reloc_binding.h"
 #include "litenpu_plan_decode.h"
 
 /* Small Freestanding Helpers ------------------------------------------------------------------- */
@@ -5320,75 +5321,6 @@ int litenpu_rt_workspace_build_binding_table(
     return litenpu_rt_workspace_build_binding_table_ex(model, ws, NULL, bt_out);
 }
 
-static int rt_reloc32_operand_shift(uint32_t intra, uint32_t *shift_out)
-{
-    if (shift_out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    switch (intra) {
-    case LP_HWD_FIELD_IN_BASE_OFFSET:
-        *shift_out = LP_HWD_ADDR_SPACE_CFG_IN_SPACE_SHIFT;
-        return LITENPU_OK;
-    case LP_HWD_FIELD_WEIGHT_BASE_OFFSET:
-        *shift_out = LP_HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_SHIFT;
-        return LITENPU_OK;
-    case LP_HWD_FIELD_EPI_BASE_OFFSET:
-        *shift_out = LP_HWD_ADDR_SPACE_CFG_EPI_SPACE_SHIFT;
-        return LITENPU_OK;
-    case LP_HWD_FIELD_OUT_BASE_OFFSET:
-        *shift_out = LP_HWD_ADDR_SPACE_CFG_OUT_SPACE_SHIFT;
-        return LITENPU_OK;
-    case LP_HWD_FIELD_IN2_BASE_OFFSET:
-        *shift_out = LP_HWD_ADDR_SPACE_CFG_IN2_SPACE_SHIFT;
-        return LITENPU_OK;
-    case LP_HWD_FIELD_IN2_STRIDE_OFFSET:
-        *shift_out = LP_HWD_ADDR_SPACE_CFG_LUT_SPACE_SHIFT;
-        return LITENPU_OK;
-    default:
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-}
-
-static uint32_t rt_w15_operand_space_get(uint32_t w15, uint32_t shift)
-{
-    switch (shift) {
-    case LP_HWD_ADDR_SPACE_CFG_IN_SPACE_SHIFT:
-        return lp_hwd_get_addr_space_cfg_in_space(w15);
-    case LP_HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_SHIFT:
-        return lp_hwd_get_addr_space_cfg_weight_space(w15);
-    case LP_HWD_ADDR_SPACE_CFG_EPI_SPACE_SHIFT:
-        return lp_hwd_get_addr_space_cfg_epi_space(w15);
-    case LP_HWD_ADDR_SPACE_CFG_OUT_SPACE_SHIFT:
-        return lp_hwd_get_addr_space_cfg_out_space(w15);
-    case LP_HWD_ADDR_SPACE_CFG_IN2_SPACE_SHIFT:
-        return lp_hwd_get_addr_space_cfg_in2_space(w15);
-    case LP_HWD_ADDR_SPACE_CFG_LUT_SPACE_SHIFT:
-        return lp_hwd_get_addr_space_cfg_lut_space(w15);
-    default:
-        return 0u;
-    }
-}
-
-static uint32_t rt_w15_operand_space_set(uint32_t w15, uint32_t shift, uint8_t space)
-{
-    switch (shift) {
-    case LP_HWD_ADDR_SPACE_CFG_IN_SPACE_SHIFT:
-        return lp_hwd_set_addr_space_cfg_in_space(w15, space);
-    case LP_HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_SHIFT:
-        return lp_hwd_set_addr_space_cfg_weight_space(w15, space);
-    case LP_HWD_ADDR_SPACE_CFG_EPI_SPACE_SHIFT:
-        return lp_hwd_set_addr_space_cfg_epi_space(w15, space);
-    case LP_HWD_ADDR_SPACE_CFG_OUT_SPACE_SHIFT:
-        return lp_hwd_set_addr_space_cfg_out_space(w15, space);
-    case LP_HWD_ADDR_SPACE_CFG_IN2_SPACE_SHIFT:
-        return lp_hwd_set_addr_space_cfg_in2_space(w15, space);
-    case LP_HWD_ADDR_SPACE_CFG_LUT_SPACE_SHIFT:
-        return lp_hwd_set_addr_space_cfg_lut_space(w15, space);
-    default:
-        return w15;
-    }
-}
-
 /*
  * Binding-resolution mapping for compiler `layout_kind == ONCHIP` slots:
  * compiler plans currently encode ONCHIP intermediate tensors in the canonical arena slot but
@@ -5417,8 +5349,8 @@ static int rt_rewrite_onchip_template_spaces(
         uint32_t   slot_idx;
         uint32_t   desc_index;
         uint32_t   intra;
-        uint32_t   shift;
         uint32_t   w15;
+        uint32_t   new_w15;
         uint8_t    cur_space;
         uint8_t    legacy_space;
         const litenpu_rt_slot_t *ms;
@@ -5458,15 +5390,6 @@ static int rt_rewrite_onchip_template_spaces(
         if (desc_index >= template_count) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        rc = rt_reloc32_operand_shift(intra, &shift);
-        if (rc != LITENPU_OK) {
-            if (diag != NULL) {
-                rt_diag_reset(diag);
-                diag->code = LITENPU_ERR_BAD_PACKAGE;
-                diag->section_id = LP_SECTION_ID_RELOCS;
-            }
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
         ms = litenpu_rt_model_get_slot(model, slot_idx);
         if (ms == NULL) {
             return LITENPU_ERR_BAD_PACKAGE;
@@ -5475,7 +5398,15 @@ static int rt_rewrite_onchip_template_spaces(
         w15_ptr = template_copy + ((size_t)desc_index * (size_t)LP_HWD_BYTES) +
                   LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET;
         w15 = lp_hwd_load_le32(w15_ptr);
-        cur_space = (uint8_t)rt_w15_operand_space_get(w15, shift);
+        if (lp_reloc_binding_reloc32_space_get(w15, intra, &cur_space) !=
+            LP_RELOC_BINDING_OK) {
+            if (diag != NULL) {
+                rt_diag_reset(diag);
+                diag->code = LITENPU_ERR_BAD_PACKAGE;
+                diag->section_id = LP_SECTION_ID_RELOCS;
+            }
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
         if (cur_space != (uint8_t)LP_HWD_SPACE_ONCHIP &&
             cur_space != legacy_space) {
             if (diag != NULL) {
@@ -5488,8 +5419,17 @@ static int rt_rewrite_onchip_template_spaces(
             return LITENPU_ERR_BAD_PACKAGE;
         }
         if (cur_space != (uint8_t)LP_HWD_SPACE_ONCHIP) {
-            w15 = rt_w15_operand_space_set(w15, shift, (uint8_t)LP_HWD_SPACE_ONCHIP);
-            lp_hwd_store_le32(w15_ptr, w15);
+            if (lp_reloc_binding_reloc32_space_set(
+                    w15, intra, (uint8_t)LP_HWD_SPACE_ONCHIP, &new_w15) !=
+                LP_RELOC_BINDING_OK) {
+                if (diag != NULL) {
+                    rt_diag_reset(diag);
+                    diag->code = LITENPU_ERR_BAD_PACKAGE;
+                    diag->section_id = LP_SECTION_ID_RELOCS;
+                }
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
+            lp_hwd_store_le32(w15_ptr, new_w15);
         }
     }
     return LITENPU_OK;

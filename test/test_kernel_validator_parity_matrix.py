@@ -970,17 +970,18 @@ class TestKernelValidatorMatrixMetadata(unittest.TestCase):
                 with self.subTest(path=rel, line=lineno, include=inc):
                     for tok in forbidden_include_tokens:
                         self.assertNotIn(tok, inc)
-            # Existing boundary scanners must report zero non-baselined kernel violations
-            # (the single baselined exception is npu_queue.c's kernel-shared litenpu_internal.h).
+            # Boundary scanners must report zero kernel violations. P7.S2 removed
+            # npu_queue.c's litenpu_internal.h include and its legacy baseline
+            # exception; kernel core/bus direct includes now use the explicit
+            # kernel-shared allowlist and private scheduler/runner/session headers
+            # remain forbidden.
             for v in cl.scan_c_source(rel, text, root=REPO_ROOT):
-                if (rel == "driver/kernel/core/npu_queue.c"
-                        and v.rule == cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE
-                        and v.symbol == "litenpu_internal.h"):
-                    continue
                 self.assertNotIn(v.rule, (
                     cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
                     cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE,
                     cl.KERNEL_OP_BRANCH_RULE,
+                    cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                    cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
                 ), f"{rel}:{v.line}: [{v.rule}] {v.message}")
         for tok in forbidden_tokens:
             with self.subTest(source_contains=tok):
@@ -991,6 +992,42 @@ class TestKernelValidatorMatrixMetadata(unittest.TestCase):
         self.assertNotIn("LITENPU_DRIVER_COMMON_SRCS", mk)
         for tok in ("compiler/", "adapters/", "litenpu_runner", "litenpu_session"):
             self.assertNotIn(tok, mk)
+
+    def test_p7s1_shared_reloc_binding_helper_kernel_subset_and_delegation(self):
+        sources_mk = (REPO_ROOT / "driver" / "sources.mk").read_text(encoding="utf-8")
+        kernel_shared = sources_mk.split(
+            "LITENPU_DRIVER_KERNEL_SHARED_SRCS :=", 1
+        )[1].split("LITENPU_DRIVER_KERNEL_SHARED_HDRS", 1)[0]
+        self.assertIn("common/litenpu_reloc_binding.c", kernel_shared)
+        npu_drv = (KDIR / "core" / "npu_drv.h").read_text(encoding="utf-8")
+        self.assertIn('#include "litenpu_reloc_binding.h"', npu_drv)
+        npu_graph = (KDIR / "core" / "npu_graph.c").read_text(encoding="utf-8")
+        for symbol in (
+            "lp_reloc_binding_validate_fields",
+            "lp_reloc_binding_resolve_target",
+            "lp_reloc_binding_patch_words",
+            "lp_reloc_binding_note_descriptor_access",
+        ):
+            self.assertIn(symbol, npu_graph)
+        self.assertNotIn("npu_reloc_field_space", npu_graph)
+        npu_queue = (KDIR / "core" / "npu_queue.c").read_text(encoding="utf-8")
+        for symbol in (
+            "lp_reloc_binding_bounds_check",
+            "lp_reloc_binding_span_bytes",
+            "lp_reloc_binding_binding_flags_for_space",
+        ):
+            self.assertIn(symbol, npu_queue)
+        validator = (
+            REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
+        ).read_text(encoding="utf-8")
+        self.assertIn('#include "litenpu_reloc_binding.h"', validator)
+        for symbol in (
+            "lp_reloc_binding_resolve_target",
+            "lp_reloc_binding_resolve_value",
+            "lp_reloc_binding_validate_fields",
+        ):
+            self.assertIn(symbol, validator)
+        self.assertNotIn("lp_pv_reloc32_field_allowed", validator)
 
     def test_rv32_no_64bit_division_helper_check_retained(self):
         src = (REPO_ROOT / "test/test_v4_kernel_graph_and_uapi.py").read_text(encoding="utf-8")

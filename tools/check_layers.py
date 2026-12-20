@@ -149,6 +149,48 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
     `npu_graph.c` removed the sole legacy exemption, so
     `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` is empty and the full no-op-branch rule
     applies to every kernel file/function.
+  - P7.S1 shared relocation/binding authority (never baselined): the freestanding
+    `driver/common/litenpu_reloc_binding.c` +
+    `driver/include/internal/litenpu_reloc_binding.h` helper is registered in
+    `_KNOWN_COMMON_SRC`, `KERNEL_SHARED_COMMON_BASENAMES` (explicit kernel-shared
+    subset, not a wildcard prefix), `OWNERSHIP_SHARED_HEADERS`, and the
+    `reloc_binding` owner group (`reloc_binding_helper` manifest section,
+    activation `P7.S1`); kernel core/bus may include the shared helper header while
+    other userspace common/backend headers remain forbidden.
+  - P7.S2 kernel/userspace scheduler/runner/session boundary (never baselined):
+    kernel core/bus/header files (`driver/kernel/core/**`, `driver/kernel/bus/**`)
+    must not include `litenpu_internal.h`, scheduler private headers
+    (`litenpu_scheduler_internal.h`), runner/session/context headers, or other
+    userspace-only common/backend headers, and must not access scheduler/runner/
+    session private fields (`litenpu_sched_job_slot_t`, `litenpu_deferred_job_t`,
+    kernel-restricted `litenpu_device_t`/`litenpu_core_state_t` scheduler state,
+    `litenpu_runner_t`/`litenpu_session_t`/`litenpu_context_t`/core handles).
+    Kernel-shared source/header lists in `driver/sources.mk` are explicit
+    allowlists (`kernel_shared` manifest) and direct project includes are checked
+    against explicit kernel-shared allowed headers. The legacy
+    `kernel_core_userspace_include` baseline exception for `npu_queue.c` is
+    removed; `ownership_metrics.py --stage P7.S2` enforces the same field/include
+    thresholds (with scheduler-owned `pending_legacy` cleared).
+  - P7.S3 kernel batch/fence/graph-handle single-owner boundary (never baselined):
+    rules `prepared_graph_cross_layer_ptr`, `session_executor_direct_kops`, and
+    `graph_handle_owner_violation` (registered in `OWNERSHIP_RULES`/`RULE_NAMES`)
+    plus manifest `kernel_graph_boundary` (activation P7.S3, owner `runner`).
+    Core/entry/session/executor production files and `litenpu_executor.h` must not
+    use `prepared_graph`/`prepared_bindings`/`kernel_graph_handle` internal
+    pointers; `litenpu_session.c`/`litenpu_executor.c` must not reference
+    `litenpu_kernel_backend_ops_t`/`kops` directly (scheduler thin APIs
+    `litenpu_sched_is_kernel_backend`, `litenpu_sched_kernel_batch_supported`,
+    `litenpu_sched_submit_batch_ext`, `litenpu_sched_wait_fence_ext` and runner
+    cache/bind APIs are allowed); runner kg cache (`litenpu_kernel_graph_key_t`/
+    `litenpu_kernel_graph_entry_t`/`kg_cache`) and
+    `litenpu_runner_kernel_graph_*`/scheduler graph-handle lifecycle definitions
+    have single owners with no duplicate cache/commit/invalidate ownership. Backend
+    include-direction rules are active at P7.S3 (`backend_npu_dev.c` no
+    `litenpu_runner.h`; `linux_file_io.c` uses public `litenpu.h`), and
+    `ownership_metrics.py --stage P7.S3`/`--stage P7` activates
+    `prepared_graph_cross_layer_ptrs=0`, `session_executor_direct_kops=0`, and
+    `graph_handle_owner_violations=0` (12-key active set; P7.S1/P7.S2 retain the
+    9-key active set with these counts informational).
 
 Baseline exceptions live in `tools/architecture_baseline.json`. Every exception is
 matched by `(rule, path, match)` (no line numbers), so unrelated edits do not churn
@@ -224,6 +266,9 @@ RULE_OWNERSHIP_INCLUDE_DIRECTION = "ownership_include_direction"
 RULE_SESSION_SHELL_OWNERSHIP = "session_shell_ownership"
 RULE_SINGLE_ERROR_DIAG_OWNER = "single_error_diag_owner_failures"
 RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS = "runtime_probe_direct_field_access"
+RULE_PREPARED_GRAPH_CROSS_LAYER_PTR = "prepared_graph_cross_layer_ptr"
+RULE_SESSION_EXECUTOR_DIRECT_KOPS = "session_executor_direct_kops"
+RULE_GRAPH_HANDLE_OWNER_VIOLATION = "graph_handle_owner_violation"
 
 # Backward-compatible canonical aliases used by existing Phase 6 tests/importers.
 DESC_EMITTER_RULE = RULE_DESCRIPTOR_EMITTER_REINTRODUCTION
@@ -265,6 +310,9 @@ OWNERSHIP_RULES = (
     RULE_SESSION_SHELL_OWNERSHIP,
     RULE_SINGLE_ERROR_DIAG_OWNER,
     RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
+    RULE_PREPARED_GRAPH_CROSS_LAYER_PTR,
+    RULE_SESSION_EXECUTOR_DIRECT_KOPS,
+    RULE_GRAPH_HANDLE_OWNER_VIOLATION,
 )
 LEGACY_BAN_RULES = (
     RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
@@ -590,13 +638,67 @@ KERNEL_CORE_HEADER_BASENAMES = frozenset({
 KERNEL_SHARED_COMMON_BASENAMES = frozenset({
     "litenpu_bo.c",
     "litenpu_bo.h",
+    "litenpu_reloc_binding.c",
+    "litenpu_reloc_binding.h",
     "litenpu_scheduler.c",
     "litenpu_scheduler.h",
-    "litenpu_scheduler_internal.h",
     "litenpu_scheduler_wait.c",
+})
+# Explicit kernel-shared subset (P7.S2): `driver/sources.mk`
+# `LITENPU_DRIVER_KERNEL_SHARED_SRCS` / `..._HDRS` are checked against these lists
+# (no wildcards/prefix expansion), and kernel core/bus direct project includes must
+# be in the explicit direct-header allowlist below. Other common/backend headers
+# (including `litenpu_internal.h` for kernel core/bus, scheduler private headers,
+# runner/session/context/exec core/model headers) are forbidden.
+KERNEL_SHARED_ALLOWED_SOURCES = frozenset({
+    "litenpu_bo.c",
+    "litenpu_reloc_binding.c",
+    "litenpu_scheduler.c",
+    "litenpu_scheduler_wait.c",
+})
+KERNEL_SHARED_ALLOWED_COMMON_HEADERS = frozenset({
+    "litenpu_internal.h",
+})
+KERNEL_SHARED_ALLOWED_INTERNAL_HEADERS = frozenset({
+    "litenpu_backend.h",
+    "litenpu_bo.h",
+    "litenpu_capability_gen.h",
+    "litenpu_cmd_builder.h",
+    "litenpu_driver.h",
+    "litenpu_hw_desc_contract_gen.h",
+    "litenpu_hw_regs.h",
+    "litenpu_package.h",
+    "litenpu_plan.h",
+    "litenpu_plan_contract_gen.h",
+    "litenpu_plan_loader.h",
+    "litenpu_pool.h",
+    "litenpu_pool_impl.h",
+    "litenpu_reloc.h",
+    "litenpu_reloc_binding.h",
+    "litenpu_runtime_config.h",
+    "litenpu_scheduler.h",
+    "litenpu_scheduler_internal.h",
+    "litenpu_types.h",
+})
+KERNEL_SHARED_ALLOWED_DIRECT_HEADERS = frozenset({
+    "npu_drv.h",
+    "uapi/litenpu.h",
+    "litenpu_types.h",
+    "litenpu_driver.h",
+    "litenpu_hw_regs.h",
+    "litenpu_reloc_binding.h",
+    "litenpu_scheduler.h",
+    "litenpu_bo.h",
+    "litenpu_hw_desc_contract_gen.h",
+    "litenpu_plan_contract_gen.h",
+    "litenpu_capability_gen.h",
+})
+KERNEL_SHARED_ALLOWED_BUS_DIRECT_HEADERS = frozenset({
+    "npu_drv.h",
 })
 KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_internal.h",
+    "litenpu_scheduler_internal.h",
     "litenpu_runner.h",
     "litenpu_runner.c",
     "litenpu_runner_rows.c",
@@ -641,6 +743,7 @@ KERNEL_CORE_FORBIDDEN_COMMON_PREFIXES = (
 
 KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_internal.h",
+    "litenpu_scheduler_internal.h",
     "litenpu_runner.c",
     "litenpu_runner.h",
     "litenpu_runner_rows.c",
@@ -778,6 +881,7 @@ KERNEL_BUS_FORBIDDEN_HEADERS = frozenset({
     "litenpu_driver.h",
     "litenpu_session.h",
     "litenpu_runner.h",
+    "litenpu_scheduler_internal.h",
     "litenpu_cmd_builder.h",
     "litenpu_ort_custom_op.h",
     "litenpu_et_backend.h",
@@ -823,6 +927,7 @@ _KNOWN_COMMON_SRC = frozenset({
     "litenpu_runner_templates.c",
     "litenpu_runner_kg.c",
     "litenpu_runner_async.c",
+    "litenpu_reloc_binding.c",
     "litenpu_scheduler.c",
     "litenpu_session.c",
 })
@@ -861,6 +966,7 @@ OWNERSHIP_SHARED_HEADERS = frozenset({
     "litenpu_plan.h",
     "litenpu_reloc.h",
     "litenpu_runtime.h",
+    "litenpu_reloc_binding.h",
     "litenpu_plan_loader.h",
     "litenpu_plan_loader_internal.h",
     "litenpu_plan_contract_gen.h",
@@ -1021,6 +1127,78 @@ RUNTIME_FUNCTION_RETURN_TYPES = {
     "litenpu_model_get_rt_model": "litenpu_rt_model_t",
 }
 
+# P7.S3 kernel batch/fence/graph-handle single-owner boundary. The runner kg cache owns
+# graph handles; core/entry/session/executor never carry prepared-graph pointers or
+# dereference kernel graph handles; session/executor never touch kernel backend ops
+# directly (they go through scheduler/runner thin APIs); graph-handle cache state and
+# lifecycle helpers have one owner only.
+P7S3_KERNEL_GRAPH_BOUNDARY_ACTIVATION = "P7.S3"
+P7S3_PREPARED_GRAPH_TOKENS = (
+    "prepared_graph",
+    "prepared_bindings",
+    "kernel_graph_handle",
+)
+P7S3_PREPARED_GRAPH_SCAN_GROUPS = (
+    "entry",
+    "core",
+    "exec_io",
+    "exec_shape_cache",
+    "exec_async",
+    "exec_error",
+    "executor",
+)
+P7S3_PREPARED_GRAPH_SCAN_HEADERS = (
+    "driver/include/internal/litenpu_exec_core.h",
+    "driver/include/internal/litenpu_exec_core_internal.h",
+    "driver/include/internal/litenpu_exec_core_private.h",
+    "driver/include/internal/litenpu_executor.h",
+)
+P7S3_KOPS_SCAN_FILES = (
+    "driver/common/litenpu_session.c",
+    "driver/common/litenpu_executor.c",
+)
+P7S3_KOPS_FORBIDDEN_TOKENS = (
+    "litenpu_kernel_backend_ops_t",
+    "litenpu_get_kernel_backend_ops",
+    "kops",
+    "submit_batch_ext",
+    "wait_fence_ext",
+    "submit_graph_ext",
+    "graph_create",
+    "graph_destroy",
+)
+P7S3_GRAPH_CACHE_TOKENS = (
+    "litenpu_kernel_graph_entry_t",
+    "litenpu_kernel_graph_key_t",
+    "kg_cache",
+)
+P7S3_RUNNER_GRAPH_HEADERS = frozenset({
+    "driver/include/internal/litenpu_runner.h",
+    "driver/include/internal/litenpu_runner_internal.h",
+    "driver/include/internal/litenpu_runner_private.h",
+})
+P7S3_GRAPH_CACHE_OWNER_FILES = frozenset(RUNNER_OWNER_FILES) | P7S3_RUNNER_GRAPH_HEADERS
+P7S3_GRAPH_HANDLE_FIELD_FILES = frozenset({
+    "driver/common/litenpu_cmd_builder.c",
+    "driver/include/internal/litenpu_cmd_builder.h",
+    "driver/common/litenpu_scheduler.c",
+    "driver/common/litenpu_scheduler_wait.c",
+    "driver/include/internal/litenpu_scheduler.h",
+    *RUNNER_OWNER_FILES,
+    *P7S3_RUNNER_GRAPH_HEADERS,
+})
+P7S3_SCHED_GRAPH_HANDLE_FUNCTIONS = (
+    "litenpu_sched_ensure_kernel_graph",
+    "litenpu_sched_kernel_graph_release",
+    "litenpu_sched_kernel_graph_release_handle",
+)
+P7S3_SCHED_GRAPH_HANDLE_CALL_FILES = frozenset({
+    "driver/common/litenpu_scheduler.c",
+    "driver/common/litenpu_scheduler_wait.c",
+    *RUNNER_OWNER_FILES,
+})
+P7S3_RUNNER_GRAPH_FUNCTION_PREFIX = "litenpu_runner_kernel_graph_"
+
 # Runtime probe guard (P6.S3): test/profiling Python probes embed C harness source in
 # string literals. They must use the narrow runtime accessors/mutators rather than direct
 # private field access on `litenpu_rt_model_t`/`litenpu_rt_workspace_t`/
@@ -1047,6 +1225,10 @@ OWNERSHIP_STAGE_ORDER = (
     "P8.S1", "P8.S2", "P8.S3", "P8.S4", "P8.S5", "P8.S6", "P8.S7", "P8.S8", "P8.S9", "P8",
     "P10.S1", "P10.S2", "P10",
 )
+# Current ownership stage enforced by repository-wide `check_layers.py` scans
+# (monotonically advances with each ownership stage; P7.S3 activates the kernel
+# batch/fence/graph-handle single-owner boundary plus backend include rules).
+CHECK_LAYERS_OWNERSHIP_STAGE = "P7.S3"
 
 # Stage at which each owner group's private fields become threshold-enforced.  Prior to the
 # activation stage, non-owner accesses are reported only as informational `pending_legacy`
@@ -1070,6 +1252,7 @@ OWNERSHIP_GROUP_ACTIVATION = {
     "backend": "P6.S2",
     "kernel_core": "P7.S2",
     "kernel_bus": "P7.S2",
+    "reloc_binding": "P7.S1",
     "validator_main": "P8.S4",
     "validator_plan": "P8.S4",
     "validator_reloc": "P8.S4",
@@ -1212,6 +1395,9 @@ OWNERSHIP_MANIFEST = {
             "driver/kernel/bus/npu_pci.c",
             "driver/kernel/bus/npu_platform.c",
         }),
+        "reloc_binding": frozenset({
+            "driver/common/litenpu_reloc_binding.c",
+        }),
         "cmd_builder": frozenset({
             "driver/common/litenpu_cmd_builder.c",
         }),
@@ -1229,6 +1415,48 @@ OWNERSHIP_MANIFEST = {
         }),
     },
     "group_activation": OWNERSHIP_GROUP_ACTIVATION,
+    "reloc_binding_helper": {
+        "activation": "P7.S1",
+        "owner_group": "reloc_binding",
+        "implementation": "driver/common/litenpu_reloc_binding.c",
+        "header": "driver/include/internal/litenpu_reloc_binding.h",
+        "kernel_shared": True,
+    },
+    "kernel_shared": {
+        "activation": "P7.S2",
+        "owner_groups": ("kernel_core", "kernel_bus"),
+        "source_list_var": "LITENPU_DRIVER_KERNEL_SHARED_SRCS",
+        "header_list_var": "LITENPU_DRIVER_KERNEL_SHARED_HDRS",
+        "internal_header_list_var": "LITENPU_DRIVER_KERNEL_SHARED_INTERNAL_HDRS",
+        "allowed_sources": KERNEL_SHARED_ALLOWED_SOURCES,
+        "allowed_common_headers": KERNEL_SHARED_ALLOWED_COMMON_HEADERS,
+        "allowed_internal_headers": KERNEL_SHARED_ALLOWED_INTERNAL_HEADERS,
+        "allowed_direct_headers": KERNEL_SHARED_ALLOWED_DIRECT_HEADERS,
+        "allowed_bus_direct_headers": KERNEL_SHARED_ALLOWED_BUS_DIRECT_HEADERS,
+        "forbidden_headers": KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES,
+        "forbidden_prefixes": KERNEL_CORE_FORBIDDEN_COMMON_PREFIXES,
+    },
+    "kernel_graph_boundary": {
+        "activation": P7S3_KERNEL_GRAPH_BOUNDARY_ACTIVATION,
+        "owner_group": "runner",
+        "rules": {
+            "prepared_graph_cross_layer_ptrs": RULE_PREPARED_GRAPH_CROSS_LAYER_PTR,
+            "session_executor_direct_kops": RULE_SESSION_EXECUTOR_DIRECT_KOPS,
+            "graph_handle_owner_violations": RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+        },
+        "prepared_graph_scan_groups": P7S3_PREPARED_GRAPH_SCAN_GROUPS,
+        "prepared_graph_scan_headers": P7S3_PREPARED_GRAPH_SCAN_HEADERS,
+        "prepared_graph_tokens": P7S3_PREPARED_GRAPH_TOKENS,
+        "kops_scan_files": P7S3_KOPS_SCAN_FILES,
+        "kops_forbidden_tokens": P7S3_KOPS_FORBIDDEN_TOKENS,
+        "graph_cache_owner_files": P7S3_GRAPH_CACHE_OWNER_FILES,
+        "graph_cache_tokens": P7S3_GRAPH_CACHE_TOKENS,
+        "graph_handle_field_files": P7S3_GRAPH_HANDLE_FIELD_FILES,
+        "graph_handle_field_token": "kernel_graph_handle",
+        "scheduler_graph_handle_functions": P7S3_SCHED_GRAPH_HANDLE_FUNCTIONS,
+        "scheduler_graph_handle_call_files": P7S3_SCHED_GRAPH_HANDLE_CALL_FILES,
+        "runner_graph_function_prefix": P7S3_RUNNER_GRAPH_FUNCTION_PREFIX,
+    },
     "session_shell": {
         "activation": "P5.S3",
         "owner_group": "entry",
@@ -1312,6 +1540,15 @@ OWNERSHIP_MANIFEST = {
             "allowed": frozenset({"driver/common/litenpu_model.c"}),
             "activation": "P5.S2",
             "owner_group": "model_api",
+            "declaration_only": False,
+        },
+        "litenpu_scheduler_internal.h": {
+            "allowed": frozenset({
+                "driver/common/litenpu_scheduler.c",
+                "driver/common/litenpu_scheduler_wait.c",
+            }),
+            "activation": "P7.S2",
+            "owner_group": "scheduler",
             "declaration_only": False,
         },
         "litenpu_runner_internal.h": {
@@ -1650,6 +1887,112 @@ OWNERSHIP_MANIFEST = {
             ),
             "readonly_fields": (),
         },
+        "litenpu_deferred_job_t": {
+            "owner_group": "scheduler",
+            "header": "driver/common/litenpu_internal.h",
+            "fields": (
+                "job_id", "job_slot_idx", "core_id", "desc_offset",
+                "desc_count", "dyn_descs", "bindings", "has_bindings",
+                "priority", "in_use", "aging_skips",
+            ),
+            "readonly_fields": (),
+        },
+        "litenpu_core_state_t": {
+            "owner_group": "scheduler",
+            "header": "driver/common/litenpu_internal.h",
+            "fields": (
+                "caps", "onchip_bump_off", "ring_host", "ring_dev_addr",
+                "ring_alloc_bytes", "ring_size", "ring_mask", "ring_order",
+                "ring_is_static_pool", "sw_wptr", "hw_rptr", "next_fence_seq",
+                "hw_completed_seq", "queued_descs", "active_jobs", "reset_epoch",
+                "wd_last_rptr", "wd_last_perf_cyc", "wd_last_progress_us",
+                "cached_base_addrs", "cached_base_valid_mask", "stream_active",
+                "onchip_reclaim_epoch", "stream_job_id", "stream_job_slot_idx",
+                "stream_descs_owned", "stream_descs_const", "stream_graph",
+                "stream_deferred_q_idx", "stream_num_descs", "stream_cursor",
+                "stream_bindings", "stream_has_bindings",
+                "stream_base_restore_raw0", "stream_base_pending_mask",
+                "stream_need_nop_fence", "stream_nop_emitted",
+                "stream_submit_flags", "stats",
+            ),
+            "readonly_fields": (),
+            # Scheduler-owned per-core state: enforce cross-layer access from
+            # kernel core/bus (and kernel shared headers compiled into the kernel)
+            # without requiring unrelated userspace owners (bo/runner) to use
+            # scheduler-private accessors for their legitimate device setup.
+            "enforce_file_groups": ("kernel_core", "kernel_bus"),
+        },
+        "litenpu_device_t": {
+            "struct_tag": "litenpu_device",
+            "owner_group": "scheduler",
+            "header": "driver/common/litenpu_internal.h",
+            "fields": (
+                "ops", "bctx", "owns_bctx", "enable_irqs",
+                "override_dma_timeout", "dma_timeout_cycles",
+                "default_timeout_ms", "watchdog_stall_ms",
+                "max_inflight_dma_cores", "requested_ring_order",
+                "next_onchip_owner_epoch", "hooks", "os_mtx",
+                "owns_heap_dev", "bo_pools_dynamic", "job_slots_dynamic",
+                "deferred_dynamic", "bo_chunks", "pool", "pool_dev_slot",
+                "pool_bo_slot", "pool_job_slot", "pool_def_slot", "lock",
+                "spin", "admission_spin", "num_cores", "rr_cursor",
+                "next_job_id", "job_alloc_cursor", "free_job_head",
+                "retired_job_head", "retired_job_tail",
+                "total_watchdog_resets", "total_submitted_jobs",
+                "total_completed_jobs", "total_failed_jobs", "bo_slots",
+                "bo_slot_cap", "bo_epoch", "bo_used_bytes", "bo_free_bitmap",
+                "pin_set_refs", "pin_set_free_bitmap", "job_slots",
+                "job_slot_cap", "job_active_bitmap", "deferred_descs",
+                "deferred_desc_cap", "deferred_desc_head", "deferred_desc_used",
+                "deferred_queue", "deferred_queue_cap", "static_deferred_queue",
+                "deferred_job_count", "next_onchip_owner_id", "cores",
+            ),
+            "readonly_fields": (),
+            # Scheduler/device private state exposed in the shared userspace
+            # internal header; kernel core/bus must go through narrow scheduler
+            # APIs instead of touching `ldev->...` directly.
+            "enforce_file_groups": ("kernel_core", "kernel_bus"),
+        },
+        "litenpu_session_t": {
+            "struct_tag": "litenpu_session",
+            "owner_group": "entry",
+            "header": "driver/include/internal/litenpu_session.h",
+            "fields": ("core", "owns_heap_struct", "static_slot"),
+            "readonly_fields": (),
+            "enforce_file_groups": ("kernel_core", "kernel_bus"),
+            "activation": "P7.S2",
+        },
+        "litenpu_context_t": {
+            "struct_tag": "litenpu_context",
+            "owner_group": "entry",
+            "header": "driver/include/internal/litenpu_context.h",
+            "fields": ("core", "owns_heap_struct", "static_slot"),
+            "readonly_fields": (),
+            "enforce_file_groups": ("kernel_core", "kernel_bus"),
+            "activation": "P7.S2",
+        },
+        "npu_dev": {
+            "struct_tag": "npu_dev",
+            "owner_group": "kernel_core",
+            "header": "driver/kernel/core/npu_drv.h",
+            "fields": (
+                "refcount", "unplug_srcu", "unregistered", "core_inited",
+                "dev", "chrdev", "cdev", "devt", "dev_index", "cdev_added",
+                "chrdev_created", "transport", "bus_priv", "num_cores",
+                "num_irqs", "cores", "dma_phys_offset", "dma_coherent",
+                "mem_is_device_local", "phys_addr_bits", "pool_phys_base",
+                "pool_size", "pool_vaddr", "has_reserved_pool", "pool_lock",
+                "pool_blocks", "kmem_allocs", "mem_total_bytes",
+                "mem_free_bytes", "per_fd_quota_bytes", "hw_abi_version",
+                "tile_m", "tile_n", "tile_k", "simd_k", "lanes_n",
+                "dma_bytes", "feature_mask", "feature_mask_any", "dtype_mask",
+                "onchip_per_core_bytes", "onchip_total_bytes", "ldev",
+                "backend_ops", "obj_lock", "bo_idr", "graph_idr", "fence_idr",
+                "irq_lock", "irq_wq", "irq_seq", "wait_seq",
+                "irq_pending_mask",
+            ),
+            "readonly_fields": (),
+        },
     },
     "pointer_edges": {
         "litenpu_exec_core_t": {
@@ -1695,6 +2038,15 @@ OWNERSHIP_MANIFEST = {
             "model": "litenpu_rt_model_t",
             "sync_state": "litenpu_rt_sync_state_t",
         },
+        "litenpu_device_t": {
+            "cores": "litenpu_core_state_t",
+            "job_slots": "litenpu_sched_job_slot_t",
+            "deferred_queue": "litenpu_deferred_job_t",
+            "static_deferred_queue": "litenpu_deferred_job_t",
+        },
+        "litenpu_session_t": {"core": "litenpu_exec_core_t"},
+        "litenpu_context_t": {"core": "litenpu_exec_core_t"},
+        "npu_dev": {"ldev": "litenpu_device_t"},
     },
     "function_return_types": RUNTIME_FUNCTION_RETURN_TYPES,
     "include_group_rules": {
@@ -1797,6 +2149,7 @@ OWNERSHIP_MANIFEST = {
             "activation": "P7.S2",
             "forbidden_basenames": frozenset({
                 "litenpu_internal.h",
+                "litenpu_scheduler_internal.h",
                 "litenpu_session.h",
                 "litenpu_session_internal.h",
                 "litenpu_context.h",
@@ -1816,6 +2169,8 @@ OWNERSHIP_MANIFEST = {
         "kernel_bus": {
             "activation": "P7.S2",
             "forbidden_basenames": frozenset({
+                "litenpu_internal.h",
+                "litenpu_scheduler_internal.h",
                 "litenpu_session.h",
                 "litenpu_session_internal.h",
                 "litenpu_context.h",
@@ -3308,6 +3663,35 @@ def _include_parts(inc: str) -> tuple[str, ...]:
     return tuple(part.lower() for part in _norm_include(inc).split("/") if part not in ("", "."))
 
 
+def _kernel_include_delimiter(line: str) -> str:
+    match = _INCLUDE_RE.match(line)
+    if not match:
+        return ""
+    pos = match.start(1) - 1
+    return line[pos] if pos >= 0 else ""
+
+
+def _kernel_include_allowed(
+    inc: str,
+    *,
+    delimiter: str,
+    allowed_headers: frozenset[str],
+) -> bool:
+    norm = _norm_include(inc)
+    if norm in allowed_headers:
+        return True
+    if delimiter == "<":
+        base = Path(norm).name
+        # System headers stay allowed; project-looking angle includes require the
+        # explicit kernel-shared allowlist above.
+        if norm.startswith(("uapi/", "driver/", "kernel/", "../")) or base.startswith(
+            ("litenpu", "npu_", "npu.")
+        ):
+            return False
+        return True
+    return False
+
+
 def _is_adapter_source(rel_path: str) -> bool:
     p = Path(rel_path)
     if rel_path.startswith("adapters/onnxruntime/"):
@@ -3482,8 +3866,10 @@ def scan_kernel_core_source(rel_path: str, text: str) -> list[Violation]:
         if not match:
             continue
         inc = _norm_include(match.group(1))
+        delimiter = _kernel_include_delimiter(line)
         base = Path(inc).name
         parts = _include_parts(inc)
+        flagged = False
         if base in KERNEL_SHARED_COMMON_BASENAMES and not any(
             part in ("adapters", "backends", "backend", "compiler") for part in parts
         ):
@@ -3504,6 +3890,7 @@ def scan_kernel_core_source(rel_path: str, text: str) -> list[Violation]:
             or bool(re.match(r"^backend_[A-Za-z0-9_]+\.(?:c|h)$", base))
         )
         if bad_path or bad_header:
+            flagged = True
             findings.append(Violation(
                 rule=RULE_KERNEL_CORE_USERSPACE_INCLUDE,
                 path=rel_path,
@@ -3512,6 +3899,21 @@ def scan_kernel_core_source(rel_path: str, text: str) -> list[Violation]:
                 message=(
                     "kernel core must not include user-space backend/common/compiler/adapter "
                     f"source or header {inc!r}"
+                ),
+            ))
+        if not flagged and not _kernel_include_allowed(
+            inc,
+            delimiter=delimiter,
+            allowed_headers=KERNEL_SHARED_ALLOWED_DIRECT_HEADERS,
+        ):
+            findings.append(Violation(
+                rule=RULE_KERNEL_CORE_USERSPACE_INCLUDE,
+                path=rel_path,
+                line=lineno,
+                symbol=inc,
+                message=(
+                    "kernel core include is not in the explicit kernel-shared allowed "
+                    f"header list: {inc!r}"
                 ),
             ))
     return findings
@@ -3524,8 +3926,10 @@ def scan_kernel_bus_source(rel_path: str, text: str) -> list[Violation]:
         if not match:
             continue
         inc = _norm_include(match.group(1))
+        delimiter = _kernel_include_delimiter(line)
         base = Path(inc).name
         parts = _include_parts(inc)
+        flagged = False
         if base in KERNEL_SHARED_COMMON_BASENAMES and not any(
             part in ("adapters", "backends", "backend", "compiler") for part in parts
         ):
@@ -3544,6 +3948,7 @@ def scan_kernel_bus_source(rel_path: str, text: str) -> list[Violation]:
             or base.startswith(KERNEL_BUS_FORBIDDEN_COMMON_PREFIXES)
         )
         if bad_path or bad_header:
+            flagged = True
             findings.append(Violation(
                 rule=RULE_KERNEL_BUS_USERSPACE_INCLUDE,
                 path=rel_path,
@@ -3552,6 +3957,21 @@ def scan_kernel_bus_source(rel_path: str, text: str) -> list[Violation]:
                 message=(
                     "kernel bus must not include user-space backend/common/compiler/adapter "
                     f"source or header {inc!r}"
+                ),
+            ))
+        if not flagged and not _kernel_include_allowed(
+            inc,
+            delimiter=delimiter,
+            allowed_headers=KERNEL_SHARED_ALLOWED_BUS_DIRECT_HEADERS,
+        ):
+            findings.append(Violation(
+                rule=RULE_KERNEL_BUS_USERSPACE_INCLUDE,
+                path=rel_path,
+                line=lineno,
+                symbol=inc,
+                message=(
+                    "kernel bus include is not in the explicit kernel-shared allowed "
+                    f"header list: {inc!r}"
                 ),
             ))
     return findings
@@ -5760,6 +6180,8 @@ def _ownership_owner_group_from_manifest(
     if path.startswith("driver/common/"):
         if name.startswith("litenpu_runner") and name.endswith(".c"):
             return "runner"
+        if name.startswith("litenpu_scheduler") and name.endswith(".c"):
+            return "scheduler"
         if name.startswith("litenpu_plan_validator") and name.endswith(".c"):
             if name == "litenpu_plan_validator.c":
                 return "validator_main"
@@ -6490,6 +6912,62 @@ def ownership_manifest_completeness_failures(
     return failures
 
 
+def _kernel_graph_boundary_manifest_failures(data: dict[str, Any]) -> list[str]:
+    """Validate the P7.S3 kernel batch/fence/graph-handle single-owner manifest section."""
+    failures: list[str] = []
+    section = data.get("kernel_graph_boundary")
+    if not isinstance(section, dict):
+        return ["kernel_graph_boundary: manifest section missing"]
+    if section.get("activation") != P7S3_KERNEL_GRAPH_BOUNDARY_ACTIVATION:
+        failures.append(
+            "kernel_graph_boundary: activation must be "
+            f"{P7S3_KERNEL_GRAPH_BOUNDARY_ACTIVATION!r}"
+        )
+    if section.get("owner_group") != "runner":
+        failures.append("kernel_graph_boundary: owner_group must be 'runner'")
+    expected_rules = {
+        "prepared_graph_cross_layer_ptrs": RULE_PREPARED_GRAPH_CROSS_LAYER_PTR,
+        "session_executor_direct_kops": RULE_SESSION_EXECUTOR_DIRECT_KOPS,
+        "graph_handle_owner_violations": RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+    }
+    if dict(section.get("rules", {})) != expected_rules:
+        failures.append(
+            "kernel_graph_boundary: rule mapping mismatch "
+            f"(expected {expected_rules}, got {section.get('rules')!r})"
+        )
+    for rule in expected_rules.values():
+        if rule not in OWNERSHIP_RULES:
+            failures.append(f"kernel_graph_boundary: rule {rule} missing from OWNERSHIP_RULES")
+        if rule not in RULE_NAMES:
+            failures.append(f"kernel_graph_boundary: rule {rule} missing from RULE_NAMES")
+    expected_sets = (
+        ("prepared_graph_scan_groups", P7S3_PREPARED_GRAPH_SCAN_GROUPS),
+        ("prepared_graph_scan_headers", P7S3_PREPARED_GRAPH_SCAN_HEADERS),
+        ("prepared_graph_tokens", P7S3_PREPARED_GRAPH_TOKENS),
+        ("kops_scan_files", P7S3_KOPS_SCAN_FILES),
+        ("kops_forbidden_tokens", P7S3_KOPS_FORBIDDEN_TOKENS),
+        ("graph_cache_owner_files", P7S3_GRAPH_CACHE_OWNER_FILES),
+        ("graph_cache_tokens", P7S3_GRAPH_CACHE_TOKENS),
+        ("graph_handle_field_files", P7S3_GRAPH_HANDLE_FIELD_FILES),
+        ("scheduler_graph_handle_functions", P7S3_SCHED_GRAPH_HANDLE_FUNCTIONS),
+        ("scheduler_graph_handle_call_files", P7S3_SCHED_GRAPH_HANDLE_CALL_FILES),
+    )
+    for key, expected in expected_sets:
+        if tuple(section.get(key, ())) != tuple(expected):
+            failures.append(
+                f"kernel_graph_boundary: {key} drift from check_layers constants"
+            )
+    if section.get("graph_handle_field_token") != "kernel_graph_handle":
+        failures.append(
+            "kernel_graph_boundary: graph_handle_field_token must be 'kernel_graph_handle'"
+        )
+    if section.get("runner_graph_function_prefix") != P7S3_RUNNER_GRAPH_FUNCTION_PREFIX:
+        failures.append(
+            "kernel_graph_boundary: runner_graph_function_prefix drift"
+        )
+    return failures
+
+
 def ownership_manifest_consistency_failures(
     repo_root: Path = REPO_ROOT,
     manifest: dict[str, Any] | None = None,
@@ -6500,6 +6978,7 @@ def ownership_manifest_consistency_failures(
     failures.extend(_session_shell_manifest_failures(data))
     failures.extend(_single_error_diag_manifest_failures(data))
     failures.extend(_runtime_probe_guard_manifest_failures(data))
+    failures.extend(_kernel_graph_boundary_manifest_failures(data))
     file_owner: dict[str, str] = {}
     owner_groups = data.get("owner_groups", {})
     for group in sorted(owner_groups):
@@ -6555,6 +7034,29 @@ def ownership_manifest_consistency_failures(
                 failures.append(
                     f"restricted header {hdr} allowed_headers must not include itself"
                 )
+    for key in sorted(data.get("private_structs", {})):
+        spec = data["private_structs"][key]
+        owner_group = spec.get("owner_group")
+        if owner_group not in owner_groups:
+            failures.append(
+                f"private struct {key} has unknown owner_group {owner_group!r}"
+            )
+        spec_activation = spec.get("activation")
+        if spec_activation is not None and spec_activation not in OWNERSHIP_STAGE_ORDER:
+            failures.append(
+                f"private struct {key} has unknown activation {spec_activation!r}"
+            )
+        enforce_groups = spec.get("enforce_file_groups")
+        if enforce_groups is not None:
+            unknown = sorted(set(enforce_groups) - set(owner_groups))
+            if unknown:
+                failures.append(
+                    f"private struct {key} enforce_file_groups references unknown "
+                    f"owner group(s): {unknown}"
+                )
+    failures.extend(ownership_kernel_shared_contract_failures(
+        repo_root=repo_root, manifest=data
+    ))
     root = Path(repo_root)
     driver_root = root / "driver"
     if driver_root.is_dir():
@@ -6564,6 +7066,163 @@ def ownership_manifest_consistency_failures(
                 continue
             if _ownership_owner_group_from_manifest(data, rel) is None:
                 failures.append(f"production driver C file has no owner group: {rel}")
+    return failures
+
+
+def _makefile_assignment_rhs(text: str, var_name: str) -> str | None:
+    """Return the logical RHS of a simple `VAR := ...` Makefile assignment."""
+    lines = text.splitlines()
+    for idx, line in enumerate(lines):
+        match = re.match(
+            rf"^\s*{re.escape(var_name)}\s*(?::=|\?=|\+=)\s*(.*)$", line
+        )
+        if not match:
+            continue
+        parts = [match.group(1)]
+        while parts[-1].rstrip().endswith("\\") and idx + 1 < len(lines):
+            idx += 1
+            parts.append(lines[idx])
+        return " ".join(part.rstrip().rstrip("\\").strip() for part in parts).strip()
+    return None
+
+
+def ownership_kernel_shared_contract_failures(
+    repo_root: Path = REPO_ROOT,
+    manifest: dict[str, Any] | None = None,
+) -> list[str]:
+    """Validate explicit kernel-shared source/header allowlists (P7.S2)."""
+    data = manifest or OWNERSHIP_MANIFEST
+    root = Path(repo_root)
+    section = data.get("kernel_shared")
+    failures: list[str] = []
+    if not isinstance(section, dict):
+        return ["kernel_shared: manifest section missing"]
+    if section.get("activation") != "P7.S2":
+        failures.append(
+            f"kernel_shared: activation must be 'P7.S2' (got {section.get('activation')!r})"
+        )
+    if tuple(section.get("owner_groups", ())) != ("kernel_core", "kernel_bus"):
+        failures.append(
+            "kernel_shared: owner_groups must be ('kernel_core', 'kernel_bus')"
+        )
+    expected_sources = frozenset(section.get("allowed_sources", ()))
+    expected_headers = frozenset(section.get("allowed_common_headers", ()))
+    expected_internal = frozenset(section.get("allowed_internal_headers", ()))
+    expected_direct = frozenset(section.get("allowed_direct_headers", ()))
+    expected_bus_direct = frozenset(section.get("allowed_bus_direct_headers", ()))
+    if expected_sources != KERNEL_SHARED_ALLOWED_SOURCES:
+        failures.append("kernel_shared: allowed_sources drift from check_layers constants")
+    if expected_headers != KERNEL_SHARED_ALLOWED_COMMON_HEADERS:
+        failures.append(
+            "kernel_shared: allowed_common_headers drift from check_layers constants"
+        )
+    if expected_internal != KERNEL_SHARED_ALLOWED_INTERNAL_HEADERS:
+        failures.append(
+            "kernel_shared: allowed_internal_headers drift from check_layers constants"
+        )
+    if expected_direct != KERNEL_SHARED_ALLOWED_DIRECT_HEADERS:
+        failures.append(
+            "kernel_shared: allowed_direct_headers drift from check_layers constants"
+        )
+    if expected_bus_direct != KERNEL_SHARED_ALLOWED_BUS_DIRECT_HEADERS:
+        failures.append(
+            "kernel_shared: allowed_bus_direct_headers drift from check_layers constants"
+        )
+    sources_mk = root / "driver" / "sources.mk"
+    if not sources_mk.is_file():
+        failures.append("kernel_shared: missing driver/sources.mk")
+        return failures
+    text = sources_mk.read_text(encoding="utf-8")
+    for var, expected, suffix, subdir in (
+        (
+            str(section.get("source_list_var", "LITENPU_DRIVER_KERNEL_SHARED_SRCS")),
+            expected_sources,
+            ".c",
+            "common",
+        ),
+        (
+            str(section.get("header_list_var", "LITENPU_DRIVER_KERNEL_SHARED_HDRS")),
+            expected_headers,
+            ".h",
+            "common",
+        ),
+        (
+            str(section.get(
+                "internal_header_list_var",
+                "LITENPU_DRIVER_KERNEL_SHARED_INTERNAL_HDRS",
+            )),
+            expected_internal,
+            ".h",
+            "include/internal",
+        ),
+    ):
+        rhs = _makefile_assignment_rhs(text, var)
+        if rhs is None:
+            failures.append(f"kernel_shared: {var} missing from driver/sources.mk")
+            continue
+        if not rhs:
+            failures.append(f"kernel_shared: {var} is empty")
+            continue
+        expanded_tokens = [t for t in rhs.split() if t]
+        bad = [
+            tok for tok in expanded_tokens
+            if re.search(r"\$\((?!LITENPU_DRIVER_DIR\))", tok)
+            or "wildcard" in tok or "*" in tok
+        ]
+        if bad:
+            failures.append(
+                f"kernel_shared: {var} must be an explicit list, got {bad}"
+            )
+            continue
+        tokens = rhs.split()
+        names: list[str] = []
+        bad_tokens: list[str] = []
+        for tok in tokens:
+            m = re.match(
+                r"^\$\(LITENPU_DRIVER_DIR\)/" + re.escape(subdir)
+                + r"/([A-Za-z0-9_]+\.(?:c|h))$",
+                tok,
+            )
+            if not m or not m.group(1).endswith(suffix):
+                bad_tokens.append(tok)
+                continue
+            names.append(m.group(1))
+        if bad_tokens:
+            failures.append(
+                f"kernel_shared: {var} has non-explicit or wrong-suffix token(s): "
+                f"{bad_tokens}"
+            )
+            continue
+        if len(names) != len(set(names)):
+            failures.append(f"kernel_shared: {var} contains duplicate entries")
+        actual = frozenset(names)
+        if actual != expected:
+            failures.append(
+                f"kernel_shared: {var} mismatch: expected {sorted(expected)}, "
+                f"got {sorted(actual)}"
+            )
+        for name in sorted(actual):
+            candidate = root / "driver" / subdir / name
+            if not candidate.is_file():
+                failures.append(
+                    f"kernel_shared: {var} references missing driver/{subdir}/{name}"
+                )
+    for header in sorted(expected_direct | expected_bus_direct):
+        normalized = _norm_include(header)
+        if normalized.startswith("uapi/"):
+            candidate = root / "driver" / "kernel" / "include" / normalized
+        elif normalized == "npu_drv.h":
+            candidate = root / "driver" / "kernel" / "core" / normalized
+        else:
+            candidate = root / "driver" / "include" / "internal" / normalized
+            if not candidate.is_file():
+                candidate = root / "driver" / "common" / normalized
+        # Synthetics/minimal repos may omit headers; only real repo roots with a
+        # driver tree are checked for existence of non-constant repo files.
+        if (root / "driver" / "include" / "internal").is_dir() and not candidate.is_file():
+            failures.append(
+                f"kernel_shared: allowed direct header {header!r} not found"
+            )
     return failures
 
 
@@ -7067,7 +7726,11 @@ def _ownership_scan_region(
                 spec = manifest.get("private_structs", {}).get(cur_type)
                 if spec is not None and field in spec.get("fields", ()):
                     owner_group = spec.get("owner_group", "unknown")
-                    if file_group != owner_group:
+                    enforce_groups = spec.get("enforce_file_groups")
+                    in_enforced_group = (
+                        enforce_groups is None or file_group in enforce_groups
+                    )
+                    if file_group != owner_group and in_enforced_group:
                         key = (field_line, field, cur_type, field)
                         if key not in accesses:
                             accesses[key] = OwnershipFieldAccess(
@@ -7310,6 +7973,27 @@ def collect_ownership_private_field_accesses(
     return _collect_ownership_private_field_accesses_in_text(rel_path, text, data)
 
 
+def ownership_private_field_access_activation(
+    access: OwnershipFieldAccess,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> str | None:
+    """Return the effective activation stage for a private-field access.
+
+    A manifest private_struct entry may override its owner-group activation via an
+    explicit `activation` key (used by P7.S2 kernel-restricted session/context
+    handle fields, which belong to `entry` for ownership but activate the kernel
+    boundary at P7.S2).
+    """
+    data = manifest or OWNERSHIP_MANIFEST
+    spec = data.get("private_structs", {}).get(access.struct, {})
+    activation = spec.get("activation")
+    if activation:
+        return str(activation)
+    activations = data.get("group_activation", OWNERSHIP_GROUP_ACTIVATION)
+    return activations.get(access.owner_group)
+
+
 def scan_ownership_private_field_access(
     rel_path: str,
     text: str,
@@ -7319,18 +8003,20 @@ def scan_ownership_private_field_access(
 ) -> list[Violation]:
     """Return private-field-access violations for non-owner production files.
 
-    When `active_stage` is provided, only structs whose manifest owner group has
-    activated at that stage are reported as violations (earlier accesses remain
-    informational `pending_legacy` in `tools/ownership_metrics.py`). The default
-    `None` reports every manifest private struct non-owner access; the repo-wide
-    `check_layers.py` pass explicitly uses `active_stage="P6.S2"`.
+    When `active_stage` is provided, only structs whose effective manifest
+    activation (per-struct override or owner group) has activated at that stage
+    are reported as violations (earlier accesses remain informational
+    `pending_legacy` in `tools/ownership_metrics.py`). The default `None` reports
+    every manifest private struct non-owner access; the repo-wide
+    `check_layers.py` pass explicitly uses the current P7.S3 ownership stage.
     """
     data = manifest or OWNERSHIP_MANIFEST
-    activations = data.get("group_activation", OWNERSHIP_GROUP_ACTIVATION)
     findings: list[Violation] = []
     for access in collect_ownership_private_field_accesses(rel_path, text, manifest=data):
         if active_stage is not None:
-            activation = activations.get(access.owner_group)
+            activation = ownership_private_field_access_activation(
+                access, manifest=data
+            )
             if activation is None or not ownership_stage_active(active_stage, activation):
                 continue
         findings.append(Violation(
@@ -7568,6 +8254,410 @@ def scan_runtime_probe_direct_field_access(
         )
     ]
     return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+# P7.S3 kernel batch/fence/graph-handle single-owner scanners ---------------------------------------
+
+def _p7s3_section(
+    manifest: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    data = manifest or OWNERSHIP_MANIFEST
+    section = data.get("kernel_graph_boundary")
+    if isinstance(section, dict):
+        return section
+    return {
+        "activation": P7S3_KERNEL_GRAPH_BOUNDARY_ACTIVATION,
+        "prepared_graph_scan_groups": P7S3_PREPARED_GRAPH_SCAN_GROUPS,
+        "prepared_graph_scan_headers": P7S3_PREPARED_GRAPH_SCAN_HEADERS,
+        "prepared_graph_tokens": P7S3_PREPARED_GRAPH_TOKENS,
+        "kops_scan_files": P7S3_KOPS_SCAN_FILES,
+        "kops_forbidden_tokens": P7S3_KOPS_FORBIDDEN_TOKENS,
+        "graph_cache_owner_files": P7S3_GRAPH_CACHE_OWNER_FILES,
+        "graph_cache_tokens": P7S3_GRAPH_CACHE_TOKENS,
+        "graph_handle_field_files": P7S3_GRAPH_HANDLE_FIELD_FILES,
+        "graph_handle_field_token": "kernel_graph_handle",
+        "scheduler_graph_handle_functions": P7S3_SCHED_GRAPH_HANDLE_FUNCTIONS,
+        "scheduler_graph_handle_call_files": P7S3_SCHED_GRAPH_HANDLE_CALL_FILES,
+        "runner_graph_function_prefix": P7S3_RUNNER_GRAPH_FUNCTION_PREFIX,
+    }
+
+
+def p7s3_prepared_graph_scan_targets(
+    manifest: dict[str, Any] | None = None,
+) -> frozenset[str]:
+    """Return the core/entry/session/executor production files scanned at P7.S3."""
+    data = manifest or OWNERSHIP_MANIFEST
+    section = _p7s3_section(data)
+    owner_groups = data.get("owner_groups", {})
+    targets: set[str] = set()
+    for group in section.get("prepared_graph_scan_groups", ()):
+        targets.update(owner_groups.get(group, frozenset()))
+    targets.update(section.get("prepared_graph_scan_headers", ()))
+    return frozenset(Path(p).as_posix() for p in targets)
+
+
+def _p7s3_ident_token_hits(
+    rel_path: str,
+    text: str,
+    forbidden: Iterable[str],
+) -> list[tuple[int, str, str]]:
+    """Return deterministic `(line, token, matched_prefix)` identifier hits in C code.
+
+    Comments/string literals are blanked first. A token matches an exact forbidden
+    identifier or an identifier prefixed by `<forbidden>_` (for example
+    `kernel_graph_handle_in`, `kg_cache_cap`, `prepared_graph_out`).
+    """
+    stripped = _strip_c_comments_and_strings(text)
+    tokens = _c_tokenize_ownership(stripped)
+    forbidden_tuple = tuple(forbidden)
+    seen: dict[tuple[int, str, str], tuple[int, str, str]] = {}
+    for kind, value, _offset, line in tokens:
+        if kind != "ident":
+            continue
+        matched = None
+        for token in forbidden_tuple:
+            if value == token or value.startswith(token + "_"):
+                matched = token
+                break
+        if matched is None:
+            continue
+        key = (int(line), value, matched)
+        seen.setdefault(key, key)
+    return [seen[k] for k in sorted(seen)]
+
+
+def scan_prepared_graph_cross_layer_ptr(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = "P7.S3",
+) -> list[Violation]:
+    """Scan core/entry/session/executor production code for cross-layer prepared-graph ptrs."""
+    section = _p7s3_section(manifest)
+    if not ownership_stage_active(stage, "P7.S3"):
+        return []
+    path = Path(rel_path).as_posix()
+    if path not in p7s3_prepared_graph_scan_targets(manifest):
+        return []
+    tokens = section.get("prepared_graph_tokens", P7S3_PREPARED_GRAPH_TOKENS)
+    findings = [
+        Violation(
+            rule=RULE_PREPARED_GRAPH_CROSS_LAYER_PTR,
+            path=path,
+            line=line,
+            symbol=token,
+            message=(
+                "prepared-graph/kernel-graph-handle pointer use is forbidden in "
+                "core/entry/session/executor (owner: runner kg cache); found "
+                f"{token} (matched {matched})"
+            ),
+        )
+        for line, token, matched in _p7s3_ident_token_hits(path, text, tokens)
+    ]
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def collect_prepared_graph_cross_layer_ptr_violations(
+    repo_root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> list[Violation]:
+    """Collect P7.S3 prepared-graph cross-layer pointer findings across target files."""
+    root = Path(repo_root)
+    data = manifest or OWNERSHIP_MANIFEST
+    findings: list[Violation] = []
+    for rel in sorted(p7s3_prepared_graph_scan_targets(data)):
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        findings.extend(
+            scan_prepared_graph_cross_layer_ptr(
+                rel, text, manifest=data, stage="P7.S3"
+            )
+        )
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_session_executor_direct_kops(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = "P7.S3",
+) -> list[Violation]:
+    """Scan session/executor production code for direct kernel backend ops references."""
+    section = _p7s3_section(manifest)
+    if not ownership_stage_active(stage, "P7.S3"):
+        return []
+    path = Path(rel_path).as_posix()
+    scan_files = frozenset(
+        Path(p).as_posix() for p in section.get("kops_scan_files", P7S3_KOPS_SCAN_FILES)
+    )
+    if path not in scan_files:
+        return []
+    tokens = section.get(
+        "kops_forbidden_tokens", P7S3_KOPS_FORBIDDEN_TOKENS
+    )
+    findings = [
+        Violation(
+            rule=RULE_SESSION_EXECUTOR_DIRECT_KOPS,
+            path=path,
+            line=line,
+            symbol=token,
+            message=(
+                "session/executor must use scheduler/runner thin APIs instead of "
+                f"direct kernel backend ops token {token} (matched {matched})"
+            ),
+        )
+        for line, token, matched in _p7s3_ident_token_hits(path, text, tokens)
+    ]
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def collect_session_executor_direct_kops_violations(
+    repo_root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> list[Violation]:
+    """Collect P7.S3 session/executor direct kernel-backend-ops findings."""
+    root = Path(repo_root)
+    data = manifest or OWNERSHIP_MANIFEST
+    section = _p7s3_section(data)
+    findings: list[Violation] = []
+    for rel in sorted(
+        Path(p).as_posix() for p in section.get("kops_scan_files", P7S3_KOPS_SCAN_FILES)
+    ):
+        path = root / rel
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        findings.extend(
+            scan_session_executor_direct_kops(
+                rel, text, manifest=data, stage="P7.S3"
+            )
+        )
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_graph_handle_owner_boundary_source(
+    rel_path: str,
+    text: str,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = "P7.S3",
+) -> list[Violation]:
+    """Per-file P7.S3 graph-handle single-owner checks (cache types, field, lifecycle calls)."""
+    if not ownership_stage_active(stage, "P7.S3"):
+        return []
+    path = Path(rel_path).as_posix()
+    if not path.startswith("driver/") or Path(path).suffix not in (".c", ".h"):
+        return []
+    if "/build/" in path or "/_stage/" in path:
+        return []
+    data = manifest or OWNERSHIP_MANIFEST
+    section = _p7s3_section(data)
+    findings: list[Violation] = []
+    cache_owner_files = frozenset(
+        Path(p).as_posix()
+        for p in section.get("graph_cache_owner_files", P7S3_GRAPH_CACHE_OWNER_FILES)
+    )
+    cache_tokens = section.get("graph_cache_tokens", P7S3_GRAPH_CACHE_TOKENS)
+    if path not in cache_owner_files:
+        for line, token, matched in _p7s3_ident_token_hits(
+            path, text, cache_tokens
+        ):
+            findings.append(Violation(
+                rule=RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+                path=path,
+                line=line,
+                symbol=token,
+                message=(
+                    "graph handle cache state/types must be owned only by the runner "
+                    f"kg cache; found {token} (matched {matched}) in non-owner file"
+                ),
+            ))
+    handle_field_files = frozenset(
+        Path(p).as_posix()
+        for p in section.get("graph_handle_field_files", P7S3_GRAPH_HANDLE_FIELD_FILES)
+    )
+    handle_field_token = str(
+        section.get("graph_handle_field_token", "kernel_graph_handle")
+    )
+    if path not in handle_field_files:
+        for line, token, matched in _p7s3_ident_token_hits(
+            path, text, (handle_field_token,)
+        ):
+            findings.append(Violation(
+                rule=RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+                path=path,
+                line=line,
+                symbol=token,
+                message=(
+                    "kernel graph handle field access must stay within runner/scheduler/"
+                    f"cmd_builder owners; found {token} (matched {matched})"
+                ),
+            ))
+    call_files = frozenset(
+        Path(p).as_posix()
+        for p in section.get(
+            "scheduler_graph_handle_call_files", P7S3_SCHED_GRAPH_HANDLE_CALL_FILES
+        )
+    )
+    sched_funcs = tuple(
+        section.get(
+            "scheduler_graph_handle_functions", P7S3_SCHED_GRAPH_HANDLE_FUNCTIONS
+        )
+    )
+    if path.endswith(".c") and path not in call_files:
+        for line, token, matched in _p7s3_ident_token_hits(path, text, sched_funcs):
+            findings.append(Violation(
+                rule=RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+                path=path,
+                line=line,
+                symbol=token,
+                message=(
+                    "kernel graph handle lifecycle call must stay within runner/"
+                    f"scheduler owners; found {token} (matched {matched})"
+                ),
+            ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def _p7s3_graph_handle_definition_violations(
+    repo_root: Path,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> list[Violation]:
+    """Enforce single definition owners for scheduler/runner kernel graph handle APIs."""
+    root = Path(repo_root)
+    data = manifest or OWNERSHIP_MANIFEST
+    section = _p7s3_section(data)
+    sched_funcs = set(
+        section.get(
+            "scheduler_graph_handle_functions", P7S3_SCHED_GRAPH_HANDLE_FUNCTIONS
+        )
+    )
+    runner_prefix = str(
+        section.get("runner_graph_function_prefix", P7S3_RUNNER_GRAPH_FUNCTION_PREFIX)
+    )
+    sched_owner_files = frozenset({
+        "driver/common/litenpu_scheduler.c",
+        "driver/common/litenpu_scheduler_wait.c",
+    })
+    runner_owner_files = frozenset(RUNNER_OWNER_FILES)
+    defs: dict[str, list[tuple[str, int]]] = {}
+    findings: list[Violation] = []
+    for rel in sorted(list_working_files(root)):
+        path = Path(rel).as_posix()
+        if not path.startswith("driver/") or Path(path).suffix != ".c":
+            continue
+        if "/build/" in path or "/_stage/" in path:
+            continue
+        fpath = root / path
+        if not fpath.is_file():
+            continue
+        try:
+            text = fpath.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        stripped = _blank_c_preprocessor_lines(
+            _strip_c_comments_and_strings(text)
+        )
+        for name, _is_static, line, _body_start, _body_end in _c_function_definitions(
+            stripped
+        ):
+            if name in sched_funcs:
+                defs.setdefault(name, []).append((path, int(line)))
+                if path not in sched_owner_files:
+                    findings.append(Violation(
+                        rule=RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+                        path=path,
+                        line=int(line),
+                        symbol=name,
+                        message=(
+                            "scheduler kernel graph handle lifecycle function must be "
+                            f"defined only in scheduler owner files; found {name}"
+                        ),
+                    ))
+            elif name.startswith(runner_prefix):
+                defs.setdefault(name, []).append((path, int(line)))
+                if path not in runner_owner_files:
+                    findings.append(Violation(
+                        rule=RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+                        path=path,
+                        line=int(line),
+                        symbol=name,
+                        message=(
+                            "runner kernel graph handle API must be defined only in "
+                            f"runner owner files; found {name}"
+                        ),
+                    ))
+    for name in sorted(defs):
+        locations = sorted(set(defs[name]))
+        if len(locations) > 1:
+            for path, line in locations:
+                findings.append(Violation(
+                    rule=RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+                    path=path,
+                    line=line,
+                    symbol=name,
+                    message=(
+                        "duplicate kernel graph handle lifecycle definition "
+                        f"{name} across {len(locations)} locations"
+                    ),
+                ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def collect_graph_handle_owner_violations(
+    repo_root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> list[Violation]:
+    """Collect P7.S3 graph-handle single-owner findings (cache/field/lifecycle/defs)."""
+    root = Path(repo_root)
+    data = manifest or OWNERSHIP_MANIFEST
+    findings: list[Violation] = []
+    for rel in sorted(list_working_files(root)):
+        path = Path(rel).as_posix()
+        if not path.startswith("driver/") or Path(path).suffix not in (".c", ".h"):
+            continue
+        if "/build/" in path or "/_stage/" in path:
+            continue
+        fpath = root / path
+        if not fpath.is_file():
+            continue
+        try:
+            text = fpath.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        findings.extend(
+            scan_graph_handle_owner_boundary_source(
+                path, text, manifest=data, stage="P7.S3"
+            )
+        )
+    findings.extend(_p7s3_graph_handle_definition_violations(root, manifest=data))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_graph_handle_owner_boundary(
+    repo_root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = "P7.S3",
+) -> list[Violation]:
+    """Repo-level P7.S3 graph-handle single-owner guard."""
+    if not ownership_stage_active(stage, "P7.S3"):
+        return []
+    return collect_graph_handle_owner_violations(repo_root, manifest=manifest)
 
 
 # Ownership include-direction scanner -----------------------------------------------------------------
@@ -10076,10 +11166,19 @@ def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[V
         findings.extend(scan_phase3a_dynamic_dispatch(rel_path, text))
         findings.extend(scan_cpu_fallback_freeze(rel_path, text))
         findings.extend(scan_ownership_private_field_access(
-            rel_path, text, active_stage="P6.S2"
+            rel_path, text, active_stage=CHECK_LAYERS_OWNERSHIP_STAGE
         ))
         findings.extend(scan_ownership_include_direction(
-            rel_path, text, stage="P6.S2"
+            rel_path, text, stage=CHECK_LAYERS_OWNERSHIP_STAGE
+        ))
+        findings.extend(scan_prepared_graph_cross_layer_ptr(
+            rel_path, text, stage=CHECK_LAYERS_OWNERSHIP_STAGE
+        ))
+        findings.extend(scan_session_executor_direct_kops(
+            rel_path, text, stage=CHECK_LAYERS_OWNERSHIP_STAGE
+        ))
+        findings.extend(scan_graph_handle_owner_boundary_source(
+            rel_path, text, stage=CHECK_LAYERS_OWNERSHIP_STAGE
         ))
     return findings
 
@@ -10485,6 +11584,13 @@ def check_repo(
 
     # P5.S4 single per-core error/diag owner rule (repo-level scan).
     findings.extend(scan_single_error_diag_owner(root, stage="P5.S4"))
+
+    # P7.S3 graph-handle single-owner definition checks (repo-level; per-file token checks
+    # run in `scan_c_source`).
+    if ownership_stage_active(CHECK_LAYERS_OWNERSHIP_STAGE, "P7.S3"):
+        findings.extend(
+            _p7s3_graph_handle_definition_violations(root)
+        )
 
     # Deduplicate preserving deterministic order.
     findings = sorted(set(findings), key=lambda v: v.sort_key())

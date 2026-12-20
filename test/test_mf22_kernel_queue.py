@@ -98,6 +98,7 @@ class _Mf22KernelBase(KernelHostTestBase):
 MF22_QUEUE_HARNESS_C = r'''/* Host harness: W5a-I kernel queue allocation/range-sync/group-batch matrix. */
 #define KSHIM_ALLOC_COUNTERS 1
 #include "npu_queue.c"
+#include "litenpu_internal.h"
 
 unsigned long jiffies;
 
@@ -324,6 +325,95 @@ int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s)
 int litenpu_sched_reset_core_locked(litenpu_device_t *d, uint32_t c, bool w,
 				    int32_t e, uint32_t f, bool h)
 { (void)d; (void)c; (void)w; (void)e; (void)f; (void)h; return 0; }
+
+/* P7.S2 narrow scheduler lifecycle API stubs (harness has no scheduler job slots/backend ops). */
+uint32_t litenpu_get_num_cores(const litenpu_device_t *d) { return d ? d->num_cores : 0u; }
+int litenpu_get_core_caps(const litenpu_device_t *d, uint32_t c, litenpu_core_caps_t *o)
+{
+	if (!d || !o || c >= d->num_cores)
+		return LITENPU_ERR_INVALID_ARG;
+	*o = d->cores[c].caps;
+	return LITENPU_OK;
+}
+uint32_t litenpu_sched_default_timeout_ms(const litenpu_device_t *d)
+{
+	return d ? d->default_timeout_ms : 0u;
+}
+int litenpu_sched_watchdog_poll(litenpu_device_t *d, uint32_t cid, bool *reset_out)
+{
+	litenpu_core_state_t *core;
+	u64 now_us;
+	u64 stall_thresh_us;
+	u32 cur_rptr;
+	u32 cur_perf;
+
+	if (!d || !reset_out)
+		return LITENPU_ERR_NULL_PTR;
+	*reset_out = false;
+	if (cid >= d->num_cores)
+		return LITENPU_ERR_INVALID_ARG;
+	if (!d->ops || !d->ops->reg_read32 || !d->ops->now_us)
+		return LITENPU_ERR_BACKEND;
+	litenpu_dev_lock(d);
+	core = &d->cores[cid];
+	if (core->active_jobs == 0u) {
+		litenpu_dev_unlock(d);
+		return LITENPU_OK;
+	}
+	cur_rptr = d->ops->reg_read32(d->bctx, cid, LITENPU_REG_CMDQ_RPTR);
+	cur_perf = d->ops->reg_read32(d->bctx, cid, LITENPU_REG_PERF_CYCLES);
+	now_us = d->ops->now_us(d->bctx);
+	if (cur_rptr != core->wd_last_rptr || cur_perf != core->wd_last_perf_cyc) {
+		core->wd_last_rptr = cur_rptr;
+		core->wd_last_perf_cyc = cur_perf;
+		core->wd_last_progress_us = now_us;
+		litenpu_dev_unlock(d);
+		return LITENPU_OK;
+	}
+	stall_thresh_us = (d->watchdog_stall_ms > 0u) ?
+		((u64)d->watchdog_stall_ms * 1000ULL) :
+		((u64)d->default_timeout_ms * 1000ULL);
+	if (stall_thresh_us == 0ULL)
+		stall_thresh_us = 5000000ULL;
+	if (now_us > core->wd_last_progress_us &&
+	    (now_us - core->wd_last_progress_us) >= stall_thresh_us) {
+		core->stats.dma_timeout_count += 1u;
+		core->stats.last_err_idx = cur_rptr;
+		core->stats.last_cmdq_status = d->ops->reg_read32(
+			d->bctx, cid, LITENPU_REG_CMDQ_STATUS);
+		(void)litenpu_sched_reset_core_locked(
+			d, cid, true, LITENPU_ERR_HAL_TIMEOUT, cur_rptr, true);
+		*reset_out = true;
+	}
+	litenpu_dev_unlock(d);
+	return LITENPU_OK;
+}
+int litenpu_sched_release_begin(litenpu_device_t *d)
+{
+	if (!d)
+		return LITENPU_ERR_NULL_PTR;
+	litenpu_dev_lock(d);
+	return LITENPU_OK;
+}
+void litenpu_sched_release_fence_locked(litenpu_device_t *d, const litenpu_fence_t *f,
+					uint32_t *dirty_mask)
+{
+	(void)d; (void)f; (void)dirty_mask;
+	/* No scheduler job slots exist in this harness: unknown pending fences are ignored. */
+}
+void litenpu_sched_release_finish(litenpu_device_t *d, uint32_t dirty_mask)
+{
+	u32 c;
+
+	if (!d)
+		return;
+	for (c = 0u; c < d->num_cores; ++c) {
+		if (dirty_mask & (1u << c))
+			(void)litenpu_sched_reset_core_locked(
+				d, c, false, LITENPU_ERR_CORE_RESET, 0u, false);
+	}
+	litenpu_dev_unlock(d);
+}
 
 static int g_irq_pending;
 static int g_irq_reg_reads;
@@ -1115,6 +1205,53 @@ static void test_range_sync_scenarios(struct npu_dev *nd, struct npu_file *nf)
 	CHECK("range_devlocal_two_finish", rc == 0 && g_finish_calls == 2);
 	nd->mem_is_device_local = 0u;
 	nd->has_reserved_pool = 0u;
+
+	/* Validated graph (space_access_valid!=0): kernel derives READ/WRITE/NO_SYNC
+	 * from space_access_flags and ignores contradictory user binding flags. */
+	reset_graph();
+	g_graph.used_space_mask = (1u << 1) | (1u << 2);
+	g_graph.min_space_bytes[1] = 64u;
+	g_graph.min_space_bytes[2] = 64u;
+	g_graph.space_access_valid = 1u;
+	g_graph.space_access_flags[1] = (u8)NPU_BIND_READ;
+	g_graph.space_access_flags[2] = (u8)NPU_BIND_WRITE;
+	fill_binding(&binds[0], 1u, 1u, 0ULL, 0u);
+	fill_binding(&binds[1], 2u, 2u, 0ULL,
+		     NPU_BIND_READ | NPU_BIND_WRITE | NPU_BIND_NO_SYNC);
+	all_reset(nd);
+	reset_sync();
+	rc = submit_single(nf, binds, 2u, 1u, &fid);
+	CHECK("range_validated_derived_prep",
+	      rc == 0 && g_prep_calls == 1 && g_nsync == 1 &&
+	      sync_is(0, 0x2000ULL, 0ULL, 64ULL, LITENPU_SYNC_TO_DEV));
+	reset_sync();
+	rc = wait_fid(nf, fid, 50u, &wioc);
+	CHECK("range_validated_derived_finish",
+	      rc == 0 && g_finish_calls == 1 && g_nsync == 1 &&
+	      sync_is(0, 0x3000ULL, 0ULL, 64ULL, LITENPU_SYNC_FROM_DEV));
+
+	/* Device-local memory adds NO_SYNC to the derived access flags. */
+	reset_graph();
+	g_graph.used_space_mask = (1u << 1) | (1u << 2);
+	g_graph.min_space_bytes[1] = 64u;
+	g_graph.min_space_bytes[2] = 64u;
+	g_graph.space_access_valid = 1u;
+	g_graph.space_access_flags[1] = (u8)NPU_BIND_READ;
+	g_graph.space_access_flags[2] = (u8)NPU_BIND_WRITE;
+	fill_binding(&binds[0], 1u, 1u, 0ULL, NPU_BIND_READ);
+	fill_binding(&binds[1], 2u, 2u, 0ULL, NPU_BIND_WRITE);
+	nd->mem_is_device_local = 1u;
+	all_reset(nd);
+	reset_sync();
+	rc = submit_single(nf, binds, 2u, 1u, &fid);
+	CHECK("range_validated_devlocal_prep_skip",
+	      rc == 0 && g_prep_calls == 0 && g_nsync == 0);
+	reset_sync();
+	rc = wait_fid(nf, fid, 50u, &wioc);
+	CHECK("range_validated_devlocal_finish_skip",
+	      rc == 0 && g_finish_calls == 0 && g_nsync == 0);
+	nd->mem_is_device_local = 0u;
+	reset_graph();
 }
 
 int main(void)
@@ -1136,6 +1273,7 @@ int main(void)
 
 MF22_WAIT_HARNESS_C = r'''/* Host harness: W5a-I wait-slice/IRQ/wake/watchdog deterministic semantics. */
 #include "npu_queue.c"
+#include "litenpu_internal.h"
 
 unsigned long jiffies;
 
@@ -1249,6 +1387,23 @@ static const struct npu_transport_ops g_tr = {
 	.finish_for_cpu  = mock_finish,
 };
 
+/* Production-like ldev backend ops feeding the scheduler watchdog stub from transport/ktime. */
+static uint32_t bops_reg_read32(void *bctx, u32 core_id, u32 reg_offset)
+{
+	struct npu_dev *nd = (struct npu_dev *)bctx;
+	return (nd && nd->transport && nd->transport->reg_read32) ?
+	       nd->transport->reg_read32(nd, core_id, reg_offset) : 0u;
+}
+static uint64_t bops_now_us(void *bctx)
+{
+	(void)bctx;
+	return (uint64_t)ktime_to_us(ktime_get());
+}
+static const litenpu_backend_ops_t g_ldev_ops = {
+	.reg_read32 = bops_reg_read32,
+	.now_us     = bops_now_us,
+};
+
 void npu_init_backend_ops(struct npu_dev *nd) { (void)nd; }
 void npu_init_platform_hooks(litenpu_platform_hooks_t *h) { (void)h; }
 void litenpu_device_cfg_init_default(litenpu_device_cfg_t *c) { memset(c, 0, sizeof(*c)); }
@@ -1277,6 +1432,95 @@ int litenpu_sched_reset_core_locked(litenpu_device_t *d, uint32_t c, bool w,
 		g_poll_rc = LITENPU_ERR_CORE_RESET;
 	}
 	return 0;
+}
+
+/* P7.S2 narrow scheduler lifecycle API stubs (harness has no scheduler job slots). */
+uint32_t litenpu_get_num_cores(const litenpu_device_t *d) { return d ? d->num_cores : 0u; }
+int litenpu_get_core_caps(const litenpu_device_t *d, uint32_t c, litenpu_core_caps_t *o)
+{
+	if (!d || !o || c >= d->num_cores)
+		return LITENPU_ERR_INVALID_ARG;
+	*o = d->cores[c].caps;
+	return LITENPU_OK;
+}
+uint32_t litenpu_sched_default_timeout_ms(const litenpu_device_t *d)
+{
+	return d ? d->default_timeout_ms : 0u;
+}
+int litenpu_sched_watchdog_poll(litenpu_device_t *d, uint32_t cid, bool *reset_out)
+{
+	litenpu_core_state_t *core;
+	u64 now_us;
+	u64 stall_thresh_us;
+	u32 cur_rptr;
+	u32 cur_perf;
+
+	if (!d || !reset_out)
+		return LITENPU_ERR_NULL_PTR;
+	*reset_out = false;
+	if (cid >= d->num_cores)
+		return LITENPU_ERR_INVALID_ARG;
+	if (!d->ops || !d->ops->reg_read32 || !d->ops->now_us)
+		return LITENPU_ERR_BACKEND;
+	litenpu_dev_lock(d);
+	core = &d->cores[cid];
+	if (core->active_jobs == 0u) {
+		litenpu_dev_unlock(d);
+		return LITENPU_OK;
+	}
+	cur_rptr = d->ops->reg_read32(d->bctx, cid, LITENPU_REG_CMDQ_RPTR);
+	cur_perf = d->ops->reg_read32(d->bctx, cid, LITENPU_REG_PERF_CYCLES);
+	now_us = d->ops->now_us(d->bctx);
+	if (cur_rptr != core->wd_last_rptr || cur_perf != core->wd_last_perf_cyc) {
+		core->wd_last_rptr = cur_rptr;
+		core->wd_last_perf_cyc = cur_perf;
+		core->wd_last_progress_us = now_us;
+		litenpu_dev_unlock(d);
+		return LITENPU_OK;
+	}
+	stall_thresh_us = (d->watchdog_stall_ms > 0u) ?
+		((u64)d->watchdog_stall_ms * 1000ULL) :
+		((u64)d->default_timeout_ms * 1000ULL);
+	if (stall_thresh_us == 0ULL)
+		stall_thresh_us = 5000000ULL;
+	if (now_us > core->wd_last_progress_us &&
+	    (now_us - core->wd_last_progress_us) >= stall_thresh_us) {
+		core->stats.dma_timeout_count += 1u;
+		core->stats.last_err_idx = cur_rptr;
+		core->stats.last_cmdq_status = d->ops->reg_read32(
+			d->bctx, cid, LITENPU_REG_CMDQ_STATUS);
+		(void)litenpu_sched_reset_core_locked(
+			d, cid, true, LITENPU_ERR_HAL_TIMEOUT, cur_rptr, true);
+		*reset_out = true;
+	}
+	litenpu_dev_unlock(d);
+	return LITENPU_OK;
+}
+int litenpu_sched_release_begin(litenpu_device_t *d)
+{
+	if (!d)
+		return LITENPU_ERR_NULL_PTR;
+	litenpu_dev_lock(d);
+	return LITENPU_OK;
+}
+void litenpu_sched_release_fence_locked(litenpu_device_t *d, const litenpu_fence_t *f,
+					uint32_t *dirty_mask)
+{
+	(void)d; (void)f; (void)dirty_mask;
+	/* No scheduler job slots exist in this harness: unknown pending fences are ignored. */
+}
+void litenpu_sched_release_finish(litenpu_device_t *d, uint32_t dirty_mask)
+{
+	u32 c;
+
+	if (!d)
+		return;
+	for (c = 0u; c < d->num_cores; ++c) {
+		if (dirty_mask & (1u << c))
+			(void)litenpu_sched_reset_core_locked(
+				d, c, false, LITENPU_ERR_CORE_RESET, 0u, false);
+	}
+	litenpu_dev_unlock(d);
 }
 
 /* Wait-event hook simulation knobs. */
@@ -1338,6 +1582,8 @@ static struct npu_file *mk_env(struct npu_dev **nd_out)
 	nd->transport = &g_tr;
 	nd->num_cores = 1u;
 	nd->ldev = ldev;
+	ldev->ops = &g_ldev_ops;
+	ldev->bctx = nd;
 	ldev->num_cores = 1u;
 	ldev->default_timeout_ms = 100u;
 	ldev->watchdog_stall_ms = 25u;
@@ -1606,6 +1852,10 @@ class TestMf22KernelQueue(_Mf22KernelBase):
             "range_finish_err_propagated",
             "range_shared_nonvex_two_prep",
             "range_devlocal_two_prep",
+            "range_validated_derived_prep",
+            "range_validated_derived_finish",
+            "range_validated_devlocal_prep_skip",
+            "range_validated_devlocal_finish_skip",
         ):
             self.assertIn(f"PASS {name}", out)
 

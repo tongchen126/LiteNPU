@@ -136,12 +136,14 @@ def _compile_probe() -> Path:
     _BUILD_DIR.mkdir(parents=True, exist_ok=True)
     loader_obj = _BUILD_DIR / "litenpu_plan_loader.o"
     validator_obj = _BUILD_DIR / "litenpu_plan_validator.o"
+    binding_obj = _BUILD_DIR / "litenpu_reloc_binding.o"
     probe_obj = _BUILD_DIR / "v6_loader_probe.o"
     probe_bin = _BUILD_DIR / "v6_loader_probe"
     cflags = ["-std=c99", "-Wall", "-Wextra", "-Werror", "-I", str(_INCLUDE_DIR)]
     compile_steps = (
         (loader_obj, _LOADER_SRC),
         (validator_obj, _VALIDATOR_SRC),
+        (binding_obj, _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
         (probe_obj, _PROBE_SRC),
     )
     for obj, src in compile_steps:
@@ -152,7 +154,7 @@ def _compile_probe() -> Path:
                 f"strict C99 compile failed for {src.name}:\n{proc.stdout}{proc.stderr}"
             )
     link = [*cc, str(probe_obj), str(loader_obj),
-            str(validator_obj), "-o", str(probe_bin)]
+            str(validator_obj), str(binding_obj), "-o", str(probe_bin)]
     proc = subprocess.run(link, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise AssertionError(f"probe link failed:\n{proc.stdout}{proc.stderr}")

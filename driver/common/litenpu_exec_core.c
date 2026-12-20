@@ -420,7 +420,7 @@ static int core_init_instance(
     rcfg.static_arena_bytes = eff_cfg->static_arena_bytes;
     rcfg.static_desc_buf    = eff_cfg->static_desc_buf;
     rcfg.static_desc_cap    = eff_cfg->static_desc_cap;
-    if (litenpu_get_kernel_backend_ops(dev->ops) != NULL) {
+    if (litenpu_sched_is_kernel_backend(dev)) {
         rcfg.preferred_core = LITENPU_CORE_ANY;
     }
 
@@ -1057,7 +1057,6 @@ int litenpu_exec_core_run_batch(
     uint32_t               head      = 0u;
     uint32_t               tail      = 0u;
     uint32_t                            run_flags;
-    const litenpu_kernel_backend_ops_t *kops;
     bool                                has_kernel_batch_api;
     int                                 rc = LITENPU_OK;
 
@@ -1103,10 +1102,7 @@ int litenpu_exec_core_run_batch(
     litenpu_drv_memzero(&agg, sizeof(agg));
     t0 = (core->dev->ops->now_us != NULL) ? core->dev->ops->now_us(core->dev->bctx) : 0ULL;
 
-    kops = litenpu_get_kernel_backend_ops(core->dev->ops);
-    has_kernel_batch_api = (kops != NULL &&
-                            kops->submit_batch_ext != NULL &&
-                            kops->wait_fence_ext != NULL);
+    has_kernel_batch_api = litenpu_sched_kernel_batch_supported(core->dev);
     if (litenpu_runner_is_pure_hw_single_seg(core->runner)) {
         if (!has_kernel_batch_api) {
             uint32_t want = num_items;
@@ -1228,8 +1224,8 @@ int litenpu_exec_core_run_batch(
              * GROUP_WAIT the backend still returns `group_fence` as the sole
              * batch handle because no per-submit fences are requested.
              */
-            rc = kops->submit_batch_ext(
-                core->dev->bctx, graph_handles, bt_ptrs, prepared, flags, &group_fence);
+            rc = litenpu_sched_submit_batch_ext(
+                core->dev, graph_handles, bt_ptrs, prepared, flags, &group_fence);
             if (rc != LITENPU_OK) {
                 core_lock_impl(core);
                 if (rc == LITENPU_ERR_NOT_FOUND || rc == LITENPU_ERR_INVALID_ARG) {
@@ -1254,8 +1250,8 @@ int litenpu_exec_core_run_batch(
                 return rc;
             }
 
-            rc = kops->wait_fence_ext(
-                core->dev->bctx, &group_fence, eff_tmo, &batch_hw, &batch_stl);
+            rc = litenpu_sched_wait_fence_ext(
+                core->dev, &group_fence, eff_tmo, &batch_hw, &batch_stl);
             if (rc != LITENPU_OK) {
                 core_lock_impl(core);
                 if (use_batch_api) {

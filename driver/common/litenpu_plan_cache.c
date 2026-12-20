@@ -17,6 +17,7 @@
 #include "litenpu_runtime.h"
 #include "litenpu_plan_cache.h"
 #include "litenpu_cpu_step.h"
+#include "litenpu_hw_desc_contract_gen.h"
 
 #ifdef LITENPU_TEST_PLAN_CACHE_COUNTERS
 uint32_t litenpu_test_plan_wire_unpack_step_calls = 0u;
@@ -296,6 +297,23 @@ static int pc_fill_cache(litenpu_rt_model_t *rt, litenpu_plan_cache_t *cache)
         if (rel.width == (uint8_t)LP_RELOC_WIDTH_64) {
             cache->flags |= LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC;
             break;
+        }
+    }
+    if ((cache->flags & LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC) == 0u &&
+        (loaded->templates_bytes % (uint32_t)LP_HWD_BYTES) == 0u &&
+        loaded->templates_raw != NULL) {
+        uint32_t template_count =
+            loaded->templates_bytes / (uint32_t)LP_HWD_BYTES;
+        for (i = 0u; i < template_count; ++i) {
+            const uint8_t *desc = loaded->templates_raw +
+                (size_t)i * (size_t)LP_HWD_BYTES;
+            uint32_t w15 = lp_hwd_load_le32(
+                desc + (size_t)LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+            if (lp_hwd_get_addr_space_cfg_opcode(w15) ==
+                (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+                cache->flags |= LITENPU_PLAN_CACHE_FLAG_OP_SET_BASE;
+                break;
+            }
         }
     }
     return LITENPU_OK;

@@ -67,68 +67,46 @@ int litenpu_exec_inspect_plan(
     const litenpu_rt_model_t *model,
     litenpu_exec_plan_info_t *info_out);
 
-/* Kernel-Backend Graph Handle Cache Key / Entry (per contiguous HW segment) --------------------- */
-
 /*
- * Immutable cache key over the finalized relocated descriptor bytes plus segment
- * identity/features. Binding base addresses are resolved by the kernel per submit
- * (not embedded for current TILE/width32-reloc templates); if a future binding path
- * patches binding-dependent bytes into templates, those bytes are covered by
- * `desc_crc32` and invalidate on change. If kernel reloc metadata is later attached
- * outside the descriptor bytes, extend this key with that immutable metadata.
+ * Canonicalize kernel-visible relocated templates in place: for a kernel
+ * backend, strip OP_SET_BASE `in_base`/`weight_base` address payload words to
+ * address-free zero so the kernel graph-key CRC and graph-create call see the
+ * same canonical descriptor bytes on every run (idempotent; caller static
+ * buffers and runner-owned baked/stream buffers). Non-kernel devices and
+ * already-canonical templates are unchanged; returns LITENPU_ERR_BAD_PLAN on a
+ * template-length mismatch/misalignment.
  */
-typedef struct {
-    uint32_t template_offset;   /* Segment byte offset in the relocated TEMPLATES section */
-    uint32_t template_size;     /* Segment byte length (`num_descs * 64`) */
-    uint32_t num_descs;         /* Number of 64B HWTileDesc templates in segment */
-    uint32_t required_features; /* LITENPU_FEAT_* mask required from the selected core */
-    uint32_t used_space_mask;   /* Binding spaces referenced by the finalized graph */
-    uint32_t desc_crc32;        /* CRC32 over the exact relocated segment descriptor bytes */
-} litenpu_kernel_graph_key_t;
-
-typedef struct {
-    litenpu_kernel_graph_key_t key;
-    uint32_t                   handle;     /* Cached kernel graph handle (0 = empty/stale) */
-    uint32_t                   key_valid;  /* 1 when `key` is populated */
-    /*
-     * Template-generation stamp captured when `key.desc_crc32` was computed.
-     * A matching `template_sig` (with `template_sig_valid == 1` and
-     * `cacheable != 0`) proves the relocated template bytes are unchanged so
-     * warm-path callers can reuse `key` without recomputing the descriptor CRC.
-     */
-    uint64_t                   template_sig;
-    uint32_t                   template_sig_valid;
-    uint32_t                   reserved;
-} litenpu_kernel_graph_entry_t;
-
-/*
- * Template-content generation tag supplied by the runner for key caching.
- * `cacheable != 0` promises `signature` identifies the exact relocated template
- * byte generation (`relocated_templates` unchanged => identical signature).
- * `cacheable == 0` forces descriptor CRC recomputation (for example a
- * caller-owned static descriptor buffer that may be mutated externally).
- */
-typedef struct {
-    uint64_t signature;
-    uint32_t cacheable;
-    uint32_t reserved;
-} litenpu_template_key_cache_t;
+int litenpu_exec_canonicalize_kernel_templates(
+    const litenpu_rt_model_t *model,
+    uint8_t                  *templates,
+    uint32_t                  templates_len);
 
 /*
  * Build a finalized `litenpu_cmd_graph_t` for the single pure-HW coalesced
  * template segment of a pure-HW plan. `relocated_templates` must point at the
- * full relocated TEMPLATES section (`templates_len == loaded.templates_bytes`).
- * Returns `LITENPU_ERR_UNSUPPORTED_OP` when the plan is not pure-HW single
- * segment. Preserves a validated cached kernel graph handle passed via
- * `kernel_graph_handle_in` (0 builds a fresh graph); the caller remains
- * responsible for key validation and handle ownership.
+ * full relocated TEMPLATES section (`templates_len == loaded.templates_bytes`;
+ * writable for kernel-backend width64 plans because the producer strips
+ * `OP_SET_BASE` address payloads in place). Returns
+ * `LITENPU_ERR_UNSUPPORTED_OP` when the plan is not pure-HW single segment.
+ * The built graph starts with a zero handle (a fresh graph is created by the
+ * scheduler at submit); the runner-owned graph cache applies any cached handle
+ * before submit.
+ *
+ * Kernel-backend producer wiring: when the device exposes kernel backend ops,
+ * every `OP_SET_BASE` template in the segment gets one canonical raw UAPI
+ * width64 relocation in `uapi_reloc_buf` (capacity `uapi_reloc_cap`, 0 for
+ * non-reloc/base-reg plans), with plan ABS_BASE / BASE_PLUS_OFFSET kind and
+ * delta preserved; the template payload is address-free zero. Width32 TILE
+ * fields remain as relocated by `lp_binding_apply_relocs` (never re-emitted,
+ * so no double translation). Legacy scheduler `graph->relocs` remains empty.
  */
 int litenpu_exec_build_hw_graph_cached(
     const litenpu_rt_model_t       *model,
     const uint8_t                  *relocated_templates,
     uint32_t                        templates_len,
     const litenpu_binding_table_t  *bindings,
-    uint32_t                        kernel_graph_handle_in,
+    lp_reloc_binding_reloc_t       *uapi_reloc_buf,
+    uint32_t                        uapi_reloc_cap,
     litenpu_cmd_graph_t            *graph_out);
 
 /*
@@ -245,18 +223,16 @@ int litenpu_exec_run_sync_ex(
 
 /*
  * Cache-aware synchronous executor used by the production runner. Each contiguous
- * HW segment uses cache entry `[segment_ordinal]` when `kg_cache != NULL` and
- * `kg_cache_cap` covers the segment count: matching key reuses the cached handle,
- * mismatching key releases the old handle before creating a new one, and the
- * returned handle is stored back in the entry. With `kg_cache == NULL` (public
- * one-shot `litenpu_exec_run_sync`/`_ex` callers), any non-zero kernel graph handle
- * is released immediately after its wait/error so no handle leaks.
+ * HW segment delegates handle-cache lifecycle to the runner-owned graph cache
+ * (`graph_cache_owner` may be NULL for public one-shot `litenpu_exec_run_sync`/
+ * `_ex` callers, in which case any kernel graph handle acquired at submit is
+ * released after its wait/error so no handle leaks).
  *
  * `_ex` accepts an optional `template_cache` generation tag: when cacheable, a
  * segment whose cached key stamp matches reuses `key` (including `desc_crc32`)
- * without recomputing the descriptor CRC; when `kg_cache == NULL` no key/CRC is
- * computed at all. `litenpu_exec_run_sync_cached` retains the uncached-key
- * behavior (recomputes descriptor CRC when a cache entry is used).
+ * without recomputing the descriptor CRC; when `graph_cache_owner == NULL` no
+ * key/CRC is computed at all. `litenpu_exec_run_sync_cached` retains the
+ * uncached-key behavior (recomputes descriptor CRC when a runner cache is used).
  */
 int litenpu_exec_run_sync_cached(
     litenpu_rt_model_t                    *model,
@@ -269,8 +245,7 @@ int litenpu_exec_run_sync_cached(
     uint32_t                               flags,
     uint32_t                               timeout_ms,
     const litenpu_rt_slot_overrides_t     *slot_overrides,
-    litenpu_kernel_graph_entry_t          *kg_cache,
-    uint32_t                               kg_cache_cap,
+    litenpu_runner_t                      *graph_cache_owner,
     litenpu_run_stats_t                   *stats_out);
 
 int litenpu_exec_run_sync_cached_ex(
@@ -284,8 +259,7 @@ int litenpu_exec_run_sync_cached_ex(
     uint32_t                               flags,
     uint32_t                               timeout_ms,
     const litenpu_rt_slot_overrides_t     *slot_overrides,
-    litenpu_kernel_graph_entry_t          *kg_cache,
-    uint32_t                               kg_cache_cap,
+    litenpu_runner_t                      *graph_cache_owner,
     const litenpu_template_key_cache_t    *template_cache,
     litenpu_run_stats_t                   *stats_out);
 
@@ -306,10 +280,11 @@ int litenpu_exec_run_sync_cached_view(
     uint32_t                               flags,
     uint32_t                               timeout_ms,
     const litenpu_rt_slot_overrides_t     *slot_overrides,
-    litenpu_kernel_graph_entry_t          *kg_cache,
-    uint32_t                               kg_cache_cap,
+    litenpu_runner_t                      *graph_cache_owner,
     const litenpu_template_key_cache_t    *template_cache,
     const litenpu_rt_hot_view_t           *view_hint,
+    lp_reloc_binding_reloc_t              *uapi_reloc_buf,
+    uint32_t                               uapi_reloc_cap,
     litenpu_run_stats_t                   *stats_out);
 
 /* Optional test-only instrumentation counters (compiled out in production) --------------------- */

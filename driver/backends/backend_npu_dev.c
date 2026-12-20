@@ -40,7 +40,7 @@
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
 #include "litenpu_linux.h"
-#include "litenpu_runner.h"
+#include "litenpu_reloc_binding.h"
 #include "litenpu_scheduler.h"
 #include "uapi/litenpu.h"
 
@@ -915,7 +915,7 @@ static int npu_dev_mem_sync64(
     if (!known_bo) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (off > bo_size || size > (bo_size - off)) {
+    if (!lp_reloc_binding_range_fits(off, size, bo_size)) {
         return LITENPU_ERR_BOUNDS;
     }
 
@@ -1036,16 +1036,7 @@ static int npu_dev_graph_create(void *bctx, const void *cmd_graph_ptr, uint32_t 
     npu_dev_ctx_t *ctx = (npu_dev_ctx_t *)bctx;
     const litenpu_cmd_graph_t *cg = (const litenpu_cmd_graph_t *)cmd_graph_ptr;
     struct npu_ioc_graph_create_v2 ioc;
-    litenpu_hw_tile_desc_t *descs_copy = NULL;
-    struct npu_graph_reloc_v2 *v2_relocs = NULL;
-    uint8_t *reloc_seen = NULL;
-    uint8_t *reloc_space = NULL;
-    uint8_t *reloc_irq = NULL;
-    uint64_t *reloc_delta = NULL;
-    uint32_t num_v2_relocs = 0u;
     uint32_t nbytes;
-    uint32_t i;
-    int rc = LITENPU_OK;
 
     if (ctx == NULL || cg == NULL || handle_out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -1053,127 +1044,36 @@ static int npu_dev_graph_create(void *bctx, const void *cmd_graph_ptr, uint32_t 
     *handle_out = 0u;
     if (cg->descs == NULL || cg->num_descs == 0u ||
         cg->num_descs > NPU_UAPI_MAX_DESCS ||
-        cg->num_relocs > NPU_UAPI_MAX_RELOCS) {
+        cg->num_uapi_relocs > NPU_UAPI_MAX_RELOCS ||
+        (cg->num_uapi_relocs > 0u && cg->uapi_relocs == NULL)) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (cg->num_relocs > 0u && cg->relocs == NULL) {
-        return LITENPU_ERR_INVALID_ARG;
-    }
-
-    nbytes = cg->num_descs * (uint32_t)sizeof(litenpu_hw_tile_desc_t);
-    descs_copy = (litenpu_hw_tile_desc_t *)malloc((size_t)nbytes);
-    reloc_seen = (uint8_t *)calloc((size_t)cg->num_descs, 1u);
-    reloc_space = (uint8_t *)calloc((size_t)cg->num_descs, 1u);
-    reloc_irq = (uint8_t *)calloc((size_t)cg->num_descs, 1u);
-    reloc_delta = (uint64_t *)calloc((size_t)cg->num_descs, sizeof(uint64_t));
-    if (descs_copy == NULL || reloc_seen == NULL || reloc_space == NULL ||
-        reloc_irq == NULL || reloc_delta == NULL) {
-        rc = LITENPU_ERR_NO_MEM;
-        goto out;
-    }
-    memcpy(descs_copy, cg->descs, (size_t)nbytes);
-
     /*
-     * Translate runtime `litenpu_graph_reloc_t` OP_SET_BASE fixups into
-     * structural width-64 v2 relocations. No user-space token/absolute base
-     * address is forwarded: descriptor payload words are kept/zeroed
-     * address-free and the kernel resolves the base from validated bindings.
+     * The kernel backend forwards canonical UAPI `npu_graph_reloc_v2`-layout
+     * relocations and descriptors verbatim; the legacy runtime scheduler
+     * fixup dialect is never translated here. The kernel independently
+     * validates every descriptor and relocation.
      */
-    for (i = 0u; i < cg->num_relocs; ++i) {
-        const litenpu_graph_reloc_t *r = &cg->relocs[i];
-        if (r->desc_index >= cg->num_descs ||
-            r->space_id < 1u ||
-            r->space_id > (uint8_t)LP_HWD_ACCOUNT_BINDABLE_SPACE_MAX ||
-            r->reserved != 0u ||
-            reloc_seen[r->desc_index] != 0u) {
-            rc = LITENPU_ERR_INVALID_ARG;
-            goto out;
-        }
-        reloc_seen[r->desc_index] = 1u;
-        reloc_space[r->desc_index] = r->space_id;
-        reloc_irq[r->desc_index] = r->irq_fence ? 1u : 0u;
-        reloc_delta[r->desc_index] = r->base_delta;
+    if (cg->num_relocs > 0u) {
+        return LITENPU_ERR_INVALID_ARG;
     }
-
-    for (i = 0u; i < cg->num_descs; ++i) {
-        uint32_t words[LP_HWD_FIELD_COUNT];
-        uint32_t w15;
-        uint32_t opcode;
-
-        lp_hwd_desc_unpack((const uint8_t *)&descs_copy[i], words);
-        w15 = lp_hwd_get_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD);
-        opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
-        if (reloc_seen[i] != 0u &&
-            opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
-            /* Match scheduler fixup semantics: explicit reloc target becomes OP_SET_BASE. */
-            lp_hwd_desc_make_set_base(words, reloc_space[i], 0ULL, reloc_irq[i]);
-            w15 = lp_hwd_get_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD);
-            opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
-        } else if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
-            if (reloc_seen[i] != 0u) {
-                w15 = lp_hwd_set_addr_space_cfg_op_space_id(w15, reloc_space[i]);
-                w15 = lp_hwd_set_addr_space_cfg_irq_fence(w15, reloc_irq[i]);
-                lp_hwd_set_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD, w15);
-            }
-            /* Compiler templates are address-free; strip any runtime-patched token/base. */
-            lp_hwd_set_field_word(words, LP_HWD_FIELD_IN_BASE_WORD, 0u);
-            lp_hwd_set_field_word(words, LP_HWD_FIELD_WEIGHT_BASE_WORD, 0u);
-        }
-        lp_hwd_desc_pack(words, (uint8_t *)&descs_copy[i]);
-        if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
-            num_v2_relocs += 1u;
-            if (num_v2_relocs > NPU_UAPI_MAX_RELOCS) {
-                rc = LITENPU_ERR_INVALID_ARG;
-                goto out;
-            }
-        }
-    }
-
-    if (num_v2_relocs > 0u) {
-        v2_relocs = (struct npu_graph_reloc_v2 *)calloc(
-            (size_t)num_v2_relocs, sizeof(*v2_relocs));
-        if (v2_relocs == NULL) {
-            rc = LITENPU_ERR_NO_MEM;
-            goto out;
-        }
-        {
-            uint32_t ri = 0u;
-            for (i = 0u; i < cg->num_descs; ++i) {
-                uint32_t words[LP_HWD_FIELD_COUNT];
-                uint32_t w15;
-                uint32_t opcode;
-                uint64_t delta;
-                uint8_t kind;
-
-                lp_hwd_desc_unpack((const uint8_t *)&descs_copy[i], words);
-                w15 = lp_hwd_get_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD);
-                opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
-                if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
-                    continue;
-                }
-                delta = (reloc_seen[i] != 0u) ? reloc_delta[i] : 0ULL;
-                kind = (reloc_seen[i] != 0u && delta != 0ULL)
-                    ? (uint8_t)NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET
-                    : (uint8_t)NPU_GRAPH_RELOC_KIND_ABS_BASE;
-                v2_relocs[ri].template_index = i;
-                v2_relocs[ri].field_offset = (uint32_t)LP_HWD_FIELD_IN_BASE_OFFSET;
-                v2_relocs[ri].offset = (kind == (uint8_t)NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET)
-                    ? delta : 0ULL;
-                v2_relocs[ri].width = (uint8_t)NPU_GRAPH_RELOC_WIDTH_64;
-                v2_relocs[ri].kind = kind;
-                v2_relocs[ri].space_id = (uint8_t)lp_hwd_get_addr_space_cfg_op_space_id(w15);
-                v2_relocs[ri].flags = 0u;
-                v2_relocs[ri].reserved = 0u;
-                ri += 1u;
-            }
-        }
+    nbytes = cg->num_descs * (uint32_t)LP_HWD_BYTES;
+    if (cg->num_uapi_relocs > 0u &&
+        lp_reloc_binding_validate_reloc_table(
+            cg->uapi_relocs, cg->num_uapi_relocs, cg->num_descs,
+            (const uint8_t *)(const void *)cg->descs, nbytes,
+            LP_RELOC_BINDING_CHECK_SPACE_BINDABLE |
+            LP_RELOC_BINDING_CHECK_SET_BASE_ZERO_PAYLOAD,
+            NULL) != LP_RELOC_BINDING_OK) {
+        return LITENPU_ERR_INVALID_ARG;
     }
 
     memset(&ioc, 0, sizeof(ioc));
-    ioc.descs_ptr         = (uint64_t)(uintptr_t)descs_copy;
-    ioc.relocs_ptr        = (num_v2_relocs > 0u) ? (uint64_t)(uintptr_t)v2_relocs : 0ULL;
+    ioc.descs_ptr         = (uint64_t)(uintptr_t)cg->descs;
+    ioc.relocs_ptr        = (cg->num_uapi_relocs > 0u)
+        ? (uint64_t)(uintptr_t)cg->uapi_relocs : 0ULL;
     ioc.num_descs         = cg->num_descs;
-    ioc.num_relocs        = num_v2_relocs;
+    ioc.num_relocs        = cg->num_uapi_relocs;
     ioc.required_features = cg->required_features;
     ioc.flags             = 0u;
     ioc.abi_version       = NPU_UAPI_ABI_VERSION;
@@ -1181,20 +1081,10 @@ static int npu_dev_graph_create(void *bctx, const void *cmd_graph_ptr, uint32_t 
     ioc.reserved0         = 0u;
     ioc.reserved1         = 0u;
     if (ioctl(ctx->fd, NPU_IOC_GRAPH_CREATE_V2, &ioc) != 0) {
-        rc = npu_dev_errno_to_litenpu(errno);
-        goto out;
+        return npu_dev_errno_to_litenpu(errno);
     }
     *handle_out = ioc.graph_handle;
-    rc = LITENPU_OK;
-
-out:
-    free(v2_relocs);
-    free(reloc_delta);
-    free(reloc_irq);
-    free(reloc_space);
-    free(reloc_seen);
-    free(descs_copy);
-    return rc;
+    return LITENPU_OK;
 }
 
 static void npu_dev_graph_destroy(void *bctx, uint32_t handle)
@@ -1282,7 +1172,6 @@ static uint32_t npu_dev_pack_bindings(
         uint32_t handle;
         uint64_t off;
         uint64_t bo_size = 0ULL;
-        uint32_t bflags;
 
         if ((bt->valid_mask & (1u << sp)) == 0u) {
             continue;
@@ -1294,20 +1183,10 @@ static uint32_t npu_dev_pack_bindings(
             pthread_mutex_unlock(&ctx->lock);
             return (uint32_t)LITENPU_ERR_INVALID_ARG;
         }
-        if (off >= bo_size) {
+        if (lp_reloc_binding_bounds_check(off, bo_size, 0ULL, 0ULL) !=
+            LP_RELOC_BINDING_OK) {
             pthread_mutex_unlock(&ctx->lock);
             return (uint32_t)LITENPU_ERR_BOUNDS;
-        }
-
-        if (sp == NPU_SPACE_OUTPUT) {
-            bflags = NPU_BIND_WRITE;
-        } else if (sp == NPU_SPACE_ARENA || sp == NPU_SPACE_AUX_KV) {
-            bflags = NPU_BIND_READ | NPU_BIND_WRITE;
-        } else {
-            bflags = NPU_BIND_READ;
-        }
-        if (ctx->dev_info.mem_is_device_local != 0u) {
-            bflags |= NPU_BIND_NO_SYNC;
         }
 
         if (count >= NPU_UAPI_MAX_BINDINGS) {
@@ -1318,7 +1197,9 @@ static uint32_t npu_dev_pack_bindings(
         out_binds[count].space_id  = sp;
         out_binds[count].bo_handle = handle;
         out_binds[count].offset    = off;
-        out_binds[count].flags     = bflags;
+        /* Kernel derives READ/WRITE/NO_SYNC from validated descriptor access;
+         * userspace forwards BO identity/offset only (no flag synthesis). */
+        out_binds[count].flags     = 0u;
         count += 1u;
     }
     pthread_mutex_unlock(&ctx->lock);

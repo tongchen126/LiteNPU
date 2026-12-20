@@ -1207,7 +1207,8 @@ class TestBatchFlagsSpreadGroup(unittest.TestCase):
                 f"-I{drv_dir / 'common'}",
                 f"-I{drv_dir / 'backends'}",
                 f"-I{drv_dir / 'kernel' / 'include'}",
-                str(src), "-pthread", "-o", str(exe),
+                str(src), str(drv_dir / "common" / "litenpu_reloc_binding.c"),
+                "-pthread", "-o", str(exe),
             ],
             cwd=str(_REPO_ROOT),
             env=self.env,
@@ -1219,6 +1220,31 @@ class TestBatchFlagsSpreadGroup(unittest.TestCase):
             f"backend batch flag harness failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
         )
         self.assertIn("BACKEND_BATCH_FLAGS_PASS", run.stdout)
+
+    def test_01b_backend_forwards_raw_relocs_without_flag_synthesis(self) -> None:
+        backend = (
+            _REPO_ROOT / "driver" / "backends" / "backend_npu_dev.c"
+        ).read_text(encoding="utf-8")
+        self.assertIn('#include "litenpu_reloc_binding.h"', backend)
+        self.assertIn("lp_reloc_binding_bounds_check(", backend)
+        self.assertIn("cg->uapi_relocs", backend)
+        self.assertIn("ioc.relocs_ptr", backend)
+        self.assertIn("ioc.num_relocs", backend)
+        self.assertNotIn("cg->relocs", backend)
+        for token in ("NPU_BIND_READ", "NPU_BIND_WRITE", "NPU_BIND_NO_SYNC"):
+            self.assertNotIn(token, backend)
+        self.assertIn("out_binds[count].flags     = 0u;", backend)
+        helpers = (
+            _REPO_ROOT / "driver" / "include" / "internal"
+            / "litenpu_reloc_binding.h"
+        ).read_text(encoding="utf-8")
+        for symbol in (
+            "lp_reloc_binding_validate_fields",
+            "lp_reloc_binding_resolve_target",
+            "lp_reloc_binding_note_descriptor_access",
+            "lp_reloc_binding_binding_flags_for_space",
+        ):
+            self.assertIn(symbol, helpers)
 
     def test_02_session_context_runner_kernel_batch_flags(self) -> None:
         pkg_path = _write_fixture()

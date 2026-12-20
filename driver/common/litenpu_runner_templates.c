@@ -23,6 +23,31 @@
 #include "litenpu_liveness.h"
 #include "litenpu_range_sync.h"
 
+/*
+ * Canonicalize kernel-visible templates (strip OP_SET_BASE address payloads to
+ * address-free zero) before any graph-key CRC or graph build. Idempotent;
+ * non-kernel and base-reg/no-width64 plans are untouched. Caller static
+ * descriptor buffers are writable (populated at create) and remain within the
+ * caller-provided descriptor capacity.
+ */
+static int runner_template_canonicalize_kernel(
+    litenpu_runner_t *runner,
+    const uint8_t    *templates,
+    uint32_t          templates_len)
+{
+    if (runner == NULL || runner->rt_model == NULL || templates == NULL ||
+        runner->has_width64_reloc == 0u ||
+        !runner_has_kernel_ops(runner->dev) || templates_len == 0u) {
+        return LITENPU_OK;
+    }
+    if (runner->desc_is_model_shared &&
+        templates == (const uint8_t *)(const void *)runner->desc_buf) {
+        return LITENPU_OK;
+    }
+    return litenpu_exec_canonicalize_kernel_templates(
+        runner->rt_model, (uint8_t *)(uintptr_t)templates, templates_len);
+}
+
 static bool runner_baked_cache_lookup(
     const litenpu_runner_t      *runner,
     const uint8_t               *dst,
@@ -216,7 +241,8 @@ static int runner_ensure_desc_buf(litenpu_runner_t *runner, uint32_t tbytes)
     desc_need = tbytes / (uint32_t)LP_HW_TILE_DESC_BYTES;
     if (runner->desc_buf == NULL) {
         if (runner_has_host_alloc(runner->dev)) {
-            void *mem = runner_host_alloc(runner->dev, (size_t)tbytes,
+            size_t desc_alloc = runner_desc_alloc_bytes(runner, tbytes);
+            void *mem = runner_host_alloc(runner->dev, desc_alloc,
                                           (size_t)LITENPU_ALIGN_BYTES);
             if (mem == NULL) {
                 return LITENPU_ERR_NO_MEM;
@@ -499,6 +525,14 @@ int runner_get_templates_slice(
             }
         }
         if (valid) {
+            if (runner->has_width64_reloc != 0u) {
+                rc = runner_template_canonicalize_kernel(
+                    runner, (const uint8_t *)runner->desc_buf,
+                    runner->baked_len);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+            }
             *ptr_out = (const uint8_t *)runner->desc_buf;
             *len_out = runner->baked_len;
             if (tkey_out != NULL) {
@@ -549,6 +583,12 @@ int runner_get_templates_slice(
             }
             runner_cache_template_store(runner, slice_idx, overrides,
                                         dst, cap, tbytes);
+        }
+        if (runner->has_width64_reloc != 0u) {
+            rc = runner_template_canonicalize_kernel(runner, dst, tbytes);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
         }
         *ptr_out = dst;
         *len_out = tbytes;

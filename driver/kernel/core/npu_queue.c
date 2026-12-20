@@ -18,7 +18,6 @@
 #include <linux/uaccess.h>
 
 #include "npu_drv.h"
-#include "litenpu_internal.h"
 
 int npu_errno_from_litenpu(int rc)
 {
@@ -284,11 +283,26 @@ int npu_queue_init(struct npu_dev *nd)
 	nd->dtype_mask          = info.dtype_mask;
 	nd->mem_total_bytes     = nd->pool_size ? nd->pool_size : info.mem_total_bytes;
 	nd->onchip_total_bytes  = info.onchip_total_bytes;
-	nd->onchip_per_core_bytes = nd->ldev->cores[0].caps.onchip_bytes;
-	for (c = 1u; c < nd->num_cores; ++c) {
-		u64 oc = nd->ldev->cores[c].caps.onchip_bytes;
-		if (oc < nd->onchip_per_core_bytes)
-			nd->onchip_per_core_bytes = oc;
+	{
+		litenpu_core_caps_t caps;
+
+		rc = litenpu_get_core_caps(nd->ldev, 0u, &caps);
+		if (rc != LITENPU_OK) {
+			litenpu_close(nd->ldev);
+			nd->ldev = NULL;
+			return npu_errno_from_litenpu(rc);
+		}
+		nd->onchip_per_core_bytes = caps.onchip_bytes;
+		for (c = 1u; c < nd->num_cores; ++c) {
+			rc = litenpu_get_core_caps(nd->ldev, c, &caps);
+			if (rc != LITENPU_OK) {
+				litenpu_close(nd->ldev);
+				nd->ldev = NULL;
+				return npu_errno_from_litenpu(rc);
+			}
+			if (caps.onchip_bytes < nd->onchip_per_core_bytes)
+				nd->onchip_per_core_bytes = caps.onchip_bytes;
+		}
 	}
 
 	return 0;
@@ -690,51 +704,14 @@ static int npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry 
 static void npu_check_progress_watchdog(struct npu_dev *nd, u32 core_id)
 {
 	litenpu_device_t *ldev = nd->ldev;
-	litenpu_core_state_t *core;
-	u64 now_us;
-	u64 stall_thresh_us;
-	u32 cur_rptr;
-	u32 cur_perf;
+	bool reset = false;
 
-	if (!ldev || core_id >= ldev->num_cores)
+	if (!ldev)
 		return;
 
-	litenpu_dev_lock(ldev);
-	core = &ldev->cores[core_id];
-	if (core->active_jobs == 0u) {
-		litenpu_dev_unlock(ldev);
-		return;
-	}
-
-	cur_rptr = nd->transport->reg_read32(nd, core_id, LITENPU_REG_CMDQ_RPTR);
-	cur_perf = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_CYCLES);
-	now_us   = (u64)ktime_to_us(ktime_get());
-
-	if (cur_rptr != core->wd_last_rptr || cur_perf != core->wd_last_perf_cyc) {
-		core->wd_last_rptr        = cur_rptr;
-		core->wd_last_perf_cyc    = cur_perf;
-		core->wd_last_progress_us = now_us;
-		litenpu_dev_unlock(ldev);
-		return;
-	}
-
-	stall_thresh_us = (ldev->watchdog_stall_ms > 0u) ?
-			  ((u64)ldev->watchdog_stall_ms * 1000ULL) :
-			  ((u64)ldev->default_timeout_ms * 1000ULL);
-	if (stall_thresh_us == 0ULL)
-		stall_thresh_us = 5000000ULL;
-
-	if (now_us > core->wd_last_progress_us &&
-	    (now_us - core->wd_last_progress_us) >= stall_thresh_us) {
-		core->stats.dma_timeout_count += 1u;
-		core->stats.last_err_idx       = cur_rptr;
-		core->stats.last_cmdq_status   = nd->transport->reg_read32(
-			nd, core_id, LITENPU_REG_CMDQ_STATUS);
-		(void)litenpu_sched_reset_core_locked(
-			ldev, core_id, true, LITENPU_ERR_HAL_TIMEOUT, cur_rptr, true);
+	if (litenpu_sched_watchdog_poll(ldev, core_id, &reset) == LITENPU_OK &&
+	    reset)
 		npu_wake_waiters(nd);
-	}
-	litenpu_dev_unlock(ldev);
 }
 
 static bool npu_poll_fence_entry(struct npu_dev *nd, struct npu_fence_entry *fe,
@@ -1001,6 +978,7 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 		struct npu_bo *bo;
 		u64 min_bytes;
 		u64 max_delta;
+		u64 sync_len;
 		u32 sp_bit;
 
 		if (b->space_id == 0u || b->space_id >= LITENPU_NUM_BINDABLE_SPACES) {
@@ -1027,9 +1005,15 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 
 		min_bytes = g->min_space_bytes[b->space_id];
 		max_delta = g->max_reloc_delta[b->space_id];
-		if (b->offset >= bo->size ||
-		    min_bytes > (bo->size - b->offset) ||
-		    max_delta > (bo->size - b->offset) - min_bytes) {
+		if (lp_reloc_binding_bounds_check(b->offset, bo->size,
+						  min_bytes, max_delta) !=
+		    LP_RELOC_BINDING_OK) {
+			npu_bo_put(bo);
+			err = -EACCES;
+			goto err_refs;
+		}
+		if (lp_reloc_binding_span_bytes(min_bytes, max_delta,
+						&sync_len) != LP_RELOC_BINDING_OK) {
 			npu_bo_put(bo);
 			err = -EACCES;
 			goto err_refs;
@@ -1038,8 +1022,14 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 		refs[i].bo         = bo;
 		refs[i].offset     = b->offset;
 		/* Exact minimal range (`min_space_bytes + max_reloc_delta`), never full-BO sync. */
-		refs[i].len        = min_bytes + max_delta;
-		refs[i].bind_flags = b->flags;
+		refs[i].len        = sync_len;
+		if (g->space_access_valid != 0u) {
+			refs[i].bind_flags = (u32)lp_reloc_binding_binding_flags_for_space(
+				g->space_access_flags, b->space_id,
+				nd->mem_is_device_local != 0u);
+		} else {
+			refs[i].bind_flags = b->flags;
+		}
 		filled = i + 1u;
 
 		litenpu_binding_set_addr(bt_out, (uint8_t)b->space_id,
@@ -1636,7 +1626,8 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 	if (!fe)
 		return err;
 
-	eff_timeout_ms = ioc.timeout_ms ? ioc.timeout_ms : nd->ldev->default_timeout_ms;
+	eff_timeout_ms = ioc.timeout_ms ? ioc.timeout_ms :
+			 litenpu_sched_default_timeout_ms(nd->ldev);
 	if (eff_timeout_ms == 0u)
 		eff_timeout_ms = 5000u;
 
@@ -1767,45 +1758,15 @@ __poll_t npu_queue_poll(struct file *filp, struct poll_table_struct *wait)
 
 /* Selective Per-Core Cleanup on `release()` / `kill -9` ---------------------------------------- */
 
-static void npu_cancel_deferred_job_locked(litenpu_device_t *ldev,
-					   u32 core_id, u64 job_id)
-{
-	litenpu_core_state_t *core = &ldev->cores[core_id];
-	u32 i;
-
-	if (!ldev->deferred_queue)
-		return;
-
-	for (i = 0u; i < ldev->deferred_queue_cap; ++i) {
-		litenpu_deferred_job_t *dj = &ldev->deferred_queue[i];
-
-		if (dj->in_use == 1u && dj->job_id == job_id) {
-			if (core->queued_descs >= dj->desc_count)
-				core->queued_descs -= dj->desc_count;
-			else
-				core->queued_descs = 0u;
-
-			if (dj->dyn_descs && ldev->hooks.host_free) {
-				ldev->hooks.host_free(ldev->hooks.user_ctx, dj->dyn_descs);
-				dj->dyn_descs = NULL;
-			}
-			memset(dj, 0, sizeof(*dj));
-			if (ldev->deferred_job_count > 0u)
-				ldev->deferred_job_count -= 1u;
-			break;
-		}
-	}
-}
-
 void npu_queue_release_file(struct npu_file *nf)
 {
 	struct npu_dev *nd = nf->nd;
 	litenpu_device_t *ldev = nd->ldev;
 	struct npu_fence_entry *fe;
 	u32 dirty_core_mask = 0u;
+	u32 num_cores = 0u;
 	bool live;
 	int idx = 0;
-	u32 c;
 
 	/* After unbind the HW scheduler is gone: skip straight to freeing the bookkeeping. */
 	live = (npu_dev_enter(nd, &idx) == 0);
@@ -1813,6 +1774,7 @@ void npu_queue_release_file(struct npu_file *nf)
 
 	/* Note: `nf->closing` is already true, so no concurrent thread can mutate `nf->fence_list`. */
 	if (ldev) {
+		num_cores = litenpu_get_num_cores(ldev);
 		/*
 		 * Refresh completion first: a job that already finished still has a PENDING slot until
 		 * somebody polls it, and treating it as in-flight would reset the core (killing other
@@ -1824,71 +1786,30 @@ void npu_queue_release_file(struct npu_file *nf)
 			for (i = 0u; i < fe->num_hw_fences; ++i) {
 				struct npu_hw_fence_item *item = &fe->hw_fences[i];
 
-				if (item->done || item->fence.core_id >= ldev->num_cores)
+				if (item->done || item->fence.core_id >= num_cores)
 					continue;
 				if (litenpu_poll(ldev, item->fence) != LITENPU_POLL_PENDING)
 					item->done = true;
 			}
 		}
 
-		litenpu_dev_lock(ldev);
+		if (litenpu_sched_release_begin(ldev) == LITENPU_OK) {
+			list_for_each_entry(fe, &nf->fence_list, file_node) {
+				u32 i;
 
-		list_for_each_entry(fe, &nf->fence_list, file_node) {
-			u32 i;
+				for (i = 0u; i < fe->num_hw_fences; ++i) {
+					struct npu_hw_fence_item *item = &fe->hw_fences[i];
 
-			for (i = 0u; i < fe->num_hw_fences; ++i) {
-				struct npu_hw_fence_item *item = &fe->hw_fences[i];
-				litenpu_core_state_t *core;
-				litenpu_sched_job_slot_t *slot = NULL;
-				u32 sidx;
-
-				if (item->done || item->fence.core_id >= ldev->num_cores)
-					continue;
-
-				core = &ldev->cores[item->fence.core_id];
-				for (sidx = 0u; sidx < ldev->job_slot_cap; ++sidx) {
-					if (ldev->job_slots[sidx].in_use != 0u &&
-					    ldev->job_slots[sidx].job_id == item->fence.job_id) {
-						slot = &ldev->job_slots[sidx];
-						break;
-					}
-				}
-				if (!slot || slot->status_rc != LITENPU_POLL_PENDING)
-					continue;
-
-				if (slot->reserved[0] == LITENPU_JOB_SLOT_QUEUED) {
-					npu_cancel_deferred_job_locked(
-						ldev, item->fence.core_id, item->fence.job_id);
-					slot->status_rc   = LITENPU_ERR_CORE_RESET;
-					slot->reserved[0] = LITENPU_JOB_SLOT_DISPATCHED;
-					litenpu_job_slot_set_next(slot, -1);
-					if (core->active_jobs > 0u)
-						core->active_jobs -= 1u;
-					core->stats.failed_jobs += 1ULL;
-					ldev->total_failed_jobs += 1ULL;
-					if (ldev->retired_job_tail >= 0 &&
-					    (u32)ldev->retired_job_tail < ldev->job_slot_cap) {
-						litenpu_job_slot_set_next(
-							&ldev->job_slots[(u32)ldev->retired_job_tail],
-							(int32_t)sidx);
-					} else {
-						ldev->retired_job_head = (int32_t)sidx;
-					}
-					ldev->retired_job_tail = (int32_t)sidx;
-				} else {
-					dirty_core_mask |= (1u << item->fence.core_id);
+					if (item->done ||
+					    item->fence.core_id >= num_cores)
+						continue;
+					litenpu_sched_release_fence_locked(
+						ldev, &item->fence, &dirty_core_mask);
 				}
 			}
-		}
 
-		for (c = 0u; c < ldev->num_cores; ++c) {
-			if ((dirty_core_mask & (1u << c)) != 0u) {
-				(void)litenpu_sched_reset_core_locked(
-					ldev, c, false, LITENPU_ERR_CORE_RESET, 0u, false);
-			}
+			litenpu_sched_release_finish(ldev, dirty_core_mask);
 		}
-
-		litenpu_dev_unlock(ldev);
 
 		if (dirty_core_mask != 0u)
 			npu_wake_waiters(nd);

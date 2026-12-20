@@ -368,6 +368,26 @@ static int runner_init_common(
         r->desc_buf       = eff_cfg.static_desc_buf;
         r->desc_cap       = eff_cfg.static_desc_cap;
         r->desc_is_caller = true;
+        /*
+         * Caller-owned descriptor storage is never used for reloc scratch
+         * overflow (exact `desc_cap == desc_need` is valid). Kernel-mode
+         * width64 plans get a dedicated bounded reloc table allocated once
+         * at create through the host allocator; `heap_descs` owns that block
+         * and runner destroy frees it. Non-kernel/base-reg/no-width64 plans
+         * allocate nothing extra.
+         */
+        if (has_host) {
+            size_t reloc_bytes = runner_reloc_scratch_bytes(r, tbytes);
+            if (reloc_bytes > 0u) {
+                void *reloc_mem = runner_host_alloc(
+                    dev, reloc_bytes, (size_t)LITENPU_ALIGN_BYTES);
+                if (reloc_mem == NULL) {
+                    return LITENPU_ERR_NO_MEM;
+                }
+                litenpu_drv_memzero(reloc_mem, reloc_bytes);
+                r->heap_descs = reloc_mem;
+            }
+        }
     } else if (shared_template) {
         r->desc_buf              = (litenpu_hw_tile_desc_t *)(uintptr_t)
             litenpu_rt_model_get_shared_templates(rt);
@@ -380,7 +400,8 @@ static int runner_init_common(
          * template relocation/baking itself remains lazy on first use.
          */
         if (tbytes > 0u) {
-            void *mem = runner_host_alloc(dev, (size_t)tbytes,
+            size_t desc_alloc = runner_desc_alloc_bytes(r, tbytes);
+            void *mem = runner_host_alloc(dev, desc_alloc,
                                           (size_t)LITENPU_ALIGN_BYTES);
             if (mem == NULL) {
                 return LITENPU_ERR_NO_MEM;

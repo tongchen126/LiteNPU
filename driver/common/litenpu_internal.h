@@ -547,12 +547,6 @@ static inline int litenpu_drv_v6_load_for_device(
 #define LITENPU_JOB_ACTIVE_BITMAP_WORDS \
     ((((uint32_t)LITENPU_JOB_ACTIVE_BITMAP_SLOTS) + 31u) / 32u)
 
-/* Job Slot Internal Dispatch State (`litenpu_sched_job_slot_t.reserved[0]`) -------------------- */
-
-#define LITENPU_JOB_SLOT_DISPATCHED   0u
-#define LITENPU_JOB_SLOT_QUEUED       1u
-#define LITENPU_JOB_SLOT_STREAMING    2u
-
 /* Freestanding Atomic Spinlock (Zero OS Headers, TSAN-Clean on Host, Safe on `rv32im`) --------- */
 
 static inline void litenpu_drv_spin_init(uint32_t *sp)
@@ -995,39 +989,6 @@ static inline void litenpu_dev_admission_lock(litenpu_device_t *dev)
 static inline void litenpu_dev_admission_unlock(litenpu_device_t *dev)
 {
     litenpu_drv_spin_unlock(&dev->admission_spin);
-}
-
-static inline int32_t litenpu_job_slot_get_next(const litenpu_sched_job_slot_t *slot)
-{
-    int32_t next_idx = -1;
-    litenpu_drv_memcpy(&next_idx, &slot->reserved[2], sizeof(next_idx));
-    return next_idx;
-}
-
-static inline void litenpu_job_slot_set_next(litenpu_sched_job_slot_t *slot, int32_t next_idx)
-{
-    litenpu_drv_memcpy(&slot->reserved[2], &next_idx, sizeof(next_idx));
-}
-
-/*
- * In-use pending job slots reuse `reserved[2..5]` for the pin-set index while free/retired
- * slots use the same bytes for the free/retired intrusive `next` link. Encoding `0` = no pins
- * keeps zero-initialized pending slots safe; actual pin-set index `i` encodes as `i + 1`.
- */
-static inline int32_t litenpu_job_slot_get_pin_set(const litenpu_sched_job_slot_t *slot)
-{
-    uint32_t enc = 0u;
-    litenpu_drv_memcpy(&enc, &slot->reserved[2], sizeof(enc));
-    if (enc == 0u) {
-        return -1;
-    }
-    return (int32_t)(enc - 1u);
-}
-
-static inline void litenpu_job_slot_set_pin_set(litenpu_sched_job_slot_t *slot, int32_t pin_set_idx)
-{
-    uint32_t enc = (pin_set_idx < 0) ? 0u : ((uint32_t)pin_set_idx + 1u);
-    litenpu_drv_memcpy(&slot->reserved[2], &enc, sizeof(enc));
 }
 
 /* Bounded scheduler bitmaps (pin sets + pending job slots) ------------------------------------- */

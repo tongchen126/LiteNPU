@@ -188,6 +188,11 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
         ):
             self.assertIn(group, owner_groups)
             self.assertTrue(owner_groups[group], group)
+        self.assertIn("reloc_binding", owner_groups)
+        self.assertEqual(
+            owner_groups["reloc_binding"],
+            frozenset({"driver/common/litenpu_reloc_binding.c"}),
+        )
         for rel in (_ENTRY_CONTEXT_REL, _ENTRY_SESSION_REL):
             self.assertIn(rel, owner_groups["entry"])
         for rel in cl.CORE_OWNER_FILES:
@@ -234,8 +239,8 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
         shared = manifest["shared_headers"]
         for header in (
             "litenpu_types.h", "litenpu_internal.h", "litenpu_plan.h",
-            "litenpu_reloc.h", "litenpu_runtime.h", "litenpu_plan_loader.h",
-            "litenpu_plan_loader_internal.h",
+            "litenpu_reloc.h", "litenpu_runtime.h", "litenpu_reloc_binding.h",
+            "litenpu_plan_loader.h", "litenpu_plan_loader_internal.h",
             "litenpu_hw_desc_contract_gen.h", "litenpu_capability_gen.h",
             "litenpu_op_registry_gen.h",
         ):
@@ -498,6 +503,423 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
             cl.RULE_SINGLE_ERROR_DIAG_OWNER, "single_error_diag_owner_failures"
         )
         self.assertNotIn("load_diag", cl.OWNERSHIP_MANIFEST["private_structs"]["litenpu_runner_t"]["fields"])
+
+    def test_00aa_p7s1_reloc_binding_helper_registration_and_kernel_shared_scope(self):
+        manifest = cl.OWNERSHIP_MANIFEST
+        rel = "driver/common/litenpu_reloc_binding.c"
+        hdr = "driver/include/internal/litenpu_reloc_binding.h"
+        self.assertEqual(cl.ownership_owner_group(rel), "reloc_binding")
+        self.assertIn(rel, manifest["owner_groups"]["reloc_binding"])
+        self.assertEqual(cl.OWNERSHIP_GROUP_ACTIVATION["reloc_binding"], "P7.S1")
+        self.assertEqual(manifest["group_activation"]["reloc_binding"], "P7.S1")
+        section = manifest["reloc_binding_helper"]
+        self.assertEqual(section["activation"], "P7.S1")
+        self.assertEqual(section["owner_group"], "reloc_binding")
+        self.assertEqual(section["implementation"], rel)
+        self.assertEqual(section["header"], hdr)
+        self.assertTrue(section["kernel_shared"])
+        self.assertIn("litenpu_reloc_binding.h", manifest["shared_headers"])
+        self.assertNotIn("litenpu_reloc_binding.h", manifest["restricted_private_headers"])
+        self.assertIn("litenpu_reloc_binding.c", cl._KNOWN_COMMON_SRC)
+        for name in ("litenpu_reloc_binding.c", "litenpu_reloc_binding.h"):
+            self.assertIn(name, cl.KERNEL_SHARED_COMMON_BASENAMES)
+            self.assertNotIn(name, cl.KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES)
+            self.assertNotIn(name, cl.KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES)
+        self.assertTrue((cl.REPO_ROOT / rel).is_file())
+        self.assertTrue((cl.REPO_ROOT / hdr).is_file())
+        sources_mk = (cl.REPO_ROOT / "driver" / "sources.mk").read_text(encoding="utf-8")
+        kernel_shared = sources_mk.split(
+            "LITENPU_DRIVER_KERNEL_SHARED_SRCS :=", 1
+        )[1].split("LITENPU_DRIVER_KERNEL_SHARED_HDRS", 1)[0]
+        self.assertIn("common/litenpu_reloc_binding.c", kernel_shared)
+        # Kernel core/bus may explicitly include the shared reloc/binding helper
+        # header, while an arbitrary other common header/user-space source stays rejected.
+        for scanner, rel_path, rule in (
+            (
+                cl.scan_kernel_core_source,
+                "driver/kernel/core/probe.c",
+                cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
+            ),
+            (
+                cl.scan_kernel_bus_source,
+                "driver/kernel/bus/probe.c",
+                cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE,
+            ),
+        ):
+            self.assertEqual(
+                scanner(rel_path, '#include "litenpu_reloc_binding.h"\n'), []
+            )
+            hits = scanner(
+                rel_path,
+                '#include "litenpu_reloc_binding.h"\n'
+                '#include "../../common/litenpu_runner.c"\n',
+            )
+            self.assertTrue(
+                hits and all(v.rule == rule for v in hits), hits
+            )
+
+    def test_00ab_p7s2_kernel_userspace_boundary_manifest_scanners_and_baseline_removed(self):
+        manifest = cl.OWNERSHIP_MANIFEST
+        section = manifest["kernel_shared"]
+        self.assertEqual(section["activation"], "P7.S2")
+        self.assertEqual(tuple(section["owner_groups"]), ("kernel_core", "kernel_bus"))
+        self.assertEqual(
+            frozenset(section["allowed_sources"]),
+            cl.KERNEL_SHARED_ALLOWED_SOURCES,
+        )
+        self.assertEqual(
+            frozenset(section["allowed_common_headers"]),
+            cl.KERNEL_SHARED_ALLOWED_COMMON_HEADERS,
+        )
+        self.assertEqual(
+            frozenset(section["allowed_internal_headers"]),
+            cl.KERNEL_SHARED_ALLOWED_INTERNAL_HEADERS,
+        )
+        self.assertEqual(
+            frozenset(section["allowed_direct_headers"]),
+            cl.KERNEL_SHARED_ALLOWED_DIRECT_HEADERS,
+        )
+        self.assertEqual(
+            frozenset(section["allowed_bus_direct_headers"]),
+            cl.KERNEL_SHARED_ALLOWED_BUS_DIRECT_HEADERS,
+        )
+        self.assertEqual(cl.ownership_kernel_shared_contract_failures(), [])
+        for group in ("kernel_core", "kernel_bus", "scheduler"):
+            self.assertEqual(cl.OWNERSHIP_GROUP_ACTIVATION[group], "P7.S2")
+
+        structs = manifest["private_structs"]
+        for key, owner, expected_fields in (
+            ("litenpu_device_t", "scheduler", ("cores", "job_slots", "deferred_queue")),
+            ("litenpu_core_state_t", "scheduler", ("active_jobs", "queued_descs", "stats")),
+            ("litenpu_deferred_job_t", "scheduler", ("in_use", "job_id", "dyn_descs")),
+            ("litenpu_sched_job_slot_t", "scheduler", ("status_rc", "reserved", "in_use")),
+            ("litenpu_session_t", "entry", ("core", "owns_heap_struct", "static_slot")),
+            ("litenpu_context_t", "entry", ("core", "owns_heap_struct", "static_slot")),
+        ):
+            self.assertIn(key, structs)
+            spec = structs[key]
+            self.assertEqual(spec["owner_group"], owner)
+            for field in expected_fields:
+                self.assertIn(field, spec["fields"])
+        for key in (
+            "litenpu_device_t", "litenpu_core_state_t",
+            "litenpu_session_t", "litenpu_context_t",
+        ):
+            self.assertEqual(
+                tuple(structs[key]["enforce_file_groups"]),
+                ("kernel_core", "kernel_bus"),
+            )
+        self.assertEqual(structs["litenpu_session_t"]["activation"], "P7.S2")
+        self.assertEqual(structs["litenpu_context_t"]["activation"], "P7.S2")
+        self.assertEqual(
+            manifest["pointer_edges"]["litenpu_device_t"]["cores"],
+            "litenpu_core_state_t",
+        )
+        self.assertEqual(
+            manifest["pointer_edges"]["litenpu_device_t"]["job_slots"],
+            "litenpu_sched_job_slot_t",
+        )
+        self.assertEqual(
+            manifest["pointer_edges"]["litenpu_device_t"]["deferred_queue"],
+            "litenpu_deferred_job_t",
+        )
+        self.assertEqual(
+            manifest["pointer_edges"]["npu_dev"]["ldev"],
+            "litenpu_device_t",
+        )
+        restricted = manifest["restricted_private_headers"]
+        self.assertIn("litenpu_scheduler_internal.h", restricted)
+        self.assertEqual(
+            restricted["litenpu_scheduler_internal.h"]["activation"], "P7.S2"
+        )
+        self.assertEqual(
+            restricted["litenpu_scheduler_internal.h"]["allowed"],
+            manifest["owner_groups"]["scheduler"],
+        )
+        # Legacy kernel core userspace-include baseline exception is fully removed.
+        baseline = json.loads(
+            (cl.REPO_ROOT / cl.BASELINE_REL).read_text(encoding="utf-8")
+        )
+        self.assertNotIn("kernel_core_userspace_include", baseline["rule_notes"])
+        self.assertFalse(
+            [
+                e for e in baseline["exceptions"]
+                if e.get("rule") == "kernel_core_userspace_include"
+            ]
+        )
+        self.assertEqual(len(baseline["exceptions"]), 24)
+        npu_queue = (
+            cl.REPO_ROOT / "driver/kernel/core/npu_queue.c"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("litenpu_internal.h", npu_queue)
+        for rel in sorted(
+            p.relative_to(cl.REPO_ROOT).as_posix()
+            for p in (cl.REPO_ROOT / "driver/kernel/core").glob("*.c")
+        ) + sorted(
+            p.relative_to(cl.REPO_ROOT).as_posix()
+            for p in (cl.REPO_ROOT / "driver/kernel/core").glob("*.h")
+        ):
+            text = (cl.REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(
+                cl.scan_kernel_core_source(rel, text), [], rel
+            )
+            self.assertEqual(
+                cl.scan_ownership_private_field_access(
+                    rel, text, active_stage="P7.S2"
+                ),
+                [],
+                rel,
+            )
+
+    def test_00ac_p7s2_kernel_boundary_scanners_direct_alias_cast_chain_and_allowed_api(self):
+        # Kernel field access to scheduler/runner/session state is active at P7.S2,
+        # including direct access, aliases, casts, and multi-hop chains.
+        cases = {
+            "direct_ldev": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(litenpu_device_t *ldev) { return (int)ldev->cores[0].active_jobs; }",
+                "scheduler",
+                "litenpu_device_t",
+                "cores",
+            ),
+            "direct_job_slots": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(litenpu_device_t *ldev) { return (int)ldev->job_slots[0].status_rc; }",
+                "scheduler",
+                "litenpu_device_t",
+                "job_slots",
+            ),
+            "deferred_job": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(litenpu_deferred_job_t *dj) { return (int)dj->in_use; }",
+                "scheduler",
+                "litenpu_deferred_job_t",
+                "in_use",
+            ),
+            "slot_reserved": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(litenpu_sched_job_slot_t *slot) { return slot->reserved[0]; }",
+                "scheduler",
+                "litenpu_sched_job_slot_t",
+                "reserved",
+            ),
+            "alias_ldev": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(litenpu_device_t *ldev) { litenpu_device_t *alias = ldev; "
+                "return (int)alias->retired_job_tail; }",
+                "scheduler",
+                "litenpu_device_t",
+                "retired_job_tail",
+            ),
+            "cast_ldev": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(void *opaque) { litenpu_device_t *d = "
+                "(litenpu_device_t *)opaque; return (int)d->job_slot_cap; }",
+                "scheduler",
+                "litenpu_device_t",
+                "job_slot_cap",
+            ),
+            "kernel_chain": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(struct npu_dev *nd) { return (int)nd->ldev->cores[0].queued_descs; }",
+                "scheduler",
+                "litenpu_device_t",
+                "cores",
+            ),
+            "session_handle": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(litenpu_session_t *s) { return s->core != 0; }",
+                "entry",
+                "litenpu_session_t",
+                "core",
+            ),
+            "context_handle": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(litenpu_context_t *c) { return (int)c->static_slot; }",
+                "entry",
+                "litenpu_context_t",
+                "static_slot",
+            ),
+            "runner_chain": (
+                "driver/kernel/core/npu_queue.c",
+                "int p(litenpu_runner_t *r) { return (int)r->effective_core; }",
+                "runner",
+                "litenpu_runner_t",
+                "effective_core",
+            ),
+        }
+        for label, (rel, text, owner, struct_name, field) in cases.items():
+            with self.subTest(case=label):
+                raw = cl.collect_ownership_private_field_accesses(rel, text)
+                self.assertTrue(
+                    any(
+                        a.owner_group == owner
+                        and a.struct == struct_name
+                        and a.field == field
+                        for a in raw
+                    ),
+                    raw,
+                )
+                p72 = cl.scan_ownership_private_field_access(
+                    rel, text, active_stage="P7.S2"
+                )
+                self.assertTrue(p72, label)
+                self.assertTrue(
+                    any(
+                        v.rule == cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS
+                        and v.symbol == field
+                        for v in p72
+                    ),
+                    p72,
+                )
+                if struct_name != "litenpu_runner_t":
+                    # Scheduler/device/core/session/context groups activate at P7.S2.
+                    self.assertEqual(
+                        cl.scan_ownership_private_field_access(
+                            rel, text, active_stage="P7.S1"
+                        ),
+                        [],
+                        label,
+                    )
+        # Allowed narrow scheduler API calls and opaque handles produce no findings.
+        allowed_kernel = textwrap.dedent(
+            """
+            #include "npu_drv.h"
+            int npu_queue_release_probe(litenpu_device_t *ldev)
+            {
+                uint32_t dirty = 0u;
+                bool reset = false;
+                if (litenpu_sched_release_begin(ldev) == 0) {
+                    litenpu_sched_release_finish(ldev, dirty);
+                }
+                (void)litenpu_sched_watchdog_poll(ldev, 0u, &reset);
+                return (int)litenpu_sched_default_timeout_ms(ldev);
+            }
+            """
+        )
+        self.assertEqual(
+            cl.scan_ownership_private_field_access(
+                "driver/kernel/core/npu_queue.c", allowed_kernel, active_stage="P7.S2"
+            ),
+            [],
+        )
+        # Comments/strings never produce field findings.
+        comments = textwrap.dedent(
+            """
+            /* ldev->cores ldev->job_slots slot->reserved */
+            static const char *s = "ldev->cores slot->status_rc s->core";
+            int p(litenpu_device_t *ldev) { return s != 0 && ldev != 0; }
+            """
+        )
+        self.assertEqual(
+            cl.scan_ownership_private_field_access(
+                "driver/kernel/core/npu_queue.c", comments, active_stage="P7.S2"
+            ),
+            [],
+        )
+        # Owner scheduler file may still access its own private state.
+        owner_text = (
+            "int p(litenpu_device_t *ldev) { return (int)ldev->cores[0].active_jobs; }\n"
+        )
+        self.assertEqual(
+            cl.scan_ownership_private_field_access(
+                "driver/common/litenpu_scheduler.c", owner_text, active_stage="P7.S2"
+            ),
+            [],
+        )
+
+        # Kernel include direction / explicit allowed header lists.
+        allowed_headers = (
+            '#include <linux/kernel.h>\n'
+            '#include "npu_drv.h"\n'
+            '#include "uapi/litenpu.h"\n'
+            '#include "litenpu_driver.h"\n'
+            '#include "litenpu_hw_regs.h"\n'
+            '#include "litenpu_reloc_binding.h"\n'
+            '#include "litenpu_scheduler.h"\n'
+        )
+        for rel in (
+            "driver/kernel/core/npu_queue.c",
+            "driver/kernel/bus/npu_platform.c",
+        ):
+            scanner = (
+                cl.scan_kernel_core_source
+                if "/core/" in rel else cl.scan_kernel_bus_source
+            )
+            rule = (
+                cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE
+                if "/core/" in rel else cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE
+            )
+            if "/core/" in rel:
+                self.assertEqual(scanner(rel, allowed_headers), [])
+            else:
+                # Bus only allows npu_drv.h directly (plus system headers).
+                bus_ok = '#include <linux/module.h>\n#include "npu_drv.h"\n'
+                self.assertEqual(scanner(rel, bus_ok), [])
+            # Ownership include direction: shared headers are allowed, private headers
+            # are forbidden at P7.S2 (kernel_core/kernel_bus activation).
+            self.assertEqual(
+                cl.scan_ownership_include_direction(
+                    rel,
+                    '#include "npu_drv.h"\n'
+                    '#include "uapi/litenpu.h"\n'
+                    '#include "litenpu_driver.h"\n'
+                    '#include "litenpu_hw_regs.h"\n'
+                    '#include "litenpu_reloc_binding.h"\n'
+                    '#include "litenpu_scheduler.h"\n',
+                    stage="P7.S2",
+                ),
+                [],
+            )
+            for header in (
+                "litenpu_internal.h",
+                "litenpu_scheduler_internal.h",
+                "litenpu_runner.h",
+                "litenpu_runner_internal.h",
+                "litenpu_runner_private.h",
+                "litenpu_session.h",
+                "litenpu_context.h",
+                "litenpu_exec_core_internal.h",
+                "litenpu_model_internal.h",
+            ):
+                with self.subTest(rel=rel, header=header):
+                    text = f'#include "{header}"\n'
+                    hits = scanner(rel, text)
+                    self.assertTrue(
+                        any(
+                            v.rule == rule and v.path == rel
+                            and v.symbol == header
+                            for v in hits
+                        ),
+                        (rel, header, [v.to_dict() for v in hits]),
+                    )
+                    own = cl.scan_ownership_include_direction(
+                        rel, text, stage="P7.S2"
+                    )
+                    self.assertTrue(
+                        any(
+                            v.rule == cl.RULE_OWNERSHIP_INCLUDE_DIRECTION
+                            and v.symbol == header
+                            for v in own
+                        ),
+                        (rel, header, [v.to_dict() for v in own]),
+                    )
+            # Unknown/unlisted project header fails closed via explicit allowlist.
+            unknown = '#include "litenpu_unlisted_kernel_header.h"\n'
+            hits = scanner(rel, unknown)
+            self.assertTrue(
+                any(v.rule == rule and v.symbol == "litenpu_unlisted_kernel_header.h"
+                    for v in hits),
+                [v.to_dict() for v in hits],
+            )
+            # Kernel include direction for litenpu_internal.h is active at P7.S2 only;
+            # P7.S1 include_group activation remains unchanged.
+            self.assertEqual(
+                cl.scan_ownership_include_direction(
+                    rel, '#include "litenpu_internal.h"\n', stage="P7.S1"
+                ),
+                [],
+            )
 
     def test_00b_runtime_contract_declarations_defs_and_type_visibility(self):
         with _synthetic_tree(_runtime_clean_files({})) as root:
@@ -4610,6 +5032,978 @@ class TestOwnershipMetricsP6S4Activation(unittest.TestCase):
             "litenpu_runner_kernel_graph_invalidate_active",
         ):
             self.assertIn(symbol, runner_h)
+
+
+class TestOwnershipMetricsP7S1Activation(unittest.TestCase):
+    @staticmethod
+    def _expected_metrics() -> list[str]:
+        return sorted([
+            "call_chain_max_hops",
+            "cross_layer_private_field_accesses",
+            "direct_bypass_calls",
+            "last_error_storage_declarations",
+            "ownership_include_direction",
+            "representative_call_chains_incomplete",
+            "runtime_probe_direct_field_accesses",
+            "session_shell_violations",
+            "single_error_diag_owner_failures",
+        ])
+
+    def test_00_p7s1_retains_p6_active_metrics_and_future_metrics_fail_closed(self):
+        from tools import ownership_metrics as om
+
+        self.assertEqual(
+            om.STAGE_THRESHOLDS["P7.S1"], om.STAGE_THRESHOLDS["P6.S3"]
+        )
+        proc = _run_metrics(["--stage", "P7.S1", "--repo-root", str(cl.REPO_ROOT)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["stage"], "P7.S1")
+        self.assertEqual(payload["active_metrics"], self._expected_metrics())
+        self.assertEqual(payload["threshold_failures"], [])
+        self.assertEqual(payload["violations"], [])
+        self.assertEqual(
+            payload["metrics"]["cross_layer_private_field_accesses"], 0
+        )
+        self.assertEqual(payload["metrics"]["ownership_include_direction"], 0)
+        self.assertEqual(
+            payload["metrics"]["runtime_probe_direct_field_accesses"], 0
+        )
+        self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+        # P7.S1 records no new active metrics; scheduler/kernel future activations
+        # (P7.S2) and P7_EXTRA metrics remain informational/not-yet-active but are
+        # populated by their real scanners (never null/fake-zero).
+        for key in (
+            "prepared_graph_cross_layer_ptrs",
+            "session_executor_direct_kops",
+            "graph_handle_owner_violations",
+        ):
+            self.assertNotIn(key, payload["active_metrics"])
+            self.assertIsInstance(payload["metrics"][key], int)
+        for key in (
+            "validator_submodule_violations",
+            "operator_registry_parity_failures",
+            "operator_metadata_manual_mirror_findings",
+        ):
+            self.assertNotIn(key, payload["active_metrics"])
+            self.assertIsNone(payload["metrics"][key])
+        # P7.S1 keeps P6 thresholds/informational classification; after P7.S2-A
+        # migrated the scheduler/kernel accesses there are no unmigrated pending
+        # accesses left (empty pending_legacy, still informational).
+        self.assertEqual(payload["pending_legacy"], [])
+        # Deterministic JSON and P7.S3 activation remain intact on the clean tree.
+        second = om.build_metrics_payload("P7.S1", repo_root=cl.REPO_ROOT)
+        self.assertEqual(payload, second)
+        p7s3 = om.build_metrics_payload("P7.S3", repo_root=cl.REPO_ROOT)
+        self.assertEqual(p7s3["threshold_failures"], [])
+
+
+class TestOwnershipMetricsP7S2Activation(unittest.TestCase):
+    @staticmethod
+    def _expected_metrics() -> list[str]:
+        return TestOwnershipMetricsP7S1Activation._expected_metrics()
+
+    @staticmethod
+    def _expected_thresholds() -> dict[str, int]:
+        return {
+            "call_chain_max_hops": 3,
+            "cross_layer_private_field_accesses": 0,
+            "direct_bypass_calls": 0,
+            "last_error_storage_declarations": 1,
+            "ownership_include_direction": 0,
+            "representative_call_chains_incomplete": 0,
+            "runtime_probe_direct_field_accesses": 0,
+            "session_shell_violations": 0,
+            "single_error_diag_owner_failures": 0,
+        }
+
+    def _clean_files(self) -> dict[str, str]:
+        files = _runtime_clean_files(
+            TestOwnershipMetricsCLI()._minimal_clean_repo_files()
+        )
+        files["driver/common/litenpu_internal.h"] = textwrap.dedent(
+            """
+            typedef struct litenpu_device litenpu_device_t;
+            """
+        )
+        files["driver/kernel/core/npu_drv.h"] = textwrap.dedent(
+            """
+            #include "uapi/litenpu.h"
+            #include "litenpu_driver.h"
+            #include "litenpu_hw_regs.h"
+            #include "litenpu_reloc_binding.h"
+            #include "litenpu_scheduler.h"
+            struct npu_dev { litenpu_device_t *ldev; };
+            """
+        )
+        files["driver/kernel/core/npu_queue.c"] = textwrap.dedent(
+            """
+            #include "npu_drv.h"
+            int npu_queue_probe(litenpu_device_t *ldev)
+            {
+                return (int)litenpu_sched_default_timeout_ms(ldev);
+            }
+            """
+        )
+        files["driver/kernel/bus/npu_platform.c"] = '#include "npu_drv.h"\n'
+        files["driver/common/litenpu_scheduler.c"] = textwrap.dedent(
+            """
+            #include "litenpu_scheduler.h"
+            uint32_t litenpu_sched_default_timeout_ms(const litenpu_device_t *dev)
+            {
+                return (dev != 0) ? dev->default_timeout_ms : 0u;
+            }
+            """
+        )
+        files["driver/common/litenpu_scheduler_wait.c"] = (
+            '#include "litenpu_scheduler.h"\n'
+        )
+        return files
+
+    def test_00_p7s2_activation_clean_contract_and_future_fail_closed(self):
+        from tools import ownership_metrics as om
+
+        with _synthetic_tree(self._clean_files()) as root:
+            payload = om.build_metrics_payload("P7.S2", repo_root=root)
+            self.assertEqual(payload["stage"], "P7.S2")
+            self.assertEqual(payload["active_metrics"], self._expected_metrics())
+            self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
+            self.assertEqual(payload["threshold_failures"], [])
+            self.assertEqual(payload["violations"], [])
+            self.assertEqual(payload["pending_legacy"], [])
+            self.assertEqual(
+                payload["metrics"]["cross_layer_private_field_accesses"], 0
+            )
+            self.assertEqual(payload["metrics"]["ownership_include_direction"], 0)
+            self.assertEqual(
+                payload["metrics"]["runtime_probe_direct_field_accesses"], 0
+            )
+            self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+            for key in (
+                "prepared_graph_cross_layer_ptrs",
+                "session_executor_direct_kops",
+                "graph_handle_owner_violations",
+            ):
+                self.assertNotIn(key, payload["active_metrics"])
+                self.assertEqual(payload["metrics"][key], 0)
+            for key in (
+                "validator_submodule_violations",
+                "operator_registry_parity_failures",
+                "operator_metadata_manual_mirror_findings",
+            ):
+                self.assertNotIn(key, payload["active_metrics"])
+                self.assertIsNone(payload["metrics"][key])
+            self.assertEqual(
+                om.STAGE_THRESHOLDS["P7.S2"], om.STAGE_THRESHOLDS["P6.S3"]
+            )
+            # P7.S1/P6 semantics remain unchanged (same thresholds; scheduler/
+            # kernel groups remain informational pending_legacy at P7.S1).
+            p71 = om.build_metrics_payload("P7.S1", repo_root=root)
+            self.assertEqual(p71["threshold_failures"], [])
+            self.assertEqual(p71["violations"], [])
+            p63 = om.build_metrics_payload("P6.S3", repo_root=root)
+            self.assertEqual(p63["threshold_failures"], [])
+            # P7.S3 activates the 3 P7 single-owner metrics on the clean tree.
+            p73 = om.build_metrics_payload("P7.S3", repo_root=root)
+            self.assertEqual(p73["threshold_failures"], [])
+            self.assertEqual(p73["violations"], [])
+            # P8.S1-S3 retain P5-P7 metrics; P8.S4/P10 remain fail-closed.
+            p8s1 = om.build_metrics_payload("P8.S1", repo_root=root)
+            self.assertEqual(p8s1["active_metrics"], sorted([
+                *TestOwnershipMetricsP7S1Activation._expected_metrics(),
+                "prepared_graph_cross_layer_ptrs",
+                "session_executor_direct_kops",
+                "graph_handle_owner_violations",
+            ]))
+            self.assertEqual(p8s1["threshold_failures"], [])
+            p8s4 = om.build_metrics_payload("P8.S4", repo_root=root)
+            self.assertTrue(any(
+                f.startswith("metric_not_implemented:")
+                for f in p8s4["threshold_failures"]
+            ))
+            first = _run_metrics([
+                "--stage", "P7.S2", "--repo-root", str(root),
+            ])
+            second = _run_metrics([
+                "--stage", "P7.S2", "--repo-root", str(root),
+            ])
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, second.stdout)
+            self.assertEqual(json.loads(first.stdout), payload)
+
+    def test_01_p7s2_kernel_scheduler_runner_session_mutations_fail_closed(self):
+        from tools import ownership_metrics as om
+
+        mutations = {
+            "kernel_direct_field": (
+                "driver/kernel/core/npu_queue.c",
+                "int probe(litenpu_device_t *ldev) "
+                "{ return (int)ldev->cores[0].active_jobs; }\n",
+                "cross_layer_private_field_accesses",
+                cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+                "scheduler",
+            ),
+            "kernel_direct_job_slots": (
+                "driver/kernel/core/npu_queue.c",
+                "int probe(litenpu_device_t *ldev) "
+                "{ return (int)ldev->job_slots[0].status_rc; }\n",
+                "cross_layer_private_field_accesses",
+                cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+                "scheduler",
+            ),
+            "kernel_alias_cast": (
+                "driver/kernel/core/npu_queue.c",
+                "int probe(void *opaque) { litenpu_device_t *d = "
+                "(litenpu_device_t *)opaque; litenpu_device_t *alias = d; "
+                "return (int)alias->retired_job_tail; }\n",
+                "cross_layer_private_field_accesses",
+                cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+                "scheduler",
+            ),
+            "kernel_chain": (
+                "driver/kernel/core/npu_queue.c",
+                "int probe(struct npu_dev *nd) "
+                "{ return (int)nd->ldev->job_slot_cap; }\n",
+                "cross_layer_private_field_accesses",
+                cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+                "scheduler",
+            ),
+            "kernel_slot_reserved": (
+                "driver/kernel/core/npu_queue.c",
+                "int probe(litenpu_sched_job_slot_t *slot) "
+                "{ return slot->reserved[0]; }\n",
+                "cross_layer_private_field_accesses",
+                cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+                "scheduler",
+            ),
+            "kernel_session_field": (
+                "driver/kernel/core/npu_queue.c",
+                "int probe(litenpu_session_t *s) { return s->core != 0; }\n",
+                "cross_layer_private_field_accesses",
+                cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+                "entry",
+            ),
+            "scheduler_private_in_shared_header": (
+                "driver/common/litenpu_internal.h",
+                "int probe(litenpu_sched_job_slot_t *slot) "
+                "{ return slot->reserved[0]; }\n",
+                "cross_layer_private_field_accesses",
+                cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
+                "scheduler",
+            ),
+            "kernel_internal_include": (
+                "driver/kernel/core/npu_queue.c",
+                '#include "litenpu_internal.h"\n',
+                "ownership_include_direction",
+                cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                None,
+            ),
+            "kernel_scheduler_private_include": (
+                "driver/kernel/core/npu_queue.c",
+                '#include "litenpu_scheduler_internal.h"\n',
+                "ownership_include_direction",
+                cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                None,
+            ),
+            "kernel_runner_private_include": (
+                "driver/kernel/core/npu_queue.c",
+                '#include "litenpu_runner_private.h"\n',
+                "ownership_include_direction",
+                cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                None,
+            ),
+            "kernel_session_include": (
+                "driver/kernel/core/npu_queue.c",
+                '#include "litenpu_session.h"\n',
+                "ownership_include_direction",
+                cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                None,
+            ),
+        }
+        for label, (rel, addition, metric_key, expected_rule, expected_owner) in mutations.items():
+            with self.subTest(case=label):
+                files = self._clean_files()
+                files[rel] = files[rel] + addition
+                with _synthetic_tree(files) as root:
+                    # Earlier stages remain unchanged for the P7.S2-specific boundary.
+                    if label not in ("kernel_runner_private_include",):
+                        p71 = om.build_metrics_payload("P7.S1", repo_root=root)
+                        self.assertEqual(p71["threshold_failures"], [], label)
+                        if expected_rule == cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS:
+                            self.assertTrue(
+                                any(
+                                    item["field"]
+                                    for item in p71["pending_legacy"]
+                                ),
+                                (label, p71["pending_legacy"]),
+                            )
+                    p72 = om.build_metrics_payload("P7.S2", repo_root=root)
+                    self.assertTrue(
+                        any(
+                            f.startswith(metric_key + ":")
+                            for f in p72["threshold_failures"]
+                        ),
+                        (label, p72["threshold_failures"]),
+                    )
+                    self.assertTrue(
+                        any(
+                            v["rule"] == expected_rule
+                            and v["path"] == rel
+                            and (
+                                expected_owner is None
+                                or v["owner_group"] == expected_owner
+                            )
+                            for v in p72["violations"]
+                        ),
+                        (label, p72["violations"]),
+                    )
+            # CLI returns rc=1 and still writes the JSON payload on failure.
+            if label == "kernel_direct_field":
+                files = self._clean_files()
+                files[rel] = files[rel] + addition
+                with _synthetic_tree(files) as root:
+                    out_path = root / "p7s2_failed.json"
+                    proc = _run_metrics([
+                        "--stage", "P7.S2", "--repo-root", str(root),
+                        "--out", str(out_path),
+                    ])
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertTrue(out_path.is_file())
+                    failed = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertTrue(failed["threshold_failures"])
+                    self.assertTrue(failed["violations"])
+
+    def test_02_repo_p7s2_activation_gate_and_no_scheduler_pending(self):
+        from tools import ownership_metrics as om
+
+        self.assertEqual(cl.ownership_kernel_shared_contract_failures(), [])
+        npu_queue = (
+            cl.REPO_ROOT / "driver/kernel/core/npu_queue.c"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("litenpu_internal.h", npu_queue)
+        self.assertEqual(
+            cl.scan_kernel_core_source(
+                "driver/kernel/core/npu_queue.c", npu_queue
+            ),
+            [],
+        )
+        proc = _run_metrics(["--stage", "P7.S2", "--repo-root", str(cl.REPO_ROOT)])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["stage"], "P7.S2")
+        self.assertEqual(payload["active_metrics"], self._expected_metrics())
+        self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
+        self.assertEqual(payload["threshold_failures"], [])
+        self.assertEqual(payload["violations"], [])
+        self.assertEqual(payload["pending_legacy"], [])
+        self.assertEqual(
+            payload["metrics"]["cross_layer_private_field_accesses"], 0
+        )
+        self.assertEqual(
+            payload["metrics"]["ownership_include_direction"], 0
+        )
+        self.assertEqual(
+            payload["metrics"]["runtime_probe_direct_field_accesses"], 0
+        )
+        self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+        self.assertEqual(
+            om.STAGE_THRESHOLDS["P7.S2"], om.STAGE_THRESHOLDS["P6.S3"]
+        )
+        second = om.build_metrics_payload("P7.S2", repo_root=cl.REPO_ROOT)
+        self.assertEqual(payload, second)
+        p71 = om.build_metrics_payload("P7.S1", repo_root=cl.REPO_ROOT)
+        self.assertEqual(p71["threshold_failures"], [])
+        self.assertEqual(p71["violations"], [])
+        p73 = om.build_metrics_payload("P7.S3", repo_root=cl.REPO_ROOT)
+        self.assertEqual(p73["threshold_failures"], [])
+        self.assertEqual(p73["violations"], [])
+
+
+class TestOwnershipMetricsP7S3Activation(unittest.TestCase):
+    @staticmethod
+    def _base_metrics() -> list[str]:
+        return TestOwnershipMetricsP7S2Activation._expected_metrics()
+
+    @classmethod
+    def _expected_metrics(cls) -> list[str]:
+        return sorted([
+            *cls._base_metrics(),
+            "prepared_graph_cross_layer_ptrs",
+            "session_executor_direct_kops",
+            "graph_handle_owner_violations",
+        ])
+
+    @classmethod
+    def _expected_thresholds(cls) -> dict[str, int]:
+        thresholds = dict(TestOwnershipMetricsP7S2Activation._expected_thresholds())
+        thresholds.update({
+            "prepared_graph_cross_layer_ptrs": 0,
+            "session_executor_direct_kops": 0,
+            "graph_handle_owner_violations": 0,
+        })
+        return thresholds
+
+    def _clean_files(self) -> dict[str, str]:
+        files = TestOwnershipMetricsP7S2Activation()._clean_files()
+        files["driver/common/litenpu_executor.c"] = textwrap.dedent(
+            """
+            #include "litenpu_executor.h"
+            int litenpu_exec_probe(void) { return 0; }
+            """
+        )
+        # Runner kg cache is the single allowed graph-handle owner; scheduler owns
+        # the low-level graph-handle lifecycle primitives.
+        files["driver/common/litenpu_runner_kg.c"] = textwrap.dedent(
+            """
+            typedef struct litenpu_kernel_graph_entry {
+                uint32_t handle;
+            } litenpu_kernel_graph_entry_t;
+            static litenpu_kernel_graph_entry_t *kg_cache;
+            int litenpu_runner_kernel_graph_bind_request(void)
+            {
+                return (kg_cache != 0) ? 1 : 0;
+            }
+            """
+        )
+        files["driver/common/litenpu_scheduler.c"] = textwrap.dedent(
+            """
+            #include "litenpu_scheduler.h"
+            uint32_t litenpu_sched_default_timeout_ms(const litenpu_device_t *dev)
+            {
+                return (dev != 0) ? dev->default_timeout_ms : 0u;
+            }
+            int litenpu_sched_kernel_graph_release_handle(
+                void *dev, uint32_t *handle_ptr)
+            {
+                (void)dev;
+                *handle_ptr = 0u;
+                return 0;
+            }
+            int litenpu_sched_ensure_kernel_graph(
+                void *dev, const void *graph, uint32_t *handle_out)
+            {
+                (void)dev; (void)graph;
+                *handle_out = 0u;
+                return 0;
+            }
+            """
+        )
+        files["driver/backends/backend_npu_dev.c"] = textwrap.dedent(
+            """
+            #include "litenpu_driver.h"
+            int npu_dev_probe(void) { return 0; }
+            """
+        )
+        files["driver/backends/linux_file_io.c"] = textwrap.dedent(
+            """
+            #include "litenpu_driver.h"
+            int litenpu_model_load_file_probe(void) { return 0; }
+            """
+        )
+        return files
+
+    def test_00_p7s3_activation_manifest_clean_contract_and_determinism(self):
+        from tools import ownership_metrics as om
+
+        section = cl.OWNERSHIP_MANIFEST["kernel_graph_boundary"]
+        self.assertEqual(section["activation"], "P7.S3")
+        self.assertEqual(section["owner_group"], "runner")
+        self.assertEqual(section["rules"], {
+            "prepared_graph_cross_layer_ptrs": cl.RULE_PREPARED_GRAPH_CROSS_LAYER_PTR,
+            "session_executor_direct_kops": cl.RULE_SESSION_EXECUTOR_DIRECT_KOPS,
+            "graph_handle_owner_violations": cl.RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+        })
+        for rule in section["rules"].values():
+            self.assertIn(rule, cl.OWNERSHIP_RULES)
+            self.assertIn(rule, cl.RULE_NAMES)
+        self.assertEqual(
+            tuple(section["prepared_graph_scan_groups"]),
+            cl.P7S3_PREPARED_GRAPH_SCAN_GROUPS,
+        )
+        self.assertEqual(
+            tuple(section["prepared_graph_scan_headers"]),
+            cl.P7S3_PREPARED_GRAPH_SCAN_HEADERS,
+        )
+        self.assertEqual(
+            tuple(section["prepared_graph_tokens"]),
+            cl.P7S3_PREPARED_GRAPH_TOKENS,
+        )
+        self.assertEqual(
+            tuple(section["kops_scan_files"]),
+            cl.P7S3_KOPS_SCAN_FILES,
+        )
+        self.assertEqual(
+            tuple(section["kops_forbidden_tokens"]),
+            cl.P7S3_KOPS_FORBIDDEN_TOKENS,
+        )
+        self.assertEqual(
+            frozenset(section["graph_cache_owner_files"]),
+            cl.P7S3_GRAPH_CACHE_OWNER_FILES,
+        )
+        self.assertEqual(
+            tuple(section["graph_cache_tokens"]),
+            cl.P7S3_GRAPH_CACHE_TOKENS,
+        )
+        self.assertEqual(
+            frozenset(section["graph_handle_field_files"]),
+            cl.P7S3_GRAPH_HANDLE_FIELD_FILES,
+        )
+        self.assertEqual(
+            tuple(section["scheduler_graph_handle_functions"]),
+            cl.P7S3_SCHED_GRAPH_HANDLE_FUNCTIONS,
+        )
+        self.assertEqual(
+            frozenset(section["scheduler_graph_handle_call_files"]),
+            cl.P7S3_SCHED_GRAPH_HANDLE_CALL_FILES,
+        )
+        self.assertEqual(
+            cl.ownership_manifest_consistency_failures(cl.REPO_ROOT), []
+        )
+        self.assertEqual(
+            om.STAGE_THRESHOLDS["P7.S3"], self._expected_thresholds()
+        )
+        self.assertEqual(
+            om.STAGE_THRESHOLDS["P7"], self._expected_thresholds()
+        )
+        # P7.S1/P7.S2 active key sets stay the fixed 9-key P6 set.
+        self.assertEqual(
+            sorted(om.STAGE_THRESHOLDS["P7.S1"]),
+            sorted(self._base_metrics()),
+        )
+        self.assertEqual(
+            sorted(om.STAGE_THRESHOLDS["P7.S2"]),
+            sorted(self._base_metrics()),
+        )
+
+        with _synthetic_tree(self._clean_files()) as root:
+            first = _run_metrics(["--stage", "P7.S3", "--repo-root", str(root)])
+            second = _run_metrics(["--stage", "P7.S3", "--repo-root", str(root)])
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, second.stdout)
+            payload = json.loads(first.stdout)
+            self.assertEqual(
+                set(payload),
+                {
+                    "schema_version", "stage", "base_commit", "head_commit",
+                    "active_metrics", "active_thresholds", "metrics",
+                    "violations", "include_closure_violations", "call_chains",
+                    "max_public_to_leaf_hops", "direct_bypass_calls",
+                    "unresolved_calls", "pending_legacy", "threshold_failures",
+                },
+            )
+            self.assertEqual(payload["stage"], "P7.S3")
+            self.assertEqual(payload["active_metrics"], self._expected_metrics())
+            self.assertEqual(
+                payload["active_thresholds"], self._expected_thresholds()
+            )
+            self.assertEqual(payload["threshold_failures"], [])
+            self.assertEqual(payload["violations"], [])
+            self.assertEqual(payload["pending_legacy"], [])
+            for key in (
+                "prepared_graph_cross_layer_ptrs",
+                "session_executor_direct_kops",
+                "graph_handle_owner_violations",
+            ):
+                self.assertEqual(payload["metrics"][key], 0, key)
+            self.assertEqual(
+                payload["metrics"]["ownership_include_direction"], 0
+            )
+            self.assertEqual(
+                payload["metrics"]["cross_layer_private_field_accesses"], 0
+            )
+            for key in (
+                "validator_submodule_violations",
+                "operator_registry_parity_failures",
+                "operator_metadata_manual_mirror_findings",
+            ):
+                self.assertIsNone(payload["metrics"][key])
+
+            p7 = om.build_metrics_payload("P7", repo_root=root)
+            self.assertEqual(p7["active_metrics"], self._expected_metrics())
+            self.assertEqual(p7["active_thresholds"], self._expected_thresholds())
+            self.assertEqual(p7["threshold_failures"], [])
+
+            # P7.S1/P7.S2 keep the 9-key active set; P7 metrics are populated by the
+            # real scanners (0 on the clean tree) and never threshold-checked early.
+            for stage in ("P7.S1", "P7.S2"):
+                with self.subTest(stage=stage):
+                    earlier = om.build_metrics_payload(stage, repo_root=root)
+                    self.assertEqual(
+                        earlier["active_metrics"], self._base_metrics()
+                    )
+                    self.assertEqual(earlier["threshold_failures"], [])
+                    self.assertEqual(earlier["violations"], [])
+                    for key in (
+                        "prepared_graph_cross_layer_ptrs",
+                        "session_executor_direct_kops",
+                        "graph_handle_owner_violations",
+                    ):
+                        self.assertEqual(earlier["metrics"][key], 0, key)
+
+            out_path = root / "p7s3.json"
+            written = _run_metrics([
+                "--stage", "P7.S3", "--repo-root", str(root),
+                "--out", str(out_path),
+            ])
+            self.assertEqual(written.returncode, 0, written.stderr)
+            self.assertEqual(written.stdout, "")
+            self.assertEqual(
+                json.loads(out_path.read_text(encoding="utf-8")), payload
+            )
+
+            # P8.S1-S3 retain the P5-P7 active set; P8.S4/P10 remain fail-closed
+            # for their own unimplemented scanners (no fake PASS).
+            p8s1 = om.build_metrics_payload("P8.S1", repo_root=root)
+            self.assertEqual(p8s1["active_metrics"], self._expected_metrics())
+            self.assertEqual(p8s1["threshold_failures"], [])
+            p8s4 = om.build_metrics_payload("P8.S4", repo_root=root)
+            self.assertTrue(any(
+                f.startswith("metric_not_implemented:")
+                for f in p8s4["threshold_failures"]
+            ))
+            p10 = om.build_metrics_payload("P10.S1", repo_root=root)
+            self.assertTrue(any(
+                f.startswith("metric_not_implemented:")
+                for f in p10["threshold_failures"]
+            ))
+
+    def test_01_p7s3_prepared_graph_ptr_scanner_positives_negatives(self):
+        from tools import ownership_metrics as om
+
+        base = self._clean_files()
+        # Comments and string literals never trigger.
+        clean = dict(base)
+        clean["driver/common/litenpu_executor.c"] += textwrap.dedent(
+            """
+            /* prepared_graph prepared_bindings kernel_graph_handle */
+            static const char *s = "prepared_graph kernel_graph_handle_in";
+            """
+        )
+        with _synthetic_tree(clean) as root:
+            p73 = cl.scan_prepared_graph_cross_layer_ptr(
+                "driver/common/litenpu_executor.c",
+                clean["driver/common/litenpu_executor.c"],
+            )
+            self.assertEqual(p73, [])
+            self.assertEqual(
+                cl.collect_prepared_graph_cross_layer_ptr_violations(root), []
+            )
+        targets = {
+            "exec_core_prepared_graph": (
+                "driver/common/litenpu_exec_core.c",
+                "int p(void *r) { return ((struct req *)r)->prepared_graph != 0; }\n",
+            ),
+            "session_prepared_bindings": (
+                "driver/common/litenpu_session.c",
+                "int p(void *r) { return ((struct req *)r)->prepared_bindings.valid_mask; }\n",
+            ),
+            "executor_kernel_handle": (
+                "driver/common/litenpu_executor.c",
+                "int p(void *g) { return ((struct cg *)g)->kernel_graph_handle != 0; }\n",
+            ),
+            "executor_header_param": (
+                "driver/include/internal/litenpu_executor.h",
+                "int p(uint32_t kernel_graph_handle_in);\n",
+            ),
+        }
+        for label, (rel, addition) in targets.items():
+            with self.subTest(case=label):
+                files = self._clean_files()
+                files[rel] = files.get(rel, "") + addition
+                with _synthetic_tree(files) as root:
+                    p72 = om.build_metrics_payload("P7.S2", repo_root=root)
+                    self.assertEqual(p72["threshold_failures"], [], label)
+                    self.assertEqual(p72["violations"], [], label)
+                    self.assertGreaterEqual(
+                        p72["metrics"]["prepared_graph_cross_layer_ptrs"], 1, label
+                    )
+                    p73 = om.build_metrics_payload("P7.S3", repo_root=root)
+                    self.assertTrue(any(
+                        f.startswith("prepared_graph_cross_layer_ptrs:")
+                        for f in p73["threshold_failures"]
+                    ), (label, p73["threshold_failures"]))
+                    self.assertTrue(any(
+                        v["rule"] == cl.RULE_PREPARED_GRAPH_CROSS_LAYER_PTR
+                        and v["path"] == rel
+                        for v in p73["violations"]
+                    ), (label, p73["violations"]))
+                    if label == "executor_kernel_handle":
+                        out_path = root / "failed.json"
+                        proc = _run_metrics([
+                            "--stage", "P7.S3", "--repo-root", str(root),
+                            "--out", str(out_path),
+                        ])
+                        self.assertEqual(proc.returncode, 1, proc.stderr)
+                        self.assertTrue(out_path.is_file())
+                        failed = json.loads(out_path.read_text(encoding="utf-8"))
+                        self.assertTrue(failed["threshold_failures"])
+                        self.assertTrue(failed["violations"])
+
+    def test_02_p7s3_session_executor_kops_scanner_positives_negatives(self):
+        from tools import ownership_metrics as om
+
+        # Allowed owners (scheduler/runner/backend) and comments/strings pass.
+        files = self._clean_files()
+        files["driver/common/litenpu_scheduler.c"] += textwrap.dedent(
+            """
+            int sched_probe(const litenpu_kernel_backend_ops_t *kops)
+            {
+                return (kops != 0) ? kops->submit_batch_ext : 0;
+            }
+            """
+        )
+        files["driver/backends/backend_npu_dev.c"] += textwrap.dedent(
+            """
+            int backend_probe(const litenpu_kernel_backend_ops_t *kops)
+            {
+                return (kops != 0);
+            }
+            """
+        )
+        files["driver/common/litenpu_session.c"] += textwrap.dedent(
+            """
+            int probe_kops_doc(void)
+            {
+                /* kops litenpu_kernel_backend_ops_t litenpu_get_kernel_backend_ops */
+                const char *doc = "submit_batch_ext wait_fence_ext";
+                return (doc != 0) ? 1 : 0;
+            }
+            """
+        )
+        with _synthetic_tree(files) as root:
+            p73 = om.build_metrics_payload("P7.S3", repo_root=root)
+            self.assertEqual(p73["threshold_failures"], [])
+            self.assertEqual(p73["violations"], [])
+            self.assertEqual(p73["metrics"]["session_executor_direct_kops"], 0)
+
+        targets = {
+            "session_kops_type": (
+                "driver/common/litenpu_session.c",
+                "int probe_kops_type(void) { const litenpu_kernel_backend_ops_t *kops = 0; return (kops != 0); }\n",
+            ),
+            "session_submit_batch": (
+                "driver/common/litenpu_session.c",
+                "int p(void *kops) { return ((struct k *)kops)->submit_batch_ext != 0; }\n",
+            ),
+            "executor_get_kops": (
+                "driver/common/litenpu_executor.c",
+                "int p(void *ops) { return litenpu_get_kernel_backend_ops(ops) != 0; }\n",
+            ),
+            "executor_wait_fence": (
+                "driver/common/litenpu_executor.c",
+                "int p(void *kops) { return ((struct k *)kops)->wait_fence_ext != 0; }\n",
+            ),
+        }
+        for label, (rel, addition) in targets.items():
+            with self.subTest(case=label):
+                mutated = self._clean_files()
+                mutated[rel] = mutated[rel] + addition
+                with _synthetic_tree(mutated) as root:
+                    p72 = om.build_metrics_payload("P7.S2", repo_root=root)
+                    self.assertEqual(p72["threshold_failures"], [], label)
+                    self.assertEqual(p72["violations"], [], label)
+                    self.assertGreaterEqual(
+                        p72["metrics"]["session_executor_direct_kops"], 1, label
+                    )
+                    p73 = om.build_metrics_payload("P7.S3", repo_root=root)
+                    self.assertTrue(any(
+                        f.startswith("session_executor_direct_kops:")
+                        for f in p73["threshold_failures"]
+                    ), (label, p73["threshold_failures"]))
+                    self.assertTrue(any(
+                        v["rule"] == cl.RULE_SESSION_EXECUTOR_DIRECT_KOPS
+                        and v["path"] == rel
+                        for v in p73["violations"]
+                    ), (label, p73["violations"]))
+
+    def test_03_p7s3_graph_handle_owner_scanner_positives_negatives(self):
+        from tools import ownership_metrics as om
+
+        blocked = {
+            "duplicate_cache_type_in_executor": (
+                "driver/common/litenpu_executor.c",
+                "static litenpu_kernel_graph_entry_t *kg_cache;\n",
+            ),
+            "duplicate_cache_key_in_header": (
+                "driver/include/internal/litenpu_executor.h",
+                "typedef struct { uint32_t handle; } litenpu_kernel_graph_key_t;\n",
+            ),
+            "direct_handle_field_session": (
+                "driver/common/litenpu_session.c",
+                "int p(void *g) { return ((struct cg *)g)->kernel_graph_handle != 0; }\n",
+            ),
+            "duplicate_sched_release_call": (
+                "driver/common/litenpu_executor.c",
+                "int p(void *dev, uint32_t *h) { return litenpu_sched_kernel_graph_release_handle(dev, h); }\n",
+            ),
+            "duplicate_runner_definition": (
+                "driver/common/litenpu_runner.c",
+                "int litenpu_runner_kernel_graph_bind_request(void) { return 0; }\n",
+            ),
+            "non_owner_sched_definition": (
+                "driver/common/litenpu_executor.c",
+                "int litenpu_sched_ensure_kernel_graph(void *d, const void *g, uint32_t *h) { (void)d; (void)g; *h = 0u; return 0; }\n",
+            ),
+        }
+        for label, (rel, addition) in blocked.items():
+            with self.subTest(case=label):
+                files = self._clean_files()
+                files[rel] = files.get(rel, "") + addition
+                with _synthetic_tree(files) as root:
+                    p72 = om.build_metrics_payload("P7.S2", repo_root=root)
+                    self.assertEqual(p72["threshold_failures"], [], label)
+                    self.assertEqual(p72["violations"], [], label)
+                    self.assertGreaterEqual(
+                        p72["metrics"]["graph_handle_owner_violations"], 1, label
+                    )
+                    p73 = om.build_metrics_payload("P7.S3", repo_root=root)
+                    self.assertTrue(any(
+                        f.startswith("graph_handle_owner_violations:")
+                        for f in p73["threshold_failures"]
+                    ), (label, p73["threshold_failures"]))
+                    self.assertTrue(any(
+                        v["rule"] == cl.RULE_GRAPH_HANDLE_OWNER_VIOLATION
+                        and v["path"] == rel
+                        for v in p73["violations"]
+                    ), (label, p73["violations"]))
+
+        # Allowed single-owner graph cache/lifecycle usage passes all P7.S3 checks.
+        allowed = self._clean_files()
+        allowed["driver/common/litenpu_scheduler.c"] += textwrap.dedent(
+            """
+            uint32_t sched_graph_handle_probe(void *g)
+            {
+                return ((struct cg *)g)->kernel_graph_handle;
+            }
+            """
+        )
+        allowed["driver/common/litenpu_runner_kg.c"] += textwrap.dedent(
+            """
+            static uint32_t runner_graph_probe(void *g)
+            {
+                return ((struct cg *)g)->kernel_graph_handle;
+            }
+            """
+        )
+        with _synthetic_tree(allowed) as root:
+            p73 = om.build_metrics_payload("P7.S3", repo_root=root)
+            self.assertEqual(p73["threshold_failures"], [])
+            self.assertEqual(p73["violations"], [])
+            self.assertEqual(p73["metrics"]["graph_handle_owner_violations"], 0)
+
+    def test_04_p7s3_backend_include_direction_activation(self):
+        from tools import ownership_metrics as om
+
+        for label, rel, header in (
+            ("npu_dev_runner", "driver/backends/backend_npu_dev.c", "litenpu_runner.h"),
+            ("linux_file_session", "driver/backends/linux_file_io.c", "litenpu_session.h"),
+        ):
+            with self.subTest(case=label):
+                files = self._clean_files()
+                files[rel] = f'#include "{header}"\n' + files[rel]
+                with _synthetic_tree(files) as root:
+                    p72 = om.build_metrics_payload("P7.S2", repo_root=root)
+                    self.assertEqual(p72["threshold_failures"], [], label)
+                    self.assertEqual(p72["violations"], [], label)
+                    self.assertEqual(
+                        p72["metrics"]["ownership_include_direction"], 0
+                    )
+                    p73 = om.build_metrics_payload("P7.S3", repo_root=root)
+                    self.assertTrue(any(
+                        f.startswith("ownership_include_direction:")
+                        for f in p73["threshold_failures"]
+                    ), (label, p73["threshold_failures"]))
+                    self.assertTrue(any(
+                        v["rule"] == cl.RULE_OWNERSHIP_INCLUDE_DIRECTION
+                        and v["path"] == rel
+                        and v["symbol"] == header
+                        for v in p73["violations"]
+                    ), (label, p73["violations"]))
+                    direct = cl.scan_ownership_include_direction(
+                        rel, files[rel], stage="P7.S3"
+                    )
+                    self.assertTrue(
+                        any(v.symbol == header for v in direct), direct
+                    )
+
+    def test_05_repo_p7s3_and_p7_gate(self):
+        from tools import ownership_metrics as om
+
+        self.assertEqual(cl.ownership_manifest_completeness_failures(cl.REPO_ROOT), [])
+        prepared_targets = sorted(cl.p7s3_prepared_graph_scan_targets())
+        self.assertTrue(prepared_targets)
+        for rel in prepared_targets:
+            self.assertTrue((cl.REPO_ROOT / rel).is_file(), rel)
+        self.assertEqual(
+            cl.collect_prepared_graph_cross_layer_ptr_violations(cl.REPO_ROOT), []
+        )
+        self.assertEqual(
+            cl.collect_session_executor_direct_kops_violations(cl.REPO_ROOT), []
+        )
+        self.assertEqual(
+            cl.collect_graph_handle_owner_violations(cl.REPO_ROOT), []
+        )
+        for rel, header in (
+            ("driver/backends/backend_npu_dev.c", "litenpu_runner.h"),
+            ("driver/backends/linux_file_io.c", "litenpu_session.h"),
+        ):
+            text = (cl.REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn(f'#include "{header}"', text, rel)
+            self.assertEqual(
+                cl.scan_ownership_include_direction(rel, text, stage="P7.S3"),
+                [],
+                rel,
+            )
+        proc = _run_metrics([
+            "--stage", "P7.S3", "--repo-root", str(cl.REPO_ROOT),
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["stage"], "P7.S3")
+        self.assertEqual(payload["active_metrics"], self._expected_metrics())
+        self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
+        self.assertEqual(payload["threshold_failures"], [])
+        self.assertEqual(payload["violations"], [])
+        self.assertEqual(payload["pending_legacy"], [])
+        for key in (
+            "prepared_graph_cross_layer_ptrs",
+            "session_executor_direct_kops",
+            "graph_handle_owner_violations",
+        ):
+            self.assertEqual(payload["metrics"][key], 0, key)
+        self.assertEqual(payload["metrics"]["ownership_include_direction"], 0)
+        self.assertEqual(
+            payload["metrics"]["cross_layer_private_field_accesses"], 0
+        )
+        self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+        # P7 phase exit uses the same 12-key set/thresholds; P7.S1/P7.S2 retain
+        # the 9-key active set with P7 counts populated informationally.
+        for stage in ("P7", "P7.S1", "P7.S2"):
+            with self.subTest(stage=stage):
+                stage_payload = om.build_metrics_payload(
+                    stage, repo_root=cl.REPO_ROOT
+                )
+                if stage == "P7":
+                    self.assertEqual(
+                        stage_payload["active_metrics"], self._expected_metrics()
+                    )
+                    self.assertEqual(
+                        stage_payload["active_thresholds"],
+                        self._expected_thresholds(),
+                    )
+                else:
+                    self.assertEqual(
+                        stage_payload["active_metrics"], self._base_metrics()
+                    )
+                self.assertEqual(stage_payload["threshold_failures"], [])
+                self.assertEqual(stage_payload["violations"], [])
+                self.assertEqual(stage_payload["pending_legacy"], [])
+                for key in (
+                    "prepared_graph_cross_layer_ptrs",
+                    "session_executor_direct_kops",
+                    "graph_handle_owner_violations",
+                ):
+                    self.assertEqual(stage_payload["metrics"][key], 0, key)
 
 
 class TestKernelCoreModelPrefixGuards(unittest.TestCase):

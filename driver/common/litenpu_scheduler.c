@@ -19,6 +19,7 @@
 #include "litenpu_internal.h"
 #include "litenpu_scheduler_internal.h"
 #include "litenpu_hw_desc_contract_gen.h"
+#include "litenpu_reloc_binding.h"
 
 /* Internal Constants & Wrap-Safe Arithmetic Helpers -------------------------------------------- */
 
@@ -46,16 +47,6 @@ static inline void sched_desc_set_irq_fence(litenpu_hw_tile_desc_t *d, bool irq_
         d->addr_space_cfg, irq_fence ? 1u : 0u);
 }
 
-static inline void sched_desc_make_set_base(
-    litenpu_hw_tile_desc_t *d,
-    uint8_t                 space_id,
-    uint64_t                base_addr64,
-    bool                    irq_fence)
-{
-    lp_hwd_desc_make_set_base((uint32_t *)(void *)d, space_id, base_addr64,
-                              irq_fence ? 1u : 0u);
-}
-
 static inline void sched_desc_make_nop_fence(litenpu_hw_tile_desc_t *d, bool irq_fence)
 {
     lp_hwd_desc_make_nop_fence((uint32_t *)(void *)d, irq_fence ? 1u : 0u);
@@ -79,20 +70,8 @@ static bool sched_addr_fits_core(
     litenpu_dev_addr_t          addr,
     uint64_t                    byte_len)
 {
-    uint8_t bits = core->caps.phys_addr_bits;
-    uint64_t limit;
-
-    if (byte_len > 0ULL && addr > (~(uint64_t)0ULL - (byte_len - 1ULL))) {
-        return false;
-    }
-    if (bits == 0u || bits >= 64u) {
-        return true;
-    }
-    limit = (1ULL << bits);
-    if (addr >= limit) {
-        return false;
-    }
-    return (byte_len <= (limit - addr));
+    return lp_reloc_binding_addr_fits(addr, byte_len,
+                                      core->caps.phys_addr_bits) ? true : false;
 }
 
 /* Hardware `CommandRing v2` Per-Core Programming Helper ---------------------------------------- */
@@ -371,8 +350,7 @@ static int sched_prepare_payload_desc(
                 uint64_t base_root;
                 uint64_t relocated_base;
 
-                if (sp >= LITENPU_NUM_BINDABLE_SPACES ||
-                    sp == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+                if (!lp_reloc_binding_space_set_base_valid((uint32_t)sp)) {
                     return LITENPU_ERR_INVALID_ARG;
                 }
                 bit = sched_space_bit(sp);
@@ -386,19 +364,23 @@ static int sched_prepare_payload_desc(
                     return LITENPU_ERR_INVALID_ARG;
                 }
 
-                if (base_root > (~(uint64_t)0ULL - rel->base_delta)) {
+                if (lp_reloc_binding_resolve_value(
+                        (uint8_t)LP_RELOC_WIDTH_64,
+                        (uint8_t)LP_RELOC_KIND_BASE_PLUS_OFFSET,
+                        base_root, rel->base_delta, 0, &relocated_base) !=
+                    LP_RELOC_BINDING_OK) {
                     return LITENPU_ERR_BOUNDS;
                 }
-                relocated_base = base_root + rel->base_delta;
-                if (!sched_addr_fits_core(core, relocated_base, 0ULL)) {
+                if (!lp_reloc_binding_addr_fits(
+                        relocated_base, 0ULL, core->caps.phys_addr_bits)) {
                     return LITENPU_ERR_BOUNDS;
                 }
 
-                sched_desc_make_set_base(
-                    out_desc,
+                lp_reloc_binding_emit_set_base(
+                    (uint32_t *)(void *)out_desc,
                     sp,
                     relocated_base,
-                    rel->irq_fence != 0u
+                    rel->irq_fence != 0u ? 1u : 0u
                 );
             }
         }
@@ -438,7 +420,8 @@ static int sched_emit_job_to_ring_locked(
         (core->cached_base_valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) != 0u &&
         (!keep_bases || core->cached_base_addrs[0] != 0ULL)) {
         litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
-        sched_desc_make_set_base(dst, (uint8_t)LP_HWD_SPACE_RAW, 0ULL, false);
+        lp_reloc_binding_emit_set_base((uint32_t *)(void *)dst,
+                                       (uint8_t)LP_HWD_SPACE_RAW, 0ULL, 0u);
         core->cached_base_addrs[0]  = 0ULL;
         core->cached_base_valid_mask = (uint8_t)(core->cached_base_valid_mask |
                                                  sched_space_bit(LP_HWD_SPACE_RAW));
@@ -453,7 +436,9 @@ static int sched_emit_job_to_ring_locked(
                     (core->cached_base_valid_mask & bit) == 0u ||
                     core->cached_base_addrs[s] != bindings->base_addrs[s]) {
                     litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
-                    sched_desc_make_set_base(dst, (uint8_t)s, bindings->base_addrs[s], false);
+                    lp_reloc_binding_emit_set_base(
+                        (uint32_t *)(void *)dst, (uint8_t)s,
+                        bindings->base_addrs[s], 0u);
                     core->cached_base_addrs[s]   = bindings->base_addrs[s];
                     core->cached_base_valid_mask  = (uint8_t)(core->cached_base_valid_mask | bit);
                     cur_wptr += 1u;
@@ -586,7 +571,8 @@ static int sched_stream_feed_locked(litenpu_device_t *dev, uint32_t core_id)
 
     if (emitted < free_slots && core->stream_base_restore_raw0) {
         litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
-        sched_desc_make_set_base(dst, (uint8_t)LP_HWD_SPACE_RAW, 0ULL, false);
+        lp_reloc_binding_emit_set_base((uint32_t *)(void *)dst,
+                                       (uint8_t)LP_HWD_SPACE_RAW, 0ULL, 0u);
         core->cached_base_addrs[0]     = 0ULL;
         core->cached_base_valid_mask   = (uint8_t)(core->cached_base_valid_mask |
                                                      sched_space_bit(LP_HWD_SPACE_RAW));
@@ -601,7 +587,8 @@ static int sched_stream_feed_locked(litenpu_device_t *dev, uint32_t core_id)
         if ((core->stream_base_pending_mask & bit) != 0u) {
             litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
             litenpu_dev_addr_t baddr = core->stream_bindings.base_addrs[s];
-            sched_desc_make_set_base(dst, (uint8_t)s, baddr, false);
+            lp_reloc_binding_emit_set_base((uint32_t *)(void *)dst,
+                                           (uint8_t)s, baddr, 0u);
             core->cached_base_addrs[s]     = baddr;
             core->cached_base_valid_mask   = (uint8_t)(core->cached_base_valid_mask | bit);
             core->stream_base_pending_mask = (uint8_t)(core->stream_base_pending_mask & (uint8_t)(~bit));
@@ -2231,6 +2218,72 @@ static int sched_submit_common(
 
 /* Public Job Submission & Kernel Backend Dispatch APIs ----------------------------------------- */
 
+bool litenpu_sched_is_kernel_backend(const litenpu_device_t *dev)
+{
+    if (dev == NULL || dev->ops == NULL) {
+        return false;
+    }
+    return litenpu_get_kernel_backend_ops(dev->ops) != NULL;
+}
+
+bool litenpu_sched_kernel_batch_supported(const litenpu_device_t *dev)
+{
+    const litenpu_kernel_backend_ops_t *kops;
+
+    if (dev == NULL || dev->ops == NULL) {
+        return false;
+    }
+    kops = litenpu_get_kernel_backend_ops(dev->ops);
+    return (kops != NULL &&
+            kops->submit_batch_ext != NULL &&
+            kops->wait_fence_ext != NULL);
+}
+
+int litenpu_sched_submit_batch_ext(
+    litenpu_device_t  *dev,
+    const uint32_t    *graph_handles,
+    const void *const *bindings_arr,
+    uint32_t           num_items,
+    uint32_t           flags,
+    litenpu_fence_t   *group_fence_out)
+{
+    const litenpu_kernel_backend_ops_t *kops;
+
+    if (dev == NULL || graph_handles == NULL || bindings_arr == NULL ||
+        group_fence_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (num_items == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    kops = litenpu_get_kernel_backend_ops(dev->ops);
+    if (kops == NULL || kops->submit_batch_ext == NULL) {
+        return LITENPU_ERR_BACKEND;
+    }
+    return kops->submit_batch_ext(dev->bctx, graph_handles, bindings_arr,
+                                  num_items, flags, group_fence_out);
+}
+
+int litenpu_sched_wait_fence_ext(
+    litenpu_device_t      *dev,
+    const litenpu_fence_t *fence,
+    uint32_t               timeout_ms,
+    uint64_t              *hw_cycles_out,
+    uint64_t              *stall_cycles_out)
+{
+    const litenpu_kernel_backend_ops_t *kops;
+
+    if (dev == NULL || fence == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    kops = litenpu_get_kernel_backend_ops(dev->ops);
+    if (kops == NULL || kops->wait_fence_ext == NULL) {
+        return LITENPU_ERR_BACKEND;
+    }
+    return kops->wait_fence_ext(dev->bctx, fence, timeout_ms,
+                                hw_cycles_out, stall_cycles_out);
+}
+
 int litenpu_sched_kernel_graph_release_handle(
     litenpu_device_t *dev,
     uint32_t         *handle_ptr)
@@ -2439,8 +2492,8 @@ int litenpu_submit_graph(
     }
     for (r = 0u; r < graph->num_relocs; ++r) {
         if (graph->relocs[r].desc_index >= graph->num_descs ||
-            graph->relocs[r].space_id >= LITENPU_NUM_BINDABLE_SPACES ||
-            graph->relocs[r].space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            !lp_reloc_binding_space_set_base_valid(
+                (uint32_t)graph->relocs[r].space_id)) {
             return LITENPU_ERR_INVALID_ARG;
         }
     }

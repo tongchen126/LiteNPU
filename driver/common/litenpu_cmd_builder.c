@@ -44,6 +44,8 @@ int litenpu_cmd_graph_init(
     graph->relocs              = reloc_buf;
     graph->num_relocs          = 0u;
     graph->max_relocs          = max_relocs;
+    graph->uapi_relocs         = NULL;
+    graph->num_uapi_relocs     = 0u;
     graph->required_features   = 0u;
     graph->used_space_mask     = 0u;
     graph->finalized           = false;
@@ -87,6 +89,8 @@ int litenpu_cmd_graph_init_bo(
     graph->relocs              = reloc_buf;
     graph->num_relocs          = 0u;
     graph->max_relocs          = max_relocs;
+    graph->uapi_relocs         = NULL;
+    graph->num_uapi_relocs     = 0u;
     graph->required_features   = 0u;
     graph->used_space_mask     = 0u;
     graph->finalized           = false;
@@ -101,6 +105,8 @@ void litenpu_cmd_graph_reset(litenpu_cmd_graph_t *graph)
     }
     graph->num_descs           = 0u;
     graph->num_relocs          = 0u;
+    graph->uapi_relocs         = NULL;
+    graph->num_uapi_relocs     = 0u;
     graph->required_features   = 0u;
     graph->used_space_mask     = 0u;
     graph->finalized           = false;

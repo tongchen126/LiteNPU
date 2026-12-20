@@ -35,7 +35,31 @@ LITENPU_DRIVER_BACKEND_BAREMETAL_SRCS := \
 # Minimal freestanding common subset staged into the Linux kernel module build.
 LITENPU_DRIVER_KERNEL_SHARED_SRCS := \
 	$(LITENPU_DRIVER_DIR)/common/litenpu_bo.c \
+	$(LITENPU_DRIVER_DIR)/common/litenpu_reloc_binding.c \
 	$(LITENPU_DRIVER_DIR)/common/litenpu_scheduler.c \
 	$(LITENPU_DRIVER_DIR)/common/litenpu_scheduler_wait.c
 LITENPU_DRIVER_KERNEL_SHARED_HDRS := \
 	$(LITENPU_DRIVER_DIR)/common/litenpu_internal.h
+
+# Explicit internal declaration headers required to compile the kernel shared subset
+# (no wildcard staging; excludes userspace-only runner/session/context/exec/validator headers).
+LITENPU_DRIVER_KERNEL_SHARED_INTERNAL_HDRS := \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_backend.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_bo.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_capability_gen.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_cmd_builder.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_driver.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_hw_desc_contract_gen.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_hw_regs.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_package.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_plan.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_plan_contract_gen.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_plan_loader.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_pool.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_pool_impl.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_reloc.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_reloc_binding.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_runtime_config.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_scheduler.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_scheduler_internal.h \
+	$(LITENPU_DRIVER_DIR)/include/internal/litenpu_types.h

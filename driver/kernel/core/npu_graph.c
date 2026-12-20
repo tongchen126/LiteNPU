@@ -18,6 +18,45 @@
 
 #include "npu_drv.h"
 
+/* Relocation/Binding Contract Layout & Flag Parity ------------------------------------------- */
+
+LITENPU_STATIC_ASSERT(LITENPU_NUM_BINDABLE_SPACES == LP_RELOC_BINDING_SPACE_COUNT,
+		      npu_binding_space_count);
+LITENPU_STATIC_ASSERT(sizeof(lp_reloc_binding_reloc_t) == sizeof(struct npu_graph_reloc_v2),
+		      npu_reloc_v2_bytes);
+LITENPU_STATIC_ASSERT(offsetof(lp_reloc_binding_reloc_t, template_index) ==
+		      offsetof(struct npu_graph_reloc_v2, template_index),
+		      npu_reloc_v2_template);
+LITENPU_STATIC_ASSERT(offsetof(lp_reloc_binding_reloc_t, field_offset) ==
+		      offsetof(struct npu_graph_reloc_v2, field_offset),
+		      npu_reloc_v2_field);
+LITENPU_STATIC_ASSERT(offsetof(lp_reloc_binding_reloc_t, offset) ==
+		      offsetof(struct npu_graph_reloc_v2, offset),
+		      npu_reloc_v2_offset);
+LITENPU_STATIC_ASSERT(offsetof(lp_reloc_binding_reloc_t, width) ==
+		      offsetof(struct npu_graph_reloc_v2, width),
+		      npu_reloc_v2_width);
+LITENPU_STATIC_ASSERT(offsetof(lp_reloc_binding_reloc_t, kind) ==
+		      offsetof(struct npu_graph_reloc_v2, kind),
+		      npu_reloc_v2_kind);
+LITENPU_STATIC_ASSERT(offsetof(lp_reloc_binding_reloc_t, space_id) ==
+		      offsetof(struct npu_graph_reloc_v2, space_id),
+		      npu_reloc_v2_space);
+LITENPU_STATIC_ASSERT(offsetof(lp_reloc_binding_reloc_t, flags) ==
+		      offsetof(struct npu_graph_reloc_v2, flags),
+		      npu_reloc_v2_flags);
+LITENPU_STATIC_ASSERT(offsetof(lp_reloc_binding_reloc_t, reserved) ==
+		      offsetof(struct npu_graph_reloc_v2, reserved),
+		      npu_reloc_v2_reserved);
+LITENPU_STATIC_ASSERT(LP_RELOC_BINDING_FLAG_READ == NPU_BIND_READ,
+		      npu_bind_read_parity);
+LITENPU_STATIC_ASSERT(LP_RELOC_BINDING_FLAG_WRITE == NPU_BIND_WRITE,
+		      npu_bind_write_parity);
+LITENPU_STATIC_ASSERT(LP_RELOC_BINDING_FLAG_NO_SYNC == NPU_BIND_NO_SYNC,
+		      npu_bind_nosync_parity);
+LITENPU_STATIC_ASSERT(LP_RELOC_BINDING_FLAG_MASK == NPU_BIND_FLAG_MASK,
+		      npu_bind_mask_parity);
+
 /* Generic Generated-Contract Descriptor Evaluation & Accounting -------------------------------- */
 
 /*
@@ -51,6 +90,7 @@ static int npu_eval_desc_words(struct npu_dev *nd, struct npu_graph *g,
 
 	*feats_out |= res.required_features;
 	g->used_space_mask |= res.used_space_mask;
+	lp_reloc_binding_note_descriptor_access(g->space_access_flags, &res);
 	for (sp = 1u; sp <= (u32)LP_HWD_ACCOUNT_BINDABLE_SPACE_MAX; ++sp) {
 		if (res.min_space_bytes[sp] > g->min_space_bytes[sp])
 			g->min_space_bytes[sp] = res.min_space_bytes[sp];
@@ -72,32 +112,6 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 
 /* Versioned Graph Create v2 Relocation / Template Validation ----------------------------------- */
 
-static int npu_reloc_field_space(uint32_t w15, uint32_t field_offset, uint32_t *space_out)
-{
-	switch (field_offset) {
-	case LP_HWD_FIELD_IN_BASE_OFFSET:
-		*space_out = lp_hwd_get_addr_space_cfg_in_space(w15);
-		return 0;
-	case LP_HWD_FIELD_WEIGHT_BASE_OFFSET:
-		*space_out = lp_hwd_get_addr_space_cfg_weight_space(w15);
-		return 0;
-	case LP_HWD_FIELD_EPI_BASE_OFFSET:
-		*space_out = lp_hwd_get_addr_space_cfg_epi_space(w15);
-		return 0;
-	case LP_HWD_FIELD_OUT_BASE_OFFSET:
-		*space_out = lp_hwd_get_addr_space_cfg_out_space(w15);
-		return 0;
-	case LP_HWD_FIELD_IN2_BASE_OFFSET:
-		*space_out = lp_hwd_get_addr_space_cfg_in2_space(w15);
-		return 0;
-	case LP_HWD_FIELD_IN2_STRIDE_OFFSET:
-		*space_out = lp_hwd_get_addr_space_cfg_lut_space(w15);
-		return 0;
-	default:
-		return -EINVAL;
-	}
-}
-
 static int npu_graph_apply_relocs_v2(struct npu_graph *g,
 				     const struct npu_graph_reloc_v2 *urelocs,
 				     u32 num_relocs, u8 *set_base_seen)
@@ -105,98 +119,80 @@ static int npu_graph_apply_relocs_v2(struct npu_graph *g,
 	u32 i;
 
 	for (i = 0u; i < num_relocs; ++i) {
-		const struct npu_graph_reloc_v2 *r = &urelocs[i];
+		lp_reloc_binding_reloc_t r;
+		lp_reloc_binding_target_t target;
 		uint32_t words[LP_HWD_FIELD_COUNT];
-		uint32_t opcode;
-		uint32_t w15;
-		uint32_t sp;
 		uint32_t nbytes;
 		u32 j;
+		int hrc;
 
-		if (r->flags != 0u || r->reserved != 0u)
+		memcpy(&r, &urelocs[i], sizeof(r));
+		hrc = lp_reloc_binding_validate_fields(r.width, r.kind,
+						      r.flags, r.reserved);
+		if (hrc != LP_RELOC_BINDING_OK)
 			return -EINVAL;
-		if (r->width != NPU_GRAPH_RELOC_WIDTH_32 &&
-		    r->width != NPU_GRAPH_RELOC_WIDTH_64)
+		if (!lp_reloc_binding_space_bindable((u32)r.space_id))
 			return -EINVAL;
-		if (r->kind != NPU_GRAPH_RELOC_KIND_ABS_BASE &&
-		    r->kind != NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET)
+		if (r.template_index >= g->num_descs)
 			return -EINVAL;
-		if (r->space_id < 1u ||
-		    r->space_id > (u8)LP_HWD_ACCOUNT_BINDABLE_SPACE_MAX)
+		if (lp_reloc_binding_width_bytes(r.width, &nbytes) !=
+		    LP_RELOC_BINDING_OK)
 			return -EINVAL;
-		if (r->template_index >= g->num_descs)
+		if (!lp_reloc_binding_target_fits(r.field_offset, r.width))
 			return -EINVAL;
-		nbytes = (uint32_t)r->width / 8u;
-		if ((uint64_t)r->field_offset + (uint64_t)nbytes > (uint64_t)LP_HWD_BYTES)
-			return -EINVAL;
-		if ((uint32_t)r->width == NPU_GRAPH_RELOC_WIDTH_32 &&
-		    (r->field_offset % 4u) != 0u)
+		if (!lp_reloc_binding_field_offset_aligned(r.width,
+							   r.field_offset))
 			return -EINVAL;
 
 		/* Reject duplicate/overlapping byte targets within the same template. */
 		for (j = 0u; j < i; ++j) {
-			const struct npu_graph_reloc_v2 *p = &urelocs[j];
-			if (p->template_index == r->template_index) {
-				uint64_t ps = (uint64_t)p->field_offset;
-				uint64_t pe = ps + (uint64_t)((uint32_t)p->width / 8u);
-				uint64_t rs = (uint64_t)r->field_offset;
-				uint64_t re = (uint64_t)r->field_offset + (uint64_t)nbytes;
+			uint32_t pbytes;
 
-				if (rs < pe && ps < re)
-					return -EINVAL;
-			}
+			if (urelocs[j].template_index != r.template_index)
+				continue;
+			if (lp_reloc_binding_width_bytes(urelocs[j].width,
+							 &pbytes) !=
+			    LP_RELOC_BINDING_OK)
+				return -EINVAL;
+			if (lp_reloc_binding_ranges_overlap(
+				    (uint64_t)urelocs[j].field_offset, pbytes,
+				    (uint64_t)r.field_offset, nbytes))
+				return -EINVAL;
 		}
 
-		memcpy(words, &g->descs[r->template_index], sizeof(words));
-		w15 = lp_hwd_get_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD);
-		opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
+		memcpy(words, &g->descs[r.template_index], sizeof(words));
+		hrc = lp_reloc_binding_resolve_target(
+			words, &r,
+			LP_RELOC_BINDING_CHECK_SPACE_BINDABLE |
+			LP_RELOC_BINDING_CHECK_SET_BASE_ZERO_PAYLOAD,
+			&target);
+		if (hrc != LP_RELOC_BINDING_OK)
+			return -EINVAL;
 
-		if ((uint32_t)r->width == NPU_GRAPH_RELOC_WIDTH_32) {
-			if (r->offset > 0xFFFFFFFFULL)
+		if (r.width == NPU_GRAPH_RELOC_WIDTH_32) {
+			hrc = lp_reloc_binding_patch_words(words, &target);
+			if (hrc != LP_RELOC_BINDING_OK)
 				return -EINVAL;
-			if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_TILE)
-				return -EINVAL;
-			if (npu_reloc_field_space(w15, r->field_offset, &sp) != 0)
-				return -EINVAL;
-			if (sp != (uint32_t)r->space_id)
-				return -EINVAL;
-			if (r->field_offset % LP_HWD_WORD_BYTES != 0u)
-				return -EINVAL;
-			lp_hwd_set_field_word(words,
-					      r->field_offset / LP_HWD_WORD_BYTES,
-					      (r->kind == NPU_GRAPH_RELOC_KIND_ABS_BASE) ?
-					      0u : (uint32_t)r->offset);
-			memcpy(&g->descs[r->template_index], words, sizeof(words));
+			memcpy(&g->descs[r.template_index], words, sizeof(words));
 		} else {
 			litenpu_graph_reloc_t *kr;
 
-			if (r->field_offset != LP_HWD_FIELD_IN_BASE_OFFSET)
-				return -EINVAL;
-			if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE)
-				return -EINVAL;
-			sp = lp_hwd_get_addr_space_cfg_op_space_id(w15);
-			if (sp != (uint32_t)r->space_id)
-				return -EINVAL;
-			if (lp_hwd_get_field_word(words, LP_HWD_FIELD_IN_BASE_WORD) != 0u ||
-			    lp_hwd_get_field_word(words, LP_HWD_FIELD_WEIGHT_BASE_WORD) != 0u)
-				return -EINVAL;
 			if (g->relocs == NULL)
 				return -ENOMEM;
 			kr = &g->relocs[g->num_relocs];
-			kr->desc_index = r->template_index;
-			kr->space_id   = r->space_id;
-			kr->irq_fence  = (uint8_t)lp_hwd_get_addr_space_cfg_irq_fence(w15);
+			kr->desc_index = r.template_index;
+			kr->space_id   = r.space_id;
+			kr->irq_fence  = target.irq_fence;
 			kr->reserved   = 0u;
-			kr->base_delta = (r->kind == NPU_GRAPH_RELOC_KIND_ABS_BASE) ?
-					 0ULL : r->offset;
+			kr->base_delta = target.value;
 			g->num_relocs++;
 			if (kr->base_delta > g->max_reloc_delta[kr->space_id])
 				g->max_reloc_delta[kr->space_id] = kr->base_delta;
 			if (set_base_seen != NULL)
-				set_base_seen[r->template_index] = 1u;
+				set_base_seen[r.template_index] = 1u;
 		}
 
-		g->used_space_mask |= (1u << r->space_id);
+		g->used_space_mask |= (1u << r.space_id);
 	}
 
 	return 0;
@@ -398,6 +394,7 @@ long npu_ioctl_graph_create(struct npu_file *nf, unsigned long arg)
 		rc = -EINVAL;
 		goto err;
 	}
+	g->space_access_valid = 1u;
 
 	g->cmd_graph.descs             = g->descs;
 	g->cmd_graph.desc_bo           = NULL;
@@ -524,6 +521,7 @@ long npu_ioctl_graph_create_v2(struct npu_file *nf, unsigned long arg)
 		rc = -EINVAL;
 		goto err;
 	}
+	g->space_access_valid = 1u;
 
 	g->cmd_graph.descs             = g->descs;
 	g->cmd_graph.desc_bo           = NULL;

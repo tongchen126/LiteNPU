@@ -19,6 +19,7 @@
 
 #include "litenpu_types.h"
 
+#include "litenpu_plan_loader.h"
 #include "litenpu_cmd_builder.h"
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
@@ -150,10 +151,53 @@ typedef litenpu_op_t litenpu_op_type_t;
 #define LITENPU_RUNNER_MAX_ARENA_SLOTS      8u
 #define LITENPU_RUNNER_BATCH_MAX_ITEMS      4u
 #define LITENPU_RUNNER_FLAG_DMA_COHERENT_IO (1u << 0)
-#define LITENPU_BATCH_FLAG_DMA_COHERENT_IO  LITENPU_RUNNER_FLAG_DMA_COHERENT_IO
-/* Reserved/removed SPREAD bit (UAPI v3): explicitly rejected with UNSUPPORTED_OP. */
-#define LITENPU_BATCH_FLAG_SPREAD           (1u << 1)
-#define LITENPU_BATCH_FLAG_GROUP_WAIT       (1u << 2)
+
+/* Kernel-Backend Graph Handle Cache Key / Entry (runner-owned per-segment cache) ---------------- */
+
+/*
+ * Immutable cache key over the finalized relocated descriptor bytes plus segment
+ * identity/features. Binding base addresses are resolved by the kernel per submit
+ * (not embedded for current TILE/width32-reloc templates); if a future binding path
+ * patches binding-dependent bytes into templates, those bytes are covered by
+ * `desc_crc32` and invalidate on change. If kernel reloc metadata is later attached
+ * outside the descriptor bytes, extend this key with that immutable metadata.
+ */
+typedef struct {
+    uint32_t template_offset;   /* Segment byte offset in the relocated TEMPLATES section */
+    uint32_t template_size;     /* Segment byte length (`num_descs * 64`) */
+    uint32_t num_descs;         /* Number of 64B HWTileDesc templates in segment */
+    uint32_t required_features; /* LITENPU_FEAT_* mask required from the selected core */
+    uint32_t used_space_mask;   /* Binding spaces referenced by the finalized graph */
+    uint32_t desc_crc32;        /* CRC32 over the exact relocated segment descriptor bytes */
+} litenpu_kernel_graph_key_t;
+
+typedef struct {
+    litenpu_kernel_graph_key_t key;
+    uint32_t                   handle;     /* Cached kernel graph handle (0 = empty/stale) */
+    uint32_t                   key_valid;  /* 1 when `key` is populated */
+    /*
+     * Template-generation stamp captured when `key.desc_crc32` was computed.
+     * A matching `template_sig` (with `template_sig_valid == 1` and
+     * `cacheable != 0`) proves the relocated template bytes are unchanged so
+     * warm-path callers can reuse `key` without recomputing the descriptor CRC.
+     */
+    uint64_t                   template_sig;
+    uint32_t                   template_sig_valid;
+    uint32_t                   reserved;
+} litenpu_kernel_graph_entry_t;
+
+/*
+ * Template-content generation tag supplied by the runner for key caching.
+ * `cacheable != 0` promises `signature` identifies the exact relocated template
+ * byte generation (`relocated_templates` unchanged => identical signature).
+ * `cacheable == 0` forces descriptor CRC recomputation (for example a
+ * caller-owned static descriptor buffer that may be mutated externally).
+ */
+typedef struct {
+    uint64_t signature;
+    uint32_t cacheable;
+    uint32_t reserved;
+} litenpu_template_key_cache_t;
 
 typedef struct {
     uint32_t        slot_idx;
@@ -166,6 +210,12 @@ typedef struct {
     void           *direct_out_data;
     uint32_t        direct_out_bytes;
     uint32_t        out_copy_mask;
+    /*
+     * Runner-owned prepared-request boundary: populated by runner prepare paths
+     * for kernel graph binding / batch submission. Core, entry, session and
+     * executor code never dereference these fields; test/diagnostic probes may
+     * inspect them only at the runner request boundary.
+     */
     litenpu_cmd_graph_t    *prepared_graph;
     litenpu_binding_table_t prepared_bindings;
 } litenpu_runner_async_t;
@@ -330,6 +380,40 @@ void     litenpu_runner_kernel_graph_commit_prepared(
     litenpu_runner_t          *runner,
     const litenpu_cmd_graph_t *graph);
 void     litenpu_runner_kernel_graph_invalidate_active(litenpu_runner_t *runner);
+
+/*
+ * Runner-owned synchronous segment graph cache helpers (used by the stateless
+ * executor with `litenpu_exec_run_sync_cached*`). `runner == NULL` selects the
+ * uncached one-shot path: the graph keeps a zero handle on prepare/commit and
+ * any handle acquired by `litenpu_submit_graph` is released after submit/wait.
+ * With a runner, cache entry `[segment_ordinal]` owns the handle lifecycle
+ * keyed by segment bytes/features and binding-space mask.
+ */
+int      litenpu_runner_kernel_graph_cache_prepare(
+    litenpu_device_t                    *dev,
+    litenpu_runner_t                    *runner,
+    uint32_t                             segment_ordinal,
+    const uint8_t                       *relocated_templates,
+    uint32_t                             templates_len,
+    uint32_t                             seg_off,
+    uint32_t                             seg_len,
+    const litenpu_binding_table_t       *bindings,
+    const litenpu_template_key_cache_t  *template_cache,
+    const lp_loaded_package_t           *loaded,
+    bool                                *cache_entry_present_out,
+    bool                                *handle_reused_out,
+    litenpu_cmd_graph_t                 *graph);
+void     litenpu_runner_kernel_graph_cache_commit(
+    litenpu_device_t        *dev,
+    litenpu_runner_t        *runner,
+    uint32_t                 segment_ordinal,
+    litenpu_cmd_graph_t     *graph,
+    int                      submit_rc);
+void     litenpu_runner_kernel_graph_cache_release_uncached(
+    litenpu_device_t        *dev,
+    litenpu_runner_t        *runner,
+    uint32_t                 segment_ordinal,
+    litenpu_cmd_graph_t     *graph);
 
 /*
  * Kernel-batch group submission helpers (pure-HW single-segment kernel runners).

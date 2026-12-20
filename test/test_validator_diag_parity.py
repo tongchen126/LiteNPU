@@ -63,6 +63,7 @@ _BUILD_DIR = Path(get_build_dir(
 _INCLUDE_DIR = _REPO_ROOT / "driver" / "include" / "internal"
 _LOADER_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"
 _VALIDATOR_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
+_BINDING_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"
 
 _PROBE_SRC = r'''
 #include <stdint.h>
@@ -193,7 +194,7 @@ def _compile_probe() -> Path:
     probe_src = _BUILD_DIR / "validator_diag_single_probe.c"
     probe_src.write_text(_PROBE_SRC, encoding="utf-8")
     objs: list[Path] = []
-    for src in (_LOADER_SRC, _VALIDATOR_SRC, probe_src):
+    for src in (_LOADER_SRC, _VALIDATOR_SRC, _BINDING_SRC, probe_src):
         obj = _BUILD_DIR / (src.stem + ".o")
         cmd = [
             *cc, "-std=c99", "-Wall", "-Wextra", "-Werror",

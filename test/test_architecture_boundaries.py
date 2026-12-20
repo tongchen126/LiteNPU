@@ -69,6 +69,8 @@ class TestArchitectureBoundaries(unittest.TestCase):
                     cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
                     cl.RULE_SESSION_SHELL_OWNERSHIP,
                     cl.RULE_SINGLE_ERROR_DIAG_OWNER,
+                    cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
+                    cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE,
                 )
             ],
             "clean repository must not contain removed legacy/v5 reference or ownership/boundary findings",
@@ -804,6 +806,14 @@ class TestArchitectureBoundaries(unittest.TestCase):
             exceptions,
             "architecture baseline unexpectedly empty; verify check_layers is scanning files",
         )
+        # P7.S2 removed the legacy kernel_core_userspace_include npu_queue.c
+        # litenpu_internal.h exception (no baseline replacement).
+        self.assertNotIn("kernel_core_userspace_include", baseline.get("rule_notes", {}))
+        self.assertFalse([
+            entry for entry in exceptions
+            if isinstance(entry, dict)
+            and entry.get("rule") == cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE
+        ])
         self.assertEqual(
             len(result.findings),
             len(result.baselined) + len(result.non_baselined),
@@ -907,6 +917,9 @@ class TestArchitectureBoundaries(unittest.TestCase):
             cl.RULE_SESSION_SHELL_OWNERSHIP,
             cl.RULE_SINGLE_ERROR_DIAG_OWNER,
             cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
+            cl.RULE_PREPARED_GRAPH_CROSS_LAYER_PTR,
+            cl.RULE_SESSION_EXECUTOR_DIRECT_KOPS,
+            cl.RULE_GRAPH_HANDLE_OWNER_VIOLATION,
         }
         self.assertEqual(set(cl.RULE_NAMES), expected_rules)
         for rules in (

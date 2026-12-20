@@ -15,7 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "litenpu_session.h"
+#include "litenpu.h"
 
 int litenpu_model_load_file(
     litenpu_device_t          *dev,
