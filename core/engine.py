@@ -65,6 +65,16 @@ from litenpu.core.cmd_ring import CommandRing
 
 # Tile Engine --------------------------------------------------------------------------------------
 
+def _retain_spatial2d_net_names(unit):
+    """Return `unit` unchanged through an extra call frame.
+
+    `Spatial2DUnit` is no longer wrapped by `ResetInserter`; this identity call preserves the
+    historical `spatial2dunit` Migen tracer net-name segment so target timing/Tcl patterns and
+    Phase 1/3 evidence object names remain stable.
+    """
+    return unit
+
+
 class TileEngine(LiteXModule):
     """Output-Stationary `[TM, TN]` GEMM/Conv, Spatial2D & Modular Sub-Engine Tile Engine.
 
@@ -260,7 +270,11 @@ class TileEngine(LiteXModule):
                 )
             )
         if has_spatial2d:
-            self.spatial2d = ResetInserter()(Spatial2DUnit(cfg))
+            # `Spatial2DUnit` implements an explicit synchronous `reset` port (state/valid-only
+            # reset; datapath/counter regs are reset_less) instead of a blanket `ResetInserter`
+            # wrapper, avoiding high-fanout reset muxes. The identity call retains the stable
+            # `spatial2dunit` net-name prefix used by target timing/XDC evidence queries.
+            self.spatial2d = _retain_spatial2d_net_names(Spatial2DUnit(cfg))
         if has_transformer:
             self.transpose   = ResetInserter()(TileTransposeUnit(cfg))
             self.norm_reduce = ResetInserter()(

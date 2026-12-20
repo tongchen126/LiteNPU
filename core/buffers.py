@@ -602,7 +602,13 @@ class LutTableBuffer(LiteXModule):
 # 3. Ping-Pong Activation Sub-Tile Buffer ----------------------------------------------------------
 
 class ActivationPingPongBuffer(LiteXModule):
-    """Double-buffered `[TM, TK]` synchronous Block RAM activation tile (`act_tile_mem_p{0,1}`)."""
+    """Double-buffered `[TM, TK]` synchronous Block RAM activation tile (`act_tile_mem_merged`).
+
+    Ping/Pong banks are merged into the upper address bit of a single `Memory(dw, 2*next_pow2(depth))`
+    (`READ_FIRST` write port + synchronous `async_read=False` read port), eliminating the 2:1
+    `cp_buf_d1` read mux and duplicate bank storage while preserving the bank/address/pipeline
+    behavior.
+    """
     def __init__(
         self,
         cfg:             HardwareConfig,
@@ -665,32 +671,32 @@ class ActivationPingPongBuffer(LiteXModule):
         self.act_hi_c    = Signal(simd_bits)
         self.act_slice_r = Signal(simd_bits, reset_less=True)
         self.act_hi_r    = Signal(simd_bits, reset_less=True)
-        self.rd_dat0     = Signal(dw)
-        self.rd_dat1     = Signal(dw)
 
         # # #
 
-        act_wr_ports = []
-        act_rd_ports = []
-        for buf in range(2):
-            a_mem = apply_small_sync_ram_style(
-                Memory(dw, act_mem_depth, name=f"act_tile_mem_p{buf}"),
-                cfg.small_ram_style,
-            )
-            a_wr  = a_mem.get_port(write_capable=True, mode=READ_FIRST)
-            a_rd  = a_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
-            self.specials += a_mem, a_wr, a_rd
-            act_wr_ports.append(a_wr)
-            act_rd_ports.append(a_rd)
+        # Single merged Ping/Pong synchronous memory: bank select is the address MSB, so the
+        # synchronous read address `Cat(act_rd_adr, cp_buf)` returns the requested bank's word
+        # in `Cycle T+1` (equivalent to the former delayed `cp_buf_d1` bank-output mux).
+        # Non-power-of-two bank depths are padded to `next_pow2(act_mem_depth)` per bank; the
+        # padded locations are never addressed by valid reads/writes.
+        act_bank_depth = 1 << mem_addr_bits
+        act_mem_total_depth = 2 * act_bank_depth
+        act_mem = apply_small_sync_ram_style(
+            Memory(dw, act_mem_total_depth, name="act_tile_mem_merged"),
+            cfg.small_ram_style,
+        )
+        act_wr = act_mem.get_port(write_capable=True, mode=READ_FIRST)
+        act_rd = act_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+        self.specials += act_mem, act_wr, act_rd
 
         total_act_chunks = tm * k_steps
         act_chunk_idx    = Signal(max(1, bits_for(total_act_chunks - 1)))
         gemm_act_rd_adr  = Signal(act_addr_bits)
         act_rd_adr       = Signal(mem_addr_bits)
+        act_rd_mem_adr   = Signal(mem_addr_bits + 1, name="act_rd_mem_adr")
         act_rd_re        = Signal()
         act_sub_sel      = Signal(max(1, bits_for(max(1, act_chunks_pword - 1))))
         act_sub_sel_d1   = Signal(max(1, bits_for(max(1, act_chunks_pword - 1))), reset_less=True)
-        cp_buf_d1        = Signal(reset_less=True)
         act_rd_word      = Signal(dw)
 
         act_idx_cases = {
@@ -713,17 +719,13 @@ class ActivationPingPongBuffer(LiteXModule):
             Case(act_chunk_idx, act_idx_cases),
             act_rd_adr.eq(Mux(self.pw_active, self.pw_rd_adr, gemm_act_rd_adr) if has_pointwise else gemm_act_rd_adr),
             act_rd_re.eq(Mux(self.pw_active, self.pw_rd_en, Constant(1, 1)) if has_pointwise else Constant(1, 1)),
-            act_rd_ports[0].adr.eq(act_rd_adr),
-            act_rd_ports[0].re.eq(act_rd_re),
-            act_rd_ports[1].adr.eq(act_rd_adr),
-            act_rd_ports[1].re.eq(act_rd_re),
-            self.rd_dat0.eq(act_rd_ports[0].dat_r),
-            self.rd_dat1.eq(act_rd_ports[1].dat_r),
-            act_rd_word.eq(Mux(cp_buf_d1, self.rd_dat1, self.rd_dat0)),
+            act_rd_mem_adr.eq(Cat(act_rd_adr, self.cp_buf)),
+            act_rd.adr.eq(act_rd_mem_adr),
+            act_rd.re.eq(act_rd_re),
+            act_rd_word.eq(act_rd.dat_r),
             Case(act_sub_sel_d1, act_slice_cases),
         ]
         self.sync += [
-            cp_buf_d1.eq(self.cp_buf),
             act_sub_sel_d1.eq(act_sub_sel),
             self.act_slice_r.eq(self.act_slice_c),
             self.act_hi_r.eq(self.act_hi_c),
@@ -753,6 +755,7 @@ class ActivationPingPongBuffer(LiteXModule):
         eff_act_dat   = Signal(dw)
         eff_act_we    = Signal()
         eff_ld_buf    = Signal()
+        act_wr_mem_adr = Signal(mem_addr_bits + 1, name="act_wr_mem_adr")
 
         self.comb += [
             eff_wr_u8.eq(Mux(self.pw_active & self.pw_wr_buf, self.w_is_u8, self.in_is_u8) if has_pointwise else self.in_is_u8),
@@ -840,12 +843,10 @@ class ActivationPingPongBuffer(LiteXModule):
             ]
 
         self.comb += [
-            act_wr_ports[0].adr.eq(eff_act_adr),
-            act_wr_ports[0].dat_w.eq(eff_act_dat),
-            act_wr_ports[0].we.eq(eff_act_we & (eff_ld_buf == 0)),
-            act_wr_ports[1].adr.eq(eff_act_adr),
-            act_wr_ports[1].dat_w.eq(eff_act_dat),
-            act_wr_ports[1].we.eq(eff_act_we & (eff_ld_buf == 1)),
+            act_wr_mem_adr.eq(Cat(eff_act_adr, eff_ld_buf)),
+            act_wr.adr.eq(act_wr_mem_adr),
+            act_wr.dat_w.eq(eff_act_dat),
+            act_wr.we.eq(eff_act_we),
         ]
 
 

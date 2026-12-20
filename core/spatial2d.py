@@ -28,6 +28,100 @@ from litenpu.core.subengine import (
 )
 
 
+# WP3.3 SP-3H Helpers ------------------------------------------------------------------------------
+
+class _ExplicitResetFSM(FSM):
+    """FSM with a module-level synchronous reset appended after normal sync updates.
+
+    Replaces the blanket `ResetInserter` wrapper: only the FSM state and explicitly listed
+    state/valid/control registers receive the module-level synchronous reset; datapath and
+    counter registers marked `reset_less=True` are excluded from both module-level and
+    clock-domain reset muxes. Reset assignments are appended last in the FSM sync block so
+    that they take priority over `NextValue`/`NextState` updates in the same cycle (identical
+    priority to `ResetInserter`).
+    """
+    def __init__(self, reset_state=None):
+        super().__init__(reset_state=reset_state)
+        self._explicit_reset = None
+        self._explicit_reset_targets = ()
+
+    def set_explicit_reset(self, reset_signal, reset_targets):
+        self._explicit_reset = reset_signal
+        self._explicit_reset_targets = tuple(reset_targets)
+
+    def _finalize_sync(self, ls):
+        super()._finalize_sync(ls)
+        if self._explicit_reset is None:
+            return
+        reset_stmts = [self.state.eq(self.encoding[self.reset_state])]
+        reset_stmts += [target.eq(0) for target in self._explicit_reset_targets]
+        self.sync += If(self._explicit_reset, *reset_stmts)
+
+
+def _build_lb_priority_tree(*, lb_slot_valid, lb_slot_ih, lb_slot_cblk, ih_u16, cblk_tag_w,
+                            lb_rr_ptr, lb_hit_c, lb_hit_slot, lb_alloc_sl, lb_sbits,
+                            prefix="lb_tree"):
+    """Balanced 8-way lowest-index priority lookup preserving the legacy serial semantics.
+
+    - hit:  balanced OR of `lb_slot_valid & tag match`; lowest matching slot index wins
+            (0 when no match).
+    - free: balanced priority over `~lb_slot_valid`; lowest free slot index wins; when all
+            8 slots are valid, `lb_rr_ptr` is returned (round-robin eviction, never forced 0).
+    """
+    lb_slots = len(lb_slot_valid)
+    assert lb_slots == 8, "balanced priority tree is specialized for 8 line-buffer slots"
+
+    s_match = [Signal(name=f"{prefix}_match_s{s}") for s in range(lb_slots)]
+    hit_p_any = [Signal(name=f"{prefix}_hit_pa{p}") for p in range(4)]
+    hit_p_idx = [Signal(lb_sbits, name=f"{prefix}_hit_pi{p}") for p in range(4)]
+    free_p_any = [Signal(name=f"{prefix}_free_pa{p}") for p in range(4)]
+    free_p_idx = [Signal(lb_sbits, name=f"{prefix}_free_pi{p}") for p in range(4)]
+    hit_q_any = [Signal(name=f"{prefix}_hit_qa{q}") for q in range(2)]
+    hit_q_idx = [Signal(lb_sbits, name=f"{prefix}_hit_qi{q}") for q in range(2)]
+    free_q_any = [Signal(name=f"{prefix}_free_qa{q}") for q in range(2)]
+    free_q_idx = [Signal(lb_sbits, name=f"{prefix}_free_qi{q}") for q in range(2)]
+    hit_root_any = Signal(name=f"{prefix}_hit_any")
+    hit_root_idx = Signal(lb_sbits, name=f"{prefix}_hit_idx")
+    free_root_any = Signal(name=f"{prefix}_free_any")
+    free_root_idx = Signal(lb_sbits, name=f"{prefix}_free_idx")
+
+    stmts = []
+    for s in range(lb_slots):
+        stmts.append(s_match[s].eq(
+            lb_slot_valid[s] & (lb_slot_ih[s] == ih_u16) & (lb_slot_cblk[s] == cblk_tag_w)
+        ))
+    # Pair level: (0,1), (2,3), (4,5), (6,7)
+    for p in range(4):
+        lo, hi = 2 * p, 2 * p + 1
+        stmts += [
+            hit_p_any[p].eq(s_match[lo] | s_match[hi]),
+            hit_p_idx[p].eq(Mux(s_match[lo], Constant(lo, lb_sbits), Constant(hi, lb_sbits))),
+            free_p_any[p].eq(~lb_slot_valid[lo] | ~lb_slot_valid[hi]),
+            free_p_idx[p].eq(
+                Mux(~lb_slot_valid[lo], Constant(lo, lb_sbits), Constant(hi, lb_sbits))
+            ),
+        ]
+    # Quad level: (0..3), (4..7)
+    for q in range(2):
+        lo, hi = 2 * q, 2 * q + 1
+        stmts += [
+            hit_q_any[q].eq(hit_p_any[lo] | hit_p_any[hi]),
+            hit_q_idx[q].eq(Mux(hit_p_any[lo], hit_p_idx[lo], hit_p_idx[hi])),
+            free_q_any[q].eq(free_p_any[lo] | free_p_any[hi]),
+            free_q_idx[q].eq(Mux(free_p_any[lo], free_p_idx[lo], free_p_idx[hi])),
+        ]
+    stmts += [
+        hit_root_any.eq(hit_q_any[0] | hit_q_any[1]),
+        hit_root_idx.eq(Mux(hit_q_any[0], hit_q_idx[0], hit_q_idx[1])),
+        free_root_any.eq(free_q_any[0] | free_q_any[1]),
+        free_root_idx.eq(Mux(free_q_any[0], free_q_idx[0], free_q_idx[1])),
+        lb_hit_c.eq(hit_root_any),
+        lb_hit_slot.eq(Mux(hit_root_any, hit_root_idx, Constant(0, lb_sbits))),
+        lb_alloc_sl.eq(Mux(free_root_any, free_root_idx, lb_rr_ptr)),
+    ]
+    return stmts
+
+
 # 2D Spatial Sliding-Window Building Block ---------------------------------------------------------
 
 class Spatial2DUnit(LiteXModule):
@@ -82,6 +176,8 @@ class Spatial2DUnit(LiteXModule):
         self.in_is_u8       = Signal()
         self.w_is_u8        = Signal()
         self.out_is_u8      = Signal()
+        # Explicit synchronous tile/abort reset (replaces blanket `ResetInserter` wrapper).
+        self.reset          = Signal()
 
         addr_bits = cfg.phys_addr_width
 
@@ -354,9 +450,9 @@ class Spatial2DUnit(LiteXModule):
         lb_full_r     = Signal(reset_less=True)
         lb_sl_words_r = Signal(8,  reset_less=True)
         lb_row_w_r    = Signal(slot_bits + 1, reset_less=True)
-        lb_fill_w_cnt = Signal(slot_bits)
-        lb_sel_slot   = Signal(lb_sbits)
-        lb_rd_off     = Signal(slot_bits)
+        lb_fill_w_cnt = Signal(slot_bits, reset_less=True)
+        lb_sel_slot   = Signal(lb_sbits, reset_less=True)
+        lb_rd_off     = Signal(slot_bits, reset_less=True)
         lb_rd_re      = Signal()
         lb_wr_en      = Signal()
 
@@ -367,24 +463,24 @@ class Spatial2DUnit(LiteXModule):
         self.specials += vcnt_mem, vcnt_rd_port, vcnt_wr_port
         vcnt_we       = Signal()
 
-        is_im2col_lat = Signal()
-        row_idx       = Signal(effm_bits)
-        cur_oh        = Signal(16)
-        cur_ow        = Signal(16)
-        kh_idx        = Signal(16)
-        kw_idx        = Signal(16)
+        is_im2col_lat = Signal(reset_less=True)
+        row_idx       = Signal(effm_bits, reset_less=True)
+        cur_oh        = Signal(16, reset_less=True)
+        cur_ow        = Signal(16, reset_less=True)
+        kh_idx        = Signal(16, reset_less=True)
+        kw_idx        = Signal(16, reset_less=True)
         tap_w_addr_r  = Signal(addr_bits, reset_less=True)
-        c_blk_off     = Signal(32)
-        im_kt_rem     = Signal(24)
+        c_blk_off     = Signal(32, reset_less=True)
+        im_kt_rem     = Signal(24, reset_less=True)
         kw_cblks_r    = Signal(24, reset_less=True)
-        beat_idx      = Signal(max(1, bits_for(max(1, buf_words - 1))))
-        ng_idx        = Signal(ng_bits)
+        beat_idx      = Signal(max(1, bits_for(max(1, buf_words - 1))), reset_less=True)
+        ng_idx        = Signal(ng_bits, reset_less=True)
         in_rb_lo_r    = Signal(32, reset_less=True)
         in_rb_hi_r    = Signal(16, reset_less=True)
         in_row_bytes  = Signal(32, reset_less=True)
         in_row_bytes.attr.add("no_retiming")
         denom_cnt     = Signal(32, reset_less=True)
-        first_tap     = Signal()
+        first_tap     = Signal(reset_less=True)
         ih_lo_r       = Signal(32, reset_less=True)
         ih_hi_r       = Signal(16, reset_less=True)
         iw_lo_r       = Signal(32, reset_less=True)
@@ -396,9 +492,9 @@ class Spatial2DUnit(LiteXModule):
         in_stride_w_r = Signal(slot_bits, reset_less=True)
 
         # Pipelined 64-bit border-exclude divider registers (`AVGPOOL` + `excl_pad`).
-        div_lane_idx  = Signal(max(1, bits_for(ln - 1)))
-        div_bit_cnt   = Signal(6)
-        div_neg       = Signal()
+        div_lane_idx  = Signal(max(1, bits_for(ln - 1)), reset_less=True)
+        div_bit_cnt   = Signal(6, reset_less=True)
+        div_neg       = Signal(reset_less=True)
         div_rem       = Signal(64, reset_less=True)
         div_num_sh    = Signal(64, reset_less=True)
         div_den_u32   = Signal(32, reset_less=True)
@@ -490,9 +586,11 @@ class Spatial2DUnit(LiteXModule):
         # with ZERO extra storage, both for `MAXPOOL` (`max(old, x)`) AND for `AVGPOOL` border adjustment (`s_val` readout)!
         self.accum_old_i = [Signal((32, True), name=f"sp_old_l{l}") for l in range(ln)]
 
-        # Pre-staged `[ln * 8]` registers (`red_act_stg`, `red_w_stg`, `red_wzp_stg`) cut the
-        # `ng_idx` fanout (`593` -> `24`) and isolate `ng_idx -> 2:1 mux` into its own clock cycle
-        # ahead of the `9x9` signed multiplier (`sp_sumr_l*`), maintaining clean 100+ MHz WNS!
+        # Pre-staged `[ln * 8]` activation register (`red_act_stg`) and per-lane signed 9-bit
+        # zero-point-adjusted weight registers (`red_wd_s9_stg`) cut the `ng_idx` fanout and
+        # isolate the `ng_idx` group mux and zero-point subtraction into `RED_STAGE`, ahead of
+        # the `9x9` signed multiplier (`sp_sumr_l*`) evaluated in `RED_PIPE` (registered-only
+        # operands, no same-cycle `asym_w_zp_r` or red weight register dependency).
         grp_act_slice = Signal(ln * 8)
         grp_w_slice   = Signal(ln * 8)
         grp_cases = {
@@ -538,9 +636,27 @@ class Spatial2DUnit(LiteXModule):
         self.comb += Case(ng_idx, wzp_grp_cases)
 
         red_act_stg   = Signal(ln * 8, reset_less=True)
-        red_w_stg     = Signal(ln * 8, reset_less=True)
-        red_wzp_stg   = Signal(ln * 8, reset_less=True)
+        red_wd_s9_stg = [Signal((9, True), name=f"sp_wd9_stg_l{l}", reset_less=True) for l in range(ln)]
         red_old11_stg = [Signal((11, True), name=f"sp_old11_stg_l{l}", reset_less=True) for l in range(ln)]
+
+        # Combinational pre-stage for `RED_STAGE`: derive the signed 9-bit zero-point-adjusted
+        # depthwise weight (`wd_s9 = sign_extend9(w_s8) - sign_extend9(wz_s8)`, range
+        # `[-255, +255]`) from the `ng_idx`-selected group slices and latched `asym_w_zp_r`.
+        wd_s9_c = []
+        for l in range(ln):
+            w_c8  = Signal((8, True), name=f"sp_ws8_c_l{l}")
+            wz_c8 = Signal((8, True), name=f"sp_wzs8_c_l{l}")
+            w_c9  = Signal((9, True), name=f"sp_ws9_c_l{l}")
+            wz_c9 = Signal((9, True), name=f"sp_wzs9_c_l{l}")
+            wd_c9 = Signal((9, True), name=f"sp_wd9_c_l{l}")
+            self.comb += [
+                w_c8.eq(grp_w_slice[8 * l : 8 * (l + 1)]),
+                wz_c8.eq(Mux(asym_w_zp_r, grp_wzp_slice[8 * l : 8 * (l + 1)], Constant(0, 8))),
+                w_c9.eq(Cat(w_c8, w_c8[7])),
+                wz_c9.eq(Cat(wz_c8, wz_c8[7])),
+                wd_c9.eq(w_c9 - wz_c9),
+            ]
+            wd_s9_c.append(wd_c9)
 
         oob_excl_zero = Signal()
         self.comb += oob_excl_zero.eq(is_avgp_r & excl_pad_r & ~in_bounds)
@@ -553,11 +669,6 @@ class Spatial2DUnit(LiteXModule):
             x_u8_raw  = Signal(8,          name=f"sp_xu8_l{l}")
             x_dec32   = Signal((32, True), name=f"sp_xdec_l{l}")
 
-            w_s8      = Signal((8, True),  name=f"sp_ws8_l{l}")
-            wz_s8     = Signal((8, True),  name=f"sp_wzs8_l{l}")
-            w_s9      = Signal((9, True),  name=f"sp_ws9_l{l}")
-            wz_s9     = Signal((9, True),  name=f"sp_wzs9_l{l}")
-            wd_s9     = Signal((9, True),  name=f"sp_wd9_l{l}")
             x_s9      = Signal((9, True),  name=f"sp_xs9_l{l}")
             dw_p18    = Signal((18, True), name=f"sp_dwp18_l{l}", attr={("use_dsp", "yes")})
             dw_p32    = Signal((32, True), name=f"sp_dwp32_l{l}")
@@ -583,13 +694,8 @@ class Spatial2DUnit(LiteXModule):
                     )
                 ),
 
-                w_s8.eq(red_w_stg[8 * l : 8 * (l + 1)]),
-                wz_s8.eq(Mux(asym_w_zp_r, red_wzp_stg[8 * l : 8 * (l + 1)], Constant(0, 8))),
-                w_s9.eq(Cat(w_s8, w_s8[7])),
-                wz_s9.eq(Cat(wz_s8, wz_s8[7])),
-                wd_s9.eq(w_s9 - wz_s9),
                 x_s9.eq(Cat(x_s8, x_s8[7])),
-                dw_p18.eq(x_s9 * wd_s9),
+                dw_p18.eq(x_s9 * red_wd_s9_stg[l]),
                 dw_p32.eq(Cat(dw_p18, Replicate(dw_p18[17], 14))),
 
                 # Narrow 11-bit signed positive-delta `max(0, x_dec - old_v)` (`[-383, +383]`):
@@ -612,7 +718,13 @@ class Spatial2DUnit(LiteXModule):
             ]
 
         # Unified Spatial FSM ----------------------------------------------------------------------
-        self.fsm = fsm = FSM(reset_state="IDLE")
+        # Explicit synchronous reset targets: FSM state + line-buffer state/valid/control bits
+        # (`lb_slot_valid[0..7]`, `lb_rr_ptr`, `lb_ctx_valid`, `lb_en_r`; 12 targets / 19 FF bits).
+        self.fsm = fsm = _ExplicitResetFSM(reset_state="IDLE")
+        fsm.set_explicit_reset(
+            self.reset,
+            [lb_ctx_valid, lb_rr_ptr, lb_en_r, *lb_slot_valid],
+        )
         self.comb += self.busy.eq(~fsm.ongoing("IDLE"))
 
         # Helper Case tables for indexed register arrays.
@@ -691,19 +803,22 @@ class Spatial2DUnit(LiteXModule):
             cblk_tag_w = Signal(20)
             self.comb += cblk_tag_w.eq(Mux(lb_full_r, Constant(0, 20), (c_blk_off >> dma_shift)[:20]))
 
-            hit_expr = Constant(0, 1)
-            hit_sl   = Constant(0, lb_sbits)
-            free_sl  = lb_rr_ptr
-            for s in reversed(range(lb_slots)):
-                s_match = lb_slot_valid[s] & (lb_slot_ih[s] == ih_u16) & (lb_slot_cblk[s] == cblk_tag_w)
-                hit_expr = hit_expr | s_match
-                hit_sl   = Mux(s_match, Constant(s, lb_sbits), hit_sl)
-                free_sl  = Mux(~lb_slot_valid[s], Constant(s, lb_sbits), free_sl)
-            self.comb += [
-                lb_hit_c.eq(hit_expr),
-                lb_hit_slot.eq(hit_sl),
-                lb_alloc_sl.eq(free_sl),
-            ]
+            # Balanced 8-way hit/free priority tree preserving legacy semantics:
+            #   hit  = lowest matching slot (0 if none); free = lowest invalid slot, or
+            #   `lb_rr_ptr` when all 8 slots are valid (round-robin eviction).
+            self.comb += _build_lb_priority_tree(
+                lb_slot_valid = lb_slot_valid,
+                lb_slot_ih    = lb_slot_ih,
+                lb_slot_cblk  = lb_slot_cblk,
+                ih_u16        = ih_u16,
+                cblk_tag_w    = cblk_tag_w,
+                lb_rr_ptr     = lb_rr_ptr,
+                lb_hit_c      = lb_hit_c,
+                lb_hit_slot   = lb_hit_slot,
+                lb_alloc_sl   = lb_alloc_sl,
+                lb_sbits      = lb_sbits,
+                prefix        = "sp_lb_tree",
+            )
         else:
             self.comb += [
                 can_full_c.eq(0),
@@ -760,11 +875,16 @@ class Spatial2DUnit(LiteXModule):
         )
 
         fsm.act("IDLE",
+            # Job configuration is latched unconditionally every IDLE cycle (depends only on
+            # FSM state IDLE, not on `im2col_start`/`reduce_start`). On a start edge the current
+            # inputs are captured with the same timing as before, and latched values are unused
+            # while IDLE; this breaks the `reduce_start` -> high-fanout latch CE -> job-geometry
+            # -> in_rb_lo_r DSP critical path.
+            *latch_job_stmts,
             If(self.cache_clear,
                 *clr_lb_stmts,
             ),
             If(self.im2col_start,
-                *latch_job_stmts,
                 NextValue(is_im2col_lat, 1),
                 NextValue(row_idx,       0),
                 NextValue(cur_oh,        self.oh_start_cfg),
@@ -775,7 +895,6 @@ class Spatial2DUnit(LiteXModule):
                 NextValue(im_kt_rem,     self.im2col_kt),
                 NextState("SP_INIT"),
             ).Elif(self.reduce_start,
-                *latch_job_stmts,
                 NextValue(is_im2col_lat, 0),
                 NextValue(kh_idx,        0),
                 NextValue(kw_idx,        0),
@@ -1285,8 +1404,7 @@ class Spatial2DUnit(LiteXModule):
 
         fsm.act("RED_STAGE",
             NextValue(red_act_stg, grp_act_slice),
-            NextValue(red_w_stg,   grp_w_slice),
-            NextValue(red_wzp_stg, grp_wzp_slice),
+            *[NextValue(red_wd_s9_stg[l], wd_s9_c[l]) for l in range(ln)],
             *[NextValue(red_old11_stg[l], self.accum_old_i[l][0:11]) for l in range(ln)],
             If(self.dma_err,
                 NextState("IDLE"),
