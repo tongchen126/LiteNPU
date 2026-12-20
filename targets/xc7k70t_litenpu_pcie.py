@@ -73,6 +73,7 @@ from litenpu.soc import (
     add_litenpu_sysmon_constants,
     litenpu_pcie_csr_map,
 )
+from litenpu.targets.xc7k70t_litenpu_baremetal import _install_npu_cdc_xdc
 
 # Constants ----------------------------------------------------------------------------------------
 
@@ -95,6 +96,7 @@ class _CRG(LiteXModule):
             int(round(float(npu_clk_freq))) != int(round(float(sys_clk_freq)))
         )
         self.has_npu_cd = has_npu_cd
+        vivado_toolchain = hasattr(getattr(platform, "toolchain", None), "additional_xdc_commands")
         if has_npu_cd:
             self.cd_npu     = ClockDomain()
             self.cd_npu_raw = ClockDomain()
@@ -127,8 +129,15 @@ class _CRG(LiteXModule):
                 self.cd_npu.clk.eq(self.cd_npu_raw.clk),
                 self.cd_npu.rst.eq(npu_rst_buf),
             ]
-            platform.add_false_path_constraints(self.cd_sys.clk, self.cd_npu_raw.clk)
-            platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
+            if vivado_toolchain:
+                # Phase 1 CDC surface: Gray counters and hold buses are constrained explicitly
+                # (see ``_install_npu_cdc_xdc`` in the bare-metal target) instead of a coarse
+                # sys<->npu clock group.
+                platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
+                _install_npu_cdc_xdc(platform, sys_clk_freq, float(npu_clk_freq))
+            else:
+                platform.add_false_path_constraints(self.cd_sys.clk, self.cd_npu_raw.clk)
+                platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
 
         self.idelayctrl = S7IDELAYCTRL(self.cd_idelay)
 
