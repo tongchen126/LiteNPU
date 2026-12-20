@@ -72,6 +72,9 @@ class _Strided2DController(LiteXModule):
         calc_width     = max(full_word_bits, word_width, bits_for(cap_words)) + 2
 
         row_word_addr = Signal(calc_width)
+        row_word_next = Signal(calc_width)
+        row_limit_r   = Signal(calc_width)
+        row_oob_r     = Signal()
         words_per_row = Signal(32 - shift)
         stride_words  = Signal(32 - shift)
         rows_left     = Signal(16)
@@ -84,7 +87,6 @@ class _Strided2DController(LiteXModule):
         unaligned   = Signal()
         empty_cmd   = Signal()
         oob_cmd     = Signal()
-        run_row_oob = Signal()
         if shift > 0:
             self.comb += unaligned.eq(
                 (cmd_sink.base[:shift]      != 0) |
@@ -95,19 +97,18 @@ class _Strided2DController(LiteXModule):
         req_wpr   = Signal(32 - shift)
         req_str   = Signal(32 - shift)
         end0_word = Signal(calc_width)
-        row_end_w = Signal(calc_width)
         cap_const = Constant(cap_words, calc_width)
         self.comb += [
             req_wpr.eq(cmd_sink.row_bytes[shift:]),
             req_str.eq(cmd_sink.row_stride[shift:]),
             end0_word.eq(base_words + req_wpr),
-            row_end_w.eq(row_word_addr + words_per_row),
+            # Same truncation as legacy `NextValue(row_word_addr, row_word_addr + stride_words)`.
+            row_word_next.eq(row_word_addr + stride_words),
             oob_cmd.eq(
                 (base_words >= cap_const) |
                 (end0_word > cap_const) |
                 ((cmd_sink.num_rows > 1) & (req_str > cap_const))
             ),
-            run_row_oob.eq((row_word_addr >= cap_const) | (row_end_w > cap_const)),
             empty_cmd.eq((cmd_sink.row_bytes == 0) | (cmd_sink.num_rows == 0)),
             self.err.eq(err_reg),
         ]
@@ -137,6 +138,10 @@ class _Strided2DController(LiteXModule):
                 ).Else(
                     NextValue(err_reg,       0),
                     NextValue(row_word_addr, base_words),
+                    # Accepted commands guarantee `base_words + req_wpr <= cap_const` and
+                    # `req_wpr >= 1`, so `cap_const - req_wpr` never underflows.
+                    NextValue(row_limit_r,   cap_const - req_wpr),
+                    NextValue(row_oob_r,     0),
                     NextValue(words_per_row, cmd_sink.row_bytes[shift:]),
                     NextValue(stride_words,  cmd_sink.row_stride[shift:]),
                     NextValue(rows_left,     cmd_sink.num_rows),
@@ -149,31 +154,32 @@ class _Strided2DController(LiteXModule):
         beat_fire = Signal()
         if is_write:
             self.comb += [
-                addr_src.valid.eq(fsm.ongoing("RUN") & ~run_row_oob & data_sink.valid),
+                addr_src.valid.eq(fsm.ongoing("RUN") & ~row_oob_r & data_sink.valid),
                 addr_src.data.eq(data_sink.data),
                 addr_src.last.eq(is_last_col & is_last_row),
-                data_sink.ready.eq(fsm.ongoing("RUN") & ~run_row_oob & addr_src.ready),
-                beat_fire.eq(~run_row_oob & data_sink.valid & addr_src.ready),
+                data_sink.ready.eq(fsm.ongoing("RUN") & ~row_oob_r & addr_src.ready),
+                beat_fire.eq(~row_oob_r & data_sink.valid & addr_src.ready),
             ]
         else:
             self.comb += [
-                addr_src.valid.eq(fsm.ongoing("RUN") & ~run_row_oob),
+                addr_src.valid.eq(fsm.ongoing("RUN") & ~row_oob_r),
                 addr_src.last.eq(is_last_col & is_last_row),
-                beat_fire.eq(~run_row_oob & addr_src.ready),
+                beat_fire.eq(~row_oob_r & addr_src.ready),
             ]
 
         fsm.act("RUN",
-            If(run_row_oob,
+            If(row_oob_r,
                 NextValue(err_reg, 1),
                 NextState("IDLE"),
             ).Elif(beat_fire,
                 If(is_last_col,
                     NextValue(col_word,      0),
-                    NextValue(row_word_addr, row_word_addr + stride_words),
+                    NextValue(row_word_addr, row_word_next),
                     If(is_last_row,
                         NextState("IDLE"),
                     ).Else(
                         NextValue(rows_left, rows_left - 1),
+                        NextValue(row_oob_r, row_word_next > row_limit_r),
                     ),
                 ).Else(
                     NextValue(col_word, col_word + 1),
@@ -235,6 +241,8 @@ class TensorDMANative(LiteXModule):
         self.reader   = LiteDRAMDMAReader(
             rd_port, fifo_depth=fifo_depth, fifo_buffered=use_bram_fifo, with_csr=False,
         )
+        # Keep the writer FIFO unbuffered (1-cycle LUTRAM write fallthrough); buffering it
+        # trades distributed RAM for extra BRAM plus +1 cycle FIFO output latency.
         self.writer   = LiteDRAMDMAWriter(wr_port, fifo_depth=fifo_depth, fifo_buffered=False, with_csr=False)
         self.rd_ctrl  = ResetInserter()(
             _Strided2DController(dw, rd_port.address_width, is_write=False, phys_addr_bits=phys_addr_bits)
@@ -253,9 +261,11 @@ class TensorDMANative(LiteXModule):
 
         port_rd_cmd_fire = Signal()
         port_rd_ret_fire = Signal()
+        rd_out_fire      = Signal()
         port_wr_cmd_fire = Signal()
         port_wr_dat_fire = Signal()
         rd_inflight_cnt  = Signal(16)
+        rd_pend_cnt      = Signal(16)
         clr_req          = Signal()
         has_rd_pending   = Signal()
         draining_reg     = Signal()
@@ -264,12 +274,19 @@ class TensorDMANative(LiteXModule):
         self.comb += [
             port_rd_cmd_fire.eq(rd_port.cmd.valid & rd_port.cmd.ready & ~rd_port.cmd.we),
             port_rd_ret_fire.eq(rd_port.rdata.valid & rd_port.rdata.ready),
+            # Counts accepted read commands through the actual reader output handshake
+            # (normal consumer handshake or drain discard). Mirrors the reader reservation
+            # FIFO occupancy without depending on private LiteDRAMDMAReader internals or
+            # buffered-FIFO `source.valid` timing during refill gap cycles.
+            rd_out_fire.eq(self.reader.source.valid & self.reader.source.ready),
             port_wr_cmd_fire.eq(wr_port.cmd.valid & wr_port.cmd.ready & wr_port.cmd.we),
             port_wr_dat_fire.eq(wr_port.wdata.valid & wr_port.wdata.ready),
             self.port_progress.eq(port_rd_cmd_fire | port_rd_ret_fire | port_wr_cmd_fire | port_wr_dat_fire),
 
             clr_req.eq(self.soft_reset | self.abort),
-            has_rd_pending.eq((rd_inflight_cnt != 0) | self.reader.source.valid),
+            has_rd_pending.eq(
+                (rd_pend_cnt != 0) | (rd_inflight_cnt != 0) | self.reader.source.valid
+            ),
             drain_active.eq(clr_req | draining_reg),
             self.draining.eq(draining_reg),
             self.rd_inflight_beats.eq(rd_inflight_cnt),
@@ -344,6 +361,12 @@ class TensorDMANative(LiteXModule):
                 rd_inflight_cnt.eq(rd_inflight_cnt + 1),
             ).Elif(~port_rd_cmd_fire & port_rd_ret_fire & (rd_inflight_cnt != 0),
                 rd_inflight_cnt.eq(rd_inflight_cnt - 1),
+            ),
+            # Not cleared by soft_reset/abort: drain consumes it via forced output handshakes.
+            If(port_rd_cmd_fire & ~rd_out_fire,
+                rd_pend_cnt.eq(rd_pend_cnt + 1),
+            ).Elif(~port_rd_cmd_fire & rd_out_fire & (rd_pend_cnt != 0),
+                rd_pend_cnt.eq(rd_pend_cnt - 1),
             ),
             If(clr_req,
                 draining_reg.eq(has_rd_pending),
@@ -681,6 +704,9 @@ class TensorDMAAXI(LiteXModule):
 
         # Read Path (2D Strided -> <=256-Beat & 4 KiB-Safe `AR` -> `R` -> `rd_fifo` -> `rd_data`) --
         rd_row_addr       = Signal(calc_bits)
+        rd_row_next       = Signal(calc_bits)
+        rd_row_limit_r    = Signal(calc_bits)
+        rd_row_oob_r      = Signal()
         rd_cur_addr       = Signal(calc_bits)
         rd_row_bytes      = Signal(32)
         rd_stride         = Signal(32)
@@ -699,8 +725,6 @@ class TensorDMAAXI(LiteXModule):
         rd_empty_cmd   = Signal()
         rd_end0_byte   = Signal(calc_bits)
         rd_oob_cmd     = Signal()
-        rd_row_end_b   = Signal(calc_bits)
-        rd_run_row_oob = Signal()
 
         rd_beats_to_4k = Signal(12)
         rd_burst_cap   = Signal(9)
@@ -723,12 +747,7 @@ class TensorDMAAXI(LiteXModule):
                 (rd_end0_byte > max_bound_c) |
                 ((self.rd_cmd.num_rows > 1) & (self.rd_cmd.row_stride > max_bound_c))
             ),
-            rd_row_end_b.eq(rd_row_addr + rd_row_bytes),
-            rd_run_row_oob.eq(
-                (rd_row_addr < min_bound_c) |
-                (rd_row_addr >= max_bound_c) |
-                (rd_row_end_b > max_bound_c)
-            ),
+            rd_row_next.eq(rd_row_addr + rd_stride),
 
             rd_beats_to_4k.eq(Constant(beats_4k_max, 12) - rd_cur_addr[beat_shift:12]),
             rd_burst_cap.eq(Mux(rd_beats_to_4k > 256, Constant(256, 9), rd_beats_to_4k[:9])),
@@ -752,6 +771,8 @@ class TensorDMAAXI(LiteXModule):
                     NextValue(rd_addr_err, 1),
                 ).Else(
                     NextValue(rd_row_addr,       self.rd_cmd.base),
+                    NextValue(rd_row_limit_r,    max_bound_c - self.rd_cmd.row_bytes),
+                    NextValue(rd_row_oob_r,      0),
                     NextValue(rd_cur_addr,       self.rd_cmd.base),
                     NextValue(rd_row_bytes,      self.rd_cmd.row_bytes),
                     NextValue(rd_stride,         self.rd_cmd.row_stride),
@@ -765,7 +786,7 @@ class TensorDMAAXI(LiteXModule):
         rd_fsm.act("PREP_BURST",
             If(drain_active,
                 NextState("IDLE"),
-            ).Elif(rd_run_row_oob,
+            ).Elif(rd_row_oob_r,
                 NextValue(rd_addr_err, 1),
                 NextState("IDLE"),
             ).Elif(rd_can_prep_ar,
@@ -785,8 +806,9 @@ class TensorDMAAXI(LiteXModule):
                     NextState("IDLE"),
                 ).Elif(ar_is_last_row_reg,
                     NextValue(rd_rows_left,      rd_rows_left - 1),
-                    NextValue(rd_row_addr,       rd_row_addr + rd_stride),
-                    NextValue(rd_cur_addr,       rd_row_addr + rd_stride),
+                    NextValue(rd_row_addr,       rd_row_next),
+                    NextValue(rd_cur_addr,       rd_row_next),
+                    NextValue(rd_row_oob_r,      (rd_row_next < min_bound_c) | (rd_row_next > rd_row_limit_r)),
                     NextValue(rd_rem_row_beats,  rd_row_bytes[beat_shift:]),
                     NextValue(rd_is_first_burst, 0),
                     NextState("PREP_BURST"),
@@ -824,6 +846,9 @@ class TensorDMAAXI(LiteXModule):
 
         # Write Path (2D Strided -> <=256-Beat & 4 KiB-Safe `AW`/`W` -> Strict `BVALID` Drain) ----
         wr_row_addr      = Signal(calc_bits)
+        wr_row_next      = Signal(calc_bits)
+        wr_row_limit_r   = Signal(calc_bits)
+        wr_row_oob_r     = Signal()
         wr_cur_addr      = Signal(calc_bits)
         wr_row_bytes     = Signal(32)
         wr_stride        = Signal(32)
@@ -847,8 +872,6 @@ class TensorDMAAXI(LiteXModule):
         wr_empty_cmd   = Signal()
         wr_end0_byte   = Signal(calc_bits)
         wr_oob_cmd     = Signal()
-        wr_row_end_b   = Signal(calc_bits)
-        wr_run_row_oob = Signal()
 
         wr_beats_to_4k = Signal(12)
         wr_burst_cap   = Signal(9)
@@ -876,12 +899,7 @@ class TensorDMAAXI(LiteXModule):
                 (wr_end0_byte > max_bound_c) |
                 ((self.wr_cmd.num_rows > 1) & (self.wr_cmd.row_stride > max_bound_c))
             ),
-            wr_row_end_b.eq(wr_row_addr + wr_row_bytes),
-            wr_run_row_oob.eq(
-                (wr_row_addr < min_bound_c) |
-                (wr_row_addr >= max_bound_c) |
-                (wr_row_end_b > max_bound_c)
-            ),
+            wr_row_next.eq(wr_row_addr + wr_stride),
 
             wr_beats_to_4k.eq(Constant(beats_4k_max, 12) - wr_cur_addr[beat_shift:12]),
             wr_burst_cap.eq(Mux(wr_beats_to_4k > 256, Constant(256, 9), wr_beats_to_4k[:9])),
@@ -907,6 +925,8 @@ class TensorDMAAXI(LiteXModule):
                     NextValue(wr_addr_err, 1),
                 ).Else(
                     NextValue(wr_row_addr,      self.wr_cmd.base),
+                    NextValue(wr_row_limit_r,   max_bound_c - self.wr_cmd.row_bytes),
+                    NextValue(wr_row_oob_r,     0),
                     NextValue(wr_cur_addr,      self.wr_cmd.base),
                     NextValue(wr_row_bytes,     self.wr_cmd.row_bytes),
                     NextValue(wr_stride,        self.wr_cmd.row_stride),
@@ -919,7 +939,7 @@ class TensorDMAAXI(LiteXModule):
         wr_fsm.act("PREP_BURST",
             If(drain_active,
                 NextState("IDLE"),
-            ).Elif(wr_run_row_oob,
+            ).Elif(wr_row_oob_r,
                 NextValue(wr_addr_err, 1),
                 NextState("IDLE"),
             ).Elif(b_pending_cnt < 0xFFF0,
@@ -967,8 +987,9 @@ class TensorDMAAXI(LiteXModule):
                         NextState("IDLE"),
                     ).Elif(aw_is_last_row_reg,
                         NextValue(wr_rows_left,     wr_rows_left - 1),
-                        NextValue(wr_row_addr,      wr_row_addr + wr_stride),
-                        NextValue(wr_cur_addr,      wr_row_addr + wr_stride),
+                        NextValue(wr_row_addr,      wr_row_next),
+                        NextValue(wr_cur_addr,      wr_row_next),
+                        NextValue(wr_row_oob_r,     (wr_row_next < min_bound_c) | (wr_row_next > wr_row_limit_r)),
                         NextValue(wr_rem_row_beats, wr_row_bytes[beat_shift:]),
                         NextState("PREP_BURST"),
                     ).Else(
@@ -998,11 +1019,14 @@ class TensorDMAAXI(LiteXModule):
                 wr_fsm.ongoing("SEND_W")   |
                 w_buf_valid                |
                 (rd_inflight_cnt != 0)     |
-                (b_pending_cnt   != 0)
+                (b_pending_cnt   != 0)     |
+                (self.rd_fifo.level != 0)  |
+                (self.wr_fifo.level != 0)
             ),
             self.rd_idle.eq(
                 rd_fsm.ongoing("IDLE")     &
                 (rd_inflight_cnt == 0)     &
+                (self.rd_fifo.level == 0)  &
                 ~self.rd_fifo.source.valid &
                 ~draining_reg
             ),
@@ -1154,6 +1178,10 @@ class OnChipArenaScratchpad(LiteXModule):
                 dw, addr_bits, is_write=True, max_words=num_words, phys_addr_bits=phys_addr_bits,
             )
         )
+        # `rd_fifo` is buffered unconditionally: `level` includes the output register and
+        # `rd_in_flight = rd_fifo.level + rd_pipe_valid` reserves credit for both the BRAM
+        # read pipeline and buffered output. `wr_done` checks both `wr_fifo.level == 0` and
+        # `~wr_fifo.source.valid`, preventing early completion in buffered refill-gap cycles.
         self.rd_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=True))
         self.wr_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=use_bram_fifo))
         if use_bram_fifo:
@@ -1521,6 +1549,13 @@ class TensorDMA(LiteXModule):
             rd_can_accept   = Signal()
             rd_cmd_fire     = Signal()
             rd_last_fire    = Signal()
+            # `SyncFIFO` exposes `.level` in the pinned LiteX stack; fall back to
+            # `rd_data.valid` only if a ported FIFO wrapper lacks it.
+            scratchpad_rd_fifo_pending = (
+                (scratchpad.rd_fifo.level != 0)
+                if hasattr(scratchpad.rd_fifo, "level")
+                else scratchpad.rd_data.valid
+            )
 
             wr_active       = Signal()
             wr_cur_onchip   = Signal()
@@ -1631,7 +1666,8 @@ class TensorDMA(LiteXModule):
                 dma_pending.eq(
                     self.rd_cmd.valid | self.wr_cmd.valid | self.wr_data.valid |
                     rd_skid.source.valid | (rd_flight_cnt != 0) |
-                    ~backend.rd_idle | ~scratchpad.rd_ctrl.idle | scratchpad.rd_data.valid |
+                    ~backend.rd_idle | ~scratchpad.rd_ctrl.idle |
+                    scratchpad_rd_fifo_pending | scratchpad.rd_data.valid |
                     ~self.wr_done | backend.draining
                 ),
             ]
