@@ -34,7 +34,12 @@ from litenpu.core.csr_defs import (
     pack_engine_flags_expr,
     pack_engine_quant_expr,
 )
-from litenpu.core.engine import TileEngine
+from litenpu.core.engine import (
+    TileEngine,
+    precheck_drain_lanes_override,
+    resolve_drain_lanes,
+    validate_drain_lanes_override,
+)
 from litenpu.frontend.dma import TensorDMA
 
 
@@ -1003,6 +1008,7 @@ class LiteNPUCore(LiteXModule):
         vram_bytes: int | None         = None,
         dma_bus_width: int | None      = None,
         axi_id_width: int              = 1,
+        drain_lanes_override: int | None = None,
     ):
         (void_irq := with_irq)  # Kept for call-site compatibility; W1C `irq_status/irq_enable` is always present.
         del void_irq
@@ -1047,13 +1053,19 @@ class LiteNPUCore(LiteXModule):
                 overrides["vram_bytes"] = int(vram_bytes)
             if overrides:
                 cfg = replace(cfg, **overrides)
+        # Fail closed before any submodule/CSR allocation for the optional build-time drain knob.
+        resolve_drain_lanes(cfg, drain_lanes_override)
         self.cfg             = cfg
         self.clock_domain    = clock_domain
         self.autocsr_exclude = {"npu_engine", "dma", "wr_cdc_drain"}
 
         if clock_domain == "sys":
             # Keep `self.engine` declared first so its CSRs start at offset 0x00 of `CSR_<NAME>_BASE`.
-            self.engine     = TileEngine(cfg, cmdq_depth=cfg.cmdq_fifo_depth)
+            self.engine     = TileEngine(
+                cfg,
+                cmdq_depth=cfg.cmdq_fifo_depth,
+                drain_lanes_override=drain_lanes_override,
+            )
             self.npu_engine = self.engine
             self.dma        = TensorDMA(
                 rd_port            = rd_port,
@@ -1077,7 +1089,12 @@ class LiteNPUCore(LiteXModule):
                     f"LiteNPUCore clock_domain={clock_domain!r} requires AXI or LiteDRAMNativePort DMA, not Wishbone."
                 )
             self.npu_engine = ClockDomainsRenamer(clock_domain)(
-                TileEngine(cfg, cmdq_depth=cfg.cmdq_fifo_depth, cdc_mode=True)
+                TileEngine(
+                    cfg,
+                    cmdq_depth=cfg.cmdq_fifo_depth,
+                    cdc_mode=True,
+                    drain_lanes_override=drain_lanes_override,
+                )
             )
             self.dma = ClockDomainsRenamer(clock_domain)(
                 TensorDMA(
@@ -1188,6 +1205,7 @@ def add_litenpu(
     axi_id_width: int = 1,
     norm_max_row_bytes: int = 4096,
     resize_max_pixel_bytes: int = 1024,
+    drain_lanes_override: int | None = None,
 ) -> LiteNPUCore:
     """Attach a `LiteNPUCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance."""
     csr_handler = getattr(soc, "csr", None)
@@ -1220,6 +1238,23 @@ def add_litenpu(
 
     soc.check_if_exists(name)
     parsed_features = HWFeature.parse(features)
+
+    # Early fail-closed drain knob validation before creating interfaces/ports or modules.
+    if drain_lanes_override is not None:
+        pred_dw = None
+        if resolved_mode == "axi":
+            if m_axi is not None:
+                pred_dw = int(m_axi.data_width) if hasattr(m_axi, "data_width") else None
+            else:
+                pred_dw = 128 if dma_bus_width is None else int(dma_bus_width)
+        elif resolved_mode == "wishbone":
+            pred_dw = int(soc.bus.data_width)
+        if pred_dw is None:
+            precheck_drain_lanes_override(lanes_n, tile_n, drain_lanes_override)
+        else:
+            validate_drain_lanes_override(
+                lanes_n, tile_n, pred_dw, drain_lanes_override
+            )
 
     if resolved_mode == "axi":
         if m_axi is None:
@@ -1263,14 +1298,16 @@ def add_litenpu(
             norm_max_row_bytes     = norm_max_row_bytes,
             resize_max_pixel_bytes = resize_max_pixel_bytes,
         )
+        resolve_drain_lanes(cfg, drain_lanes_override)
         core = LiteNPUCore(
-            cfg          = cfg,
-            mode         = "axi",
-            m_axi        = m_axi,
-            fifo_depth   = fifo_depth,
-            with_irq     = with_irq,
-            clock_domain = clock_domain,
-            axi_id_width = axi_id_width,
+            cfg                  = cfg,
+            mode                 = "axi",
+            m_axi                = m_axi,
+            fifo_depth           = fifo_depth,
+            with_irq             = with_irq,
+            clock_domain         = clock_domain,
+            axi_id_width         = axi_id_width,
+            drain_lanes_override = drain_lanes_override,
         )
         soc.add_module(name=name, module=core)
         soc.add_constant(f"{name.upper()}_DMA_AXI")
@@ -1348,14 +1385,16 @@ def add_litenpu(
             norm_max_row_bytes     = norm_max_row_bytes,
             resize_max_pixel_bytes = resize_max_pixel_bytes,
         )
+        resolve_drain_lanes(cfg, drain_lanes_override)
         core = LiteNPUCore(
-            cfg          = cfg,
-            rd_port      = rd_port,
-            wr_port      = wr_port,
-            sys_wr_port  = sys_wr_port,
-            fifo_depth   = fifo_depth,
-            with_irq     = with_irq,
-            clock_domain = clock_domain,
+            cfg                  = cfg,
+            rd_port              = rd_port,
+            wr_port              = wr_port,
+            sys_wr_port          = sys_wr_port,
+            fifo_depth           = fifo_depth,
+            with_irq             = with_irq,
+            clock_domain         = clock_domain,
+            drain_lanes_override = drain_lanes_override,
         )
         soc.add_module(name=name, module=core)
         if rd_cdc is not None and wr_cdc is not None:
@@ -1405,12 +1444,14 @@ def add_litenpu(
             norm_max_row_bytes     = norm_max_row_bytes,
             resize_max_pixel_bytes = resize_max_pixel_bytes,
         )
+        resolve_drain_lanes(cfg, drain_lanes_override)
         core = LiteNPUCore(
-            cfg        = cfg,
-            wb_rd      = wb_rd,
-            wb_wr      = wb_wr,
-            fifo_depth = fifo_depth,
-            with_irq   = with_irq,
+            cfg                  = cfg,
+            wb_rd                = wb_rd,
+            wb_wr                = wb_wr,
+            fifo_depth           = fifo_depth,
+            with_irq             = with_irq,
+            drain_lanes_override = drain_lanes_override,
         )
         soc.bus.add_master(name=f"{name}_rd", master=wb_rd)
         soc.bus.add_master(name=f"{name}_wr", master=wb_wr)

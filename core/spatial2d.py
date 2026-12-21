@@ -30,6 +30,69 @@ from litenpu.core.subengine import (
 
 # WP3.3 SP-3H Helpers ------------------------------------------------------------------------------
 
+def _mul_u16_u5_shift_add(owner, x16, y5, name: str):
+    """Exact unsigned 16-bit x 5-bit product as a combinational shift-add tree (24-bit result).
+
+    `x16 * y5 = sum_{i=0..4} (y5[i] ? (x16 << i) : 0)`.  For `x16 <= 65535`, `y5 <= 31`, the
+    product and every intermediate partial sum are `<= 65535 * 31 = 2,031,585 < 2^21 < 2^24`,
+    so all 24-bit assignments are exact with no wrap.  Zero latency / zero FFs / zero DSPs.
+    """
+    if not isinstance(x16, Signal) or x16.nbits != 16 or not isinstance(y5, Signal) or y5.nbits != 5:
+        raise ValueError("_mul_u16_u5_shift_add requires 16-bit unsigned x16 and 5-bit unsigned y5")
+    terms = []
+    for i in range(5):
+        t = Signal(24, name=f"{name}_t{i}")
+        shifted = Cat(Constant(0, i), x16) if i else x16
+        owner.comb += t.eq(Mux(y5[i], shifted, Constant(0, 24)))
+        terms.append(t)
+    s01   = Signal(24, name=f"{name}_s01")
+    s23   = Signal(24, name=f"{name}_s23")
+    s0123 = Signal(24, name=f"{name}_s0123")
+    res   = Signal(24, name=name)
+    owner.comb += [
+        s01.eq(terms[0] + terms[1]),
+        s23.eq(terms[2] + terms[3]),
+        s0123.eq(s01 + s23),
+        res.eq(s0123 + terms[4]),
+    ]
+    return res
+
+
+def _const_mul_u(owner, x, c: int, width: int, name: str):
+    """Return a `width`-bit unsigned Signal equal to `(x * c) mod 2^width` using shift-add only.
+
+    Explicitly avoids a hardware `*` operator for elaboration-time integer constants while
+    preserving exact modulo-`2^width` semantics for arbitrary non-power-of-two `c` as well as
+    pure wire/shift paths for `c == 0/1/power-of-two`.
+    """
+    if not isinstance(c, int) or isinstance(c, bool) or c < 0:
+        raise ValueError(f"_const_mul_u requires a non-negative int constant, got {c!r}")
+    if not isinstance(width, int) or width <= 0:
+        raise ValueError(f"_const_mul_u requires positive width, got {width!r}")
+    out = Signal(width, name=name)
+    if c == 0:
+        owner.comb += out.eq(0)
+    elif c == 1:
+        owner.comb += out.eq(x)
+    elif (c & (c - 1)) == 0:
+        k = c.bit_length() - 1
+        owner.comb += out.eq(Cat(Constant(0, k), x))
+    else:
+        bit_positions = [b for b in range(c.bit_length()) if (c >> b) & 1]
+        acc = []
+        for b in bit_positions:
+            term = Signal(width, name=f"{name}_a{b}")
+            owner.comb += term.eq(Cat(Constant(0, b), x) if b else x)
+            acc.append(term)
+        s = acc[0]
+        for idx, term in enumerate(acc[1:]):
+            nxt = Signal(width, name=f"{name}_s{idx}")
+            owner.comb += nxt.eq(s + term)
+            s = nxt
+        owner.comb += out.eq(s)
+    return out
+
+
 class _ExplicitResetFSM(FSM):
     """FSM with a module-level synchronous reset appended after normal sync updates.
 
@@ -506,6 +569,21 @@ class Spatial2DUnit(LiteXModule):
         excl_num_sc_r = Signal((64, True), reset_less=True)
         div_res_vec   = [Signal((32, True), name=f"sp_div_res_l{l}", reset_less=True) for l in range(ln)]
 
+        # Job-constant zero-point terms shared by the border-exclude pipeline (`SP_INIT_ADD` /
+        # `EXCL_CHECK_ROW`), declared ahead of the FSM state actions for early hoisting.
+        in_zp_val9 = Signal((9, True))
+        denom_s21  = Signal((21, True))
+        self.comb += [
+            in_zp_val9.eq(
+                Mux(
+                    in_is_u8_r,
+                    Cat(in_zp_raw_r, Constant(0, 1)),
+                    Cat(in_zp_s8_r, in_zp_s8_r[7]),
+                )
+            ),
+            denom_s21.eq(Cat(denom_cnt[0:20], Constant(0, 1))),
+        ]
+
         # Incremental Signed Coordinate & Bounds Logic (`0` DSPs in `IM2COL_COORD` / `RED_COORD`) --
         oh_start_sh_r = Signal(24,          reset_less=True)
         ow_start_sw_r = Signal(24,          reset_less=True)
@@ -729,8 +807,11 @@ class Spatial2DUnit(LiteXModule):
 
         # Helper Case tables for indexed register arrays.
         im2col_act_adr = Signal(act_addr_bits)
+        im2col_row_prod = _const_mul_u(
+            self, row_idx, act_row_words, act_addr_bits, "sp_im2col_row_prod"
+        )
         self.comb += [
-            im2col_act_adr.eq((row_idx * act_row_words + beat_idx)[:act_addr_bits]),
+            im2col_act_adr.eq((im2col_row_prod + beat_idx)[:act_addr_bits]),
             self.act_wr_adr.eq(im2col_act_adr),
         ]
 
@@ -764,10 +845,20 @@ class Spatial2DUnit(LiteXModule):
         lb_fill_addr = Signal(addr_bits, reset_less=True)
         lb_pix_off_w = Signal(slot_bits)
 
+        c_im_words = act_row_words & 0xFF
+        c_tn_words = tn_words & 0xFF
+        if c_im_words == c_tn_words:
+            sl_tot_prod = _const_mul_u(self, in_w_r, c_im_words, 32, "sp_sl_tot_w")
+        else:
+            sl_tot_w_im = _const_mul_u(self, in_w_r, c_im_words, 32, "sp_sl_tot_w_im")
+            sl_tot_w_tn = _const_mul_u(self, in_w_r, c_tn_words, 32, "sp_sl_tot_w_tn")
+            sl_tot_prod = Signal(32, name="sp_sl_tot_w")
+            self.comb += sl_tot_prod.eq(Mux(is_im2col_lat, sl_tot_w_im, sl_tot_w_tn))
+
         self.comb += [
             sl_words_c.eq(Mux(is_im2col_lat, Constant(act_row_words, 8), Constant(tn_words, 8))),
             full_words_c.eq(in_row_bytes >> dma_shift),
-            sl_tot_w_c.eq(in_w_r * sl_words_c),
+            sl_tot_w_c.eq(sl_tot_prod),
         ]
         if has_linebuf:
             cblk_words_lo = Signal(slot_bits)
@@ -905,12 +996,8 @@ class Spatial2DUnit(LiteXModule):
             ),
         )
 
-        init_oh_sh = Signal(24)
-        init_ow_sw = Signal(24)
-        self.comb += [
-            init_oh_sh.eq(oh_start_r * eff_sh_r),
-            init_ow_sw.eq(ow_start_r * eff_sw_r),
-        ]
+        init_oh_sh = _mul_u16_u5_shift_add(self, oh_start_r, eff_sh_r, "init_oh_sh")
+        init_ow_sw = _mul_u16_u5_shift_add(self, ow_start_r, eff_sw_r, "init_ow_sw")
 
         sp_init_lb_stmts = (
             [
@@ -954,6 +1041,9 @@ class Spatial2DUnit(LiteXModule):
 
         fsm.act("SP_INIT_ADD",
             NextValue(in_row_bytes, in_rb_lo_r + Cat(Constant(0, 16), in_rb_hi_r)),
+            If(~is_im2col_lat,
+                NextValue(excl_den_zp, denom_s21 * in_zp_val9),
+            ),
             If(self.dma_err,
                 NextState("IDLE"),
             ).Else(
@@ -1495,20 +1585,12 @@ class Spatial2DUnit(LiteXModule):
         #   sequential divider so zero 16:1 muxes, DSPs, or 64-bit adders chain combinationally.
         # ------------------------------------------------------------------------------------------
         eff_den_u16   = Signal(16)
-        in_zp_val9    = Signal((9, True))
         excl_diff_s64 = Signal((64, True))
         denom_s64     = Signal((64, True))
         excl_abs_u64  = Signal(64)
 
         self.comb += [
             eff_den_u16.eq(Mux(cur_vcnt_r == 0, Constant(1, 16), cur_vcnt_r)),
-            in_zp_val9.eq(
-                Mux(
-                    in_is_u8_r,
-                    Cat(in_zp_raw_r, Constant(0, 1)),
-                    Cat(in_zp_s8_r, in_zp_s8_r[7]),
-                )
-            ),
             excl_diff_s64.eq(Cat(excl_diff_r, Replicate(excl_diff_r[31], 32))),
             denom_s64.eq(Cat(denom_cnt, Constant(0, 32))),
             excl_abs_u64.eq(Mux(excl_num_sc_r[63], -excl_num_sc_r, excl_num_sc_r)),
@@ -1533,10 +1615,8 @@ class Spatial2DUnit(LiteXModule):
         }
 
         eff_den_s17 = Signal((17, True))
-        denom_s21   = Signal((21, True))
         self.comb += [
             eff_den_s17.eq(Cat(eff_den_u16, Constant(0, 1))),
-            denom_s21.eq(Cat(denom_cnt[0:20], Constant(0, 1))),
         ]
 
         fsm.act("EXCL_LATCH_ROW",
@@ -1558,6 +1638,7 @@ class Spatial2DUnit(LiteXModule):
                 NextValue(row_idx, row_idx + 1),
                 NextState("EXCL_LATCH_ROW"),
             ).Else(
+                NextValue(excl_vcnt_zp, Cat(eff_den_u16, Constant(0, 1)) * in_zp_val9),
                 NextValue(ng_idx,       0),
                 NextValue(div_lane_idx, 0),
                 NextValue(div_den_u32,  eff_den_u16),
@@ -1570,8 +1651,6 @@ class Spatial2DUnit(LiteXModule):
                 NextState("IDLE"),
             ).Else(
                 NextValue(excl_old_r,   div_cur_old),
-                NextValue(excl_vcnt_zp, Cat(div_den_u32[0:16], Constant(0, 1)) * in_zp_val9),
-                NextValue(excl_den_zp,  denom_s21 * in_zp_val9),
                 NextState("EXCL_PREP_1"),
             ),
         )

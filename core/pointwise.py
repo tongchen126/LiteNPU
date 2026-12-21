@@ -518,19 +518,26 @@ class PointwiseEngine(LiteXModule):
         ]
 
         def _commit_ld_slot_and_advance() -> list:
+            # `chunks_per_dma = 2^sub_sh` is elaboration-time power-of-two; use an exact
+            # zero-low-bit concatenation shift instead of a hardware multiply.
+            slot_vecs_expr = (
+                ld_pw_words
+                if chunks_per_dma == 1 else
+                Cat(Constant(0, sub_sh), ld_pw_words)
+            )
             return [
                 If(ld_slot,
                     set_slot1.eq(1),
                     NextValue(slot_out_addr[1],  ld_pw_out_base + ld_pw_col_off),
                     NextValue(slot_words[1],     ld_pw_words),
-                    NextValue(slot_vecs[1],      ld_pw_words * chunks_per_dma),
+                    NextValue(slot_vecs[1],      slot_vecs_expr),
                     NextValue(slot_final[1],     pw_col_end & pw_row_end),
                     NextValue(slot_src2_zero[1], bcast_fits_r),
                 ).Else(
                     set_slot0.eq(1),
                     NextValue(slot_out_addr[0],  ld_pw_out_base + ld_pw_col_off),
                     NextValue(slot_words[0],     ld_pw_words),
-                    NextValue(slot_vecs[0],      ld_pw_words * chunks_per_dma),
+                    NextValue(slot_vecs[0],      slot_vecs_expr),
                     NextValue(slot_final[0],     pw_col_end & pw_row_end),
                     NextValue(slot_src2_zero[0], bcast_fits_r),
                 ),

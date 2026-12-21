@@ -65,6 +65,146 @@ from litenpu.core.cmd_ring import CommandRing
 
 # Tile Engine --------------------------------------------------------------------------------------
 
+def _is_pow2_int(value: int) -> bool:
+    return isinstance(value, int) and value > 0 and (value & (value - 1)) == 0
+
+
+def epilogue_pair_sz_ok(tile_n: int, dma_bus_width: int, drain_lanes: int) -> bool:
+    """Return the `EpilogueParamBuffer` `pair_sz_ok` condition without instantiating buffers.
+
+    Mirrors `core/buffers.py::EpilogueParamBuffer`: paired `(2*p, 2*p+1)` lane `{wzp, shift}`
+    banks require even `drain_lanes`; on the fast unpack path, all `fld == 2` channels sharing a
+    pair bank within one DMA beat must also share the same row (`ch // drain_lanes`).
+    """
+    dma_bytes       = dma_bus_width // 8
+    u32_per_beat    = dma_bus_width // 32
+    epi_bytes       = ((12 * tile_n + dma_bytes - 1) // dma_bytes) * dma_bytes
+    epi_total_beats = epi_bytes // dma_bytes
+    epi_fast_unpack = u32_per_beat <= (3 * drain_lanes)
+    ok = (drain_lanes % 2) == 0
+    if ok and epi_fast_unpack:
+        for b_idx in range(epi_total_beats):
+            pair_rows = {}
+            for j in range(u32_per_beat):
+                w_idx = b_idx * u32_per_beat + j
+                ch    = w_idx // 3
+                fld   = w_idx % 3
+                if ch >= tile_n or fld != 2:
+                    continue
+                pair_idx = (ch % drain_lanes) // 2
+                row      = ch // drain_lanes
+                if pair_idx in pair_rows and pair_rows[pair_idx] != row:
+                    ok = False
+                    break
+            if not ok:
+                break
+    return ok
+
+
+def _check_drain_override_type_and_geometry(lanes_n: int, tile_n: int, drain_lanes_override):
+    """Validate type/power-of-two/lane-dependent rules shared by precheck and full validation."""
+    if isinstance(drain_lanes_override, bool) or not isinstance(drain_lanes_override, int):
+        raise TypeError(
+            "drain_lanes_override must be a Python int or None, "
+            f"got {type(drain_lanes_override).__name__}: {drain_lanes_override!r}"
+        )
+    dl = int(drain_lanes_override)
+    ln = int(lanes_n)
+    tn = int(tile_n)
+    if dl < 1 or not _is_pow2_int(dl):
+        raise ValueError(
+            f"drain_lanes_override={dl} must be a positive power of two "
+            f"(lanes_n={ln}, tile_n={tn})."
+        )
+    if dl > ln or dl > tn:
+        raise ValueError(
+            f"drain_lanes_override={dl} exceeds min(lanes_n, tile_n): "
+            f"lanes_n={ln}, tile_n={tn}."
+        )
+    if ln % dl != 0:
+        raise ValueError(
+            f"drain_lanes_override={dl} must divide lanes_n={ln} "
+            f"(sub_vecs={ln}/{dl} non-integer)."
+        )
+    sub_vecs = ln // dl
+    if not _is_pow2_int(sub_vecs):
+        raise ValueError(
+            f"drain_lanes_override={dl} yields non-power-of-two sub_vecs={sub_vecs} "
+            f"(lanes_n={ln}, tile_n={tn}); sub_vecs must be a power of two."
+        )
+    if tn % dl != 0:
+        raise ValueError(
+            f"drain_lanes_override={dl} must divide tile_n={tn}."
+        )
+    if (dl % 2) != 0:
+        raise ValueError(
+            f"drain_lanes_override={dl} rejected: EpilogueParamBuffer pair_sz_ok requires even "
+            f"drain_lanes (explicit dl=1 is not supported; legacy odd lanes_n/gcd=1 fallback is "
+            f"available only with default drain_lanes_override=None; lanes_n={ln}, tile_n={tn})."
+        )
+    return dl, sub_vecs
+
+
+def precheck_drain_lanes_override(lanes_n: int, tile_n: int, drain_lanes_override) -> None:
+    """Fail-fast override checks independent of the final `dma_bus_width` (for `add_litenpu`)."""
+    if drain_lanes_override is None:
+        return
+    _check_drain_override_type_and_geometry(lanes_n, tile_n, drain_lanes_override)
+
+
+def validate_drain_lanes_override(
+    lanes_n: int,
+    tile_n: int,
+    dma_bus_width: int,
+    drain_lanes_override,
+) -> int:
+    """Full explicit-override validation; default `None` is handled by `resolve_drain_lanes`."""
+    dl, sub_vecs = _check_drain_override_type_and_geometry(
+        lanes_n, tile_n, drain_lanes_override
+    )
+    ln = int(lanes_n)
+    tn = int(tile_n)
+    dw = int(dma_bus_width)
+    if dw <= 0 or (dw % 8) != 0:
+        raise ValueError(
+            f"drain_lanes_override={dl} requires byte-aligned positive dma_bus_width, got {dw}."
+        )
+    dma_bytes    = dw // 8
+    chunks       = dma_bytes // dl if (dma_bytes % dl) == 0 else -1
+    pair_sz_ok   = (
+        epilogue_pair_sz_ok(tn, dw, dl)
+        if (dl <= dma_bytes and dma_bytes % dl == 0 and tn % dl == 0)
+        else False
+    )
+    diag = (
+        f"drain_lanes_override={dl}, lanes_n={ln}, tile_n={tn}, "
+        f"dma_bus_width={dw}, dma_bytes={dma_bytes}, sub_vecs={sub_vecs}, "
+        f"chunks_per_dma={chunks}, pair_sz_ok={pair_sz_ok}"
+    )
+    if dl > dma_bytes:
+        raise ValueError(f"{diag}: drain_lanes_override must be <= dma_bytes.")
+    if dma_bytes % dl != 0:
+        raise ValueError(f"{diag}: drain_lanes_override must divide dma_bytes.")
+    if not _is_pow2_int(chunks):
+        raise ValueError(f"{diag}: chunks_per_dma must be a power of two.")
+    if not pair_sz_ok:
+        raise ValueError(
+            f"{diag}: EpilogueParamBuffer pair_sz_ok failed for explicit drain_lanes_override."
+        )
+    return dl
+
+
+def resolve_drain_lanes(cfg: HardwareConfig, drain_lanes_override=None) -> int:
+    """Resolve effective drain lanes: default `None` preserves `math.gcd(ln, dma_bytes)`."""
+    ln        = int(cfg.lanes_n)
+    tn        = int(cfg.tile_n)
+    dw        = int(cfg.dma_bus_width)
+    dma_bytes = dw // 8
+    if drain_lanes_override is None:
+        return math.gcd(ln, dma_bytes)
+    return validate_drain_lanes_override(ln, tn, dw, drain_lanes_override)
+
+
 def _retain_spatial2d_net_names(unit):
     """Return `unit` unchanged through an extra call frame.
 
@@ -170,7 +310,13 @@ class TileEngine(LiteXModule):
                        `NormReduceEngine` (`LAYERNORM`, `RMSNORM`, `ROW_SOFTMAX`).
       - `LOWBIT`: Adds `WeightUnpacker` (`W4A8` `INT4`/`UINT4` 2x-K MAC & `GROUP_QUANT`).
     """
-    def __init__(self, cfg: HardwareConfig | None = None, cmdq_depth: int = 32, cdc_mode: bool = False):
+    def __init__(
+        self,
+        cfg: HardwareConfig | None = None,
+        cmdq_depth: int = 32,
+        cdc_mode: bool = False,
+        drain_lanes_override: int | None = None,
+    ):
         if cfg is None:
             cfg = HardwareConfig()
         cfg.validate()
@@ -198,6 +344,10 @@ class TileEngine(LiteXModule):
                 f"Weight step width ({w_step_bits}b) and dma_bus_width ({cfg.dma_bus_width}b) "
                 "must be integer multiples of one another."
             )
+
+        # Fail closed before any submodule/CSR allocation. Default `None` returns exact
+        # `math.gcd(lanes_n, dma_bytes)` and leaves legacy odd/gcd=1 geometry untouched.
+        drain_lanes = resolve_drain_lanes(cfg, drain_lanes_override)
 
         self.cfg             = cfg
         has_pointwise        = HWFeature.POINTWISE in cfg.features
@@ -258,7 +408,6 @@ class TileEngine(LiteXModule):
         dw          = cfg.dma_bus_width
         k_steps     = tk // sk
         n_groups    = tn // ln
-        drain_lanes = math.gcd(ln, dma_bytes)
         n_vecs      = tn // drain_lanes
         sub_vecs    = ln // drain_lanes
 
