@@ -73,6 +73,7 @@ from litenpu.soc import (
     add_litenpu_sysmon_constants,
     litenpu_pcie_csr_map,
 )
+from litenpu.targets._cdc_xdc import _install_npu_cdc_xdc
 
 # Constants ----------------------------------------------------------------------------------------
 
@@ -82,7 +83,7 @@ _JTAG_CABLE = "digilent_hs2"
 # CRG ----------------------------------------------------------------------------------------------
 
 class _CRG(LiteXModule):
-    def __init__(self, platform, sys_clk_freq, npu_clk_freq=None):
+    def __init__(self, platform, sys_clk_freq, npu_clk_freq=None, with_cdc_xdc=False):
         self.rst          = Signal()
         self.cd_sys       = ClockDomain()
         self.cd_sys2x     = ClockDomain()
@@ -95,6 +96,7 @@ class _CRG(LiteXModule):
             int(round(float(npu_clk_freq))) != int(round(float(sys_clk_freq)))
         )
         self.has_npu_cd = has_npu_cd
+        vivado_toolchain = hasattr(getattr(platform, "toolchain", None), "additional_xdc_commands")
         if has_npu_cd:
             self.cd_npu     = ClockDomain()
             self.cd_npu_raw = ClockDomain()
@@ -127,8 +129,14 @@ class _CRG(LiteXModule):
                 self.cd_npu.clk.eq(self.cd_npu_raw.clk),
                 self.cd_npu.rst.eq(npu_rst_buf),
             ]
-            platform.add_false_path_constraints(self.cd_sys.clk, self.cd_npu_raw.clk)
-            platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
+            if with_cdc_xdc and vivado_toolchain:
+                # Phase 1 CDC surface: Gray counters and hold buses are constrained explicitly
+                # (see ``_install_npu_cdc_xdc`` in `_cdc_xdc.py`) instead of a coarse sys<->npu clock group.
+                platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
+                _install_npu_cdc_xdc(platform, sys_clk_freq, float(npu_clk_freq))
+            else:
+                platform.add_false_path_constraints(self.cd_sys.clk, self.cd_npu_raw.clk)
+                platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
 
         self.idelayctrl = S7IDELAYCTRL(self.cd_idelay)
 
@@ -144,6 +152,7 @@ class LiteNPUPCIeSoC(SoCCore):
         toolchain            = "vivado",
         sys_clk_freq         = 100e6,
         npu_clk_freq         = 125e6,
+        with_cdc_xdc         = False,
         ddram_width          = 32,
         nlanes               = 4,
         pcie_dma_addr_width  = 64,
@@ -214,7 +223,7 @@ class LiteNPUPCIeSoC(SoCCore):
         self.with_std_bios = bool(with_standard_bios)
 
         # CRG (Offline-Safe Onboard `clk200` MMCM) -------------------------------------------------
-        self.crg     = _CRG(platform, sys_clk_freq, npu_clk_freq=npu_clk_freq)
+        self.crg     = _CRG(platform, sys_clk_freq, npu_clk_freq=npu_clk_freq, with_cdc_xdc=with_cdc_xdc)
         eff_npu_freq = float(npu_clk_freq) if self.crg.has_npu_cd else float(sys_clk_freq)
         npu_cd       = "npu" if self.crg.has_npu_cd else "sys"
 
@@ -484,6 +493,7 @@ def main():
     parser = LiteXArgumentParser(platform=hyvision_pcie_opt01_revf.Platform, description="LiteNPU PCIe Gen2 Accelerator SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency in Hz.")
     parser.add_target_argument("--npu-clk-freq",           default=125e6, type=float,                                   help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
+    parser.add_target_argument("--with-cdc-xdc",           action="store_true",                                         help="Enable Phase 1 CDC XDC constraints (Vivado, async NPU clock).")
     parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MiB, 32=256MiB).")
     parser.add_target_argument("--nlanes",                 default=4, type=int, choices=[1, 2, 4],                      help="PCIe Gen2 lane count (1, 2, or 4).")
     parser.add_target_argument("--pcie-dma-addr-width",    default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64; 32 requires loading litenpu_npu.ko with dma_addr_bits=32).")
@@ -534,6 +544,7 @@ def main():
         toolchain              = args.toolchain,
         sys_clk_freq           = args.sys_clk_freq,
         npu_clk_freq           = args.npu_clk_freq,
+        with_cdc_xdc           = args.with_cdc_xdc,
         ddram_width            = args.ddram_width,
         nlanes                 = args.nlanes,
         pcie_dma_addr_width    = args.pcie_dma_addr_width,

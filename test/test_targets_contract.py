@@ -48,7 +48,7 @@ from litenpu.soc.board import (
 _REPO_ROOT   = Path(__file__).resolve().parent.parent
 _TARGETS_DIR = _REPO_ROOT / "targets"
 _NPU_PCI_C   = _REPO_ROOT / "driver" / "kernel" / "bus" / "npu_pci.c"
-_TARGETS     = sorted(p for p in _TARGETS_DIR.glob("*.py") if p.name != "__init__.py")
+_TARGETS     = sorted(p for p in _TARGETS_DIR.glob("*.py") if not p.name.startswith("_"))
 
 # Targets that are never loaded onto a board with `openFPGALoader`, hence export no JTAG cable.
 _JTAG_CABLE_EXEMPT = {

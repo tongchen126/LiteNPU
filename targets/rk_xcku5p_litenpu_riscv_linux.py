@@ -175,6 +175,7 @@ def main():
     parser = LiteXArgumentParser(platform=aliexpress_rk_xcku5p.Platform, description="LiteNPU RISC-V Linux (VexRiscvSMP) SoC on RK-XCKU5P.")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency.")
     parser.add_target_argument("--npu-clk-freq",           default=None, type=float,                                    help="Optional independent TileEngine clock frequency in Hz (0 or sys-clk-freq = synchronous).")
+    parser.add_target_argument("--with-cdc-xdc",           action="store_true",                                         help="Enable Phase 1 CDC XDC constraints (Vivado, async NPU clock).")
     parser.add_target_argument("--num-cores",              default=1, type=int,                                         help="Number of independent LiteNPUCore instances (1..8).")
     parser.add_target_argument("--litenpu-mode",           default="auto", choices=["auto", "native", "wishbone"],      help="LiteNPU TensorDMA backend mode.")
     parser.add_target_argument("--features",               default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
@@ -228,6 +229,7 @@ def main():
         toolchain              = args.toolchain,
         sys_clk_freq           = args.sys_clk_freq,
         npu_clk_freq           = args.npu_clk_freq,
+        with_cdc_xdc           = args.with_cdc_xdc,
         with_wishbone_memory   = bool(getattr(args, "with_wishbone_memory", False)),
         num_cores              = args.num_cores,
         litenpu_mode           = args.litenpu_mode,

@@ -47,8 +47,8 @@ _SCRIPTS_DIR = (
 
 
 def _target_module_stems() -> set[str]:
-    """Module names of all board target scripts (`targets/*.py` without `__init__`)."""
-    return {p.stem for p in (_LITENPU_DIR / "targets").glob("*.py") if p.name != "__init__.py"}
+    """Module names of all board target scripts (`targets/*.py`, excluding private helpers)."""
+    return {p.stem for p in (_LITENPU_DIR / "targets").glob("*.py") if not p.name.startswith("_")}
 
 
 def _strings_in(node: ast.AST) -> list[str]:

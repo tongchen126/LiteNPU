@@ -52,6 +52,7 @@ from litedram.modules import MT40A512M16
 from litedram.phy import usddrphy
 
 from litenpu.soc import add_litenpu, add_litenpu_jtag_cable, add_litenpu_sysmon_constants
+from litenpu.targets._cdc_xdc import _install_npu_cdc_xdc
 
 # Constants ----------------------------------------------------------------------------------------
 
@@ -65,7 +66,7 @@ _JTAG_CABLE = "ft2232"
 # CRG ----------------------------------------------------------------------------------------------
 
 class _CRG(LiteXModule):
-    def __init__(self, platform, sys_clk_freq, npu_clk_freq=None):
+    def __init__(self, platform, sys_clk_freq, npu_clk_freq=None, with_cdc_xdc=False):
         self.rst       = Signal()
         self.cd_sys    = ClockDomain()
         self.cd_sys4x  = ClockDomain()
@@ -78,6 +79,7 @@ class _CRG(LiteXModule):
             int(round(float(npu_clk_freq))) != int(round(float(sys_clk_freq)))
         )
         self.has_npu_cd = has_npu_cd
+        vivado_toolchain = hasattr(getattr(platform, "toolchain", None), "additional_xdc_commands")
         if has_npu_cd:
             self.cd_npu     = ClockDomain()
             self.cd_npu_raw = ClockDomain()
@@ -124,8 +126,14 @@ class _CRG(LiteXModule):
                 self.cd_npu.clk.eq(self.cd_npu_raw.clk),
                 self.cd_npu.rst.eq(npu_rst_buf),
             ]
-            platform.add_false_path_constraints(self.cd_sys.clk, self.cd_npu_raw.clk)
-            platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
+            if with_cdc_xdc and vivado_toolchain:
+                # Phase 1 CDC surface: Gray counters and hold buses are constrained explicitly
+                # (see ``_install_npu_cdc_xdc`` in `_cdc_xdc.py`) instead of a coarse sys<->npu clock group.
+                platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
+                _install_npu_cdc_xdc(platform, sys_clk_freq, float(npu_clk_freq))
+            else:
+                platform.add_false_path_constraints(self.cd_sys.clk, self.cd_npu_raw.clk)
+                platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
 
         # Also releases `cd_sys` reset once IDELAYCTRL is ready.
         self.idelayctrl = USPIDELAYCTRL(cd_ref=self.cd_idelay, cd_sys=self.cd_sys)
@@ -204,6 +212,7 @@ class LiteNPUSoC(SoCCore):
         toolchain        = "vivado",
         sys_clk_freq     = 100e6,
         npu_clk_freq     = None,
+        with_cdc_xdc     = False,
         num_cores        = 1,
         litenpu_mode     = "auto",
         features         = "CNN",
@@ -239,7 +248,7 @@ class LiteNPUSoC(SoCCore):
         eff_npu_freq = float(npu_clk_freq) if npu_clk_freq else float(sys_clk_freq)
 
         # CRG --------------------------------------------------------------------------------------
-        self.crg = _CRG(platform, sys_clk_freq, npu_clk_freq=npu_clk_freq)
+        self.crg = _CRG(platform, sys_clk_freq, npu_clk_freq=npu_clk_freq, with_cdc_xdc=with_cdc_xdc)
         npu_cd   = "npu" if self.crg.has_npu_cd else "sys"
 
         # SoCCore ----------------------------------------------------------------------------------
@@ -322,6 +331,7 @@ def main():
     parser = LiteXArgumentParser(platform=aliexpress_rk_xcku5p.Platform, description="LiteNPU Bare-Metal SoC on RK-XCKU5P.")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency.")
     parser.add_target_argument("--npu-clk-freq",           default=None, type=float,                                    help="Optional independent TileEngine clock frequency in Hz (0 or sys-clk-freq = synchronous).")
+    parser.add_target_argument("--with-cdc-xdc",           action="store_true",                                         help="Enable Phase 1 CDC XDC constraints (Vivado, async NPU clock).")
     parser.add_target_argument("--num-cores",              default=1, type=int,                                         help="Number of independent LiteNPUCore instances (1..8).")
     parser.add_target_argument("--litenpu-mode",           default="auto", choices=["auto", "native", "wishbone"],      help="LiteNPU TensorDMA backend mode.")
     parser.add_target_argument("--features",               default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
@@ -362,6 +372,7 @@ def main():
         toolchain              = args.toolchain,
         sys_clk_freq           = args.sys_clk_freq,
         npu_clk_freq           = args.npu_clk_freq,
+        with_cdc_xdc           = args.with_cdc_xdc,
         num_cores              = args.num_cores,
         litenpu_mode           = args.litenpu_mode,
         features               = args.features,

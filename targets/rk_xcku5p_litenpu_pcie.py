@@ -82,6 +82,7 @@ class LiteNPUPCIeSoC(SoCCore):
         toolchain            = "vivado",
         sys_clk_freq         = 100e6,
         npu_clk_freq         = 125e6,
+        with_cdc_xdc         = False,
         pcie_speed           = "gen3",
         pcie_dma_addr_width  = 64,
         dma_buffering_depth  = 1024,
@@ -121,7 +122,7 @@ class LiteNPUPCIeSoC(SoCCore):
         self.with_std_bios = bool(with_standard_bios)
 
         # CRG (Offline-Safe Onboard `clk200` MMCM) -------------------------------------------------
-        self.crg     = _CRG(platform, sys_clk_freq, npu_clk_freq=npu_clk_freq)
+        self.crg     = _CRG(platform, sys_clk_freq, npu_clk_freq=npu_clk_freq, with_cdc_xdc=with_cdc_xdc)
         eff_npu_freq = float(npu_clk_freq) if self.crg.has_npu_cd else float(sys_clk_freq)
         npu_cd       = "npu" if self.crg.has_npu_cd else "sys"
 
@@ -305,6 +306,7 @@ def main():
     parser = LiteXArgumentParser(platform=aliexpress_rk_xcku5p.Platform, description="LiteNPU PCIe Accelerator SoC on RK-XCKU5P.")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency in Hz.")
     parser.add_target_argument("--npu-clk-freq",           default=125e6, type=float,                                   help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
+    parser.add_target_argument("--with-cdc-xdc",           action="store_true",                                         help="Enable Phase 1 CDC XDC constraints (Vivado, async NPU clock).")
     parser.add_target_argument("--pcie-speed",             default="gen3", choices=["gen2", "gen3"],                    help="PCIe link speed (x4 lanes).")
     parser.add_target_argument("--pcie-dma-addr-width",    default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64; 32 requires loading litenpu_npu.ko with dma_addr_bits=32).")
     parser.add_target_argument("--dma-buffering-depth",    default=1024, type=int,                                      help="LitePCIeDMA stream buffering FIFO size in bytes.")
@@ -354,6 +356,7 @@ def main():
         toolchain              = args.toolchain,
         sys_clk_freq           = args.sys_clk_freq,
         npu_clk_freq           = args.npu_clk_freq,
+        with_cdc_xdc           = args.with_cdc_xdc,
         pcie_speed             = args.pcie_speed,
         pcie_dma_addr_width    = args.pcie_dma_addr_width,
         dma_buffering_depth    = args.dma_buffering_depth,
