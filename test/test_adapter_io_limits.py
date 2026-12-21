@@ -41,6 +41,7 @@ from adapters.executorch.aot_partitioner import compile_subgraph_to_delegate_blo
 from test.harness import OnnxQDQGraphBuilder
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_ADAPTERS_COMMON_DIR = _REPO_ROOT / "adapters" / "common"
 _IO_COUNT = 17
 _IO_ELEMS = 16
 _MOCK_URI = "mock://?features=0x3&onchip_kb=64"
@@ -1272,7 +1273,7 @@ class TestAdapterIoLimits(unittest.TestCase):
             cxx, "-std=c++17", "-O1", "-g",
             "-fsanitize=address,undefined", "-fno-exceptions", "-fno-rtti",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{et_dir}",
+            f"-I{inc_dir}", f"-I{et_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             "-c", str(et_dir / "litenpu_et_backend.cpp"),
             "-o", str(adapter_obj),
         ])
@@ -1282,7 +1283,7 @@ class TestAdapterIoLimits(unittest.TestCase):
             cxx, "-std=c++17", "-O1", "-g",
             "-fsanitize=address,undefined",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{et_dir}",
+            f"-I{inc_dir}", f"-I{et_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             str(src), str(adapter_obj),
             "-Wl,--whole-archive", str(self._driver), "-Wl,--no-whole-archive",
             "-pthread", "-lm", "-o", str(bin_path),
@@ -1307,7 +1308,7 @@ class TestAdapterIoLimits(unittest.TestCase):
         comp_adapter = _run([
             cxx, "-std=c++17", "-O1", "-g", "-fno-exceptions", "-fno-rtti",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{et_dir}",
+            f"-I{inc_dir}", f"-I{et_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             "-c", str(et_dir / "litenpu_et_backend.cpp"),
             "-o", str(adapter_obj),
         ])
@@ -1316,7 +1317,7 @@ class TestAdapterIoLimits(unittest.TestCase):
         comp = _run([
             cxx, "-std=c++17", "-O1", "-g",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{et_dir}",
+            f"-I{inc_dir}", f"-I{et_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             str(src), str(adapter_obj),
             "-Wl,--whole-archive", str(self._driver), "-Wl,--no-whole-archive",
             "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=posix_memalign",
@@ -1361,7 +1362,7 @@ class TestAdapterIoLimits(unittest.TestCase):
             "-DC10_USING_CUSTOM_GENERATED_MACROS",
             "-DET_LOG_ENABLED=0",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{et_dir}",
+            f"-I{inc_dir}", f"-I{et_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             "-isystem", str(et_src_link),
             "-isystem", str(et_src / "runtime" / "core" / "portable_type" / "c10"),
             "-isystem", str(et_cmake_include),
@@ -1397,7 +1398,7 @@ class TestAdapterIoLimits(unittest.TestCase):
             cc, "-std=c99", "-O1", "-g",
             "-DLITENPU_ORT_FORCE_FALLBACK_ABI=1",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{ort_dir}",
+            f"-I{inc_dir}", f"-I{ort_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
         ]
 
         # ASAN+UBSAN run for 0-ULP + clean create/destroy lifecycle.
@@ -1431,6 +1432,61 @@ class TestAdapterIoLimits(unittest.TestCase):
         self.assertEqual(run_alloc.returncode, 0, f"ORT alloc probe failed:\n{run_alloc.stdout}\n{run_alloc.stderr}")
         self.assertIn("PASS ORT_GT16_IO_DIRECT_POOL_0ULP", run_alloc.stdout)
         self.assertIn("ORT_ALLOC steady_pool_compute heap_count=0 heap_bytes=0", run_alloc.stdout)
+
+    def test_05_shared_adapter_io_header_strict_c99_cpp17(self) -> None:
+        """Shared adapter IO header compiles strict C99/C++17 and replaces ORT/ET duplicates."""
+        cc, cxx, inc_dir = self._tools()
+        work = self._work / "adapter_io_common"
+        work.mkdir(parents=True, exist_ok=True)
+        unit_source = (
+            '#include <stdint.h>\n'
+            '#include "litenpu.h"\n'
+            '#include "litenpu_adapter_io.h"\n'
+            'int litenpu_adapter_header_only_probe(void)\n'
+            '{\n'
+            '    return (int)litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_INT8) +\n'
+            '           (int)litenpu_adapter_hw_uri_count();\n'
+            '}\n'
+        )
+        for lang, tool, std, ext in (
+            ("c99", cc, "-std=c99", "c"),
+            ("cpp17", cxx, "-std=c++17", "cpp"),
+        ):
+            with self.subTest(lang=lang):
+                unit = work / f"adapter_io_only.{ext}"
+                obj = work / f"adapter_io_only_{lang}.o"
+                unit.write_text(unit_source, encoding="utf-8")
+                comp = _run([
+                    tool, std, "-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
+                    f"-I{inc_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
+                    "-c", str(unit), "-o", str(obj),
+                ])
+                self.assertEqual(
+                    comp.returncode, 0,
+                    f"shared adapter IO header strict {lang} compile failed:\n{comp.stderr}",
+                )
+
+        ort_src = (_REPO_ROOT / "adapters" / "onnxruntime" / "litenpu_ort_custom_op.c").read_text(
+            encoding="utf-8"
+        )
+        et_src = (_REPO_ROOT / "adapters" / "executorch" / "litenpu_et_backend.cpp").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('#include "../common/litenpu_adapter_io.h"', ort_src)
+        self.assertIn('#include "../common/litenpu_adapter_io.h"', et_src)
+        for token in ("k_hw_uris", "ort_dtype_elem_bytes", "ort_io_raw_shape", "ort_select_view_layout"):
+            self.assertNotIn(token, ort_src)
+        for token in (
+            "kHwUris", "EtViewLayoutChoice", "select_et_view_layout",
+            "uint32_t dtype_elem_bytes", "bool view_is_contiguous",
+            "bool io_raw_shape", "bool strides_match_raw_physical",
+            "bool probe_uri_available",
+        ):
+            self.assertNotIn(token, et_src)
+        self.assertIn("litenpu_adapter_select_view_layout(", ort_src)
+        self.assertIn("litenpu_adapter_select_view_layout(", et_src)
+        self.assertIn("litenpu_adapter_hw_uri_count()", ort_src)
+        self.assertIn("litenpu_adapter_hw_uri_count()", et_src)
 
 
 if __name__ == "__main__":

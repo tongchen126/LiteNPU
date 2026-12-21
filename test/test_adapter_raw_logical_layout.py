@@ -43,6 +43,7 @@ from test.harness.distributions import quantize_input_nchw_to_nhwc
 from test.harness.models import OnnxQDQGraphBuilder
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+_ADAPTERS_COMMON_DIR = _REPO_ROOT / "adapters" / "common"
 _MOCK_URI = "mock://?features=0x3&onchip_kb=64"
 _IN_C, _IN_H, _IN_W = 16, 2, 4
 _OUT_C, _OUT_H, _OUT_W = 8, 2, 4
@@ -106,6 +107,491 @@ int adapter_test_analyze_view(const void *info_p, const void *view_p,
 }
 """
 
+
+_ADAPTER_IO_HELPER_PROBE_C = r"""#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "litenpu.h"
+#include "litenpu_adapter_io.h"
+
+static int g_fail = 0;
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            printf("FAIL line %d: %s\n", __LINE__, #cond);                   \
+            g_fail = 1;                                                      \
+        }                                                                    \
+    } while (0)
+
+static void init_info_4d(
+    litenpu_io_info_t *info,
+    uint8_t            dtype,
+    uint8_t            layout,
+    uint32_t           d0,
+    uint32_t           d1,
+    uint32_t           d2,
+    uint32_t           d3,
+    uint32_t           byte_size,
+    uint32_t           row_stride_bytes,
+    uint8_t            prepack_kind)
+{
+    memset(info, 0, sizeof(*info));
+    info->dtype             = dtype;
+    info->layout            = layout;
+    info->ndim              = 4u;
+    info->shape[0]          = d0;
+    info->shape[1]          = d1;
+    info->shape[2]          = d2;
+    info->shape[3]          = d3;
+    info->byte_size         = byte_size;
+    info->row_stride_bytes  = row_stride_bytes;
+    info->prepack_kind      = prepack_kind;
+}
+
+static void init_info_3d(
+    litenpu_io_info_t *info,
+    uint8_t            dtype,
+    uint8_t            layout,
+    uint32_t           d0,
+    uint32_t           d1,
+    uint32_t           d2,
+    uint32_t           byte_size)
+{
+    memset(info, 0, sizeof(*info));
+    info->dtype           = dtype;
+    info->layout          = layout;
+    info->ndim            = 3u;
+    info->shape[0]        = d0;
+    info->shape[1]        = d1;
+    info->shape[2]        = d2;
+    info->byte_size       = byte_size;
+    info->prepack_kind    = (uint8_t)LITENPU_IO_PREPACK_NONE;
+}
+
+static void init_info_2d(
+    litenpu_io_info_t *info,
+    uint8_t            dtype,
+    uint8_t            layout,
+    uint32_t           d0,
+    uint32_t           d1,
+    uint32_t           byte_size)
+{
+    memset(info, 0, sizeof(*info));
+    info->dtype           = dtype;
+    info->layout          = layout;
+    info->ndim            = 2u;
+    info->shape[0]        = d0;
+    info->shape[1]        = d1;
+    info->byte_size       = byte_size;
+    info->prepack_kind    = (uint8_t)LITENPU_IO_PREPACK_NONE;
+}
+
+static void test_dtype_and_uris(void)
+{
+    CHECK(litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_INT8) == 1u);
+    CHECK(litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_UINT8) == 1u);
+    CHECK(litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_INT16) == 2u);
+    CHECK(litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_FP16) == 2u);
+    CHECK(litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_BF16) == 2u);
+    CHECK(litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_INT32) == 4u);
+    CHECK(litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_FP32) == 4u);
+    CHECK(litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_INT4) == 0u);
+    CHECK(litenpu_adapter_dtype_elem_bytes((uint8_t)LITENPU_DTYPE_UINT4) == 0u);
+    CHECK(litenpu_adapter_dtype_elem_bytes(0x00u) == 0u);
+    CHECK(litenpu_adapter_dtype_elem_bytes(0xFFu) == 0u);
+
+    CHECK(LITENPU_ADAPTER_HW_URI_COUNT == 2u);
+    CHECK(litenpu_adapter_hw_uri_count() == 2u);
+    CHECK(strcmp(litenpu_adapter_hw_uri(0u), "npu://") == 0);
+    CHECK(strcmp(litenpu_adapter_hw_uri(1u), "baremetal://") == 0);
+    CHECK(litenpu_adapter_hw_uri(2u) == NULL);
+    CHECK(!litenpu_adapter_probe_uri_available(NULL));
+    CHECK(!litenpu_adapter_probe_uri_available(""));
+    CHECK(!litenpu_adapter_probe_uri_available("no-such-scheme://"));
+    CHECK(litenpu_adapter_probe_uri_available("mock://?features=0x3&onchip_kb=64"));
+}
+
+static void test_io_raw_shape(void)
+{
+    litenpu_io_info_t info;
+    int64_t raw[LITENPU_TENSOR_MAX_DIMS];
+
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 1u, 16u, 2u, 4u, 128u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+    memset(raw, 0, sizeof(raw));
+    CHECK(litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    CHECK(raw[0] == 1 && raw[1] == 2 && raw[2] == 4 && raw[3] == 16);
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 3u, raw));
+    CHECK(!litenpu_adapter_io_raw_shape(NULL, 4u, raw));
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, NULL));
+
+    info.row_stride_bytes = 16u;
+    CHECK(litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    info.row_stride_bytes = 15u;
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    info.row_stride_bytes = 0u;
+    info.byte_size = 127u;
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    info.byte_size = 128u;
+    info.dtype = 0x00u;
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_FP32, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 1u, 4u, 2u, 2u, 64u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+    CHECK(litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    CHECK(raw[0] == 1 && raw[1] == 2 && raw[2] == 2 && raw[3] == 4);
+    info.row_stride_bytes = 16u;
+    CHECK(litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    info.row_stride_bytes = 12u;
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+
+    init_info_3d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCL,
+                 1u, 16u, 4u, 64u);
+    CHECK(litenpu_adapter_io_raw_shape(&info, 3u, raw));
+    CHECK(raw[0] == 1 && raw[1] == 4 && raw[2] == 16);
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+
+    init_info_2d(&info, (uint8_t)LITENPU_DTYPE_UINT8, (uint8_t)LITENPU_IO_LAYOUT_RAW,
+                 2u, 3u, 6u);
+    CHECK(litenpu_adapter_io_raw_shape(&info, 2u, raw));
+    CHECK(raw[0] == 2 && raw[1] == 3);
+
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_LOGICAL,
+                 1u, 2u, 3u, 4u, 24u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 1u, 16u, 2u, 0u, 0u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 1u, 0x80000000u, 1u, 1u, 128u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 65536u, 65536u, 1u, 1u, 0u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0u, 0u,
+                 (uint8_t)LITENPU_IO_PREPACK_NONE);
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 1u, 3u, 2u, 2u, 12u, 4u, (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC);
+    CHECK(litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    CHECK(raw[0] == 1 && raw[1] == 2 && raw[2] == 2 && raw[3] == 3);
+    info.row_stride_bytes = 2u;
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    info.row_stride_bytes = 3u;
+    CHECK(litenpu_adapter_io_raw_shape(&info, 4u, raw));
+
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_UINT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 1u, 3u, 2u, 2u, 12u, 3u, (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC);
+    CHECK(litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_FP32, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 1u, 3u, 2u, 2u, 48u, 12u, (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC);
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 1u, 3u, 2u, 2u, 12u, 3u, 2u);
+    CHECK(!litenpu_adapter_io_raw_shape(&info, 4u, raw));
+}
+
+static void test_contiguity_and_strides(void)
+{
+    int64_t shape3[3] = {2, 3, 4};
+    int64_t dense3[3] = {12, 4, 1};
+    int64_t zero3[3] = {0, 0, 0};
+    int64_t bad3[3] = {12, 4, 2};
+    int64_t neg3[3] = {12, 4, -1};
+    int64_t shape_zero[3] = {0, 3, 4};
+    int64_t shape2[2] = {2, 2};
+    int64_t dense2_fp32[2] = {8, 4};
+    int64_t bad2_fp32[2] = {8, 1};
+    int64_t ov_shape[2] = {2, 4611686018427387904LL};
+    int64_t ov_strides[2] = {0, 4};
+
+    CHECK(litenpu_adapter_view_is_contiguous(3u, shape3, dense3, 1u));
+    CHECK(litenpu_adapter_view_is_contiguous(3u, shape3, zero3, 1u));
+    CHECK(litenpu_adapter_view_is_contiguous(3u, shape_zero, zero3, 1u));
+    CHECK(!litenpu_adapter_view_is_contiguous(3u, shape_zero, dense3, 1u));
+    CHECK(!litenpu_adapter_view_is_contiguous(3u, shape3, bad3, 1u));
+    CHECK(!litenpu_adapter_view_is_contiguous(3u, shape3, neg3, 1u));
+    CHECK(litenpu_adapter_view_is_contiguous(2u, shape2, dense2_fp32, 4u));
+    CHECK(!litenpu_adapter_view_is_contiguous(2u, shape2, bad2_fp32, 4u));
+    CHECK(!litenpu_adapter_view_is_contiguous(2u, ov_shape, ov_strides, 4u));
+    CHECK(!litenpu_adapter_view_is_contiguous(0u, shape3, dense3, 1u));
+    CHECK(!litenpu_adapter_view_is_contiguous(3u, shape3, dense3, 0u));
+    CHECK(!litenpu_adapter_view_is_contiguous(3u, NULL, dense3, 1u));
+    CHECK(!litenpu_adapter_view_is_contiguous(3u, shape3, NULL, 1u));
+
+    {
+        litenpu_io_info_t info;
+        int64_t raw[LITENPU_TENSOR_MAX_DIMS];
+        int64_t shape[4] = {1, 16, 2, 4};
+        int64_t cl[4] = {128, 1, 64, 16};
+        int64_t dense[4] = {128, 8, 4, 1};
+        int64_t zeros[4] = {0, 0, 0, 0};
+        int64_t mismatch[4] = {128, 1, 64, 15};
+        int64_t singleton_zero[4] = {0, 1, 64, 16};
+
+        init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                     1u, 16u, 2u, 4u, 128u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+        CHECK(litenpu_adapter_io_raw_shape(&info, 4u, raw));
+        CHECK(litenpu_adapter_strides_match_raw_physical(&info, 4u, shape, cl, 1u, raw));
+        CHECK(litenpu_adapter_strides_match_raw_physical(&info, 4u, shape, singleton_zero, 1u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(&info, 4u, shape, dense, 1u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(&info, 4u, shape, zeros, 1u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(&info, 4u, shape, mismatch, 1u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(&info, 4u, shape, cl, 0u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(NULL, 4u, shape, cl, 1u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(&info, 4u, NULL, cl, 1u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(&info, 4u, shape, NULL, 1u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(&info, 4u, shape, cl, 1u, NULL));
+    }
+
+    {
+        litenpu_io_info_t info;
+        int64_t raw[LITENPU_TENSOR_MAX_DIMS];
+        int64_t shape[3] = {1, 16, 4};
+        int64_t nlc[3] = {64, 1, 16};
+        int64_t logical[3] = {64, 4, 1};
+
+        init_info_3d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCL,
+                     1u, 16u, 4u, 64u);
+        CHECK(litenpu_adapter_io_raw_shape(&info, 3u, raw));
+        CHECK(litenpu_adapter_strides_match_raw_physical(&info, 3u, shape, nlc, 1u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(&info, 3u, shape, logical, 1u, raw));
+    }
+
+    {
+        litenpu_io_info_t info;
+        int64_t raw[LITENPU_TENSOR_MAX_DIMS];
+        int64_t shape[2] = {2, 3};
+        int64_t dense[2] = {3, 1};
+
+        init_info_2d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_RAW,
+                     2u, 3u, 6u);
+        CHECK(litenpu_adapter_io_raw_shape(&info, 2u, raw));
+        CHECK(!litenpu_adapter_strides_match_raw_physical(&info, 2u, shape, dense, 1u, raw));
+    }
+}
+
+static void test_select_view_layout(void)
+{
+    litenpu_io_info_t info;
+    int64_t raw_out[LITENPU_TENSOR_MAX_DIMS];
+    int64_t raw_shape[4] = {1, 2, 4, 16};
+    int64_t logical_shape[4] = {1, 16, 2, 4};
+    int64_t cl_strides[4] = {128, 1, 64, 16};
+    int64_t cl_strides_fp32[4] = {512, 4, 256, 64};
+    int64_t dense_strides[4] = {128, 8, 4, 1};
+    int64_t raw_dense_strides[4] = {128, 64, 16, 1};
+    int64_t raw_bad_strides[4] = {128, 64, 16, 2};
+    int64_t zero_strides[4] = {0, 0, 0, 0};
+
+    init_info_4d(&info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                 1u, 16u, 2u, 4u, 128u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+
+    /* ORT path (byte_strides == NULL): dense contiguous tensor, no stride metadata. */
+    memset(raw_out, 0, sizeof(raw_out));
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, raw_shape, NULL, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+    CHECK(raw_out[0] == 1 && raw_out[1] == 2 && raw_out[2] == 4 && raw_out[3] == 16);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, raw_shape, NULL, NULL) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, logical_shape, NULL, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_FP32, 4u, raw_shape, NULL, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_FP32, 4u, logical_shape, NULL, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT16, 4u, raw_shape, NULL, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT4, 4u, raw_shape, NULL, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    CHECK(litenpu_adapter_select_view_layout(
+              NULL, (uint8_t)LITENPU_DTYPE_INT8, 4u, raw_shape, NULL, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, NULL, NULL, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+
+    /* ET path (explicit byte strides): RAW remap for channels-last logical shape. */
+    memset(raw_out, 0, sizeof(raw_out));
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, logical_shape, cl_strides, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_RAW_REMAP);
+    CHECK(raw_out[0] == 1 && raw_out[1] == 2 && raw_out[2] == 4 && raw_out[3] == 16);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, logical_shape, cl_strides, NULL) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_RAW_REMAP);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_FP32, 4u, logical_shape, cl_strides_fp32, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_RAW_REMAP);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, logical_shape, dense_strides, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, logical_shape, raw_bad_strides, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+
+    /* ET explicit-stride RAW-shaped dense/zero-stride tensors select RAW_SAME. */
+    memset(raw_out, 0, sizeof(raw_out));
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, raw_shape, raw_dense_strides, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+    CHECK(raw_out[0] == 1 && raw_out[1] == 2 && raw_out[2] == 4 && raw_out[3] == 16);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, raw_shape, raw_bad_strides, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT8, 4u, raw_shape, zero_strides, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+    CHECK(litenpu_adapter_select_view_layout(
+              &info, (uint8_t)LITENPU_DTYPE_INT4, 4u, raw_shape, raw_dense_strides, raw_out) ==
+          LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+
+    /* Symmetric NCHW shape: logical dense stays LOGICAL, channels-last remaps RAW. */
+    {
+        litenpu_io_info_t sym;
+        int64_t sym_shape[4] = {1, 4, 4, 4};
+        int64_t sym_logical_strides[4] = {64, 16, 4, 1};
+        int64_t sym_cl_strides[4] = {64, 1, 16, 4};
+        int64_t sym_cl_strides_fp32[4] = {256, 4, 64, 16};
+
+        init_info_4d(&sym, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                     1u, 4u, 4u, 4u, 64u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &sym, (uint8_t)LITENPU_DTYPE_INT8, 4u, sym_shape, NULL, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &sym, (uint8_t)LITENPU_DTYPE_INT8, 4u, sym_shape, sym_logical_strides, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &sym, (uint8_t)LITENPU_DTYPE_INT8, 4u, sym_shape, sym_cl_strides, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_REMAP);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &sym, (uint8_t)LITENPU_DTYPE_FP32, 4u, sym_shape, sym_cl_strides_fp32, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_REMAP);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &sym, (uint8_t)LITENPU_DTYPE_FP32, 4u, sym_shape, NULL, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    }
+
+    /* NCL channels-last explicit strides + FP32 logical bindings. */
+    {
+        litenpu_io_info_t ncl;
+        int64_t ncl_shape[3] = {1, 16, 4};
+        int64_t ncl_cl[3] = {64, 1, 16};
+        int64_t ncl_logical[3] = {64, 4, 1};
+        int64_t ncl_dense_raw[3] = {64, 16, 1};
+        int64_t ncl_raw_shape[3] = {1, 4, 16};
+
+        init_info_3d(&ncl, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCL,
+                     1u, 16u, 4u, 64u);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &ncl, (uint8_t)LITENPU_DTYPE_INT8, 3u, ncl_shape, ncl_cl, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_REMAP);
+        CHECK(raw_out[0] == 1 && raw_out[1] == 4 && raw_out[2] == 16);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &ncl, (uint8_t)LITENPU_DTYPE_INT8, 3u, ncl_shape, ncl_logical, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &ncl, (uint8_t)LITENPU_DTYPE_INT8, 3u, ncl_raw_shape, ncl_dense_raw, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+    }
+
+    /* FP32 binding metadata: raw-shaped FP32 selects RAW_SAME, logical selects LOGICAL. */
+    {
+        litenpu_io_info_t fpinfo;
+        int64_t fp_raw[4] = {1, 2, 2, 4};
+        int64_t fp_logical[4] = {1, 4, 2, 2};
+        int64_t fp_cl[4] = {64, 4, 32, 16};
+        int64_t fp_dense[4] = {64, 16, 8, 4};
+
+        init_info_4d(&fpinfo, (uint8_t)LITENPU_DTYPE_FP32, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                     1u, 4u, 2u, 2u, 64u, 0u, (uint8_t)LITENPU_IO_PREPACK_NONE);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &fpinfo, (uint8_t)LITENPU_DTYPE_FP32, 4u, fp_raw, NULL, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+        CHECK(raw_out[0] == 1 && raw_out[1] == 2 && raw_out[2] == 2 && raw_out[3] == 4);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &fpinfo, (uint8_t)LITENPU_DTYPE_FP32, 4u, fp_logical, NULL, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &fpinfo, (uint8_t)LITENPU_DTYPE_FP32, 4u, fp_logical, fp_cl, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_REMAP);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &fpinfo, (uint8_t)LITENPU_DTYPE_FP32, 4u, fp_logical, fp_dense, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    }
+
+    /* RAW binding layout and CH_PAD_NHWC prepack metadata flow through shared validation. */
+    {
+        litenpu_io_info_t raw_info;
+        litenpu_io_info_t prep;
+        int64_t raw2_shape[2] = {2, 3};
+        int64_t raw2_dense[2] = {3, 1};
+        int64_t prep_raw_shape[4] = {1, 2, 2, 3};
+        int64_t prep_logical_shape[4] = {1, 3, 2, 2};
+
+        init_info_2d(&raw_info, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_RAW,
+                     2u, 3u, 6u);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &raw_info, (uint8_t)LITENPU_DTYPE_INT8, 2u, raw2_shape, NULL, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &raw_info, (uint8_t)LITENPU_DTYPE_INT8, 2u, raw2_shape, raw2_dense, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &raw_info, (uint8_t)LITENPU_DTYPE_INT8, 2u, raw2_shape, zero_strides, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &raw_info, (uint8_t)LITENPU_DTYPE_INT8, 2u, raw2_shape,
+                  raw_bad_strides, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+
+        init_info_4d(&prep, (uint8_t)LITENPU_DTYPE_INT8, (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+                     1u, 3u, 2u, 2u, 12u, 4u, (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &prep, (uint8_t)LITENPU_DTYPE_INT8, 4u, prep_raw_shape, NULL, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_RAW_SAME);
+        CHECK(raw_out[0] == 1 && raw_out[1] == 2 && raw_out[2] == 2 && raw_out[3] == 3);
+        CHECK(litenpu_adapter_select_view_layout(
+                  &prep, (uint8_t)LITENPU_DTYPE_INT8, 4u, prep_logical_shape, NULL, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+
+        prep.row_stride_bytes = 2u;
+        CHECK(litenpu_adapter_select_view_layout(
+                  &prep, (uint8_t)LITENPU_DTYPE_INT8, 4u, prep_raw_shape, NULL, raw_out) ==
+              LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    test_dtype_and_uris();
+    test_io_raw_shape();
+    test_contiguity_and_strides();
+    test_select_view_layout();
+
+    if (g_fail != 0) {
+        return 1;
+    }
+    printf("PASS ADAPTER_IO_HELPER_SHARED\n");
+    return 0;
+}
+"""
 
 _ORT_LAYOUT_PROBE_C = r"""
 #include <stdint.h>
@@ -1656,7 +2142,7 @@ class TestAdapterRawLogicalLayout(unittest.TestCase):
             cc, "-std=c99", "-O1", "-g",
             "-DLITENPU_ORT_FORCE_FALLBACK_ABI=1",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{ort_dir}",
+            f"-I{inc_dir}", f"-I{ort_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             str(src), str(self._helper_obj),
             str(ort_dir / "litenpu_ort_custom_op.c"),
             "-Wl,--whole-archive", str(self._driver), "-Wl,--no-whole-archive",
@@ -1726,7 +2212,7 @@ class TestAdapterRawLogicalLayout(unittest.TestCase):
             "-DC10_USING_CUSTOM_GENERATED_MACROS",
             "-DET_LOG_ENABLED=0",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{et_dir}",
+            f"-I{inc_dir}", f"-I{et_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             "-isystem", str(et_src_link),
             "-isystem", str(et_src / "runtime" / "core" / "portable_type" / "c10"),
             "-isystem", str(et_cmake_include),
@@ -1798,7 +2284,7 @@ class TestAdapterRawLogicalLayout(unittest.TestCase):
             "-DC10_USING_CUSTOM_GENERATED_MACROS",
             "-DET_LOG_ENABLED=0",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{et_dir}",
+            f"-I{inc_dir}", f"-I{et_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             "-isystem", str(et_src_link),
             "-isystem", str(et_src / "runtime" / "core" / "portable_type" / "c10"),
             "-isystem", str(et_cmake_include),
@@ -1854,7 +2340,7 @@ class TestAdapterRawLogicalLayout(unittest.TestCase):
             cxx, "-std=c++17", "-O2", "-g",
             "-fno-exceptions", "-fno-rtti",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{et_dir}",
+            f"-I{inc_dir}", f"-I{et_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             "-c", str(et_dir / "litenpu_et_backend.cpp"),
             "-o", str(obj),
         ])
@@ -1866,11 +2352,58 @@ class TestAdapterRawLogicalLayout(unittest.TestCase):
             cc, "-std=c99", "-O2", "-g",
             "-DLITENPU_ORT_FORCE_FALLBACK_ABI=1",
             "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{ort_dir}",
+            f"-I{inc_dir}", f"-I{ort_dir}", f"-I{_ADAPTERS_COMMON_DIR}",
             "-c", str(ort_dir / "litenpu_ort_custom_op.c"),
             "-o", str(ort_obj),
         ])
         self.assertEqual(comp_ort.returncode, 0, f"ORT strict compile failed:\n{comp_ort.stderr}")
+
+    def test_05_shared_adapter_io_helper_c99_cpp17_and_et_strides_semantics(self) -> None:
+        """Shared ORT/ET adapter IO header compiles strict C99/C++17 and covers both layout paths."""
+        cc, cxx, inc_dir = self._tools()
+        common_dir = str(_ADAPTERS_COMMON_DIR)
+        work = self._work / "adapter_io_helper"
+        work.mkdir(parents=True, exist_ok=True)
+        src = _shot(work, "probe_adapter_io_helper.c", _ADAPTER_IO_HELPER_PROBE_C)
+
+        # Header-only compile smoke for both languages (no adapter translation units).
+        for lang, tool, std, obj_name in (
+            ("c99", cc, "-std=c99", "helper_c99.o"),
+            ("cpp17", cxx, "-std=c++17", "helper_cpp17.o"),
+        ):
+            with self.subTest(lang=lang):
+                obj = work / obj_name
+                comp = _run([
+                    tool, std, "-O2", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
+                    f"-I{inc_dir}", f"-I{common_dir}",
+                    "-c", str(src), "-o", str(obj),
+                ])
+                self.assertEqual(
+                    comp.returncode, 0,
+                    f"shared adapter IO helper strict {lang} compile failed:\n{comp.stderr}",
+                )
+
+        # Behavior probe: pure helper paths in C99 and C++17 (mock device linked only for USB URI probe).
+        for lang, tool, std in (("c99", cc, "-std=c99"), ("cpp17", cxx, "-std=c++17")):
+            with self.subTest(run=lang):
+                bin_path = work / f"probe_adapter_io_helper_{lang}"
+                comp = _run([
+                    tool, std, "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
+                    f"-I{inc_dir}", f"-I{common_dir}",
+                    str(src),
+                    "-Wl,--whole-archive", str(self._driver), "-Wl,--no-whole-archive",
+                    "-pthread", "-lm", "-o", str(bin_path),
+                ])
+                self.assertEqual(
+                    comp.returncode, 0,
+                    f"shared adapter IO helper {lang} probe compile failed:\n{comp.stderr}",
+                )
+                run = _run([str(bin_path)], timeout=60)
+                self.assertEqual(
+                    run.returncode, 0,
+                    f"shared adapter IO helper {lang} probe failed:\n{run.stdout}\n{run.stderr}",
+                )
+                self.assertIn("PASS ADAPTER_IO_HELPER_SHARED", run.stdout)
 
 
 if __name__ == "__main__":

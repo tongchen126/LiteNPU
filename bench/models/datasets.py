@@ -19,7 +19,7 @@ try:
 except ImportError:
     from common import get_build_dir
 
-from litenpu.bench.fixtures.mnist.dataset import generate_mnist28_dataset, load_idx_mnist
+from litenpu.mnist_dataset import generate_mnist28_dataset, load_idx_mnist
 
 
 DEFAULT_CACHE_DIR = get_build_dir("bench_cache")

@@ -48,8 +48,9 @@ OBJ_DIR := $(OUT_DIR)/obj
 include $(REPO_ROOT)/driver/ort.mk
 
 C_FLAGS   := -std=c99 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -Wall -Wextra -Werror \
-             -I$(REPO_ROOT)/driver/include -I$(HERE) $(ORT_CFLAGS) $(EXTRA_CFLAGS)
-CXX_FLAGS := -std=c++17 -O2 -Wall -Wextra -Werror $(ORT_CXXFLAGS) $(EXTRA_CXXFLAGS)
+             -I$(REPO_ROOT)/driver/include -I$(HERE) -I$(REPO_ROOT)/adapters/common $(ORT_CFLAGS) $(EXTRA_CFLAGS)
+CXX_FLAGS := -std=c++17 -O2 -Wall -Wextra -Werror \
+             -I$(REPO_ROOT)/adapters/common $(ORT_CXXFLAGS) $(EXTRA_CXXFLAGS)
 
 PLUGIN_SO   := $(DRV_DIR)/liblitenpu_ort.so
 RUNNER_C    := $(OUT_DIR)/ort_plugin_runner_c
@@ -71,7 +72,7 @@ runner_c: $(RUNNER_C)
 
 runner_cpp: $(RUNNER_CPP)
 
-$(RUNNER_C): $(HERE)/ort_plugin_runner_c.c $(HERE)/litenpu_ort_custom_op.h $(REPO_ROOT)/driver/include/litenpu.h | $(OUT_DIR)
+$(RUNNER_C): $(HERE)/ort_plugin_runner_c.c $(HERE)/litenpu_ort_custom_op.h $(REPO_ROOT)/driver/include/litenpu.h $(REPO_ROOT)/adapters/common/litenpu_adapter_io.h | $(OUT_DIR)
 	$(CC) $(C_FLAGS) $< -o $@ -Wl,-rpath,'$$ORIGIN' -ldl -pthread -lm $(EXTRA_LDFLAGS)
 
 $(RUNNER_CPP): $(HERE)/ort_runner.cpp | $(OUT_DIR)

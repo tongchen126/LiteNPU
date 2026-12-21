@@ -45,7 +45,6 @@ from litenpu.adapters.onnxruntime.ep_partitioner import (
     _node_all_inputs,
     partition_onnx_for_litenpu,
 )
-from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
 from litenpu.common import (
     DType,
     HWFeature,
@@ -58,7 +57,8 @@ from litenpu.common import (
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
-from litenpu.test.harness import OnnxQDQGraphBuilder
+from litenpu.model_builders import OnnxQDQGraphBuilder
+from litenpu.mnist_demo import build_and_export_mnist_demo
 
 
 def _resolve_hw_config(csr_csv: Path | None) -> HardwareConfig:

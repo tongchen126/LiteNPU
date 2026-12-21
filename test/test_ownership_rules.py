@@ -667,7 +667,16 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
                 if e.get("rule") == "kernel_core_userspace_include"
             ]
         )
-        self.assertEqual(len(baseline["exceptions"]), 24)
+        # P9.S1 also removed both production_test_import adapter/demo exceptions
+        # (no baseline replacement): 24 -> 22 entries.
+        self.assertNotIn("production_test_import", baseline["rule_notes"])
+        self.assertFalse(
+            [
+                e for e in baseline["exceptions"]
+                if e.get("rule") == "production_test_import"
+            ]
+        )
+        self.assertEqual(len(baseline["exceptions"]), 22)
         npu_queue = (
             cl.REPO_ROOT / "driver/kernel/core/npu_queue.c"
         ).read_text(encoding="utf-8")

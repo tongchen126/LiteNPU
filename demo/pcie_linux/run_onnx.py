@@ -43,7 +43,6 @@ if importlib.util.find_spec("litenpu") is None:
         sys.modules["litenpu"] = _mod
         _spec.loader.exec_module(_mod)
 
-from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
 from litenpu.common import (
     HWFeature,
     HardwareConfig,
@@ -53,6 +52,7 @@ from litenpu.common import (
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
 from litenpu.compiler.packer import compile_onnx_to_package, parse_package
+from litenpu.mnist_demo import build_and_export_mnist_demo
 from litenpu.demo.riscv_linux.prepare_model_bundle import (
     LNSM_MAGIC,
     LNSM_VERSION,

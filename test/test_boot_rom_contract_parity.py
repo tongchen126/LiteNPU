@@ -4,16 +4,19 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""P7-W0B read-only production boot-ROM contract parity tests.
+"""P9.S3 production PCIe boot-ROM contract parity tests.
 
-Read-only parity check between the frozen production mirror headers
-(``software/include/litenpu_abi.h``, ``software/include/litenpu_hal.h``) and the
-generated single-source descriptor contract
-(``compiler/_hw_desc_contract_gen.py`` /
-``driver/include/internal/litenpu_hw_desc_contract_gen.h``), plus a small C
-probe verifying packer/descriptor-init equivalence using the production headers
-and generated header together.  No ``software/`` file is modified; no board or
-simulation is used.
+Read-only parity checks between the production boot ROM
+(``software/pcie_boot_rom/main.c``), the shared firmware ABI/HAL mirror headers
+(``software/include/litenpu_abi.h``, ``software/include/litenpu_hal.h``), the
+canonical hardware register/CSR header (``driver/include/internal/litenpu_hw_regs.h``)
+and generated single-source contracts (descriptor/capability/plan headers), the
+kernel PCIe driver boot magic/BAR map (``driver/kernel/bus/npu_pci.c``) and the
+shared PCIe CSR map (``soc/board.py``).  Host C probes verify register offsets,
+packer/descriptor-init equivalence, topology/feature decode and shared HAL
+requantization semantics/boundaries (including the exact ``ref_gemm_tile``
+extracted from ``main.c``), while pure negative-fixture helpers prove the checks
+fail on mutated bootrom/driver/target inputs.  No board or simulation is used.
 """
 
 from __future__ import annotations
@@ -36,12 +39,28 @@ if str(_REPO_ROOT) not in sys.path:
 from litenpu.common import HWFeature, get_build_dir  # noqa: E402
 from litenpu.compiler import _contract_gen as contract_gen  # noqa: E402
 from litenpu.compiler import _hw_desc_contract_gen as hwd  # noqa: E402
+from litenpu.soc.board import (  # noqa: E402
+    LITENPU_PCIE_CSR_PAGE_BYTES,
+    litenpu_pcie_csr_map,
+)
 import litenpu.common as common  # noqa: E402
 
 _ABI_H = _REPO_ROOT / "software" / "include" / "litenpu_abi.h"
 _HAL_H = _REPO_ROOT / "software" / "include" / "litenpu_hal.h"
+_MAIN_C = _REPO_ROOT / "software" / "pcie_boot_rom" / "main.c"
+_HW_REGS_H = _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_hw_regs.h"
+_CAP_GEN_H = _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_capability_gen.h"
+_PLAN_GEN_H = _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_plan_contract_gen.h"
 _GEN_H = _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_hw_desc_contract_gen.h"
-_WORK = Path(get_build_dir("refactor", "P7", "W0_B", "test_boot_rom_contract_parity"))
+_NPU_PCI_C = _REPO_ROOT / "driver" / "kernel" / "bus" / "npu_pci.c"
+_PCIE_TARGETS = {
+    "xc7k70t_litenpu_pcie.py": _REPO_ROOT / "targets" / "xc7k70t_litenpu_pcie.py",
+    "rk_xcku5p_litenpu_pcie.py": _REPO_ROOT / "targets" / "rk_xcku5p_litenpu_pcie.py",
+}
+_README_MD = _REPO_ROOT / "README.md"
+_TARGETS_README_MD = _REPO_ROOT / "targets" / "README.md"
+_DOC_API_FPGA_MD = _REPO_ROOT / "docs" / "api_fpga.md"
+_WORK = Path(get_build_dir("refactor", "swstack2", "P9", "S3", "test_boot_rom_contract_parity"))
 
 
 def _strip_comments(text: str) -> str:
@@ -153,6 +172,613 @@ class _CObject:
         return int(ev(ast.parse(expr, mode="eval")))
 
 
+# Independent boot-ROM CSR offset map (main.c `REG_*_OFF` -> canonical `LITENPU_REG_*`, literal).
+_BOOTROM_REG_MAP = {
+    "REG_CAPS0_OFF": ("LITENPU_REG_CAPS0", 0x00),
+    "REG_CAPS1_OFF": ("LITENPU_REG_CAPS1", 0x04),
+    "REG_DTYPE_MASK_OFF": ("LITENPU_REG_DTYPE_MASK", 0x08),
+    "REG_CTRL_OFF": ("LITENPU_REG_CTRL", 0x0C),
+    "REG_STATUS_OFF": ("LITENPU_REG_STATUS", 0x10),
+    "REG_PERF_CYCLES_OFF": ("LITENPU_REG_PERF_CYCLES", 0x38),
+    "REG_PERF_STALL_OFF": ("LITENPU_REG_PERF_STALL_CYCLES", 0x3C),
+    "REG_FEATURE_MASK_OFF": ("LITENPU_REG_FEATURE_MASK", 0x40),
+    "REG_BASE_REG0_LO_OFF": ("LITENPU_REG_BASE_REG0_LO", 0x60),
+    "REG_DMA_TIMEOUT_OFF": ("LITENPU_REG_DMA_TIMEOUT_CYCLES", 0xA0),
+    "REG_IRQ_STATUS_OFF": ("LITENPU_REG_IRQ_STATUS", 0xA4),
+    "REG_IRQ_ENABLE_OFF": ("LITENPU_REG_IRQ_ENABLE", 0xA8),
+    "REG_TOPOLOGY_INFO_OFF": ("LITENPU_REG_TOPOLOGY_INFO", 0xAC),
+    "REG_VRAM_BYTES_LO_OFF": ("LITENPU_REG_VRAM_BYTES_LO", 0xB0),
+    "REG_VRAM_BYTES_HI_OFF": ("LITENPU_REG_VRAM_BYTES_HI", 0xB4),
+    "REG_CMDQ_CTRL_OFF": ("LITENPU_REG_CMDQ_CTRL", 0xB8),
+    "REG_CMDQ_STATUS_OFF": ("LITENPU_REG_CMDQ_STATUS", 0xBC),
+    "REG_CMDQ_RING_BASE_LO_OFF": ("LITENPU_REG_CMDQ_RING_BASE_LO", 0xC0),
+    "REG_CMDQ_RING_BASE_HI_OFF": ("LITENPU_REG_CMDQ_RING_BASE_HI", 0xC4),
+    "REG_CMDQ_RING_ORDER_OFF": ("LITENPU_REG_CMDQ_RING_ORDER", 0xC8),
+    "REG_CMDQ_WPTR_OFF": ("LITENPU_REG_CMDQ_WPTR", 0xCC),
+    "REG_CMDQ_RPTR_OFF": ("LITENPU_REG_CMDQ_RPTR", 0xD0),
+    "REG_CMDQ_COMPLETED_SEQ_OFF": ("LITENPU_REG_CMDQ_COMPLETED_SEQ", 0xD4),
+    "REG_CMDQ_ERR_IDX_OFF": ("LITENPU_REG_CMDQ_ERR_IDX", 0xD8),
+}
+
+# Independent PCIe boot handoff magic values (ASCII "LNB0", "LNPR", "LNED", "LNES").
+_BOOT_MAGIC_EXPECTED = {
+    "BOOTING": int.from_bytes(b"LNB0", "big"),
+    "READY": int.from_bytes(b"LNPR", "big"),
+    "DDR_ERR": int.from_bytes(b"LNED", "big"),
+    "ST_ERR": int.from_bytes(b"LNES", "big"),
+}
+
+# Independent shared ABI/HAL feature bit/preset masks.
+_FEATURE_BITS_EXPECTED = {
+    "CORE_BASE": 0x00,
+    "POINTWISE": 0x01,
+    "SPATIAL2D": 0x02,
+    "TRANSFORMER": 0x04,
+    "LOWBIT": 0x08,
+}
+_FEATURE_PRESETS_EXPECTED = {
+    "CNN": 0x03,
+    "SEQ_TF": 0x05,
+    "VIT": 0x07,
+    "FULL": 0x0F,
+}
+
+
+def _extract_c_function(text: str, name: str) -> str | None:
+    """Extract a simple C function definition `name` (comments stripped) by brace matching."""
+    cleaned = _strip_comments(text)
+    pat = re.compile(
+        r"(?m)^[ \t]*(?:static\s+)?(?:inline\s+)?[\w\s\*]+?\b"
+        + re.escape(name)
+        + r"\s*\([^;{}]*\)\s*\{"
+    )
+    m = pat.search(cleaned)
+    if not m:
+        return None
+    start = m.start()
+    brace = cleaned.find("{", m.end() - 1)
+    depth = 0
+    for idx in range(brace, len(cleaned)):
+        ch = cleaned[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return cleaned[start:idx + 1]
+    return None
+
+
+def _bootrom_csr_offset_errors(main_text: str, hw_regs_text: str) -> list[str]:
+    """Return pure validation errors for bootrom CSR offsets vs canonical hw_regs contract."""
+    errors: list[str] = []
+    main_defs = _parse_defines(main_text)
+    hw_defs = _parse_defines(hw_regs_text)
+    try:
+        main_obj = _CObject(main_defs)
+    except Exception as exc:  # pragma: no cover - defensive parser path
+        return [f"bootrom #define parse failed: {exc}"]
+    try:
+        hw_obj = _CObject(hw_defs)
+    except Exception as exc:  # pragma: no cover - defensive parser path
+        return [f"hw_regs #define parse failed: {exc}"]
+
+    boot_offs = {
+        name: expr for name, expr in main_defs.items()
+        if re.fullmatch(r"REG_[A-Z0-9_]+_OFF", name)
+    }
+    if set(boot_offs) != set(_BOOTROM_REG_MAP):
+        errors.append(
+            "bootrom REG_*_OFF set mismatch: "
+            f"missing={sorted(set(_BOOTROM_REG_MAP) - set(boot_offs))} "
+            f"extra={sorted(set(boot_offs) - set(_BOOTROM_REG_MAP))}"
+        )
+    for reg_name, (hw_name, expected) in _BOOTROM_REG_MAP.items():
+        if reg_name in boot_offs:
+            try:
+                got = main_obj.get(reg_name)
+            except Exception as exc:
+                errors.append(f"{reg_name}: cannot evaluate ({exc})")
+            else:
+                if got != expected:
+                    errors.append(f"{reg_name}=0x{got:X} expected 0x{expected:X}")
+        if hw_name not in hw_defs:
+            errors.append(f"hw_regs missing {hw_name}")
+        else:
+            try:
+                got_hw = hw_obj.get(hw_name)
+            except Exception as exc:
+                errors.append(f"{hw_name}: cannot evaluate ({exc})")
+            else:
+                if got_hw != expected:
+                    errors.append(f"{hw_name}=0x{got_hw:X} expected 0x{expected:X}")
+
+    reg_names = [
+        name for name in hw_defs
+        if name.startswith("LITENPU_REG_") and name != "LITENPU_REG_BANK_BYTES"
+    ]
+    expected_all = list(range(0x00, 0xDC, 4))
+    try:
+        got_all = sorted(hw_obj.get(name) for name in reg_names)
+    except Exception as exc:
+        errors.append(f"hw_regs full register set evaluation failed: {exc}")
+    else:
+        if len(got_all) != 55 or got_all != expected_all:
+            errors.append(
+                f"hw_regs register offsets not contiguous 0x00..0xD8: count={len(got_all)}"
+            )
+    if "LITENPU_REG_BANK_BYTES" not in hw_defs or hw_obj.get("LITENPU_REG_BANK_BYTES") != 0xDC:
+        errors.append("LITENPU_REG_BANK_BYTES must be 0xDC")
+    if (
+        "LITENPU_CORE_CSR_STRIDE_DEFAULT" not in hw_defs
+        or hw_obj.get("LITENPU_CORE_CSR_STRIDE_DEFAULT") != 0x800
+    ):
+        errors.append("LITENPU_CORE_CSR_STRIDE_DEFAULT must be 0x800")
+    return errors
+
+
+def _bootrom_requant_source_errors(main_text: str) -> list[str]:
+    """Source-level check that the boot ROM reuses the HAL requant helper (no local copy)."""
+    errors: list[str] = []
+    cleaned = _strip_comments(main_text)
+    if not re.search(r'#\s*include\s+"litenpu_hal\.h"', cleaned):
+        errors.append('main.c must include "litenpu_hal.h"')
+    if re.search(r"\bref_requant_elem\b", cleaned):
+        errors.append("local ref_requant_elem copy must not remain in main.c")
+    body = _extract_c_function(cleaned, "ref_gemm_tile")
+    if body is None:
+        errors.append("ref_gemm_tile definition not found in main.c")
+    elif "litenpu_requantize_scalar(" not in body:
+        errors.append("ref_gemm_tile must call litenpu_requantize_scalar()")
+    for token in ("nudged", "shifted", "prod"):
+        if re.search(rf"\b{token}\b", cleaned):
+            errors.append(f"local requant math token `{token}` remains in main.c")
+    if re.search(r"1LL\s*<<\s*\(\s*rshift", cleaned):
+        errors.append("local requant nudge shift remains in main.c")
+    if re.search(r"\bint8_t\s+ref_requant\w*\s*\(", cleaned):
+        errors.append("local ref requant function definition remains in main.c")
+    return errors
+
+
+def _boot_magic_bar_errors(
+    main_text: str,
+    npu_pci_text: str,
+    target_texts: dict[str, str],
+    csr_map: dict[str, int],
+    page_bytes: int,
+    readme_text: str | None = None,
+    targets_readme_text: str | None = None,
+    doc_api_text: str | None = None,
+) -> list[str]:
+    """Pure boot magic / BAR0 / CSR map parity validator (supports mutation fixtures)."""
+    errors: list[str] = []
+    main_defs = _parse_defines(main_text)
+    pci_defs = _parse_defines(npu_pci_text)
+    try:
+        main_obj = _CObject(main_defs)
+        pci_obj = _CObject(pci_defs)
+    except Exception as exc:  # pragma: no cover - defensive parser path
+        return [f"boot magic/BAR #define parse failed: {exc}"]
+
+    for name, expected in _BOOT_MAGIC_EXPECTED.items():
+        main_name = f"PCIE_BOOT_MAGIC_{name}"
+        pci_name = f"NPU_PCI_BOOT_MAGIC_{name}"
+        for obj_name, obj, defs in (
+            (main_name, main_obj, main_defs),
+            (pci_name, pci_obj, pci_defs),
+        ):
+            if obj_name not in defs:
+                errors.append(f"missing {obj_name}")
+                continue
+            try:
+                got = obj.get(obj_name)
+            except Exception as exc:
+                errors.append(f"{obj_name} cannot evaluate: {exc}")
+            else:
+                if got != expected:
+                    errors.append(f"{obj_name}=0x{got:08X} expected 0x{expected:08X}")
+
+    expected_pci_defs = {
+        "NPU_PCI_BAR0_MAP_SIZE": 0x10000,
+        "NPU_PCI_CORE0_BASE": 0x2000,
+        "NPU_PCI_CORE1_BASE": 0x8000,
+        "NPU_PCI_CORE_STRIDE": 0x0800,
+        "NPU_PCI_DMA0_WRITER_BASE": 0x2800,
+        "NPU_PCI_MSI_ENABLE": 0x3000,
+        "NPU_PCI_PHY_LINK_STATUS": 0x3800,
+        "NPU_PCI_VDMA_H2C_BASE_LO": 0x5800,
+    }
+    for name, expected in expected_pci_defs.items():
+        if name not in pci_defs:
+            errors.append(f"npu_pci.c missing {name}")
+            continue
+        try:
+            got = pci_obj.get(name)
+        except Exception as exc:
+            errors.append(f"{name} cannot evaluate: {exc}")
+        else:
+            if got != expected:
+                errors.append(f"{name}=0x{got:X} expected 0x{expected:X}")
+
+    # Shared `litenpu_pcie_csr_map()` parity with kernel pinned base constants.
+    map_checks = {
+        "NPU_PCI_CORE0_BASE": ("litenpu", 0x2000),
+        "NPU_PCI_CORE1_BASE": ("litenpu1", 0x8000),
+        "NPU_PCI_DMA0_WRITER_BASE": ("pcie_dma0", 0x2800),
+        "NPU_PCI_MSI_ENABLE": ("pcie_msi", 0x3000),
+        "NPU_PCI_PHY_LINK_STATUS": ("pcie_phy", 0x3800),
+        "NPU_PCI_VDMA_H2C_BASE_LO": ("vram_dma", 0x5800),
+    }
+    if page_bytes != 0x800:
+        errors.append(f"PCIe CSR page bytes {page_bytes} != 0x800")
+    for name, (bank, expected_literal) in map_checks.items():
+        if bank not in csr_map:
+            errors.append(f"litenpu_pcie_csr_map missing bank {bank}")
+            continue
+        got_map = csr_map[bank] * page_bytes
+        if got_map != expected_literal:
+            errors.append(f"csr_map[{bank}] -> 0x{got_map:X} expected 0x{expected_literal:X}")
+        if name in pci_defs and pci_obj.get(name) != got_map:
+            errors.append(f"{name} != litenpu_pcie_csr_map()[{bank}] * page")
+    if "NPU_PCI_BAR0_MAP_SIZE" in pci_defs:
+        map_size = pci_obj.get("NPU_PCI_BAR0_MAP_SIZE")
+        if map_size != 0x10000:
+            errors.append(f"NPU_PCI_BAR0_MAP_SIZE=0x{map_size:X} expected 0x10000")
+        max_bank_end = max(csr_map.values()) * page_bytes + 0x800
+        if max_bank_end > map_size:
+            errors.append(f"PCIe CSR map end 0x{max_bank_end:X} exceeds BAR0 map 0x{map_size:X}")
+        if (max_bank_end - 0x800) > map_size:
+            errors.append("last PCIe CSR bank base exceeds kernel BAR0 map")
+
+    # Target PCIe BAR0 constants and shared csr_map hook (read-only source checks).
+    expected_gpio = {
+        "xc7k70t_litenpu_pcie.py": "switches",
+        "rk_xcku5p_litenpu_pcie.py": "buttons",
+    }
+    for fname, text in target_texts.items():
+        cleaned = _strip_comments(text)
+        sizes = re.findall(r"\bbar0_size\s*=\s*(0x[0-9A-Fa-f_]+|\d+)", cleaned)
+        if not sizes:
+            errors.append(f"{fname}: missing bar0_size")
+        for raw in sizes:
+            try:
+                val = int(raw.replace("_", ""), 0)
+            except ValueError:
+                errors.append(f"{fname}: bad bar0_size {raw!r}")
+            else:
+                if val != 0x10_0000:
+                    errors.append(f"{fname}: bar0_size=0x{val:X} expected 0x100000")
+        consts = re.findall(
+            r'add_constant\(\s*["\']LITENPU_PCIE_BAR0_BYTES["\']\s*,\s*([^)]+?)\s*\)',
+            cleaned,
+        )
+        if not consts:
+            errors.append(f"{fname}: missing add_constant LITENPU_PCIE_BAR0_BYTES")
+        for raw in consts:
+            try:
+                val = int(raw.strip().replace("_", ""), 0)
+            except ValueError:
+                errors.append(f"{fname}: bad LITENPU_PCIE_BAR0_BYTES {raw!r}")
+            else:
+                if val != 0x10_0000:
+                    errors.append(
+                        f"{fname}: LITENPU_PCIE_BAR0_BYTES=0x{val:X} expected 0x100000"
+                    )
+        gm = re.search(
+            r"csr_map\s*=\s*litenpu_pcie_csr_map\(\s*board_gpio\s*=\s*[\"'](\w+)[\"']\s*\)",
+            cleaned,
+        )
+        if not gm:
+            errors.append(f"{fname}: missing csr_map = litenpu_pcie_csr_map(board_gpio=...)")
+        elif fname in expected_gpio and gm.group(1) != expected_gpio[fname]:
+            errors.append(
+                f"{fname}: board_gpio={gm.group(1)!r} expected {expected_gpio[fname]!r}"
+            )
+    if "NPU_PCI_BAR0_MAP_SIZE" in pci_defs:
+        map_size = pci_obj.get("NPU_PCI_BAR0_MAP_SIZE")
+        if map_size > 0x10_0000:
+            errors.append("kernel BAR0 map exceeds target 1 MiB BAR0")
+        if map_size % 4 != 0:
+            errors.append("kernel BAR0 map size must be 32-bit word aligned")
+
+    # Documented contract values (lightweight numeric presence checks).
+    if readme_text is not None:
+        if "64 KiB BAR0 window" not in readme_text:
+            errors.append("README.md missing 64 KiB BAR0 window contract")
+        ready_hex = f"0x{_BOOT_MAGIC_EXPECTED['READY']:08x}"
+        if ready_hex not in readme_text.lower():
+            errors.append(f"README.md missing READY magic {ready_hex}")
+    if targets_readme_text is not None:
+        if "1 MiB BAR0" not in targets_readme_text:
+            errors.append("targets/README.md missing 1 MiB BAR0 contract")
+        for token in ("0x2000", "0x5800"):
+            if token not in targets_readme_text:
+                errors.append(f"targets/README.md missing BAR0 offset {token}")
+    if doc_api_text is not None:
+        for token in ("0x00..0xD8", "0x2000", "0x8000", "0x800"):
+            if token not in doc_api_text:
+                errors.append(f"docs/api_fpga.md missing CSR map token {token}")
+    return errors
+
+
+def _feature_topology_decode_errors(
+    abi_text: str,
+    hal_text: str,
+    cap_text: str,
+    hwd_gen_text: str,
+    hw_regs_text: str,
+    hwfeature_cls,
+    common_mod,
+    hwd_mod,
+) -> list[str]:
+    """Pure topology/feature macro parity + decode helper (mutation-testable)."""
+    errors: list[str] = []
+    abi_defs = _parse_defines(abi_text)
+    abi_enums = _parse_enums(abi_text)
+    hal_defs = _parse_defines(hal_text)
+    hal_enums = _parse_enums(hal_text)
+    cap_defs = _parse_defines(cap_text)
+    hwd_defs = _parse_defines(hwd_gen_text)
+    hw_defs = _parse_defines(hw_regs_text)
+    try:
+        abi_obj = _CObject({**abi_defs, **abi_enums})
+        hal_obj = _CObject({**abi_defs, **abi_enums, **hal_defs, **hal_enums})
+        cap_obj = _CObject(cap_defs)
+        hwd_obj = _CObject(hwd_defs)
+        hw_obj = _CObject(hw_defs)
+    except Exception as exc:  # pragma: no cover - defensive parser path
+        return [f"feature/topology header parse failed: {exc}"]
+
+    topo_expected = {
+        "LITENPU_TOPOLOGY_MEM_LOCAL_BIT": 1,
+        "LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT": 1,
+        "LITENPU_TOPOLOGY_PHYS_ADDR_BITS_MASK": 0x7F,
+        "LITENPU_TOPOLOGY_CMDQ_DEPTH_SHIFT": 8,
+        "LITENPU_TOPOLOGY_CMDQ_DEPTH_MASK": 0xFF,
+        "LITENPU_TOPOLOGY_MAX_RING_ORDER_SHIFT": 16,
+        "LITENPU_TOPOLOGY_MAX_RING_ORDER_MASK": 0x1F,
+        "LITENPU_TOPOLOGY_ONCHIP_KB_SHIFT": 21,
+        "LITENPU_TOPOLOGY_ONCHIP_KB_MASK": 0x7FF,
+    }
+    for name, expected in topo_expected.items():
+        for tag, obj in (("abi", abi_obj), ("hal", hal_obj), ("hw_regs", hw_obj)):
+            try:
+                got = obj.get(name)
+            except Exception as exc:
+                errors.append(f"{tag} {name}: {exc}")
+            else:
+                if got != expected:
+                    errors.append(f"{tag} {name}=0x{got:X} expected 0x{expected:X}")
+        common_name = name.removeprefix("LITENPU_")
+        if hasattr(common_mod, common_name):
+            if int(getattr(common_mod, common_name)) != expected:
+                errors.append(f"common.{common_name} != 0x{expected:X}")
+    # Sample decode round-trip against independent packing formula.
+    for mem_local, bits, depth, ring, kb in (
+        (True, 48, 32, 16, 64),
+        (False, 32, 2, 5, 0),
+        (True, 64, 128, 31, 2047),
+    ):
+        expected_word = (
+            (1 if mem_local else 0)
+            | ((bits & 0x7F) << 1)
+            | ((depth & 0xFF) << 8)
+            | ((ring & 0x1F) << 16)
+            | ((kb & 0x7FF) << 21)
+        )
+        got_word = int(common_mod.pack_topology_info(
+            mem_is_device_local=mem_local,
+            phys_addr_bits=bits,
+            cmdq_fifo_depth=depth,
+            max_ring_order=ring,
+            onchip_kb=kb,
+        ))
+        if got_word != expected_word:
+            errors.append(f"pack_topology_info=0x{got_word:08X} expected 0x{expected_word:08X}")
+        # Decode using parsed ABI macro values (same expressions as boot ROM).
+        try:
+            dec_mem = 1 if (got_word & abi_obj.get("LITENPU_TOPOLOGY_MEM_LOCAL_BIT")) else 0
+            dec_bits = (
+                got_word >> abi_obj.get("LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT")
+            ) & abi_obj.get("LITENPU_TOPOLOGY_PHYS_ADDR_BITS_MASK")
+            dec_depth = (
+                got_word >> abi_obj.get("LITENPU_TOPOLOGY_CMDQ_DEPTH_SHIFT")
+            ) & abi_obj.get("LITENPU_TOPOLOGY_CMDQ_DEPTH_MASK")
+            dec_ring = (
+                got_word >> abi_obj.get("LITENPU_TOPOLOGY_MAX_RING_ORDER_SHIFT")
+            ) & abi_obj.get("LITENPU_TOPOLOGY_MAX_RING_ORDER_MASK")
+            dec_kb = (
+                got_word >> abi_obj.get("LITENPU_TOPOLOGY_ONCHIP_KB_SHIFT")
+            ) & abi_obj.get("LITENPU_TOPOLOGY_ONCHIP_KB_MASK")
+        except Exception as exc:
+            errors.append(f"topology decode failed: {exc}")
+        else:
+            expected_dec = (1 if mem_local else 0, bits, depth, ring, kb)
+            if (dec_mem, dec_bits, dec_depth, dec_ring, dec_kb) != expected_dec:
+                errors.append(
+                    f"topology decode {(dec_mem, dec_bits, dec_depth, dec_ring, dec_kb)} "
+                    f"expected {expected_dec}"
+                )
+
+    # Feature bits + presets across ABI/HAL/capability/descriptor/generated-python/common.
+    for name, expected in _FEATURE_BITS_EXPECTED.items():
+        for tag, obj in (("abi", abi_obj), ("hal", hal_obj), ("cap", cap_obj)):
+            try:
+                got = obj.get(f"LITENPU_FEAT_{name}")
+            except Exception as exc:
+                errors.append(f"{tag} LITENPU_FEAT_{name}: {exc}")
+            else:
+                if got != expected:
+                    errors.append(f"{tag} LITENPU_FEAT_{name}=0x{got:X} expected 0x{expected:X}")
+        hwd_name = f"LP_HWD_FEAT_{name}"
+        if hwd_name not in hwd_defs or hwd_obj.get(hwd_name) != expected:
+            errors.append(f"generated {hwd_name} != 0x{expected:X}")
+        if int(getattr(hwd_mod, f"HWD_FEAT_{name}")) != expected:
+            errors.append(f"python HWD_FEAT_{name} != 0x{expected:X}")
+        if int(getattr(hwfeature_cls, name)) != expected:
+            errors.append(f"HWFeature.{name} != 0x{expected:X}")
+        if name == "CORE_BASE":
+            continue
+        if name not in contract_gen.FEATURE_BITS:
+            errors.append(f"contract_gen.FEATURE_BITS missing {name}")
+        elif int(contract_gen.FEATURE_BITS[name]) != expected:
+            errors.append(
+                f"contract_gen.FEATURE_BITS[{name}]=0x{int(contract_gen.FEATURE_BITS[name]):X} "
+                f"expected 0x{expected:X}"
+            )
+    for name, expected in _FEATURE_PRESETS_EXPECTED.items():
+        for tag, obj in (("abi", abi_obj), ("hal", hal_obj), ("cap", cap_obj)):
+            try:
+                got = obj.get(f"LITENPU_FEAT_{name}")
+            except Exception as exc:
+                errors.append(f"{tag} LITENPU_FEAT_{name}: {exc}")
+            else:
+                if got != expected:
+                    errors.append(f"{tag} LITENPU_FEAT_{name}=0x{got:X} expected 0x{expected:X}")
+        if int(contract_gen.FEATURE_PRESETS[name]) != expected:
+            errors.append(f"contract_gen.FEATURE_PRESETS[{name}] != 0x{expected:X}")
+        if int(getattr(hwfeature_cls, name)) != expected:
+            errors.append(f"HWFeature.{name} != 0x{expected:X}")
+        parsed = hwfeature_cls.parse(name)
+        if int(parsed) != expected:
+            errors.append(f"HWFeature.parse({name!r})={int(parsed):#x} expected 0x{expected:X}")
+        if hwfeature_cls.format_expr(expected) != name:
+            errors.append(
+                f"HWFeature.format_expr(0x{expected:X})={hwfeature_cls.format_expr(expected)!r} expected {name!r}"
+            )
+    if int(hwfeature_cls.CORE_BASE) != 0:
+        errors.append("HWFeature.CORE_BASE != 0")
+    # Direct expression tokens must decode to the same preset masks.
+    expr_cases = {
+        "CORE_BASE": 0x00,
+        "POINTWISE|SPATIAL2D": 0x03,
+        "POINTWISE+TRANSFORMER": 0x05,
+        "VIT": 0x07,
+        "FULL": 0x0F,
+        "LOWBIT+CNN": 0x0B,
+        "FULL-LOWBIT": 0x07,
+    }
+    for expr, expected in expr_cases.items():
+        got = int(hwfeature_cls.parse(expr))
+        if got != expected:
+            errors.append(f"HWFeature.parse({expr!r})=0x{got:X} expected 0x{expected:X}")
+    return errors
+
+
+def _hal_requant_expected(
+    acc: int,
+    eff_bias: int,
+    mult: int,
+    rshift: int,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+) -> int:
+    """Independent Python model of `litenpu_requantize_scalar` (HAL semantics)."""
+    acc_b = int(acc) + int(eff_bias)
+    if rshift > 62:
+        prod = 0
+        sh = 0
+    else:
+        prod = acc_b * int(mult)
+        sh = int(rshift)
+    nudged = prod + (1 << (sh - 1)) if sh > 0 else prod
+    shifted = nudged >> sh if sh > 0 else nudged
+    scaled = shifted + int(out_zp)
+    if scaled < int(clamp_min):
+        scaled = int(clamp_min)
+    if scaled > int(clamp_max):
+        scaled = int(clamp_max)
+    return int(scaled)
+
+
+# Deterministic requantization vectors exercising rshift 0/1/2/7/31/62/63/255, positive/negative
+# nudge+floor behavior, clamps/out_zp, and INT32 extremes (effective_bias widened to 64-bit).
+_REQUANT_VECTORS = [
+    (5, -2, 7, 0, 0, -128, 127),
+    (-5, 2, 7, 0, 3, -128, 127),
+    (3, 0, 1, 1, 0, -128, 127),
+    (-3, 0, 1, 1, 0, -128, 127),
+    (1, 0, 1, 1, 0, -128, 127),
+    (-1, 0, 1, 1, 0, -128, 127),
+    (7, 0, 3, 2, 0, -128, 127),
+    (-7, 0, 3, 2, 0, -128, 127),
+    (-9, 0, 1, 2, 0, -128, 127),
+    (1000, 0, 3, 7, 0, -128, 127),
+    (-1000, 0, 3, 7, 0, -128, 127),
+    (1, 0, 0x40000000, 31, 0, -128, 127),
+    (-1, 0, 0x40000000, 31, 0, -128, 127),
+    (2, 0, 0x40000000, 31, 5, -128, 127),
+    (2, 0, 0x40000000, 62, 0, -128, 127),
+    (-2, 0, 0x40000000, 62, 0, -128, 127),
+    (0x7FFFFFFF, 0x7FFFFFFF, 0x40000000, 62, 0, -128, 127),
+    (-0x80000000, -0x80000000, 0x40000000, 62, 0, -128, 127),
+    (0x7FFFFFFF, 1, 0x7FFFFFFF, 62, 0, -128, 127),
+    (0x7FFFFFFF, 0, -1, 0, 0, -128, 127),
+    (-0x80000000, 0, 0x7FFFFFFF, 0, 0, -128, 127),
+    (123, -45, 99, 63, -5, -128, 127),
+    (-123, 45, 99, 63, 17, -128, 127),
+    (123, -45, 99, 63, 127, 10, 20),
+    (-123, 45, 99, 63, -127, -20, -10),
+    (123, -45, 99, 255, 42, -128, 127),
+    (-123, 45, 99, 255, -42, -128, 127),
+    (123, -45, 99, 255, 127, -128, -100),
+    (123, -45, 99, 255, -128, 100, 127),
+    (5, 0, 100, 0, 0, -10, 10),
+    (-5, 0, 100, 0, 0, -10, 10),
+    (0, 0, 0, 0, 120, -128, 127),
+    (0, 0, 0, 0, -120, -128, 127),
+    (127, 0, 1, 0, 1, -128, 127),
+    (-128, 0, 1, 0, -1, -128, 127),
+]
+
+
+def _requant_probe_source(main_text: str) -> str:
+    fn = _extract_c_function(main_text, "ref_gemm_tile")
+    if fn is None:
+        raise AssertionError("could not extract ref_gemm_tile from main.c")
+    vec_lines = []
+    for idx, (acc, eff, mult, rsh, zp, cmin, cmax) in enumerate(_REQUANT_VECTORS):
+        vec_lines.append(
+            f"    {{ {acc}, {eff}, {mult}, {rsh}u, {zp}, {cmin}, {cmax} }}, /* {idx} */"
+        )
+    return (
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n"
+        '#include "litenpu_abi.h"\n'
+        '#include "litenpu_hal.h"\n\n'
+        + fn
+        + "\n\n"
+        "struct req_vec { int32_t acc; int32_t eff; int32_t mult; uint8_t rshift; int8_t zp; int16_t cmin; int16_t cmax; };\n"
+        "static const struct req_vec g_vecs[] = {\n"
+        + "\n".join(vec_lines)
+        + "\n};\n"
+        "static const int8_t g_x[6] = { 3, -4, -7, 5, 2, -1 };\n"
+        "static const int8_t g_w[9] = { 1, 2, -3, 4, 5, -6, 7, -8, 9 };\n"
+        "static const litenpu_channel_epilogue_t g_epi[3] = {\n"
+        "    { 5, 0x40000000, 34u, 0, { 0u, 0u } },\n"
+        "    { -17, 99, 1u, 0, { 0u, 0u } },\n"
+        "    { 4, 0x7FFFFFFF, 63u, 0, { 0u, 0u } },\n"
+        "};\n"
+        "int main(void)\n"
+        "{\n"
+        "    unsigned i;\n"
+        "    int8_t y[6];\n"
+        "    for (i = 0u; i < (unsigned)(sizeof(g_vecs) / sizeof(g_vecs[0])); ++i) {\n"
+        "        const struct req_vec *v = &g_vecs[i];\n"
+        "        int r = (int)litenpu_requantize_scalar(v->acc, v->eff, v->mult, v->rshift,\n"
+        "                                              v->zp, v->cmin, v->cmax);\n"
+        "        printf(\"REQ %u %d\\n\", i, r);\n"
+        "    }\n"
+        "    ref_gemm_tile(g_x, g_w, g_epi, y, 2u, 3u, 2u, -7, -100, 100);\n"
+        "    for (i = 0u; i < 6u; ++i) {\n"
+        "        printf(\"GEMM %u %d\\n\", i, (int)y[i]);\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n"
+    )
+
+
 _C_PROBE_SRC = r'''
 #include <stdint.h>
 #include <stdio.h>
@@ -161,6 +787,9 @@ _C_PROBE_SRC = r'''
 #include "litenpu_abi.h"
 #include "litenpu_hal.h"
 #include "litenpu_types.h"
+#include "litenpu_hw_regs.h"
+#include "litenpu_capability_gen.h"
+#include "litenpu_plan_contract_gen.h"
 #include "litenpu_hw_desc_contract_gen.h"
 
 static int failures = 0;
@@ -296,6 +925,76 @@ int main(void)
     check_eq("spatial_aux_cache_reset", LITENPU_SPATIAL_AUX_CACHE_RESET, 1u << 3);
     check_eq("norm_aux_causal", LITENPU_NORM_AUX_CAUSAL_ROW_INC, 1u << 0);
 
+    /* Boot-ROM CSR offsets used by software/pcie_boot_rom/main.c (all 0x00..0xD8 subset). */
+    check_eq("reg_caps0", LITENPU_REG_CAPS0, 0x00u);
+    check_eq("reg_caps1", LITENPU_REG_CAPS1, 0x04u);
+    check_eq("reg_dtype_mask", LITENPU_REG_DTYPE_MASK, 0x08u);
+    check_eq("reg_ctrl", LITENPU_REG_CTRL, 0x0Cu);
+    check_eq("reg_status", LITENPU_REG_STATUS, 0x10u);
+    check_eq("reg_perf_cycles", LITENPU_REG_PERF_CYCLES, 0x38u);
+    check_eq("reg_perf_stall", LITENPU_REG_PERF_STALL_CYCLES, 0x3Cu);
+    check_eq("reg_feature_mask", LITENPU_REG_FEATURE_MASK, 0x40u);
+    check_eq("reg_base_reg0_lo", LITENPU_REG_BASE_REG0_LO, 0x60u);
+    check_eq("reg_dma_timeout", LITENPU_REG_DMA_TIMEOUT_CYCLES, 0xA0u);
+    check_eq("reg_irq_status", LITENPU_REG_IRQ_STATUS, 0xA4u);
+    check_eq("reg_irq_enable", LITENPU_REG_IRQ_ENABLE, 0xA8u);
+    check_eq("reg_topology_info", LITENPU_REG_TOPOLOGY_INFO, 0xACu);
+    check_eq("reg_vram_bytes_lo", LITENPU_REG_VRAM_BYTES_LO, 0xB0u);
+    check_eq("reg_vram_bytes_hi", LITENPU_REG_VRAM_BYTES_HI, 0xB4u);
+    check_eq("reg_cmdq_ctrl", LITENPU_REG_CMDQ_CTRL, 0xB8u);
+    check_eq("reg_cmdq_status", LITENPU_REG_CMDQ_STATUS, 0xBCu);
+    check_eq("reg_cmdq_ring_base_lo", LITENPU_REG_CMDQ_RING_BASE_LO, 0xC0u);
+    check_eq("reg_cmdq_ring_base_hi", LITENPU_REG_CMDQ_RING_BASE_HI, 0xC4u);
+    check_eq("reg_cmdq_ring_order", LITENPU_REG_CMDQ_RING_ORDER, 0xC8u);
+    check_eq("reg_cmdq_wptr", LITENPU_REG_CMDQ_WPTR, 0xCCu);
+    check_eq("reg_cmdq_rptr", LITENPU_REG_CMDQ_RPTR, 0xD0u);
+    check_eq("reg_cmdq_completed_seq", LITENPU_REG_CMDQ_COMPLETED_SEQ, 0xD4u);
+    check_eq("reg_cmdq_err_idx", LITENPU_REG_CMDQ_ERR_IDX, 0xD8u);
+    check_eq("reg_bank_bytes", LITENPU_REG_BANK_BYTES, 0xDCu);
+    check_eq("core_csr_stride", LITENPU_CORE_CSR_STRIDE_DEFAULT, 0x800u);
+
+    /* Shared ABI/HAL/status/CMDQ/IRQ/topology/feature decode parity. */
+    check_eq("hal_ok", LITENPU_OK, 0u);
+    check_eq("hal_err_plan_count", (uint64_t)(int64_t)LITENPU_ERR_PLAN_COUNT, (uint64_t)(int64_t)-28);
+    check_eq("hal_ctrl_start", LITENPU_CTRL_START, 1u);
+    check_eq("hal_ctrl_reset", LITENPU_CTRL_SOFT_RESET, 2u);
+    check_eq("hal_status_timeout", LITENPU_STATUS_DMA_TIMEOUT, 16u);
+    check_eq("hal_cmdq_abort", LITENPU_CMDQ_CTRL_ABORT, 1u);
+    check_eq("hal_cmdq_status_timeout", LITENPU_CMDQ_STATUS_DMA_TIMEOUT, 32u);
+    check_eq("hal_cmdq_depth_shift", LITENPU_CMDQ_STATUS_DEPTH_SHIFT, 8u);
+    check_eq("hal_cmdq_onchip_shift", LITENPU_CMDQ_STATUS_ONCHIP_KB_SHIFT, 16u);
+    check_eq("hal_hw_desc_bytes", LITENPU_HW_DESC_BYTES, 64u);
+    check_eq("hal_hw_desc_words", LITENPU_HW_DESC_WORDS, 16u);
+    check_eq("hal_cmd_ring_default_cap", LITENPU_CMD_RING_DEFAULT_CAP, 2048u);
+    check_eq("feat_core_base", LITENPU_FEAT_CORE_BASE, 0u);
+    check_eq("feat_cnn", LITENPU_FEAT_CNN, LITENPU_FEAT_POINTWISE | LITENPU_FEAT_SPATIAL2D);
+    check_eq("feat_seq_tf", LITENPU_FEAT_SEQ_TF, LITENPU_FEAT_POINTWISE | LITENPU_FEAT_TRANSFORMER);
+    check_eq("feat_vit", LITENPU_FEAT_VIT, LITENPU_FEAT_POINTWISE | LITENPU_FEAT_SPATIAL2D | LITENPU_FEAT_TRANSFORMER);
+    check_eq("feat_full", LITENPU_FEAT_FULL, LITENPU_FEAT_POINTWISE | LITENPU_FEAT_SPATIAL2D | LITENPU_FEAT_TRANSFORMER | LITENPU_FEAT_LOWBIT);
+    check_eq("plan_desc_shift", LP_HW_TILE_DESC_OPCODE_SHIFT, LITENPU_W15_DESC_OPCODE_SHIFT);
+    check_eq("plan_desc_mask", LP_HW_TILE_DESC_OPCODE_MASK, LITENPU_W15_DESC_OPCODE_MASK);
+    check_eq("plan_set_base", LP_HW_TILE_DESC_OP_SET_BASE, LITENPU_DESC_OP_SET_BASE);
+    check_eq("plan_nop_fence", LP_HW_TILE_DESC_OP_NOP_FENCE, LITENPU_DESC_OP_NOP_FENCE);
+    {
+        uint32_t topo = 0x08102061u; /* local=1, bits=48, depth=32, ring=16, onchip_kb=64 */
+        uint32_t t_mem = (topo & LITENPU_TOPOLOGY_MEM_LOCAL_BIT) ? 1u : 0u;
+        uint32_t t_ab = (topo >> LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT) & LITENPU_TOPOLOGY_PHYS_ADDR_BITS_MASK;
+        uint32_t t_qd = (topo >> LITENPU_TOPOLOGY_CMDQ_DEPTH_SHIFT) & LITENPU_TOPOLOGY_CMDQ_DEPTH_MASK;
+        uint32_t t_ro = (topo >> LITENPU_TOPOLOGY_MAX_RING_ORDER_SHIFT) & LITENPU_TOPOLOGY_MAX_RING_ORDER_MASK;
+        uint32_t t_kb = (topo >> LITENPU_TOPOLOGY_ONCHIP_KB_SHIFT) & LITENPU_TOPOLOGY_ONCHIP_KB_MASK;
+        check_eq("topo_word_expected", topo,
+                 (LITENPU_TOPOLOGY_MEM_LOCAL_BIT) |
+                 ((uint32_t)48u << LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT) |
+                 ((uint32_t)32u << LITENPU_TOPOLOGY_CMDQ_DEPTH_SHIFT) |
+                 ((uint32_t)16u << LITENPU_TOPOLOGY_MAX_RING_ORDER_SHIFT) |
+                 ((uint32_t)64u << LITENPU_TOPOLOGY_ONCHIP_KB_SHIFT));
+        check_eq("topo_mem", t_mem, 1u);
+        check_eq("topo_ab", t_ab, 48u);
+        check_eq("topo_qd", t_qd, 32u);
+        check_eq("topo_ro", t_ro, 16u);
+        check_eq("topo_kb", t_kb, 64u);
+    }
+
     /* Packer equality over deterministic coverage. */
     for (i = 0u; i < 64u; ++i) {
         uint8_t sp[6];
@@ -412,6 +1111,56 @@ def _compile_probe() -> Path:
     if proc.returncode != 0:
         raise AssertionError(f"probe compile failed:\n{proc.stdout}{proc.stderr}")
     return binary
+
+
+def _run_requant_probe(main_text: str) -> tuple[int, str]:
+    cc = _find_cc()
+    _WORK.mkdir(parents=True, exist_ok=True)
+    src = _WORK / "boot_rom_requant_probe.c"
+    src.write_text(_requant_probe_source(main_text), encoding="utf-8")
+    binary = _WORK / "boot_rom_requant_probe"
+    cmd = [
+        *cc, "-std=c99", "-Wall", "-Wextra", "-Werror",
+        "-I", str(_REPO_ROOT / "software" / "include"),
+        str(src), "-o", str(binary),
+    ]
+    proc = subprocess.run(
+        cmd, cwd=str(_REPO_ROOT), capture_output=True, text=True,
+        timeout=120, check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"requant probe compile failed:\n{proc.stdout}{proc.stderr}")
+    run = subprocess.run(
+        [str(binary)], cwd=str(_REPO_ROOT), capture_output=True, text=True,
+        timeout=120, check=False,
+    )
+    return run.returncode, run.stdout + run.stderr
+
+
+def _legacy_bootrom_requant_expected(
+    acc: int,
+    eff_bias: int,
+    mult: int,
+    rshift: int,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+) -> int:
+    """Original boot-ROM local formula (valid only for rshift <= 62) for equivalence proof."""
+    acc_b = int(acc) + int(eff_bias)
+    prod = acc_b * int(mult)
+    nudge = (1 << (rshift - 1)) if rshift > 0 else 0
+    nudged = prod + nudge
+    if rshift > 0:
+        shifted = (nudged >> rshift) if nudged >= 0 else ~((~nudged) >> rshift)
+    else:
+        shifted = nudged
+    scaled = shifted + int(out_zp)
+    if scaled < int(clamp_min):
+        scaled = int(clamp_min)
+    if scaled > int(clamp_max):
+        scaled = int(clamp_max)
+    return int(scaled)
 
 
 class TestBootRomContractParity(unittest.TestCase):
@@ -616,6 +1365,281 @@ class TestBootRomContractParity(unittest.TestCase):
         # Also compare with struct bytes emitted by Python common helper (if same layout).
         self.assertEqual(len(bytes.fromhex(set_base_hex)), int(hwd.HWD_BYTES))
         self.assertEqual(len(bytes.fromhex(nop_hex)), int(hwd.HWD_BYTES))
+
+    def test_04_bootrom_csr_offsets_match_hw_regs_and_generated_contract(self) -> None:
+        main_text = _MAIN_C.read_text(encoding="utf-8")
+        hw_text = _HW_REGS_H.read_text(encoding="utf-8")
+        errors = _bootrom_csr_offset_errors(main_text, hw_text)
+        self.assertEqual(errors, [], "\n".join(errors))
+        self.assertEqual(len(_BOOTROM_REG_MAP), 24)
+        self.assertEqual(
+            sorted(exp for _, exp in _BOOTROM_REG_MAP.values()),
+            [0x00, 0x04, 0x08, 0x0C, 0x10, 0x38, 0x3C, 0x40, 0x60,
+             0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xB4, 0xB8, 0xBC,
+             0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8],
+        )
+        # Strict C probe includes hw_regs + generated headers and checks all bootrom offsets.
+        self.assertEqual(self.probe_fields.get("result"), "PASS", self.probe_text)
+        self.assertEqual(int(self.probe_fields["c_probe_failures"]), 0)
+        # hw_regs consumes the generated descriptor/plan/capability contracts.
+        for hdr in (
+            "litenpu_hw_desc_contract_gen.h",
+            "litenpu_plan_contract_gen.h",
+            "litenpu_capability_gen.h",
+        ):
+            self.assertIn(f'#include "{hdr}"', hw_text)
+            self.assertTrue((_REPO_ROOT / "driver" / "include" / "internal" / hdr).is_file())
+
+    def test_05_bootrom_hal_requant_source_and_behavior_boundaries(self) -> None:
+        main_text = _MAIN_C.read_text(encoding="utf-8")
+        source_errors = _bootrom_requant_source_errors(main_text)
+        self.assertEqual(source_errors, [], "\n".join(source_errors))
+        rc, output = _run_requant_probe(main_text)
+        self.assertEqual(rc, 0, output)
+        req_vals: dict[int, int] = {}
+        gemm_vals: dict[int, int] = {}
+        for line in output.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0] == "REQ":
+                req_vals[int(parts[1])] = int(parts[2])
+            elif len(parts) == 3 and parts[0] == "GEMM":
+                gemm_vals[int(parts[1])] = int(parts[2])
+        self.assertEqual(len(req_vals), len(_REQUANT_VECTORS))
+        for idx, vec in enumerate(_REQUANT_VECTORS):
+            expected = _hal_requant_expected(*vec)
+            self.assertEqual(req_vals[idx], expected, f"requant vector {idx} {vec}")
+            if vec[3] <= 62:
+                # Original bootrom local formula equivalence for all valid rshift <= 62.
+                self.assertEqual(
+                    _legacy_bootrom_requant_expected(*vec),
+                    expected,
+                    f"legacy formula equivalence vector {idx} {vec}",
+                )
+        # Self-check non-vacuous boundary expectations (rshift 63/255 => prod=0, sh=0, out_zp).
+        self.assertEqual(_hal_requant_expected(123, -45, 99, 63, -5, -128, 127), -5)
+        self.assertEqual(_hal_requant_expected(123, -45, 99, 255, 42, -128, 127), 42)
+        self.assertEqual(_hal_requant_expected(123, -45, 99, 63, 127, 10, 20), 20)
+        self.assertEqual(_hal_requant_expected(123, -45, 99, 255, -128, 100, 127), 100)
+        self.assertEqual(req_vals[21], -5)
+        self.assertEqual(req_vals[22], 17)
+        self.assertEqual(req_vals[23], 20)
+        self.assertEqual(req_vals[24], -20)
+        self.assertEqual(req_vals[25], 42)
+        self.assertEqual(req_vals[26], -42)
+        self.assertEqual(req_vals[27], -100)
+        self.assertEqual(req_vals[28], 100)
+        self.assertEqual(_hal_requant_expected(5, -2, 7, 0, 0, -128, 127), 21)
+        self.assertEqual(_hal_requant_expected(-3, 0, 1, 1, 0, -128, 127), -1)
+        self.assertEqual(_hal_requant_expected(-7, 0, 3, 2, 0, -128, 127), -5)
+        self.assertEqual(_hal_requant_expected(0x7FFFFFFF, 0x7FFFFFFF, 0x40000000, 62, 0, -128, 127), 1)
+        self.assertEqual(_hal_requant_expected(-0x80000000, -0x80000000, 0x40000000, 62, 0, -128, 127), -1)
+
+        # Extract exact `ref_gemm_tile` from main.c and compare behavior to independent model.
+        x = [3, -4, -7, 5, 2, -1]
+        w = [1, 2, -3, 4, 5, -6, 7, -8, 9]
+        epi = [(5, 0x40000000, 34), (-17, 99, 1), (4, 0x7FFFFFFF, 63)]
+        tm, tn, tk = 2, 3, 2
+        self.assertEqual(len(gemm_vals), tm * tn)
+        for m in range(tm):
+            for n in range(tn):
+                acc = sum(x[m * tk + k] * w[n * tk + k] for k in range(tk))
+                eff, mult, rsh = epi[n]
+                expected = _hal_requant_expected(acc, eff, mult, rsh, -7, -100, 100)
+                self.assertEqual(gemm_vals[m * tn + n], expected, f"gemm [{m},{n}]")
+
+    def test_06_boot_magic_bar_csr_map_parity(self) -> None:
+        main_text = _MAIN_C.read_text(encoding="utf-8")
+        npu_text = _NPU_PCI_C.read_text(encoding="utf-8")
+        targets = {
+            name: path.read_text(encoding="utf-8") for name, path in _PCIE_TARGETS.items()
+        }
+        csr_map = litenpu_pcie_csr_map()
+        errors = _boot_magic_bar_errors(
+            main_text,
+            npu_text,
+            targets,
+            csr_map,
+            LITENPU_PCIE_CSR_PAGE_BYTES,
+            readme_text=_README_MD.read_text(encoding="utf-8"),
+            targets_readme_text=_TARGETS_README_MD.read_text(encoding="utf-8"),
+            doc_api_text=_DOC_API_FPGA_MD.read_text(encoding="utf-8"),
+        )
+        self.assertEqual(errors, [], "\n".join(errors))
+        # Independent ASCII magic sanity.
+        self.assertEqual(_BOOT_MAGIC_EXPECTED["BOOTING"], 0x4C4E4230)
+        self.assertEqual(_BOOT_MAGIC_EXPECTED["READY"], 0x4C4E5052)
+        self.assertEqual(_BOOT_MAGIC_EXPECTED["DDR_ERR"], 0x4C4E4544)
+        self.assertEqual(_BOOT_MAGIC_EXPECTED["ST_ERR"], 0x4C4E4553)
+        # Kernel map is a 64 KiB window inside the targets' 1 MiB BAR0.
+        self.assertEqual(csr_map["litenpu"] * LITENPU_PCIE_CSR_PAGE_BYTES, 0x2000)
+        self.assertEqual(csr_map["pcie_dma0"] * LITENPU_PCIE_CSR_PAGE_BYTES, 0x2800)
+        self.assertEqual(csr_map["vram_dma"] * LITENPU_PCIE_CSR_PAGE_BYTES, 0x5800)
+
+    def test_07_negative_fixture_mutations_detected(self) -> None:
+        main_text = _MAIN_C.read_text(encoding="utf-8")
+        hw_text = _HW_REGS_H.read_text(encoding="utf-8")
+        npu_text = _NPU_PCI_C.read_text(encoding="utf-8")
+        targets = {
+            name: path.read_text(encoding="utf-8") for name, path in _PCIE_TARGETS.items()
+        }
+        abi_text = _ABI_H.read_text(encoding="utf-8")
+        hal_text = _HAL_H.read_text(encoding="utf-8")
+        cap_text = _CAP_GEN_H.read_text(encoding="utf-8")
+        gen_text = _GEN_H.read_text(encoding="utf-8")
+
+        # Bootrom CSR offset drift must fail.
+        mut_main = re.sub(
+            r"(#define\s+REG_CAPS0_OFF\s+)0x00u", r"\g<1>0x04u", main_text, count=1
+        )
+        self.assertNotEqual(mut_main, main_text)
+        self.assertNotEqual(_bootrom_csr_offset_errors(mut_main, hw_text), [])
+        # hw_regs offset drift must fail even if main.c is unchanged.
+        mut_hw = re.sub(
+            r"(#define\s+LITENPU_REG_IRQ_STATUS\s+)0xA4u", r"\g<1>0xA0u", hw_text, count=1
+        )
+        self.assertNotEqual(mut_hw, hw_text)
+        self.assertNotEqual(_bootrom_csr_offset_errors(main_text, mut_hw), [])
+
+        # Boot magic / BAR0 mutation detection.
+        csr_map = litenpu_pcie_csr_map()
+        docs = {
+            "readme_text": _README_MD.read_text(encoding="utf-8"),
+            "targets_readme_text": _TARGETS_README_MD.read_text(encoding="utf-8"),
+            "doc_api_text": _DOC_API_FPGA_MD.read_text(encoding="utf-8"),
+        }
+        self.assertEqual(
+            _boot_magic_bar_errors(
+                main_text, npu_text, targets, csr_map,
+                LITENPU_PCIE_CSR_PAGE_BYTES, **docs,
+            ),
+            [],
+        )
+        mut_magic = main_text.replace("0x4C4E5052u", "0x4C4E5053u", 1)
+        self.assertNotEqual(mut_magic, main_text)
+        self.assertNotEqual(
+            _boot_magic_bar_errors(
+                mut_magic, npu_text, targets, csr_map,
+                LITENPU_PCIE_CSR_PAGE_BYTES, **docs,
+            ),
+            [],
+        )
+        mut_kernel_magic = npu_text.replace("0x4C4E4544u", "0x4C4E4545u", 1)
+        self.assertNotEqual(mut_kernel_magic, npu_text)
+        self.assertNotEqual(
+            _boot_magic_bar_errors(
+                main_text, mut_kernel_magic, targets, csr_map,
+                LITENPU_PCIE_CSR_PAGE_BYTES, **docs,
+            ),
+            [],
+        )
+        mut_map_size = npu_text.replace("0x10000UL", "0x20000UL", 1)
+        self.assertNotEqual(mut_map_size, npu_text)
+        self.assertNotEqual(
+            _boot_magic_bar_errors(
+                main_text, mut_map_size, targets, csr_map,
+                LITENPU_PCIE_CSR_PAGE_BYTES, **docs,
+            ),
+            [],
+        )
+        mut_targets = dict(targets)
+        first = next(iter(mut_targets))
+        mut_targets[first] = mut_targets[first].replace("0x10_0000", "0x20_0000", 1)
+        self.assertNotEqual(mut_targets[first], targets[first])
+        self.assertNotEqual(
+            _boot_magic_bar_errors(
+                main_text, npu_text, mut_targets, csr_map,
+                LITENPU_PCIE_CSR_PAGE_BYTES, **docs,
+            ),
+            [],
+        )
+
+        # Local requant copy / call drift must fail source scan.
+        self.assertEqual(_bootrom_requant_source_errors(main_text), [])
+        mut_call = main_text.replace("litenpu_requantize_scalar(", "ref_requant_elem(", 1)
+        self.assertNotEqual(mut_call, main_text)
+        self.assertNotEqual(_bootrom_requant_source_errors(mut_call), [])
+        mut_math = main_text.replace(
+            "int32_t acc = 0;", "int32_t acc = 0; int64_t prod = 0;", 1
+        )
+        self.assertNotEqual(mut_math, main_text)
+        self.assertNotEqual(_bootrom_requant_source_errors(mut_math), [])
+
+        # Feature/topology macro drift in ABI and capability generated header must fail.
+        self.assertEqual(
+            _feature_topology_decode_errors(
+                abi_text, hal_text, cap_text, gen_text, hw_text,
+                HWFeature, common, hwd,
+            ),
+            [],
+        )
+        mut_abi_feat = re.sub(
+            r"(#define\s+LITENPU_FEAT_CNN\s+)\([^\n]+\)",
+            r"\g<1>(LITENPU_FEAT_POINTWISE | LITENPU_FEAT_TRANSFORMER)",
+            abi_text,
+            count=1,
+        )
+        self.assertNotEqual(mut_abi_feat, abi_text)
+        self.assertNotEqual(
+            _feature_topology_decode_errors(
+                mut_abi_feat, hal_text, cap_text, gen_text, hw_text,
+                HWFeature, common, hwd,
+            ),
+            [],
+        )
+        mut_abi_topo = re.sub(
+            r"(#define\s+LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT\s+)1u",
+            r"\g<1>2u",
+            abi_text,
+            count=1,
+        )
+        self.assertNotEqual(mut_abi_topo, abi_text)
+        self.assertNotEqual(
+            _feature_topology_decode_errors(
+                mut_abi_topo, hal_text, cap_text, gen_text, hw_text,
+                HWFeature, common, hwd,
+            ),
+            [],
+        )
+        mut_cap = re.sub(
+            r"(#define\s+LITENPU_FEAT_LOWBIT\s+)\(1u\s*<<\s*3\)",
+            r"\g<1>(1u << 4)",
+            cap_text,
+            count=1,
+        )
+        self.assertNotEqual(mut_cap, cap_text)
+        self.assertNotEqual(
+            _feature_topology_decode_errors(
+                abi_text, hal_text, mut_cap, gen_text, hw_text,
+                HWFeature, common, hwd,
+            ),
+            [],
+        )
+
+    def test_08_topology_feature_decode_parity(self) -> None:
+        abi_text = _ABI_H.read_text(encoding="utf-8")
+        hal_text = _HAL_H.read_text(encoding="utf-8")
+        cap_text = _CAP_GEN_H.read_text(encoding="utf-8")
+        gen_text = _GEN_H.read_text(encoding="utf-8")
+        hw_text = _HW_REGS_H.read_text(encoding="utf-8")
+        errors = _feature_topology_decode_errors(
+            abi_text, hal_text, cap_text, gen_text, hw_text,
+            HWFeature, common, hwd,
+        )
+        self.assertEqual(errors, [], "\n".join(errors))
+        self.assertEqual(self.probe_fields.get("result"), "PASS", self.probe_text)
+        # Python/common sample topology word matches C probe decode sample.
+        topo_word = int(common.pack_topology_info(
+            mem_is_device_local=True,
+            phys_addr_bits=48,
+            cmdq_fifo_depth=32,
+            max_ring_order=16,
+            onchip_kb=64,
+        ))
+        self.assertEqual(topo_word, 0x08102061)
+        for name, expected in _FEATURE_PRESETS_EXPECTED.items():
+            self.assertEqual(int(getattr(HWFeature, name)), expected)
+            self.assertEqual(HWFeature.parse(name), HWFeature(expected))
+            self.assertEqual(HWFeature.format_expr(expected), name)
 
 
 if __name__ == "__main__":

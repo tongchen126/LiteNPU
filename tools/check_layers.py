@@ -529,7 +529,6 @@ ORACLE_ALLOWED_COMMON_SYMBOLS = frozenset({
 # Covers every top-level function in `common.py` and `compiler/onnx_frontend/utils.py`.
 ORACLE_FORBIDDEN_SHARED_SYMBOLS = frozenset({
     "_compute_clamp_bounds_for_dtype",
-    "_derive_dtypes_for_features",
     "_dtype_from_np",
     "_dtype_from_onnx_elem",
     "_dtypes_from_mask",
@@ -538,17 +537,38 @@ ORACLE_FORBIDDEN_SHARED_SYMBOLS = frozenset({
     "_extract_value_shapes",
     "_from_s8_for_dtype",
     "_get_attr",
+    "_hw_cfg_manifest_decode_bool",
+    "_hw_cfg_manifest_decode_dtype_mask",
+    "_hw_cfg_manifest_decode_feature_mask",
+    "_hw_cfg_manifest_decode_features",
+    "_hw_cfg_manifest_decode_int",
+    "_hw_cfg_manifest_decode_small_ram_style",
+    "_hw_cfg_manifest_decode_supported_dtypes",
+    "_hw_cfg_manifest_decode_w4_dsp_lanes",
+    "_hw_cfg_manifest_encode_bool",
+    "_hw_cfg_manifest_encode_features",
+    "_hw_cfg_manifest_encode_int",
+    "_hw_cfg_manifest_encode_small_ram_style",
+    "_hw_cfg_manifest_encode_supported_dtypes",
+    "_hw_cfg_manifest_encode_w4_dsp_lanes",
+    "_hw_cfg_manifest_manifest_value",
+    "_hw_cfg_manifest_paired_int",
     "_load_contract_gen",
     "_load_hw_desc_contract_gen",
+    "_load_plan_contract_gen",
     "_make_nonlinear_fn",
     "_np_dtype_for",
     "_onnx_shape_to_nhwc",
+    "_read_hw_cfg_onchip_bytes",
+    "_read_hw_cfg_ordered",
+    "_read_hw_cfg_split_lo_hi",
     "_resize_coord_q16",
     "_scalar_zp",
     "_sdiv_round_half_away",
     "_seq_logical_to_nhwc",
     "_to_s8",
     "_toposort_nodes",
+    "_validate_hw_config_manifest_keys",
     "align_up",
     "anti_conflict_row_stride",
     "build_lut_256",
@@ -560,6 +580,7 @@ ORACLE_FORBIDDEN_SHARED_SYMBOLS = frozenset({
     "compute_softmax_lut_quantized",
     "compute_w4_per_channel_params",
     "dequantize_output",
+    "derive_dtypes_for_features",
     "dtype_element_bytes",
     "eval_depth_to_space",
     "eval_groupnorm_integer",
@@ -586,9 +607,11 @@ ORACLE_FORBIDDEN_SHARED_SYMBOLS = frozenset({
     "load_repo_env",
     "needs_anti_conflict_pad64",
     "pack_addr_space_cfg",
+    "pack_flags_word",
     "pack_group_quant_header",
     "pack_int4_nibbles",
     "pack_norm_epilogue_records",
+    "pack_quant_word",
     "pack_spatial_im2col_weights_w4_to_tiles",
     "pack_spatial_window_5b",
     "pack_topology_info",
@@ -601,6 +624,7 @@ ORACLE_FORBIDDEN_SHARED_SYMBOLS = frozenset({
     "read_board_constant",
     "requantize_int32",
     "resolve_jtag_cable",
+    "serialize_hw_config_manifest",
     "unpack_group_quant_header",
     "unpack_int4_nibbles",
     "unpack_w4_ktile_bytes",
@@ -3838,6 +3862,8 @@ def _is_adapter_source(rel_path: str) -> bool:
         return p.suffix in (".c", ".cpp", ".h")
     if rel_path.startswith("adapters/executorch/"):
         return p.suffix in (".cpp", ".h")
+    if rel_path.startswith("adapters/common/"):
+        return p.suffix in (".c", ".cpp", ".h")
     return False
 
 

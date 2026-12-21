@@ -17,7 +17,10 @@ Fast host-only tests (no board access):
   * A-03 single-source contract generator `--check` and tamper reverse test;
   * public load/admission diagnostic ABI snapshot (`litenpu_load_diag_t`
     layout, `litenpu_model_load_buffer_ex`/`litenpu_model_create_context_ex`/
-    `litenpu_model_get_load_diag` declarations, export map and library symbols).
+    `litenpu_model_get_load_diag` declarations, export map and library symbols);
+  * P9.S3 shared ABI/HAL/public/generated numeric macro parity (versions/errors/
+    feature masks/topology/W15/CMDQ/IRQ/status/flags/geometry) with a strict C99
+    probe and mutation-tested parser negative fixtures.
 """
 
 from __future__ import annotations
@@ -232,10 +235,434 @@ def _run_v6_loader_probe(
     return fields
 
 
+_ABI_PARITY_HEADER_RELS = {
+    "abi": "software/include/litenpu_abi.h",
+    "hal": "software/include/litenpu_hal.h",
+    "public": "driver/include/litenpu.h",
+    "cap_gen": "driver/include/internal/litenpu_capability_gen.h",
+    "hw_regs": "driver/include/internal/litenpu_hw_regs.h",
+    "plan_gen": "driver/include/internal/litenpu_plan_contract_gen.h",
+    "hwd_gen": "driver/include/internal/litenpu_hw_desc_contract_gen.h",
+}
+
+
+def _abi_parity_expected_tables() -> dict[str, dict[str, int]]:
+    """Independent expected values for shared ABI/HAL/public/generated numeric macros."""
+    errors = {
+        "LITENPU_OK": 0,
+        "LITENPU_ERR_NULL_PTR": -1,
+        "LITENPU_ERR_ALIGNMENT": -2,
+        "LITENPU_ERR_BAD_MAGIC": -3,
+        "LITENPU_ERR_BAD_ABI": -4,
+        "LITENPU_ERR_PKG_TRUNCATED": -5,
+        "LITENPU_ERR_CRC_MISMATCH": -6,
+        "LITENPU_ERR_ARENA_TOO_SMALL": -7,
+        "LITENPU_ERR_HW_CAPS_MISMATCH": -8,
+        "LITENPU_ERR_UNSUPPORTED_OP": -9,
+        "LITENPU_ERR_UNSUPPORTED_DTYPE": -10,
+        "LITENPU_ERR_HAL_DMA": -11,
+        "LITENPU_ERR_HAL_CFG": -12,
+        "LITENPU_ERR_HAL_TIMEOUT": -13,
+        "LITENPU_ERR_BOUNDS": -14,
+        "LITENPU_ERR_IO": -15,
+        "LITENPU_ERR_JOB_TABLE_FULL": -16,
+        "LITENPU_ERR_JOB_NOT_FOUND": -17,
+        "LITENPU_ERR_JOB_BUSY": -18,
+        "LITENPU_ERR_INVALID_ARG": -19,
+        "LITENPU_ERR_NO_MEM": -20,
+        "LITENPU_ERR_POOL_EXHAUSTED": -21,
+        "LITENPU_ERR_NOT_FOUND": -22,
+        "LITENPU_ERR_BUSY": -23,
+        "LITENPU_ERR_BACKEND": -24,
+        "LITENPU_ERR_CORE_RESET": -25,
+        "LITENPU_ERR_BAD_PACKAGE": -26,
+        "LITENPU_ERR_BAD_PLAN": -27,
+        "LITENPU_ERR_PLAN_COUNT": -28,
+    }
+    topology = {
+        "LITENPU_TOPOLOGY_MEM_LOCAL_BIT": 0x1,
+        "LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT": 0x1,
+        "LITENPU_TOPOLOGY_PHYS_ADDR_BITS_MASK": 0x7F,
+        "LITENPU_TOPOLOGY_CMDQ_DEPTH_SHIFT": 0x8,
+        "LITENPU_TOPOLOGY_CMDQ_DEPTH_MASK": 0xFF,
+        "LITENPU_TOPOLOGY_MAX_RING_ORDER_SHIFT": 0x10,
+        "LITENPU_TOPOLOGY_MAX_RING_ORDER_MASK": 0x1F,
+        "LITENPU_TOPOLOGY_ONCHIP_KB_SHIFT": 0x15,
+        "LITENPU_TOPOLOGY_ONCHIP_KB_MASK": 0x7FF,
+    }
+    w15 = {
+        "LITENPU_W15_IN_SPACE_SHIFT": 0,
+        "LITENPU_W15_WEIGHT_SPACE_SHIFT": 3,
+        "LITENPU_W15_EPI_SPACE_SHIFT": 6,
+        "LITENPU_W15_OUT_SPACE_SHIFT": 9,
+        "LITENPU_W15_IN2_SPACE_SHIFT": 12,
+        "LITENPU_W15_LUT_SPACE_SHIFT": 15,
+        "LITENPU_W15_SPACE_MASK": 0x7,
+        "LITENPU_W15_IRQ_FENCE": 1 << 24,
+        "LITENPU_W15_OP_SPACE_ID_SHIFT": 25,
+        "LITENPU_W15_DESC_OPCODE_SHIFT": 28,
+        "LITENPU_W15_DESC_OPCODE_MASK": 0xF,
+    }
+    features = {
+        "LITENPU_FEAT_CORE_BASE": 0x00,
+        "LITENPU_FEAT_POINTWISE": 0x01,
+        "LITENPU_FEAT_SPATIAL2D": 0x02,
+        "LITENPU_FEAT_TRANSFORMER": 0x04,
+        "LITENPU_FEAT_LOWBIT": 0x08,
+        "LITENPU_FEAT_CNN": 0x03,
+        "LITENPU_FEAT_SEQ_TF": 0x05,
+        "LITENPU_FEAT_VIT": 0x07,
+        "LITENPU_FEAT_FULL": 0x0F,
+    }
+    abi = {
+        "LITENPU_PKG_MAGIC": 0x4E4E584C,
+        "LITENPU_HW_ABI_VERSION": 3,
+        "LITENPU_ABI_VERSION": 3,
+        "LITENPU_PKG_ABI_VERSION": 6,
+        "LITENPU_ALIGN_BYTES": 64,
+        "LITENPU_PHYS_ADDR_BITS": 48,
+        "LITENPU_DMA_TIMEOUT_DEFAULT": 0x00100000,
+        "LITENPU_CMDQ_MIN_RING_ORDER": 5,
+        "LITENPU_CMDQ_MAX_RING_ORDER": 16,
+        "LITENPU_CMDQ_DEFAULT_RING_ORDER": 10,
+        "LITENPU_IRQ_FENCE_DONE": 1 << 0,
+        "LITENPU_IRQ_ERR_HALT": 1 << 1,
+        **topology,
+        **w15,
+        "LITENPU_PAD64_MIN_STRIDE": 1024,
+        "LITENPU_PAD64_CONFLICT_MOD": 512,
+        "LITENPU_PAD64_EXTRA_BYTES": 64,
+        "LITENPU_REDUCE_MODE_MEAN": 0,
+        "LITENPU_REDUCE_MODE_MAX": 1,
+        "LITENPU_REDUCE_MODE_MIN": 2,
+        "LITENPU_REDUCE_MODE_SUM": 3,
+        "LITENPU_RESIZE_MODE_BILINEAR": 1,
+        "LITENPU_RESIZE_COORD_HALF_PIXEL": 0,
+        "LITENPU_RESIZE_COORD_ALIGN_CORNERS": 2,
+        "LITENPU_RESIZE_COORD_ASYMMETRIC": 4,
+        "LITENPU_PAD_MODE_CONSTANT": 0,
+        "LITENPU_PAD_MODE_EDGE": 1,
+        "LITENPU_PAD_MODE_REFLECT": 2,
+        "LITENPU_D2S_FLAG_CRD": 1,
+        "LITENPU_D2S_FLAG_S2D": 2,
+        **features,
+    }
+    flags_quant = {
+        "LITENPU_FLAG_ACCUM_INIT": 1 << 0,
+        "LITENPU_FLAG_ACCUM_OUT": 1 << 1,
+        "LITENPU_FLAG_PER_CHANNEL": 1 << 2,
+        "LITENPU_FLAG_FUSED_LUT": 1 << 28,
+        "LITENPU_FLAG_ASYM_W_ZP": 1 << 29,
+        "LITENPU_FLAG_MODIFIER": 1 << 30,
+        "LITENPU_FLAG_SPATIAL_IM2COL": 1 << 31,
+        "LITENPU_QUANT_REUSE_EPI": 1 << 24,
+        "LITENPU_QUANT_SP_CACHE_RESET": 1 << 25,
+        "LITENPU_QUANT_TILE_BLOCKED_IN": 1 << 26,
+        "LITENPU_QUANT_REUSE_LUT": 1 << 27,
+        "LITENPU_QUANT_WIN_SW_HI": 1 << 28,
+        "LITENPU_QUANT_WIN_SH_HI": 1 << 29,
+        "LITENPU_QUANT_WIN_KW_HI": 1 << 30,
+        "LITENPU_QUANT_WIN_KH_HI": 1 << 31,
+    }
+    hal = {
+        **errors,
+        "LITENPU_MAX_ENGINES": 8,
+        "LITENPU_MAX_TILE_DIM": 64,
+        "LITENPU_HW_DESC_BYTES": 64,
+        "LITENPU_HW_DESC_WORDS": 16,
+        "LITENPU_CMD_RING_DEFAULT_CAP": 2048,
+        "LITENPU_CTRL_START": 1 << 0,
+        "LITENPU_CTRL_SOFT_RESET": 1 << 1,
+        "LITENPU_STATUS_BUSY": 1 << 0,
+        "LITENPU_STATUS_DONE": 1 << 1,
+        "LITENPU_STATUS_DMA_ERR": 1 << 2,
+        "LITENPU_STATUS_CFG_ERR": 1 << 3,
+        "LITENPU_STATUS_DMA_TIMEOUT": 1 << 4,
+        "LITENPU_CMDQ_CTRL_ABORT": 1 << 0,
+        "LITENPU_CMDQ_STATUS_BUSY": 1 << 0,
+        "LITENPU_CMDQ_STATUS_IDLE": 1 << 1,
+        "LITENPU_CMDQ_STATUS_DONE": 1 << 1,
+        "LITENPU_CMDQ_STATUS_ERR": 1 << 2,
+        "LITENPU_CMDQ_STATUS_DMA_ERR": 1 << 3,
+        "LITENPU_CMDQ_STATUS_CFG_ERR": 1 << 4,
+        "LITENPU_CMDQ_STATUS_DMA_TIMEOUT": 1 << 5,
+        "LITENPU_CMDQ_STATUS_DEPTH_SHIFT": 8,
+        "LITENPU_CMDQ_STATUS_DEPTH_MASK": 0xFF,
+        "LITENPU_CMDQ_STATUS_ONCHIP_KB_SHIFT": 16,
+        "LITENPU_CMDQ_STATUS_ONCHIP_KB_MASK": 0xFFFF,
+        **flags_quant,
+        "LITENPU_SPATIAL_AUX_GLOBAL_POOL": 1 << 0,
+        "LITENPU_SPATIAL_AUX_EXCLUDE_PAD": 1 << 1,
+        "LITENPU_SPATIAL_AUX_POOL_BYPASS": 1 << 2,
+        "LITENPU_SPATIAL_AUX_CACHE_RESET": 1 << 3,
+        "LITENPU_LOWBIT_GROUP_ENTRY_BYTES": 2,
+        "LITENPU_LOWBIT_GROUP_MAX_MULT": 1023,
+        "LITENPU_NORM_AUX_CAUSAL_ROW_INC": 1 << 0,
+    }
+    public = {
+        **errors,
+        **features,
+        "LITENPU_DRV_VERSION": 0x00040000,
+        "LITENPU_MAX_CORES": 8,
+        "LITENPU_TENSOR_MAX_DIMS": 6,
+        "LITENPU_CONTEXT_DEFAULT_TIMEOUT_MS": 5000,
+        "LITENPU_CONTEXT_CFG_RESERVED_PTRS": 4,
+        "LITENPU_CONTEXT_CFG_RESERVED_U64S": 4,
+        "LITENPU_POLL_DONE": 1,
+        "LITENPU_POLL_PENDING": 0,
+        "LITENPU_CORE_ANY": 0xFFFFFFFF,
+        "LITENPU_SYNC_TO_DEV": 1 << 0,
+        "LITENPU_SYNC_FROM_DEV": 1 << 1,
+        "LITENPU_BATCH_FLAG_DMA_COHERENT_IO": 1 << 0,
+        "LITENPU_BATCH_FLAG_SPREAD": 1 << 1,
+        "LITENPU_BATCH_FLAG_GROUP_WAIT": 1 << 2,
+        "LITENPU_IO_LAYOUT_RAW": 0,
+        "LITENPU_IO_LAYOUT_NCHW": 1,
+        "LITENPU_IO_LAYOUT_NCL": 2,
+        "LITENPU_IO_LAYOUT_NHWC": 3,
+        "LITENPU_IO_LAYOUT_LOGICAL": 4,
+        "LITENPU_IO_PREPACK_NONE": 0,
+        "LITENPU_IO_PREPACK_CH_PAD_NHWC": 1,
+    }
+    cap_gen = {
+        **features,
+        "LITENPU_HW_ABI_VERSION": 3,
+        "LITENPU_ABI_VERSION": 3,
+        "LITENPU_MAX_CORES": 8,
+        "LITENPU_ALIGN_BYTES": 64,
+        "LITENPU_PHYS_ADDR_BITS": 48,
+        "LITENPU_DMA_TIMEOUT_DEFAULT": 0x00100000,
+        "LITENPU_HW_DESC_BYTES": 64,
+        "LITENPU_HW_DESC_WORDS": 16,
+        "LITENPU_LUT_BYTES": 256,
+        "LITENPU_PAD64_MIN_STRIDE": 1024,
+        "LITENPU_PAD64_CONFLICT_MOD": 512,
+        "LITENPU_PAD64_EXTRA_BYTES": 64,
+        "LITENPU_CMDQ_MIN_RING_ORDER": 5,
+        "LITENPU_CMDQ_MAX_RING_ORDER": 16,
+        "LITENPU_CMDQ_DEFAULT_RING_ORDER": 10,
+        "LITENPU_LOWBIT_GROUP_ENTRY_BYTES": 2,
+        "LITENPU_LOWBIT_GROUP_MAX_MULT": 1023,
+        "LITENPU_WIN_GRP_KT_SHIFT_OFF": 4,
+        "LITENPU_WIN_GRP_KT_SHIFT_MASK": 0xF,
+        "LITENPU_DEFAULT_NORM_MAX_ROW_BYTES": 4096,
+        "LITENPU_DEFAULT_RESIZE_MAX_PIXEL_BYTES": 1024,
+        "LITENPU_PKG_MAGIC": 0x4E4E584C,
+        "LITENPU_PKG_ABI_VERSION": 6,
+        "LITENPU_CHANNEL_EPILOGUE_BYTES": 12,
+        "LITENPU_DEFAULT_TILE_M": 16,
+        "LITENPU_DEFAULT_TILE_N": 16,
+        "LITENPU_DEFAULT_TILE_K": 16,
+        "LITENPU_DEFAULT_SIMD_K": 8,
+        "LITENPU_DEFAULT_LANES_N": 8,
+        "LITENPU_DEFAULT_DMA_BUS_WIDTH": 128,
+        "LITENPU_DEFAULT_DMA_BYTES": 16,
+        "LITENPU_DEFAULT_NUM_ENGINES": 1,
+        "LITENPU_DMA_BUS_WIDTH_MIN": 32,
+        "LITENPU_DMA_BUS_WIDTH_MAX": 256,
+        "LITENPU_PHYS_ADDR_BITS_MIN": 32,
+        "LITENPU_PHYS_ADDR_BITS_MAX": 64,
+        "LITENPU_ONCHIP_ARENA_KB_MAX": 65535,
+        "LITENPU_CMDQ_FIFO_DEPTH_MIN": 2,
+        "LITENPU_CMDQ_FIFO_DEPTH_MAX": 128,
+        "LITENPU_CMDQ_MAX_RING_ORDER_LIMIT": 31,
+        "LITENPU_NORM_MAX_ROW_BYTES_MIN": 256,
+        "LITENPU_NORM_MAX_ROW_BYTES_MAX": 16384,
+        "LITENPU_RESIZE_MAX_PIXEL_BYTES_MIN": 256,
+        "LITENPU_RESIZE_MAX_PIXEL_BYTES_MAX": 4096,
+    }
+    hw_regs = {
+        **errors,
+        **topology,
+        **w15,
+        **flags_quant,
+        **{k: v for k, v in hal.items() if k in (
+            "LITENPU_CTRL_START", "LITENPU_CTRL_SOFT_RESET",
+            "LITENPU_STATUS_BUSY", "LITENPU_STATUS_DONE", "LITENPU_STATUS_DMA_ERR",
+            "LITENPU_STATUS_CFG_ERR", "LITENPU_STATUS_DMA_TIMEOUT",
+            "LITENPU_CMDQ_CTRL_ABORT", "LITENPU_CMDQ_STATUS_BUSY",
+            "LITENPU_CMDQ_STATUS_IDLE", "LITENPU_CMDQ_STATUS_ERR",
+            "LITENPU_CMDQ_STATUS_DMA_ERR", "LITENPU_CMDQ_STATUS_CFG_ERR",
+            "LITENPU_CMDQ_STATUS_DMA_TIMEOUT", "LITENPU_CMDQ_STATUS_DEPTH_SHIFT",
+            "LITENPU_CMDQ_STATUS_DEPTH_MASK", "LITENPU_CMDQ_STATUS_ONCHIP_KB_SHIFT",
+            "LITENPU_CMDQ_STATUS_ONCHIP_KB_MASK",
+            "LITENPU_SPATIAL_AUX_GLOBAL_POOL", "LITENPU_SPATIAL_AUX_EXCLUDE_PAD",
+            "LITENPU_SPATIAL_AUX_POOL_BYPASS", "LITENPU_SPATIAL_AUX_CACHE_RESET",
+            "LITENPU_NORM_AUX_CAUSAL_ROW_INC",
+        )},
+        "LITENPU_IRQ_FENCE_DONE": 1 << 0,
+        "LITENPU_IRQ_ERR_HALT": 1 << 1,
+        "LITENPU_IRQ_ALL_MASK": (1 << 0) | (1 << 1),
+        "LITENPU_STATUS_ERR_MASK": (1 << 2) | (1 << 3) | (1 << 4),
+        "LITENPU_REG_BANK_BYTES": 0xDC,
+        "LITENPU_CORE_CSR_STRIDE_DEFAULT": 0x800,
+        "LITENPU_CAPS0_DMA_BYTES_SHIFT": 0,
+        "LITENPU_CAPS0_LANES_N_SHIFT": 8,
+        "LITENPU_CAPS0_SIMD_K_SHIFT": 16,
+        "LITENPU_CAPS0_ABI_VERSION_SHIFT": 24,
+        "LITENPU_CAPS0_FIELD_MASK": 0xFF,
+        "LITENPU_CAPS1_NUM_ENGINES_SHIFT": 0,
+        "LITENPU_CAPS1_TILE_K_SHIFT": 8,
+        "LITENPU_CAPS1_TILE_N_SHIFT": 16,
+        "LITENPU_CAPS1_TILE_M_SHIFT": 24,
+        "LITENPU_CAPS1_FIELD_MASK": 0xFF,
+    }
+    plan_gen = {
+        "LP_PKG_V6_MAGIC": 0x4E4E584C,
+        "LP_PKG_V6_ABI_VERSION": 6,
+        "LP_PKG_ALIGNMENT": 64,
+        "LP_HW_TILE_DESC_BYTES": 64,
+        "LP_HW_TILE_DESC_WORD_BYTES": 4,
+        "LP_HW_TILE_DESC_W15_OFFSET": 60,
+        "LP_HW_TILE_DESC_OPCODE_SHIFT": 28,
+        "LP_HW_TILE_DESC_OPCODE_MASK": 0xF,
+        "LP_HW_TILE_DESC_OP_SPACE_ID_SHIFT": 25,
+        "LP_HW_TILE_DESC_OP_SPACE_ID_MASK": 0x7,
+        "LP_HW_TILE_DESC_OP_TILE": 0,
+        "LP_HW_TILE_DESC_OP_SET_BASE": 1,
+        "LP_HW_TILE_DESC_OP_NOP_FENCE": 2,
+        "LP_HW_TILE_DESC_RELOC32_IN_BASE_OFFSET": 4,
+        "LP_HW_TILE_DESC_RELOC32_WEIGHT_BASE_OFFSET": 8,
+        "LP_HW_TILE_DESC_RELOC32_EPI_BASE_OFFSET": 12,
+        "LP_HW_TILE_DESC_RELOC32_OUT_BASE_OFFSET": 16,
+        "LP_HW_TILE_DESC_RELOC32_IN2_BASE_OFFSET": 36,
+        "LP_HW_TILE_DESC_RELOC32_IN2_STRIDE_OFFSET": 40,
+        "LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET": 4,
+        "LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID": 6,
+        "LP_OP_TYPE_NOP": 0x00,
+        "LP_OP_TYPE_GEMM": 0x01,
+        "LP_OP_TYPE_PRELU": 0x29,
+    }
+    hwd_gen = {
+        "LP_HWD_BYTES": 64,
+        "LP_HWD_FIELD_FLAGS_OFFSET": 0,
+        "LP_HWD_FIELD_IN_BASE_OFFSET": 4,
+        "LP_HWD_FIELD_WEIGHT_BASE_OFFSET": 8,
+        "LP_HWD_FIELD_EPI_BASE_OFFSET": 12,
+        "LP_HWD_FIELD_OUT_BASE_OFFSET": 16,
+        "LP_HWD_FIELD_IN_ROW_STRIDE_OFFSET": 20,
+        "LP_HWD_FIELD_OUT_ROW_STRIDE_OFFSET": 24,
+        "LP_HWD_FIELD_K_LEN_OFFSET": 28,
+        "LP_HWD_FIELD_QUANT_CFG_OFFSET": 32,
+        "LP_HWD_FIELD_IN2_BASE_OFFSET": 36,
+        "LP_HWD_FIELD_IN2_STRIDE_OFFSET": 40,
+        "LP_HWD_FIELD_SPATIAL_CFG_OFFSET": 44,
+        "LP_HWD_FIELD_WINDOW_CFG_OFFSET": 48,
+        "LP_HWD_FIELD_PAD_ZP_CFG_OFFSET": 52,
+        "LP_HWD_FIELD_TILE_COORD_OFFSET": 56,
+        "LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET": 60,
+        "LP_HWD_FEAT_CORE_BASE": 0,
+        "LP_HWD_FEAT_POINTWISE": 1,
+        "LP_HWD_FEAT_SPATIAL2D": 2,
+        "LP_HWD_FEAT_TRANSFORMER": 4,
+        "LP_HWD_FEAT_LOWBIT": 8,
+        "LP_HWD_DESC_OPCODE_TILE": 0,
+        "LP_HWD_DESC_OPCODE_OP_SET_BASE": 1,
+        "LP_HWD_DESC_OPCODE_OP_NOP_FENCE": 2,
+        "LP_HWD_ADDR_SPACE_CFG_OPCODE_SHIFT": 28,
+        "LP_HWD_ADDR_SPACE_CFG_OPCODE_MASK": 0xF,
+        "LP_HWD_ADDR_SPACE_CFG_OP_SPACE_ID_SHIFT": 25,
+        "LP_HWD_ADDR_SPACE_CFG_OP_SPACE_ID_MASK": 0x7,
+        "LP_HWD_ADDR_SPACE_CFG_IN_SPACE_SHIFT": 0,
+        "LP_HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_SHIFT": 3,
+        "LP_HWD_ADDR_SPACE_CFG_EPI_SPACE_SHIFT": 6,
+        "LP_HWD_ADDR_SPACE_CFG_OUT_SPACE_SHIFT": 9,
+        "LP_HWD_ADDR_SPACE_CFG_IN2_SPACE_SHIFT": 12,
+        "LP_HWD_ADDR_SPACE_CFG_LUT_SPACE_SHIFT": 15,
+        "LP_HWD_ADDR_SPACE_CFG_IRQ_FENCE_SHIFT": 24,
+        "LP_HWD_ADDR_SPACE_CFG_IRQ_FENCE_MASK": 0x1,
+        "LP_HWD_WINDOW_CFG_GRP_KT_SH_SHIFT": 4,
+        "LP_HWD_WINDOW_CFG_GRP_KT_SH_MASK": 0xF,
+    }
+    return {
+        "abi": abi,
+        "hal": hal,
+        "public": public,
+        "cap_gen": cap_gen,
+        "hw_regs": hw_regs,
+        "plan_gen": plan_gen,
+        "hwd_gen": hwd_gen,
+    }
+
+
+def _abi_hal_macro_parity_errors(header_texts: dict[str, str]) -> list[str]:
+    """Pure parsed-header shared numeric macro parity validator (mutation-testable)."""
+    from test.test_boot_rom_contract_parity import (  # noqa: WPS433
+        _CObject,
+        _parse_defines,
+        _parse_enums,
+    )
+
+    errors: list[str] = []
+    local_defs: dict[str, dict[str, str]] = {}
+    local_enums: dict[str, dict[str, str]] = {}
+    all_defs: dict[str, str] = {}
+    all_enums: dict[str, str] = {}
+    for tag, text in header_texts.items():
+        local_defs[tag] = _parse_defines(text)
+        local_enums[tag] = _parse_enums(text)
+        all_defs.update(local_defs[tag])
+        all_enums.update(local_enums[tag])
+    expected = _abi_parity_expected_tables()
+    vals: dict[str, dict[str, int]] = {}
+    for tag in header_texts:
+        ctx = {
+            **all_defs,
+            **local_defs[tag],
+            **all_enums,
+            **local_enums[tag],
+        }
+        try:
+            obj = _CObject(ctx)
+        except Exception as exc:  # pragma: no cover - defensive parser path
+            errors.append(f"{tag}: parse failed: {exc}")
+            vals[tag] = {}
+            continue
+        tag_vals: dict[str, int] = {}
+        for name in sorted(set(local_defs[tag]) | set(local_enums[tag])):
+            if name in ("LITENPU_ONCHIP_VIRT_BASE", "LITENPU_ONCHIP_VIRT_MASK"):
+                continue
+            try:
+                tag_vals[name] = obj.get(name)
+            except Exception:
+                # Non-numeric macros (e.g. LITENPU_API attribute helpers) are ignored.
+                continue
+        vals[tag] = tag_vals
+
+    for tag, expected_map in expected.items():
+        if tag not in vals:
+            continue
+        for name, exp in expected_map.items():
+            if name not in vals[tag]:
+                errors.append(f"{tag}: missing numeric macro {name}")
+                continue
+            got = vals[tag][name]
+            if got != exp:
+                errors.append(f"{tag}:{name}=0x{got:X} expected 0x{exp:X}")
+        # Every object-like numeric macro in the ABI/HAL/public headers must be covered.
+        if tag in ("abi", "hal", "public"):
+            skip = {
+                "LITENPU_API",
+                "LITENPU_ONCHIP_VIRT_BASE",
+                "LITENPU_ONCHIP_VIRT_MASK",
+                "LITENPU_ONCHIP_PTR_OFF_MASK",
+            }
+            unexpected = set(local_defs[tag]) - set(expected_map) - skip
+            if unexpected:
+                errors.append(f"{tag}: macros missing from expected table: {sorted(unexpected)}")
+    # Cross-header same-name parity for every evaluated numeric constant/enum.
+    all_names = sorted({name for tag_vals in vals.values() for name in tag_vals})
+    for name in all_names:
+        seen = {tag: vals[tag][name] for tag in vals if name in vals[tag]}
+        if len(set(seen.values())) > 1:
+            errors.append(f"cross-header mismatch {name}: {seen}")
+    return errors
+
+
 class TestABICompat(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.work = get_build_dir("refactor", "P4", "TESTA", "test_abi_compat")
+        cls.work = get_build_dir("refactor", "swstack2", "P9", "S3", "test_abi_compat")
         cls.work.mkdir(parents=True, exist_ok=True)
         cls.env = get_tool_env(include_vivado=False)
         cls._driver_builds: dict[str, Path] = {}
@@ -1287,7 +1714,7 @@ int main(int argc, char **argv)
         )
         self.assertIn("Contract check OK", check.stdout)
 
-        base = get_build_dir("refactor", "P4", "TESTA", "test_abi_compat", "contract_tamper")
+        base = get_build_dir("refactor", "swstack2", "P9", "S3", "test_abi_compat", "contract_tamper")
         shutil.rmtree(base, ignore_errors=True)
         root = base / "root"
         out = base / "out"
@@ -1567,6 +1994,188 @@ int main(int argc, char **argv)
         )
         self.assertEqual(run.returncode, 0, f"link probe run failed:\n{run.stdout}\n{run.stderr}")
         self.assertIn("PASS PUBLIC_LOAD_DIAG_LINK", run.stdout)
+
+    # 11. Shared ABI/HAL/public/generated numeric macro parity + mutation negatives ---------------
+
+    def test_11_software_abi_hal_numeric_macro_parity_c99_and_tamper(self) -> None:
+        cc = _find_tool("CC", "gcc", "cc", "clang")
+        if cc is None:
+            self.skipTest("host C compiler unavailable")
+        header_texts = {
+            tag: (_REPO_ROOT / rel).read_text(encoding="utf-8")
+            for tag, rel in _ABI_PARITY_HEADER_RELS.items()
+        }
+        errors = _abi_hal_macro_parity_errors(header_texts)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+        # Common.HWFeature parity with every generated/capability/public/ABI mirror.
+        tables = _abi_parity_expected_tables()
+        feat_expected = {
+            "CORE_BASE": 0x00,
+            "POINTWISE": 0x01,
+            "SPATIAL2D": 0x02,
+            "TRANSFORMER": 0x04,
+            "LOWBIT": 0x08,
+            "CNN": 0x03,
+            "SEQ_TF": 0x05,
+            "VIT": 0x07,
+            "FULL": 0x0F,
+        }
+        for name, expected in feat_expected.items():
+            self.assertEqual(int(getattr(HWFeature, name)), expected)
+            self.assertEqual(tables["abi"][f"LITENPU_FEAT_{name}"], expected)
+            self.assertEqual(tables["public"][f"LITENPU_FEAT_{name}"], expected)
+            self.assertEqual(tables["cap_gen"][f"LITENPU_FEAT_{name}"], expected)
+        self.assertEqual(int(HWFeature.parse("CNN")), 0x03)
+        self.assertEqual(int(HWFeature.parse("SEQ_TF")), 0x05)
+        self.assertEqual(int(HWFeature.parse("VIT")), 0x07)
+        self.assertEqual(int(HWFeature.parse("FULL")), 0x0F)
+        self.assertEqual(HWFeature.format_expr(0x03), "CNN")
+        self.assertEqual(HWFeature.format_expr(0x05), "SEQ_TF")
+        self.assertEqual(HWFeature.format_expr(0x07), "VIT")
+        self.assertEqual(HWFeature.format_expr(0x0F), "FULL")
+
+        # Strict C99 compile of every header together + independent static assertions for all
+        # expected shared macros (missing/changed macro fails compile).
+        include_flags = [
+            f"-I{get_driver_include_dir()}",
+            f"-I{get_driver_internal_include_dir()}",
+            f"-I{_REPO_ROOT / 'software' / 'include'}",
+        ]
+        all_expected: dict[str, int] = {}
+        for tag in ("abi", "hal", "public", "cap_gen", "hw_regs", "plan_gen", "hwd_gen"):
+            all_expected.update(tables[tag])
+        lines = [
+            "#include <stdint.h>",
+            "#include <stddef.h>",
+            '#include "litenpu.h"',
+            '#include "litenpu_abi.h"',
+            '#include "litenpu_hal.h"',
+            '#include "litenpu_hw_regs.h"',
+            '#include "litenpu_capability_gen.h"',
+            '#include "litenpu_plan_contract_gen.h"',
+            '#include "litenpu_hw_desc_contract_gen.h"',
+            "#define LP_P9S3_SA(cond, name) typedef char p9s3_sa_##name[(cond) ? 1 : -1]",
+        ]
+        for idx, (name, value) in enumerate(sorted(all_expected.items())):
+            lines.append(
+                f"LP_P9S3_SA((int64_t)({name}) == (int64_t){value}, m_{idx});"
+            )
+        lines.extend([
+            "LP_P9S3_SA(sizeof(litenpu_channel_epilogue_t) == LITENPU_CHANNEL_EPILOGUE_BYTES, epi_bytes);",
+            "LP_P9S3_SA(LITENPU_HW_DESC_BYTES == LP_HWD_BYTES, hwd_bytes);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_BYTES == LP_HWD_BYTES, plan_hwd_bytes);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_W15_OFFSET == LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET, w15_off);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_OPCODE_SHIFT == LP_HWD_ADDR_SPACE_CFG_OPCODE_SHIFT, desc_shift);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_OP_SPACE_ID_SHIFT == LP_HWD_ADDR_SPACE_CFG_OP_SPACE_ID_SHIFT, opspace_shift);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_OP_SET_BASE == LP_HWD_DESC_OPCODE_OP_SET_BASE, set_base);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_OP_NOP_FENCE == LP_HWD_DESC_OPCODE_OP_NOP_FENCE, nop_fence);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_RELOC32_IN_BASE_OFFSET == LP_HWD_FIELD_IN_BASE_OFFSET, r_in_base);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_RELOC32_WEIGHT_BASE_OFFSET == LP_HWD_FIELD_WEIGHT_BASE_OFFSET, r_w_base);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_RELOC32_EPI_BASE_OFFSET == LP_HWD_FIELD_EPI_BASE_OFFSET, r_epi_base);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_RELOC32_OUT_BASE_OFFSET == LP_HWD_FIELD_OUT_BASE_OFFSET, r_out_base);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_RELOC32_IN2_BASE_OFFSET == LP_HWD_FIELD_IN2_BASE_OFFSET, r_in2_base);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_RELOC32_IN2_STRIDE_OFFSET == LP_HWD_FIELD_IN2_STRIDE_OFFSET, r_in2_stride);",
+            "LP_P9S3_SA(LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET == LP_HWD_FIELD_IN_BASE_OFFSET, r_set_base);",
+            "LP_P9S3_SA(LITENPU_WINDOW_GRP_KT_SHIFT(5) == (5u << LITENPU_WIN_GRP_KT_SHIFT_OFF), grp_shift);",
+            "LP_P9S3_SA(LITENPU_WINDOW_GET_GRP_KT_SHIFT(LITENPU_WINDOW_GRP_KT_SHIFT(5)) == 5u, grp_get);",
+            "LP_P9S3_SA(LITENPU_CMDQ_STATUS_DONE == LITENPU_CMDQ_STATUS_IDLE, cmdq_done_alias);",
+            "LP_P9S3_SA(LITENPU_DESC_OP_SET_BASE == LP_HWD_DESC_OPCODE_OP_SET_BASE, c_set_base);",
+            "LP_P9S3_SA(LITENPU_DESC_OP_NOP_FENCE == LP_HWD_DESC_OPCODE_OP_NOP_FENCE, c_nop_fence);",
+            "LP_P9S3_SA(LITENPU_OP_SET_BASE == (uint8_t)LITENPU_DESC_OP_SET_BASE, c_op_set_base);",
+            "LP_P9S3_SA(LITENPU_OP_NOP_FENCE == (uint8_t)LITENPU_DESC_OP_NOP_FENCE, c_op_nop_fence);",
+            "LP_P9S3_SA(LITENPU_ONCHIP_PTR_OFF_MASK == 0x0FFFFFFFUL, ptr_off_mask);",
+            "#if UINTPTR_MAX > 0xFFFFFFFFUL",
+            "LP_P9S3_SA(LITENPU_ONCHIP_VIRT_BASE == (uintptr_t)0x4F4E434880000000ULL, onchip_base);",
+            "LP_P9S3_SA(LITENPU_ONCHIP_VIRT_MASK == (uintptr_t)0xFFFFFFFFF0000000ULL, onchip_mask);",
+            "#else",
+            "LP_P9S3_SA(LITENPU_ONCHIP_VIRT_BASE == (uintptr_t)0xE0000000UL, onchip_base);",
+            "LP_P9S3_SA(LITENPU_ONCHIP_VIRT_MASK == (uintptr_t)0xF0000000UL, onchip_mask);",
+            "#endif",
+            "int main(void)",
+            "{",
+            "    return (litenpu_is_onchip_ptr(litenpu_onchip_ptr_from_off(0x1234u)) != 0) ? 0 : 1;",
+            "}",
+        ])
+        probe_src = self.work / "software_abi_macro_parity.c"
+        probe_bin = self.work / "software_abi_macro_parity"
+        probe_src.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        comp = subprocess.run(
+            [
+                cc, "-std=c99", "-Wall", "-Wextra", "-Werror",
+                *include_flags, str(probe_src), "-o", str(probe_bin),
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(
+            comp.returncode, 0,
+            f"shared ABI/HAL macro parity probe compile failed:\n{comp.stdout}\n{comp.stderr}",
+        )
+        run = subprocess.run(
+            [str(probe_bin)], cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        self.assertEqual(run.returncode, 0, f"macro parity probe run failed:\n{run.stdout}\n{run.stderr}")
+
+        # Pure negative fixtures: altered value / missing macro / cross-header drift must fail.
+        def mutate_sub(tag: str, pattern: str, repl: str) -> dict[str, str]:
+            mutated = dict(header_texts)
+            new_text, count = re.subn(pattern, repl, mutated[tag], count=1)
+            self.assertEqual(count, 1, f"{tag}: mutation pattern not found: {pattern}")
+            self.assertNotEqual(new_text, header_texts[tag])
+            mutated[tag] = new_text
+            return mutated
+
+        self.assertNotEqual(
+            _abi_hal_macro_parity_errors(mutate_sub(
+                "hal", r"#define LITENPU_ERR_BAD_ABI\s+\(-4\)",
+                "#define LITENPU_ERR_BAD_ABI           (-5)",
+            )),
+            [],
+        )
+        self.assertNotEqual(
+            _abi_hal_macro_parity_errors(mutate_sub(
+                "hal", r"#define LITENPU_STATUS_BUSY\s+\(1u << 0\)",
+                "#define LITENPU_STATUS_BUSY          (1u << 1)",
+            )),
+            [],
+        )
+        self.assertNotEqual(
+            _abi_hal_macro_parity_errors(mutate_sub(
+                "public", r"#define LITENPU_MAX_CORES\s+8u",
+                "#define LITENPU_MAX_CORES             9u",
+            )),
+            [],
+        )
+        self.assertNotEqual(
+            _abi_hal_macro_parity_errors(mutate_sub(
+                "cap_gen", r"#define LITENPU_FEAT_LOWBIT\s+\(1u << 3\)",
+                "#define LITENPU_FEAT_LOWBIT (1u << 4)",
+            )),
+            [],
+        )
+        self.assertNotEqual(
+            _abi_hal_macro_parity_errors(mutate_sub(
+                "plan_gen", r"#define LP_HW_TILE_DESC_OPCODE_SHIFT\s+28u",
+                "#define LP_HW_TILE_DESC_OPCODE_SHIFT 27u",
+            )),
+            [],
+        )
+        self.assertNotEqual(
+            _abi_hal_macro_parity_errors(mutate_sub(
+                "hwd_gen", r"#define LP_HWD_BYTES\s+64u",
+                "#define LP_HWD_BYTES 63u",
+            )),
+            [],
+        )
+        # Deleting a required macro must also fail (not silently skipped).
+        deleted = dict(header_texts)
+        deleted["hal"] = re.sub(
+            r"#define\s+LITENPU_ERR_PLAN_COUNT\s+\(-28\)\n?", "", deleted["hal"], count=1
+        )
+        self.assertNotEqual(deleted["hal"], header_texts["hal"])
+        self.assertNotEqual(_abi_hal_macro_parity_errors(deleted), [])
 
 
 if __name__ == "__main__":

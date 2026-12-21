@@ -17,7 +17,7 @@ import struct
 import sys
 import zlib
 from enum import IntEnum, IntFlag
-from dataclasses import dataclass
+from dataclasses import dataclass, fields as dataclass_fields
 from pathlib import Path
 
 import numpy as np
@@ -613,6 +613,63 @@ class DMAOpSubMode(IntEnum):
     GATHER_ROWS = _HW_DESC_GEN.HWD_DMA_SUBMODE_GATHER_ROWS  # Streaming indirect row gather by `int32` index table at `in2_base`.
 
 
+# CSR Bitfield Packing Helpers ---------------------------------------------------------------------
+
+def pack_flags_word(
+    *,
+    accum_init: int = 1,
+    accum_out: int = 1,
+    per_channel: int = 1,
+    op_mode: HWOpMode | int = HWOpMode.GEMM,
+    in_dtype: DType | int = DType.INT8,
+    w_dtype: DType | int = DType.INT8,
+    m_valid: int = 0,
+    out_dtype: DType | int = DType.INT8,
+    fused_lut: int = 0,
+    asym_w_zp: int = 0,
+    modifier_flag: int = 0,
+    spatial_im2col: int = 0,
+) -> int:
+    """Pack the TileEngine `flags` CSR bitfield (mode, dtypes, m_valid, LUT/asym/modifier bits)."""
+    return (
+        ((accum_init & 1) << 0) |
+        ((accum_out & 1) << 1) |
+        ((per_channel & 1) << 2) |
+        ((int(op_mode) & 0x1F) << 3) |
+        ((int(in_dtype) & 0xF) << 8) |
+        ((int(w_dtype) & 0xF) << 12) |
+        ((m_valid & 0xFF) << 16) |
+        ((int(out_dtype) & 0xF) << 24) |
+        ((fused_lut & 1) << 28) |
+        ((asym_w_zp & 1) << 29) |
+        ((modifier_flag & 1) << 30) |
+        ((spatial_im2col & 1) << 31)
+    )
+
+
+def pack_quant_word(
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    *,
+    reuse_epi: bool = False,
+    sp_cache_reset: bool = False,
+    tile_blocked_in: bool = False,
+    reuse_lut: bool = False,
+) -> int:
+    """Pack the TileEngine `quant_cfg` CSR word (output ZP, clamp bounds, epilogue reuse bits)."""
+    word = ((out_zp & 0xFF) << 0) | ((clamp_min & 0xFF) << 8) | ((clamp_max & 0xFF) << 16)
+    if reuse_epi:
+        word |= (1 << 24)
+    if sp_cache_reset:
+        word |= (1 << 25)
+    if tile_blocked_in:
+        word |= (1 << 26)
+    if reuse_lut:
+        word |= (1 << 27)
+    return word
+
+
 class HWFeature(IntFlag):
     """Orthogonal hardware capability bits & composite presets (single source of truth)."""
     CORE_BASE   = _HW_DESC_GEN.HWD_FEAT_CORE_BASE
@@ -746,7 +803,8 @@ class ModelSource(IntEnum):
 
 # Hardware Capability Descriptor -------------------------------------------------------------------
 
-def _derive_dtypes_for_features(features: HWFeature) -> tuple[DType, ...]:
+def derive_dtypes_for_features(features: HWFeature) -> tuple[DType, ...]:
+    """Return the default supported `DType` tuple for a `HWFeature` mask."""
     dtypes = [DType.INT8]
     if HWFeature.POINTWISE in features:
         dtypes.append(DType.UINT8)
@@ -794,7 +852,7 @@ class HardwareConfig:
         parsed_feats = HWFeature.parse(self.features)
         object.__setattr__(self, "features", parsed_feats)
         if self.supported_dtypes is None:
-            object.__setattr__(self, "supported_dtypes", _derive_dtypes_for_features(parsed_feats))
+            object.__setattr__(self, "supported_dtypes", derive_dtypes_for_features(parsed_feats))
         else:
             object.__setattr__(self, "supported_dtypes", tuple(DType(int(d)) for d in self.supported_dtypes))
         w4_dsp = self.w4_dsp_lanes
@@ -969,8 +1027,443 @@ class HardwareConfig:
         )
 
 
+# HardwareConfig Manifest Mapping (single source of truth) ----------------------------------------
+
+def _hw_cfg_manifest_encode_int(value: object) -> int:
+    return int(value)
+
+
+def _hw_cfg_manifest_encode_bool(value: object) -> bool:
+    return bool(value)
+
+
+def _hw_cfg_manifest_encode_features(value: HWFeature) -> str:
+    return HWFeature.format_expr(value)
+
+
+def _hw_cfg_manifest_encode_supported_dtypes(value: tuple[DType, ...]) -> list[str]:
+    return [DType(int(dt)).name for dt in value]
+
+
+def _hw_cfg_manifest_encode_w4_dsp_lanes(value: int | str) -> int | str:
+    if value == "auto":
+        return "auto"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return int(value)
+    raise TypeError(
+        f"Normalized w4_dsp_lanes must be 'auto' or int, got {type(value).__name__}: {value!r}."
+    )
+
+
+def _hw_cfg_manifest_encode_small_ram_style(value: object) -> str:
+    style = str(value)
+    if style not in ("auto", "block", "distributed"):
+        raise ValueError(
+            f"Normalized small_ram_style must be 'auto', 'block', or 'distributed', got {value!r}."
+        )
+    return style
+
+
+def _hw_cfg_manifest_decode_int(raw: object) -> int:
+    return int(raw)
+
+
+def _hw_cfg_manifest_decode_bool(raw: object) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        if raw in (0, 1):
+            return bool(raw)
+    elif isinstance(raw, str):
+        token = raw.strip().lower()
+        if token in ("true", "1"):
+            return True
+        if token in ("false", "0"):
+            return False
+    raise ValueError(f"Invalid boolean manifest value {raw!r}; expected true/false or 1/0.")
+
+
+def _hw_cfg_manifest_decode_feature_mask(raw: object) -> HWFeature:
+    return HWFeature.parse(int(raw))
+
+
+def _hw_cfg_manifest_decode_features(raw: object) -> HWFeature:
+    return HWFeature.parse(raw)
+
+
+def _hw_cfg_manifest_decode_dtype_mask(raw: object) -> tuple[DType, ...]:
+    return _dtypes_from_mask(int(raw))
+
+
+def _hw_cfg_manifest_decode_supported_dtypes(raw: object) -> tuple[DType, ...]:
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(
+            f"supported_dtypes must be a list or tuple of dtype names/codes, got {type(raw).__name__}."
+        )
+    out: list[DType] = []
+    for item in raw:
+        if isinstance(item, DType):
+            out.append(item)
+        elif isinstance(item, str):
+            name = item.strip()
+            if name not in DType.__members__:
+                raise ValueError(
+                    f"Unsupported supported_dtypes entry {item!r}; valid names: {', '.join(DType.__members__)}."
+                )
+            out.append(DType[name])
+        elif isinstance(item, int) and not isinstance(item, bool):
+            try:
+                out.append(DType(int(item)))
+            except ValueError as exc:
+                raise ValueError(f"Unsupported supported_dtypes code {item!r}.") from exc
+        else:
+            raise ValueError(f"Unsupported supported_dtypes entry {item!r}.")
+    return tuple(out)
+
+
+def _hw_cfg_manifest_decode_w4_dsp_lanes(raw: object) -> object:
+    # `HardwareConfig.__post_init__` owns the shared `"auto"`/int normalization and errors.
+    return raw
+
+
+def _hw_cfg_manifest_decode_small_ram_style(raw: object) -> str:
+    return str(raw)
+
+
+def _hw_cfg_manifest_manifest_value(
+    m_cfg: dict, key: str, decoder
+) -> tuple[bool, object]:
+    raw = m_cfg.get(key)
+    if raw is not None:
+        return True, decoder(raw)
+    return False, None
+
+
+def _hw_cfg_manifest_paired_int(
+    m_cfg: dict, constants: dict, m_key: str, c_key: str, fallback: int, decoder
+) -> int:
+    found, value = _hw_cfg_manifest_manifest_value(m_cfg, m_key, decoder)
+    if found:
+        return value
+    raw = constants.get(c_key)
+    if isinstance(raw, int):
+        return decoder(raw)
+    return fallback
+
+
+def _read_hw_cfg_ordered(spec: dict, m_cfg: dict, constants: dict, default):
+    for m_key, decoder in spec.get("manifest_sources", ()):
+        raw = m_cfg.get(m_key)
+        if raw is not None:
+            return decoder(raw)
+    for c_key, access, decoder in spec.get("csr_sources", ()):
+        if access == "int":
+            raw = constants.get(c_key)
+            if isinstance(raw, int):
+                return decoder(raw)
+        elif c_key in constants:
+            if access == "text":
+                return decoder(str(constants[c_key]).strip('"'))
+            raise ValueError(f"Unknown CSR access mode {access!r} for hardware config key {c_key!r}.")
+    legacy_dtype = spec.get("legacy_dtype_infer")
+    if legacy_dtype is not None:
+        m_key, c_key, fallback = legacy_dtype
+        if m_key in m_cfg or c_key in constants:
+            # Legacy manifest/csr.csv without explicit features: infer CORE_BASE if only INT8 is set.
+            dm_legacy = _hw_cfg_manifest_paired_int(
+                m_cfg, constants, m_key, c_key, fallback, _hw_cfg_manifest_decode_int
+            )
+            return HWFeature.CNN if (dm_legacy & (1 << int(DType.UINT8))) else HWFeature.CORE_BASE
+    return default
+
+
+def _read_hw_cfg_onchip_bytes(spec: dict, m_cfg: dict, constants: dict, default):
+    decode = spec["decode"]
+    bytes_m, bytes_c = spec["bytes_source"]
+    bytes_val = _hw_cfg_manifest_paired_int(m_cfg, constants, bytes_m, bytes_c, -1, decode)
+    if bytes_val < 0:
+        kb_m, kb_c, kb_scale = spec["kb_source"]
+        kb_val = _hw_cfg_manifest_paired_int(m_cfg, constants, kb_m, kb_c, -1, decode)
+        return (kb_val * kb_scale) if kb_val >= 0 else default
+    return bytes_val
+
+
+def _read_hw_cfg_split_lo_hi(spec: dict, m_cfg: dict, constants: dict, default):
+    decode = spec["decode"]
+    m_lo, m_hi = spec["manifest_split_keys"]
+    c_lo, c_hi = spec["csr_split_keys"]
+    lo = _hw_cfg_manifest_paired_int(m_cfg, constants, m_lo, c_lo, -1, decode)
+    hi = _hw_cfg_manifest_paired_int(m_cfg, constants, m_hi, c_hi, -1, decode)
+    direct_key = spec["direct_manifest_key"]
+    if direct_key in m_cfg and m_cfg[direct_key] is not None:
+        return decode(m_cfg[direct_key])
+    if lo >= 0 or hi >= 0:
+        return ((max(0, hi) & 0xFFFFFFFF) << 32) | (max(0, lo) & 0xFFFFFFFF)
+    return default
+
+
+_HW_CONFIG_MANIFEST_READERS = {
+    "ordered": _read_hw_cfg_ordered,
+    "onchip_bytes_kb": _read_hw_cfg_onchip_bytes,
+    "split_lo_hi": _read_hw_cfg_split_lo_hi,
+}
+
+# Ordered field mapping for `hw_manifest.json` / `bundle_manifest.json` `hw_config` and `csr.csv`
+# loading.  Key set and order must exactly match `dataclasses.fields(HardwareConfig)`; values carry
+# explicit serialization converters, legacy manifest aliases, CSR fallback keys and reader metadata.
+HW_CONFIG_MANIFEST_KEYS: dict[str, dict[str, object]] = {
+    "abi_version": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("abi_version", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_hw_abi_version", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "tile_m": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("tile_m", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_tile_m", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "tile_n": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("tile_n", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_tile_n", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "tile_k": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("tile_k", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_tile_k", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "simd_k": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("simd_k", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_simd_k", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "lanes_n": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("lanes_n", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_lanes_n", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "dma_bus_width": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("dma_bus_width", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_dma_bus_width", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "num_engines": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("num_engines", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_num_engines", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "features": {
+        "kind": "features_expr",
+        "encode": _hw_cfg_manifest_encode_features,
+        "decode": _hw_cfg_manifest_decode_features,
+        "manifest_sources": (
+            ("feature_mask", _hw_cfg_manifest_decode_feature_mask),
+            ("features", _hw_cfg_manifest_decode_features),
+        ),
+        "csr_sources": (
+            ("litenpu_feature_mask", "int", _hw_cfg_manifest_decode_feature_mask),
+            ("litenpu_features_expr", "text", _hw_cfg_manifest_decode_features),
+        ),
+        "legacy_manifest_keys": ("feature_mask",),
+        "legacy_dtype_infer": ("dtype_mask", "litenpu_dtype_mask", 1 << int(DType.INT8)),
+    },
+    "supported_dtypes": {
+        "kind": "dtype_list",
+        "encode": _hw_cfg_manifest_encode_supported_dtypes,
+        "decode": _hw_cfg_manifest_decode_supported_dtypes,
+        "manifest_sources": (
+            ("supported_dtypes", _hw_cfg_manifest_decode_supported_dtypes),
+            ("dtype_mask", _hw_cfg_manifest_decode_dtype_mask),
+        ),
+        "csr_sources": (
+            ("litenpu_dtype_mask", "int", _hw_cfg_manifest_decode_dtype_mask),
+        ),
+        "legacy_manifest_keys": ("dtype_mask",),
+        "default": None,
+    },
+    "sp_linebuf_bytes": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("sp_linebuf_bytes", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_sp_linebuf_bytes", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "pw_chunk_bytes": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("pw_chunk_bytes", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_pw_chunk_bytes", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "onchip_arena_bytes": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "reader": "onchip_bytes_kb",
+        "bytes_source": ("onchip_arena_bytes", "litenpu_onchip_arena_bytes"),
+        "kb_source": ("onchip_arena_kb", "litenpu_onchip_arena_kb", 1024),
+        "legacy_manifest_keys": ("onchip_arena_kb",),
+    },
+    "phys_addr_width": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("phys_addr_width", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_phys_addr_bits", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "mem_is_device_local": {
+        "kind": "bool",
+        "encode": _hw_cfg_manifest_encode_bool,
+        "decode": _hw_cfg_manifest_decode_bool,
+        "manifest_sources": (("mem_is_device_local", _hw_cfg_manifest_decode_bool),),
+        "csr_sources": (("litenpu_mem_is_device_local", "int", _hw_cfg_manifest_decode_bool),),
+        "legacy_manifest_keys": (),
+    },
+    "vram_bytes": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "reader": "split_lo_hi",
+        "direct_manifest_key": "vram_bytes",
+        "manifest_split_keys": ("vram_bytes_lo", "vram_bytes_hi"),
+        "csr_split_keys": ("litenpu_vram_bytes_lo", "litenpu_vram_bytes_hi"),
+        "legacy_manifest_keys": ("vram_bytes_lo", "vram_bytes_hi"),
+    },
+    "dma_phys_offset": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "reader": "split_lo_hi",
+        "direct_manifest_key": "dma_phys_offset",
+        "manifest_split_keys": ("dma_phys_offset_lo", "dma_phys_offset_hi"),
+        "csr_split_keys": ("litenpu_dma_phys_offset_lo", "litenpu_dma_phys_offset_hi"),
+        "legacy_manifest_keys": ("dma_phys_offset_lo", "dma_phys_offset_hi"),
+    },
+    "cmdq_fifo_depth": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("cmdq_fifo_depth", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_cmdq_depth", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "max_ring_order": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("max_ring_order", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_max_ring_order", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "w4_dsp_lanes": {
+        "kind": "w4_dsp_lanes",
+        "encode": _hw_cfg_manifest_encode_w4_dsp_lanes,
+        "decode": _hw_cfg_manifest_decode_w4_dsp_lanes,
+        "manifest_sources": (("w4_dsp_lanes", _hw_cfg_manifest_decode_w4_dsp_lanes),),
+        "csr_sources": (),
+        "legacy_manifest_keys": (),
+        "normalize": "HardwareConfig.__post_init__",
+    },
+    "small_ram_style": {
+        "kind": "str",
+        "encode": _hw_cfg_manifest_encode_small_ram_style,
+        "decode": _hw_cfg_manifest_decode_small_ram_style,
+        "manifest_sources": (("small_ram_style", _hw_cfg_manifest_decode_small_ram_style),),
+        "csr_sources": (),
+        "legacy_manifest_keys": (),
+        "normalize": "HardwareConfig.__post_init__",
+    },
+    "norm_max_row_bytes": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("norm_max_row_bytes", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_norm_max_row_bytes", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+    "resize_max_pixel_bytes": {
+        "kind": "int",
+        "encode": _hw_cfg_manifest_encode_int,
+        "decode": _hw_cfg_manifest_decode_int,
+        "manifest_sources": (("resize_max_pixel_bytes", _hw_cfg_manifest_decode_int),),
+        "csr_sources": (("litenpu_resize_max_pixel_bytes", "int", _hw_cfg_manifest_decode_int),),
+        "legacy_manifest_keys": (),
+    },
+}
+
+
+def _validate_hw_config_manifest_keys() -> None:
+    field_names = [f.name for f in dataclass_fields(HardwareConfig)]
+    mapping_names = list(HW_CONFIG_MANIFEST_KEYS)
+    if mapping_names != field_names:
+        raise RuntimeError(
+            f"HW_CONFIG_MANIFEST_KEYS drift: mapping={mapping_names!r} vs HardwareConfig fields={field_names!r}."
+        )
+
+
+_validate_hw_config_manifest_keys()
+
+# Immutable per-import execution plans derived from the single `HW_CONFIG_MANIFEST_KEYS` mapping:
+# avoid per-call key-list validation, default `HardwareConfig()` construction and dict lookups.
+_HW_CONFIG_MANIFEST_DEFAULT_CFG = HardwareConfig()
+_HW_CONFIG_MANIFEST_PLAN = tuple(
+    (
+        spec,
+        spec["default"] if "default" in spec else getattr(_HW_CONFIG_MANIFEST_DEFAULT_CFG, field_name),
+        _HW_CONFIG_MANIFEST_READERS[spec.get("reader", "ordered")],
+    )
+    for field_name, spec in HW_CONFIG_MANIFEST_KEYS.items()
+)
+_HW_CONFIG_MANIFEST_ENCODE_PLAN = tuple(
+    (field_name, spec["encode"]) for field_name, spec in HW_CONFIG_MANIFEST_KEYS.items()
+)
+del _HW_CONFIG_MANIFEST_DEFAULT_CFG
+
+
+def serialize_hw_config_manifest(cfg: HardwareConfig) -> dict:
+    """Serialize `HardwareConfig` to the canonical `hw_config` manifest dict (exact dataclass fields)."""
+    if not isinstance(cfg, HardwareConfig):
+        raise TypeError(f"serialize_hw_config_manifest expects HardwareConfig, got {type(cfg).__name__}.")
+    return {field_name: encode(getattr(cfg, field_name)) for field_name, encode in _HW_CONFIG_MANIFEST_ENCODE_PLAN}
+
+
 def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConfig:
-    """Auto-discover `HardwareConfig` from a SoC build dir, `hw_manifest.json`, `bundle_manifest.json`, or `csr.csv`."""
+    """Auto-discover `HardwareConfig` from a SoC build dir, `hw_manifest.json`, `bundle_manifest.json`, or `csr.csv`.
+
+    New manifests emit exactly the 23 `HardwareConfig` dataclass fields (see `serialize_hw_config_manifest`).
+    Loading is driven by `HW_CONFIG_MANIFEST_KEYS`: missing fields fall back to CSR constants then the
+    `HardwareConfig` defaults, legacy manifest aliases (`feature_mask`/`dtype_mask`/`onchip_arena_kb`/
+    `vram_bytes_lo/hi`/`dma_phys_offset_lo/hi`) remain supported with their prior precedence, and unknown
+    `hw_config` keys are ignored.  Malformed values still raise via the explicit field converters /
+    `HardwareConfig.__post_init__` / `validate()` rather than silently selecting a wrong default.
+    """
     target = Path(soc_or_hw_or_bundle_dir).expanduser().resolve()
     if not target.exists():
         raise FileNotFoundError(f"Hardware / bundle path does not exist: {target}")
@@ -1013,101 +1506,11 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
                         constants[k] = v
 
     m_cfg = manifest_obj.get("hw_config", manifest_obj if "tile_m" in manifest_obj else {})
-    d_cfg = HardwareConfig()
-
-    def _get_int(m_key: str, c_key: str, fallback: int) -> int:
-        if m_key in m_cfg and m_cfg[m_key] is not None:
-            return int(m_cfg[m_key])
-        raw = constants.get(c_key)
-        if isinstance(raw, int):
-            return raw
-        return fallback
-
-    if "feature_mask" in m_cfg and m_cfg["feature_mask"] is not None:
-        feats = HWFeature.parse(int(m_cfg["feature_mask"]))
-    elif "features" in m_cfg and m_cfg["features"] is not None:
-        feats = HWFeature.parse(m_cfg["features"])
-    elif isinstance(constants.get("litenpu_feature_mask"), int):
-        feats = HWFeature.parse(int(constants["litenpu_feature_mask"]))
-    elif "litenpu_features_expr" in constants:
-        feats = HWFeature.parse(str(constants["litenpu_features_expr"]).strip('"'))
-    elif "dtype_mask" in m_cfg or "litenpu_dtype_mask" in constants:
-        # Legacy manifest/csr.csv without explicit feature_mask: infer CORE_BASE if only INT8 is set.
-        dm_legacy = _get_int("dtype_mask", "litenpu_dtype_mask", 1 << int(DType.INT8))
-        feats = HWFeature.CNN if (dm_legacy & (1 << int(DType.UINT8))) else HWFeature.CORE_BASE
-    else:
-        feats = d_cfg.features
-
-    dtypes_override: tuple[DType, ...] | None = None
-    if "dtype_mask" in m_cfg and m_cfg["dtype_mask"] is not None:
-        dtypes_override = _dtypes_from_mask(int(m_cfg["dtype_mask"]))
-    elif isinstance(constants.get("litenpu_dtype_mask"), int):
-        dtypes_override = _dtypes_from_mask(int(constants["litenpu_dtype_mask"]))
-
-    onchip_bytes_val = _get_int("onchip_arena_bytes", "litenpu_onchip_arena_bytes", -1)
-    if onchip_bytes_val < 0:
-        onchip_kb_val = _get_int("onchip_arena_kb", "litenpu_onchip_arena_kb", -1)
-        onchip_bytes_val = (onchip_kb_val * 1024) if onchip_kb_val >= 0 else d_cfg.onchip_arena_bytes
-
-    vram_lo = _get_int("vram_bytes_lo", "litenpu_vram_bytes_lo", -1)
-    vram_hi = _get_int("vram_bytes_hi", "litenpu_vram_bytes_hi", -1)
-    if "vram_bytes" in m_cfg and m_cfg["vram_bytes"] is not None:
-        vram_bytes_val = int(m_cfg["vram_bytes"])
-    elif vram_lo >= 0 or vram_hi >= 0:
-        vram_bytes_val = ((max(0, vram_hi) & 0xFFFFFFFF) << 32) | (max(0, vram_lo) & 0xFFFFFFFF)
-    else:
-        vram_bytes_val = d_cfg.vram_bytes
-
-    dma_off_lo = _get_int("dma_phys_offset_lo", "litenpu_dma_phys_offset_lo", -1)
-    dma_off_hi = _get_int("dma_phys_offset_hi", "litenpu_dma_phys_offset_hi", -1)
-    if "dma_phys_offset" in m_cfg and m_cfg["dma_phys_offset"] is not None:
-        dma_phys_offset_val = int(m_cfg["dma_phys_offset"])
-    elif dma_off_lo >= 0 or dma_off_hi >= 0:
-        dma_phys_offset_val = ((max(0, dma_off_hi) & 0xFFFFFFFF) << 32) | (max(0, dma_off_lo) & 0xFFFFFFFF)
-    else:
-        dma_phys_offset_val = d_cfg.dma_phys_offset
-
-    mem_local_val = bool(
-        m_cfg["mem_is_device_local"]
-        if ("mem_is_device_local" in m_cfg and m_cfg["mem_is_device_local"] is not None) else
-        _get_int("mem_is_device_local", "litenpu_mem_is_device_local", int(d_cfg.mem_is_device_local))
-    )
-    w4_dsp_lanes_val = (
-        m_cfg["w4_dsp_lanes"]
-        if ("w4_dsp_lanes" in m_cfg and m_cfg["w4_dsp_lanes"] is not None) else
-        d_cfg.w4_dsp_lanes
-    )
-    small_ram_style_val = (
-        str(m_cfg["small_ram_style"])
-        if ("small_ram_style" in m_cfg and m_cfg["small_ram_style"] is not None) else
-        d_cfg.small_ram_style
-    )
-
-    cfg = HardwareConfig(
-        abi_version         = _get_int("abi_version",      "litenpu_hw_abi_version",   d_cfg.abi_version),
-        tile_m              = _get_int("tile_m",           "litenpu_tile_m",           d_cfg.tile_m),
-        tile_n              = _get_int("tile_n",           "litenpu_tile_n",           d_cfg.tile_n),
-        tile_k              = _get_int("tile_k",           "litenpu_tile_k",           d_cfg.tile_k),
-        simd_k              = _get_int("simd_k",           "litenpu_simd_k",           d_cfg.simd_k),
-        lanes_n             = _get_int("lanes_n",          "litenpu_lanes_n",          d_cfg.lanes_n),
-        dma_bus_width       = _get_int("dma_bus_width",    "litenpu_dma_bus_width",    d_cfg.dma_bus_width),
-        num_engines         = _get_int("num_engines",      "litenpu_num_engines",      d_cfg.num_engines),
-        features            = feats,
-        supported_dtypes    = dtypes_override,
-        sp_linebuf_bytes    = _get_int("sp_linebuf_bytes", "litenpu_sp_linebuf_bytes", d_cfg.sp_linebuf_bytes),
-        pw_chunk_bytes      = _get_int("pw_chunk_bytes",   "litenpu_pw_chunk_bytes",   d_cfg.pw_chunk_bytes),
-        onchip_arena_bytes  = onchip_bytes_val,
-        phys_addr_width     = _get_int("phys_addr_width",  "litenpu_phys_addr_bits",   d_cfg.phys_addr_width),
-        mem_is_device_local = mem_local_val,
-        vram_bytes          = vram_bytes_val,
-        dma_phys_offset     = dma_phys_offset_val,
-        cmdq_fifo_depth        = _get_int("cmdq_fifo_depth",        "litenpu_cmdq_depth",             d_cfg.cmdq_fifo_depth),
-        max_ring_order         = _get_int("max_ring_order",         "litenpu_max_ring_order",         d_cfg.max_ring_order),
-        w4_dsp_lanes           = w4_dsp_lanes_val,
-        small_ram_style        = small_ram_style_val,
-        norm_max_row_bytes     = _get_int("norm_max_row_bytes",     "litenpu_norm_max_row_bytes",     d_cfg.norm_max_row_bytes),
-        resize_max_pixel_bytes = _get_int("resize_max_pixel_bytes", "litenpu_resize_max_pixel_bytes", d_cfg.resize_max_pixel_bytes),
-    )
+    field_values = [
+        reader(spec, m_cfg, constants, default)
+        for spec, default, reader in _HW_CONFIG_MANIFEST_PLAN
+    ]
+    cfg = HardwareConfig(*field_values)
     cfg.validate()
     return cfg
 

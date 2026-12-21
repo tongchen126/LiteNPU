@@ -147,12 +147,6 @@ def _load_proxy_builders() -> tuple[dict, dict]:
         return mod
 
     try:
-        stub_pkg("litenpu.bench", "bench")
-        stub_pkg("litenpu.bench.fixtures", "bench/fixtures")
-        stub_pkg("litenpu.bench.fixtures.mnist", "bench/fixtures/mnist")
-        te = types.ModuleType("litenpu.bench.fixtures.mnist.train_export")
-        te.build_and_export_mnist_demo = lambda *a, **k: None  # type: ignore[attr-defined]
-        install("litenpu.bench.fixtures.mnist.train_export", te)
         stub_pkg("test.harness", "test/harness")
         stub_pkg("test.model_matrix", "test/model_matrix")
         harness_models = load_mod("test.harness.models", "test/harness/models.py")

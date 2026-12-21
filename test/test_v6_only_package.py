@@ -105,12 +105,6 @@ def _load_model_builders():
         return mod
 
     try:
-        stub_pkg("litenpu.bench", _REPO_ROOT / "bench")
-        stub_pkg("litenpu.bench.fixtures", _REPO_ROOT / "bench" / "fixtures")
-        stub_pkg("litenpu.bench.fixtures.mnist", _REPO_ROOT / "bench" / "fixtures" / "mnist")
-        te = types.ModuleType("litenpu.bench.fixtures.mnist.train_export")
-        te.build_and_export_mnist_demo = lambda *a, **k: None  # type: ignore[attr-defined]
-        install("litenpu.bench.fixtures.mnist.train_export", te)
         stub_pkg("test.harness", _REPO_ROOT / "test" / "harness")
         stub_pkg("test.model_matrix", _REPO_ROOT / "test" / "model_matrix")
         harness_models = load_mod("test.harness.models", "test/harness/models.py")

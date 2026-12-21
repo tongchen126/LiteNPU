@@ -689,6 +689,17 @@ int main(void)
                 f"driver/Makefile include {rel!r} is not covered by litenpu.driver package_data",
             )
 
+        adapter_patterns = package_data.get("litenpu.adapters")
+        self.assertIsInstance(adapter_patterns, list)
+        self.assertIn("common/*.h", adapter_patterns)
+        adapters_dir = _REPO_ROOT / "adapters"
+        for pattern in adapter_patterns:
+            matches = [p for p in adapters_dir.glob(pattern) if p.is_file()]
+            self.assertTrue(
+                matches,
+                f"litenpu.adapters package_data pattern {pattern!r} matches no files",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -38,6 +39,7 @@ from litenpu.common import (
     HardwareConfig,
     get_build_dir,
     get_tool_env,
+    load_hw_config_from_dir,
 )
 from litenpu.compiler import (
     PackageParseError,
@@ -1398,6 +1400,19 @@ int main(int argc, char **argv)
         )
         self.assertTrue((bundle_dir / "models" / "mlp_v6.pkg.bin").is_file())
         self.assertEqual((bundle_dir / "models" / "mlp_v6.pkg.bin").read_bytes(), compiled.pkg_bytes)
+        expected_hw_fields = [f.name for f in dataclasses.fields(HardwareConfig)]
+        self.assertEqual(list(manifest["hw_config"]), expected_hw_fields)
+        self.assertEqual(set(manifest["hw_config"]), set(expected_hw_fields))
+        self.assertEqual(len(manifest["hw_config"]), 23)
+        for legacy_key in (
+            "feature_mask", "dtype_mask", "onchip_arena_kb",
+            "vram_bytes_lo", "vram_bytes_hi", "dma_phys_offset_lo", "dma_phys_offset_hi",
+        ):
+            self.assertNotIn(legacy_key, manifest["hw_config"])
+        self.assertEqual(
+            manifest["hw_config"]["supported_dtypes"], ["INT8", "UINT8", "INT4", "UINT4"]
+        )
+        self.assertEqual(load_hw_config_from_dir(bundle_dir), cfg)
         m_entry = manifest["models"]["mlp_v6"]
         self.assertEqual(m_entry["num_io_bindings"], 2)
         self.assertEqual(m_entry["num_inputs"], 1)

@@ -174,6 +174,39 @@ class TestArchitectureBoundaries(unittest.TestCase):
         )
         self.assertEqual(clean_adapter_probes, [])
 
+        common_adapter_header = (
+            '#include <stdbool.h>\n'
+            '#include <stdint.h>\n'
+            '#include "litenpu.h"\n'
+        )
+        self.assertEqual(
+            cl.scan_adapter_c_source("adapters/common/probe.h", common_adapter_header),
+            [],
+        )
+        self.assertTrue(cl._is_adapter_source("adapters/common/litenpu_adapter_io.h"))
+        common_adapter_hits = cl.scan_c_source(
+            "adapters/common/bad.h",
+            '#include "litenpu_internal.h"\n',
+        )
+        self.assertEqual(
+            {
+                (v.rule, v.symbol)
+                for v in common_adapter_hits
+                if v.rule == cl.RULE_ADAPTER_INTERNAL_INCLUDE
+            },
+            {(cl.RULE_ADAPTER_INTERNAL_INCLUDE, "litenpu_internal.h")},
+        )
+        common_adapter_actual = cl.scan_c_source(
+            "adapters/common/litenpu_adapter_io.h",
+            (_REPO_ROOT / "adapters" / "common" / "litenpu_adapter_io.h").read_text(
+                encoding="utf-8"
+            ),
+        )
+        self.assertEqual(
+            [v for v in common_adapter_actual if v.rule == cl.RULE_ADAPTER_INTERNAL_INCLUDE],
+            [],
+        )
+
         common_text = (
             "#include <stdint.h>\n"
             "#include <unistd.h>\n"
@@ -821,6 +854,14 @@ class TestArchitectureBoundaries(unittest.TestCase):
             entry for entry in exceptions
             if isinstance(entry, dict)
             and entry.get("rule") == cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE
+        ])
+        # P9.S1 removed both production_test_import adapter/demo exceptions by moving
+        # shared model/MNIST/CSR helpers to non-test modules (no baseline replacement).
+        self.assertNotIn("production_test_import", baseline.get("rule_notes", {}))
+        self.assertFalse([
+            entry for entry in exceptions
+            if isinstance(entry, dict)
+            and entry.get("rule") == cl.RULE_PRODUCTION_TEST_IMPORT
         ])
         self.assertEqual(
             len(result.findings),

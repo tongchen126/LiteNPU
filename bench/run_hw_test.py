@@ -42,6 +42,7 @@ from litenpu.common import (
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
     IO_DIR_STATE_INOUT,
+    HW_CONFIG_MANIFEST_KEYS,
     DType,
     HWFeature,
     HardwareConfig,
@@ -224,7 +225,7 @@ def build_mnist_benchmark_bundle(
     print_hints: bool = False,
 ) -> dict:
     """Train/export MNIST MLP + CNN INT8 QDQ models and package them via `create_deployment_bundle`."""
-    from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
+    from litenpu.mnist_demo import build_and_export_mnist_demo
 
     soc_meta = parse_soc_metadata(hw_dir) if hw_dir is not None else {}
     if hw_cfg_override is not None:
@@ -600,6 +601,25 @@ def build_golden_records_from_bundle(bundle_dir: Path, manifest: dict) -> tuple[
     return models_meta, expected_records
 
 
+def _manifest_hw_config_masks(cfg: dict) -> tuple[int | None, int | None]:
+    """Derive expected feature/dtype masks from legacy or canonical (23-field) `hw_config` keys."""
+    feature_mask: int | None = None
+    if "feature_mask" in cfg and cfg["feature_mask"] is not None:
+        feature_mask = int(cfg["feature_mask"])
+    elif "features" in cfg and cfg["features"] is not None:
+        feature_mask = int(HWFeature.parse(cfg["features"]))
+
+    dtype_mask: int | None = None
+    if "dtype_mask" in cfg and cfg["dtype_mask"] is not None:
+        dtype_mask = int(cfg["dtype_mask"])
+    elif "supported_dtypes" in cfg and cfg["supported_dtypes"] is not None:
+        decode_dtypes = HW_CONFIG_MANIFEST_KEYS["supported_dtypes"]["decode"]
+        dtype_mask = 0
+        for dt in decode_dtypes(cfg["supported_dtypes"]):
+            dtype_mask |= 1 << int(dt)
+    return feature_mask, dtype_mask
+
+
 def verify_hw_caps_against_manifest(hw_caps: dict, manifest: dict) -> list[str]:
     """Validate runtime device capability values against the bundle's `hw_config`."""
     issues: list[str] = []
@@ -612,17 +632,18 @@ def verify_hw_caps_against_manifest(hw_caps: dict, manifest: dict) -> list[str]:
     for key in ("tile_m", "tile_n", "tile_k", "simd_k", "lanes_n", "dma_bus_width", "num_engines", "onchip_arena_bytes"):
         if key in cfg and key in hw_caps and int(str(hw_caps[key]), 0) != int(cfg[key]):
             issues.append(f"HW_CAPS mismatch on {key}: board={hw_caps[key]} vs bundle={cfg[key]}.")
-    if "feature_mask" in cfg and "feature_mask" in hw_caps:
+    expected_fmask, expected_dmask = _manifest_hw_config_masks(cfg)
+    if expected_fmask is not None and "feature_mask" in hw_caps:
         board_fmask = int(str(hw_caps["feature_mask"]), 0)
-        if board_fmask != int(cfg["feature_mask"]):
+        if board_fmask != expected_fmask:
             issues.append(
-                f"HW_CAPS mismatch on feature_mask: board=0x{board_fmask:04x} vs bundle=0x{int(cfg['feature_mask']):04x}."
+                f"HW_CAPS mismatch on feature_mask: board=0x{board_fmask:04x} vs bundle=0x{expected_fmask:04x}."
             )
-    if "dtype_mask" in cfg and "dtype_mask" in hw_caps:
+    if expected_dmask is not None and "dtype_mask" in hw_caps:
         board_dmask = int(str(hw_caps["dtype_mask"]), 0)
-        if board_dmask != int(cfg["dtype_mask"]):
+        if board_dmask != expected_dmask:
             issues.append(
-                f"HW_CAPS mismatch on dtype_mask: board=0x{board_dmask:04x} vs bundle=0x{int(cfg['dtype_mask']):04x}."
+                f"HW_CAPS mismatch on dtype_mask: board=0x{board_dmask:04x} vs bundle=0x{expected_dmask:04x}."
             )
     return issues
 
@@ -773,6 +794,7 @@ def main(argv: list[str] | None = None) -> int:
     issues = validate_bundle_manifest(bundle_dir, manifest)
 
     bundle_caps = manifest.get("hw_config", {})
+    bundle_hw: HardwareConfig | None = None
     try:
         bundle_hw = load_hw_config_from_dir(bundle_dir)
         issues.extend(verify_hw_caps_against_manifest({
@@ -798,7 +820,14 @@ def main(argv: list[str] | None = None) -> int:
 
     sys_clk_freq = int(manifest.get("sys_clk_freq", 100_000_000))
     npu_clk_freq = int(manifest.get("npu_clk_freq", sys_clk_freq))
-    board_fmask  = int(bundle_caps.get("feature_mask", 0))
+    try:
+        if bundle_hw is not None:
+            board_fmask = int(bundle_hw.feature_mask)
+        else:
+            manifest_fmask, _ = _manifest_hw_config_masks(bundle_caps)
+            board_fmask = int(manifest_fmask) if manifest_fmask is not None else 0
+    except Exception:
+        board_fmask = 0
     checked_bytes = sum(
         int(rec.get("out_bytes", 0)) if not rec.get("multi_io") else sum(int(s) for s in rec.get("out_sizes", []))
         for rec in expected_records

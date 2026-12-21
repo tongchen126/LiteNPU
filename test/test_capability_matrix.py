@@ -17,6 +17,7 @@ Fast host-only tests covering:
 from __future__ import annotations
 
 import ast
+import dataclasses
 import hashlib
 import inspect
 import json
@@ -2698,6 +2699,49 @@ class TestCapabilityMatrix(unittest.TestCase):
                 digest.update(b"\x00")
         self.assertEqual(digest.hexdigest(),
                          "ebe9d1ab5ed9a058aafb39151ff1364f81e67314ee9a23b6e3171eaad173ce78")
+
+    def test_14_hw_config_manifest_mapping_field_parity(self) -> None:
+        field_names = [f.name for f in dataclasses.fields(HardwareConfig)]
+        mapping = common.HW_CONFIG_MANIFEST_KEYS
+        self.assertIsInstance(mapping, dict)
+        self.assertEqual(list(mapping), field_names)
+        self.assertEqual(set(mapping), set(field_names))
+        self.assertEqual(len(mapping), 23)
+        for name, spec in mapping.items():
+            self.assertIsInstance(spec["kind"], str, name)
+            self.assertTrue(callable(spec["encode"]), name)
+            self.assertTrue(callable(spec["decode"]), name)
+            self.assertIsInstance(spec.get("legacy_manifest_keys", ()), tuple, name)
+
+        serialized = common.serialize_hw_config_manifest(HardwareConfig(features="FULL"))
+        self.assertEqual(list(serialized), field_names)
+        self.assertEqual(serialized["features"], "FULL")
+        self.assertEqual(serialized["supported_dtypes"], ["INT8", "UINT8", "INT4", "UINT4"])
+        for legacy_key in (
+            "feature_mask", "dtype_mask", "onchip_arena_kb",
+            "vram_bytes_lo", "vram_bytes_hi", "dma_phys_offset_lo", "dma_phys_offset_hi",
+        ):
+            self.assertNotIn(legacy_key, serialized)
+
+        feature_sources = dict(mapping["features"]["manifest_sources"])
+        self.assertIn("feature_mask", feature_sources)
+        self.assertIn("features", feature_sources)
+        self.assertEqual(mapping["features"]["legacy_manifest_keys"], ("feature_mask",))
+        dtype_sources = dict(mapping["supported_dtypes"]["manifest_sources"])
+        self.assertIn("dtype_mask", dtype_sources)
+        self.assertIn("supported_dtypes", dtype_sources)
+        self.assertEqual(mapping["supported_dtypes"]["legacy_manifest_keys"], ("dtype_mask",))
+        self.assertEqual(
+            mapping["onchip_arena_bytes"]["kb_source"],
+            ("onchip_arena_kb", "litenpu_onchip_arena_kb", 1024),
+        )
+        self.assertEqual(mapping["vram_bytes"]["legacy_manifest_keys"], ("vram_bytes_lo", "vram_bytes_hi"))
+        self.assertEqual(
+            mapping["dma_phys_offset"]["legacy_manifest_keys"],
+            ("dma_phys_offset_lo", "dma_phys_offset_hi"),
+        )
+        with self.assertRaises(TypeError):
+            common.serialize_hw_config_manifest({})
 
 
 if __name__ == "__main__":

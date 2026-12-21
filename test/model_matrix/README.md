@@ -123,7 +123,7 @@ LITENPU_MATRIX_SIM=1 python3 -m unittest test.model_matrix.test_model_matrix -v
 |---|---|
 | `catalog.py` | `MatrixModel` rows: reference family, declared feature mask, input shape, proxy builder, canonical MACs/weights/layers/efficiency, source row in the reference study. |
 | `models.json` | Shareable model-collection manifest generated from the catalog (features, shape, proxy builder, canonical costs, estimated throughput). A unit test keeps it in sync. |
-| `builders.py` | Compact ONNX QDQ proxies built on `test.harness.models.OnnxQDQGraphBuilder`. |
+| `builders.py` | Compact ONNX QDQ proxies built on `litenpu.model_builders.OnnxQDQGraphBuilder` (re-exported as `test.harness.models.OnnxQDQGraphBuilder`). |
 | `fps.py` | Transparent 16x16 @ 133 MHz first-order throughput model. |
 | `verify.py` | Per-row compile/feature/gating/0-ULP verifier + JSON report + CLI. |
 | `run_matrix.py` | Thin CLI wrapper that works from any working directory. |

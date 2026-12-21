@@ -1,6 +1,6 @@
 # Unit U0 Demo: Self-Contained MNIST INT8 QDQ ONNX Generator
 
-This directory provides a zero-external-download 28x28 digit classifier trainer and static **INT8 QDQ ONNX** exporter so `LiteNPU` compiler, RTL simulation, and FPGA targets can be tested immediately without hunting for external models or datasets.
+This directory provides a zero-external-download 28x28 digit classifier trainer and static **INT8 QDQ ONNX** exporter so `LiteNPU` compiler, RTL simulation, and FPGA targets can be tested immediately without hunting for external models or datasets. The shared implementation lives in `litenpu.mnist_demo` / `litenpu.mnist_dataset`; `bench/fixtures/mnist/train_export.py`, `dataset.py`, and `__init__.py` are compatibility re-exports preserving the existing CLI and import paths (`python3 -m litenpu.mnist_demo` is equivalent).
 
 ## Supported Demo Architectures
 

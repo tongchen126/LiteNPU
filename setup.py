@@ -93,6 +93,7 @@ setup(
             "onnxruntime/*.h",
             "onnxruntime/*.cpp",
             "onnxruntime/Makefile",
+            "common/*.h",
         ],
         "litenpu.adapters.executorch": ["*.h", "*.cpp", "*.sh"],
         "litenpu.adapters.onnxruntime": ["*.c", "*.h", "*.cpp", "Makefile"],

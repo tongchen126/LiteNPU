@@ -200,6 +200,7 @@ ADAPTER_CXXFLAGS_COMMON=(
     -Werror
     "-I${REPO_ROOT}/driver/include"
     "-I${SCRIPT_DIR}"
+    "-I${SCRIPT_DIR}/../common"
 )
 
 if [[ "${ARCH}" == "x86_64" ]]; then

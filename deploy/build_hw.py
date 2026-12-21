@@ -33,7 +33,13 @@ if importlib.util.find_spec("litenpu") is None:
     sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litenpu.common import HWFeature, get_tool_env, load_hw_config_from_dir, read_board_constant
+from litenpu.common import (
+    HWFeature,
+    get_tool_env,
+    load_hw_config_from_dir,
+    read_board_constant,
+    serialize_hw_config_manifest,
+)
 from litenpu.deploy.transport import format_debug_commands, parse_soc_metadata
 
 
@@ -141,33 +147,7 @@ def build_board_hardware(
         "main_ram_base":      meta["main_ram_base"],
         "main_ram_size":      meta["main_ram_size"],
         "jtag_cable":         str(jtag_cable) if jtag_cable not in (None, "") else None,
-        "hw_config": {
-            "abi_version":            hw_cfg.abi_version,
-            "tile_m":                 hw_cfg.tile_m,
-            "tile_n":                 hw_cfg.tile_n,
-            "tile_k":                 hw_cfg.tile_k,
-            "simd_k":                 hw_cfg.simd_k,
-            "lanes_n":                hw_cfg.lanes_n,
-            "dma_bus_width":          hw_cfg.dma_bus_width,
-            "num_engines":            hw_cfg.num_engines,
-            "features":               hw_cfg.features_expr,
-            "feature_mask":           hw_cfg.feature_mask,
-            "dtype_mask":             hw_cfg.dtype_mask,
-            "sp_linebuf_bytes":       hw_cfg.sp_linebuf_bytes,
-            "pw_chunk_bytes":         hw_cfg.pw_chunk_bytes,
-            "onchip_arena_bytes":     hw_cfg.onchip_arena_bytes,
-            "onchip_arena_kb":        hw_cfg.onchip_arena_kb,
-            "phys_addr_width":        hw_cfg.phys_addr_width,
-            "mem_is_device_local":    hw_cfg.mem_is_device_local,
-            "vram_bytes":             hw_cfg.vram_bytes,
-            "dma_phys_offset":        hw_cfg.dma_phys_offset,
-            "cmdq_fifo_depth":        hw_cfg.cmdq_fifo_depth,
-            "max_ring_order":         hw_cfg.max_ring_order,
-            "w4_dsp_lanes":           hw_cfg.w4_dsp_lanes,
-            "small_ram_style":        hw_cfg.small_ram_style,
-            "norm_max_row_bytes":     hw_cfg.norm_max_row_bytes,
-            "resize_max_pixel_bytes": hw_cfg.resize_max_pixel_bytes,
-        },
+        "hw_config": serialize_hw_config_manifest(hw_cfg),
         "files": {
             "csr_csv":          csr_dst,
             "bitstream":        bit_dst,

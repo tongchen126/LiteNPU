@@ -6,6 +6,7 @@
 
 """Canonical unit tests for `HWFeature` expressions, manifest loading, sub-engine gating & `HW_CAPS` guards."""
 
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import unittest
 from migen import Module, run_simulation
 
 from litenpu.common import (
+    HW_CONFIG_MANIFEST_KEYS,
     DType,
     HWFeature,
     HWOpMode,
@@ -26,6 +28,7 @@ from litenpu.common import (
     get_build_dir,
     is_w4_double_k,
     load_hw_config_from_dir,
+    serialize_hw_config_manifest,
 )
 from litenpu.compiler import (
     GoldenTileEmulator,
@@ -398,6 +401,183 @@ class TestHWFeaturesAndGating(unittest.TestCase):
                 self.assertGreater(len(comp.pkg_bytes), 64)
                 self.assertEqual(comp.header.abi_version, 6)
                 self.assertIsNotNone(comp.parsed_package)
+
+    def test_04_hw_config_manifest_mapping_roundtrip_and_legacy_inputs(self):
+        """Verify canonical 23-field `hw_config` mapping, full round-trip, legacy fallbacks and invalid inputs."""
+        field_names = [f.name for f in dataclasses.fields(HardwareConfig)]
+        self.assertEqual(list(HW_CONFIG_MANIFEST_KEYS), field_names)
+        self.assertEqual(set(HW_CONFIG_MANIFEST_KEYS), set(field_names))
+        self.assertEqual(len(HW_CONFIG_MANIFEST_KEYS), 23)
+        for legacy_name in (
+            "feature_mask", "dtype_mask", "onchip_arena_kb",
+            "vram_bytes_lo", "vram_bytes_hi", "dma_phys_offset_lo", "dma_phys_offset_hi",
+        ):
+            self.assertNotIn(legacy_name, HW_CONFIG_MANIFEST_KEYS)
+        for name, spec in HW_CONFIG_MANIFEST_KEYS.items():
+            self.assertIsInstance(spec["kind"], str, name)
+            self.assertTrue(callable(spec["encode"]), name)
+            self.assertTrue(callable(spec["decode"]), name)
+            self.assertIsInstance(spec.get("legacy_manifest_keys", ()), tuple, name)
+
+        cfg = HardwareConfig(
+            features="POINTWISE+SPATIAL2D+LOWBIT",
+            supported_dtypes=(DType.INT8, DType.UINT8, DType.INT4),
+            tile_m=8, tile_n=16, tile_k=8, simd_k=4, lanes_n=8, dma_bus_width=64,
+            num_engines=2, sp_linebuf_bytes=4096, pw_chunk_bytes=512,
+            onchip_arena_bytes=65536, phys_addr_width=40, mem_is_device_local=True,
+            vram_bytes=0x0000_0002_4000_0000, dma_phys_offset=0x0000_0003_9000_0000,
+            cmdq_fifo_depth=64, max_ring_order=12, w4_dsp_lanes=4, small_ram_style="block",
+            norm_max_row_bytes=2048, resize_max_pixel_bytes=512,
+        )
+        cfg.validate()
+        manifest = serialize_hw_config_manifest(cfg)
+        self.assertEqual(list(manifest), field_names)
+        self.assertEqual(len(manifest), 23)
+        self.assertEqual(set(manifest), set(field_names))
+        self.assertEqual(manifest["features"], "POINTWISE+SPATIAL2D+LOWBIT")
+        self.assertEqual(manifest["supported_dtypes"], ["INT8", "UINT8", "INT4"])
+        self.assertEqual(manifest["w4_dsp_lanes"], 4)
+        self.assertEqual(manifest["small_ram_style"], "block")
+        self.assertIs(manifest["mem_is_device_local"], True)
+        self.assertNotIn("feature_mask", manifest)
+        self.assertNotIn("dtype_mask", manifest)
+        self.assertNotIn("onchip_arena_kb", manifest)
+
+        def write_manifest(name: str, hw_config: dict) -> Path:
+            d = self.work_dir / name
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "hw_manifest.json").write_text(
+                json.dumps({"hw_config": hw_config}), encoding="utf-8"
+            )
+            return d
+
+        # Canonical manifest round-trips all 23 fields exactly (both directory and direct-file loads).
+        d_new = write_manifest("manifest_new", manifest)
+        self.assertEqual(load_hw_config_from_dir(d_new), cfg)
+        self.assertEqual(load_hw_config_from_dir(d_new / "hw_manifest.json"), cfg)
+        self.assertEqual(serialize_hw_config_manifest(load_hw_config_from_dir(d_new)), manifest)
+        cfg_auto = dataclasses.replace(cfg, w4_dsp_lanes="auto")
+        cfg_auto.validate()
+        d_auto = write_manifest("manifest_new_w4_auto", serialize_hw_config_manifest(cfg_auto))
+        self.assertEqual(load_hw_config_from_dir(d_auto), cfg_auto)
+        self.assertEqual(load_hw_config_from_dir(d_auto).w4_dsp_lanes, "auto")
+
+        # Missing fields default deterministically; unknown `hw_config` keys are ignored.
+        self.assertEqual(load_hw_config_from_dir(write_manifest("manifest_missing", {})), HardwareConfig())
+        d_unknown = write_manifest("manifest_unknown", {**manifest, "unknown_hw_config_key": {"x": 1}})
+        self.assertEqual(load_hw_config_from_dir(d_unknown), cfg)
+        partial = load_hw_config_from_dir(write_manifest("manifest_partial", {
+            "tile_m": 8, "features": "CORE_BASE",
+        }))
+        self.assertEqual(partial.tile_m, 8)
+        self.assertEqual(partial.features, HWFeature.CORE_BASE)
+        self.assertEqual(partial.supported_dtypes, (DType.INT8,))
+        self.assertEqual(partial.tile_n, HardwareConfig().tile_n)
+
+        # Legacy manifest aliases preserve their prior precedence and defaults.
+        legacy = load_hw_config_from_dir(write_manifest("manifest_legacy", {
+            "tile_m": 8, "tile_n": 8, "tile_k": 8, "simd_k": 4, "lanes_n": 4, "dma_bus_width": 32,
+            "feature_mask": int(HWFeature.CNN),
+            "dtype_mask": int(HardwareConfig(features="CNN").dtype_mask),
+            "onchip_arena_kb": 32,
+            "vram_bytes_lo": 0x40000000, "vram_bytes_hi": 2,
+            "dma_phys_offset_lo": 0x90000000, "dma_phys_offset_hi": 3,
+            "mem_is_device_local": True, "w4_dsp_lanes": "4", "small_ram_style": " BLOCK ",
+            "unknown_legacy_key": "ignored",
+        }))
+        self.assertEqual(legacy.features, HWFeature.CNN)
+        self.assertEqual(legacy.supported_dtypes, (DType.INT8, DType.UINT8))
+        self.assertEqual(legacy.onchip_arena_bytes, 32 * 1024)
+        self.assertEqual(legacy.vram_bytes, 0x240000000)
+        self.assertEqual(legacy.dma_phys_offset, 0x390000000)
+        self.assertTrue(legacy.mem_is_device_local)
+        self.assertEqual(legacy.w4_dsp_lanes, 4)
+        self.assertEqual(legacy.small_ram_style, "block")
+
+        legacy_prec = load_hw_config_from_dir(write_manifest("manifest_legacy_prec", {
+            "features": "FULL", "feature_mask": int(HWFeature.CORE_BASE),
+        }))
+        self.assertEqual(legacy_prec.features, HWFeature.CORE_BASE)
+        self.assertEqual(legacy_prec.supported_dtypes, (DType.INT8,))
+        dm_cnn = load_hw_config_from_dir(write_manifest("manifest_dtype_only_cnn", {
+            "dtype_mask": int(HardwareConfig(features="CNN").dtype_mask),
+        }))
+        self.assertEqual(dm_cnn.features, HWFeature.CNN)
+        dm_core = load_hw_config_from_dir(write_manifest("manifest_dtype_only_core", {
+            "dtype_mask": 1 << int(DType.INT8),
+        }))
+        self.assertEqual(dm_core.features, HWFeature.CORE_BASE)
+
+        # Flat manifest (`tile_m` at top level) remains accepted with the same field mapping.
+        flat_dir = self.work_dir / "manifest_flat"
+        flat_dir.mkdir(parents=True, exist_ok=True)
+        (flat_dir / "hw_manifest.json").write_text(
+            json.dumps({"tile_m": 8, "features": "FULL", "unknown": 1}), encoding="utf-8"
+        )
+        flat = load_hw_config_from_dir(flat_dir)
+        self.assertEqual((flat.tile_m, flat.features), (8, HWFeature.FULL))
+
+        # Manifest fields take precedence over `csr.csv`; legacy CSR-only loading keeps all keys.
+        mixed = write_manifest("manifest_with_csr", {"features": "FULL", "onchip_arena_bytes": 4096})
+        (mixed / "csr.csv").write_text(
+            "constant,litenpu_feature_mask,1,,\nconstant,litenpu_onchip_arena_bytes,8192,,\n",
+            encoding="utf-8",
+        )
+        mixed_cfg = load_hw_config_from_dir(mixed)
+        self.assertEqual(mixed_cfg.features, HWFeature.FULL)
+        self.assertEqual(mixed_cfg.onchip_arena_bytes, 4096)
+
+        csr_dir = self.work_dir / "csr_legacy_manifest"
+        csr_dir.mkdir(parents=True, exist_ok=True)
+        (csr_dir / "csr.csv").write_text("\n".join([
+            "constant,litenpu_tile_m,8,,",
+            "constant,litenpu_tile_n,8,,",
+            "constant,litenpu_tile_k,8,,",
+            "constant,litenpu_simd_k,4,,",
+            "constant,litenpu_lanes_n,4,,",
+            "constant,litenpu_dma_bus_width,32,,",
+            "constant,litenpu_feature_mask,15,,",
+            "constant,litenpu_features_expr,CORE_BASE,,",
+            "constant,litenpu_dtype_mask,6,,",
+            "constant,litenpu_onchip_arena_kb,64,,",
+            "constant,litenpu_vram_bytes_lo,0x40000000,,",
+            "constant,litenpu_vram_bytes_hi,2,,",
+            "constant,litenpu_dma_phys_offset_lo,0x90000000,,",
+            "constant,litenpu_dma_phys_offset_hi,3,,",
+            "constant,litenpu_mem_is_device_local,1,,",
+            "constant,litenpu_norm_max_row_bytes,2048,,",
+            "constant,litenpu_resize_max_pixel_bytes,512,,",
+            "constant,litenpu_cmdq_depth,64,,",
+            "constant,litenpu_max_ring_order,12,,",
+        ]) + "\n", encoding="utf-8")
+        csr_cfg = load_hw_config_from_dir(csr_dir)
+        self.assertEqual(csr_cfg.features, HWFeature.FULL)
+        self.assertEqual(csr_cfg.dtype_mask, 6)
+        self.assertEqual(csr_cfg.onchip_arena_bytes, 64 * 1024)
+        self.assertEqual(csr_cfg.vram_bytes, 0x240000000)
+        self.assertEqual(csr_cfg.dma_phys_offset, 0x390000000)
+        self.assertTrue(csr_cfg.mem_is_device_local)
+        self.assertEqual(csr_cfg.norm_max_row_bytes, 2048)
+        self.assertEqual(csr_cfg.resize_max_pixel_bytes, 512)
+        self.assertEqual(csr_cfg.cmdq_fifo_depth, 64)
+        self.assertEqual(csr_cfg.max_ring_order, 12)
+        csr_cfg.validate()
+
+        # Invalid/malformed values raise instead of silently falling back to defaults.
+        for name, bad_cfg in (
+            ("bad_features", {"features": "NOT_A_FEATURE"}),
+            ("bad_feature_mask", {"feature_mask": "not-int"}),
+            ("bad_dtype_list", {"supported_dtypes": ["INT8", "BOGUS"]}),
+            ("bad_dtype_scalar", {"supported_dtypes": "INT8"}),
+            ("bad_int", {"tile_m": "not-int"}),
+            ("bad_bool", {"mem_is_device_local": "maybe"}),
+            ("bad_w4", {"w4_dsp_lanes": "bogus"}),
+            ("bad_ram_style", {"small_ram_style": "weird"}),
+            ("bad_range", {"tile_m": 0}),
+        ):
+            with self.subTest(invalid=name):
+                with self.assertRaises(ValueError):
+                    load_hw_config_from_dir(write_manifest(f"manifest_{name}", bad_cfg))
 
 
 if __name__ == "__main__":

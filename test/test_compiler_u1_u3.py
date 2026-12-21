@@ -6,15 +6,12 @@
 
 """Automated unit tests for LiteNPU Compiler Units U1, U2, and U3."""
 
-import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
-import types
 import unittest
 
 import numpy as np
@@ -46,53 +43,7 @@ from litenpu.compiler import (
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.cli import main as cli_main
-
-
-def _load_mnist_train_export():
-    """Load the MNIST demo builder without executing unrelated `litenpu.bench` initializers."""
-    root = Path(__file__).resolve().parent.parent
-    package_paths = (
-        ("litenpu.bench", root / "bench"),
-        ("litenpu.bench.fixtures", root / "bench" / "fixtures"),
-        ("litenpu.bench.fixtures.mnist", root / "bench" / "fixtures" / "mnist"),
-    )
-    watched = (
-        "litenpu.bench",
-        "litenpu.bench.fixtures",
-        "litenpu.bench.fixtures.mnist",
-        "litenpu.bench.fixtures.mnist.dataset",
-        "litenpu.bench.fixtures.mnist.train_export",
-    )
-    saved: dict[str, object] = {name: sys.modules[name] for name in watched if name in sys.modules}
-    added: list[str] = []
-    try:
-        for name, path in package_paths:
-            if name not in saved:
-                pkg = types.ModuleType(name)
-                pkg.__path__ = [str(path)]
-                sys.modules[name] = pkg
-                added.append(name)
-        spec = importlib.util.spec_from_file_location(
-            "litenpu.bench.fixtures.mnist.train_export",
-            root / "bench" / "fixtures" / "mnist" / "train_export.py",
-        )
-        if spec is None or spec.loader is None:
-            raise ImportError("cannot load MNIST train_export module")
-        mod = importlib.util.module_from_spec(spec)
-        if "litenpu.bench.fixtures.mnist.train_export" not in saved:
-            added.append("litenpu.bench.fixtures.mnist.train_export")
-        sys.modules[spec.name] = mod
-        spec.loader.exec_module(mod)
-        return mod.build_and_export_mnist_demo
-    finally:
-        for name in watched:
-            if name in saved:
-                sys.modules[name] = saved[name]
-            elif name in sys.modules and (name in added or name not in saved):
-                sys.modules.pop(name, None)
-
-
-build_and_export_mnist_demo = _load_mnist_train_export()
+from litenpu.mnist_demo import build_and_export_mnist_demo
 
 
 def _iter_ratio_keys(obj, prefix=""):

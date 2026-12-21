@@ -153,32 +153,6 @@ static void sync_caches_before_cpu_read(void)
     __asm__ volatile("fence rw, rw" ::: "memory");
 }
 
-static int8_t ref_requant_elem(
-    int32_t acc,
-    int32_t eff_bias,
-    int32_t mult,
-    uint8_t rshift,
-    int8_t  out_zp,
-    int8_t  clamp_min,
-    int8_t  clamp_max)
-{
-    int64_t acc_b   = (int64_t)acc + (int64_t)eff_bias;
-    int64_t prod    = acc_b * (int64_t)mult;
-    int64_t nudge   = (rshift > 0u) ? (1LL << (rshift - 1u)) : 0LL;
-    int64_t nudged  = prod + nudge;
-    int64_t shifted = (rshift > 0u)
-        ? ((nudged >= 0) ? (nudged >> rshift) : ~((~nudged) >> rshift))
-        : nudged;
-    int64_t scaled  = shifted + (int64_t)out_zp;
-    if (scaled < (int64_t)clamp_min) {
-        scaled = (int64_t)clamp_min;
-    }
-    if (scaled > (int64_t)clamp_max) {
-        scaled = (int64_t)clamp_max;
-    }
-    return (int8_t)scaled;
-}
-
 static void ref_gemm_tile(
     const int8_t                     *x,
     const int8_t                     *w_nk,
@@ -197,7 +171,8 @@ static void ref_gemm_tile(
             for (uint32_t k = 0u; k < tk; ++k) {
                 acc += (int32_t)x[m * tk + k] * (int32_t)w_nk[n * tk + k];
             }
-            y[m * tn + n] = ref_requant_elem(
+            /* Shared bit-exact 64-bit integer requantization helper (`litenpu_hal.h`). */
+            y[m * tn + n] = litenpu_requantize_scalar(
                 acc,
                 epi[n].effective_bias,
                 epi[n].mult,

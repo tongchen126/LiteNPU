@@ -50,11 +50,12 @@ from litenpu.common import (
     DType,
     HWFeature,
     HardwareConfig,
-    _derive_dtypes_for_features,
     align_up,
     compute_crc32,
+    derive_dtypes_for_features,
     load_hw_config_from_dir,
     resolve_jtag_cable,
+    serialize_hw_config_manifest,
 )
 from litenpu.compiler.frontend_onnx import (
     quantize_input_nchw_to_nhwc,
@@ -898,33 +899,7 @@ def create_deployment_bundle(
         "default_arena_bytes": stager.default_arena_bytes,
         "payload_base":        payload_addr,
         "payload_bytes":       len(payload_blob),
-        "hw_config": {
-            "abi_version":            resolved_cfg.abi_version,
-            "tile_m":                 resolved_cfg.tile_m,
-            "tile_n":                 resolved_cfg.tile_n,
-            "tile_k":                 resolved_cfg.tile_k,
-            "simd_k":                 resolved_cfg.simd_k,
-            "lanes_n":                resolved_cfg.lanes_n,
-            "dma_bus_width":          resolved_cfg.dma_bus_width,
-            "num_engines":            resolved_cfg.num_engines,
-            "features":               resolved_cfg.features_expr,
-            "feature_mask":           resolved_cfg.feature_mask,
-            "dtype_mask":             resolved_cfg.dtype_mask,
-            "sp_linebuf_bytes":       resolved_cfg.sp_linebuf_bytes,
-            "pw_chunk_bytes":         resolved_cfg.pw_chunk_bytes,
-            "onchip_arena_bytes":     resolved_cfg.onchip_arena_bytes,
-            "onchip_arena_kb":        resolved_cfg.onchip_arena_kb,
-            "phys_addr_width":        resolved_cfg.phys_addr_width,
-            "mem_is_device_local":    resolved_cfg.mem_is_device_local,
-            "vram_bytes":             resolved_cfg.vram_bytes,
-            "dma_phys_offset":        resolved_cfg.dma_phys_offset,
-            "cmdq_fifo_depth":        resolved_cfg.cmdq_fifo_depth,
-            "max_ring_order":         resolved_cfg.max_ring_order,
-            "w4_dsp_lanes":           resolved_cfg.w4_dsp_lanes,
-            "small_ram_style":        resolved_cfg.small_ram_style,
-            "norm_max_row_bytes":     resolved_cfg.norm_max_row_bytes,
-            "resize_max_pixel_bytes": resolved_cfg.resize_max_pixel_bytes,
-        },
+        "hw_config": serialize_hw_config_manifest(resolved_cfg),
         "defaults": {
             "port":  port,
             "baud":  baud,
@@ -1126,7 +1101,7 @@ def resolve_cli_hw_config_override(
             )
         replace_kw["features"] = parsed_feats
         if has_hw_src:
-            derived  = _derive_dtypes_for_features(parsed_feats)
+            derived  = derive_dtypes_for_features(parsed_feats)
             narrowed = tuple(dt for dt in base_cfg.supported_dtypes if dt in derived)
             replace_kw["supported_dtypes"] = narrowed if narrowed else (DType.INT8,)
         else:

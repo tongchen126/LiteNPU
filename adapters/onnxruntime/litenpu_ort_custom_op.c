@@ -11,6 +11,7 @@
  */
 
 #include "litenpu_ort_custom_op.h"
+#include "../common/litenpu_adapter_io.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -139,10 +140,6 @@ void litenpu_ort_custom_op_release_domains(void)
 
 static int open_ort_device(const char *device_uri, litenpu_device_t **dev_out)
 {
-    static const char *const k_hw_uris[] = {
-        "npu://",
-        "baremetal://"
-    };
     const char *env_uri;
     const char *allow_mock;
     size_t i;
@@ -157,8 +154,12 @@ static int open_ort_device(const char *device_uri, litenpu_device_t **dev_out)
         return litenpu_open_uri(env_uri, NULL, dev_out);
     }
 
-    for (i = 0u; i < (sizeof(k_hw_uris) / sizeof(k_hw_uris[0])); ++i) {
-        rc = litenpu_open_uri(k_hw_uris[i], NULL, dev_out);
+    for (i = 0u; i < litenpu_adapter_hw_uri_count(); ++i) {
+        const char *uri = litenpu_adapter_hw_uri(i);
+        if (uri == NULL) {
+            continue;
+        }
+        rc = litenpu_open_uri(uri, NULL, dev_out);
         if (rc == LITENPU_OK) {
             return LITENPU_OK;
         }
@@ -170,162 +171,6 @@ static int open_ort_device(const char *device_uri, litenpu_device_t **dev_out)
     }
 
     return (rc != LITENPU_OK) ? rc : LITENPU_ERR_NOT_FOUND;
-}
-
-static uint32_t ort_dtype_elem_bytes(uint8_t dtype)
-{
-    switch (dtype) {
-    case (uint8_t)LITENPU_DTYPE_INT8:
-    case (uint8_t)LITENPU_DTYPE_UINT8:
-        return 1u;
-    case (uint8_t)LITENPU_DTYPE_INT16:
-    case (uint8_t)LITENPU_DTYPE_FP16:
-    case (uint8_t)LITENPU_DTYPE_BF16:
-        return 2u;
-    case (uint8_t)LITENPU_DTYPE_INT32:
-    case (uint8_t)LITENPU_DTYPE_FP32:
-        return 4u;
-    default:
-        return 0u;
-    }
-}
-
-/*
- * Derive the package RAW storage shape from public `litenpu_io_info_t` metadata
- * (never internal headers): NCHW `[N,C,H,W]` -> NHWC `[N,H,W,C]`, NCL
- * `[N,C,L]` -> NLC `[N,L,C]`, RAW row-major keeps its logical shape. Returns
- * false unless the resulting raw geometry is consistent with `byte_size`,
- * element dtype, and row stride/prepack metadata so callers never guess.
- */
-static bool ort_io_raw_shape(
-    const litenpu_io_info_t *info,
-    uint32_t                 ndim,
-    int64_t                 *raw_shape)
-{
-    uint32_t elem_bytes;
-    uint32_t d;
-    uint64_t count = 1ULL;
-    uint64_t row_bytes;
-
-    if (info == NULL || raw_shape == NULL || ndim == 0u || ndim > 4u ||
-        ndim != (uint32_t)info->ndim) {
-        return false;
-    }
-    if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW && ndim == 4u) {
-        raw_shape[0] = (int64_t)info->shape[0];
-        raw_shape[1] = (int64_t)info->shape[2];
-        raw_shape[2] = (int64_t)info->shape[3];
-        raw_shape[3] = (int64_t)info->shape[1];
-    } else if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCL && ndim == 3u) {
-        raw_shape[0] = (int64_t)info->shape[0];
-        raw_shape[1] = (int64_t)info->shape[2];
-        raw_shape[2] = (int64_t)info->shape[1];
-    } else if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_RAW) {
-        for (d = 0u; d < ndim; ++d) {
-            raw_shape[d] = (int64_t)info->shape[d];
-        }
-    } else {
-        return false;
-    }
-
-    elem_bytes = ort_dtype_elem_bytes(info->dtype);
-    if (elem_bytes == 0u) {
-        return false;
-    }
-    for (d = 0u; d < ndim; ++d) {
-        uint64_t dim;
-        if (raw_shape[d] <= 0 || raw_shape[d] > 0x7FFFFFFFLL) {
-            return false;
-        }
-        dim = (uint64_t)raw_shape[d];
-        if (count > UINT64_MAX / dim) {
-            return false;
-        }
-        count *= dim;
-    }
-    if (count > 0xFFFFFFFFULL ||
-        count * (uint64_t)elem_bytes != (uint64_t)info->byte_size) {
-        return false;
-    }
-    row_bytes = (uint64_t)raw_shape[ndim - 1u] * (uint64_t)elem_bytes;
-    if (info->prepack_kind == (uint8_t)LITENPU_IO_PREPACK_NONE) {
-        if (info->row_stride_bytes != 0u &&
-            (uint64_t)info->row_stride_bytes != row_bytes) {
-            return false;
-        }
-    } else if (info->prepack_kind == (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC) {
-        if (elem_bytes != 1u ||
-            (info->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
-             info->dtype != (uint8_t)LITENPU_DTYPE_UINT8) ||
-            (uint64_t)info->row_stride_bytes < (uint64_t)raw_shape[ndim - 1u]) {
-            return false;
-        }
-    } else {
-        return false;
-    }
-    return true;
-}
-
-/*
- * Select RAW pass-through only when the framework tensor is contiguous (ORT C
- * API exposes no strides; builders always present dense tensors) and its shape
- * exactly matches the package RAW storage shape derived from public metadata.
- * Matching-dtype INT8/UINT8 (and any exact-dtype) raw-shaped tensors bypass
- * layout/quant staging. FP32 tensors needing boundary quantization/dequant use
- * RAW only for an explicitly raw-permuted shape such as NHWC/NLC; logical-shaped
- * FP32 tensors retain the existing LOGICAL quant/transpose path. Symmetric
- * NCHW/NCL shapes where logical == raw preserve the legacy LOGICAL behavior.
- */
-static uint8_t ort_select_view_layout(
-    const litenpu_io_info_t *info,
-    uint8_t                  view_dtype,
-    uint32_t                 view_ndim,
-    const int64_t           *view_shape)
-{
-    int64_t raw_shape[LITENPU_TENSOR_MAX_DIMS];
-    bool logical_match = true;
-    bool raw_match = true;
-    bool shape_differs = false;
-    bool quantized_info;
-    uint32_t d;
-
-    if (info == NULL || view_shape == NULL) {
-        return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-    }
-    if (!ort_io_raw_shape(info, view_ndim, raw_shape)) {
-        return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-    }
-    for (d = 0u; d < view_ndim; ++d) {
-        if (view_shape[d] != (int64_t)info->shape[d]) {
-            logical_match = false;
-        }
-        if (view_shape[d] != raw_shape[d]) {
-            raw_match = false;
-        }
-        if ((int64_t)info->shape[d] != raw_shape[d]) {
-            shape_differs = true;
-        }
-    }
-    if (!raw_match) {
-        return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-    }
-    quantized_info = (info->dtype == (uint8_t)LITENPU_DTYPE_INT8 ||
-                      info->dtype == (uint8_t)LITENPU_DTYPE_UINT8);
-    if (view_dtype == info->dtype) {
-        if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_RAW) {
-            return (uint8_t)LITENPU_IO_LAYOUT_RAW;
-        }
-        if (shape_differs) {
-            return (uint8_t)LITENPU_IO_LAYOUT_RAW;
-        }
-        return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-    }
-    if (view_dtype == (uint8_t)LITENPU_DTYPE_FP32 && quantized_info) {
-        return (shape_differs && !logical_match)
-                   ? (uint8_t)LITENPU_IO_LAYOUT_RAW
-                   : (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-    }
-    return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
 }
 
 static uint8_t map_onnx_elem_type(ONNXTensorElementDataType et)
@@ -1508,7 +1353,14 @@ static OrtStatus *ort_fill_tensor_view(
 
     view->data   = data_ptr;
     view->dtype  = mapped;
-    view->layout = ort_select_view_layout(info, mapped, (uint32_t)ndim, view->shape);
+    /* ORT C API exposes no strides; NULL selects the framework-dense shared path. */
+    {
+        const litenpu_adapter_view_layout_t choice = litenpu_adapter_select_view_layout(
+            info, mapped, (uint32_t)ndim, view->shape, NULL, NULL);
+        view->layout = (choice == LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL)
+                           ? (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
+                           : (uint8_t)LITENPU_IO_LAYOUT_RAW;
+    }
     view->ndim   = (uint32_t)ndim;
     return NULL;
 }

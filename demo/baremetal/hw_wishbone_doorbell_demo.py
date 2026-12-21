@@ -49,11 +49,12 @@ from litenpu.common import (
     HWTileDesc,
     HardwareConfig,
     pack_addr_space_cfg,
+    pack_flags_word,
+    pack_quant_word,
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.packer import compile_onnx_to_package
 from litenpu.soc import add_litenpu
-from test.harness import pack_flags_word, pack_quant_word
 
 # LiteNPU CSR Byte Offsets (32-bit CSR data width) -------------------------------------------------
 

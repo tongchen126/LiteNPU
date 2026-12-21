@@ -7,6 +7,7 @@
 """Unit U7 Verification Suite: SoC Integration (`soc/`), Target Decoupling & Deployment Pipeline (`deploy/`, `bench/`)."""
 
 import ast
+import dataclasses
 import importlib.util
 import json
 import re
@@ -375,6 +376,14 @@ class TestSoCU7(unittest.TestCase):
             self.assertTrue((hw_dir / "hw_manifest.json").is_file())
             self.assertTrue((hw_dir / "csr.csv").is_file())
             self.assertTrue((hw_dir / "bios.bin").is_file())
+            expected_hw_fields = [f.name for f in dataclasses.fields(HardwareConfig)]
+            self.assertEqual(list(hw_manifest["hw_config"]), expected_hw_fields)
+            self.assertEqual(len(hw_manifest["hw_config"]), len(expected_hw_fields))
+            for legacy_key in (
+                "feature_mask", "dtype_mask", "onchip_arena_kb",
+                "vram_bytes_lo", "vram_bytes_hi", "dma_phys_offset_lo", "dma_phys_offset_hi",
+            ):
+                self.assertNotIn(legacy_key, hw_manifest["hw_config"])
             self.assertEqual(hw_manifest["hw_config"]["dma_bus_width"], 128)
             self.assertEqual(hw_manifest["hw_config"]["tile_m"], 16)
             self.assertEqual(hw_manifest["dma_mode"], "native")
@@ -382,6 +391,9 @@ class TestSoCU7(unittest.TestCase):
             self.assertNotIn("sched_debug", hw_manifest)
             self.assertNotIn("sched_debug_macro", hw_manifest)
             self.assertFalse((hw_dir / "litenpu_scheduler_fw.bin").exists())
+            roundtrip_hw = load_hw_config_from_dir(hw_dir)
+            self.assertEqual(load_hw_config_from_dir(hw_dir / "hw_manifest.json"), roundtrip_hw)
+            self.assertEqual(load_hw_config_from_dir(hw_dir / "csr.csv"), roundtrip_hw)
 
             # Verify `--soc-dir` packaging without deprecated scheduler debug options.
             from litenpu.deploy import build_hw as build_hw_cli
@@ -396,7 +408,9 @@ class TestSoCU7(unittest.TestCase):
             )
             cli_manifest = json.loads((hw_dir_cli / "hw_manifest.json").read_text(encoding="utf-8"))
             self.assertTrue((hw_dir_cli / "csr.csv").is_file())
+            self.assertEqual(list(cli_manifest["hw_config"]), expected_hw_fields)
             self.assertEqual(cli_manifest["hw_config"]["tile_m"], 16)
+            self.assertNotIn("feature_mask", cli_manifest["hw_config"])
             self.assertNotIn("sched_debug", cli_manifest)
             self.assertFalse((hw_dir_cli / "litenpu_scheduler_fw.bin").exists())
 
@@ -431,6 +445,11 @@ class TestSoCU7(unittest.TestCase):
             self.assertNotIn("firmware", bundle_manifest["files"])
             self.assertNotIn("job_table", bundle_manifest["files"])
             self.assertNotIn("boot_json", bundle_manifest["files"])
+            self.assertEqual(list(bundle_manifest["hw_config"]), expected_hw_fields)
+            self.assertEqual(len(bundle_manifest["hw_config"]), len(expected_hw_fields))
+            for legacy_key in ("feature_mask", "dtype_mask", "onchip_arena_kb"):
+                self.assertNotIn(legacy_key, bundle_manifest["hw_config"])
+            self.assertEqual(load_hw_config_from_dir(bundle_dir), roundtrip_hw)
             # Input deduplication: both jobs share the exact same input_addr in payload.bin.
             self.assertEqual(bundle_manifest["jobs"][0]["input_addr"], bundle_manifest["jobs"][1]["input_addr"])
             self.assertNotEqual(bundle_manifest["jobs"][0]["output_addr"], bundle_manifest["jobs"][1]["output_addr"])
@@ -454,6 +473,43 @@ class TestSoCU7(unittest.TestCase):
             self.assertTrue(
                 verify_hw_caps_against_manifest(dict(fake_hw_caps, tile_m=8), bundle_manifest)
             )
+            full_hw_caps = {
+                **fake_hw_caps,
+                "feature_mask":      int(roundtrip_hw.feature_mask),
+                "dtype_mask":        int(roundtrip_hw.dtype_mask),
+                "onchip_arena_bytes": int(roundtrip_hw.onchip_arena_bytes),
+            }
+            self.assertEqual(verify_hw_caps_against_manifest(full_hw_caps, bundle_manifest), [])
+            feature_issues = verify_hw_caps_against_manifest(
+                dict(full_hw_caps, feature_mask=int(roundtrip_hw.feature_mask) ^ 1), bundle_manifest
+            )
+            self.assertTrue(any("feature_mask" in m for m in feature_issues), feature_issues)
+            dtype_issues = verify_hw_caps_against_manifest(
+                dict(full_hw_caps, dtype_mask=int(roundtrip_hw.dtype_mask) ^ 1), bundle_manifest
+            )
+            self.assertTrue(any("dtype_mask" in m for m in dtype_issues), dtype_issues)
+            # Legacy capability manifests with `feature_mask`/`dtype_mask` remain supported.
+            legacy_caps_manifest = {
+                "hw_config": {
+                    "feature_mask": int(roundtrip_hw.feature_mask),
+                    "dtype_mask":   int(roundtrip_hw.dtype_mask),
+                }
+            }
+            self.assertEqual(verify_hw_caps_against_manifest(full_hw_caps, legacy_caps_manifest), [])
+            self.assertTrue(any(
+                "feature_mask" in m
+                for m in verify_hw_caps_against_manifest(
+                    dict(full_hw_caps, feature_mask=int(roundtrip_hw.feature_mask) ^ 1),
+                    legacy_caps_manifest,
+                )
+            ))
+            self.assertTrue(any(
+                "dtype_mask" in m
+                for m in verify_hw_caps_against_manifest(
+                    dict(full_hw_caps, dtype_mask=int(roundtrip_hw.dtype_mask) ^ 1),
+                    legacy_caps_manifest,
+                )
+            ))
             table_txt = format_perf_summary_table({
                 "sys_clk_hz": 100_000_000,
                 "model_runs": {

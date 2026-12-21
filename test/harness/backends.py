@@ -29,6 +29,8 @@ from litenpu.common import (
     HWFeature,
     HWOpMode,
     HardwareConfig,
+    pack_flags_word,
+    pack_quant_word,
 )
 from litenpu.compiler import (
     CompiledPackage,
@@ -270,59 +272,8 @@ def _np_dtype_from_code(dt_code: int) -> np.dtype:
 
 
 # CSR Bitfield Packing Helpers ---------------------------------------------------------------------
-
-def pack_flags_word(
-    *,
-    accum_init: int = 1,
-    accum_out: int = 1,
-    per_channel: int = 1,
-    op_mode: HWOpMode | int = HWOpMode.GEMM,
-    in_dtype: DType | int = DType.INT8,
-    w_dtype: DType | int = DType.INT8,
-    m_valid: int = 0,
-    out_dtype: DType | int = DType.INT8,
-    fused_lut: int = 0,
-    asym_w_zp: int = 0,
-    modifier_flag: int = 0,
-    spatial_im2col: int = 0,
-) -> int:
-    return (
-        ((accum_init & 1) << 0) |
-        ((accum_out & 1) << 1) |
-        ((per_channel & 1) << 2) |
-        ((int(op_mode) & 0x1F) << 3) |
-        ((int(in_dtype) & 0xF) << 8) |
-        ((int(w_dtype) & 0xF) << 12) |
-        ((m_valid & 0xFF) << 16) |
-        ((int(out_dtype) & 0xF) << 24) |
-        ((fused_lut & 1) << 28) |
-        ((asym_w_zp & 1) << 29) |
-        ((modifier_flag & 1) << 30) |
-        ((spatial_im2col & 1) << 31)
-    )
-
-
-def pack_quant_word(
-    out_zp: int,
-    clamp_min: int,
-    clamp_max: int,
-    *,
-    reuse_epi: bool = False,
-    sp_cache_reset: bool = False,
-    tile_blocked_in: bool = False,
-    reuse_lut: bool = False,
-) -> int:
-    word = ((out_zp & 0xFF) << 0) | ((clamp_min & 0xFF) << 8) | ((clamp_max & 0xFF) << 16)
-    if reuse_epi:
-        word |= (1 << 24)
-    if sp_cache_reset:
-        word |= (1 << 25)
-    if tile_blocked_in:
-        word |= (1 << 26)
-    if reuse_lut:
-        word |= (1 << 27)
-    return word
-
+# `pack_flags_word` / `pack_quant_word` are re-exported from `litenpu.common` (shared with demos);
+# `pack_win_cfg` / `pack_pad_zp` remain harness-local RTL protocol helpers.
 
 def pack_win_cfg(
     kh: int,
