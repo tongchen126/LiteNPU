@@ -1125,13 +1125,16 @@ class TestDescriptorContractGen(unittest.TestCase):
                 imported.add(node.module)
             elif isinstance(node, ast.Import):
                 imported.update(alias.name for alias in node.names)
-        for forbidden in ("litenpu.compiler._hw_desc_contract_gen", "litenpu.compiler._plan_contract_gen",
+        for forbidden in ("litenpu.compiler._hw_desc_contract_gen",
                           "litenpu.compiler.plan_emitter", "litenpu.compiler.plan_payload",
+                          "litenpu.compiler.layout_normalize", "litenpu.compiler.desc_layout",
                           "tools.gen_contracts"):
             self.assertNotIn(forbidden, imported)
-        # Read-only emulator wire constant parity.
+        # Read-only emulator wire constant parity: P8.S2 consumes pure generated constants
+        # (`_plan_contract_gen`) instead of a manual numeric mirror.
         emu_src = (_REPO_ROOT / "compiler/emulator.py").read_text(encoding="utf-8")
-        self.assertIn("_V6_HW_TILE_DESC_BYTES = 64", emu_src)
+        self.assertIn("_V6_HW_TILE_DESC_BYTES = plan_gen.LP_HW_TILE_DESC_BYTES", emu_src)
+        self.assertNotIn("_V6_HW_TILE_DESC_BYTES = 64", emu_src)
 
     # 2. C header self-contained compile / field helper parity ------------------------------------
     def test_02_generated_c_header_field_and_evaluator_probe(self):
@@ -1864,21 +1867,37 @@ class TestDescriptorContractGen(unittest.TestCase):
         )
         self.assertEqual(check.returncode, 0, check.stderr)
         self.assertIn("Contract check OK", check.stdout)
+        expected_generated = {
+            "compiler/_contract_gen.py",
+            "driver/include/internal/litenpu_capability_gen.h",
+            "driver/kernel/include/uapi/litenpu_contract_gen.h",
+            "compiler/_plan_contract_gen.py",
+            "driver/include/internal/litenpu_plan_contract_gen.h",
+            "compiler/_hw_desc_contract_gen.py",
+            "driver/include/internal/litenpu_hw_desc_contract_gen.h",
+            "compiler/_op_registry_gen.py",
+            "driver/include/internal/litenpu_op_registry_gen.h",
+        }
+        self.assertEqual(len(gen_contracts.GENERATED_RELS), 9)
+        self.assertEqual({p.as_posix() for p in gen_contracts.GENERATED_RELS}, expected_generated)
         rendered = gen_contracts.render_contracts(self.cap_spec, self.plan_spec)
         self.assertIn("compiler/_hw_desc_contract_gen.py", rendered)
         self.assertIn("driver/include/internal/litenpu_hw_desc_contract_gen.h", rendered)
+        self.assertIn("compiler/_op_registry_gen.py", rendered)
+        self.assertIn("driver/include/internal/litenpu_op_registry_gen.h", rendered)
         for rel, expected in rendered.items():
             self.assertEqual((_REPO_ROOT / rel).read_text(encoding="utf-8"), expected, rel)
             self.assertIn("DO NOT EDIT", expected, rel)
+        self.assertEqual(set(rendered.keys()), expected_generated)
         self.assertEqual(set(rendered.keys()), {p.as_posix() for p in gen_contracts.GENERATED_RELS})
-        # Independent fixture root containing both specs.
+        # Independent fixture root containing all three specs.
         base = _WORK / "tamper"
         shutil.rmtree(base, ignore_errors=True)
         root = base / "root"
         out = base / "out"
         (root / "spec").mkdir(parents=True, exist_ok=True)
         out.mkdir(parents=True, exist_ok=True)
-        for name in ("capability_geometry.json", "plan_contract.json"):
+        for name in ("capability_geometry.json", "plan_contract.json", "ops.json"):
             shutil.copyfile(_REPO_ROOT / "spec" / name, root / "spec" / name)
         rel_root = os.path.relpath(str(root), str(_REPO_ROOT))
         rel_out = os.path.relpath(str(out), str(_REPO_ROOT))
@@ -1929,7 +1948,8 @@ class TestDescriptorContractGen(unittest.TestCase):
         # A valid spec mutation (new alias) with stale generated artifacts is also reported by
         # --check for the affected descriptor artifacts (no repo files touched).
         fixture_plan_path = root / "spec" / "plan_contract.json"
-        fixture_plan = json.loads(fixture_plan_path.read_text(encoding="utf-8"))
+        original_plan_text = fixture_plan_path.read_text(encoding="utf-8")
+        fixture_plan = json.loads(original_plan_text)
         fixture_plan["hw_tile_desc"]["aliases"]["window_cfg"].append(
             {"name": "dw_bits", "shift": 8, "width": 4}
         )
@@ -1942,6 +1962,186 @@ class TestDescriptorContractGen(unittest.TestCase):
         self.assertNotEqual(stale_spec.returncode, 0)
         self.assertIn("STALE compiler/_hw_desc_contract_gen.py", stale_spec.stderr)
         self.assertIn("STALE driver/include/internal/litenpu_hw_desc_contract_gen.h", stale_spec.stderr)
+        fixture_plan_path.write_text(original_plan_text, encoding="utf-8")
+        # A valid ops-spec mutation is also caught by --check for the affected registry artifacts.
+        fixture_ops_path = root / "spec" / "ops.json"
+        original_ops_text = fixture_ops_path.read_text(encoding="utf-8")
+        fixture_ops = json.loads(original_ops_text)
+        fixture_ops["ops"][0]["note"] = str(fixture_ops["ops"][0]["note"]) + " (tampered)"
+        fixture_ops_path.write_text(json.dumps(fixture_ops, indent=2) + "\n", encoding="utf-8")
+        stale_ops = subprocess.run(
+            [sys.executable, "tools/gen_contracts.py", "--check",
+             "--root", rel_root, "--output-dir", rel_out],
+            cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertNotEqual(stale_ops.returncode, 0)
+        self.assertIn("STALE", stale_ops.stderr)
+        fixture_ops_path.write_text(original_ops_text, encoding="utf-8")
+
+    def test_06c_generated_op_registry_python_and_c_tables(self):
+        from litenpu.compiler import _op_registry_gen as opreg
+        ops_path = _REPO_ROOT / "spec" / "ops.json"
+        ops_spec = json.loads(ops_path.read_text(encoding="utf-8"))
+        required_exports = {
+            "OP_REGISTRY", "OP_CODES", "OP_ALIASES", "OP_ORDER", "ONNX_REGISTRY",
+            "ONNX_DISPATCH_OPS", "ONNX_DISPATCH_EXCEPTIONS", "ONNX_NONLINEAR_OPS",
+            "ONNX_STATIC_CONST_OPS", "OP_FROZEN_TOKENS", "DIAGNOSTIC_GROUP_OPS",
+            "LIVENESS_FAMILY_OPS",
+        }
+        for name in required_exports:
+            self.assertTrue(hasattr(opreg, name), name)
+        self.assertEqual(dict(opreg.OP_CODES), plan_gen.LP_OP_TYPE_CODES)
+        self.assertEqual(dict(opreg.OP_ALIASES), plan_gen.LP_OP_TYPE_ALIASES)
+        self.assertEqual(tuple(opreg.OP_ORDER), tuple(plan_gen.LP_OP_TYPE_CODES))
+        self.assertEqual(len(opreg.OP_ORDER), 32)
+        self.assertEqual(set(opreg.OP_REGISTRY), set(opreg.OP_ORDER))
+        canonical_by_name = {e["name"]: e for e in ops_spec["ops"]}
+        for name in opreg.OP_ORDER:
+            self.assertEqual(
+                opreg.OP_REGISTRY[name]["onnx_ops"],
+                tuple(canonical_by_name[name]["onnx_ops"]),
+                name,
+            )
+            self.assertEqual(
+                opreg.OP_REGISTRY[name]["boundary_passthrough"],
+                canonical_by_name[name]["boundary_passthrough"],
+                name,
+            )
+            self.assertEqual(opreg.OP_REGISTRY[name]["note"], canonical_by_name[name]["note"])
+            self.assertEqual(
+                set(opreg.OP_FROZEN_TOKENS[name]),
+                {k for k, v in canonical_by_name[name]["frozen_cpu_surface"].items() if v},
+                name,
+            )
+        onnx_by_name = {e["op_name"]: e for e in ops_spec["onnx_ops"]}
+        self.assertEqual(set(opreg.ONNX_REGISTRY), set(onnx_by_name))
+        self.assertEqual(len(opreg.ONNX_REGISTRY), 86)
+        for op_name, entry in onnx_by_name.items():
+            self.assertEqual(opreg.ONNX_REGISTRY[op_name]["notes"], entry["notes"], op_name)
+            self.assertEqual(opreg.ONNX_REGISTRY[op_name]["dispatch"], entry["dispatch"], op_name)
+        self.assertIsInstance(opreg.ONNX_DISPATCH_EXCEPTIONS, dict)
+        self.assertEqual(set(opreg.ONNX_DISPATCH_EXCEPTIONS), {"DequantizeLinear"})
+        self.assertEqual(
+            opreg.ONNX_DISPATCH_EXCEPTIONS["DequantizeLinear"],
+            onnx_by_name["DequantizeLinear"]["dispatch_note"],
+        )
+        self.assertEqual(
+            set(opreg.ONNX_DISPATCH_OPS),
+            {n for n, e in onnx_by_name.items() if e["dispatch"]},
+        )
+        self.assertEqual(len(opreg.ONNX_DISPATCH_OPS), 85)
+        self.assertEqual(
+            set(opreg.ONNX_DISPATCH_OPS) | set(opreg.ONNX_DISPATCH_EXCEPTIONS),
+            set(opreg.ONNX_REGISTRY),
+        )
+        self.assertEqual(
+            set(opreg.ONNX_NONLINEAR_OPS),
+            {n for n, e in onnx_by_name.items() if "nonlinear" in e["frontend_roles"]},
+        )
+        self.assertEqual(
+            set(opreg.ONNX_STATIC_CONST_OPS),
+            {n for n, e in onnx_by_name.items() if "static_const" in e["frontend_roles"]},
+        )
+        for group, members in opreg.DIAGNOSTIC_GROUP_OPS.items():
+            self.assertEqual(
+                set(members),
+                {n for n, e in canonical_by_name.items() if group in e["diagnostic_groups"]},
+                group,
+            )
+        expected_families = {}
+        for name, entry in canonical_by_name.items():
+            expected_families.setdefault(entry["liveness_family"], set()).add(name)
+        self.assertEqual(
+            {k: set(v) for k, v in opreg.LIVENESS_FAMILY_OPS.items()},
+            expected_families,
+        )
+        # Generated artifacts are marked DO NOT EDIT and the C header is a standalone
+        # freestanding C99/C++17 table with read-only inline query helpers.
+        py_path = _REPO_ROOT / "compiler" / "_op_registry_gen.py"
+        hdr_path = _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_op_registry_gen.h"
+        self.assertIn("DO NOT EDIT", py_path.read_text(encoding="utf-8"))
+        hdr_text = hdr_path.read_text(encoding="utf-8")
+        self.assertIn("DO NOT EDIT", hdr_text)
+        self.assertIn("static inline int lp_op_registry_op_known(", hdr_text)
+        self.assertIn("static inline uint8_t lp_op_registry_liveness_family(", hdr_text)
+        self.assertNotIn("(*", hdr_text)
+        _WORK.mkdir(parents=True, exist_ok=True)
+        src = _WORK / "op_registry_probe.c"
+        exe = _WORK / "op_registry_probe"
+        src.write_text(
+            '#include "litenpu_op_registry_gen.h"\n'
+            '#include <stdio.h>\n'
+            'int main(void) {\n'
+            '    if (LP_OP_REGISTRY_CANONICAL_COUNT != 32u || '
+            'LP_OP_REGISTRY_ONNX_OP_COUNT != 86u) return 1;\n'
+            '    if (!lp_op_registry_op_known(LP_OP_TYPE_NOP)) return 2;\n'
+            '    if (!lp_op_registry_op_known(LP_OP_TYPE_GEMM)) return 3;\n'
+            '    if (!lp_op_registry_op_known(LP_OP_TYPE_SOFTMAX)) return 4;\n'
+            '    if (!lp_op_registry_op_known(LP_OP_TYPE_PRELU)) return 5;\n'
+            '    if (lp_op_registry_op_known((uint8_t)42u)) return 6;\n'
+            '    if (lp_op_registry_op_known((uint8_t)255u)) return 7;\n'
+            '    if (lp_op_registry_liveness_family(LP_OP_TYPE_NOP) != '
+            'LP_OP_REGISTRY_LIVENESS_FAMILY_NONE) return 8;\n'
+            '    if (lp_op_registry_liveness_family(LP_OP_TYPE_GEMM) != '
+            'LP_OP_REGISTRY_LIVENESS_FAMILY_GEMM_CONV) return 9;\n'
+            '    if (lp_op_registry_liveness_family(LP_OP_TYPE_SOFTMAX_FP32) != '
+            'LP_OP_REGISTRY_LIVENESS_FAMILY_NORM) return 10;\n'
+            '    if (lp_op_registry_liveness_family(LP_OP_TYPE_TRANSPOSE_2D) != '
+            'LP_OP_REGISTRY_LIVENESS_FAMILY_TRANSPOSE) return 11;\n'
+            '    if (lp_op_registry_liveness_family((uint8_t)255u) != '
+            'LP_OP_REGISTRY_LIVENESS_FAMILY_UNKNOWN) return 12;\n'
+            '    puts("OP_REGISTRY_PROBE=0");\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        for std, lang, out in (("c99", "c", exe), ("c++17", "c++", _WORK / "op_registry_probe_cpp")):
+            cmd = [self._cc(), f"-std={std}", "-Wall", "-Wextra", "-Werror",
+                   "-I", str(_REPO_ROOT / "driver" / "include" / "internal")]
+            if lang == "c++":
+                cmd += ["-x", "c++"]
+            cmd += [str(src), "-o", str(out)]
+            comp = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(comp.returncode, 0, f"{std} op registry probe compile failed:\n{comp.stderr}")
+            run = subprocess.run([str(out)], capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(run.returncode, 0, f"{std} op registry probe failed rc={run.returncode}")
+            self.assertIn("OP_REGISTRY_PROBE=0", run.stdout)
+
+    def test_06b_ops_spec_fallback_and_explicit_missing(self):
+        env = self.env
+        repo_ops = gen_contracts.load_ops_spec()
+        base = _WORK / "ops_spec_semantics"
+        shutil.rmtree(base, ignore_errors=True)
+        legacy_root = base / "legacy_root"
+        (legacy_root / "spec").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            _REPO_ROOT / "spec" / "capability_geometry.json",
+            legacy_root / "spec" / "capability_geometry.json",
+        )
+        # Default path missing in an old fixture root falls back to the repository ops spec.
+        self.assertEqual(gen_contracts.load_ops_spec(root=legacy_root), repo_ops)
+        # A fixture-local ops spec wins over the repository default.
+        local_root = base / "local_root"
+        (local_root / "spec").mkdir(parents=True, exist_ok=True)
+        local_ops = json.loads((_REPO_ROOT / "spec" / "ops.json").read_text(encoding="utf-8"))
+        local_ops["ops"][0]["note"] = str(local_ops["ops"][0]["note"]) + " (fixture)"
+        (local_root / "spec" / "ops.json").write_text(
+            json.dumps(local_ops, indent=2) + "\n", encoding="utf-8"
+        )
+        loaded_local = gen_contracts.load_ops_spec(root=local_root)
+        self.assertEqual(loaded_local["ops"][0]["note"], local_ops["ops"][0]["note"])
+        # Explicit paths never fall back to the repository spec.
+        missing_path = base / "missing_ops.json"
+        with self.assertRaises(FileNotFoundError):
+            gen_contracts.load_ops_spec(missing_path)
+        rel_missing = os.path.relpath(str(missing_path), str(_REPO_ROOT))
+        proc = subprocess.run(
+            [sys.executable, "tools/gen_contracts.py", "--check",
+             "--ops-spec", rel_missing],
+            cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("Contract check error", proc.stderr)
 
 
 if __name__ == "__main__":

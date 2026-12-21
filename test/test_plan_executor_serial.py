@@ -57,13 +57,13 @@ from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.emulator import GoldenTileEmulator
 from test.harness.mock_plan_runtime import build_synthetic_gemm_package
 from test.harness.models import build_parametric_deconv_onnx
+from test.harness.validator_sources import _validator_sources
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUILD_DIR = get_build_dir("refactor", "P4", "RT2")
 _EXEC_BUILD_DIR = get_build_dir("refactor", "P5", "TEST_EXECUTOR")
 _PROBE_SRC = _REPO_ROOT / "test" / "c_fixtures" / "v6_mock_ring_probe.c"
 _LOADER_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"
-_VALIDATOR_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
 _BACKEND_MOCK_SRC = _REPO_ROOT / "driver" / "backends" / "backend_mock.c"
 _MOCK_TILE_SRC = _REPO_ROOT / "driver" / "backends" / "mock_tile_exec.c"
 _INTERNAL_INC = _REPO_ROOT / "driver" / "include" / "internal"
@@ -128,10 +128,13 @@ def compile_v6_mock_ring_probe() -> Path:
             _BUILD_DIR / "litenpu_plan_loader.o",
             [*strict_c99, "-I", str(_INTERNAL_INC)],
         ),
-        (
-            _VALIDATOR_SRC,
-            _BUILD_DIR / "litenpu_plan_validator.o",
-            [*strict_c99, "-I", str(_INTERNAL_INC)],
+        *(
+            (
+                src,
+                _BUILD_DIR / f"{src.stem}.o",
+                [*strict_c99, "-I", str(_INTERNAL_INC)],
+            )
+            for src in _validator_sources()
         ),
         (
             _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c",

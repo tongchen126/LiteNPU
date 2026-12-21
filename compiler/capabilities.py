@@ -8,9 +8,10 @@
 
 All feature bit values, preset masks, and runtime capability mappings are imported from
 `litenpu.common` (`HWFeature`, `DType`, `OpType`) so the compiler does not maintain a second copy
-of the RTL feature encoding.  This module is the canonical source for operator capability and
-feature predicates plus deterministic compile-time validation helpers; geometry-only queries are
-delegated to `compiler.geometry` (no runtime/compiler-plan imports or cycles).
+of the RTL feature encoding.  This module owns the feature predicate layer and deterministic
+compile-time validation helpers; operator and ONNX metadata is read from the generated
+`spec/ops.json` tables through `compiler.operators`; geometry-only queries are delegated to
+`compiler.geometry` (no runtime/compiler-plan imports or cycles).
 
 Important scope notes (matching today's compiler/RTL):
   - `operator_supported(...)` reports direct TileEngine hardware acceleration capability for a
@@ -44,6 +45,7 @@ from litenpu.common import (
     TRANSPOSE_SUBOP_SWAP_MID,
     align_up,
 )
+from litenpu.compiler import operators
 from litenpu.compiler.geometry import (
     GeometryRules,
     tensor_root_stride as _geometry_tensor_root_stride,
@@ -154,98 +156,22 @@ class OperatorCapability:
         return not self.hw_capable
 
 
-def _cap(
-    op_type: OpType,
-    category: OperatorCategory,
-    required_features: HWFeature = HWFeature.CORE_BASE,
-    *,
-    hw_capable: bool = True,
-    note: str = "",
-) -> OperatorCapability:
+def _operator_capability_from_metadata(name: str) -> OperatorCapability:
+    meta = operators.op_metadata(name)
+    if meta is None:
+        raise KeyError(f"Generated operator metadata missing for {name!r}.")
+    required_name = str(meta["required_features"])
     return OperatorCapability(
-        op_type=op_type,
-        category=category,
-        hw_capable=hw_capable,
-        required_features=required_features,
-        note=note,
+        op_type=OpType[name],
+        category=OperatorCategory(str(meta["category"])),
+        hw_capable=bool(meta["hw_capable"]),
+        required_features=HWFeature.parse(required_name),
+        note=str(meta["note"]),
     )
 
 
-_OPERATOR_CAPABILITY_LIST: tuple[OperatorCapability, ...] = (
-    _cap(OpType.NOP, OperatorCategory.METADATA, hw_capable=False, note="No-op marker; no hardware submission."),
-    _cap(
-        OpType.GEMM, OperatorCategory.LINEAR,
-        note="Base INT8 GEMM; W4 weights require LOWBIT, UINT8/asymmetric-ZP/LUT require POINTWISE.",
-    ),
-    _cap(
-        OpType.CONV2D, OperatorCategory.LINEAR,
-        note="Base INT8 Conv2D (im2col can be CPU-materialized); SPATIAL2D enables on-the-fly im2col.",
-    ),
-    _cap(
-        OpType.DEPTHWISE_CONV2D, OperatorCategory.SPATIAL, HWFeature.SPATIAL2D,
-        note="Spatial2D depthwise Conv; UINT8/LUT/asymmetric weight ZP also need POINTWISE.",
-    ),
-    _cap(
-        OpType.CONV_TRANSPOSE2D, OperatorCategory.LINEAR, hw_capable=False,
-        note="No direct HW descriptor path; eligible layers decompose into CONV2D + CPU interleave.",
-    ),
-    _cap(
-        OpType.BATCHED_MATMUL, OperatorCategory.TRANSFORMER, HWFeature.TRANSFORMER,
-        note="Transformer BMM_DYN; UINT8 inputs/outputs or LUT also need POINTWISE.",
-    ),
-    _cap(OpType.QUANTIZE_INPUT, OperatorCategory.CPU_ONLY, hw_capable=False, note="Graph boundary quantization (CPU)."),
-    _cap(OpType.DEQUANTIZE_OUTPUT, OperatorCategory.CPU_ONLY, hw_capable=False, note="Graph exit dequantization (CPU)."),
-    _cap(
-        OpType.MAXPOOL2D, OperatorCategory.SPATIAL, HWFeature.SPATIAL2D,
-        note="Spatial2D max pooling; UINT8/LUT also need POINTWISE.",
-    ),
-    _cap(
-        OpType.AVGPOOL2D, OperatorCategory.SPATIAL, HWFeature.SPATIAL2D,
-        note="Spatial2D average pooling; UINT8/LUT also need POINTWISE.",
-    ),
-    _cap(
-        OpType.GLOBAL_AVGPOOL2D, OperatorCategory.SPATIAL, HWFeature.SPATIAL2D,
-        note="Spatial2D global average pooling; UINT8/LUT also need POINTWISE.",
-    ),
-    _cap(
-        OpType.FLATTEN_RESHAPE, OperatorCategory.METADATA, hw_capable=False,
-        note="Zero-copy arena alias or CPU memcpy; not a TileEngine HW_ACCELERATED descriptor.",
-    ),
-    _cap(OpType.ELEMWISE_ADD, OperatorCategory.POINTWISE, HWFeature.POINTWISE),
-    _cap(OpType.ELEMWISE_MUL, OperatorCategory.POINTWISE, HWFeature.POINTWISE),
-    _cap(OpType.ARGMAX, OperatorCategory.CPU_ONLY, hw_capable=False, note="CPU fallback only."),
-    _cap(
-        OpType.SOFTMAX, OperatorCategory.TRANSFORMER, HWFeature.TRANSFORMER,
-        note="NormReduceEngine row Softmax (incl. causal); UINT8 needs POINTWISE (fused LUT unsupported).",
-    ),
-    _cap(OpType.LUT_ACT, OperatorCategory.POINTWISE, HWFeature.POINTWISE),
-    _cap(OpType.CONCAT, OperatorCategory.DMA, HWFeature.POINTWISE, note="DMA2DOpEngine 2D copy."),
-    _cap(OpType.SLICE, OperatorCategory.DMA, HWFeature.POINTWISE, note="DMA2DOpEngine 2D copy."),
-    _cap(OpType.RESIZE_NEAREST, OperatorCategory.DMA, HWFeature.POINTWISE, note="DMA2DOpEngine nearest-neighbor resize."),
-    _cap(OpType.PAD, OperatorCategory.DMA, HWFeature.POINTWISE, note="DMA2DOpEngine constant fill + 2D copy (no channel pad)."),
-    _cap(
-        OpType.TRANSPOSE_2D, OperatorCategory.TRANSFORMER, HWFeature.TRANSFORMER,
-        note="MAT2D requires TRANSFORMER; SWAP_MID requires POINTWISE; UINT8 also needs POINTWISE.",
-    ),
-    _cap(
-        OpType.LAYERNORM, OperatorCategory.TRANSFORMER, HWFeature.TRANSFORMER,
-        note="NormReduceEngine LayerNorm; UINT8 needs POINTWISE (fused LUT unsupported).",
-    ),
-    _cap(
-        OpType.RMSNORM, OperatorCategory.TRANSFORMER, HWFeature.TRANSFORMER,
-        note="NormReduceEngine RMSNorm; UINT8 needs POINTWISE (fused LUT unsupported).",
-    ),
-    _cap(OpType.GATHER, OperatorCategory.DMA, HWFeature.POINTWISE, note="DMA2DOpEngine GATHER_ROWS."),
-    _cap(
-        OpType.GLOBAL_MAXPOOL2D, OperatorCategory.SPATIAL, HWFeature.SPATIAL2D,
-        note="Spatial2D global max pooling; UINT8/LUT also need POINTWISE.",
-    ),
-    _cap(OpType.RESIZE_BILINEAR, OperatorCategory.CPU_ONLY, hw_capable=False, note="CPU fallback only."),
-    _cap(OpType.DEPTH_TO_SPACE, OperatorCategory.CPU_ONLY, hw_capable=False, note="CPU fallback only."),
-    _cap(OpType.GROUPNORM, OperatorCategory.CPU_ONLY, hw_capable=False, note="CPU fallback only."),
-    _cap(OpType.REDUCE_OP, OperatorCategory.CPU_ONLY, hw_capable=False, note="CPU fallback only."),
-    _cap(OpType.WHERE_SELECT, OperatorCategory.CPU_ONLY, hw_capable=False, note="CPU fallback only."),
-    _cap(OpType.PRELU, OperatorCategory.CPU_ONLY, hw_capable=False, note="CPU fallback only."),
+_OPERATOR_CAPABILITY_LIST: tuple[OperatorCapability, ...] = tuple(
+    _operator_capability_from_metadata(name) for name in operators.op_names()
 )
 
 OPERATOR_CAPABILITIES = MappingProxyType({cap.op_type: cap for cap in _OPERATOR_CAPABILITY_LIST})
@@ -955,172 +881,31 @@ class OnnxOpCapability:
     notes: str = ""
 
 
-def _onnx_cap(
-    op_name: str,
-    kind: OnnxOpKind,
-    required_features: HWFeature | None,
-    *,
-    hw_capable: bool = True,
-    boundary_passthrough: bool = False,
-    core_base_fusable: bool = False,
-    layout: str = "NHWC",
-    shape_constraint: str = "",
-    axis_constraint: str = "",
-    allowed_modes: tuple[str, ...] = (),
-    hw_modes: tuple[str, ...] = (),
-    notes: str = "",
-) -> OnnxOpCapability:
+def _onnx_capability_from_metadata(op_name: str) -> OnnxOpCapability:
+    meta = operators.onnx_metadata(op_name)
+    if meta is None:
+        raise KeyError(f"Generated ONNX metadata missing for {op_name!r}.")
+    required = meta["required_features"]
+    required_features = None if required is None else HWFeature.parse(str(required))
     return OnnxOpCapability(
-        op_name=op_name,
-        kind=kind,
+        op_name=str(meta["op_name"]),
+        kind=OnnxOpKind(str(meta["kind"])),
         required_features=required_features,
-        hw_capable=hw_capable,
-        boundary_passthrough=boundary_passthrough,
-        core_base_fusable=core_base_fusable,
-        layout=layout,
-        shape_constraint=shape_constraint,
-        axis_constraint=axis_constraint,
-        allowed_modes=allowed_modes,
-        hw_modes=hw_modes,
-        notes=notes,
+        hw_capable=bool(meta["hw_capable"]),
+        compiler_supported=bool(meta["compiler_supported"]),
+        boundary_passthrough=bool(meta["boundary_passthrough"]),
+        core_base_fusable=bool(meta["core_base_fusable"]),
+        layout=str(meta["layout"]),
+        shape_constraint=str(meta["shape_constraint"]),
+        axis_constraint=str(meta["axis_constraint"]),
+        allowed_modes=tuple(meta["allowed_modes"]),
+        hw_modes=tuple(meta["hw_modes"]),
+        notes=str(meta["notes"]),
     )
 
 
-_ONNX_NONLINEAR_OPS: tuple[str, ...] = (
-    "Sigmoid", "Tanh", "Erf", "LeakyRelu", "Elu", "Selu", "Celu", "HardSigmoid",
-    "HardSwish", "Gelu", "Softplus", "Mish", "Silu", "Swish", "Neg", "Abs", "Exp", "Log",
-    "Sqrt", "Reciprocal", "Cos", "Sin", "Floor", "Ceil", "Sign",
-)
-
-_ONNX_BOUNDARY_OP_NAMES: tuple[str, ...] = (
-    "Identity", "Dropout", "Cast", "Flatten", "Reshape", "Squeeze", "Unsqueeze",
-    "QuantizeLinear", "DequantizeLinear",
-)
-
-_ONNX_LINEAR_OP_NAMES: tuple[str, ...] = (
-    "Conv", "QLinearConv", "Gemm", "MatMul", "QLinearMatMul",
-)
-
-_ONNX_SPATIAL_POOL_OP_NAMES: tuple[str, ...] = (
-    "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool",
-    "QLinearAveragePool", "QLinearGlobalAveragePool",
-)
-
-_ONNX_TRANSFORMER_OP_NAMES: tuple[str, ...] = (
-    "LayerNormalization", "SimplifiedLayerNormalization", "RMSNormalization", "Softmax", "Transpose",
-)
-
-_ONNX_POINTWISE_OP_NAMES: tuple[str, ...] = (
-    "Mul", "Sub", "Div", "QLinearAdd", "QLinearMul", "QLinearSigmoid", "QLinearLeakyRelu",
-    "Concat", "QLinearConcat", "Slice", "Pad", "Resize", "Upsample", "Gather",
-    *_ONNX_NONLINEAR_OPS,
-)
-
-_ONNX_CPU_FALLBACK_OP_NAMES: tuple[str, ...] = (
-    "ConvTranspose", "QLinearConvTranspose", "GroupNormalization", "InstanceNormalization",
-    "ReduceMean", "ReduceMax", "ReduceMin", "ReduceSum", "Pow", "Where", "PRelu",
-    "DepthToSpace", "SpaceToDepth", "Split", "Expand", "Tile",
-)
-
-
-_ONNX_OP_CAPABILITY_LIST: tuple[OnnxOpCapability, ...] = (
-    *[
-        _onnx_cap(
-            op, OnnxOpKind.BOUNDARY, None, hw_capable=False, boundary_passthrough=True,
-            layout="passthrough", notes="Zero-cost layout/quant boundary op (metadata/alias).",
-        )
-        for op in _ONNX_BOUNDARY_OP_NAMES
-    ],
-    *[
-        _onnx_cap(
-            op, OnnxOpKind.LINEAR, HWFeature.CORE_BASE, layout="NHWC_canonical",
-            shape_constraint="2d_or_4d_conv_gemm",
-            notes="Base CORE_BASE GEMM/Conv2D; UINT8/W4 modifiers require POINTWISE/LOWBIT.",
-        )
-        for op in _ONNX_LINEAR_OP_NAMES
-    ],
-    _onnx_cap(
-        "MatMulNBits", OnnxOpKind.LOWBIT_LINEAR, HWFeature.LOWBIT, layout="NHWC_canonical",
-        shape_constraint="ops_params_group_quant", notes="W4A8 MatMulNBits requires LOWBIT.",
-    ),
-    *[
-        _onnx_cap(
-            op, OnnxOpKind.SPATIAL, HWFeature.SPATIAL2D, layout="NHWC_canonical",
-            shape_constraint="ceil_mode_0;avg_dilations_1",
-            notes="Spatial2D pooling requires SPATIAL2D (ceil_mode=0; AveragePool dilations=1).",
-        )
-        for op in _ONNX_SPATIAL_POOL_OP_NAMES
-    ],
-    *[
-        _onnx_cap(
-            op, OnnxOpKind.TRANSFORMER, HWFeature.TRANSFORMER,
-            layout="row_major_2d_or_batched",
-            axis_constraint="last_axis" if op != "Transpose" else "",
-            shape_constraint="last_axis" if op in (
-                "LayerNormalization", "SimplifiedLayerNormalization", "RMSNormalization", "Softmax"
-            ) else "2d_or_4d_swap",
-            notes="Transformer/NormReduce/Transpose HW path requires TRANSFORMER.",
-        )
-        for op in _ONNX_TRANSFORMER_OP_NAMES
-    ],
-    *[
-        _onnx_cap(
-            op, OnnxOpKind.POINTWISE, HWFeature.POINTWISE, layout="NHWC_canonical",
-            shape_constraint=(
-                "integer_scale_1_15" if op in ("Resize", "Upsample") else
-                ("constant_no_channel_pad" if op == "Pad" else
-                 ("nhwc_axis" if op in ("Concat", "Slice", "Gather") else ""))
-            ),
-            axis_constraint="nhwc_axis" if op == "Concat" else "",
-            allowed_modes=("nearest", "linear", "bilinear") if op in ("Resize", "Upsample") else (
-                ("constant", "edge", "reflect") if op == "Pad" else ()
-            ),
-            hw_modes=("nearest",) if op in ("Resize", "Upsample") else (
-                ("constant",) if op == "Pad" else ()
-            ),
-            notes="Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
-        )
-        for op in _ONNX_POINTWISE_OP_NAMES
-    ],
-    _onnx_cap(
-        "Relu", OnnxOpKind.FUSABLE_ACTIVATION, HWFeature.POINTWISE, core_base_fusable=True,
-        shape_constraint="epilogue_activation", notes=(
-            "Fuses into preceding Conv/Gemm/MatMul/MatMulNBits epilogue on CORE_BASE; "
-            "standalone lowers to LUT_ACT and requires POINTWISE."
-        ),
-    ),
-    _onnx_cap(
-        "Clip", OnnxOpKind.FUSABLE_ACTIVATION, HWFeature.POINTWISE, core_base_fusable=True,
-        shape_constraint="epilogue_activation", notes=(
-            "Fuses into preceding Conv/Gemm/MatMul/MatMulNBits epilogue on CORE_BASE; "
-            "standalone lowers to LUT_ACT and requires POINTWISE."
-        ),
-    ),
-    _onnx_cap(
-        "Add", OnnxOpKind.FUSABLE_BIAS_ADD, HWFeature.POINTWISE, core_base_fusable=True,
-        shape_constraint="elementwise_or_matmul_channel_bias", notes=(
-            "Constant channel-affine bias Add after MatMul/MatMulNBits fuses into GEMM on "
-            "CORE_BASE; standalone lowers to ELEMWISE_ADD/LUT_ACT and requires POINTWISE."
-        ),
-    ),
-    _onnx_cap(
-        "BatchNormalization", OnnxOpKind.BATCHNORM, HWFeature.POINTWISE,
-        shape_constraint="scalar_or_per_channel_affine", notes=(
-            "Folds into per-channel ELEMWISE_MUL+ADD or LUT_ACT; requires POINTWISE."
-        ),
-    ),
-    _onnx_cap(
-        "ArgMax", OnnxOpKind.CPU_FALLBACK, None, hw_capable=False, layout="NHWC_canonical",
-        axis_constraint="channel_axis",
-        notes="Compiler CPU-fallback layer; only channel axis (NCHW axis=1, else last) is supported.",
-    ),
-    *[
-        _onnx_cap(
-            op, OnnxOpKind.CPU_FALLBACK, None, hw_capable=False, layout="NHWC_canonical",
-            notes="Compiler CPU-fallback layer (no direct HW descriptor path).",
-        )
-        for op in _ONNX_CPU_FALLBACK_OP_NAMES
-    ],
+_ONNX_OP_CAPABILITY_LIST: tuple[OnnxOpCapability, ...] = tuple(
+    _onnx_capability_from_metadata(op_name) for op_name in operators.onnx_op_names()
 )
 
 ONNX_OP_CAPABILITIES = MappingProxyType({
@@ -1144,12 +929,7 @@ ONNX_POINTWISE_DMA_OPS = frozenset(
         OnnxOpKind.POINTWISE, OnnxOpKind.FUSABLE_ACTIVATION, OnnxOpKind.FUSABLE_BIAS_ADD,
     )
 )
-BOUNDARY_PASS_LAYER_OPS = frozenset({
-    int(OpType.NOP),
-    int(OpType.FLATTEN_RESHAPE),
-    int(OpType.QUANTIZE_INPUT),
-    int(OpType.DEQUANTIZE_OUTPUT),
-})
+BOUNDARY_PASS_LAYER_OPS = frozenset(operators.ops_with_boundary_passthrough())
 
 _W4_DTYPE_CAPABLE_ONNX_OPS = frozenset({"Conv", "Gemm", "MatMul", "MatMulNBits"})
 _CORE_BASE_EPILOGUE_PRODUCERS = frozenset({"Conv", "Gemm", "MatMul", "MatMulNBits", "Add"})

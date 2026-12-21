@@ -8,7 +8,8 @@
 
 Covers:
   * strict C99 build (`-std=c99 -Wall -Wextra -Werror`) of
-    `litenpu_plan_loader.c`, `litenpu_plan_validator.c`, and
+    `litenpu_plan_loader.c`, the five `litenpu_plan_validator*.c` owner modules
+    (via `test.harness.validator_sources._validator_sources()`), and
     `test/c_fixtures/v6_loader_probe.c` into `build/refactor/P4/SCHEMA/`;
   * positive R1 v6 package load/views/counts/diagnostics/admission and
     address-independent width32 relocation patching;
@@ -50,12 +51,12 @@ from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.layout_normalize import BUFFER_SPACE_IDS
+from test.harness.validator_sources import _validator_sources
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUILD_DIR = get_build_dir("refactor", "P4", "SCHEMA")
 _PROBE_SRC = _REPO_ROOT / "test" / "c_fixtures" / "v6_loader_probe.c"
 _LOADER_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"
-_VALIDATOR_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
 _INCLUDE_DIR = _REPO_ROOT / "driver" / "include" / "internal"
 
 def _build_qdq_gemm_onnx() -> onnx.ModelProto:
@@ -135,14 +136,14 @@ def _compile_probe() -> Path:
     cc = _find_cc()
     _BUILD_DIR.mkdir(parents=True, exist_ok=True)
     loader_obj = _BUILD_DIR / "litenpu_plan_loader.o"
-    validator_obj = _BUILD_DIR / "litenpu_plan_validator.o"
+    validator_sources = _validator_sources()
     binding_obj = _BUILD_DIR / "litenpu_reloc_binding.o"
     probe_obj = _BUILD_DIR / "v6_loader_probe.o"
     probe_bin = _BUILD_DIR / "v6_loader_probe"
     cflags = ["-std=c99", "-Wall", "-Wextra", "-Werror", "-I", str(_INCLUDE_DIR)]
     compile_steps = (
         (loader_obj, _LOADER_SRC),
-        (validator_obj, _VALIDATOR_SRC),
+        *((_BUILD_DIR / f"{src.stem}.o", src) for src in validator_sources),
         (binding_obj, _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
         (probe_obj, _PROBE_SRC),
     )
@@ -154,7 +155,8 @@ def _compile_probe() -> Path:
                 f"strict C99 compile failed for {src.name}:\n{proc.stdout}{proc.stderr}"
             )
     link = [*cc, str(probe_obj), str(loader_obj),
-            str(validator_obj), str(binding_obj), "-o", str(probe_bin)]
+            *[str(_BUILD_DIR / f"{src.stem}.o") for src in validator_sources],
+            str(binding_obj), "-o", str(probe_bin)]
     proc = subprocess.run(link, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise AssertionError(f"probe link failed:\n{proc.stdout}{proc.stderr}")

@@ -54,9 +54,20 @@ handle cache state/lifecycle; no duplicate cache/commit/invalidate ownership;
 `backend_npu_dev.c`/`linux_file_io.c` include-direction residual edges removed).
 P7.S3/P7 and P8.S1-P8.S3 keep the 9-key P6 active set plus these 3 P7 keys (12
 active metrics for P7.S3/P7/P8.S1-S3); P7.S1/P7.S2 keep the 9-key set/thresholds
-with the P7 keys computed informationally (never `null`). P8.S4/P8/P10 add their
-validator/operator/mirror keys when implemented and remain fail closed until
-their scanners land.
+with the P7 keys computed informationally (never `null`). P8.S4 activates
+`validator_submodule_violations=0` from the shared `check_layers.py`
+`validator_submodule_ownership` scanner (13-key active set for P8.S4-S6).
+P8.S7 activates `operator_registry_parity_failures=0` from the shared
+`check_layers.collect_operator_registry_parity_findings()` evaluator (14-key
+active set for P8.S7; real static parity across spec/generated/consumers/frozen/
+dispatch/liveness/diagnostics/test-matrix surfaces, never a fake zero).
+P8.S8 activates `operator_metadata_manual_mirror_findings=0` from the shared
+`check_layers.collect_operator_metadata_manual_mirror_findings()` zero-baseline
+mirror guard (15-key active set for P8.S8/P8.S9/P8/P10/P10.S1/P10.S2; the guard
+is accepted by check_layers with the exact seven hand policy/fusion/lowering
+exemptions and the descriptor-opcode alias exception). Before their activation
+stages the validator, operator-parity, and manual-mirror metrics stay `null`
+(not yet active).
 
 Stage activation follows plan section 1.5.3. Metrics that are not active for a
 stage are computed only for information where available or reported as `null`
@@ -181,11 +192,9 @@ STAGE_THRESHOLDS: dict[str, dict[str, int]] = {
 }
 
 # Metrics whose scanners are not implemented yet; active threshold checks fail closed.
-_UNIMPLEMENTED_METRICS = frozenset({
-    "validator_submodule_violations",
-    "operator_registry_parity_failures",
-    "operator_metadata_manual_mirror_findings",
-})
+# All P5-P8/P10 metrics are implemented as of P8.S8 (the manual-mirror guard is
+# active via `check_layers.collect_operator_metadata_manual_mirror_findings()`).
+_UNIMPLEMENTED_METRICS: frozenset[str] = frozenset()
 
 
 def _git_head(repo_root: Path) -> str:
@@ -322,6 +331,21 @@ def build_metrics_payload(
     graph_handle_findings = cl.collect_graph_handle_owner_violations(
         root, manifest=manifest
     )
+    validator_findings = cl.scan_validator_submodule_ownership(
+        root, manifest=manifest, stage="P8.S4"
+    )
+    operator_parity_active = cl.ownership_stage_active(stage, "P8.S7")
+    operator_parity_findings: list[cl.Violation] = (
+        cl.collect_operator_registry_parity_findings(root)
+        if operator_parity_active else []
+    )
+    manual_mirror_active = cl.ownership_stage_active(
+        stage, cl.OPERATOR_METADATA_MANUAL_MIRROR_ACTIVATION
+    )
+    manual_mirror_findings: list[cl.Violation] = (
+        cl.collect_operator_metadata_manual_mirror_findings(root)
+        if manual_mirror_active else []
+    )
 
     violations: list[dict[str, Any]] = []
     for access in active_field:
@@ -398,6 +422,40 @@ def build_metrics_payload(
                 "rule": violation.rule,
                 "owner_group": owner_group,
             })
+    # P8.S4 validator submodule ownership findings are active from P8.S4 onward
+    # (real shared scanner count; no null/fake zero).
+    if cl.ownership_stage_active(stage, "P8.S4"):
+        for violation in validator_findings:
+            owner_group = cl.ownership_owner_group(violation.path) or "validator_main"
+            violations.append({
+                "path": violation.path,
+                "line": int(violation.line),
+                "symbol": violation.symbol,
+                "rule": violation.rule,
+                "owner_group": owner_group,
+            })
+    # P8.S7 operator-registry parity findings are active from P8.S7 onward and are
+    # produced by the shared check_layers parity evaluator (real static checks).
+    if operator_parity_active:
+        for violation in operator_parity_findings:
+            violations.append({
+                "path": violation.path,
+                "line": int(violation.line),
+                "symbol": violation.symbol,
+                "rule": violation.rule,
+                "owner_group": cl.OPERATOR_REGISTRY_PARITY_OWNER_GROUP,
+            })
+    # P8.S8 operator-metadata manual-mirror findings are active from P8.S8 onward
+    # via the shared check_layers zero-baseline scanner (never a fake zero).
+    if manual_mirror_active:
+        for violation in manual_mirror_findings:
+            violations.append({
+                "path": violation.path,
+                "line": int(violation.line),
+                "symbol": violation.symbol,
+                "rule": violation.rule,
+                "owner_group": cl.OPERATOR_METADATA_MANUAL_MIRROR_OWNER_GROUP,
+            })
     violations.sort(key=lambda v: (
         str(v["path"]), int(v["line"]), str(v["rule"]),
         str(v["symbol"]), str(v["owner_group"]),
@@ -429,9 +487,21 @@ def build_metrics_payload(
         "representative_call_chains_incomplete": len(incomplete_chains),
         "runtime_caller_allocated_contract_failures": len(runtime_contract_failures),
         "runtime_probe_direct_field_accesses": len(runtime_probe_accesses),
-        "validator_submodule_violations": _METRIC_UNIMPLEMENTED,
-        "operator_registry_parity_failures": _METRIC_UNIMPLEMENTED,
-        "operator_metadata_manual_mirror_findings": _METRIC_UNIMPLEMENTED,
+        "validator_submodule_violations": (
+            len(validator_findings)
+            if cl.ownership_stage_active(stage, "P8.S4")
+            else _METRIC_UNIMPLEMENTED
+        ),
+        "operator_registry_parity_failures": (
+            len(operator_parity_findings)
+            if operator_parity_active
+            else _METRIC_UNIMPLEMENTED
+        ),
+        "operator_metadata_manual_mirror_findings": (
+            len(manual_mirror_findings)
+            if manual_mirror_active
+            else _METRIC_UNIMPLEMENTED
+        ),
         "prepared_graph_cross_layer_ptrs": len(prepared_graph_findings),
         "session_executor_direct_kops": len(kops_findings),
         "graph_handle_owner_violations": len(graph_handle_findings),

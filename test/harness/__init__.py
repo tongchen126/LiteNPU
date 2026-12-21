@@ -68,6 +68,7 @@ from test.harness.pipeline import (
     VerificationReport,
     assert_0ulp_byte_exact,
 )
+from test.harness.validator_sources import _validator_sources
 from test.harness.mock_plan_runtime import (
     MockPlanResult,
     MockPlanRuntime,

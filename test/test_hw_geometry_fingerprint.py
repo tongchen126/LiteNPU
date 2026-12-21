@@ -34,11 +34,11 @@ from litenpu.common import HWFeature, HardwareConfig, get_build_dir
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_schema as ps
 from test.harness.models import build_parametric_gemm_onnx
+from test.harness.validator_sources import _validator_sources
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUILD_DIR = get_build_dir("refactor", "P3A", "contract_tests_1")
 _PROBE_SRC = _REPO_ROOT / "test" / "c_fixtures" / "plan_contract_probe.c"
-_VALIDATOR_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
 
 _FIELD_ORDER: tuple[str, ...] = (
     "tile_m",
@@ -86,7 +86,7 @@ def _compile_probe(binary_name: str) -> Path | None:
         "-Werror",
         f"-I{_REPO_ROOT / 'driver' / 'include' / 'internal'}",
         str(_PROBE_SRC),
-        str(_VALIDATOR_SRC),
+        *[str(src) for src in _validator_sources()],
         str(_REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
         "-o",
         str(out),

@@ -761,6 +761,12 @@ class TestArchitectureBoundaries(unittest.TestCase):
                     )
                     + "\n"
                 ),
+                "driver/common/litenpu_plan_validator.c": (
+                    "int probe(void) { return compute_stride(2, 4); }\n"
+                ),
+                "compiler/capabilities.py": (
+                    '_MIRROR_OP_NAMES = frozenset({"Conv"})\n'
+                ),
             }
             for rel, text in files.items():
                 path = root / rel
@@ -790,6 +796,8 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 cl.RULE_SESSION_SHELL_OWNERSHIP,
                 cl.RULE_SINGLE_ERROR_DIAG_OWNER,
                 cl.RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS,
+                cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR,
             }
             self.assertTrue(
                 expected.issubset(rules),
@@ -920,8 +928,14 @@ class TestArchitectureBoundaries(unittest.TestCase):
             cl.RULE_PREPARED_GRAPH_CROSS_LAYER_PTR,
             cl.RULE_SESSION_EXECUTOR_DIRECT_KOPS,
             cl.RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+            cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+            cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR,
         }
         self.assertEqual(set(cl.RULE_NAMES), expected_rules)
+        self.assertEqual(
+            cl.OPERATOR_METADATA_RULES,
+            (cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR,),
+        )
         for rules in (
             cl.PHASE3A_RULES,
             cl.PHASE3B_RULES,
@@ -929,6 +943,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             cl.PHASE6_RULES,
             cl.CPU_FALLBACK_FREEZE_RULES,
             cl.OWNERSHIP_RULES,
+            cl.OPERATOR_METADATA_RULES,
             cl.LEGACY_BAN_RULES,
         ):
             self.assertTrue(set(rules).issubset(cl.RULE_NAMES), rules)

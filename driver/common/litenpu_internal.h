@@ -33,11 +33,11 @@ static inline void litenpu_drv_memzero(void *dst, size_t n);
 static inline void litenpu_drv_memset(void *dst, uint8_t value, size_t n);
 static inline void litenpu_drv_memcpy(void *dst, const void *src, size_t n);
 
-#define LITENPU_V6_LCP2_MAGIC             0x3250434Cu /* "LCP2" */
-#define LITENPU_V6_LCP2_VERSION           2u
-#define LITENPU_V6_LCP2_HEADER_BYTES      64u
-#define LITENPU_V6_OP_RECORD_BYTES        128u
-#define LITENPU_V6_IO_RECORD_BYTES        64u
+#define LITENPU_V6_LCP2_MAGIC             LP_CONSTANTS_MAGIC
+#define LITENPU_V6_LCP2_VERSION           LP_CONSTANTS_VERSION
+#define LITENPU_V6_LCP2_HEADER_BYTES      LP_CONSTANTS_HEADER_BYTES
+#define LITENPU_V6_OP_RECORD_BYTES        LP_OP_RECORD_BYTES
+#define LITENPU_V6_IO_RECORD_BYTES        LP_V6_IO_RECORD_BYTES
 
 typedef struct {
     uint32_t magic;
@@ -68,7 +68,7 @@ typedef struct {
     uint32_t row_stride_bytes;
     float    scale;
     uint32_t shape[4];
-    char     name[24];
+    char     name[LP_V6_IO_RECORD_NAME_BYTES];
     uint8_t  layout;
     uint8_t  prepack_kind;
     uint8_t  prepack_pad_value;
@@ -171,7 +171,8 @@ static inline void litenpu_v6_rebase_views(
 /*
  * Decode the v6 LCP2 CONSTANTS directory (contract schema v2) and expose the
  * V6IoRecord array location. Pure unpack/defensive reader: full LCP2 header
- * validation happens once at load time in `litenpu_plan_validator.c`.
+ * validation happens once at load time in the five `litenpu_plan_validator*.c`
+ * owner modules.
  */
 static inline int litenpu_v6_parse_constants_header(
     const lp_loaded_package_t      *pkg,
@@ -187,25 +188,25 @@ static inline int litenpu_v6_parse_constants_header(
         return LITENPU_OK;
     }
     raw = pkg->constants_raw;
-    if (raw == NULL || pkg->constants_bytes < LITENPU_V6_LCP2_HEADER_BYTES) {
+    if (raw == NULL || pkg->constants_bytes < LP_CONSTANTS_HEADER_BYTES) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
-    out->magic            = litenpu_v6_rd32(raw + 0u);
-    out->version          = litenpu_v6_rd32(raw + 4u);
-    out->record_count     = litenpu_v6_rd32(raw + 8u);
-    out->weights_offset   = litenpu_v6_rd32(raw + 12u);
-    out->weights_size     = litenpu_v6_rd32(raw + 16u);
-    out->epilogue_offset  = litenpu_v6_rd32(raw + 20u);
-    out->epilogue_size    = litenpu_v6_rd32(raw + 24u);
-    out->params_offset    = litenpu_v6_rd32(raw + 28u);
-    out->params_size      = litenpu_v6_rd32(raw + 32u);
-    out->aux_offset       = litenpu_v6_rd32(raw + 36u);
-    out->aux_size         = litenpu_v6_rd32(raw + 40u);
-    out->op_records_offset = litenpu_v6_rd32(raw + 44u);
-    out->op_records_size  = litenpu_v6_rd32(raw + 48u);
-    out->io_records_offset = litenpu_v6_rd32(raw + 52u);
-    out->io_records_size  = litenpu_v6_rd32(raw + 56u);
-    out->total_size       = litenpu_v6_rd32(raw + 60u);
+    out->magic            = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_MAGIC);
+    out->version          = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_VERSION);
+    out->record_count     = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_RECORD_COUNT);
+    out->weights_offset   = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_WEIGHTS_OFFSET);
+    out->weights_size     = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_WEIGHTS_SIZE);
+    out->epilogue_offset  = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_EPILOGUE_OFFSET);
+    out->epilogue_size    = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_EPILOGUE_SIZE);
+    out->params_offset    = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_PARAMS_OFFSET);
+    out->params_size      = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_PARAMS_SIZE);
+    out->aux_offset       = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_AUX_OFFSET);
+    out->aux_size         = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_AUX_SIZE);
+    out->op_records_offset = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_OP_RECORDS_OFFSET);
+    out->op_records_size  = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_OP_RECORDS_SIZE);
+    out->io_records_offset = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_IO_RECORDS_OFFSET);
+    out->io_records_size  = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_IO_RECORDS_SIZE);
+    out->total_size       = litenpu_v6_rd32(raw + LP_CONSTANTS_HEADER_OFFSET_TOTAL_SIZE);
     return LITENPU_OK;
 }
 
@@ -228,39 +229,41 @@ static inline int litenpu_v6_read_io_record(
     if (pkg->constants_raw == NULL || ch->io_records_size == 0u) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
-    io_count = ch->io_records_size / LITENPU_V6_IO_RECORD_BYTES;
+    io_count = ch->io_records_size / LP_V6_IO_RECORD_BYTES;
     if (index >= io_count) {
         return LITENPU_ERR_BOUNDS;
     }
     off = (uint64_t)ch->io_records_offset +
-          (uint64_t)index * (uint64_t)LITENPU_V6_IO_RECORD_BYTES;
-    if (off + (uint64_t)LITENPU_V6_IO_RECORD_BYTES > (uint64_t)pkg->constants_bytes) {
+          (uint64_t)index * (uint64_t)LP_V6_IO_RECORD_BYTES;
+    if (off + (uint64_t)LP_V6_IO_RECORD_BYTES > (uint64_t)pkg->constants_bytes) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
     raw = pkg->constants_raw + (uint32_t)off;
-    out->direction        = raw[0];
-    out->dtype            = raw[1];
-    out->ndim             = raw[3];
-    out->arena_offset     = litenpu_v6_rd32(raw + 4u);
-    out->byte_size        = litenpu_v6_rd32(raw + 8u);
-    out->row_stride_bytes = litenpu_v6_rd32(raw + 12u);
-    litenpu_drv_memcpy(&out->scale, raw + 16u, 4u);
-    out->shape[0]         = litenpu_v6_rd32(raw + 20u);
-    out->shape[1]         = litenpu_v6_rd32(raw + 24u);
-    out->shape[2]         = litenpu_v6_rd32(raw + 28u);
-    out->shape[3]         = litenpu_v6_rd32(raw + 32u);
-    for (i = 0u; i < 24u; ++i) {
-        out->name[i] = (char)raw[36u + i];
+    out->direction        = raw[LP_V6_IO_RECORD_OFFSET_DIRECTION];
+    out->dtype            = raw[LP_V6_IO_RECORD_OFFSET_DTYPE];
+    out->ndim             = raw[LP_V6_IO_RECORD_OFFSET_NDIM];
+    out->arena_offset     = litenpu_v6_rd32(raw + LP_V6_IO_RECORD_OFFSET_ARENA_OFFSET);
+    out->byte_size        = litenpu_v6_rd32(raw + LP_V6_IO_RECORD_OFFSET_BYTE_SIZE);
+    out->row_stride_bytes = litenpu_v6_rd32(raw + LP_V6_IO_RECORD_OFFSET_ROW_STRIDE_BYTES);
+    litenpu_drv_memcpy(&out->scale, raw + LP_V6_IO_RECORD_OFFSET_SCALE, 4u);
+    out->shape[0]         = litenpu_v6_rd32(raw + LP_V6_IO_RECORD_OFFSET_SHAPE0);
+    out->shape[1]         = litenpu_v6_rd32(raw + LP_V6_IO_RECORD_OFFSET_SHAPE1);
+    out->shape[2]         = litenpu_v6_rd32(raw + LP_V6_IO_RECORD_OFFSET_SHAPE2);
+    out->shape[3]         = litenpu_v6_rd32(raw + LP_V6_IO_RECORD_OFFSET_SHAPE3);
+    for (i = 0u; i < (uint32_t)LP_V6_IO_RECORD_NAME_BYTES; ++i) {
+        out->name[i] = (char)raw[LP_V6_IO_RECORD_OFFSET_NAME + i];
     }
-    out->layout            = raw[60];
-    out->prepack_kind      = raw[61];
-    out->prepack_pad_value = raw[62];
-    out->prepack_flags     = raw[63];
+    out->layout            = raw[LP_V6_IO_RECORD_OFFSET_LAYOUT];
+    out->prepack_kind      = raw[LP_V6_IO_RECORD_OFFSET_PREPACK_KIND];
+    out->prepack_pad_value = raw[LP_V6_IO_RECORD_OFFSET_PREPACK_PAD_VALUE];
+    out->prepack_flags     = raw[LP_V6_IO_RECORD_OFFSET_PREPACK_FLAGS];
     if (out->dtype == (uint8_t)LITENPU_DTYPE_UINT8 ||
         out->dtype == (uint8_t)LITENPU_DTYPE_UINT4) {
-        out->zp = (int8_t)(uint8_t)raw[2];
+        out->zp = (int8_t)(uint8_t)raw[LP_V6_IO_RECORD_OFFSET_ZP];
     } else {
-        int z = (raw[2] >= 128u) ? ((int)raw[2] - 256) : (int)raw[2];
+        int z = (raw[LP_V6_IO_RECORD_OFFSET_ZP] >= 128u)
+                    ? ((int)raw[LP_V6_IO_RECORD_OFFSET_ZP] - 256)
+                    : (int)raw[LP_V6_IO_RECORD_OFFSET_ZP];
         out->zp = (int8_t)z;
     }
     return LITENPU_OK;

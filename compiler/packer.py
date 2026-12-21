@@ -1175,9 +1175,7 @@ def _build_metadata_payload(
             "reloc_width_bits": 32,
             "reloc_kind": "BASE_PLUS_OFFSET",
             "reloc_fields": [name for name, _off in pp.TILE_TEMPLATE_RELOC_FIELDS],
-            "reloc32_allowed_fields": [
-                "in_base", "weight_base", "epi_base", "out_base", "in2_base", "in2_stride",
-            ],
+            "reloc32_allowed_fields": [name for name, _off in pp.TILE_TEMPLATE_RELOC32_FIELDS],
             "op_set_base_supported": True,
             "op_set_base_reloc_width_bits": 64,
             "tile_order": "per_op_cmd_builder_deterministic",

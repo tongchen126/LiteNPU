@@ -28,12 +28,7 @@ from litenpu.common import (
     IO_LAYOUT_NCHW,
     IO_LAYOUT_NCL,
     IO_PREPACK_NONE,
-    LITENPU_ALIGN_BYTES,
-    LITENPU_PAD64_CONFLICT_MOD,
-    LITENPU_PAD64_EXTRA_BYTES,
-    LITENPU_PAD64_MIN_STRIDE,
     R0_PAD64_IN2,
-    SOFTMAX_R0_CAUSAL_MASK,
     SUBFLAG_AXIS_H,
     SUBFLAG_AXIS_W,
     SUBFLAG_FLAT_STREAM,
@@ -48,6 +43,7 @@ from litenpu.common import (
     dtype_element_bytes,
     pack_int4_nibbles,
 )
+from litenpu.compiler import desc_layout as dl
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.geometry import geometry_for_hw
@@ -101,10 +97,6 @@ class LayoutNormalizeError(ValueError):
 
 
 # Internal Helpers ---------------------------------------------------------------------------------
-
-def _align(value: int, alignment: int = BUFFER_ALIGNMENT_BYTES) -> int:
-    return align_up(int(value), int(alignment))
-
 
 def _truncate_utf8(name: Any, fallback: str, max_bytes: int = 64) -> str:
     raw_name = "" if name is None else str(name)
@@ -398,148 +390,9 @@ def _where_operand_use(
 
 
 # Hardware Output Physical Layout Helpers ----------------------------------------------------------
-# These helpers mirror the exact traversal/stride formulas of `compiler.plan_emitter` (which in
-# turn mirrors `litenpu_cmd_builder.c` / `mock_tile_exec.c`).  They are used to size canonical
-# activation descriptors/spans/buffers to the physical bytes actually written by hardware
-# descriptors (including padded N rows/tails), while IO records keep their logical sizes.
-
-def _hw_aux_u16(desc: Any) -> int:
-    return (int(desc.reserved3) & 0xFF) | ((int(desc.reserved4) & 0xFF) << 8)
-
-
-def _hw_bmm_dims(desc: Any) -> tuple[int, int]:
-    aux_b = _hw_aux_u16(desc)
-    batch = aux_b if aux_b > 0 else 1
-    if batch > 1 and int(desc.in_h) == batch and int(desc.out_h) == batch:
-        m_per = int(desc.in_w)
-    else:
-        m_per = int(desc.out_h) * int(desc.out_w)
-    return int(batch), int(m_per)
-
-
-def _hw_transpose_dims(desc: Any) -> tuple[int, int, int]:
-    subop = int(desc.reserved0) & 0xFF
-    if subop == int(TRANSPOSE_SUBOP_MAT2D):
-        m_rows = int(desc.out_c)
-        n_cols = int(desc.in_c)
-        aux_b = _hw_aux_u16(desc)
-        in_tot = int(desc.in_h) * int(desc.in_w)
-        out_tot = int(desc.out_h) * int(desc.out_w)
-        batch = 1
-        if m_rows <= 0 or n_cols <= 0:
-            return int(batch), int(m_rows), int(n_cols)
-        if aux_b > 1:
-            batch = aux_b
-        elif (
-            in_tot >= m_rows and out_tot >= n_cols
-            and (in_tot % m_rows) == 0 and (out_tot % n_cols) == 0
-            and (in_tot // m_rows) == (out_tot // n_cols)
-        ):
-            batch = in_tot // m_rows
-        return int(batch), int(m_rows), int(n_cols)
-    if subop == int(TRANSPOSE_SUBOP_SWAP_MID):
-        ch = int(desc.in_c)
-        d1 = int(desc.out_w)
-        d2 = int(desc.in_w)
-        aux_b = _hw_aux_u16(desc)
-        if ch == 0 or ch != int(desc.out_c) or d1 == 0 or d2 == 0:
-            return 1, 1, 1
-        if int(desc.in_h) == d1 and int(desc.out_h) == d2:
-            batch = aux_b if aux_b > 0 else 1
-        elif (
-            (int(desc.in_h) % d1) == 0 and (int(desc.out_h) % d2) == 0
-            and (int(desc.in_h) // d1) == (int(desc.out_h) // d2)
-            and (int(desc.in_h) // d1) > 0
-        ):
-            batch = int(desc.in_h) // d1
-        else:
-            return 1, 1, 1
-        prod = d1 * d2
-        return int(batch), int(prod), int(prod)
-    return 1, 1, 1
-
-
-def _hw_norm_total_rows(desc: Any) -> int:
-    base_m = int(desc.out_h) * int(desc.out_w)
-    is_causal = (
-        int(desc.op_type) == int(OpType.SOFTMAX)
-        and (int(desc.reserved0) & int(SOFTMAX_R0_CAUSAL_MASK)) != 0
-    )
-    aux_b = _hw_aux_u16(desc)
-    batch = aux_b if (not is_causal and aux_b > 1 and int(desc.m_padded) != base_m) else 1
-    return int(base_m * batch)
-
-
-def _hw_total_out_rows(desc: Any) -> int:
-    op = int(desc.op_type)
-    if op == int(OpType.BATCHED_MATMUL):
-        b, m = _hw_bmm_dims(desc)
-        return int(b * m)
-    if op == int(OpType.TRANSPOSE_2D):
-        b, _ir, orows = _hw_transpose_dims(desc)
-        return int(b * orows)
-    if op in (int(OpType.LAYERNORM), int(OpType.RMSNORM), int(OpType.SOFTMAX)):
-        return _hw_norm_total_rows(desc)
-    return int(desc.out_h) * int(desc.out_w)
-
-
-def _hw_anti_conflict_stride(row_bytes: int) -> int:
-    rb = int(row_bytes)
-    if rb >= int(LITENPU_PAD64_MIN_STRIDE) and (rb % int(LITENPU_PAD64_CONFLICT_MOD)) == 0:
-        return align_up(rb, int(LITENPU_ALIGN_BYTES)) + int(LITENPU_PAD64_EXTRA_BYTES)
-    return rb
-
-
-def _hw_dst_stride(desc: Any, hw_config: HardwareConfig) -> int:
-    tn = int(hw_config.tile_n) if int(hw_config.tile_n) > 0 else 16
-    base = align_up(int(desc.out_c), tn) if (int(desc.flags) & int(LayerFlags.STRIDED_OUT)) else int(desc.out_c)
-    if int(desc.flags) & int(LayerFlags.PAD64_OUT):
-        return _hw_anti_conflict_stride(base)
-    return base
-
-
-def _hw_src1_stride(desc: Any, hw_config: HardwareConfig) -> int:
-    tn = int(hw_config.tile_n) if int(hw_config.tile_n) > 0 else 16
-    base = align_up(int(desc.in_c), tn) if (int(desc.flags) & int(LayerFlags.STRIDED_IN)) else int(desc.in_c)
-    if int(desc.flags) & int(LayerFlags.PAD64_IN):
-        return _hw_anti_conflict_stride(base)
-    return base
-
-
-def _hw_out_stride(desc: Any, hw_config: HardwareConfig) -> int:
-    tm = int(hw_config.tile_m) if int(hw_config.tile_m) > 0 else 16
-    dma_bytes = int(hw_config.dma_bus_width) // 8
-    dst_str = _hw_dst_stride(desc, hw_config)
-    out_rows = _hw_total_out_rows(desc)
-    flags = int(desc.flags)
-    str_out = (flags & (
-        int(LayerFlags.STRIDED_OUT) | int(LayerFlags.PAD64_OUT) | int(LayerFlags.TILE_BLOCKED_OUT)
-    )) != 0
-    op = int(desc.op_type)
-    if op in (
-        int(OpType.GEMM), int(OpType.CONV2D), int(OpType.BATCHED_MATMUL),
-        int(OpType.DEPTHWISE_CONV2D), int(OpType.MAXPOOL2D), int(OpType.AVGPOOL2D),
-        int(OpType.GLOBAL_AVGPOOL2D), int(OpType.GLOBAL_MAXPOOL2D),
-    ):
-        return dst_str if (flags & int(LayerFlags.PAD64_OUT)) else int(desc.n_padded)
-    if op == int(OpType.TRANSPOSE_2D):
-        if int(desc.reserved0) == int(TRANSPOSE_SUBOP_MAT2D):
-            min_s = align_up(int(desc.out_c), tm)
-            return dst_str if (str_out and dst_str >= min_s and (dst_str % dma_bytes) == 0) else min_s
-        return dst_str
-    if op in (
-        int(OpType.LAYERNORM), int(OpType.RMSNORM), int(OpType.SOFTMAX), int(OpType.GATHER),
-    ):
-        ch_ref = int(desc.out_c) if op == int(OpType.GATHER) else int(desc.in_c)
-        row_b = align_up(ch_ref, dma_bytes)
-        if (
-            (flags & (int(LayerFlags.STRIDED_OUT) | int(LayerFlags.PAD64_OUT))) == 0
-            and int(desc.n_padded) >= row_b and (int(desc.n_padded) % dma_bytes) == 0
-        ):
-            return int(desc.n_padded)
-        return dst_str if out_rows > 1 else row_b
-    return dst_str
-
+# Shared descriptor dimension/stride/padding formulas live in `compiler.desc_layout` (also
+# consumed by `compiler.plan_emitter`).  The output physical layout traversal below mirrors the
+# emitter descriptor loops using those canonical helpers.
 
 def _hw_output_physical_layout(
     desc: Any,
@@ -571,12 +424,12 @@ def _hw_output_physical_layout(
         return int(m)
 
     if op in (int(OpType.GEMM), int(OpType.CONV2D)):
-        groups = _hw_aux_u16(desc) if (op == int(OpType.CONV2D) and _hw_aux_u16(desc) > 1) else 1
+        groups = dl.aux_u16(desc) if (op == int(OpType.CONV2D) and dl.aux_u16(desc) > 1) else 1
         out_tb = (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
         m_rows = _linear_rows()
         m_tiles = (m_rows + tm - 1) // tm if m_rows > 0 else 0
         if groups == 1 and not out_tb:
-            out_str = _hw_out_stride(desc, hw_config)
+            out_str = dl.out_stride(desc, hw_config)
             span = ((m_rows - 1) * out_str + n_padded) if m_rows > 0 else 0
             return int(out_str), int(span)
         n_pad_g = (n_padded // groups) if groups > 0 else n_padded
@@ -589,7 +442,7 @@ def _hw_output_physical_layout(
                 if end > max_end:
                     max_end = end
             return None, int(max_end)
-        out_str = _hw_out_stride(desc, hw_config)
+        out_str = dl.out_stride(desc, hw_config)
         max_end = 0
         for g in range(groups):
             end = g * n_pad_g
@@ -605,14 +458,14 @@ def _hw_output_physical_layout(
         int(OpType.GLOBAL_AVGPOOL2D), int(OpType.GLOBAL_MAXPOOL2D),
     ):
         m_rows = _linear_rows()
-        out_str = _hw_out_stride(desc, hw_config)
+        out_str = dl.out_stride(desc, hw_config)
         n_pad_hw = align_up(out_c, tn)
         span = ((m_rows - 1) * out_str + n_pad_hw) if m_rows > 0 else 0
         return int(out_str), int(span)
 
     if op == int(OpType.BATCHED_MATMUL):
-        batch, m_per = _hw_bmm_dims(desc)
-        out_str = _hw_out_stride(desc, hw_config)
+        batch, m_per = dl.bmm_dims(desc)
+        out_str = dl.out_stride(desc, hw_config)
         n_pad_hw = align_up(out_c, tn)
         total_rows = batch * m_per
         span = ((total_rows - 1) * out_str + n_pad_hw) if total_rows > 0 else 0
@@ -621,34 +474,32 @@ def _hw_output_physical_layout(
     if op == int(OpType.TRANSPOSE_2D):
         subop = int(desc.reserved0) & 0xFF
         if subop == int(TRANSPOSE_SUBOP_MAT2D):
-            batch, m_rows, n_cols = _hw_transpose_dims(desc)
-            out_str = _hw_out_stride(desc, hw_config)
+            batch, m_rows, n_cols = dl.transpose_dims(desc)
+            out_str = dl.out_stride(desc, hw_config)
             min_s = align_up(int(desc.out_c), tm)
             total_rows = batch * n_cols
             span = ((total_rows - 1) * out_str + min_s) if total_rows > 0 else 0
             return int(out_str), int(span)
-        batch, _in_rows, _out_rows = _hw_transpose_dims(desc)
-        d1 = int(desc.out_w)
-        d2 = int(desc.in_w)
+        batch, _in_rows, out_rows = dl.transpose_dims(desc)
         row_bytes = align_up(in_c, dma_bytes)
-        dst_str = _hw_dst_stride(desc, hw_config)
-        total_rows = batch * d1 * d2
+        dst_str = dl.dst_stride(desc, hw_config)
+        total_rows = batch * out_rows
         span = ((total_rows - 1) * dst_str + row_bytes) if total_rows > 0 else 0
         return int(dst_str), int(span)
 
     if op in (int(OpType.LAYERNORM), int(OpType.RMSNORM), int(OpType.SOFTMAX)):
-        out_rows = _hw_norm_total_rows(desc)
+        out_rows = dl.norm_total_rows(desc)
         norm_row_bytes = align_up(in_c, dma_bytes)
-        dst = _hw_out_stride(desc, hw_config)
+        dst = dl.out_stride(desc, hw_config)
         if out_rows <= 1:
             return int(norm_row_bytes), int(norm_row_bytes)
         span = (out_rows - 1) * dst + norm_row_bytes
         return int(dst), int(span)
 
     if op == int(OpType.GATHER):
-        out_rows = _hw_total_out_rows(desc)
+        out_rows = dl.total_out_rows(desc)
         gather_row_bytes = align_up(out_c, dma_bytes)
-        dst = _hw_out_stride(desc, hw_config)
+        dst = dl.out_stride(desc, hw_config)
         if out_rows <= 1:
             return int(gather_row_bytes), int(gather_row_bytes)
         span = (out_rows - 1) * dst + gather_row_bytes
@@ -670,7 +521,7 @@ def _hw_output_physical_layout(
         if flat:
             tot = align_up(m_rows * out_c, dma_bytes)
             return (int(tot) if m_rows <= 1 else None), int(tot)
-        dst_str = _hw_dst_stride(desc, hw_config)
+        dst_str = dl.dst_stride(desc, hw_config)
         elem_row_bytes = align_up(out_c, dma_bytes)
         d_str = dst_str if dst_str != 0 else elem_row_bytes
         span = ((m_rows - 1) * d_str + elem_row_bytes) if m_rows > 0 else 0
@@ -688,17 +539,17 @@ def _hw_output_physical_layout(
         if flat:
             tot = align_up(m_rows * out_c, dma_bytes)
             return (int(tot) if m_rows <= 1 else None), int(tot)
-        dst_str = _hw_dst_stride(desc, hw_config)
+        dst_str = dl.dst_stride(desc, hw_config)
         lut_row_bytes = align_up(out_c, dma_bytes)
         d_str = dst_str if dst_str != 0 else lut_row_bytes
         span = ((m_rows - 1) * d_str + lut_row_bytes) if m_rows > 0 else 0
         return int(d_str), int(span)
 
     if op == int(OpType.CONCAT):
-        dst_str = _hw_dst_stride(desc, hw_config)
-        s1_str = _hw_src1_stride(desc, hw_config)
+        dst_str = dl.dst_stride(desc, hw_config)
+        s1_str = dl.src1_stride(desc, hw_config)
         m_rows = int(desc.out_h) * int(desc.out_w)
-        offset = _hw_aux_u16(desc)
+        offset = dl.aux_u16(desc)
         r5 = int(desc.reserved5)
         if (r5 & int(SUBFLAG_AXIS_H)) != 0:
             in_rows = int(desc.in_h) * int(desc.in_w)
@@ -724,9 +575,9 @@ def _hw_output_physical_layout(
         return int(dst_str), int(max(0, span))
 
     if op == int(OpType.SLICE):
-        dst_str = _hw_dst_stride(desc, hw_config)
-        s1_str = _hw_src1_stride(desc, hw_config)
-        start_c = _hw_aux_u16(desc)
+        dst_str = dl.dst_stride(desc, hw_config)
+        s1_str = dl.src1_stride(desc, hw_config)
+        start_c = dl.aux_u16(desc)
         m_rows = int(desc.out_h) * int(desc.out_w)
         if start_c == 0 and out_c == in_c and s1_str == dst_str:
             row_b = int(desc.out_w) * dst_str
@@ -737,8 +588,8 @@ def _hw_output_physical_layout(
         return int(dst_str), int(span)
 
     if op == int(OpType.PAD):
-        dst_str = _hw_dst_stride(desc, hw_config)
-        s1_str = _hw_src1_stride(desc, hw_config)
+        dst_str = dl.dst_stride(desc, hw_config)
+        s1_str = dl.src1_stride(desc, hw_config)
         out_row_b = int(desc.out_w) * dst_str
         fill_span = int(desc.out_h) * out_row_b
         pad_t = (int(desc.pads_packed) >> 24) & 0xFF
@@ -750,8 +601,8 @@ def _hw_output_physical_layout(
         return int(dst_str), int(max(fill_span, copy_span))
 
     if op == int(OpType.RESIZE_NEAREST):
-        dst_str = _hw_dst_stride(desc, hw_config)
-        s1_str = _hw_src1_stride(desc, hw_config)
+        dst_str = dl.dst_stride(desc, hw_config)
+        s1_str = dl.src1_stride(desc, hw_config)
         sh = (int(desc.reserved1) >> 4) & 0x0F
         sw = int(desc.reserved1) & 0x0F
         if sh == 0 and int(desc.in_h) > 0:
@@ -1429,7 +1280,7 @@ def layout_normalize_full(
         if hw_phys_stride is not None and not tile_blocked:
             cands.append(int(hw_phys_stride))
         if align_override is not None and not tile_blocked and not is_prepack:
-            cands.append(_align(int(logical_row_bytes), align_override))
+            cands.append(dl.align_up_bytes(int(logical_row_bytes), align_override))
         row_stride_bytes = max(cands)
         if packed4:
             row_stride_bytes = max(row_stride_bytes, int(logical_row_bytes))
@@ -2017,7 +1868,7 @@ def layout_normalize_full(
         nonlocal aux_cursor
         size_i = int(size)
         align_i = max(1, int(alignment))
-        start = _align(aux_cursor, align_i)
+        start = dl.align_up_bytes(aux_cursor, align_i)
         if start > aux_cursor:
             aux.extend(b"\x00" * (start - aux_cursor))
             aux_cursor = start
@@ -2065,7 +1916,7 @@ def layout_normalize_full(
             continue
         rel = _aux_alloc(int(len(info["canon_epi_bytes"])), 64, info["canon_epi_bytes"])
         info["canon_epi_rel"] = int(rel)
-    aux_size = _align(aux_cursor, BUFFER_ALIGNMENT_BYTES)
+    aux_size = dl.align_up_bytes(aux_cursor, BUFFER_ALIGNMENT_BYTES)
     if aux_size > aux_cursor:
         aux.extend(b"\x00" * (aux_size - aux_cursor))
     aux_image = bytes(aux)
@@ -2077,24 +1928,24 @@ def layout_normalize_full(
     for block_idx, info in enumerate(gemm_infos):
         info["block_index"] = int(block_idx)
     params_size = len(gemm_infos) * NORMALIZE_PARAMS_BLOCK_BYTES
-    weights_region_size = _align(len(weights_blob), BUFFER_ALIGNMENT_BYTES)
-    epilogue_region_size = _align(len(epilogue_blob), BUFFER_ALIGNMENT_BYTES)
+    weights_region_size = dl.align_up_bytes(len(weights_blob), BUFFER_ALIGNMENT_BYTES)
+    epilogue_region_size = dl.align_up_bytes(len(epilogue_blob), BUFFER_ALIGNMENT_BYTES)
     op_records_size = n_layers * pp.OP_RECORD_BYTES
     io_records_size = len(io_bindings) * pp.V6_IO_RECORD_BYTES
     cursor = pp.CONSTANTS_HEADER_BYTES
-    weights_offset = _align(cursor, BUFFER_ALIGNMENT_BYTES)
+    weights_offset = dl.align_up_bytes(cursor, BUFFER_ALIGNMENT_BYTES)
     cursor = weights_offset + weights_region_size
-    epilogue_offset = _align(cursor, BUFFER_ALIGNMENT_BYTES)
+    epilogue_offset = dl.align_up_bytes(cursor, BUFFER_ALIGNMENT_BYTES)
     cursor = epilogue_offset + epilogue_region_size
-    params_offset = _align(cursor, BUFFER_ALIGNMENT_BYTES)
+    params_offset = dl.align_up_bytes(cursor, BUFFER_ALIGNMENT_BYTES)
     cursor = params_offset + params_size
-    aux_offset = _align(cursor, BUFFER_ALIGNMENT_BYTES)
+    aux_offset = dl.align_up_bytes(cursor, BUFFER_ALIGNMENT_BYTES)
     cursor = aux_offset + aux_size
-    op_records_offset = _align(cursor, BUFFER_ALIGNMENT_BYTES)
+    op_records_offset = dl.align_up_bytes(cursor, BUFFER_ALIGNMENT_BYTES)
     cursor = op_records_offset + op_records_size
-    io_records_offset = _align(cursor, BUFFER_ALIGNMENT_BYTES)
+    io_records_offset = dl.align_up_bytes(cursor, BUFFER_ALIGNMENT_BYTES)
     cursor = io_records_offset + io_records_size
-    constants_total_size = _align(cursor, BUFFER_ALIGNMENT_BYTES)
+    constants_total_size = dl.align_up_bytes(cursor, BUFFER_ALIGNMENT_BYTES)
     if constants_total_size > int(ps.LP_MAX_CONSTANTS_BYTES):
         raise LayoutNormalizeError(
             f"Normalized CONSTANTS size {constants_total_size} exceeds LP_MAX_CONSTANTS_BYTES."
@@ -2500,10 +2351,7 @@ def layout_normalize_full(
             if op == OpType.GEMM:
                 scratch_groups = 1
             else:
-                scratch_groups = max(
-                    1,
-                    (int(desc.reserved3) & 0xFF) | ((int(desc.reserved4) & 0xFF) << 8),
-                )
+                scratch_groups = max(1, dl.aux_u16(desc))
             scratch_len = (
                 int(scratch_groups) * int(desc.m_padded) * int(desc.k_padded)
             )
@@ -2624,7 +2472,7 @@ def layout_normalize_full(
                 spec_slot == BUFFER_SLOT_ARENA and not spec_is_onchip
             ):
                 intermediate_end = max(intermediate_end, int(spec["offset"]) + int(spec["span_len"]))
-        arena_size = _align(
+        arena_size = dl.align_up_bytes(
             max(int(lowered.arena_bytes), int(intermediate_end)),
             BUFFER_ALIGNMENT_BYTES,
         )
@@ -2645,7 +2493,7 @@ def layout_normalize_full(
             ):
                 onchip_end = max(onchip_end, int(spec["offset"]) + int(spec["span_len"]))
         total_onchip_req = int(getattr(lowered, "onchip_bytes_used", 0) or 0)
-        arena_slot_size = _align(
+        arena_slot_size = dl.align_up_bytes(
             max(int(onchip_end), int(total_onchip_req), BUFFER_ALIGNMENT_BYTES),
             BUFFER_ALIGNMENT_BYTES,
         )
@@ -2657,7 +2505,7 @@ def layout_normalize_full(
         for spec in activation_specs:
             if int(spec["slot"]) == BUFFER_SLOT_ARENA:
                 intermediate_end = max(intermediate_end, int(spec["offset"]) + int(spec["span_len"]))
-        arena_size = _align(
+        arena_size = dl.align_up_bytes(
             max(int(lowered.arena_bytes), int(intermediate_end)),
             BUFFER_ALIGNMENT_BYTES,
         )
@@ -2672,8 +2520,8 @@ def layout_normalize_full(
                 f"to {arena_size} to bound normalized tensor spans."
             )
         arena_slot_size = int(arena_size)
-    input_slot_size = _align(slot_max[BUFFER_SLOT_INPUT], BUFFER_ALIGNMENT_BYTES) if slot_max[BUFFER_SLOT_INPUT] > 0 else 0
-    output_slot_size = _align(slot_max[BUFFER_SLOT_OUTPUT], BUFFER_ALIGNMENT_BYTES) if slot_max[BUFFER_SLOT_OUTPUT] > 0 else 0
+    input_slot_size = dl.align_up_bytes(slot_max[BUFFER_SLOT_INPUT], BUFFER_ALIGNMENT_BYTES) if slot_max[BUFFER_SLOT_INPUT] > 0 else 0
+    output_slot_size = dl.align_up_bytes(slot_max[BUFFER_SLOT_OUTPUT], BUFFER_ALIGNMENT_BYTES) if slot_max[BUFFER_SLOT_OUTPUT] > 0 else 0
     buffer_sizes = [
         int(input_slot_size),
         int(weights_region_size),

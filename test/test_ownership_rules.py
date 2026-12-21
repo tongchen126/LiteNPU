@@ -175,6 +175,14 @@ def _runtime_clean_files(files: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def _operator_parity_clean_files() -> dict[str, str]:
+    """Return the real operator-registry parity surface as a synthetic fixture mapping."""
+    return {
+        rel: (cl.REPO_ROOT / rel).read_text(encoding="utf-8")
+        for rel in cl._OPERATOR_PARITY_REQUIRED_FILES
+    }
+
+
 class TestOwnershipManifestAndFields(unittest.TestCase):
     def test_00_manifest_completeness_and_required_shapes(self):
         failures = cl.ownership_manifest_completeness_failures(cl.REPO_ROOT)
@@ -252,8 +260,20 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
             "litenpu_exec_async_internal.h", "litenpu_exec_error_internal.h",
             "litenpu_model_internal.h",
             "litenpu_runner_internal.h", "litenpu_runner_private.h",
+            "litenpu_plan_validator_internal.h",
         ):
             self.assertIn(header, restricted)
+        self.assertEqual(
+            restricted["litenpu_plan_validator_internal.h"]["allowed"],
+            frozenset(cl.VALIDATOR_OWNER_FILES),
+        )
+        self.assertEqual(
+            restricted["litenpu_plan_validator_internal.h"]["activation"],
+            "P8.S4",
+        )
+        self.assertTrue(
+            restricted["litenpu_plan_validator_internal.h"]["declaration_only"]
+        )
         self.assertEqual(
             restricted["litenpu_exec_core_internal.h"]["allowed"],
             frozenset(cl.CORE_OWNER_FILES),
@@ -1830,6 +1850,16 @@ class TestOwnershipIncludes(unittest.TestCase):
         )
         self.assertTrue(hits)
         self.assertEqual(hits[0].symbol, "litenpu_plan_validator_internal.h")
+        for rel in cl.VALIDATOR_OWNER_FILES:
+            with self.subTest(validator_owner=rel):
+                self.assertEqual(
+                    cl.scan_ownership_include_direction(
+                        rel,
+                        '#include "litenpu_plan_validator_internal.h"\n',
+                        stage="P8.S4",
+                    ),
+                    [],
+                )
 
         # P6.S1 runner split header matrix: all runner modules may include the
         # declaration-only internal/private headers; non-owner callers are rejected.
@@ -3152,14 +3182,23 @@ class TestOwnershipMetricsCLI(unittest.TestCase):
             self.assertNotIn("single_error_diag_owner_failures", payload53["active_metrics"])
             self.assertIsNone(payload53["metrics"]["validator_submodule_violations"])
 
+            # P10.S1 is fully active (no unimplemented metrics); this minimal P5
+            # fixture still fails closed on the real operator-parity surface.
             future = _run_metrics(["--stage", "P10.S1", "--repo-root", str(root)])
             self.assertEqual(future.returncode, 1, future.stderr)
             payload = json.loads(future.stdout)
             self.assertEqual(payload["stage"], "P10.S1")
             self.assertTrue(payload["threshold_failures"])
-            self.assertTrue(any(
+            self.assertFalse(any(
                 f.startswith("metric_not_implemented:") for f in payload["threshold_failures"]
             ))
+            self.assertTrue(any(
+                f.startswith("operator_registry_parity_failures:")
+                for f in payload["threshold_failures"]
+            ))
+            self.assertEqual(
+                payload["metrics"]["operator_metadata_manual_mirror_findings"], 0
+            )
 
     def test_04_p5s3_session_shell_activation_fields_macros_calls_allowlist(self):
         from tools import ownership_metrics as om
@@ -5207,7 +5246,8 @@ class TestOwnershipMetricsP7S2Activation(unittest.TestCase):
             p73 = om.build_metrics_payload("P7.S3", repo_root=root)
             self.assertEqual(p73["threshold_failures"], [])
             self.assertEqual(p73["violations"], [])
-            # P8.S1-S3 retain P5-P7 metrics; P8.S4/P10 remain fail-closed.
+            # P8.S1-S3 retain P5-P7 metrics; P8.S4 activates the validator metric;
+            # P8.S7/S8 and P10 are fully active with real parity/mirror scanners.
             p8s1 = om.build_metrics_payload("P8.S1", repo_root=root)
             self.assertEqual(p8s1["active_metrics"], sorted([
                 *TestOwnershipMetricsP7S1Activation._expected_metrics(),
@@ -5217,10 +5257,15 @@ class TestOwnershipMetricsP7S2Activation(unittest.TestCase):
             ]))
             self.assertEqual(p8s1["threshold_failures"], [])
             p8s4 = om.build_metrics_payload("P8.S4", repo_root=root)
-            self.assertTrue(any(
-                f.startswith("metric_not_implemented:")
-                for f in p8s4["threshold_failures"]
-            ))
+            self.assertEqual(p8s4["active_metrics"], sorted([
+                *TestOwnershipMetricsP7S1Activation._expected_metrics(),
+                "prepared_graph_cross_layer_ptrs",
+                "session_executor_direct_kops",
+                "graph_handle_owner_violations",
+                "validator_submodule_violations",
+            ]))
+            self.assertEqual(p8s4["threshold_failures"], [])
+            self.assertEqual(p8s4["metrics"]["validator_submodule_violations"], 0)
             first = _run_metrics([
                 "--stage", "P7.S2", "--repo-root", str(root),
             ])
@@ -5651,21 +5696,46 @@ class TestOwnershipMetricsP7S3Activation(unittest.TestCase):
                 json.loads(out_path.read_text(encoding="utf-8")), payload
             )
 
-            # P8.S1-S3 retain the P5-P7 active set; P8.S4/P10 remain fail-closed
-            # for their own unimplemented scanners (no fake PASS).
+            # P8.S1-S3 retain the P5-P7 active set; P8.S4 activates the validator
+            # metric (13-key set); P8/P10 are fully active (15-key set) and this
+            # non-operator fixture fails closed on the real parity surface only.
             p8s1 = om.build_metrics_payload("P8.S1", repo_root=root)
             self.assertEqual(p8s1["active_metrics"], self._expected_metrics())
             self.assertEqual(p8s1["threshold_failures"], [])
             p8s4 = om.build_metrics_payload("P8.S4", repo_root=root)
+            self.assertEqual(
+                p8s4["active_metrics"],
+                sorted([*self._expected_metrics(), "validator_submodule_violations"]),
+            )
+            self.assertEqual(p8s4["threshold_failures"], [])
+            self.assertEqual(p8s4["metrics"]["validator_submodule_violations"], 0)
+            p8 = om.build_metrics_payload("P8", repo_root=root)
             self.assertTrue(any(
-                f.startswith("metric_not_implemented:")
-                for f in p8s4["threshold_failures"]
+                f.startswith("operator_registry_parity_failures:")
+                for f in p8["threshold_failures"]
             ))
+            self.assertFalse(any(
+                f.startswith("metric_not_implemented:")
+                for f in p8["threshold_failures"]
+            ))
+            self.assertEqual(
+                p8["metrics"]["validator_submodule_violations"], 0
+            )
+            self.assertEqual(
+                p8["metrics"]["operator_metadata_manual_mirror_findings"], 0
+            )
             p10 = om.build_metrics_payload("P10.S1", repo_root=root)
             self.assertTrue(any(
+                f.startswith("operator_registry_parity_failures:")
+                for f in p10["threshold_failures"]
+            ))
+            self.assertFalse(any(
                 f.startswith("metric_not_implemented:")
                 for f in p10["threshold_failures"]
             ))
+            self.assertEqual(
+                p10["metrics"]["operator_metadata_manual_mirror_findings"], 0
+            )
 
     def test_01_p7s3_prepared_graph_ptr_scanner_positives_negatives(self):
         from tools import ownership_metrics as om
@@ -6006,8 +6076,1088 @@ class TestOwnershipMetricsP7S3Activation(unittest.TestCase):
                     self.assertEqual(stage_payload["metrics"][key], 0, key)
 
 
+class TestOwnershipValidatorSubmoduleP8S4(unittest.TestCase):
+    @staticmethod
+    def _validator_files() -> dict[str, str]:
+        header = (
+            '#include "litenpu_types.h"\n'
+            + "".join(
+                f"int {api}(int x);\n"
+                for api in cl.VALIDATOR_NARROW_APIS
+            )
+        )
+        return {
+            cl.VALIDATOR_PRIVATE_HEADER: header,
+            "driver/common/litenpu_plan_validator.c": (
+                '#include "litenpu_plan_validator_internal.h"\n'
+                "int lp_pv_entry_probe(void) "
+                "{ return lp_pv_validate_source_op(1); }\n"
+            ),
+            "driver/common/litenpu_plan_validator_plan.c": (
+                '#include "litenpu_plan_validator_internal.h"\n'
+                "int lp_pv_validate_source_op(int x) { return x; }\n"
+                "static int lp_pv_plan_secret(int x) { return x + 1; }\n"
+            ),
+            "driver/common/litenpu_plan_validator_reloc.c": (
+                "int lp_pv_reloc_probe(void) { return 0; }\n"
+            ),
+            "driver/common/litenpu_plan_validator_payload.c": (
+                "int lp_pv_payload_probe(void) { return 0; }\n"
+            ),
+            "driver/common/litenpu_plan_validator_hardening.c": (
+                "int lp_pv_hardening_probe(void) { return 0; }\n"
+            ),
+        }
+
+    def _clean_metrics_files(self) -> dict[str, str]:
+        files = TestOwnershipMetricsP7S3Activation()._clean_files()
+        files.update(self._validator_files())
+        return files
+
+    def test_00_p8s4_manifest_rule_and_real_tree_clean(self):
+        from tools import ownership_metrics as om
+
+        self.assertEqual(
+            cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+            "validator_submodule_ownership",
+        )
+        self.assertIn(
+            cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP, cl.OWNERSHIP_RULES
+        )
+        self.assertIn(cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP, cl.RULE_NAMES)
+        self.assertEqual(cl.VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION, "P8.S4")
+        self.assertEqual(cl.CHECK_LAYERS_OWNERSHIP_STAGE, "P8.S8")
+        self.assertEqual(len(cl.VALIDATOR_OWNER_FILES), 5)
+        self.assertEqual(
+            set(cl.VALIDATOR_OWNER_FILES),
+            set(cl.VALIDATOR_OWNER_GROUPS),
+        )
+        self.assertEqual(
+            cl.VALIDATOR_PRIVATE_HEADER,
+            "driver/include/internal/litenpu_plan_validator_internal.h",
+        )
+        self.assertEqual(len(cl.VALIDATOR_NARROW_APIS), 9)
+        manifest = cl.OWNERSHIP_MANIFEST
+        section = manifest["validator_submodule_ownership"]
+        self.assertEqual(section["activation"], "P8.S4")
+        self.assertEqual(
+            section["rule"], cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP
+        )
+        self.assertEqual(
+            tuple(section["owner_groups"]),
+            (
+                "validator_main",
+                "validator_plan",
+                "validator_reloc",
+                "validator_payload",
+                "validator_hardening",
+            ),
+        )
+        self.assertEqual(
+            tuple(section["owner_files"]), tuple(cl.VALIDATOR_OWNER_FILES)
+        )
+        self.assertEqual(
+            dict(section["submodules"]), dict(cl.VALIDATOR_OWNER_GROUPS)
+        )
+        self.assertEqual(
+            section["private_header"], cl.VALIDATOR_PRIVATE_HEADER
+        )
+        self.assertEqual(
+            tuple(section["narrow_api"]), tuple(cl.VALIDATOR_NARROW_APIS)
+        )
+        self.assertEqual(section["prefix"], cl.VALIDATOR_OWNER_PREFIX)
+        restricted = manifest["restricted_private_headers"][
+            "litenpu_plan_validator_internal.h"
+        ]
+        self.assertEqual(
+            restricted["allowed"], frozenset(cl.VALIDATOR_OWNER_FILES)
+        )
+        self.assertEqual(restricted["activation"], "P8.S4")
+        self.assertTrue(restricted["declaration_only"])
+        header_text = (
+            cl.REPO_ROOT / cl.VALIDATOR_PRIVATE_HEADER
+        ).read_text(encoding="utf-8")
+        self.assertEqual(
+            cl._validator_declared_apis_from_text(header_text),
+            set(cl.VALIDATOR_NARROW_APIS),
+        )
+        self.assertEqual(
+            cl.ownership_manifest_consistency_failures(cl.REPO_ROOT), []
+        )
+        self.assertEqual(
+            cl.ownership_manifest_completeness_failures(cl.REPO_ROOT), []
+        )
+        self.assertEqual(
+            cl.collect_validator_submodule_violations(cl.REPO_ROOT), []
+        )
+        self.assertEqual(
+            cl.scan_validator_submodule_ownership(
+                cl.REPO_ROOT, stage="P8.S4"
+            ),
+            [],
+        )
+        self.assertEqual(
+            cl.scan_validator_submodule_ownership(
+                cl.REPO_ROOT, stage="P8.S3"
+            ),
+            [],
+        )
+        # The five validator modules each include the private header exactly once.
+        for rel in cl.VALIDATOR_OWNER_FILES:
+            text = (cl.REPO_ROOT / rel).read_text(encoding="utf-8")
+            includes = [
+                inc for _line, inc in cl._ownership_extract_includes(text)
+                if cl._ownership_header_basename(inc)
+                == "litenpu_plan_validator_internal.h"
+            ]
+            self.assertEqual(includes, ["litenpu_plan_validator_internal.h"], rel)
+        # Metrics thresholds: P8.S4-S6 share the 13-key active set (P7 12 + validator).
+        expected_active = sorted([
+            *TestOwnershipMetricsP7S3Activation._expected_metrics(),
+            "validator_submodule_violations",
+        ])
+        expected_thresholds = {
+            **TestOwnershipMetricsP7S3Activation._expected_thresholds(),
+            "validator_submodule_violations": 0,
+        }
+        for stage in ("P8.S4", "P8.S5", "P8.S6"):
+            self.assertEqual(
+                sorted(om.STAGE_THRESHOLDS[stage]), expected_active, stage
+            )
+            self.assertEqual(
+                om.STAGE_THRESHOLDS[stage], expected_thresholds, stage
+            )
+        self.assertNotIn(
+            "validator_submodule_violations", om._UNIMPLEMENTED_METRICS
+        )
+        # Parity is implemented/activated at P8.S7; extra tests added by the P8.S8
+        # manual-mirror guard are covered in the dedicated P8.S8 test class below.
+        for key in (
+            "validator_submodule_violations",
+            "operator_registry_parity_failures",
+            "operator_metadata_manual_mirror_findings",
+        ):
+            self.assertNotIn(key, om._UNIMPLEMENTED_METRICS)
+        self.assertEqual(om._UNIMPLEMENTED_METRICS, frozenset())
+        first = _run_metrics(["--stage", "P8.S4", "--repo-root", str(cl.REPO_ROOT)])
+        second = _run_metrics(["--stage", "P8.S4", "--repo-root", str(cl.REPO_ROOT)])
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stdout, second.stdout)
+        payload = json.loads(first.stdout)
+        self.assertEqual(payload["stage"], "P8.S4")
+        self.assertEqual(payload["active_metrics"], expected_active)
+        self.assertEqual(payload["threshold_failures"], [])
+        self.assertEqual(payload["violations"], [])
+        self.assertEqual(payload["pending_legacy"], [])
+        self.assertEqual(
+            payload["metrics"]["validator_submodule_violations"], 0
+        )
+        self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+
+    def test_01_validator_scanner_positives_and_negatives(self):
+        base = self._validator_files()
+        with _synthetic_tree(base) as root:
+            self.assertEqual(
+                cl.collect_validator_submodule_violations(root), []
+            )
+        # Stage gating: before P8.S4 the new rule does not run.
+        bad = dict(base)
+        bad["test/test_probe.c"] = (
+            '#include "litenpu_plan_validator_internal.h"\n'
+        )
+        with _synthetic_tree(bad) as root:
+            self.assertEqual(
+                cl.scan_validator_submodule_ownership(root, stage="P8.S3"),
+                [],
+            )
+            hits = cl.scan_validator_submodule_ownership(root, stage="P8.S4")
+            self.assertTrue(hits)
+
+        # Non-validator production/test/kernel includes are rejected.
+        for rel in (
+            "driver/common/litenpu_plan_loader.c",
+            "driver/kernel/core/npu_probe.c",
+            "test/test_probe.c",
+            "test/c_fixtures/probe.c",
+        ):
+            with self.subTest(non_owner_include=rel):
+                files = dict(base)
+                files[rel] = (
+                    '#include "litenpu_plan_validator_internal.h"\n'
+                )
+                with _synthetic_tree(files) as root:
+                    hits = cl.collect_validator_submodule_violations(root)
+                    self.assertEqual(
+                        {v.rule for v in hits},
+                        {cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP},
+                    )
+                    self.assertTrue(any(
+                        v.path == rel
+                        and v.symbol == "litenpu_plan_validator_internal.h"
+                        for v in hits
+                    ), hits)
+
+        # Declaration-only private header rejects static inline, bodies, mutable
+        # globals, struct definitions, and function-like macros.
+        header_bad = (
+            base[cl.VALIDATOR_PRIVATE_HEADER]
+            + "static inline int lp_pv_bad_inline(void) { return 1; }\n"
+            + "int lp_pv_bad_body(void) { return 0; }\n"
+            + "static int lp_pv_bad_global = 1;\n"
+            + "struct lp_pv_bad_struct { int x; };\n"
+            + "#define LP_PV_BAD_MACRO(x) ((x) + 1)\n"
+        )
+        with _synthetic_tree({
+            **base, cl.VALIDATOR_PRIVATE_HEADER: header_bad,
+        }) as root:
+            hits = cl.collect_validator_submodule_violations(root)
+            symbols = {v.symbol for v in hits}
+            for expected in (
+                "static inline", "function-body", "global-variable",
+                "struct-definition", "LP_PV_BAD_MACRO",
+            ):
+                self.assertIn(expected, symbols)
+            self.assertTrue(all(
+                v.rule == cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP for v in hits
+            ))
+
+        # Direct reference to another submodule's file-local static helper/state.
+        for label, mutation, rel, expected_symbol in (
+            (
+                "static_helper",
+                (
+                    "driver/common/litenpu_plan_validator.c",
+                    base["driver/common/litenpu_plan_validator.c"]
+                    + "int lp_pv_cross_static_probe(void) "
+                    "{ return lp_pv_plan_secret(2); }\n",
+                ),
+                "driver/common/litenpu_plan_validator.c",
+                "lp_pv_plan_secret",
+            ),
+            (
+                "private_state",
+                (
+                    "driver/common/litenpu_plan_validator_plan.c",
+                    base["driver/common/litenpu_plan_validator_plan.c"]
+                    + "static int lp_pv_plan_private_state = 3;\n",
+                ),
+                "driver/common/litenpu_plan_validator.c",
+                "lp_pv_plan_private_state",
+            ),
+            (
+                "undeclared_cross_call",
+                (
+                    "driver/common/litenpu_plan_validator_plan.c",
+                    base["driver/common/litenpu_plan_validator_plan.c"]
+                    + "int lp_pv_plan_undeclared_api(int x) { return x; }\n",
+                ),
+                "driver/common/litenpu_plan_validator.c",
+                "lp_pv_plan_undeclared_api",
+            ),
+            (
+                "undeclared_ghost_call",
+                (
+                    "driver/common/litenpu_plan_validator.c",
+                    base["driver/common/litenpu_plan_validator.c"]
+                    + "int lp_pv_ghost_probe(void) "
+                    "{ return lp_pv_missing_api(4); }\n",
+                ),
+                "driver/common/litenpu_plan_validator.c",
+                "lp_pv_missing_api",
+            ),
+        ):
+            with self.subTest(case=label):
+                files = dict(base)
+                target_rel, target_text = mutation
+                files[target_rel] = target_text
+                if label == "private_state":
+                    rel = "driver/common/litenpu_plan_validator.c"
+                    files[rel] = (
+                        files[rel]
+                        + "int lp_pv_peek_state(void) "
+                        "{ return lp_pv_plan_private_state; }\n"
+                    )
+                elif label in (
+                    "undeclared_cross_call", "undeclared_ghost_call",
+                ):
+                    files["driver/common/litenpu_plan_validator.c"] = (
+                        files["driver/common/litenpu_plan_validator.c"]
+                        + "int lp_pv_call_missing(void) "
+                        "{ return lp_pv_plan_undeclared_api(1) + "
+                        "lp_pv_missing_api(2); }\n"
+                    )
+                with _synthetic_tree(files) as root:
+                    hits = cl.collect_validator_submodule_violations(root)
+                    self.assertTrue(
+                        any(
+                            v.rule == cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP
+                            and v.path == rel
+                            and v.symbol == expected_symbol
+                            for v in hits
+                        ),
+                        (label, hits),
+                    )
+
+        # Valid declared narrow API call passes; comments/strings never trigger.
+        clean_comment = dict(base)
+        clean_comment["driver/common/litenpu_plan_validator.c"] = (
+            '/* lp_pv_plan_secret(1); compute_stride(1, 2); */\n'
+            '#include "litenpu_plan_validator_internal.h"\n'
+            "int lp_pv_entry_probe(void) "
+            "{ return lp_pv_validate_source_op(1); }\n"
+            'static const char *lp_pv_probe_msg = "lp_pv_plan_secret(2)";\n'
+        )
+        with _synthetic_tree(clean_comment) as root:
+            self.assertEqual(
+                cl.collect_validator_submodule_violations(root), []
+            )
+
+        # Prefix layout-derivation guard applies to every one of the five modules
+        # and is included in the new ownership rule/metric.
+        for rel in cl.VALIDATOR_OWNER_FILES:
+            with self.subTest(layout_derivation=rel):
+                files = dict(base)
+                files[rel] = (
+                    files[rel]
+                    + '#include "compiler/lowering.h"\n'
+                    + "int lp_pv_layout_probe(void) "
+                    + "{ return compute_stride(2, 4) + "
+                    + "lp_layout_copy_strided(0, 0, 0, 0); }\n"
+                )
+                with _synthetic_tree(files) as root:
+                    hits = cl.collect_validator_submodule_violations(root)
+                    layout_hits = [
+                        v for v in hits
+                        if v.rule == cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP
+                        and v.path == rel
+                    ]
+                    symbols = {v.symbol for v in layout_hits}
+                    self.assertTrue(layout_hits, (rel, hits))
+                    self.assertTrue(
+                        {
+                            "compiler/lowering.h", "compute_stride",
+                            "lp_layout_copy_strided",
+                        }.issubset(symbols),
+                        symbols,
+                    )
+                    result = cl.check_repo(
+                        root, baseline={"exceptions": []}, use_git=False
+                    )
+                    self.assertTrue(any(
+                        v.rule == cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP
+                        and v.path == rel
+                        for v in result.non_baselined
+                    ), result.non_baselined)
+
+        # A sixth validator-prefixed module is rejected.
+        files = dict(base)
+        files["driver/common/litenpu_plan_validator_extra.c"] = (
+            "int lp_pv_extra_probe(void) { return 0; }\n"
+        )
+        with _synthetic_tree(files) as root:
+            hits = cl.collect_validator_submodule_violations(root)
+            self.assertTrue(any(
+                v.path == "driver/common/litenpu_plan_validator_extra.c"
+                and "unregistered validator module" in v.message
+                for v in hits
+            ), hits)
+
+        # Manifest tampering fails consistency/scanner closed.
+        bad_manifest = copy.deepcopy(cl.OWNERSHIP_MANIFEST)
+        bad_manifest["validator_submodule_ownership"]["activation"] = "P8.S3"
+        bad_manifest["validator_submodule_ownership"]["narrow_api"] = (
+            cl.VALIDATOR_NARROW_APIS[:-1]
+        )
+        bad_manifest["restricted_private_headers"][
+            "litenpu_plan_validator_internal.h"
+        ]["allowed"] = frozenset({
+            *cl.VALIDATOR_OWNER_FILES[:4],
+            "driver/common/litenpu_plan_loader.c",
+        })
+        failures = cl.ownership_manifest_consistency_failures(
+            cl.REPO_ROOT, manifest=bad_manifest
+        )
+        joined = "\n".join(failures)
+        self.assertIn(
+            "validator_submodule_ownership: activation must be 'P8.S4'", joined
+        )
+        self.assertIn("validator_submodule_ownership: narrow_api must be exactly", joined)
+        self.assertIn(
+            "private header allowed set must be exactly the five validator owner .c files",
+            joined,
+        )
+        with _synthetic_tree(base) as root:
+            hits = cl.collect_validator_submodule_violations(
+                root, manifest=bad_manifest
+            )
+            self.assertTrue(any(
+                v.path == "tools/check_layers.py"
+                and v.rule == cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP
+                for v in hits
+            ), hits)
+
+    def test_03_p8s4_scanner_gap_closure_negatives(self):
+        base = self._validator_files()
+        # 1) Declaration-only private header: all mutable data/object forms fail,
+        # including brace/array/call/function-pointer/multi-line initializers and
+        # enum definitions (comment/regex mismatch closure).
+        bad_globals = (
+            "static int lp_pv_g = {1};\n",
+            "int lp_pv_g = foo();\n",
+            "static int lp_pv_arr[] = {1,2};\n",
+            "static int lp_pv_multi =\n"
+            "    ({ 1, 2 });\n",
+            "static int (*lp_pv_fp)(int) = lp_pv_validate_source_op;\n",
+            "enum lp_pv_bad_enum { LP_PV_A = 1 };\n",
+        )
+        for bad_src in bad_globals:
+            with self.subTest(bad_header_global=bad_src.strip()):
+                files = dict(base)
+                files[cl.VALIDATOR_PRIVATE_HEADER] = (
+                    files[cl.VALIDATOR_PRIVATE_HEADER] + bad_src
+                )
+                with _synthetic_tree(files) as root:
+                    hits = cl.collect_validator_submodule_violations(root)
+                self.assertTrue(hits, bad_src)
+                self.assertTrue(any(
+                    v.rule == cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP
+                    and v.path == cl.VALIDATOR_PRIVATE_HEADER
+                    and v.symbol in ("global-variable", "struct-definition")
+                    for v in hits
+                ), (bad_src, hits))
+
+        # Private header object-like macros and unapproved includes fail closed.
+        files = dict(base)
+        files[cl.VALIDATOR_PRIVATE_HEADER] = (
+            files[cl.VALIDATOR_PRIVATE_HEADER]
+            + '#include "litenpu_internal.h"\n'
+            + "#define LP_PV_OBJECT_MACRO 1\n"
+        )
+        with _synthetic_tree(files) as root:
+            hits = cl.collect_validator_submodule_violations(root)
+            self.assertTrue(any(
+                v.path == cl.VALIDATOR_PRIVATE_HEADER
+                and v.symbol == "litenpu_internal.h"
+                for v in hits
+            ), hits)
+            self.assertTrue(any(
+                v.path == cl.VALIDATOR_PRIVATE_HEADER
+                and v.symbol == "LP_PV_OBJECT_MACRO"
+                for v in hits
+            ), hits)
+
+        # 2) Cross-submodule private state with call/brace/multi-line initializer
+        # is parsed and rejected when referenced from another validator module.
+        for label, declaration, state_name in (
+            (
+                "call_initializer",
+                "int lp_pv_shared_state = compute();\n",
+                "lp_pv_shared_state",
+            ),
+            (
+                "brace_initializer",
+                "static int lp_pv_plan_table[] = {1, 2};\n",
+                "lp_pv_plan_table",
+            ),
+            (
+                "multi_line_call_initializer",
+                "static int lp_pv_plan_state =\n"
+                "    compute_state(1, 2);\n",
+                "lp_pv_plan_state",
+            ),
+            (
+                "function_pointer_state",
+                "static int (*lp_pv_plan_hook)(int) = lp_pv_validate_source_op;\n",
+                "lp_pv_plan_hook",
+            ),
+        ):
+            with self.subTest(case=label):
+                files = dict(base)
+                files["driver/common/litenpu_plan_validator_plan.c"] = (
+                    files["driver/common/litenpu_plan_validator_plan.c"]
+                    + declaration
+                )
+                files["driver/common/litenpu_plan_validator.c"] = (
+                    files["driver/common/litenpu_plan_validator.c"]
+                    + "int lp_pv_peek_private_state(void) "
+                    + f"{{ return {state_name}; }}\n"
+                )
+                with _synthetic_tree(files) as root:
+                    hits = cl.collect_validator_submodule_violations(root)
+                    self.assertTrue(any(
+                        v.path == "driver/common/litenpu_plan_validator.c"
+                        and v.symbol == state_name
+                        and "private validator state" in v.message
+                        for v in hits
+                    ), (label, hits))
+
+        # 3) Manifest narrow_api allowlist is enforced against the actual private
+        # header prototypes: a 10th prototype fails even when declared/defined and
+        # called cross-module; unrelated repo headers never authorize APIs.
+        extra_api = "lp_pv_extra_api"
+        files = dict(base)
+        files[cl.VALIDATOR_PRIVATE_HEADER] = (
+            files[cl.VALIDATOR_PRIVATE_HEADER]
+            + f"int {extra_api}(int x);\n"
+        )
+        files["driver/common/litenpu_plan_validator_plan.c"] = (
+            files["driver/common/litenpu_plan_validator_plan.c"]
+            + f"int {extra_api}(int x) {{ return x; }}\n"
+        )
+        files["driver/common/litenpu_plan_validator.c"] = (
+            files["driver/common/litenpu_plan_validator.c"]
+            + f"int lp_pv_extra_probe(void) {{ return {extra_api}(1); }}\n"
+        )
+        with _synthetic_tree(files) as root:
+            hits = cl.collect_validator_submodule_violations(root)
+            self.assertTrue(any(
+                v.path == cl.VALIDATOR_PRIVATE_HEADER
+                and v.symbol == extra_api
+                and "manifest narrow_api allowlist" in v.message
+                for v in hits
+            ), hits)
+            self.assertTrue(any(
+                v.path == "driver/common/litenpu_plan_validator.c"
+                and v.symbol == extra_api
+                for v in hits
+            ), hits)
+            consistency = cl.ownership_manifest_consistency_failures(root)
+            self.assertTrue(any(
+                "private header prototypes must match manifest narrow_api"
+                in failure
+                for failure in consistency
+            ), consistency)
+        # Extra prototype alone (never called) still fails closed.
+        files = dict(base)
+        files[cl.VALIDATOR_PRIVATE_HEADER] = (
+            files[cl.VALIDATOR_PRIVATE_HEADER]
+            + f"int {extra_api}(int x);\n"
+        )
+        with _synthetic_tree(files) as root:
+            hits = cl.collect_validator_submodule_violations(root)
+            self.assertTrue(any(
+                v.path == cl.VALIDATOR_PRIVATE_HEADER
+                and v.symbol == extra_api
+                for v in hits
+            ), hits)
+        # Unrelated repo header declaration cannot authorize cross-module APIs.
+        files = dict(base)
+        files["driver/include/internal/litenpu_unrelated_proto.h"] = (
+            "int lp_pv_unrelated_api(int x);\n"
+        )
+        files["driver/common/litenpu_plan_validator_plan.c"] = (
+            files["driver/common/litenpu_plan_validator_plan.c"]
+            + "int lp_pv_unrelated_api(int x) { return x; }\n"
+        )
+        files["driver/common/litenpu_plan_validator.c"] = (
+            files["driver/common/litenpu_plan_validator.c"]
+            + "int lp_pv_unrelated_probe(void) "
+            "{ return lp_pv_unrelated_api(1); }\n"
+        )
+        with _synthetic_tree(files) as root:
+            hits = cl.collect_validator_submodule_violations(root)
+            self.assertTrue(any(
+                v.path == "driver/common/litenpu_plan_validator.c"
+                and v.symbol == "lp_pv_unrelated_api"
+                for v in hits
+            ), hits)
+
+        # 4) Similar-gap audit: private module macros/types/struct tags, and
+        # validator-module includes of another validator source, fail closed.
+        files = dict(base)
+        files["driver/common/litenpu_plan_validator_plan.c"] = (
+            files["driver/common/litenpu_plan_validator_plan.c"]
+            + "#define LP_PV_PLAN_MACRO 7\n"
+            + "typedef int lp_pv_plan_local_t;\n"
+            + "struct lp_pv_plan_hidden { int x; };\n"
+        )
+        files["driver/common/litenpu_plan_validator.c"] = (
+            files["driver/common/litenpu_plan_validator.c"]
+            + '#include "litenpu_plan_validator_plan.c"\n'
+            + "int lp_pv_use_plan_macro(void) { return LP_PV_PLAN_MACRO; }\n"
+            + "lp_pv_plan_local_t lp_pv_local_type_probe;\n"
+            + "struct lp_pv_plan_hidden lp_pv_hidden_obj;\n"
+        )
+        with _synthetic_tree(files) as root:
+            hits = cl.collect_validator_submodule_violations(root)
+            for expected_symbol in (
+                "litenpu_plan_validator_plan.c",
+                "LP_PV_PLAN_MACRO",
+                "lp_pv_plan_local_t",
+                "lp_pv_plan_hidden",
+            ):
+                self.assertTrue(any(
+                    v.path == "driver/common/litenpu_plan_validator.c"
+                    and v.symbol == expected_symbol
+                    for v in hits
+                ), (expected_symbol, hits))
+
+    def test_02_p8s4_metrics_activation_threshold_failure_and_cli(self):
+        from tools import ownership_metrics as om
+
+        expected_active = sorted([
+            *TestOwnershipMetricsP7S3Activation._expected_metrics(),
+            "validator_submodule_violations",
+        ])
+        clean_with_parity = self._clean_metrics_files()
+        clean_with_parity.update(_operator_parity_clean_files())
+        with _synthetic_tree(clean_with_parity) as root:
+            first = _run_metrics([
+                "--stage", "P8.S4", "--repo-root", str(root),
+            ])
+            second = _run_metrics([
+                "--stage", "P8.S4", "--repo-root", str(root),
+            ])
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, second.stdout)
+            payload = json.loads(first.stdout)
+            self.assertEqual(payload["stage"], "P8.S4")
+            self.assertEqual(payload["active_metrics"], expected_active)
+            self.assertEqual(
+                payload["active_thresholds"]["validator_submodule_violations"],
+                0,
+            )
+            self.assertEqual(payload["threshold_failures"], [])
+            self.assertEqual(payload["violations"], [])
+            self.assertEqual(payload["pending_legacy"], [])
+            self.assertEqual(
+                payload["metrics"]["validator_submodule_violations"], 0
+            )
+            for key in (
+                "operator_registry_parity_failures",
+                "operator_metadata_manual_mirror_findings",
+            ):
+                self.assertIsNone(payload["metrics"][key])
+                self.assertNotIn(key, payload["active_metrics"])
+            # P8.S5/P8.S6 keep the P8.S4 active set; P8.S1-S3 stay 12-key with
+            # the validator metric null; P8/P10 activate the real operator checks.
+            for stage in ("P8.S5", "P8.S6"):
+                stage_payload = om.build_metrics_payload(stage, repo_root=root)
+                self.assertEqual(stage_payload["active_metrics"], expected_active)
+                self.assertEqual(stage_payload["threshold_failures"], [])
+            for stage in ("P8.S1", "P8.S2", "P8.S3"):
+                earlier = om.build_metrics_payload(stage, repo_root=root)
+                self.assertEqual(
+                    earlier["active_metrics"],
+                    TestOwnershipMetricsP7S3Activation._expected_metrics(),
+                )
+                self.assertEqual(earlier["threshold_failures"], [])
+                self.assertIsNone(
+                    earlier["metrics"]["validator_submodule_violations"]
+                )
+            p8s7 = om.build_metrics_payload("P8.S7", repo_root=root)
+            self.assertEqual(
+                p8s7["metrics"]["operator_registry_parity_failures"], 0
+            )
+            self.assertEqual(p8s7["threshold_failures"], [])
+            for stage in ("P8.S8", "P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
+                future = om.build_metrics_payload(stage, repo_root=root)
+                self.assertEqual(
+                    future["metrics"]["validator_submodule_violations"], 0
+                )
+                self.assertEqual(
+                    future["metrics"]["operator_registry_parity_failures"], 0
+                )
+                self.assertEqual(
+                    future["metrics"]["operator_metadata_manual_mirror_findings"],
+                    0,
+                )
+                self.assertEqual(future["threshold_failures"], [])
+            out_path = root / "p8s4.json"
+            written = _run_metrics([
+                "--stage", "P8.S4", "--repo-root", str(root),
+                "--out", str(out_path),
+            ])
+            self.assertEqual(written.returncode, 0, written.stderr)
+            self.assertEqual(written.stdout, "")
+            self.assertEqual(
+                json.loads(out_path.read_text(encoding="utf-8")), payload
+            )
+
+        # Threshold failure: cross-submodule static helper access increments the
+        # real scanner metric and returns rc=1 while still writing JSON.
+        bad_files = self._clean_metrics_files()
+        bad_files["driver/common/litenpu_plan_validator.c"] += (
+            "int lp_pv_bad_cross(void) { return lp_pv_plan_secret(1); }\n"
+        )
+        with _synthetic_tree(bad_files) as root:
+            out_path = root / "p8s4_fail.json"
+            proc = _run_metrics([
+                "--stage", "P8.S4", "--repo-root", str(root),
+                "--out", str(out_path),
+            ])
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(out_path.is_file())
+            failed = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(any(
+                f.startswith("validator_submodule_violations:")
+                for f in failed["threshold_failures"]
+            ), failed["threshold_failures"])
+            self.assertGreaterEqual(
+                failed["metrics"]["validator_submodule_violations"], 1
+            )
+            self.assertTrue(any(
+                v["rule"] == cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP
+                and v["path"] == "driver/common/litenpu_plan_validator.c"
+                and v["symbol"] == "lp_pv_plan_secret"
+                and v["owner_group"] == "validator_main"
+                for v in failed["violations"]
+            ), failed["violations"])
+
+
+class TestOwnershipOperatorParityP8S7(unittest.TestCase):
+    @staticmethod
+    def _base_metrics() -> list[str]:
+        return sorted([
+            *TestOwnershipMetricsP7S3Activation._expected_metrics(),
+            "validator_submodule_violations",
+        ])
+
+    @classmethod
+    def _expected_metrics(cls) -> list[str]:
+        return sorted([*cls._base_metrics(), "operator_registry_parity_failures"])
+
+    @classmethod
+    def _expected_thresholds(cls) -> dict[str, int]:
+        return {
+            **TestOwnershipMetricsP7S3Activation._expected_thresholds(),
+            "validator_submodule_violations": 0,
+            "operator_registry_parity_failures": 0,
+        }
+
+    def _clean_files(self) -> dict[str, str]:
+        files = TestOwnershipValidatorSubmoduleP8S4()._clean_metrics_files()
+        files.update(_operator_parity_clean_files())
+        return files
+
+    def test_00_p8s7_stage_activation_clean_cli_and_future_fail_closed(self):
+        from tools import ownership_metrics as om
+
+        self.assertEqual(
+            cl.OPERATOR_REGISTRY_PARITY_RULE, "operator_registry_parity"
+        )
+        self.assertEqual(
+            cl.collect_operator_registry_parity_findings(cl.REPO_ROOT), []
+        )
+        self.assertEqual(
+            sorted(om.STAGE_THRESHOLDS["P8.S7"]), self._expected_metrics()
+        )
+        self.assertEqual(
+            om.STAGE_THRESHOLDS["P8.S7"], self._expected_thresholds()
+        )
+        self.assertEqual(
+            sorted(om.STAGE_THRESHOLDS["P8.S6"]), self._base_metrics()
+        )
+        for stage in ("P8.S8", "P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
+            self.assertEqual(
+                sorted(om.STAGE_THRESHOLDS[stage]),
+                sorted(self._expected_metrics() + [
+                    "operator_metadata_manual_mirror_findings",
+                ]),
+                stage,
+            )
+        self.assertNotIn(
+            "operator_registry_parity_failures", om._UNIMPLEMENTED_METRICS
+        )
+        self.assertEqual(om._UNIMPLEMENTED_METRICS, frozenset())
+
+        with _synthetic_tree(self._clean_files()) as root:
+            first = _run_metrics([
+                "--stage", "P8.S7", "--repo-root", str(root),
+            ])
+            second = _run_metrics([
+                "--stage", "P8.S7", "--repo-root", str(root),
+            ])
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, second.stdout)
+            payload = json.loads(first.stdout)
+            self.assertEqual(payload["schema_version"], 1)
+            self.assertEqual(payload["stage"], "P8.S7")
+            self.assertEqual(payload["active_metrics"], self._expected_metrics())
+            self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
+            self.assertEqual(payload["threshold_failures"], [])
+            self.assertEqual(payload["violations"], [])
+            self.assertEqual(payload["pending_legacy"], [])
+            self.assertEqual(
+                payload["metrics"]["operator_registry_parity_failures"], 0
+            )
+            self.assertIsNone(
+                payload["metrics"]["operator_metadata_manual_mirror_findings"]
+            )
+            for required_key in (
+                "schema_version", "stage", "base_commit", "head_commit",
+                "active_metrics", "active_thresholds", "metrics", "violations",
+                "include_closure_violations", "call_chains",
+                "max_public_to_leaf_hops", "direct_bypass_calls",
+                "unresolved_calls", "pending_legacy", "threshold_failures",
+            ):
+                self.assertIn(required_key, payload)
+
+            out_path = root / "p8s7.json"
+            written = _run_metrics([
+                "--stage", "P8.S7", "--repo-root", str(root),
+                "--out", str(out_path),
+            ])
+            self.assertEqual(written.returncode, 0, written.stderr)
+            self.assertEqual(written.stdout, "")
+            self.assertEqual(
+                json.loads(out_path.read_text(encoding="utf-8")), payload
+            )
+
+            # P8.S8/P8.S9/P8/P10 are fully active with the 15-key set; parity and
+            # the shared manual-mirror guard are real and 0 on the clean fixture.
+            for stage in ("P8.S8", "P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
+                future = om.build_metrics_payload(stage, repo_root=root)
+                self.assertEqual(
+                    future["metrics"]["operator_registry_parity_failures"], 0
+                )
+                self.assertEqual(
+                    future["metrics"]["operator_metadata_manual_mirror_findings"],
+                    0,
+                )
+                self.assertEqual(future["threshold_failures"], [], stage)
+                self.assertEqual(future["violations"], [], stage)
+
+    def test_01_p8s7_tamper_threshold_failure_cli_json_and_violation(self):
+        from tools import ownership_metrics as om
+
+        files = self._clean_files()
+        files["compiler/operators.py"] = files["compiler/operators.py"] + (
+            '\n_OP_LITERAL_MIRROR = ("NOP", "GEMM")\n'
+        )
+        with _synthetic_tree(files) as root:
+            out_path = root / "p8s7_fail.json"
+            proc = _run_metrics([
+                "--stage", "P8.S7", "--repo-root", str(root),
+                "--out", str(out_path),
+            ])
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertTrue(out_path.is_file())
+            failed = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertTrue(
+                any(
+                    f.startswith("operator_registry_parity_failures:")
+                    for f in failed["threshold_failures"]
+                ),
+                failed["threshold_failures"],
+            )
+            self.assertGreaterEqual(
+                failed["metrics"]["operator_registry_parity_failures"], 1
+            )
+            self.assertTrue(any(
+                v["rule"] == "operator_registry_parity"
+                and v["path"] == "compiler/operators.py"
+                and v["owner_group"] == "operator_registry"
+                and v["symbol"] in ("NOP", "GEMM")
+                for v in failed["violations"]
+            ), failed["violations"])
+            # P8/P10 now accumulate both the real parity failure and the real
+            # manual-mirror finding (the tampered operators.py literal mirror).
+            p8 = om.build_metrics_payload("P8", repo_root=root)
+            self.assertTrue(any(
+                f.startswith("operator_registry_parity_failures:")
+                for f in p8["threshold_failures"]
+            ), p8["threshold_failures"])
+            self.assertTrue(any(
+                f.startswith("operator_metadata_manual_mirror_findings:")
+                for f in p8["threshold_failures"]
+            ), p8["threshold_failures"])
+            self.assertGreaterEqual(
+                p8["metrics"]["operator_metadata_manual_mirror_findings"], 1
+            )
+            self.assertTrue(any(
+                v["rule"] == cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR
+                and v["path"] == "compiler/operators.py"
+                and v["owner_group"] == "operator_metadata"
+                for v in p8["violations"]
+            ), p8["violations"])
+
+        # A different tamper surface (frozen C fallback file) also fails the metric.
+        files = self._clean_files()
+        files["driver/common/litenpu_cpu_fallback.c"] += (
+            "\nint litenpu_cpu_fallback_extra_probe(void) { return 0; }\n"
+        )
+        with _synthetic_tree(files) as root:
+            payload = om.build_metrics_payload("P8.S7", repo_root=root)
+            self.assertGreaterEqual(
+                payload["metrics"]["operator_registry_parity_failures"], 1
+            )
+            self.assertTrue(any(
+                f.startswith("operator_registry_parity_failures:")
+                for f in payload["threshold_failures"]
+            ), payload["threshold_failures"])
+            self.assertTrue(any(
+                v["rule"] == "operator_registry_parity"
+                and v["path"] == "driver/common/litenpu_cpu_fallback.c"
+                for v in payload["violations"]
+            ), payload["violations"])
+
+
+class TestOwnershipOperatorMirrorP8S8(unittest.TestCase):
+    @staticmethod
+    def _base_metrics() -> list[str]:
+        return TestOwnershipOperatorParityP8S7._expected_metrics()
+
+    @classmethod
+    def _expected_metrics(cls) -> list[str]:
+        return sorted([
+            *cls._base_metrics(),
+            "operator_metadata_manual_mirror_findings",
+        ])
+
+    @classmethod
+    def _expected_thresholds(cls) -> dict[str, int]:
+        return {
+            **TestOwnershipOperatorParityP8S7._expected_thresholds(),
+            "operator_metadata_manual_mirror_findings": 0,
+        }
+
+    def _clean_files(self) -> dict[str, str]:
+        return TestOwnershipOperatorParityP8S7()._clean_files()
+
+    def test_00_p8s8_stage_activation_clean_cli_and_mirror_threshold_failure(self):
+        from tools import ownership_metrics as om
+
+        self.assertEqual(
+            cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR,
+            "operator_metadata_manual_mirror",
+        )
+        self.assertIn(
+            cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR, cl.OPERATOR_METADATA_RULES
+        )
+        self.assertEqual(cl.OPERATOR_METADATA_MANUAL_MIRROR_ACTIVATION, "P8.S8")
+        self.assertEqual(cl.CHECK_LAYERS_OWNERSHIP_STAGE, "P8.S8")
+        self.assertEqual(len(cl.OPERATOR_METADATA_EXEMPT_SYMBOLS), 7)
+        self.assertEqual(
+            cl.LITENPU_HW_REGS_DESC_OPCODE_ALIASES,
+            frozenset({"LITENPU_OP_SET_BASE", "LITENPU_OP_NOP_FENCE"}),
+        )
+        for stage in ("P8.S8", "P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
+            self.assertEqual(
+                sorted(om.STAGE_THRESHOLDS[stage]), self._expected_metrics()
+            )
+            self.assertEqual(
+                om.STAGE_THRESHOLDS[stage], self._expected_thresholds()
+            )
+        # P8.S7 active set/thresholds remain unchanged (14 keys; manual mirror
+        # inactive/null).
+        self.assertEqual(
+            sorted(om.STAGE_THRESHOLDS["P8.S7"]), self._base_metrics()
+        )
+        self.assertEqual(
+            om.STAGE_THRESHOLDS["P8.S7"],
+            TestOwnershipOperatorParityP8S7._expected_thresholds(),
+        )
+        self.assertEqual(om._UNIMPLEMENTED_METRICS, frozenset())
+
+        with _synthetic_tree(self._clean_files()) as root:
+            first = _run_metrics([
+                "--stage", "P8.S8", "--repo-root", str(root),
+            ])
+            second = _run_metrics([
+                "--stage", "P8.S8", "--repo-root", str(root),
+            ])
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(first.stdout, second.stdout)
+            payload = json.loads(first.stdout)
+            self.assertEqual(payload["stage"], "P8.S8")
+            self.assertEqual(payload["active_metrics"], self._expected_metrics())
+            self.assertEqual(
+                payload["active_thresholds"], self._expected_thresholds()
+            )
+            self.assertEqual(
+                payload["metrics"]["operator_metadata_manual_mirror_findings"], 0
+            )
+            self.assertEqual(
+                payload["metrics"]["operator_registry_parity_failures"], 0
+            )
+            self.assertEqual(payload["threshold_failures"], [])
+            self.assertEqual(payload["violations"], [])
+            self.assertEqual(payload["pending_legacy"], [])
+
+            out_path = root / "p8s8.json"
+            written = _run_metrics([
+                "--stage", "P8.S8", "--repo-root", str(root),
+                "--out", str(out_path),
+            ])
+            self.assertEqual(written.returncode, 0, written.stderr)
+            self.assertEqual(written.stdout, "")
+            self.assertEqual(
+                json.loads(out_path.read_text(encoding="utf-8")), payload
+            )
+
+            # P8/P10 15-key sets and clean fixture output stay green for every
+            # fully-active stage.
+            for stage in ("P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
+                stage_payload = om.build_metrics_payload(stage, repo_root=root)
+                self.assertEqual(stage_payload["active_metrics"],
+                                 self._expected_metrics())
+                self.assertEqual(
+                    stage_payload["metrics"][
+                        "operator_metadata_manual_mirror_findings"
+                    ],
+                    0,
+                )
+                self.assertEqual(stage_payload["threshold_failures"], [])
+                self.assertEqual(stage_payload["violations"], [])
+
+            # A capability-field literal dict mirror (not an op-name literal, so
+            # parity remains 0) fails the P8.S8 mirror metric with rc=1 JSON while
+            # P8.S7 keeps its prior 14-key semantics (mirror null/inactive).
+            files = self._clean_files()
+            files["compiler/capabilities.py"] += (
+                '\n_CAP_MIRROR = {"hw_capable": True}\n'
+            )
+            with _synthetic_tree(files) as bad_root:
+                bad_out = bad_root / "p8s8_fail.json"
+                proc = _run_metrics([
+                    "--stage", "P8.S8", "--repo-root", str(bad_root),
+                    "--out", str(bad_out),
+                ])
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertTrue(bad_out.is_file())
+                failed = json.loads(bad_out.read_text(encoding="utf-8"))
+                self.assertTrue(any(
+                    f.startswith("operator_metadata_manual_mirror_findings:")
+                    for f in failed["threshold_failures"]
+                ), failed["threshold_failures"])
+                self.assertGreaterEqual(
+                    failed["metrics"]["operator_metadata_manual_mirror_findings"],
+                    1,
+                )
+                self.assertEqual(
+                    failed["metrics"]["operator_registry_parity_failures"], 0
+                )
+                self.assertTrue(any(
+                    v["rule"] == cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR
+                    and v["path"] == "compiler/capabilities.py"
+                    and v["symbol"] == "_CAP_MIRROR"
+                    and v["owner_group"] == "operator_metadata"
+                    for v in failed["violations"]
+                ), failed["violations"])
+                p8 = om.build_metrics_payload("P8", repo_root=bad_root)
+                self.assertTrue(any(
+                    f.startswith("operator_metadata_manual_mirror_findings:")
+                    for f in p8["threshold_failures"]
+                ), p8["threshold_failures"])
+                self.assertGreaterEqual(
+                    p8["metrics"]["operator_metadata_manual_mirror_findings"], 1
+                )
+                p8s7 = om.build_metrics_payload("P8.S7", repo_root=bad_root)
+                self.assertEqual(p8s7["active_metrics"], self._base_metrics())
+                self.assertIsNone(
+                    p8s7["metrics"]["operator_metadata_manual_mirror_findings"]
+                )
+                self.assertEqual(p8s7["threshold_failures"], [])
+                self.assertEqual(p8s7["violations"], [])
+
+
 class TestKernelCoreModelPrefixGuards(unittest.TestCase):
     def test_00_kernel_forbidden_lists_include_all_core_split_files(self):
+        validator_split_files = tuple(
+            path for path in cl.VALIDATOR_OWNER_FILES
+            if path != "driver/common/litenpu_plan_validator.c"
+        )
         new_basenames = tuple(sorted({
             *(
                 path.split("/")[-1]
@@ -6018,24 +7168,41 @@ class TestKernelCoreModelPrefixGuards(unittest.TestCase):
                 for path in cl.RUNNER_OWNER_FILES
             ),
             *(
+                path.split("/")[-1]
+                for path in validator_split_files
+            ),
+            *(
                 header
                 for header in cl.OWNERSHIP_MANIFEST["restricted_private_headers"]
                 if header.startswith("litenpu_exec_")
                 or header == "litenpu_model_internal.h"
                 or header.startswith("litenpu_runner_")
+                or header == "litenpu_plan_validator_internal.h"
             ),
         }))
         for name in new_basenames:
             self.assertIn(name, cl.KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES)
             self.assertIn(name, cl.KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES)
-        for path in (*cl.CORE_OWNER_FILES, *cl.RUNNER_OWNER_FILES):
+        for path in (
+            *cl.CORE_OWNER_FILES,
+            *cl.RUNNER_OWNER_FILES,
+            *cl.VALIDATOR_OWNER_FILES,
+        ):
             self.assertIn(path.split("/")[-1], cl._KNOWN_COMMON_SRC)
         self.assertIn("litenpu_runner_", cl.KERNEL_CORE_FORBIDDEN_COMMON_PREFIXES)
         self.assertIn("litenpu_runner_", cl.KERNEL_BUS_FORBIDDEN_COMMON_PREFIXES)
+        self.assertIn(
+            "litenpu_plan_validator_", cl.KERNEL_CORE_FORBIDDEN_COMMON_PREFIXES
+        )
+        self.assertIn(
+            "litenpu_plan_validator_", cl.KERNEL_BUS_FORBIDDEN_COMMON_PREFIXES
+        )
         probe_names = (
             *new_basenames,
             "litenpu_runner_future_probe.c",
             "litenpu_runner_future_probe.h",
+            "litenpu_plan_validator_future_probe.c",
+            "litenpu_plan_validator_future_probe.h",
         )
         probe = "".join(f'#include "{name}"\n' for name in probe_names)
         core_hits = cl.scan_kernel_core_source("driver/kernel/core/probe.c", probe)

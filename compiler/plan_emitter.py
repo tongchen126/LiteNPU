@@ -47,10 +47,6 @@ from litenpu.common import (
     OpType,
     GATHER_R0_CONST_INDICES,
     GATHER_R0_WEIGHT_TABLE,
-    LITENPU_ALIGN_BYTES,
-    LITENPU_PAD64_CONFLICT_MOD,
-    LITENPU_PAD64_EXTRA_BYTES,
-    LITENPU_PAD64_MIN_STRIDE,
     LAYER_SPACE_IN_ONCHIP,
     LAYER_SPACE_IN2_ONCHIP,
     LAYER_SPACE_OUT_ONCHIP,
@@ -71,6 +67,7 @@ from litenpu.common import (
     TRANSPOSE_SUBOP_SWAP_MID,
 )
 from litenpu.compiler import _hw_desc_contract_gen as hwd
+from litenpu.compiler import desc_layout as dl
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.layout_normalize import (
@@ -274,13 +271,6 @@ def _u32(value: int, name: str) -> int:
     return v
 
 
-def _align_up(value: int, alignment: int) -> int:
-    a = int(alignment)
-    if a <= 1:
-        return int(value)
-    return ((int(value) + a - 1) // a) * a
-
-
 def _log2_pow2(value: int) -> int:
     v = int(value)
     if v <= 0 or (v & (v - 1)) != 0:
@@ -467,10 +457,6 @@ def _pack_pad_zp_cfg_word(pad_t: int, pad_l: int, in2_zp: int, in_zp: int) -> in
     }))
 
 
-def _aux_u16(desc: LayerDesc) -> int:
-    return (int(desc.reserved3) & 0xFF) | ((int(desc.reserved4) & 0xFF) << 8)
-
-
 def _out_dtype_code(desc: LayerDesc) -> int:
     dt = int(desc.out_dtype) & 0xFF
     return int(DType.INT8) if dt == 0 else dt
@@ -490,42 +476,6 @@ def _pre_lut_dtype_code(desc: LayerDesc) -> int:
     return _out_dtype_code(desc)
 
 
-def _anti_conflict_stride(row_bytes: int) -> int:
-    rb = int(row_bytes)
-    if rb >= int(LITENPU_PAD64_MIN_STRIDE) and (rb % int(LITENPU_PAD64_CONFLICT_MOD)) == 0:
-        return _align_up(rb, int(LITENPU_ALIGN_BYTES)) + int(LITENPU_PAD64_EXTRA_BYTES)
-    return rb
-
-
-def _src1_stride(desc: LayerDesc, cfg: Any) -> int:
-    tn = int(cfg.tile_n) if int(cfg.tile_n) > 0 else 16
-    base = _align_up(int(desc.in_c), tn) if (int(desc.flags) & int(LayerFlags.STRIDED_IN)) else int(desc.in_c)
-    if int(desc.flags) & int(LayerFlags.PAD64_IN):
-        return _anti_conflict_stride(base)
-    return base
-
-
-def _src2_stride(desc: LayerDesc, cfg: Any) -> int:
-    tn = int(cfg.tile_n) if int(cfg.tile_n) > 0 else 16
-    if int(desc.op_type) == int(OpType.BATCHED_MATMUL):
-        cols = int(desc.in_c) if (int(desc.flags) & int(LayerFlags.TRANSPOSE_B)) else int(desc.out_c)
-    else:
-        cols = int(desc.in_c)
-    base = _align_up(cols, tn) if (int(desc.reserved5) & SUBFLAG_STRIDED_IN2) else cols
-    has_p64 = int(desc.op_type) in (
-        int(OpType.ELEMWISE_ADD), int(OpType.ELEMWISE_MUL), int(OpType.BATCHED_MATMUL)
-    ) and ((int(desc.reserved0) & R0_PAD64_IN2) != 0)
-    return _anti_conflict_stride(base) if has_p64 else base
-
-
-def _dst_stride(desc: LayerDesc, cfg: Any) -> int:
-    tn = int(cfg.tile_n) if int(cfg.tile_n) > 0 else 16
-    base = _align_up(int(desc.out_c), tn) if (int(desc.flags) & int(LayerFlags.STRIDED_OUT)) else int(desc.out_c)
-    if int(desc.flags) & int(LayerFlags.PAD64_OUT):
-        return _anti_conflict_stride(base)
-    return base
-
-
 def _unpack_kernel_5b(desc: LayerDesc) -> tuple[int, int, int, int]:
     kh = (int(desc.kernel_packed) >> 12) & 0xF
     kw = (int(desc.kernel_packed) >> 8) & 0xF
@@ -543,121 +493,23 @@ def _unpack_kernel_5b(desc: LayerDesc) -> tuple[int, int, int, int]:
     return kh, kw, (1 if sh == 0 else sh), (1 if sw == 0 else sw)
 
 
-def _bmm_dims(desc: LayerDesc) -> tuple[int, int]:
-    aux_b = _aux_u16(desc)
-    batch = aux_b if aux_b > 0 else 1
-    if batch > 1 and int(desc.in_h) == batch and int(desc.out_h) == batch:
-        m_per = int(desc.in_w)
-    else:
-        m_per = int(desc.out_h) * int(desc.out_w)
-    return int(batch), int(m_per)
-
-
-def _transpose_dims(desc: LayerDesc) -> tuple[int, int, int]:
-    subop = int(desc.reserved0) & 0xFF
-    if subop == TRANSPOSE_SUBOP_MAT2D:
-        m_rows = int(desc.out_c)
-        n_cols = int(desc.in_c)
-        aux_b = _aux_u16(desc)
-        in_tot = int(desc.in_h) * int(desc.in_w)
-        out_tot = int(desc.out_h) * int(desc.out_w)
-        batch = 1
-        if m_rows == 0 or n_cols == 0:
-            raise PlanEmitterError("Transpose MAT2D requires non-zero M/N.", code="TRANSPOSE_BOUNDS")
-        if aux_b > 1:
-            batch = aux_b
-        elif (
-            in_tot >= m_rows and out_tot >= n_cols
-            and in_tot <= 0xFFFFFFFF and out_tot <= 0xFFFFFFFF
-            and (in_tot % m_rows) == 0 and (out_tot % n_cols) == 0
-            and (in_tot // m_rows) == (out_tot // n_cols)
-        ):
-            batch = in_tot // m_rows
-        if (in_tot != m_rows and in_tot != batch * m_rows) or (
-            out_tot != n_cols and out_tot != batch * n_cols
-        ):
-            raise PlanEmitterError("Transpose MAT2D shape mismatch.", code="TRANSPOSE_BOUNDS")
-        return int(batch), int(m_rows), int(n_cols)
-    if subop == TRANSPOSE_SUBOP_SWAP_MID:
-        ch = int(desc.in_c)
-        d1 = int(desc.out_w)
-        d2 = int(desc.in_w)
-        aux_b = _aux_u16(desc)
-        if ch == 0 or ch != int(desc.out_c) or d1 == 0 or d2 == 0 or d1 * d2 > 0xFFFFFFFF:
-            raise PlanEmitterError("Transpose SWAP_MID shape invalid.", code="TRANSPOSE_BOUNDS")
-        if int(desc.in_h) == d1 and int(desc.out_h) == d2:
-            batch = aux_b if aux_b > 0 else 1
-        elif (
-            (int(desc.in_h) % d1) == 0 and (int(desc.out_h) % d2) == 0
-            and (int(desc.in_h) // d1) == (int(desc.out_h) // d2)
-            and (int(desc.in_h) // d1) > 0
-        ):
-            batch = int(desc.in_h) // d1
-        else:
-            raise PlanEmitterError("Transpose SWAP_MID batch mismatch.", code="TRANSPOSE_BOUNDS")
-        prod = d1 * d2
-        return int(batch), int(prod), int(prod)
+def _require_transpose_dims(desc: LayerDesc) -> tuple[int, int, int]:
+    """Map canonical descriptor transpose dimensions to plan-emitter validation errors."""
+    info = dl.transpose_dims_info(desc)
+    if not info.error:
+        return int(info.batch), int(info.in_rows), int(info.out_rows)
+    if info.error == "mat2d_bounds":
+        raise PlanEmitterError("Transpose MAT2D requires non-zero M/N.", code="TRANSPOSE_BOUNDS")
+    if info.error == "mat2d_shape":
+        raise PlanEmitterError("Transpose MAT2D shape mismatch.", code="TRANSPOSE_BOUNDS")
+    if info.error == "swap_shape":
+        raise PlanEmitterError("Transpose SWAP_MID shape invalid.", code="TRANSPOSE_BOUNDS")
+    if info.error == "swap_batch":
+        raise PlanEmitterError("Transpose SWAP_MID batch mismatch.", code="TRANSPOSE_BOUNDS")
     raise PlanEmitterError(
-        f"Unsupported TRANSPOSE_2D sub-op {subop}.", code="UNSUPPORTED_TRANSPOSE_SUBOP"
+        f"Unsupported TRANSPOSE_2D sub-op {info.subop}.",
+        code="UNSUPPORTED_TRANSPOSE_SUBOP",
     )
-
-
-def _norm_total_rows(desc: LayerDesc) -> int:
-    base_m = int(desc.out_h) * int(desc.out_w)
-    is_causal = (
-        int(desc.op_type) == int(OpType.SOFTMAX)
-        and (int(desc.reserved0) & SOFTMAX_R0_CAUSAL_MASK) != 0
-    )
-    aux_b = _aux_u16(desc)
-    batch = aux_b if (not is_causal and aux_b > 1 and int(desc.m_padded) != base_m) else 1
-    return int(base_m * batch)
-
-
-def _total_out_rows(desc: LayerDesc) -> int:
-    op = int(desc.op_type)
-    if op == int(OpType.BATCHED_MATMUL):
-        b, m = _bmm_dims(desc)
-        return int(b * m)
-    if op == int(OpType.TRANSPOSE_2D):
-        b, _ir, orows = _transpose_dims(desc)
-        return int(b * orows)
-    if op in (int(OpType.LAYERNORM), int(OpType.RMSNORM), int(OpType.SOFTMAX)):
-        return _norm_total_rows(desc)
-    return int(desc.out_h) * int(desc.out_w)
-
-
-def _hw_out_stride(desc: LayerDesc, cfg: Any) -> int:
-    tm = int(cfg.tile_m) if int(cfg.tile_m) > 0 else 16
-    dma_bytes = int(cfg.dma_bus_width) // 8
-    dst_str = _dst_stride(desc, cfg)
-    out_rows = _total_out_rows(desc)
-    str_out = (int(desc.flags) & (
-        int(LayerFlags.STRIDED_OUT) | int(LayerFlags.PAD64_OUT) | int(LayerFlags.TILE_BLOCKED_OUT)
-    )) != 0
-    op = int(desc.op_type)
-    if op in (
-        int(OpType.GEMM), int(OpType.CONV2D), int(OpType.BATCHED_MATMUL),
-        int(OpType.DEPTHWISE_CONV2D), int(OpType.MAXPOOL2D), int(OpType.AVGPOOL2D),
-        int(OpType.GLOBAL_AVGPOOL2D), int(OpType.GLOBAL_MAXPOOL2D),
-    ):
-        return dst_str if (int(desc.flags) & int(LayerFlags.PAD64_OUT)) else int(desc.n_padded)
-    if op == int(OpType.TRANSPOSE_2D):
-        if int(desc.reserved0) == TRANSPOSE_SUBOP_MAT2D:
-            min_s = _align_up(int(desc.out_c), tm)
-            return dst_str if (str_out and dst_str >= min_s and (dst_str % dma_bytes) == 0) else min_s
-        return dst_str
-    if op in (
-        int(OpType.LAYERNORM), int(OpType.RMSNORM), int(OpType.SOFTMAX), int(OpType.GATHER),
-    ):
-        ch_ref = int(desc.out_c) if op == int(OpType.GATHER) else int(desc.in_c)
-        row_b = _align_up(ch_ref, dma_bytes)
-        if (
-            (int(desc.flags) & (int(LayerFlags.STRIDED_OUT) | int(LayerFlags.PAD64_OUT))) == 0
-            and int(desc.n_padded) >= row_b and (int(desc.n_padded) % dma_bytes) == 0
-        ):
-            return int(desc.n_padded)
-        return dst_str if out_rows > 1 else row_b
-    return dst_str
 
 
 def _gemm_ntile_weight_bytes(
@@ -679,7 +531,7 @@ def _gemm_ntile_weight_bytes(
         return num_kt * ktile_b
     grp_sh = _log2_pow2(int(group_size))
     num_grps = (int(k_span) + int(group_size) - 1) >> grp_sh
-    hdr_b = _align_up(2 * tn, dma_bytes)
+    hdr_b = dl.align_up_bytes(2 * tn, dma_bytes)
     return num_grps * hdr_b + num_kt * ktile_b
 
 
@@ -908,7 +760,7 @@ class _StepEmitter:
 
     def _lut_ref(self, epi_rec_bytes: int) -> tuple[int, int]:
         epi_slot, epi_base = self._epilogue_ref()
-        lut_off = epi_base + _align_up(int(epi_rec_bytes), 64)
+        lut_off = epi_base + dl.align_up_bytes(int(epi_rec_bytes), 64)
         self._check_offset(epi_slot, lut_off, "fused LUT")
         return epi_slot, lut_off
 
@@ -987,7 +839,7 @@ class _StepEmitter:
     def _emit_gemm_or_conv(self) -> None:
         desc = self.desc
         op = self._op
-        aux = _aux_u16(desc)
+        aux = dl.aux_u16(desc)
         groups = aux if (op == int(OpType.CONV2D) and aux > 1) else 1
         if groups < 1:
             raise PlanEmitterError(f"Layer '{self.step.name}' invalid conv groups={groups}.", code="INVALID_GROUP")
@@ -1061,7 +913,7 @@ class _StepEmitter:
         n_tiles_g = n_pad_g // self.tn
         for g in range(groups):
             if sp_im2col:
-                g_in_step = _align_up(c_in_g, self.tk)
+                g_in_step = dl.align_up_bytes(c_in_g, self.tk)
             elif im2col_nd:
                 g_in_step = group_scratch_bytes
             else:
@@ -1102,7 +954,7 @@ class _StepEmitter:
             return k_padded
         if in_tb:
             return self.tk
-        return _src1_stride(self.desc, self.cfg)
+        return dl.src1_stride(self.desc, self.cfg)
 
     def _gemm_base_flags(self, *, sp_im2col: bool = False) -> tuple[int, int, int, bool, int]:
         desc = self.desc
@@ -1158,7 +1010,7 @@ class _StepEmitter:
         m_logical = int(desc.out_h) * int(desc.out_w)
         if m_logical == 0 or m_logical > int(desc.m_padded):
             m_logical = int(desc.m_padded)
-        n_padded = _align_up(int(desc.out_c), tn)
+        n_padded = dl.align_up_bytes(int(desc.out_c), tn)
         if n_padded != int(desc.n_padded):
             raise PlanEmitterError(
                 f"Layer '{self.step.name}' GEMM n_padded {desc.n_padded} != align_up(out_c) {n_padded}.",
@@ -1173,7 +1025,7 @@ class _StepEmitter:
         im2col_nd = (flags & int(LayerFlags.IM2COL_NEEDED)) != 0
         in_tb = (not im2col_nd) and in_tb_flag
         eff_in_str = self._effective_in_stride_gemm(in_tb, im2col_nd, k_padded)
-        hw_out_str = _hw_out_stride(desc, self.cfg)
+        hw_out_str = dl.out_stride(desc, self.cfg)
         eff_out_str = hw_out_str
         act_mt_step = tm * k_padded if in_tb else tm * eff_in_str
         out_mt_step = tm * eff_out_str
@@ -1334,8 +1186,8 @@ class _StepEmitter:
             _is_8bit_dtype(int(desc.w_dtype)) or _is_4bit_dtype(int(desc.w_dtype))
         ):
             raise PlanEmitterError(f"Layer '{self.step.name}' conv dtype unsupported.", code="UNSUPPORTED_DTYPE")
-        in_c_str = _src1_stride(desc, self.cfg)
-        hw_out_str = _hw_out_stride(desc, self.cfg)
+        in_c_str = dl.src1_stride(desc, self.cfg)
+        hw_out_str = dl.out_stride(desc, self.cfg)
         out_c_str = hw_out_str
         taps = kh * kw
         k_padded = int(desc.k_padded)
@@ -1480,7 +1332,7 @@ class _StepEmitter:
         im2col_nd = (flags & int(LayerFlags.IM2COL_NEEDED)) != 0
         in_tb = (not sp_im2col) and (not im2col_nd) and ((flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0)
         out_tb = (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
-        hw_out_str = _hw_out_stride(desc, self.cfg)
+        hw_out_str = dl.out_stride(desc, self.cfg)
         if im2col_nd:
             eff_in_str = k_padded
             act_mt_step = tm * k_padded
@@ -1488,7 +1340,7 @@ class _StepEmitter:
             eff_in_str = tk
             act_mt_step = tm * k_padded
         else:
-            eff_in_str = _src1_stride(desc, self.cfg)
+            eff_in_str = dl.src1_stride(desc, self.cfg)
             act_mt_step = tm * eff_in_str
         eff_out_str = tn if out_tb else hw_out_str
         n_tiles_total = int(desc.n_padded) // tn
@@ -1611,9 +1463,9 @@ class _StepEmitter:
             raise PlanEmitterError(f"Layer '{self.step.name}' DWConv shape invalid.", code="GEOMETRY")
         if not (_is_8bit_dtype(int(desc.in_dtype)) and _is_8bit_dtype(int(desc.w_dtype)) and _is_8bit_dtype(pre_dt)):
             raise PlanEmitterError(f"Layer '{self.step.name}' DWConv dtype unsupported.", code="UNSUPPORTED_DTYPE")
-        n_padded = _align_up(int(desc.out_c), tn)
-        in_c_str = _src1_stride(desc, self.cfg)
-        hw_out_str = _hw_out_stride(desc, self.cfg)
+        n_padded = dl.align_up_bytes(int(desc.out_c), tn)
+        in_c_str = dl.src1_stride(desc, self.cfg)
+        hw_out_str = dl.out_stride(desc, self.cfg)
         out_c_str = hw_out_str
         m_logical = int(desc.out_h) * int(desc.out_w)
         if m_logical == 0 or m_logical > int(desc.m_padded):
@@ -1748,9 +1600,9 @@ class _StepEmitter:
                 aux_b |= int(SPATIAL_AUX_EXCLUDE_PAD)
         elif bypass:
             aux_b |= int(SPATIAL_AUX_POOL_BYPASS)
-        n_padded = _align_up(int(desc.out_c), tn)
-        in_c_str = _src1_stride(desc, self.cfg)
-        hw_out_str = _hw_out_stride(desc, self.cfg)
+        n_padded = dl.align_up_bytes(int(desc.out_c), tn)
+        in_c_str = dl.src1_stride(desc, self.cfg)
+        hw_out_str = dl.out_stride(desc, self.cfg)
         out_c_str = hw_out_str
         m_logical = int(desc.out_h) * int(desc.out_w)
         if m_logical == 0 or m_logical > int(desc.m_padded):
@@ -1855,7 +1707,7 @@ class _StepEmitter:
         per_ch = self._per_ch
         fused = self._fused_lut
         pre_dt = self._pre_dt
-        batch, m_per = _bmm_dims(desc)
+        batch, m_per = dl.bmm_dims(desc)
         n = int(desc.out_c)
         k = int(desc.in_c)
         if m_per <= 0 or n <= 0 or k <= 0:
@@ -1867,14 +1719,14 @@ class _StepEmitter:
         trans_b = (flags & int(LayerFlags.TRANSPOSE_B)) != 0
         broadcast_b = (flags & int(LayerFlags.BROADCAST_IN2)) != 0
         kv_rep = int(desc.kernel_packed) if int(desc.kernel_packed) > 1 else 1
-        a_row_str = _src1_stride(desc, self.cfg)
-        b_row_str = _src2_stride(desc, self.cfg)
-        out_row_str = _hw_out_stride(desc, self.cfg)
+        a_row_str = dl.src1_stride(desc, self.cfg)
+        b_row_str = dl.src2_stride(desc, self.cfg)
+        out_row_str = dl.out_stride(desc, self.cfg)
         if a_row_str <= 0 or b_row_str <= 0 or out_row_str <= 0:
             raise PlanEmitterError(f"Layer '{self.step.name}' BMM row stride invalid.", code="GEOMETRY")
-        s1_m1_str = _align_up(a_row_str, self.dma_bytes)
-        k_padded = _align_up(k, tk)
-        n_padded = _align_up(n, tn)
+        s1_m1_str = dl.align_up_bytes(a_row_str, self.dma_bytes)
+        k_padded = dl.align_up_bytes(k, tk)
+        n_padded = dl.align_up_bytes(n, tn)
         if k_padded != int(desc.k_padded):
             raise PlanEmitterError(
                 f"Layer '{self.step.name}' BMM k_padded {desc.k_padded} != {k_padded}.", code="GEOMETRY"
@@ -2014,21 +1866,22 @@ class _StepEmitter:
     def _emit_transpose(self) -> None:
         desc = self.desc
         subop = int(desc.reserved0) & 0xFF
-        hw_str = _hw_out_stride(desc, self.cfg)
-        s1_str = _src1_stride(desc, self.cfg)
-        dst_str = _dst_stride(desc, self.cfg)
+        _require_transpose_dims(desc)
+        hw_str = dl.out_stride(desc, self.cfg)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        dst_str = dl.dst_stride(desc, self.cfg)
         in_slot, in_base = self._input_ref()
         out_slot, out_base = self._output_ref()
         in_space = self._space_of_slot(in_slot, "input")
         out_space = self._space_of_slot(out_slot, "output")
         if subop == TRANSPOSE_SUBOP_MAT2D:
             tm, tn = self.tm, self.tn
-            batch, _in_rows, _out_rows = _transpose_dims(desc)
+            batch, _in_rows, _out_rows = _require_transpose_dims(desc)
             m = int(desc.out_c)
             n = int(desc.in_c)
             m_tiles = (m + tm - 1) // tm
             n_tiles = (n + tn - 1) // tn
-            in_str = s1_str if s1_str != 0 else _align_up(n, self.dma_bytes)
+            in_str = s1_str if s1_str != 0 else dl.align_up_bytes(n, self.dma_bytes)
             out_str = hw_str
             dtype = int(desc.in_dtype)
             if not _is_8bit_dtype(dtype):
@@ -2081,13 +1934,13 @@ class _StepEmitter:
                         self._add_desc(fields, relocs, what=f"{self.step.name}.transpose_mat2d")
             return
         if subop == TRANSPOSE_SUBOP_SWAP_MID:
-            batch, _in_rows, _out_rows = _transpose_dims(desc)
+            batch, in_rows, out_rows = _require_transpose_dims(desc)
             d1 = int(desc.out_w)
             d2 = int(desc.in_w)
-            row_bytes = _align_up(int(desc.in_c), self.dma_bytes)
+            row_bytes = dl.align_up_bytes(int(desc.in_c), self.dma_bytes)
             for bi in range(batch):
-                b_src = in_base + bi * d1 * d2 * s1_str
-                b_dst = out_base + bi * d2 * d1 * dst_str
+                b_src = in_base + bi * in_rows * s1_str
+                b_dst = out_base + bi * out_rows * dst_str
                 if d1 <= d2:
                     for i1 in range(d1):
                         self._emit_dma_copy_2d(
@@ -2132,9 +1985,9 @@ class _StepEmitter:
         is_mul = op == int(OpType.ELEMWISE_MUL)
         bcast = (flags & int(LayerFlags.BROADCAST_IN2)) != 0
         m_rows = int(desc.out_h) * int(desc.out_w)
-        s1_str = _src1_stride(desc, self.cfg)
-        s2_str = _src2_stride(desc, self.cfg)
-        dst_str = _dst_stride(desc, self.cfg)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        s2_str = dl.src2_stride(desc, self.cfg)
+        dst_str = dl.dst_stride(desc, self.cfg)
         flat = ((int(desc.reserved5) & SUBFLAG_FLAT_STREAM) != 0) or (
             (not bcast)
             and (flags & (
@@ -2146,7 +1999,7 @@ class _StepEmitter:
             and (int(desc.out_c) % self.dma_bytes) != 0
         )
         if flat:
-            tot = _align_up(m_rows * int(desc.out_c), self.dma_bytes)
+            tot = dl.align_up_bytes(m_rows * int(desc.out_c), self.dma_bytes)
             num_rows = 1
             channels = tot
             in1_stride = in2_stride = out_stride = tot
@@ -2164,7 +2017,7 @@ class _StepEmitter:
             and _is_8bit_dtype(pre_dt)
         ):
             raise PlanEmitterError(f"Layer '{self.step.name}' elemwise dtype unsupported.", code="UNSUPPORTED_DTYPE")
-        row_bytes = _align_up(channels, self.dma_bytes)
+        row_bytes = dl.align_up_bytes(channels, self.dma_bytes)
         s1 = in1_stride if in1_stride != 0 else row_bytes
         s2 = in2_stride if in2_stride != 0 else row_bytes
         d_str = out_stride if out_stride != 0 else row_bytes
@@ -2249,10 +2102,10 @@ class _StepEmitter:
             )) == 0
             and (int(desc.out_c) % self.dma_bytes) != 0
         )
-        s1_str = _src1_stride(desc, self.cfg)
-        dst_str = _dst_stride(desc, self.cfg)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        dst_str = dl.dst_stride(desc, self.cfg)
         if flat:
-            tot = _align_up(m_rows * int(desc.out_c), self.dma_bytes)
+            tot = dl.align_up_bytes(m_rows * int(desc.out_c), self.dma_bytes)
             num_rows, channels = 1, tot
             in_stride = out_stride = tot
         else:
@@ -2282,7 +2135,7 @@ class _StepEmitter:
         in_row_stride: int, out_row_stride: int,
         what: str,
     ) -> None:
-        row_bytes = _align_up(channels, self.dma_bytes)
+        row_bytes = dl.align_up_bytes(channels, self.dma_bytes)
         s1 = in_row_stride if in_row_stride != 0 else row_bytes
         d_str = out_row_stride if out_row_stride != 0 else row_bytes
         base_flags = _pack_flags_word(
@@ -2343,14 +2196,14 @@ class _StepEmitter:
         c_valid = int(desc.in_c)
         if c_valid == 0 or c_valid > CMD_MAX_NORM_BYTES:
             raise PlanEmitterError(f"Layer '{self.step.name}' norm c_valid={c_valid} out of bounds.", code="NORM_BOUNDS")
-        num_rows = _norm_total_rows(desc)
+        num_rows = dl.norm_total_rows(desc)
         if num_rows <= 0:
             num_rows = 1
-        row_bytes = _align_up(c_valid, self.dma_bytes)
+        row_bytes = dl.align_up_bytes(c_valid, self.dma_bytes)
         if row_bytes == 0 or row_bytes > CMD_MAX_NORM_BYTES or (row_bytes % self.dma_bytes) != 0 or c_valid > row_bytes:
             raise PlanEmitterError(f"Layer '{self.step.name}' norm row_bytes={row_bytes} invalid.", code="NORM_BOUNDS")
-        s1_str = _src1_stride(desc, self.cfg)
-        dst_str = _hw_out_stride(desc, self.cfg)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        dst_str = dl.out_stride(desc, self.cfg)
         s1 = s1_str if s1_str != 0 else row_bytes
         dst = dst_str if dst_str != 0 else row_bytes
         is_rms = self._op == int(OpType.RMSNORM)
@@ -2419,11 +2272,11 @@ class _StepEmitter:
         if not (_is_8bit_dtype(int(desc.in_dtype)) and _is_8bit_dtype(out_dt)):
             raise PlanEmitterError(f"Layer '{self.step.name}' softmax dtype unsupported.", code="UNSUPPORTED_DTYPE")
         is_causal = (int(desc.reserved0) & SOFTMAX_R0_CAUSAL_MASK) != 0
-        num_rows = _norm_total_rows(desc)
+        num_rows = dl.norm_total_rows(desc)
         if num_rows <= 0:
             num_rows = 1
         c_valid = int(desc.in_c)
-        aux_u16 = _aux_u16(desc)
+        aux_u16 = dl.aux_u16(desc)
         if is_causal:
             max_cv = c_valid
             cv_base = aux_u16 if aux_u16 != 0 else 1
@@ -2434,11 +2287,11 @@ class _StepEmitter:
             max_cv = c_valid
             if max_cv == 0 or max_cv > CMD_MAX_NORM_BYTES:
                 raise PlanEmitterError(f"Layer '{self.step.name}' softmax c_valid invalid.", code="NORM_BOUNDS")
-        row_bytes = _align_up(max_cv, self.dma_bytes)
+        row_bytes = dl.align_up_bytes(max_cv, self.dma_bytes)
         if row_bytes == 0 or row_bytes > CMD_MAX_NORM_BYTES or (row_bytes % self.dma_bytes) != 0 or max_cv > row_bytes:
             raise PlanEmitterError(f"Layer '{self.step.name}' softmax row_bytes invalid.", code="NORM_BOUNDS")
-        s1_str = _src1_stride(desc, self.cfg)
-        dst_str = _hw_out_stride(desc, self.cfg)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        dst_str = dl.out_stride(desc, self.cfg)
         s1 = s1_str if s1_str != 0 else row_bytes
         dst = dst_str if dst_str != 0 else row_bytes
         base_flags = _pack_flags_word(
@@ -2761,9 +2614,9 @@ class _StepEmitter:
     def _emit_concat(self) -> None:
         desc = self.desc
         fused = self._fused_lut
-        offset = _aux_u16(desc)
-        s1_str = _src1_stride(desc, self.cfg)
-        dst_str = _dst_stride(desc, self.cfg)
+        offset = dl.aux_u16(desc)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        dst_str = dl.dst_stride(desc, self.cfg)
         m_rows = int(desc.out_h) * int(desc.out_w)
         in_slot, in_base = self._input_ref()
         out_slot, out_base = self._output_ref()
@@ -2784,7 +2637,7 @@ class _StepEmitter:
                 dst_s = row_b
             else:
                 n_rows = in_rows
-                row_b = _align_up(int(desc.in_c), self.dma_bytes)
+                row_b = dl.align_up_bytes(int(desc.in_c), self.dma_bytes)
                 src_s = s1_str
                 dst_s = dst_str
         elif int(desc.reserved5) & SUBFLAG_AXIS_W:
@@ -2796,7 +2649,7 @@ class _StepEmitter:
         else:
             dst_base += offset
             n_rows = m_rows
-            row_b = _align_up(int(desc.in_c), self.dma_bytes)
+            row_b = dl.align_up_bytes(int(desc.in_c), self.dma_bytes)
             src_s = s1_str
             dst_s = dst_str
         if fused:
@@ -2819,12 +2672,12 @@ class _StepEmitter:
 
     def _emit_slice(self) -> None:
         desc = self.desc
-        s1_str = _src1_stride(desc, self.cfg)
-        dst_str = _dst_stride(desc, self.cfg)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        dst_str = dl.dst_stride(desc, self.cfg)
         pads = int(desc.pads_packed)
         start_h = ((pads >> 24) & 0xFF) | (((pads >> 8) & 0xFF) << 8)
         start_w = ((pads >> 16) & 0xFF) | ((pads & 0xFF) << 8)
-        start_c = _aux_u16(desc)
+        start_c = dl.aux_u16(desc)
         m_rows = int(desc.out_h) * int(desc.out_w)
         in_slot, in_base = self._input_ref()
         out_slot, out_base = self._output_ref()
@@ -2838,7 +2691,7 @@ class _StepEmitter:
         else:
             src_base = in_base + start_c
             num_rows = m_rows
-            row_bytes = _align_up(int(desc.out_c), self.dma_bytes)
+            row_bytes = dl.align_up_bytes(int(desc.out_c), self.dma_bytes)
             src_stride = s1_str
             dst_stride = dst_str
         self._emit_dma_copy_2d(
@@ -2851,8 +2704,8 @@ class _StepEmitter:
 
     def _emit_pad(self) -> None:
         desc = self.desc
-        s1_str = _src1_stride(desc, self.cfg)
-        dst_str = _dst_stride(desc, self.cfg)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        dst_str = dl.dst_stride(desc, self.cfg)
         pad_t = (int(desc.pads_packed) >> 24) & 0xFF
         pad_l = (int(desc.pads_packed) >> 16) & 0xFF
         out_row_b = int(desc.out_w) * dst_str
@@ -2877,8 +2730,8 @@ class _StepEmitter:
 
     def _emit_resize_nearest(self) -> None:
         desc = self.desc
-        s1_str = _src1_stride(desc, self.cfg)
-        dst_str = _dst_stride(desc, self.cfg)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        dst_str = dl.dst_stride(desc, self.cfg)
         sh = (int(desc.reserved1) >> 4) & 0x0F
         sw = int(desc.reserved1) & 0x0F
         if sh == 0 and int(desc.in_h) > 0:
@@ -2901,10 +2754,10 @@ class _StepEmitter:
     def _emit_gather(self) -> None:
         desc = self.desc
         r0 = int(desc.reserved0) & 0xFF
-        s1_str = _src1_stride(desc, self.cfg)
-        out_rows = _total_out_rows(desc)
-        row_bytes = _align_up(int(desc.out_c), self.dma_bytes)
-        hw_out_str = _hw_out_stride(desc, self.cfg)
+        s1_str = dl.src1_stride(desc, self.cfg)
+        out_rows = dl.total_out_rows(desc)
+        row_bytes = dl.align_up_bytes(int(desc.out_c), self.dma_bytes)
+        hw_out_str = dl.out_stride(desc, self.cfg)
         dst_slot, dst_base = self._output_ref()
         in_slot, in_base = self._input_ref()
         w_slot, w_base = self._weight_ref()

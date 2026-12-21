@@ -45,6 +45,7 @@ from litenpu.common import (
 )
 from litenpu.compiler import capabilities
 from litenpu.compiler import geometry
+from litenpu.compiler import operators
 from litenpu.compiler.diagnostics import (
     CompileDiagnostics,
     ExecutionClass,
@@ -57,27 +58,14 @@ from litenpu.compiler.diagnostics import (
 STRICT_HW_EXIT_CODE = 2
 COMPILE_ERROR_EXIT_CODE = 2
 
-_MAC_OPS = frozenset({
-    OpType.GEMM,
-    OpType.CONV2D,
-    OpType.DEPTHWISE_CONV2D,
-    OpType.BATCHED_MATMUL,
-    OpType.CONV_TRANSPOSE2D,
-})
-_NORM_OPS = frozenset({OpType.LAYERNORM, OpType.RMSNORM, OpType.SOFTMAX})
-_POINTWISE_SIMPLE_OPS = frozenset({
-    OpType.MAXPOOL2D,
-    OpType.AVGPOOL2D,
-    OpType.GLOBAL_AVGPOOL2D,
-    OpType.GLOBAL_MAXPOOL2D,
-    OpType.ELEMWISE_ADD,
-    OpType.ELEMWISE_MUL,
-    OpType.LUT_ACT,
-})
-_METADATA_CPU_OPS = frozenset({
-    OpType.NOP,
-    OpType.FLATTEN_RESHAPE,
-})
+def _diagnostic_group_op_types(group: str) -> frozenset[OpType]:
+    return frozenset(OpType[name] for name in operators.diagnostic_group_ops(group))
+
+
+_MAC_OPS = _diagnostic_group_op_types("MAC")
+_NORM_OPS = _diagnostic_group_op_types("NORM")
+_POINTWISE_SIMPLE_OPS = _diagnostic_group_op_types("POINTWISE_SIMPLE")
+_METADATA_CPU_OPS = _diagnostic_group_op_types("METADATA_CPU")
 
 
 # Helpers ------------------------------------------------------------------------------------------

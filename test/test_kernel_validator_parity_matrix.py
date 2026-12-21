@@ -45,6 +45,7 @@ from litenpu.common import (  # noqa: E402
     get_build_dir,
 )
 from litenpu.compiler import _hw_desc_contract_gen as hwd  # noqa: E402
+from test.harness.validator_sources import _validator_sources  # noqa: E402
 from tools import check_layers as cl  # noqa: E402
 from test import test_descriptor_contract_gen as dcg  # noqa: E402
 from test.test_v4_kernel_graph_and_uapi import (  # noqa: E402
@@ -1017,9 +1018,11 @@ class TestKernelValidatorMatrixMetadata(unittest.TestCase):
             "lp_reloc_binding_binding_flags_for_space",
         ):
             self.assertIn(symbol, npu_queue)
-        validator = (
-            REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
-        ).read_text(encoding="utf-8")
+        validator_texts = {
+            src.name: src.read_text(encoding="utf-8")
+            for src in _validator_sources()
+        }
+        validator = "\n".join(validator_texts.values())
         self.assertIn('#include "litenpu_reloc_binding.h"', validator)
         for symbol in (
             "lp_reloc_binding_resolve_target",
@@ -1027,7 +1030,8 @@ class TestKernelValidatorMatrixMetadata(unittest.TestCase):
             "lp_reloc_binding_validate_fields",
         ):
             self.assertIn(symbol, validator)
-        self.assertNotIn("lp_pv_reloc32_field_allowed", validator)
+        for text in validator_texts.values():
+            self.assertNotIn("lp_pv_reloc32_field_allowed", text)
 
     def test_rv32_no_64bit_division_helper_check_retained(self):
         src = (REPO_ROOT / "test/test_v4_kernel_graph_and_uapi.py").read_text(encoding="utf-8")

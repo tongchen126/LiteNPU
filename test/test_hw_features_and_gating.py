@@ -44,6 +44,7 @@ from litenpu.core import (
     WeightUnpacker,
 )
 from test.harness import (
+    _validator_sources,
     build_parametric_spatial2d_onnx,
     build_w4a8_comprehensive_onnx,
     select_model_specs,
@@ -59,9 +60,10 @@ def _compile_v6_loader_probe(work_dir: Path) -> Path:
     probe_dir = work_dir / "v6_loader_probe_build"
     probe_dir.mkdir(parents=True, exist_ok=True)
     inc_dir = _REPO_ROOT / "driver" / "include" / "internal"
+    validator_sources = _validator_sources()
     sources = (
         ("litenpu_plan_loader.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"),
-        ("litenpu_plan_validator.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"),
+        *((f"{src.stem}.o", src) for src in validator_sources),
         ("litenpu_reloc_binding.o", _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
         ("v6_loader_probe.o", _REPO_ROOT / "test" / "c_fixtures" / "v6_loader_probe.c"),
     )
@@ -76,7 +78,7 @@ def _compile_v6_loader_probe(work_dir: Path) -> Path:
     probe_bin = probe_dir / "v6_loader_probe"
     link = subprocess.run(
         [cc, str(probe_dir / "v6_loader_probe.o"), str(probe_dir / "litenpu_plan_loader.o"),
-         str(probe_dir / "litenpu_plan_validator.o"),
+         *[str(probe_dir / f"{src.stem}.o") for src in validator_sources],
          str(probe_dir / "litenpu_reloc_binding.o"),
          "-o", str(probe_bin)],
         capture_output=True, text=True, timeout=120, check=False,

@@ -16,8 +16,8 @@
  * reads the output tensor span, and compares bytes against the expected file.
  *
  * Build: strict `-std=c99 -Wall -Wextra -Werror` for this probe; linked with
- * `litenpu_plan_loader.c`, `litenpu_plan_validator.c`, `backend_mock.c`,
- * `mock_tile_exec.c` (`-pthread`).
+ * `litenpu_plan_loader.c`, the five `litenpu_plan_validator*.c` owner modules,
+ * `backend_mock.c`, `mock_tile_exec.c` (`-pthread`).
  */
 
 #include <errno.h>

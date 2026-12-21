@@ -57,6 +57,7 @@ from litenpu.compiler.layout_normalize import (
     BUFFER_SLOT_WEIGHTS,
     BUFFER_SPACE_IDS,
 )
+from test.harness.validator_sources import _validator_sources
 from test.test_plan_executor_serial import (
     build_micro_gemm_onnx,
     compile_v6_mock_ring_probe,
@@ -69,7 +70,6 @@ from test.test_plan_executor_serial import (
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUILD_DIR = get_build_dir("refactor", "P3A", "contract_tests_1")
 _PROBE_SRC = _REPO_ROOT / "test" / "c_fixtures" / "plan_contract_probe.c"
-_VALIDATOR_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
 _SHARED_BINDING_SRC = (
     _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"
 )
@@ -609,7 +609,7 @@ def _compile_probe(binary_name: str) -> Path | None:
         "-Werror",
         f"-I{_REPO_ROOT / 'driver' / 'include' / 'internal'}",
         str(_PROBE_SRC),
-        str(_VALIDATOR_SRC),
+        *[str(src) for src in _validator_sources()],
         str(_SHARED_BINDING_SRC),
         "-o",
         str(out),
@@ -2105,6 +2105,7 @@ class TestRelocContract(unittest.TestCase):
         required_c_includer_stems = (
             "driver/common/litenpu_reloc_binding",
             "driver/common/litenpu_plan_validator",
+            "driver/common/litenpu_plan_validator_reloc",
             "driver/common/litenpu_plan_loader",
             "driver/common/litenpu_runtime",
             "driver/common/litenpu_scheduler",
@@ -2124,6 +2125,9 @@ class TestRelocContract(unittest.TestCase):
             )
         required_calls = {
             "driver/common/litenpu_plan_validator.c": (
+                "lp_reloc_binding_space_set_base_valid(",
+            ),
+            "driver/common/litenpu_plan_validator_reloc.c": (
                 "lp_reloc_binding_resolve_target(",
                 "lp_reloc_binding_validate_fields(",
             ),

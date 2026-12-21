@@ -52,6 +52,7 @@ from litenpu.common import (
     LayerFlags,
     OpType,
 )
+from litenpu.compiler import _plan_contract_gen as plan_gen
 from litenpu.compiler.emulator_math import (
     align_up,
     anti_conflict_row_stride,
@@ -76,34 +77,34 @@ from litenpu.compiler.emulator_math import (
 
 # Clean-Room v6 Package Wire Reader ----------------------------------------------------------------
 #
-# Wire contract constants are intentionally declared locally so this oracle can decode package
-# bytes without importing any compiler plan/payload/schema module.
+# Wire contract constants come only from the generated pure-constants module
+# `compiler/_plan_contract_gen.py` (no compiler plan/payload/schema module or shared math import).
 
-LITENPU_ERR_BAD_MAGIC = -3
-LITENPU_ERR_BAD_ABI = -4
-LITENPU_ERR_PKG_TRUNCATED = -5
-LITENPU_ERR_CRC_MISMATCH = -6
-LITENPU_ERR_UNSUPPORTED_OP = -9
-LITENPU_ERR_BOUNDS = -14
-LITENPU_ERR_BAD_PACKAGE = -26
-LITENPU_ERR_BAD_PLAN = -27
-LITENPU_ERR_PLAN_COUNT = -28
+LITENPU_ERR_BAD_MAGIC = plan_gen.LITENPU_ERR_BAD_MAGIC
+LITENPU_ERR_BAD_ABI = plan_gen.LITENPU_ERR_BAD_ABI
+LITENPU_ERR_PKG_TRUNCATED = plan_gen.LITENPU_ERR_PKG_TRUNCATED
+LITENPU_ERR_CRC_MISMATCH = plan_gen.LITENPU_ERR_CRC_MISMATCH
+LITENPU_ERR_UNSUPPORTED_OP = plan_gen.LITENPU_ERR_UNSUPPORTED_OP
+LITENPU_ERR_BOUNDS = plan_gen.LITENPU_ERR_BOUNDS
+LITENPU_ERR_BAD_PACKAGE = plan_gen.LITENPU_ERR_BAD_PACKAGE
+LITENPU_ERR_BAD_PLAN = plan_gen.LITENPU_ERR_BAD_PLAN
+LITENPU_ERR_PLAN_COUNT = plan_gen.LITENPU_ERR_PLAN_COUNT
 
-_V6_PKG_MAGIC = 0x4E4E584C
-_V6_PKG_ABI_VERSION = 6
-_V6_PKG_HEADER_BYTES = 128
-_V6_PKG_DIRECTORY_OFFSET = 128
-_V6_PKG_SECTION_ENTRY_BYTES = 32
-_V6_PKG_ALIGNMENT = 64
-_V6_MAX_SECTIONS = 16
-_V6_SECTION_EXEC_PLAN = 1
-_V6_SECTION_TENSORS = 2
-_V6_SECTION_STEPS = 3
-_V6_SECTION_BUFFERS = 4
-_V6_SECTION_TEMPLATES = 5
-_V6_SECTION_RELOCS = 6
-_V6_SECTION_NAMES = 7
-_V6_SECTION_CONSTANTS = 8
+_V6_PKG_MAGIC = plan_gen.LP_PKG_V6_MAGIC
+_V6_PKG_ABI_VERSION = plan_gen.LP_PKG_V6_ABI_VERSION
+_V6_PKG_HEADER_BYTES = plan_gen.LP_PKG_V6_HEADER_BYTES
+_V6_PKG_DIRECTORY_OFFSET = plan_gen.LP_PKG_V6_DIRECTORY_OFFSET
+_V6_PKG_SECTION_ENTRY_BYTES = plan_gen.LP_SECTION_ENTRY_BYTES
+_V6_PKG_ALIGNMENT = plan_gen.LP_PKG_ALIGNMENT
+_V6_MAX_SECTIONS = plan_gen.LP_MAX_SECTIONS
+_V6_SECTION_EXEC_PLAN = plan_gen.LP_SECTION_ID_EXEC_PLAN
+_V6_SECTION_TENSORS = plan_gen.LP_SECTION_ID_TENSORS
+_V6_SECTION_STEPS = plan_gen.LP_SECTION_ID_STEPS
+_V6_SECTION_BUFFERS = plan_gen.LP_SECTION_ID_BUFFERS
+_V6_SECTION_TEMPLATES = plan_gen.LP_SECTION_ID_TEMPLATES
+_V6_SECTION_RELOCS = plan_gen.LP_SECTION_ID_RELOCS
+_V6_SECTION_NAMES = plan_gen.LP_SECTION_ID_NAMES
+_V6_SECTION_CONSTANTS = plan_gen.LP_SECTION_ID_CONSTANTS
 _V6_SECTION_IDS = (
     _V6_SECTION_EXEC_PLAN,
     _V6_SECTION_TENSORS,
@@ -117,35 +118,37 @@ _V6_SECTION_IDS = (
 _V6_REQUIRED_SECTIONS = frozenset(
     sid for sid in _V6_SECTION_IDS if sid != _V6_SECTION_NAMES
 )
-_V6_PLAN_SCHEMA_VERSION = 1
-_V6_MAX_TENSORS = 4096
-_V6_MAX_STEPS = 4096
-_V6_MAX_BUFFERS = 256
-_V6_MAX_TEMPLATES = 4096
-_V6_MAX_RELOCS = 8192
-_V6_MAX_NAME_COUNT = 4096
-_V6_MAX_NAME_BYTES = 64
-_V6_MAX_NAMES_BYTES = 65535
+_V6_PLAN_SCHEMA_VERSION = plan_gen.LP_PLAN_SCHEMA_VERSION
+_V6_MAX_TENSORS = plan_gen.LP_MAX_TENSORS
+_V6_MAX_STEPS = plan_gen.LP_MAX_STEPS
+_V6_MAX_BUFFERS = plan_gen.LP_MAX_BUFFERS
+_V6_MAX_TEMPLATES = plan_gen.LP_MAX_TEMPLATES
+_V6_MAX_RELOCS = plan_gen.LP_MAX_RELOCS
+_V6_MAX_NAME_COUNT = plan_gen.LP_MAX_NAME_COUNT
+_V6_MAX_NAME_BYTES = plan_gen.LP_MAX_NAME_BYTES
+_V6_MAX_NAMES_BYTES = plan_gen.LP_MAX_NAMES_BYTES
+_V6_MAX_DIMS = plan_gen.LP_MAX_DIMS
+_V6_MAX_SPANS = plan_gen.LP_MAX_SPANS
 # Per-step template byte cap matches the updated Phase 4 contract (`max_template_bytes`
 # raised from 4096 to 65536 so large ViT projection steps fit in one COMPUTE_HW step).
-_V6_MAX_TEMPLATE_BYTES = 65536
-_V6_MAX_TEMPLATES_BYTES = 1048576
-_V6_MAX_CONSTANTS_BYTES = 67108864
-_V6_MAX_IO = 127
-_V6_MAX_WAITS_PER_STEP = 64
-_V6_MAX_ACCESS_PER_STEP = 32
-_V6_MAX_TILE_STAGES = 8
-_V6_MAX_STAGE_ACCESS = 32
-_V6_MAX_PIPE_DEPTH = 4
-_V6_MAX_SOURCE_OPS = 65534
-_V6_HW_TILE_DESC_BYTES = 64
+_V6_MAX_TEMPLATE_BYTES = plan_gen.LP_MAX_TEMPLATE_BYTES
+_V6_MAX_TEMPLATES_BYTES = plan_gen.LP_MAX_TEMPLATES_BYTES
+_V6_MAX_CONSTANTS_BYTES = plan_gen.LP_MAX_CONSTANTS_BYTES
+_V6_MAX_IO = plan_gen.LP_MAX_IO
+_V6_MAX_WAITS_PER_STEP = plan_gen.LP_MAX_WAITS_PER_STEP
+_V6_MAX_ACCESS_PER_STEP = plan_gen.LP_MAX_ACCESS_PER_STEP
+_V6_MAX_TILE_STAGES = plan_gen.LP_MAX_TILE_STAGES
+_V6_MAX_STAGE_ACCESS = plan_gen.LP_MAX_STAGE_ACCESS
+_V6_MAX_PIPE_DEPTH = plan_gen.LP_MAX_PIPE_DEPTH
+_V6_MAX_SOURCE_OPS = plan_gen.LP_MAX_SOURCE_OPS
+_V6_HW_TILE_DESC_BYTES = plan_gen.LP_HW_TILE_DESC_BYTES
 
 _V6_HW_GEOMETRY_FMT = "<8IQ"
-_V6_HW_GEOMETRY_BYTES = 40
+_V6_HW_GEOMETRY_BYTES = plan_gen.LP_HW_GEOMETRY_BYTES
 _V6_PLAN_HEADER_FMT = "<12I8H2I4Q4IQ"
-_V6_PLAN_HEADER_BYTES = 128
+_V6_PLAN_HEADER_BYTES = plan_gen.LP_PLAN_HEADER_BYTES
 _V6_SECTION_ENTRY_FMT = "<HHIIIIIQ"
-_V6_TENSOR_DESC_BYTES = 208
+_V6_TENSOR_DESC_BYTES = plan_gen.LP_TENSOR_DESC_BYTES
 _V6_TENSOR_TOP_FMT = "<QIIIIIBBBB"
 _V6_QUANT_DESC_FMT = "<BBHiIIIIII"
 _V6_MEMORY_SPAN_FMT = "<HHIII"
@@ -155,40 +158,71 @@ _V6_TILE_LOOP_FMT = "<IBBHHH"
 _V6_TILE_STAGE_FMT = "<BBHIII"
 _V6_BUFFER_SLOT_FMT = "<HHBBHQII"
 _V6_RELOC_FMT = "<IH2xIBBH"
-_V6_STEP_BYTES = 56
-_V6_ACCESS_BYTES = 16
-_V6_TILE_STAGE_BYTES = 16
-_V6_BUFFER_SLOT_BYTES = 24
-_V6_RELOC_BYTES = 16
+_V6_STEP_BYTES = plan_gen.LP_STEP_BYTES
+_V6_ACCESS_BYTES = plan_gen.LP_ACCESS_BYTES
+_V6_TILE_STAGE_BYTES = plan_gen.LP_TILE_STAGE_BYTES
+_V6_BUFFER_SLOT_BYTES = plan_gen.LP_BUFFER_SLOT_BYTES
+_V6_RELOC_BYTES = plan_gen.LP_RELOC_BYTES
 
-_V6_LCP2_MAGIC = 0x3250434C
-_V6_LCP2_VERSION = 2
-_V6_LCP2_HEADER_BYTES = 64
-_V6_LCP2_HEADER_FMT = "<16I"
-_V6_OP_RECORD_MAGIC = 0x31504F4C
-_V6_OP_RECORD_VERSION = 1
-_V6_OP_RECORD_BYTES = 128
-_V6_OP_RECORD_USED_BYTES = 84
-_V6_OP_RECORD_FMT = "<IHBBBBHHH6H4H6H6I2h2b6B44x"
-_V6_OP_RECORD_SLOT_NONE = 0xFFFF
-_V6_OP_RECORD_SLOT_MAX = 6
-_V6_IO_RECORD_BYTES = 64
-_V6_IO_RECORD_FMT = "<BBBBIIIfIIII24sBBBB"
+_V6_LCP2_MAGIC = plan_gen.LP_CONSTANTS_MAGIC
+_V6_LCP2_VERSION = plan_gen.LP_CONSTANTS_VERSION
+_V6_LCP2_HEADER_BYTES = plan_gen.LP_CONSTANTS_HEADER_BYTES
+_V6_LCP2_HEADER_FMT = plan_gen.LP_CONSTANTS_HEADER_FMT
+_V6_OP_RECORD_MAGIC = plan_gen.LP_OP_RECORD_MAGIC
+_V6_OP_RECORD_VERSION = plan_gen.LP_OP_RECORD_VERSION
+_V6_OP_RECORD_BYTES = plan_gen.LP_OP_RECORD_BYTES
+_V6_OP_RECORD_USED_BYTES = plan_gen.LP_OP_RECORD_USED_BYTES
+_V6_OP_RECORD_FMT = plan_gen.LP_OP_RECORD_FMT
+_V6_OP_RECORD_SLOT_NONE = plan_gen.LP_OP_RECORD_SLOT_NONE
+_V6_OP_RECORD_SLOT_MAX = plan_gen.LP_OP_RECORD_SLOT_MAX
+_V6_IO_RECORD_BYTES = plan_gen.LP_V6_IO_RECORD_BYTES
+_V6_IO_RECORD_FMT = plan_gen.LP_V6_IO_RECORD_FMT
+_V6_EPILOGUE_RECORD_BYTES = plan_gen.LP_EPILOGUE_RECORD_BYTES
 
-_V6_LAYER_SPACE_IN_ONCHIP = 1 << 13
-_V6_LAYER_SPACE_IN2_ONCHIP = 1 << 14
-_V6_LAYER_SPACE_OUT_ONCHIP = 1 << 15
+_V6_LAYER_SPACE_IN_ONCHIP = plan_gen.LP_LAYER_SPACE_IN_ONCHIP
+_V6_LAYER_SPACE_IN2_ONCHIP = plan_gen.LP_LAYER_SPACE_IN2_ONCHIP
+_V6_LAYER_SPACE_OUT_ONCHIP = plan_gen.LP_LAYER_SPACE_OUT_ONCHIP
 _V6_VALID_DTYPE_CODES = frozenset(int(dt) for dt in DType)
-_V6_VALID_LAYOUT_KINDS = frozenset({0, 1, 2, 3})
-_V6_VALID_STEP_KINDS = frozenset(range(0, 9))
-_V6_VALID_ENGINE_IDS = frozenset(range(0, 7))
-_V6_VALID_PAYLOAD_KINDS = frozenset({0, 1})
-_V6_VALID_ACCESS_MODES = frozenset({0, 1, 2})
-_V6_QUANT_MODE_NONE = 0
-_V6_QUANT_MODE_PER_TENSOR_AFFINE = 1
-_V6_QUANT_MODE_PER_TENSOR_SYM = 2
-_V6_QUANT_MODE_PER_CHANNEL_SYM = 3
-_V6_QUANT_MODE_GROUP_SYM = 4
+_V6_VALID_LAYOUT_KINDS = frozenset({
+    plan_gen.LP_LAYOUT_KIND_RAW,
+    plan_gen.LP_LAYOUT_KIND_PADDED_ROW,
+    plan_gen.LP_LAYOUT_KIND_TILED_BLOCKED,
+    plan_gen.LP_LAYOUT_KIND_ONCHIP,
+})
+_V6_VALID_STEP_KINDS = frozenset({
+    plan_gen.LP_STEP_KIND_COMPUTE_HW,
+    plan_gen.LP_STEP_KIND_COMPUTE_CPU,
+    plan_gen.LP_STEP_KIND_COPY_STRIDED,
+    plan_gen.LP_STEP_KIND_PAD_TAIL,
+    plan_gen.LP_STEP_KIND_TRANSPOSE,
+    plan_gen.LP_STEP_KIND_COMPACT_ROWS,
+    plan_gen.LP_STEP_KIND_QUANTIZE,
+    plan_gen.LP_STEP_KIND_DEQUANTIZE,
+    plan_gen.LP_STEP_KIND_SYNC_RANGE,
+})
+_V6_VALID_ENGINE_IDS = frozenset({
+    plan_gen.LP_ENGINE_ID_TILE,
+    plan_gen.LP_ENGINE_ID_DMA2D,
+    plan_gen.LP_ENGINE_ID_NORM_REDUCE,
+    plan_gen.LP_ENGINE_ID_POINTWISE,
+    plan_gen.LP_ENGINE_ID_TRANSPOSE,
+    plan_gen.LP_ENGINE_ID_CPU,
+    plan_gen.LP_ENGINE_ID_SYNC,
+})
+_V6_VALID_PAYLOAD_KINDS = frozenset({
+    plan_gen.LP_PAYLOAD_KIND_NONE,
+    plan_gen.LP_PAYLOAD_KIND_GEMM,
+})
+_V6_VALID_ACCESS_MODES = frozenset({
+    plan_gen.LP_ACCESS_MODE_READ,
+    plan_gen.LP_ACCESS_MODE_WRITE,
+    plan_gen.LP_ACCESS_MODE_RW,
+})
+_V6_QUANT_MODE_NONE = plan_gen.LP_QUANT_MODE_NONE
+_V6_QUANT_MODE_PER_TENSOR_AFFINE = plan_gen.LP_QUANT_MODE_PER_TENSOR_AFFINE
+_V6_QUANT_MODE_PER_TENSOR_SYM = plan_gen.LP_QUANT_MODE_PER_TENSOR_SYM
+_V6_QUANT_MODE_PER_CHANNEL_SYM = plan_gen.LP_QUANT_MODE_PER_CHANNEL_SYM
+_V6_QUANT_MODE_GROUP_SYM = plan_gen.LP_QUANT_MODE_GROUP_SYM
 _V6_VALID_QUANT_MODES = frozenset({
     _V6_QUANT_MODE_NONE,
     _V6_QUANT_MODE_PER_TENSOR_AFFINE,
@@ -196,8 +230,16 @@ _V6_VALID_QUANT_MODES = frozenset({
     _V6_QUANT_MODE_PER_CHANNEL_SYM,
     _V6_QUANT_MODE_GROUP_SYM,
 })
-_V6_VALID_BUFFER_OWNERS = frozenset(range(0, 7))
-_V6_RELOC32_OFFSETS = frozenset({4, 8, 12, 16, 36, 40})
+_V6_VALID_BUFFER_OWNERS = frozenset({
+    plan_gen.LP_BUFFER_OWNER_UNSPECIFIED,
+    plan_gen.LP_BUFFER_OWNER_WEIGHTS,
+    plan_gen.LP_BUFFER_OWNER_ARENA,
+    plan_gen.LP_BUFFER_OWNER_INPUT,
+    plan_gen.LP_BUFFER_OWNER_OUTPUT,
+    plan_gen.LP_BUFFER_OWNER_CONSTANT,
+    plan_gen.LP_BUFFER_OWNER_SCRATCH,
+})
+_V6_RELOC32_OFFSETS = frozenset(plan_gen.LP_HW_TILE_DESC_RELOC32_OFFSETS)
 _V6_RELOC32_FIELD_OFFSETS = _V6_RELOC32_OFFSETS
 
 
@@ -220,8 +262,8 @@ def _v6_crc32(data: bytes) -> int:
 
 
 def _v6_fnv1a64(data: bytes) -> int:
-    h = 14695981039346656037
-    prime = 1099511628211
+    h = plan_gen.LP_HW_GEOMETRY_HASH_FNV1A64_OFFSET_BASIS
+    prime = plan_gen.LP_HW_GEOMETRY_HASH_FNV1A64_PRIME
     for byte in data:
         h ^= int(byte)
         h = (h * prime) & 0xFFFFFFFFFFFFFFFF
@@ -229,7 +271,11 @@ def _v6_fnv1a64(data: bytes) -> int:
 
 
 def _v6_hw_geometry_hash(fields: tuple[int, ...]) -> int:
-    return _v6_fnv1a64(struct.pack("<7I", *[int(v) & 0xFFFFFFFF for v in fields[:7]]))
+    field_count = len(plan_gen.LP_HW_GEOMETRY_FIELDS)
+    return _v6_fnv1a64(struct.pack(
+        f"<{field_count}I",
+        *[int(v) & 0xFFFFFFFF for v in fields[:field_count]],
+    ))
 
 
 @dataclass(frozen=True)
@@ -752,7 +798,7 @@ def _np_dt(dt_code: int) -> np.dtype:
 # Clean-Room v6 Package Parser ---------------------------------------------------------------------
 
 def _v6_parse_hw_geometry(raw: bytes) -> _HwGeometryView:
-    vals = struct.unpack_from(_V6_HW_GEOMETRY_FMT, raw, 0)
+    vals = struct.unpack_from(_V6_HW_GEOMETRY_FMT, raw, plan_gen.LP_HW_GEOMETRY_OFFSET_TILE_M)
     tile_m, tile_n, tile_k, simd_k, lanes_n, dma_bus_width, onchip_arena_bytes, reserved = vals[:8]
     stored_hash = int(vals[8])
     if int(reserved) != 0:
@@ -1276,8 +1322,8 @@ def _v6_parse_tensors(
             layout_kind,
             ndim,
             span_count,
-        ) = struct.unpack_from(_V6_TENSOR_TOP_FMT, raw, 0)
-        quant = struct.unpack_from(_V6_QUANT_DESC_FMT, raw, 32)
+        ) = struct.unpack_from(_V6_TENSOR_TOP_FMT, raw, plan_gen.LP_TENSOR_DESC_OFFSET_ADDR)
+        quant = struct.unpack_from(_V6_QUANT_DESC_FMT, raw, plan_gen.LP_TENSOR_DESC_OFFSET_QUANT)
         (
             q_mode,
             q_flags,
@@ -1290,11 +1336,13 @@ def _v6_parse_tensors(
             q_gs_ref,
             q_zp_ref,
         ) = quant
-        flags, source_op_index, name_ref = struct.unpack_from("<IHH", raw, 64)
-        dims = struct.unpack_from("<6I", raw, 72)
-        elem_strides = struct.unpack_from("<6I", raw, 96)
-        byte_strides = struct.unpack_from("<6I", raw, 120)
-        if int(ndim) > 6:
+        flags, source_op_index, name_ref = struct.unpack_from(
+            "<IHH", raw, plan_gen.LP_TENSOR_DESC_OFFSET_FLAGS
+        )
+        dims = struct.unpack_from("<6I", raw, plan_gen.LP_TENSOR_DESC_OFFSET_DIMS)
+        elem_strides = struct.unpack_from("<6I", raw, plan_gen.LP_TENSOR_DESC_OFFSET_ELEM_STRIDES)
+        byte_strides = struct.unpack_from("<6I", raw, plan_gen.LP_TENSOR_DESC_OFFSET_BYTE_STRIDES)
+        if int(ndim) > _V6_MAX_DIMS:
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} ndim {ndim} exceeds LP_MAX_DIMS", index=idx)
         if int(flags) != 0:
             _v6_fail(
@@ -1311,7 +1359,7 @@ def _v6_parse_tensors(
             )
         if int(dtype) not in _V6_VALID_DTYPE_CODES:
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} has unknown dtype {int(dtype)}", index=idx)
-        if int(span_count) > 4:
+        if int(span_count) > _V6_MAX_SPANS:
             _v6_fail(
                 LITENPU_ERR_BAD_PLAN,
                 f"tensor {idx} span_count {int(span_count)} exceeds LP_MAX_SPANS",
@@ -1319,7 +1367,8 @@ def _v6_parse_tensors(
             )
         spans: list[tuple[int, int, int, int, int]] = []
         for sidx in range(int(span_count)):
-            sp_raw = raw[144 + sidx * 16:144 + (sidx + 1) * 16]
+            span_start = plan_gen.LP_TENSOR_DESC_OFFSET_SPANS + sidx * plan_gen.LP_MEMORY_SPAN_BYTES
+            sp_raw = raw[span_start:span_start + plan_gen.LP_MEMORY_SPAN_BYTES]
             bslot, sflags, soff, slen, sres = struct.unpack(_V6_MEMORY_SPAN_FMT, sp_raw)
             if int(sflags) != 0:
                 _v6_fail(
@@ -1359,7 +1408,7 @@ def _v6_parse_tensors(
                     buffer_size=slot_size,
                 )
             spans.append((int(bslot), int(sflags), int(soff), int(slen), int(sres)))
-        if int(layout_kind) == 3 and int(span_count) == 0:
+        if int(layout_kind) == plan_gen.LP_LAYOUT_KIND_ONCHIP and int(span_count) == 0:
             _v6_fail(
                 LITENPU_ERR_BAD_PLAN,
                 f"tensor {idx} ONCHIP layout requires at least one span",
@@ -1383,7 +1432,7 @@ def _v6_parse_tensors(
             zp_ref=int(q_zp_ref),
             constants_len=constants_len,
         )
-        if int(source_op_index) != 0xFFFF:
+        if int(source_op_index) != plan_gen.LP_SOURCE_OP_INDEX_NONE:
             if int(source_op_index) > _V6_MAX_SOURCE_OPS:
                 _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor[{idx}] source_op_index out of range")
             if source_op_count > 0 and int(source_op_index) >= source_op_count:
@@ -1391,7 +1440,7 @@ def _v6_parse_tensors(
                     LITENPU_ERR_BAD_PLAN,
                     f"tensor[{idx}] source_op_index {int(source_op_index)} exceeds source_op_count",
                 )
-        if int(name_ref) != 0xFFFF and int(name_ref) >= len(names):
+        if int(name_ref) != plan_gen.LP_NAME_REF_NONE and int(name_ref) >= len(names):
             _v6_fail(
                 LITENPU_ERR_BAD_PLAN,
                 f"tensor[{idx}] name_ref {int(name_ref)} out of range",
@@ -1433,7 +1482,7 @@ def _v6_validate_access_entry(
         _v6_fail(LITENPU_ERR_BAD_PLAN, f"{owner} index {index} invalid access mode {mode}")
     if reserved != 0:
         _v6_fail(LITENPU_ERR_BAD_PLAN, f"{owner} index {index} access reserved field must be zero")
-    if flags < 0 or flags > 0xFF:
+    if flags < 0 or flags > plan_gen.LP_ACCESS_FLAG_ALL_MASK:
         _v6_fail(LITENPU_ERR_BAD_PLAN, f"{owner} index {index} access flags out of u8 range")
     if not is_stage and flags != 0:
         _v6_fail(LITENPU_ERR_BAD_PLAN, f"{owner} index {index} step access flags must be zero")
@@ -1443,7 +1492,10 @@ def _v6_validate_access_entry(
             f"{owner} index {index} buffer_slot={bslot} out of range",
         )
     if is_stage:
-        copy_index = (flags >> 0) & 0xFF
+        copy_index = (
+            (flags >> plan_gen.LP_ACCESS_FLAG_COPY_INDEX_SHIFT)
+            & plan_gen.LP_ACCESS_FLAG_COPY_INDEX_MASK
+        )
         if copy_index >= int(buffers[bslot].copies):
             _v6_fail(
                 LITENPU_ERR_BAD_PLAN,
@@ -1544,8 +1596,8 @@ def _v6_parse_steps(
             stage_offset,
             stage_count_s,
             tl_res1,
-        ) = struct.unpack_from(_V6_TILE_LOOP_FMT, data, off + 40)
-        (reserved,) = struct.unpack_from("<I", data, off + 52)
+        ) = struct.unpack_from(_V6_TILE_LOOP_FMT, data, off + plan_gen.LP_STEP_OFFSET_TILE_LOOP)
+        (reserved,) = struct.unpack_from("<I", data, off + plan_gen.LP_STEP_OFFSET_RESERVED)
         if int(tl_res0) != 0 or int(tl_res1) != 0:
             _v6_fail(LITENPU_ERR_BAD_PLAN, "tile_loop reserved fields must be zero", step=i)
         if int(kind) not in _V6_VALID_STEP_KINDS:
@@ -1558,7 +1610,7 @@ def _v6_parse_steps(
                 f"step {i} has unknown payload_kind {int(payload_kind)}",
                 step=i,
             )
-        if int(flags) & ~1:
+        if int(flags) & plan_gen.LP_STEP_FLAGS_RESERVED_MASK:
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} has reserved step flag bits set", step=i)
         if int(reserved) != 0:
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} reserved must be zero", step=i)
@@ -1574,7 +1626,7 @@ def _v6_parse_steps(
             _v6_fail(LITENPU_ERR_BAD_PLAN, "step waits count exceeds limit", step=i)
         if int(access_count_s) > _V6_MAX_ACCESS_PER_STEP:
             _v6_fail(LITENPU_ERR_BAD_PLAN, "step access count exceeds limit", step=i)
-        if int(source_op_index) != 0xFFFF:
+        if int(source_op_index) != plan_gen.LP_SOURCE_OP_INDEX_NONE:
             if int(source_op_index) > _V6_MAX_SOURCE_OPS:
                 _v6_fail(LITENPU_ERR_BAD_PLAN, f"step[{i}] source_op_index out of range")
             if int(plan_header.source_op_count) > 0 and int(source_op_index) >= int(plan_header.source_op_count):
@@ -1582,7 +1634,7 @@ def _v6_parse_steps(
                     LITENPU_ERR_BAD_PLAN,
                     f"step[{i}] source_op_index {int(source_op_index)} exceeds source_op_count",
                 )
-        if int(name_ref) != 0xFFFF and int(name_ref) >= len(names):
+        if int(name_ref) != plan_gen.LP_NAME_REF_NONE and int(name_ref) >= len(names):
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"step[{i}] name_ref {int(name_ref)} out of range")
         waits_on = waits_pool[int(waits_offset):int(waits_offset) + int(waits_count_s)]
         for w in waits_on:
@@ -1617,7 +1669,7 @@ def _v6_parse_steps(
                 stages.append((s_engine, s_lag, s_a_off, s_a_cnt))
         active_loop = int(tile_count) != 0 or int(pipe_depth) != 0 or len(stages) != 0
         if active_loop:
-            if int(kind) != 0:
+            if int(kind) != plan_gen.LP_STEP_KIND_COMPUTE_HW:
                 _v6_fail(
                     LITENPU_ERR_BAD_PLAN,
                     f"step {i} active tile_loop is only allowed on COMPUTE_HW",
@@ -1647,7 +1699,7 @@ def _v6_parse_steps(
                 if s_lag > int(pipe_depth):
                     _v6_fail(LITENPU_ERR_BAD_PLAN, "tile_loop stage lag exceeds pipe_depth", step=i)
                 prev_lag = s_lag
-                if s_engine == 0 and s_lag == 0:
+                if s_engine == plan_gen.LP_ENGINE_ID_TILE and s_lag == 0:
                     has_tile_stage = True
             if not has_tile_stage:
                 _v6_fail(
@@ -1662,8 +1714,8 @@ def _v6_parse_steps(
                 _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} payload range exceeds CONSTANTS", step=i)
         elif p_off > constants_len:
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} payload_offset exceeds CONSTANTS", step=i)
-        if int(payload_kind) == 1:
-            if p_size != 32:
+        if int(payload_kind) == plan_gen.LP_PAYLOAD_KIND_GEMM:
+            if p_size != plan_gen.LP_COMPUTE_PAYLOAD_BYTES:
                 _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} GEMM payload_size must be 32", step=i)
             cp = struct.unpack_from("<8H4I", constants, p_off)
             (
@@ -1683,7 +1735,7 @@ def _v6_parse_steps(
             if int(cp_res0) != 0 or int(cp_res1) != 0:
                 _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} GEMM payload reserved fields must be zero")
             for ref in (cp_in, cp_in2, cp_w, cp_out, cp_epi, cp_lut):
-                if int(ref) != 0xFFFF and int(ref) >= tensor_count:
+                if int(ref) != plan_gen.LP_GEMM_TENSOR_REF_NONE and int(ref) >= tensor_count:
                     _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} GEMM payload tensor ref out of range")
             if int(cp_params_size) > 0 and int(cp_params_off) + int(cp_params_size) > constants_len:
                 _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} GEMM payload params range exceeds CONSTANTS")
@@ -1698,7 +1750,7 @@ def _v6_parse_steps(
                 _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} template range must be 64-byte aligned/multiple", step=i)
         elif t_off > templates_len:
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} template_offset exceeds TEMPLATES", step=i)
-        if active_loop and int(kind) == 0:
+        if active_loop and int(kind) == plan_gen.LP_STEP_KIND_COMPUTE_HW:
             if t_size != int(tile_count) * _V6_HW_TILE_DESC_BYTES:
                 _v6_fail(
                     LITENPU_ERR_BAD_PLAN,
@@ -1749,12 +1801,14 @@ def _v6_parse_relocs(
     for idx in range(count):
         off = idx * _V6_RELOC_BYTES
         raw = data[off:off + _V6_RELOC_BYTES]
-        if raw[6:8] != b"\x00\x00":
+        reloc_pad_start = plan_gen.LP_RELOC_OFFSET_BO_SLOT + struct.calcsize("<H")
+        reloc_pad_end = plan_gen.LP_RELOC_OFFSET_BO_BYTE_OFFSET
+        if raw[reloc_pad_start:reloc_pad_end] != b"\x00" * (reloc_pad_end - reloc_pad_start):
             _v6_fail(LITENPU_ERR_BAD_PACKAGE, "lp_reloc_t alignment padding bytes must be zero", reloc_index=idx)
         t_off, bo_slot, bo_off, width, kind, flags = struct.unpack(_V6_RELOC_FMT, raw)
-        if int(width) not in (32, 64):
+        if int(width) not in (plan_gen.LP_RELOC_WIDTH_32, plan_gen.LP_RELOC_WIDTH_64):
             _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"reloc {idx} has invalid width {int(width)}")
-        if int(kind) not in (0, 1):
+        if int(kind) not in (plan_gen.LP_RELOC_KIND_ABS_BASE, plan_gen.LP_RELOC_KIND_BASE_PLUS_OFFSET):
             _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"reloc {idx} has invalid kind {int(kind)}")
         if int(flags) != 0:
             _v6_fail(LITENPU_ERR_BAD_PACKAGE, "reloc flags must be zero", reloc_index=idx)
@@ -1779,36 +1833,44 @@ def _v6_parse_relocs(
         if end > desc_start + _V6_HW_TILE_DESC_BYTES:
             _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"reloc {idx} crosses 64-byte template boundary", reloc_index=idx)
         intra = start - desc_start
-        (w15,) = struct.unpack_from("<I", templates, desc_start + 60)
-        opcode = (int(w15) >> 28) & 0xF
-        if int(width) == 32:
-            if (intra % 4) != 0 or intra not in _V6_RELOC32_FIELD_OFFSETS:
+        (w15,) = struct.unpack_from(
+            "<I", templates, desc_start + plan_gen.LP_HW_TILE_DESC_W15_OFFSET
+        )
+        opcode = (
+            (int(w15) >> plan_gen.LP_HW_TILE_DESC_OPCODE_SHIFT)
+            & plan_gen.LP_HW_TILE_DESC_OPCODE_MASK
+        )
+        if int(width) == plan_gen.LP_RELOC_WIDTH_32:
+            if (intra % plan_gen.LP_HW_TILE_DESC_WORD_BYTES) != 0 or intra not in _V6_RELOC32_FIELD_OFFSETS:
                 _v6_fail(
                     LITENPU_ERR_BAD_PACKAGE,
                     f"reloc {idx} width=32 target offset {intra} is not an allowed HWTileDesc field",
                     reloc_index=idx,
                 )
-            if opcode != 0:
+            if opcode != plan_gen.LP_HW_TILE_DESC_OP_TILE:
                 _v6_fail(
                     LITENPU_ERR_BAD_PACKAGE,
                     f"reloc {idx} width=32 requires a TILE template (opcode={opcode})",
                     reloc_index=idx,
                 )
         else:
-            if intra != 4:
+            if intra != plan_gen.LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET:
                 _v6_fail(
                     LITENPU_ERR_BAD_PACKAGE,
                     f"reloc {idx} width=64 must target template offset 4 (got {intra})",
                     reloc_index=idx,
                 )
-            if opcode != 1:
+            if opcode != plan_gen.LP_HW_TILE_DESC_OP_SET_BASE:
                 _v6_fail(
                     LITENPU_ERR_BAD_PACKAGE,
                     f"reloc {idx} width=64 is only allowed on OP_SET_BASE templates (opcode={opcode})",
                     reloc_index=idx,
                 )
-            space_id = (int(w15) >> 25) & 0x7
-            if space_id > 6:
+            space_id = (
+                (int(w15) >> plan_gen.LP_HW_TILE_DESC_OP_SPACE_ID_SHIFT)
+                & plan_gen.LP_HW_TILE_DESC_OP_SPACE_ID_MASK
+            )
+            if space_id > plan_gen.LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID:
                 _v6_fail(
                     LITENPU_ERR_BAD_PACKAGE,
                     f"reloc {idx} OP_SET_BASE template has invalid space_id={space_id}",
@@ -1833,25 +1895,13 @@ def _v6_parse_constants_header(constants: bytes) -> _ConstantsHeaderView:
             LITENPU_ERR_BAD_PACKAGE,
             f"CONSTANTS image requires at least {_V6_LCP2_HEADER_BYTES} bytes, got {len(constants)}",
         )
-    vals = struct.unpack_from(_V6_LCP2_HEADER_FMT, constants, 0)
-    header = _ConstantsHeaderView(
-        magic=int(vals[0]),
-        version=int(vals[1]),
-        record_count=int(vals[2]),
-        weights_offset=int(vals[3]),
-        weights_size=int(vals[4]),
-        epilogue_offset=int(vals[5]),
-        epilogue_size=int(vals[6]),
-        params_offset=int(vals[7]),
-        params_size=int(vals[8]),
-        aux_offset=int(vals[9]),
-        aux_size=int(vals[10]),
-        op_records_offset=int(vals[11]),
-        op_records_size=int(vals[12]),
-        io_records_offset=int(vals[13]),
-        io_records_size=int(vals[14]),
-        total_size=int(vals[15]),
+    vals = struct.unpack_from(
+        _V6_LCP2_HEADER_FMT, constants, plan_gen.LP_CONSTANTS_HEADER_OFFSET_MAGIC
     )
+    header = _ConstantsHeaderView(**{
+        name: int(value)
+        for name, value in zip(plan_gen.LP_CONSTANTS_HEADER_FIELDS, vals)
+    })
     if header.magic != _V6_LCP2_MAGIC:
         _v6_fail(
             LITENPU_ERR_BAD_PACKAGE,
@@ -1870,13 +1920,13 @@ def _v6_parse_constants_header(constants: bytes) -> _ConstantsHeaderView:
         )
     if total < _V6_LCP2_HEADER_BYTES or (total % _V6_PKG_ALIGNMENT) != 0:
         _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"CONSTANTS total_size {total} must be 64-byte aligned")
-    regions = (
-        ("weights", header.weights_offset, header.weights_size),
-        ("epilogue", header.epilogue_offset, header.epilogue_size),
-        ("params", header.params_offset, header.params_size),
-        ("aux", header.aux_offset, header.aux_size),
-        ("op_records", header.op_records_offset, header.op_records_size),
-        ("io_records", header.io_records_offset, header.io_records_size),
+    regions = tuple(
+        (
+            name,
+            int(getattr(header, f"{name}_offset")),
+            int(getattr(header, f"{name}_size")),
+        )
+        for name in plan_gen.LP_CONSTANTS_REGION_NAMES
     )
     for name, off, size in regions:
         if off < _V6_LCP2_HEADER_BYTES:
@@ -1907,7 +1957,7 @@ def _v6_parse_constants_header(constants: bytes) -> _ConstantsHeaderView:
     if header.op_records_size != header.record_count * _V6_OP_RECORD_BYTES:
         _v6_fail(
             LITENPU_ERR_BAD_PACKAGE,
-            f"CONSTANTS op_records_size {header.op_records_size} != record_count {header.record_count} * 128",
+            f"CONSTANTS op_records_size {header.op_records_size} != record_count {header.record_count} * _V6_EPILOGUE_RECORD_BYTES8",
         )
     if (header.io_records_size % _V6_IO_RECORD_BYTES) != 0:
         _v6_fail(
@@ -1923,9 +1973,9 @@ def _v6_parse_op_record(raw: bytes, index: int) -> _LayerView:
             LITENPU_ERR_BAD_PACKAGE,
             f"OpRecord {index} must be {_V6_OP_RECORD_BYTES} bytes, got {len(raw)}",
         )
-    vals = struct.unpack(_V6_OP_RECORD_FMT, raw)
-    magic = int(vals[0])
-    version = int(vals[1])
+    vals = dict(zip(plan_gen.LP_OP_RECORD_FIELDS, struct.unpack(_V6_OP_RECORD_FMT, raw)))
+    magic = int(vals["magic"])
+    version = int(vals["version"])
     if magic != _V6_OP_RECORD_MAGIC:
         _v6_fail(
             LITENPU_ERR_BAD_PACKAGE,
@@ -1940,12 +1990,12 @@ def _v6_parse_op_record(raw: bytes, index: int) -> _LayerView:
         )
     if raw[_V6_OP_RECORD_USED_BYTES:] != b"\x00" * (_V6_OP_RECORD_BYTES - _V6_OP_RECORD_USED_BYTES):
         _v6_fail(LITENPU_ERR_BAD_PACKAGE, "OpRecord reserved tail bytes must be zero", index=index)
-    input_slot = int(vals[19])
-    input2_slot = int(vals[20])
-    output_slot = int(vals[21])
-    weight_slot = int(vals[22])
-    epilogue_slot = int(vals[23])
-    reserved_slot = int(vals[24])
+    input_slot = int(vals["input_slot"])
+    input2_slot = int(vals["input2_slot"])
+    output_slot = int(vals["output_slot"])
+    weight_slot = int(vals["weight_slot"])
+    epilogue_slot = int(vals["epilogue_slot"])
+    reserved_slot = int(vals["reserved_slot"])
     if reserved_slot != 0:
         _v6_fail(LITENPU_ERR_BAD_PLAN, "OpRecord reserved_slot must be zero", index=index)
     if input2_slot != _V6_OP_RECORD_SLOT_NONE and input2_slot > _V6_OP_RECORD_SLOT_MAX:
@@ -1958,50 +2008,46 @@ def _v6_parse_op_record(raw: bytes, index: int) -> _LayerView:
     ):
         if slot_val > _V6_OP_RECORD_SLOT_MAX:
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"OpRecord {slot_name}={slot_val} out of range", index=index)
-    clamp_min = int(vals[31])
-    clamp_max = int(vals[32])
-    in_zp = int(vals[33])
-    out_zp = int(vals[34])
     return _LayerView(
-        op_type=int(vals[2]),
-        act_type=int(vals[3]),
-        in_dtype=int(vals[4]),
-        w_dtype=int(vals[5]),
-        out_dtype=int(vals[6]),
-        flags=int(vals[7]),
-        reserved_u16=int(vals[8]),
-        in_h=int(vals[9]),
-        in_w=int(vals[10]),
-        in_c=int(vals[11]),
-        out_h=int(vals[12]),
-        out_w=int(vals[13]),
-        out_c=int(vals[14]),
-        m_padded=int(vals[15]),
-        n_padded=int(vals[16]),
-        k_padded=int(vals[17]),
-        kernel_packed=int(vals[18]),
+        op_type=int(vals["op_type"]),
+        act_type=int(vals["act_type"]),
+        in_dtype=int(vals["in_dtype"]),
+        w_dtype=int(vals["w_dtype"]),
+        out_dtype=int(vals["out_dtype"]),
+        flags=int(vals["layer_flags"]),
+        reserved_u16=int(vals["reserved_u16"]),
+        in_h=int(vals["in_h"]),
+        in_w=int(vals["in_w"]),
+        in_c=int(vals["in_c"]),
+        out_h=int(vals["out_h"]),
+        out_w=int(vals["out_w"]),
+        out_c=int(vals["out_c"]),
+        m_padded=int(vals["m_padded"]),
+        n_padded=int(vals["n_padded"]),
+        k_padded=int(vals["k_padded"]),
+        kernel_packed=int(vals["kernel_packed"]),
         input_slot=input_slot,
         input2_slot=input2_slot,
         output_slot=output_slot,
         weight_slot=weight_slot,
         epilogue_slot=epilogue_slot,
         reserved_slot=reserved_slot,
-        in_arena_off=int(vals[25]),
-        in2_arena_off=int(vals[26]),
-        out_arena_off=int(vals[27]),
-        weight_pkg_off=int(vals[28]),
-        epilogue_pkg_off=int(vals[29]),
-        pads_packed=int(vals[30]),
-        clamp_min=clamp_min,
-        clamp_max=clamp_max,
-        in_zp=in_zp,
-        out_zp=out_zp,
-        reserved0=int(vals[35]),
-        reserved1=int(vals[36]),
-        reserved2=int(vals[37]),
-        reserved3=int(vals[38]),
-        reserved4=int(vals[39]),
-        reserved5=int(vals[40]),
+        in_arena_off=int(vals["in_arena_off"]),
+        in2_arena_off=int(vals["in2_arena_off"]),
+        out_arena_off=int(vals["out_arena_off"]),
+        weight_pkg_off=int(vals["weight_pkg_off"]),
+        epilogue_pkg_off=int(vals["epilogue_pkg_off"]),
+        pads_packed=int(vals["pads_packed"]),
+        clamp_min=int(vals["clamp_min"]),
+        clamp_max=int(vals["clamp_max"]),
+        in_zp=int(vals["in_zp"]),
+        out_zp=int(vals["out_zp"]),
+        reserved0=int(vals["param0"]),
+        reserved1=int(vals["param1"]),
+        reserved2=int(vals["param2"]),
+        reserved3=int(vals["param3"]),
+        reserved4=int(vals["param4"]),
+        reserved5=int(vals["param5"]),
     )
 
 
@@ -2011,21 +2057,24 @@ def _v6_parse_io_record(raw: bytes, index: int) -> _IoView:
             LITENPU_ERR_BAD_PACKAGE,
             f"V6IoRecord {index} must be {_V6_IO_RECORD_BYTES} bytes, got {len(raw)}",
         )
-    fields = struct.unpack(_V6_IO_RECORD_FMT, raw)
-    direction = int(fields[0]) & 0xFF
-    dtype = int(fields[1]) & 0xFF
-    zp_raw = int(fields[2]) & 0xFF
-    ndim = int(fields[3]) & 0xFF
-    arena_offset = int(fields[4])
-    byte_size = int(fields[5])
-    row_stride_bytes = int(fields[6])
-    scale = float(fields[7])
-    shape0, shape1, shape2, shape3 = (int(fields[i]) for i in range(8, 12))
-    name_raw = fields[12]
-    layout = int(fields[13]) & 0xFF
-    prepack_kind = int(fields[14]) & 0xFF
-    prepack_pad_value = int(fields[15]) & 0xFF
-    prepack_flags = int(fields[16]) & 0xFF
+    fields = dict(zip(plan_gen.LP_V6_IO_RECORD_FIELDS, struct.unpack(_V6_IO_RECORD_FMT, raw)))
+    direction = int(fields["direction"]) & 0xFF
+    dtype = int(fields["dtype"]) & 0xFF
+    zp_raw = int(fields["zp"]) & 0xFF
+    ndim = int(fields["ndim"]) & 0xFF
+    arena_offset = int(fields["arena_offset"])
+    byte_size = int(fields["byte_size"])
+    row_stride_bytes = int(fields["row_stride_bytes"])
+    scale = float(fields["scale"])
+    shape0 = int(fields["shape0"])
+    shape1 = int(fields["shape1"])
+    shape2 = int(fields["shape2"])
+    shape3 = int(fields["shape3"])
+    name_raw = fields["name"]
+    layout = int(fields["layout"]) & 0xFF
+    prepack_kind = int(fields["prepack_kind"]) & 0xFF
+    prepack_pad_value = int(fields["prepack_pad_value"]) & 0xFF
+    prepack_flags = int(fields["prepack_flags"]) & 0xFF
     if direction not in (IO_DIR_INPUT, IO_DIR_OUTPUT, IO_DIR_STATE_INOUT):
         _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"V6IoRecord {index} invalid direction {direction}")
     if dtype not in _V6_VALID_DTYPE_CODES:
@@ -2100,7 +2149,9 @@ def _v6_parse_package(raw: bytes) -> _ParsedV6Package:
             "package truncated before magic/ABI fields",
             size=len(raw),
         )
-    magic, abi_version = struct.unpack_from("<II", raw, 0)
+    magic, abi_version = struct.unpack_from(
+        "<II", raw, plan_gen.LP_PKG_V6_HEADER_OFFSET_MAGIC
+    )
     if magic != _V6_PKG_MAGIC:
         _v6_fail(
             LITENPU_ERR_BAD_MAGIC,
@@ -2121,11 +2172,26 @@ def _v6_parse_package(raw: bytes) -> _ParsedV6Package:
             "package truncated before v6 header end",
             size=len(raw),
         )
-    vals = struct.unpack_from("<8I", raw, 0)
+    vals = struct.unpack_from("<8I", raw, plan_gen.LP_PKG_V6_HEADER_OFFSET_MAGIC)
     magic_i, abi_i, header_size, total_size, section_count, pkg_flags, req_features, payload_crc32 = vals
-    hw_geometry = _v6_parse_hw_geometry(raw[32:32 + _V6_HW_GEOMETRY_BYTES])
-    dir_offset, dir_entry_size = struct.unpack_from("<2I", raw, 72)
-    reserved = tuple(int(v) for v in struct.unpack_from("<12I", raw, 80))
+    hw_geometry = _v6_parse_hw_geometry(
+        raw[
+            plan_gen.LP_PKG_V6_HEADER_OFFSET_HW_GEOMETRY:
+            plan_gen.LP_PKG_V6_HEADER_OFFSET_HW_GEOMETRY + plan_gen.LP_HW_GEOMETRY_BYTES
+        ]
+    )
+    dir_offset, dir_entry_size = struct.unpack_from(
+        "<2I", raw, plan_gen.LP_PKG_V6_HEADER_OFFSET_DIRECTORY_OFFSET
+    )
+    reserved_count = (
+        plan_gen.LP_PKG_V6_HEADER_BYTES - plan_gen.LP_PKG_V6_HEADER_OFFSET_RESERVED
+    ) // struct.calcsize("<I")
+    reserved = tuple(
+        int(v)
+        for v in struct.unpack_from(
+            f"<{reserved_count}I", raw, plan_gen.LP_PKG_V6_HEADER_OFFSET_RESERVED
+        )
+    )
     if int(header_size) != _V6_PKG_HEADER_BYTES:
         _v6_fail(
             LITENPU_ERR_BAD_PACKAGE,
@@ -2762,13 +2828,13 @@ def emulate_single_tile(
 
     if per_channel:
         for nl in range(tile_n):
-            rec = ChannelEpilogue.unpack(epilogue_bytes[nl * 12:(nl + 1) * 12])
+            rec = ChannelEpilogue.unpack(epilogue_bytes[nl * _V6_EPILOGUE_RECORD_BYTES:(nl + 1) * _V6_EPILOGUE_RECORD_BYTES])
             eff_bias[nl] = rec.effective_bias
             mult[nl] = rec.mult
             rshift[nl] = rec.rshift
             w_zp[nl] = rec.w_zp
     else:
-        rec = ChannelEpilogue.unpack(epilogue_bytes[:12])
+        rec = ChannelEpilogue.unpack(epilogue_bytes[:_V6_EPILOGUE_RECORD_BYTES])
         eff_bias[:] = rec.effective_bias
         mult[:] = rec.mult
         rshift[:] = rec.rshift
@@ -3077,7 +3143,7 @@ class GoldenTileEmulator:
             tile_k             = self.tile_k,
             simd_k             = self.simd_k,
             lanes_n            = int(geom.lanes_n) if int(geom.lanes_n) > 0 else 8,
-            dma_bus_width      = int(geom.dma_bus_width) if int(geom.dma_bus_width) > 0 else 128,
+            dma_bus_width      = int(geom.dma_bus_width) if int(geom.dma_bus_width) > 0 else _V6_EPILOGUE_RECORD_BYTES8,
             onchip_arena_bytes = max(0, int(geom.onchip_arena_bytes)),
             features           = HWFeature.FULL,
         )
@@ -3319,7 +3385,7 @@ class GoldenTileEmulator:
 
             lut_slice = None
             if fused_lut:
-                epi_rec_bytes = (layer.n_padded * 12) if per_ch else 12
+                epi_rec_bytes = (layer.n_padded * _V6_EPILOGUE_RECORD_BYTES) if per_ch else _V6_EPILOGUE_RECORD_BYTES
                 lut_off = layer.epilogue_pkg_off + align_up(epi_rec_bytes, LITENPU_ALIGN_BYTES)
                 lut_slice = self.epilogue_mv[lut_off:lut_off + 256]
 
@@ -3382,11 +3448,11 @@ class GoldenTileEmulator:
                         offset=w_g_off,
                     ).reshape(n_tiles_g, k_padded // sk, tn, sk)
 
-                epi_g_base = layer.epilogue_pkg_off + (g * n_pad_g * 12 if per_ch else 0)
+                epi_g_base = layer.epilogue_pkg_off + (g * n_pad_g * _V6_EPILOGUE_RECORD_BYTES if per_ch else 0)
 
                 for nt in range(n_tiles_g):
-                    epi_off = epi_g_base + (nt * tn * 12 if per_ch else 0)
-                    epi_len = (tn * 12) if per_ch else 12
+                    epi_off = epi_g_base + (nt * tn * _V6_EPILOGUE_RECORD_BYTES if per_ch else 0)
+                    epi_len = (tn * _V6_EPILOGUE_RECORD_BYTES) if per_ch else _V6_EPILOGUE_RECORD_BYTES
                     epi_slice = self.epilogue_mv[epi_off:epi_off + epi_len]
                     c0_nt, c1_nt = nt * tn, (nt + 1) * tn
 
@@ -3529,7 +3595,7 @@ class GoldenTileEmulator:
             lut_slice = None
             if fused_lut:
                 n_rec_cnt = layer.n_padded if layer.n_padded >= layer.out_c else align_up(layer.out_c, tn)
-                epi_rec_b = (n_rec_cnt * 12) if per_ch else 12
+                epi_rec_b = (n_rec_cnt * _V6_EPILOGUE_RECORD_BYTES) if per_ch else _V6_EPILOGUE_RECORD_BYTES
                 lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_slice = self.epilogue_mv[lut_off:lut_off + 256]
 
@@ -3590,7 +3656,7 @@ class GoldenTileEmulator:
                         else (g * c_out_g + oc_g)
                     ) if per_ch else 0
                     rec = ChannelEpilogue.unpack(
-                        self.epilogue_mv[layer.epilogue_pkg_off + epi_idx * 12:layer.epilogue_pkg_off + (epi_idx + 1) * 12]
+                        self.epilogue_mv[layer.epilogue_pkg_off + epi_idx * _V6_EPILOGUE_RECORD_BYTES:layer.epilogue_pkg_off + (epi_idx + 1) * _V6_EPILOGUE_RECORD_BYTES]
                     )
                     eff_b_g[oc_g] = rec.effective_bias
                     mult_g[oc_g] = rec.mult
@@ -3714,14 +3780,14 @@ class GoldenTileEmulator:
             if per_ch:
                 for c in range(layer.out_c):
                     rec = ChannelEpilogue.unpack(
-                        self.epilogue_mv[layer.epilogue_pkg_off + c * 12:layer.epilogue_pkg_off + (c + 1) * 12]
+                        self.epilogue_mv[layer.epilogue_pkg_off + c * _V6_EPILOGUE_RECORD_BYTES:layer.epilogue_pkg_off + (c + 1) * _V6_EPILOGUE_RECORD_BYTES]
                     )
                     eff_b[c] = rec.effective_bias
                     mult[c] = rec.mult
                     rsh[c] = rec.rshift
                     wzp[c] = rec.w_zp if asym_wzp else 0
             else:
-                rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+                rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
                 eff_b[:] = rec.effective_bias
                 mult[:] = rec.mult
                 rsh[:] = rec.rshift
@@ -3755,7 +3821,7 @@ class GoldenTileEmulator:
             )
             pre_u8 = (q_s8.view(np.uint8) ^ 0x80) if pre_is_u8 else q_s8.view(np.uint8)
             if fused_lut:
-                epi_rec_b = ((layer.n_padded if (LayerFlags.HW_ACCELERATED in flags) else n_pad_w) * 12) if per_ch else 12
+                epi_rec_b = ((layer.n_padded if (LayerFlags.HW_ACCELERATED in flags) else n_pad_w) * _V6_EPILOGUE_RECORD_BYTES) if per_ch else _V6_EPILOGUE_RECORD_BYTES
                 lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_u8 = lut_arr[pre_u8]
@@ -3816,7 +3882,7 @@ class GoldenTileEmulator:
                 for c in range(layer.out_c):
                     idx_e = c if per_ch else 0
                     rec = ChannelEpilogue.unpack(
-                        self.epilogue_mv[layer.epilogue_pkg_off + idx_e * 12:layer.epilogue_pkg_off + (idx_e + 1) * 12]
+                        self.epilogue_mv[layer.epilogue_pkg_off + idx_e * _V6_EPILOGUE_RECORD_BYTES:layer.epilogue_pkg_off + (idx_e + 1) * _V6_EPILOGUE_RECORD_BYTES]
                     )
                     eff_b[c] = rec.effective_bias
                     mult[c] = rec.mult
@@ -3904,7 +3970,7 @@ class GoldenTileEmulator:
                 )
                 pre_u8 = (q_s8.view(np.uint8) ^ 0x80) if pre_is_u8 else q_s8.view(np.uint8)
                 if fused_lut:
-                    epi_rec_b = (layer.out_c * 12) if per_ch else 12
+                    epi_rec_b = (layer.out_c * _V6_EPILOGUE_RECORD_BYTES) if per_ch else _V6_EPILOGUE_RECORD_BYTES
                     lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                     lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                     out_u8 = lut_arr[pre_u8]
@@ -3953,7 +4019,7 @@ class GoldenTileEmulator:
                 layer.in_dtype != pre_dt
             )
             if has_epi:
-                rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+                rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
                 if rec.mult != 0:
                     out_q = requantize_int32(
                         out.astype(np.int32),
@@ -3971,7 +4037,7 @@ class GoldenTileEmulator:
                 out_q = np.clip(out.astype(np.int32), layer.clamp_min, layer.clamp_max).astype(pre_np_dt)
 
             if fused_lut:
-                epi_rec_b = 12 if (req_flag != 0 or (layer.reserved0 == 1 and req_flag == 0)) else 0
+                epi_rec_b = _V6_EPILOGUE_RECORD_BYTES if (req_flag != 0 or (layer.reserved0 == 1 and req_flag == 0)) else 0
                 lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_q = lut_arr[out_q.view(np.uint8)].view(out_np_dt)
@@ -3998,7 +4064,7 @@ class GoldenTileEmulator:
             x = _read_rows_2d(
                 in_mem, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, in_np_dt
             ).reshape(layer.in_h, layer.in_w, layer.in_c)
-            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
             denom = kh * kw
             excl_pad = bool(layer.reserved5 & SUBFLAG_POOL_EXCLUDE_PAD)
 
@@ -4105,8 +4171,8 @@ class GoldenTileEmulator:
             s1_s8 = ((x1_u8 ^ 0x80).view(np.int8) if in1_u8 else x1_u8.view(np.int8)).astype(np.int64)
             s2_s8 = ((x2_u8 ^ 0x80).view(np.int8) if in2_u8 else x2_u8.view(np.int8)).astype(np.int64)
 
-            rec0 = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
-            rec1 = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off + 12:layer.epilogue_pkg_off + 24])
+            rec0 = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
+            rec1 = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES:layer.epilogue_pkg_off + 2 * _V6_EPILOGUE_RECORD_BYTES])
             d1 = s1_s8 + np.int64(rec0.effective_bias)
             d2 = s2_s8 + np.int64(rec1.effective_bias)
             r1, r2 = int(rec0.rshift), int(rec1.rshift)
@@ -4147,7 +4213,7 @@ class GoldenTileEmulator:
             )
             prod = (x1 - zp1) * (x2 - zp2)
 
-            rec0 = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+            rec0 = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
             zp_raw = (layer.out_zp & 0xFF) ^ (0x80 if pre_u8 else 0)
             zp_s = zp_raw - 256 if zp_raw >= 128 else zp_raw
             cmin_s = (int(layer.clamp_min) - 128) if pre_u8 else int(layer.clamp_min)
@@ -4253,7 +4319,7 @@ class GoldenTileEmulator:
             )
             needs_req = (int(layer.reserved1) & 0x0F) != 0
             if needs_req:
-                rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+                rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
                 mult_i32, rsh_u8, eff_in_zp = int(rec.mult), int(rec.rshift), -int(rec.effective_bias)
             else:
                 mult_i32, rsh_u8, eff_in_zp = 0, 0, int(layer.in_zp_val)
@@ -4390,7 +4456,7 @@ class GoldenTileEmulator:
             rsh = np.zeros((n_epi,), dtype=np.uint8)
             for c in range(n_epi):
                 rec = ChannelEpilogue.unpack(
-                    self.epilogue_mv[layer.epilogue_pkg_off + c * 12:layer.epilogue_pkg_off + (c + 1) * 12]
+                    self.epilogue_mv[layer.epilogue_pkg_off + c * _V6_EPILOGUE_RECORD_BYTES:layer.epilogue_pkg_off + (c + 1) * _V6_EPILOGUE_RECORD_BYTES]
                 )
                 eff_b[c] = rec.effective_bias
                 mult[c] = rec.mult
@@ -4398,7 +4464,7 @@ class GoldenTileEmulator:
 
             lut_arr = None
             if fused_lut:
-                epi_rec_b = ((n_padded if hw_accel else n_cols) * 12) if per_ch else 12
+                epi_rec_b = ((n_padded if hw_accel else n_cols) * _V6_EPILOGUE_RECORD_BYTES) if per_ch else _V6_EPILOGUE_RECORD_BYTES
                 lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
 
@@ -4563,7 +4629,7 @@ class GoldenTileEmulator:
             in_np_dt = _np_dt(layer.in_dtype)
             x_2d = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, ch, s1_str, in_np_dt)
 
-            hdr_rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+            hdr_rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
             raw_eps = int(hdr_rec.effective_bias) & 0xFFFFFFFF
             eps_q16 = 1 if raw_eps == 0 else raw_eps
 
@@ -4572,7 +4638,7 @@ class GoldenTileEmulator:
             beta_q16 = np.zeros((n_aff,), dtype=np.int32)
             for c in range(n_aff):
                 aff = ChannelEpilogue.unpack(
-                    self.epilogue_mv[layer.epilogue_pkg_off + (c + 1) * 12:layer.epilogue_pkg_off + (c + 2) * 12]
+                    self.epilogue_mv[layer.epilogue_pkg_off + (c + 1) * _V6_EPILOGUE_RECORD_BYTES:layer.epilogue_pkg_off + (c + 2) * _V6_EPILOGUE_RECORD_BYTES]
                 )
                 gamma_q16[c] = aff.mult
                 beta_q16[c] = aff.effective_bias
@@ -4604,7 +4670,7 @@ class GoldenTileEmulator:
             out_u8 = out_q.view(np.uint8)
             lut_arr = None
             if fused_lut:
-                epi_rec_b = (1 + n_aff) * 12
+                epi_rec_b = (1 + n_aff) * _V6_EPILOGUE_RECORD_BYTES
                 lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_u8 = lut_arr[out_u8]
@@ -4636,7 +4702,7 @@ class GoldenTileEmulator:
 
             in_np_dt = _np_dt(layer.in_dtype)
             x_2d = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, ch, s1_str, in_np_dt)
-            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
             inv_out_q16 = int(rec.effective_bias) & 0xFFFFFFFF
             out_q = eval_softmax_rows_from_params(
                 x                 = x_2d,
@@ -4708,7 +4774,7 @@ class GoldenTileEmulator:
                 val = x_i64.min(axis=axes, keepdims=True)
             else:
                 val = x_i64.sum(axis=axes, keepdims=True)
-            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
             out_q = requantize_int32(
                 val,
                 np.int64(rec.effective_bias),
@@ -4786,7 +4852,7 @@ class GoldenTileEmulator:
             slopes_q16 = np.frombuffer(
                 self.weights_mv, dtype="<i4", count=layer.out_c, offset=layer.weight_pkg_off
             )
-            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + _V6_EPILOGUE_RECORD_BYTES])
             out_q = eval_prelu_integer(
                 x_3d,
                 in_zp      = -int(rec.effective_bias),
@@ -4944,14 +5010,14 @@ def export_golden_tile_vectors(
         weight_tile_packed_i8 = np.ascontiguousarray(w_layer[n_tile].copy())
         w4_unp_nt = gm_unp_nt = gz_unp_nt = None
 
-    epi_off = layer.epilogue_pkg_off + (n_tile * tn * 12 if per_ch else 0)
-    epi_bytes = bytes(emu.epilogue_mv[epi_off:epi_off + (tn * 12 if per_ch else 12)])
+    epi_off = layer.epilogue_pkg_off + (n_tile * tn * _V6_EPILOGUE_RECORD_BYTES if per_ch else 0)
+    epi_bytes = bytes(emu.epilogue_mv[epi_off:epi_off + (tn * _V6_EPILOGUE_RECORD_BYTES if per_ch else _V6_EPILOGUE_RECORD_BYTES)])
     if not per_ch:
         epi_bytes = epi_bytes * tn
 
     lut_bytes = None
     if fused_lut:
-        epi_rec_bytes = (layer.n_padded * 12) if per_ch else 12
+        epi_rec_bytes = (layer.n_padded * _V6_EPILOGUE_RECORD_BYTES) if per_ch else _V6_EPILOGUE_RECORD_BYTES
         lut_off = layer.epilogue_pkg_off + align_up(epi_rec_bytes, LITENPU_ALIGN_BYTES)
         lut_bytes = bytes(emu.epilogue_mv[lut_off:lut_off + 256])
 

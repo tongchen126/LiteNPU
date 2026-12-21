@@ -34,6 +34,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tools import check_layers as cl
+from test.harness.validator_sources import _validator_sources
 
 
 _NEW_PHASE6_RULES = cl.PHASE6_RULES
@@ -375,9 +376,14 @@ class TestPhase6LintRules(unittest.TestCase):
             "LITENPU_FLAG_OP_MODE_SHIFT", {v.symbol for v in wrapper_hits}
         )
 
-        # Real migrated production files remain clean.
+        # Real migrated production files (including all five canonical validator
+        # owner modules from the shared helper) remain clean.
+        validator_rels = tuple(
+            src.relative_to(_REPO_ROOT).as_posix()
+            for src in _validator_sources()
+        )
         for rel in (
-            "driver/common/" + "litenpu_plan_validator" + ".c",
+            *validator_rels,
             "driver/common/" + "litenpu_plan_loader" + ".c",
             "driver/common/" + "litenpu_runtime" + ".c",
             "driver/common/" + "litenpu_diag_core" + ".c",
@@ -464,9 +470,11 @@ class TestPhase6LintRules(unittest.TestCase):
             "compiler/emulator.py",
             "compiler/_hw_desc_contract_gen.py",
             "compiler/_plan_contract_gen.py",
+            "compiler/_op_registry_gen.py",
             "compiler/_contract_gen.py",
             "driver/include/internal/litenpu_hw_desc_contract_gen.h",
             "driver/include/internal/litenpu_plan_contract_gen.h",
+            "driver/include/internal/litenpu_op_registry_gen.h",
             "driver/include/internal/litenpu_capability_gen.h",
             "driver/kernel/include/uapi/litenpu_contract_gen.h",
             "tools/gen_contracts.py",

@@ -95,7 +95,7 @@
     "source_files": [
       {
         "path": "compiler/emulator.py",
-        "sha256": "102155702dc1cd1b40a723da2575e9468de03f05a1b6fdfacb58d03f1dd93c1c"
+        "sha256": "fe91be597ed5c675a99897884d8e50f929f1566d816c04e1c9b05557d9a8b7c4"
       },
       {
         "path": "compiler/emulator_math.py",
@@ -107,7 +107,7 @@
       "compiler/emulator.py",
       "compiler/emulator_math.py"
     ],
-    "source_sha256": "afaedf1c8e0cc253d8ea0ebbee412755293e6301b7bbd03d4f6bcc99223f2ecb"
+    "source_sha256": "9519848fef86b3170e1e6c3c86a370ac864d7426edccc162bd6aa6ca30981e0f"
   },
   "schema": "litenpu_golden_corpus",
   "schema_version": 1

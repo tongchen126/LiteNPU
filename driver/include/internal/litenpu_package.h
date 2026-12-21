@@ -28,6 +28,7 @@
 
 #include "litenpu_types.h"
 #include "litenpu_capability_gen.h"
+#include "litenpu_plan_contract_gen.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -46,26 +47,26 @@ extern "C" {
 /* Package IO View Layout Hints (also mirrored in public `litenpu.h`) --------------------------- */
 
 #ifndef LITENPU_IO_LAYOUT_RAW
-#define LITENPU_IO_LAYOUT_RAW     (0u)
+#define LITENPU_IO_LAYOUT_RAW     LP_IO_LAYOUT_RAW
 #endif
 #ifndef LITENPU_IO_LAYOUT_NCHW
-#define LITENPU_IO_LAYOUT_NCHW    (1u)
+#define LITENPU_IO_LAYOUT_NCHW    LP_IO_LAYOUT_NCHW
 #endif
 #ifndef LITENPU_IO_LAYOUT_NCL
-#define LITENPU_IO_LAYOUT_NCL     (2u)
+#define LITENPU_IO_LAYOUT_NCL     LP_IO_LAYOUT_NCL
 #endif
 #ifndef LITENPU_IO_LAYOUT_NHWC
-#define LITENPU_IO_LAYOUT_NHWC    (3u)
+#define LITENPU_IO_LAYOUT_NHWC    LP_IO_LAYOUT_NHWC
 #endif
 #ifndef LITENPU_IO_LAYOUT_LOGICAL
-#define LITENPU_IO_LAYOUT_LOGICAL (4u)
+#define LITENPU_IO_LAYOUT_LOGICAL LP_IO_LAYOUT_LOGICAL
 #endif
 
 /* v6 V6IoRecord prepack-kind values (`litenpu_io_info_t.prepack_kind`) ------------------------- */
 
 #ifndef LITENPU_IO_PREPACK_NONE
-#define LITENPU_IO_PREPACK_NONE        (0u)
-#define LITENPU_IO_PREPACK_CH_PAD_NHWC (1u)
+#define LITENPU_IO_PREPACK_NONE        LP_IO_PREPACK_NONE
+#define LITENPU_IO_PREPACK_CH_PAD_NHWC LP_IO_PREPACK_CH_PAD_NHWC
 #endif
 
 /* `LITENPU_CHANNEL_EPILOGUE_BYTES` is generated in `litenpu_capability_gen.h`. */

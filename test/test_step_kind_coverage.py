@@ -385,6 +385,36 @@ class TestClosedStepKindContract(unittest.TestCase):
             with self.subTest(representation=label):
                 self.assertFalse(names & forbidden)
 
+    def test_01b_p8s2_op_type_members_alias_and_closed_set_parity(self) -> None:
+        # H2 interface: 32 canonical OpTypes + SOFTMAX alias = 33 __members__.
+        spec_members = list(self.spec["enums"]["op_type"].items())
+        self.assertEqual(len(spec_members), 32)
+        self.assertEqual(len({code for _, code in spec_members}), 32)
+        self.assertEqual(self.spec["enum_aliases"], {"op_type": {"SOFTMAX": "SOFTMAX_FP32"}})
+        members = list(OpType.__members__.items())
+        self.assertEqual(len(members), 33)
+        self.assertEqual(len(list(OpType)), 32)
+        self.assertEqual(len({int(m.value) for m in OpType}), 32)
+        self.assertIs(OpType.SOFTMAX, OpType.SOFTMAX_FP32)
+        self.assertEqual(members, list(plan_gen.LP_OP_TYPE_MEMBERS.items()))
+        self.assertEqual(spec_members, list(plan_gen.LP_OP_TYPE_CODES.items()))
+        self.assertEqual(plan_gen.LP_OP_TYPE_ALIASES, {"SOFTMAX": "SOFTMAX_FP32"})
+        alias_index = [name for name, _ in members].index("SOFTMAX")
+        self.assertEqual([name for name, _ in members][alias_index - 1], "SOFTMAX_FP32")
+        canonical_names = [m.name for m in OpType]
+        self.assertEqual(canonical_names, [name for name, _ in spec_members])
+        self.assertEqual(len(canonical_names), 32)
+        for name, code in spec_members:
+            self.assertEqual(int(OpType[name]), code)
+            self.assertEqual(getattr(plan_gen, f"LP_OP_TYPE_{name}"), code)
+        self.assertEqual(plan_gen.LP_OP_TYPE_SOFTMAX, plan_gen.LP_OP_TYPE_SOFTMAX_FP32)
+        self.assertEqual(int(OpType.SOFTMAX), 0x18)
+
+        # Coverage map is keyed by the 32 canonical OpTypes only (no alias/extra/missing entry).
+        self.assertEqual(len(OPTYPE_STEP_KINDS), 32)
+        self.assertNotIn("SOFTMAX", OPTYPE_STEP_KINDS)
+        self.assertEqual(set(OPTYPE_STEP_KINDS), set(canonical_names))
+
     def test_02_validate_plan_and_parse_accept_all_nine_and_reject_unknown_deterministically(self) -> None:
         # All nine closed kinds are accepted by both in-memory validation and v6 package parsing.
         steps = tuple(

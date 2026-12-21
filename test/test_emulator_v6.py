@@ -76,6 +76,7 @@ _FORBIDDEN_SOURCE_IMPORTS = (
     "litenpu.compiler.plan_payload",
     "litenpu.compiler.plan_schema",
     "litenpu.compiler.layout_normalize",
+    "litenpu.compiler.desc_layout",
     "litenpu.compiler.packer",
     "litenpu.compiler.lowering",
     "litenpu.compiler.lowering_context",
@@ -98,6 +99,7 @@ _FORBIDDEN_FRESH_MODULES = (
     "litenpu.compiler.plan_payload",
     "litenpu.compiler.plan_schema",
     "litenpu.compiler.layout_normalize",
+    "litenpu.compiler.desc_layout",
     "litenpu.compiler.packer",
     "litenpu.compiler.lowering",
     "litenpu.compiler.lowering_context",
@@ -615,6 +617,22 @@ class TestEmulatorV6(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 emulator_imported.add(node.module)
         self.assertIn("litenpu.compiler.emulator_math", emulator_imported)
+        self.assertTrue(
+            any(
+                isinstance(node, ast.ImportFrom) and (
+                    node.module == "litenpu.compiler._plan_contract_gen"
+                    or (
+                        node.module == "litenpu.compiler"
+                        and any(a.name == "_plan_contract_gen" for a in node.names)
+                    )
+                )
+                for node in ast.walk(emulator_tree)
+            ),
+            "emulator.py must consume generated pure plan/wire constants",
+        )
+        self.assertNotIn("litenpu.compiler.desc_layout", emulator_imported)
+        self.assertNotIn("litenpu.compiler.plan_payload", emulator_imported)
+        self.assertNotIn("litenpu.compiler.layout_normalize", emulator_imported)
 
         probe = (
             "import json, sys\n"
@@ -643,6 +661,7 @@ class TestEmulatorV6(unittest.TestCase):
         loaded = set(json.loads(completed.stdout.strip().splitlines()[-1]))
         self.assertIn("litenpu.compiler.emulator", loaded)
         self.assertIn("litenpu.compiler.emulator_math", loaded)
+        self.assertIn("litenpu.compiler._plan_contract_gen", loaded)
         for forbidden in _FORBIDDEN_FRESH_MODULES:
             matches = sorted(
                 mod for mod in loaded

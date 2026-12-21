@@ -18,6 +18,7 @@
 #include "litenpu_liveness.h"
 #include "litenpu_layout.h"
 #include "litenpu_plan_decode.h"
+#include "litenpu_op_registry_gen.h"
 
 /* Named Local Constants ------------------------------------------------------------------------ */
 
@@ -444,53 +445,6 @@ static bool lv_family_supported(uint8_t family)
     }
 }
 
-static uint8_t lv_family_from_op_type(uint8_t op_type)
-{
-    switch ((litenpu_op_t)op_type) {
-    case LITENPU_OP_GEMM:
-    case LITENPU_OP_CONV2D:
-    case LITENPU_OP_DEPTHWISE_CONV2D:
-    case LITENPU_OP_CONV_TRANSPOSE2D:
-    case LITENPU_OP_BATCHED_MATMUL:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_GEMM_CONV;
-    case LITENPU_OP_LAYERNORM:
-    case LITENPU_OP_RMSNORM:
-    case LITENPU_OP_GROUPNORM:
-    case LITENPU_OP_SOFTMAX:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_NORM;
-    case LITENPU_OP_ELEMWISE_ADD:
-    case LITENPU_OP_ELEMWISE_MUL:
-    case LITENPU_OP_LUT_ACT:
-    case LITENPU_OP_PRELU:
-    case LITENPU_OP_WHERE_SELECT:
-    case LITENPU_OP_ARGMAX:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_POINTWISE;
-    case LITENPU_OP_TRANSPOSE_2D:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_TRANSPOSE;
-    case LITENPU_OP_GATHER:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_GATHER;
-    case LITENPU_OP_QUANTIZE_INPUT:
-    case LITENPU_OP_DEQUANTIZE_OUTPUT:
-    case LITENPU_OP_MAXPOOL2D:
-    case LITENPU_OP_AVGPOOL2D:
-    case LITENPU_OP_GLOBAL_AVGPOOL2D:
-    case LITENPU_OP_FLATTEN_RESHAPE:
-    case LITENPU_OP_CONCAT:
-    case LITENPU_OP_SLICE:
-    case LITENPU_OP_RESIZE_NEAREST:
-    case LITENPU_OP_PAD:
-    case LITENPU_OP_GLOBAL_MAXPOOL2D:
-    case LITENPU_OP_RESIZE_BILINEAR:
-    case LITENPU_OP_DEPTH_TO_SPACE:
-    case LITENPU_OP_REDUCE_OP:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_DATA_MOVE;
-    case LITENPU_OP_NOP:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_NONE;
-    default:
-        return (uint8_t)LITENPU_LIVENESS_FAMILY_UNKNOWN;
-    }
-}
-
 /* Validate Result Helper ----------------------------------------------------------------------- */
 
 static void lv_result_clear(litenpu_liveness_result_t *r)
@@ -829,7 +783,7 @@ static uint8_t lv_step_family(
         rec.op_type == (uint8_t)LITENPU_OP_NOP) {
         return (uint8_t)LITENPU_LIVENESS_FAMILY_CPU_FALLBACK;
     }
-    return lv_family_from_op_type(rec.op_type);
+    return lp_op_registry_liveness_family(rec.op_type);
 }
 
 /* Tensor Row Layout Validation ----------------------------------------------------------------- */

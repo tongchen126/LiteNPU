@@ -47,13 +47,14 @@ from litenpu.common import (  # noqa: E402
 from litenpu.compiler import plan_builder as pb  # noqa: E402
 from litenpu.compiler import plan_schema as ps  # noqa: E402
 from litenpu.compiler import _hw_desc_contract_gen as hwd  # noqa: E402
+from test.harness.validator_sources import _validator_sources  # noqa: E402
 from test.test_plan_loader import _build_qdq_gemm_onnx  # noqa: E402
 
 _WORK = Path(get_build_dir("refactor", "P7", "W0_B", "test_loader_validation_context"))
 _INCLUDE_DIR = _REPO_ROOT / "driver" / "include" / "internal"
 _SOURCES = (
     ("litenpu_plan_loader", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"),
-    ("litenpu_plan_validator", _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"),
+    *((src.stem, src) for src in _validator_sources()),
     ("litenpu_reloc_binding", _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
 )
 

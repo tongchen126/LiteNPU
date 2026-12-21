@@ -47,6 +47,7 @@ FORBIDDEN_ORACLE_MODULES: tuple[str, ...] = (
     "litenpu.compiler.plan_payload",
     "litenpu.compiler.plan_schema",
     "litenpu.compiler.layout_normalize",
+    "litenpu.compiler.desc_layout",
     "litenpu.compiler.packer",
     "litenpu.compiler.lowering",
     "litenpu.compiler.lowering_context",
@@ -79,6 +80,7 @@ FORBIDDEN_ORACLE_SYMBOLS: frozenset[str] = frozenset({
     "plan_builder",
     "layout_normalize",
     "layout_normalize_full",
+    "desc_layout",
     "plan_payload",
     "plan_schema",
     "plan_ir",
@@ -253,11 +255,21 @@ ORACLE_FORBIDDEN_DYNAMIC_NAMES: frozenset[str] = frozenset({
 
 ORACLE_FORBIDDEN_RUNTIME_MODULES: tuple[str, ...] = ("builtins", "importlib")
 
+PURE_GENERATED_ORACLE_MODULE = "litenpu.compiler._plan_contract_gen"
+
+
+def _oracle_generated_symbol_allowed(name: str) -> bool:
+    """Generated pure constants module exposes only LP_*/LITENPU_* data constants."""
+    return name.startswith(("LP_", "LITENPU_"))
+
+
 ORACLE_ALLOWED_MODULE_PATHS: frozenset[str] = frozenset({
     "litenpu",
     "litenpu.common",
     "litenpu.compiler",
     "litenpu.compiler.emulator_math",
+    # P8.S2 generated pure constants module (no imports/functions/shared math).
+    PURE_GENERATED_ORACLE_MODULE,
 })
 
 FRESH_IMPORT_FORBIDDEN_MODULES: tuple[str, ...] = (
@@ -267,6 +279,7 @@ FRESH_IMPORT_FORBIDDEN_MODULES: tuple[str, ...] = (
     "litenpu.compiler.plan_payload",
     "litenpu.compiler.plan_schema",
     "litenpu.compiler.layout_normalize",
+    "litenpu.compiler.desc_layout",
     "litenpu.compiler.packer",
     "litenpu.compiler.lowering",
     "litenpu.compiler.lowering_context",
@@ -290,6 +303,7 @@ FRESH_IMPORT_ALLOWED_MODULES: tuple[str, ...] = (
     "litenpu.compiler",
     "litenpu.compiler.emulator",
     "litenpu.compiler.emulator_math",
+    "litenpu.compiler._plan_contract_gen",
 )
 
 _FRESH_IMPORT_PROBE = "\n".join([
@@ -421,7 +435,7 @@ def _oracle_module_bindings(
                     continue
                 local = alias.asname or alias.name
                 candidate = f"{base}.{alias.name}" if base else alias.name
-                if base in ("litenpu.common", "litenpu.compiler.emulator_math"):
+                if base in ("litenpu.common", "litenpu.compiler.emulator_math", "litenpu.compiler._plan_contract_gen"):
                     continue
                 if base == "litenpu":
                     if alias.name in ("common", "compiler") or alias.name in _ORACLE_TOP_LEVEL_PACKAGES:
@@ -546,7 +560,7 @@ def analyze_python_imports(
                 ))
                 return out
             if current == "litenpu.compiler":
-                if next_path == "litenpu.compiler.emulator_math":
+                if next_path == "litenpu.compiler.emulator_math" or next_path in ORACLE_ALLOWED_MODULE_PATHS:
                     current = next_path
                     continue
                 out.append((
@@ -556,6 +570,15 @@ def analyze_python_imports(
                 ))
                 return out
             if _oracle_is_private_math_path(current):
+                return out
+            if current == PURE_GENERATED_ORACLE_MODULE:
+                # Generated pure constants module: only direct LP_*/LITENPU_* constants.
+                if not _oracle_generated_symbol_allowed(attr):
+                    out.append((
+                        f"attribute access to non-constant generated symbol {attr!r} "
+                        f"from {current!r} at line {line}",
+                        attr,
+                    ))
                 return out
             if current.startswith("litenpu.") or _oracle_module_forbidden_prefix(
                 current, forbidden_modules
@@ -681,9 +704,9 @@ def analyze_python_imports(
                                 f"{alias.name!r} at line {getattr(node, 'lineno', 0)}"
                             )
                     elif base_canon == "litenpu.compiler":
-                        if alias.name == "emulator_math":
-                            continue
                         candidate = f"{base_canon}.{alias.name}"
+                        if alias.name == "emulator_math" or candidate in ORACLE_ALLOWED_MODULE_PATHS:
+                            continue
                         if _oracle_module_forbidden_prefix(candidate, forbidden_modules) is None:
                             violations.append(
                                 f"from 'litenpu.compiler' imports non-oracle compiler "
@@ -696,6 +719,12 @@ def analyze_python_imports(
                             )
                     elif base_canon == "litenpu.compiler.emulator_math":
                         continue
+                    elif base_canon == PURE_GENERATED_ORACLE_MODULE:
+                        if not _oracle_generated_symbol_allowed(alias.name):
+                            violations.append(
+                                f"from {base_canon!r} imports non-constant generated symbol "
+                                f"{alias.name!r} at line {getattr(node, 'lineno', 0)}"
+                            )
                     elif (
                         alias.name in ORACLE_FORBIDDEN_SHARED_SYMBOLS
                         and base_canon != "litenpu.compiler.emulator_math"
@@ -905,6 +934,82 @@ class TestOracleIndependence(unittest.TestCase):
                 f"{rel.as_posix()} oracle independence violation(s):\n" + "\n".join(violations),
             )
 
+    def test_p8s2_generated_constants_module_is_pure_data_and_oracle_allowed(self) -> None:
+        gen_path = _REPO_ROOT / Path("compiler") / "_plan_contract_gen.py"
+        self.assertTrue(gen_path.is_file())
+        gen_source = gen_path.read_text(encoding="utf-8")
+        gen_tree = ast.parse(gen_source)
+        # Generated constants module is pure data: only top-level constant assignments and
+        # the trailing `__all__` assignment; no imports/functions/classes/calls/lambdas.
+        self.assertTrue(gen_tree.body)
+        future_annotation_imports = 0
+        for idx, node in enumerate(gen_tree.body):
+            if idx == 0 and isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                continue  # module docstring
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__" and [a.name for a in node.names] == ["annotations"]:
+                future_annotation_imports += 1
+                continue
+            self.assertIsInstance(node, ast.Assign, f"unexpected top-level node {type(node).__name__}")
+        self.assertLessEqual(future_annotation_imports, 1)
+        forbidden_nodes = (
+            ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef,
+            ast.ClassDef, ast.Call, ast.Lambda,
+        )
+        all_export_nodes = set(map(id, ast.walk(gen_tree.body[-1])))  # `__all__ = [...]`
+        for node in ast.walk(gen_tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                continue
+            if isinstance(node, ast.Call) and id(node) in all_export_nodes:
+                continue
+            self.assertNotIsInstance(
+                node, forbidden_nodes,
+                f"generated _plan_contract_gen.py must stay pure constants (found {type(node).__name__})",
+            )
+        self.assertIn("litenpu.compiler._plan_contract_gen", ORACLE_ALLOWED_MODULE_PATHS)
+        positive_sources = (
+            "from litenpu.compiler import _plan_contract_gen as pg\nx = pg.LP_CONSTANTS_MAGIC\n",
+            "from litenpu.compiler._plan_contract_gen import LP_OP_TYPE_GEMM\nx = LP_OP_TYPE_GEMM\n",
+            "from litenpu.compiler import _plan_contract_gen as pg\nx = pg.LP_OP_TYPE_SOFTMAX + pg.LP_OP_RECORD_BYTES\n",
+            "from litenpu.compiler._plan_contract_gen import LITENPU_ERR_BAD_MAGIC\nx = LITENPU_ERR_BAD_MAGIC\n",
+        )
+        from tools import check_layers as cl
+        for source in positive_sources:
+            with self.subTest(positive=source.strip()):
+                self.assertEqual(
+                    analyze_python_imports(
+                        source,
+                        forbidden_modules=FORBIDDEN_ORACLE_MODULES,
+                        oracle_shared_guard=True,
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    cl._scan_oracle_shared_symbols("compiler/emulator.py", ast.parse(source)),
+                    [],
+                )
+        # Similar-looking non-generated compiler/layout modules (including desc_layout) remain rejected.
+        for source in (
+            "from litenpu.compiler import desc_layout as d\nx = d.out_stride\n",
+            "from litenpu.compiler import plan_payload as p\nx = p.OP_RECORD_MAGIC\n",
+            "from litenpu.compiler import _plan_contract_gen as pg\nx = getattr(pg, 'LP_OP_TYPE_GEMM')\n",
+            "from litenpu.compiler import _plan_contract_gen as pg\nx = pg.__builtins__\n",
+            "from litenpu.compiler import _plan_contract_gen as pg\nx = pg.annotations\n",
+            "from litenpu.compiler._plan_contract_gen import __builtins__\nx = __builtins__\n",
+        ):
+            with self.subTest(negative=source.strip()):
+                self.assertNotEqual(
+                    analyze_python_imports(
+                        source,
+                        forbidden_modules=FORBIDDEN_ORACLE_MODULES,
+                        oracle_shared_guard=True,
+                    ),
+                    [],
+                )
+                self.assertNotEqual(
+                    cl._scan_oracle_shared_symbols("compiler/emulator.py", ast.parse(source)),
+                    [],
+                )
+
     def test_fresh_process_emulator_import_does_not_load_forbidden_modules(self) -> None:
         # Fresh interpreter catches transitive package imports (e.g. compiler/__init__)
         # that the source-AST check above cannot observe.
@@ -986,6 +1091,7 @@ class TestOracleIndependence(unittest.TestCase):
             "from litenpu.compiler.plan_builder import build_v6_plan_from_compiled",
             "from litenpu.compiler.plan_emitter import emit_step_templates",
             "from litenpu.compiler import layout_normalize",
+            "from litenpu.compiler import desc_layout",
             "from litenpu.compiler import plan_payload",
             "from litenpu.compiler.packer import parse_package",
             "from litenpu.compiler.lowering import lower_graph_ir",
@@ -1003,6 +1109,7 @@ class TestOracleIndependence(unittest.TestCase):
             "plan_builder",
             "plan_emitter",
             "layout_normalize",
+            "desc_layout",
             "plan_payload",
             "packer",
             "lowering",

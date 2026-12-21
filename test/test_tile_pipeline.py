@@ -37,6 +37,7 @@ from litenpu.common import DescOpcode, get_build_dir, get_tool_env
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from test.harness import mock_plan_runtime as mpr
+from test.harness.validator_sources import _validator_sources
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1387,7 +1388,6 @@ class TileLoopCValidatorParityTests(_PlanErrorAssertions, unittest.TestCase):
             raise unittest.SkipTest("No host C compiler available for C validator parity probe.")
         _ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
         lib_path = _ARTIFACT_DIR / "liblitenpu_plan_validator_probe.so"
-        src = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
         include = _REPO_ROOT / "driver" / "include" / "internal"
         proc = subprocess.run(
             [
@@ -1397,7 +1397,7 @@ class TileLoopCValidatorParityTests(_PlanErrorAssertions, unittest.TestCase):
                 "-std=c99",
                 "-I",
                 str(include),
-                str(src),
+                *[str(src) for src in _validator_sources()],
                 str(_REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
                 "-o",
                 str(lib_path),
@@ -1408,7 +1408,7 @@ class TileLoopCValidatorParityTests(_PlanErrorAssertions, unittest.TestCase):
         )
         if proc.returncode != 0:
             raise AssertionError(
-                f"failed to compile litenpu_plan_validator.c probe:\n"
+                f"failed to compile litenpu_plan_validator*.c probe:\n"
                 f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
             )
         lib = ctypes.CDLL(str(lib_path))

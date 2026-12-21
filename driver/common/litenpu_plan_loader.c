@@ -6,7 +6,8 @@
  *
  * Phase 4 zero-allocation v6 package loader, typed views, admission
  * accounting, and binding/relocation application. Package validation (including
- * tensor/layout/quant view hardening) lives in `litenpu_plan_validator.c`.
+ * tensor/layout/quant view hardening) lives in the five
+ * `litenpu_plan_validator*.c` owner modules.
  *
  * Freestanding C99: no allocation, no libc/POSIX I/O, no mutable global state,
  * no dynamic hooks or function pointers. All wire bytes are decoded through

@@ -39,6 +39,20 @@ def _load_contract_gen():
 _CONTRACT_GEN = _load_contract_gen()
 
 
+def _load_plan_contract_gen():
+    """Load generated plan/operator/wire constants directly by path (no compiler package import)."""
+    gen_path = Path(__file__).resolve().parent / "compiler" / "_plan_contract_gen.py"
+    spec = importlib.util.spec_from_file_location("_litenpu_plan_contract_gen", gen_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load generated plan contract module {gen_path.name}.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_PLAN_GEN = _load_plan_contract_gen()
+
+
 def _load_hw_desc_contract_gen():
     """Load the generated HWTileDesc descriptor contract module directly by path."""
     gen_path = Path(__file__).resolve().parent / "compiler" / "_hw_desc_contract_gen.py"
@@ -316,107 +330,75 @@ class DType(IntEnum):
 
 class QuantScheme(IntEnum):
     """Quantization scale/zero-point granularity."""
-    NONE              = 0
-    PER_TENSOR_AFFINE = 1  # Single scale + zero-point for the whole tensor.
-    PER_TENSOR_SYM    = 2  # Single scale, zero_point == 0.
-    PER_CHANNEL_SYM   = 3  # Per-output-channel scale[n], zero_point == 0 (standard ONNX QDQ weights).
-    GROUP_SYM         = 4  # Group-wise symmetric scale along K (INT4 / UINT4 W4A8, `LayerFlags.GROUP_QUANT`).
+    NONE              = _PLAN_GEN.LP_QUANT_MODE_NONE
+    PER_TENSOR_AFFINE = _PLAN_GEN.LP_QUANT_MODE_PER_TENSOR_AFFINE  # Single scale + zero-point for the whole tensor.
+    PER_TENSOR_SYM    = _PLAN_GEN.LP_QUANT_MODE_PER_TENSOR_SYM  # Single scale, zero_point == 0.
+    PER_CHANNEL_SYM   = _PLAN_GEN.LP_QUANT_MODE_PER_CHANNEL_SYM  # Per-output-channel scale[n], zero_point == 0 (standard ONNX QDQ weights).
+    GROUP_SYM         = _PLAN_GEN.LP_QUANT_MODE_GROUP_SYM  # Group-wise symmetric scale along K (INT4 / UINT4 W4A8, `LayerFlags.GROUP_QUANT`).
 
 
-class OpType(IntEnum):
-    """Topological graph operator codes executed by either Hardware Tile Engine or C soft-core."""
-    NOP               = 0x00
-    # Hardware-accelerated dense / convolutional / matrix operators (lowered to Tile Engine):
-    GEMM              = 0x01  # Linear / Gemm / MatMul.
-    CONV2D            = 0x02  # 2D Convolution (lowered via NHWC im2col / 1x1 direct GEMM / grouped).
-    DEPTHWISE_CONV2D  = 0x03  # Channel-wise spatial convolution (`group == C`).
-    CONV_TRANSPOSE2D  = 0x04  # Transposed 2D convolution.
-    BATCHED_MATMUL    = 0x05  # Dynamic activation x activation MatMul (`A @ B` or `A @ B^T`).
-    # Pointwise, spatial, DMA, normalization & C soft-core fallback operators:
-    QUANTIZE_INPUT    = 0x10  # Optional FP32/UINT8 -> INT8 entry quantization.
-    DEQUANTIZE_OUTPUT = 0x11  # Optional INT8 -> FP32 exit dequantization.
-    MAXPOOL2D         = 0x12
-    AVGPOOL2D         = 0x13
-    GLOBAL_AVGPOOL2D  = 0x14
-    FLATTEN_RESHAPE   = 0x15  # Zero-copy arena alias when contiguous, else memcpy.
-    ELEMWISE_ADD      = 0x16  # Residual Add with dual-input requantization.
-    ARGMAX            = 0x17
-    SOFTMAX_FP32      = 0x18  # Deterministic LUT+integer Softmax (quantized or exit float).
-    SOFTMAX           = 0x18
-    ELEMWISE_MUL      = 0x19  # Elementwise / broadcast `[1,1,C]` multiply + fixed-point rescale.
-    LUT_ACT           = 0x1A  # Standalone 256B programmable activation / rescale lookup table.
-    CONCAT            = 0x1B  # Channel / spatial concatenation (per-branch offset write).
-    SLICE             = 0x1C  # Strided channel / spatial slice.
-    RESIZE_NEAREST    = 0x1D  # Integer-scale nearest-neighbor upsampling (`sh x sw`).
-    PAD               = 0x1E  # Constant `pad_val` spatial / channel padding.
-    TRANSPOSE_2D      = 0x1F  # 2D matrix transpose `[M, N] -> [N, M]`.
-    LAYERNORM         = 0x20  # Row-wise LayerNormalization.
-    RMSNORM           = 0x21  # Row-wise RMSNormalization.
-    GATHER            = 0x22  # Axis-0 row/embedding table gather (`DMAOpSubMode.GATHER_ROWS`).
-    GLOBAL_MAXPOOL2D  = 0x23  # Global 2D MaxPool (reduces HxW -> 1x1).
-    RESIZE_BILINEAR   = 0x24  # Deterministic Q16 integer bilinear spatial upsampling.
-    DEPTH_TO_SPACE    = 0x25  # PixelShuffle / DepthToSpace & SpaceToDepth (`D2S_FLAG_*`).
-    GROUPNORM         = 0x26  # Channel GroupNormalization (`aux_u16 = num_groups`).
-    REDUCE_OP         = 0x27  # General tensor reduction (`REDUCE_MODE_*`: MEAN/MAX/MIN/SUM).
-    WHERE_SELECT      = 0x28  # Elementwise ternary select (`cond ? x : y`).
-    PRELU             = 0x29  # Parametric ReLU (`x >= 0 ? x : alpha * x`).
+# Generated from `spec/plan_contract.json` `enums.op_type` + `enum_aliases.op_type`
+# (32 canonical codes + `SOFTMAX -> SOFTMAX_FP32` alias = 33 members).
+OpType = IntEnum("OpType", _PLAN_GEN.LP_OP_TYPE_MEMBERS)
+OpType.__module__ = __name__
+OpType.__doc__ = "Topological graph operator codes executed by either Hardware Tile Engine or C soft-core."
 
 
 class ActType(IntEnum):
     """Fused activation / clamp mode applied in the Tile Engine epilogue before clamp(qmin, qmax)."""
-    NONE   = 0  # Clamp strictly to [qmin, qmax].
-    RELU   = 1  # Clamp to [max(qmin, zp_out), qmax].
-    RELU6  = 2  # Clamp to [zp_out, q_six] using layer clamp_min / clamp_max.
-    CLAMP  = 3  # Explicit [clamp_min, clamp_max].
+    NONE   = _PLAN_GEN.LP_ACT_TYPE_NONE  # Clamp strictly to [qmin, qmax].
+    RELU   = _PLAN_GEN.LP_ACT_TYPE_RELU  # Clamp to [max(qmin, zp_out), qmax].
+    RELU6  = _PLAN_GEN.LP_ACT_TYPE_RELU6  # Clamp to [zp_out, q_six] using layer clamp_min / clamp_max.
+    CLAMP  = _PLAN_GEN.LP_ACT_TYPE_CLAMP  # Explicit [clamp_min, clamp_max].
 
 
 # LayerFlags (`uint16`):
 class LayerFlags(IntFlag):
     """Per-layer execution and layout flags."""
-    NONE            = 0
-    HW_ACCELERATED  = 1 << 0   # Dispatch to FPGA Tile Engine (0 = run on VexRiscv C fallback).
-    PER_CHANNEL_REQ = 1 << 1   # Read per-output-channel (bias, mult, shift) table from epilogue_off.
-    IM2COL_NEEDED   = 1 << 2   # Materialize NHWC im2col patch buffer in scratch arena before GEMM.
-    IN_PLACE_ALIAS  = 1 << 3   # Zero-copy view (e.g. Flatten / Reshape).
-    FUSED_LUT       = 1 << 4   # Chain 256B programmable activation LUT after epilogue clamp.
-    STRIDED_IN      = 1 << 5   # Input tensor rows stored at `align_up(in_c, tile_n)` byte stride.
-    STRIDED_OUT     = 1 << 6   # Keep `n_padded` output row stride in arena (elides compact_rows).
-    BROADCAST_IN2   = 1 << 7   # Secondary input `in2` broadcasts `[1, 1, C]` across `M = H * W` rows.
-    ASYM_WEIGHT_ZP  = 1 << 8   # Non-zero signed weight / RHS zero-point compensated via `row_sum_x`.
-    GROUP_QUANT     = 1 << 9   # Group-wise quantization scale along K (`W4A8`).
-    TRANSPOSE_B     = 1 << 10  # Dynamic `BATCHED_MATMUL` RHS stored as `[N, K]` (`A @ B^T`).
-    SPATIAL_IM2COL  = 1 << 11  # On-the-fly hardware 2D sliding-window im2col (`SPATIAL2D`).
-    PAD64_IN        = 1 << 12  # Input 1 physical row stride includes `+64B` anti-conflict padding (`align_up(s, 64) + 64`).
-    PAD64_OUT       = 1 << 13  # Output physical row stride includes `+64B` anti-conflict padding (`align_up(s, 64) + 64`).
-    TILE_BLOCKED_IN = 1 << 14  # Input 1 stored in `[ceil(M/TM), ceil(K/TK), TM, TK]` contiguous 256B tile blocks.
-    TILE_BLOCKED_OUT = 1 << 15 # Output stored in `[ceil(M/TM), ceil(N/TN), TM, TN]` contiguous 256B tile blocks.
+    NONE            = _PLAN_GEN.LP_LAYER_FLAG_NONE
+    HW_ACCELERATED  = _PLAN_GEN.LP_LAYER_FLAG_HW_ACCELERATED  # Dispatch to FPGA Tile Engine (0 = run on VexRiscv C fallback).
+    PER_CHANNEL_REQ = _PLAN_GEN.LP_LAYER_FLAG_PER_CHANNEL_REQ  # Read per-output-channel (bias, mult, shift) table from epilogue_off.
+    IM2COL_NEEDED   = _PLAN_GEN.LP_LAYER_FLAG_IM2COL_NEEDED  # Materialize NHWC im2col patch buffer in scratch arena before GEMM.
+    IN_PLACE_ALIAS  = _PLAN_GEN.LP_LAYER_FLAG_IN_PLACE_ALIAS  # Zero-copy view (e.g. Flatten / Reshape).
+    FUSED_LUT       = _PLAN_GEN.LP_LAYER_FLAG_FUSED_LUT  # Chain 256B programmable activation LUT after epilogue clamp.
+    STRIDED_IN      = _PLAN_GEN.LP_LAYER_FLAG_STRIDED_IN  # Input tensor rows stored at `align_up(in_c, tile_n)` byte stride.
+    STRIDED_OUT     = _PLAN_GEN.LP_LAYER_FLAG_STRIDED_OUT  # Keep `n_padded` output row stride in arena (elides compact_rows).
+    BROADCAST_IN2   = _PLAN_GEN.LP_LAYER_FLAG_BROADCAST_IN2  # Secondary input `in2` broadcasts `[1, 1, C]` across `M = H * W` rows.
+    ASYM_WEIGHT_ZP  = _PLAN_GEN.LP_LAYER_FLAG_ASYM_WEIGHT_ZP  # Non-zero signed weight / RHS zero-point compensated via `row_sum_x`.
+    GROUP_QUANT     = _PLAN_GEN.LP_LAYER_FLAG_GROUP_QUANT  # Group-wise quantization scale along K (`W4A8`).
+    TRANSPOSE_B     = _PLAN_GEN.LP_LAYER_FLAG_TRANSPOSE_B  # Dynamic `BATCHED_MATMUL` RHS stored as `[N, K]` (`A @ B^T`).
+    SPATIAL_IM2COL  = _PLAN_GEN.LP_LAYER_FLAG_SPATIAL_IM2COL  # On-the-fly hardware 2D sliding-window im2col (`SPATIAL2D`).
+    PAD64_IN        = _PLAN_GEN.LP_LAYER_FLAG_PAD64_IN  # Input 1 physical row stride includes `+64B` anti-conflict padding (`align_up(s, 64) + 64`).
+    PAD64_OUT       = _PLAN_GEN.LP_LAYER_FLAG_PAD64_OUT  # Output physical row stride includes `+64B` anti-conflict padding (`align_up(s, 64) + 64`).
+    TILE_BLOCKED_IN = _PLAN_GEN.LP_LAYER_FLAG_TILE_BLOCKED_IN  # Input 1 stored in `[ceil(M/TM), ceil(K/TK), TM, TK]` contiguous 256B tile blocks.
+    TILE_BLOCKED_OUT = _PLAN_GEN.LP_LAYER_FLAG_TILE_BLOCKED_OUT  # Output stored in `[ceil(M/TM), ceil(N/TN), TM, TN]` contiguous 256B tile blocks.
 
 
 # LayerDesc `reserved5` (`sub_flags`) bit definitions:
-SUBFLAG_IN2_UINT8        = 1 << 0
-SUBFLAG_STRIDED_IN2      = 1 << 1
-SUBFLAG_PRE_LUT_UINT8    = 1 << 2
-SUBFLAG_POOL_EXCLUDE_PAD = 1 << 3
-SUBFLAG_AXIS_H           = 1 << 4
-SUBFLAG_AXIS_W           = 1 << 5
-SUBFLAG_FLAT_STREAM      = 1 << 6
-SUBFLAG_DECONV_INTERLEAVE = 1 << 7
+SUBFLAG_IN2_UINT8        = _PLAN_GEN.LP_SUBFLAG_IN2_UINT8
+SUBFLAG_STRIDED_IN2      = _PLAN_GEN.LP_SUBFLAG_STRIDED_IN2
+SUBFLAG_PRE_LUT_UINT8    = _PLAN_GEN.LP_SUBFLAG_PRE_LUT_UINT8
+SUBFLAG_POOL_EXCLUDE_PAD = _PLAN_GEN.LP_SUBFLAG_POOL_EXCLUDE_PAD
+SUBFLAG_AXIS_H           = _PLAN_GEN.LP_SUBFLAG_AXIS_H
+SUBFLAG_AXIS_W           = _PLAN_GEN.LP_SUBFLAG_AXIS_W
+SUBFLAG_FLAT_STREAM      = _PLAN_GEN.LP_SUBFLAG_FLAT_STREAM
+SUBFLAG_DECONV_INTERLEAVE = _PLAN_GEN.LP_SUBFLAG_DECONV_INTERLEAVE
 
 # `window_cfg[7:0]` auxiliary mode bits for `SPATIAL2D` ops:
-SPATIAL_AUX_GLOBAL_POOL  = 1 << 0
-SPATIAL_AUX_EXCLUDE_PAD  = 1 << 1
-SPATIAL_AUX_POOL_BYPASS  = 1 << 2
-SPATIAL_AUX_CACHE_RESET  = 1 << 3  # Invalidate `Spatial2DUnit` on-chip Block RAM line buffer before tile.
+SPATIAL_AUX_GLOBAL_POOL  = _PLAN_GEN.LP_SPATIAL_AUX_GLOBAL_POOL
+SPATIAL_AUX_EXCLUDE_PAD  = _PLAN_GEN.LP_SPATIAL_AUX_EXCLUDE_PAD
+SPATIAL_AUX_POOL_BYPASS  = _PLAN_GEN.LP_SPATIAL_AUX_POOL_BYPASS
+SPATIAL_AUX_CACHE_RESET  = _PLAN_GEN.LP_SPATIAL_AUX_CACHE_RESET  # Invalidate `Spatial2DUnit` on-chip Block RAM line buffer before tile.
 
 # `window_cfg[7:0]` auxiliary mode bits for `NormReduceEngine` (`HWOpMode.ROW_SOFTMAX`):
-NORM_AUX_CAUSAL_ROW_INC  = 1 << 0  # `row_c_valid(r) = min(max_c_valid, c_valid_base + r)` causal mask.
+NORM_AUX_CAUSAL_ROW_INC  = _PLAN_GEN.LP_NORM_AUX_CAUSAL_ROW_INC  # `row_c_valid(r) = min(max_c_valid, c_valid_base + r)` causal mask.
 
 
 # `LayerDesc.out_dtype` (`uint16`) high bits `[15:13]` encoding On-Chip Scratchpad (`AddrSpaceID.ONCHIP = 7`):
 #   `[7:0] = DType`, `[10:8] = QuantScheme`, `[13] = in_onchip`, `[14] = in2_onchip`, `[15] = out_onchip`.
-LAYER_SPACE_IN_ONCHIP  = 1 << 13
-LAYER_SPACE_IN2_ONCHIP = 1 << 14
-LAYER_SPACE_OUT_ONCHIP = 1 << 15
+LAYER_SPACE_IN_ONCHIP  = _PLAN_GEN.LP_LAYER_SPACE_IN_ONCHIP
+LAYER_SPACE_IN2_ONCHIP = _PLAN_GEN.LP_LAYER_SPACE_IN2_ONCHIP
+LAYER_SPACE_OUT_ONCHIP = _PLAN_GEN.LP_LAYER_SPACE_OUT_ONCHIP
 
 
 class AddrSpaceID(IntEnum):
@@ -566,36 +548,36 @@ def pack_spatial_window_5b(
 
 
 # Deterministic operator sub-mode / attribute constants for CPU & Compiler (`0x1D..0x29`):
-REDUCE_MODE_MEAN         = 0
-REDUCE_MODE_MAX          = 1
-REDUCE_MODE_MIN          = 2
-REDUCE_MODE_SUM          = 3
+REDUCE_MODE_MEAN         = _PLAN_GEN.LP_REDUCE_MODE_MEAN
+REDUCE_MODE_MAX          = _PLAN_GEN.LP_REDUCE_MODE_MAX
+REDUCE_MODE_MIN          = _PLAN_GEN.LP_REDUCE_MODE_MIN
+REDUCE_MODE_SUM          = _PLAN_GEN.LP_REDUCE_MODE_SUM
 
-RESIZE_MODE_BILINEAR     = 1
-RESIZE_COORD_HALF_PIXEL  = 0
-RESIZE_COORD_ALIGN_CORNERS = 2
-RESIZE_COORD_ASYMMETRIC  = 4
+RESIZE_MODE_BILINEAR     = _PLAN_GEN.LP_RESIZE_MODE_BILINEAR
+RESIZE_COORD_HALF_PIXEL  = _PLAN_GEN.LP_RESIZE_COORD_HALF_PIXEL
+RESIZE_COORD_ALIGN_CORNERS = _PLAN_GEN.LP_RESIZE_COORD_ALIGN_CORNERS
+RESIZE_COORD_ASYMMETRIC  = _PLAN_GEN.LP_RESIZE_COORD_ASYMMETRIC
 
-PAD_MODE_CONSTANT        = 0
-PAD_MODE_EDGE            = 1
-PAD_MODE_REFLECT         = 2
+PAD_MODE_CONSTANT        = _PLAN_GEN.LP_PAD_MODE_CONSTANT
+PAD_MODE_EDGE            = _PLAN_GEN.LP_PAD_MODE_EDGE
+PAD_MODE_REFLECT         = _PLAN_GEN.LP_PAD_MODE_REFLECT
 
-D2S_FLAG_CRD             = 1
-D2S_FLAG_S2D             = 2
+D2S_FLAG_CRD             = _PLAN_GEN.LP_D2S_FLAG_CRD
+D2S_FLAG_S2D             = _PLAN_GEN.LP_D2S_FLAG_S2D
 
 # `LayerDesc.reserved0` auxiliary bit on `ELEMWISE_ADD` / `ELEMWISE_MUL` / `BATCHED_MATMUL`:
-R0_PAD64_IN2 = 1 << 0  # Secondary input `in2` physical row stride includes `+64B` anti-conflict padding.
+R0_PAD64_IN2 = _PLAN_GEN.LP_R0_PAD64_IN2  # Secondary input `in2` physical row stride includes `+64B` anti-conflict padding.
 
 # `LayerDesc.reserved0` sub-operation codes for `OpType.TRANSPOSE_2D`:
-TRANSPOSE_SUBOP_MAT2D    = 0  # Batched 2D matrix transpose `[B, M, N] -> [B, N, M]`.
-TRANSPOSE_SUBOP_SWAP_MID = 1  # 4D middle-axis swap `[B, D1, D2, C] -> [B, D2, D1, C]`.
+TRANSPOSE_SUBOP_MAT2D    = _PLAN_GEN.LP_TRANSPOSE_SUBOP_MAT2D  # Batched 2D matrix transpose `[B, M, N] -> [B, N, M]`.
+TRANSPOSE_SUBOP_SWAP_MID = _PLAN_GEN.LP_TRANSPOSE_SUBOP_SWAP_MID  # 4D middle-axis swap `[B, D1, D2, C] -> [B, D2, D1, C]`.
 
 # `LayerDesc.reserved0` auxiliary bit on `OpType.SOFTMAX`:
-SOFTMAX_R0_CAUSAL_MASK   = 1 << 0  # Lower-triangular causal Softmax (`aux_u16` = `c_valid_base` or `0->1`).
+SOFTMAX_R0_CAUSAL_MASK   = _PLAN_GEN.LP_SOFTMAX_R0_CAUSAL_MASK  # Lower-triangular causal Softmax (`aux_u16` = `c_valid_base` or `0->1`).
 
 # `LayerDesc.reserved0` source/index storage flags on `OpType.GATHER`:
-GATHER_R0_WEIGHT_TABLE   = 1 << 0  # Lookup table in `weights_blob + weight_pkg_off`; `int32` indices in `in_arena_off`.
-GATHER_R0_CONST_INDICES  = 1 << 1  # Lookup table in `in_arena_off`; constant `int32` indices in `weights_blob + weight_pkg_off`.
+GATHER_R0_WEIGHT_TABLE   = _PLAN_GEN.LP_GATHER_R0_WEIGHT_TABLE  # Lookup table in `weights_blob + weight_pkg_off`; `int32` indices in `in_arena_off`.
+GATHER_R0_CONST_INDICES  = _PLAN_GEN.LP_GATHER_R0_CONST_INDICES  # Lookup table in `in_arena_off`; constant `int32` indices in `weights_blob + weight_pkg_off`.
 
 # `window_cfg[7:4]` encoding for `W4A8` `GROUP_QUANT` (`flags.modifier_flag == 1` on `GEMM`):
 #   `grp_kt_shift = log2(group_size // tile_k)` in `0..4` (`bits[7:4]`; `bits[3:0]` stay 0 for `SPATIAL2D`).
@@ -1415,8 +1397,8 @@ class LayerDesc:
 @dataclass
 class ChannelEpilogue:
     """12-byte little-endian per-output-channel requantization record in epilogue table."""
-    STRUCT_FMT = "<iiBbBB"
-    SIZE_BYTES = _CONTRACT_GEN.CHANNEL_EPILOGUE_BYTES
+    STRUCT_FMT = _PLAN_GEN.LP_EPILOGUE_RECORD_FMT
+    SIZE_BYTES = _PLAN_GEN.LP_EPILOGUE_RECORD_BYTES
 
     effective_bias: int = 0
     mult:           int = 0
@@ -1444,17 +1426,17 @@ class ChannelEpilogue:
 
 # Input/Output Metadata Constants (Internal IR + v6 V6IoRecord) ------------------------------------
 
-IO_DIR_INPUT       = 0
-IO_DIR_OUTPUT      = 1
-IO_DIR_STATE_INOUT = 2
+IO_DIR_INPUT       = _PLAN_GEN.LP_IO_DIR_INPUT
+IO_DIR_OUTPUT      = _PLAN_GEN.LP_IO_DIR_OUTPUT
+IO_DIR_STATE_INOUT = _PLAN_GEN.LP_IO_DIR_STATE_INOUT
 
-IO_LAYOUT_RAW      = 0  # Row-major / NHWC / sequence / flat (no axis permutation)
-IO_LAYOUT_NCHW     = 1  # Logical [N, C, H, W] mapped to internal [N, H, W, C]
-IO_LAYOUT_NCL      = 2  # Logical [N, C, L] mapped to internal [N, L, C]
+IO_LAYOUT_RAW      = _PLAN_GEN.LP_IO_LAYOUT_RAW  # Row-major / NHWC / sequence / flat (no axis permutation)
+IO_LAYOUT_NCHW     = _PLAN_GEN.LP_IO_LAYOUT_NCHW  # Logical [N, C, H, W] mapped to internal [N, H, W, C]
+IO_LAYOUT_NCL      = _PLAN_GEN.LP_IO_LAYOUT_NCL  # Logical [N, C, L] mapped to internal [N, L, C]
 
 # Input-prepack kinds (`PackageIOBinding`/`V6IoRecord.prepack_kind`).
-IO_PREPACK_NONE             = 0  # No prepack: caller supplies internal-native bytes (legacy v4 behavior).
-IO_PREPACK_CH_PAD_NHWC      = 1  # Source rows `[rows, C]` (native NHWC/NLC logical layout) -> internal
+IO_PREPACK_NONE             = _PLAN_GEN.LP_IO_PREPACK_NONE  # No prepack: caller supplies internal-native bytes (legacy v4 behavior).
+IO_PREPACK_CH_PAD_NHWC      = _PLAN_GEN.LP_IO_PREPACK_CH_PAD_NHWC  # Source rows `[rows, C]` (native NHWC/NLC logical layout) -> internal
                                  # `[rows, row_stride_bytes]` rows, trailing channels filled with
                                  # `prepack_pad_value` (raw input zero-point byte).
 IO_PREPACK_KIND_NAMES = {

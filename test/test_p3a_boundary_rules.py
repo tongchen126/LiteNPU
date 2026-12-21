@@ -30,6 +30,7 @@ _NEW_PHASE3B_RULES = cl.PHASE3B_RULES
 _NEW_PHASE4_RULES = cl.PHASE4_RULES
 _CPU_FALLBACK_FREEZE_RULES = cl.CPU_FALLBACK_FREEZE_RULES
 _OWNERSHIP_RULES = cl.OWNERSHIP_RULES
+_OPERATOR_METADATA_RULES = cl.OPERATOR_METADATA_RULES
 _LEGACY_BAN_RULES = cl.LEGACY_BAN_RULES
 
 _LINT_TMP_ROOT = cl.REPO_ROOT / "build" / "refactor" / "P3B" / "tools_lint" / "lint_tests"
@@ -103,6 +104,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             *_NEW_PHASE4_RULES,
             *_CPU_FALLBACK_FREEZE_RULES,
             *_OWNERSHIP_RULES,
+            *_OPERATOR_METADATA_RULES,
         ):
             self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)
         self.assertEqual(
@@ -115,6 +117,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                     *_NEW_PHASE4_RULES,
                     *_CPU_FALLBACK_FREEZE_RULES,
                     *_OWNERSHIP_RULES,
+                    *_OPERATOR_METADATA_RULES,
                 )
             ],
             [],
@@ -156,6 +159,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             baseline_rules.isdisjoint(_OWNERSHIP_RULES),
             f"ownership rules must not be baselined: "
             f"{sorted(baseline_rules.intersection(_OWNERSHIP_RULES))}",
+        )
+        self.assertTrue(
+            baseline_rules.isdisjoint(_OPERATOR_METADATA_RULES),
+            f"operator-metadata rules must not be baselined: "
+            f"{sorted(baseline_rules.intersection(_OPERATOR_METADATA_RULES))}",
         )
         self.assertNotIn(
             cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
@@ -203,7 +211,23 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_LAYOUT_C_REL))
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_LAYOUT_F32_C_REL))
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_LAYOUT_HELPER_C_REL))
-        self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_VALIDATOR_C_REL))
+        self.assertEqual(
+            set(cl.PHASE3A_VALIDATOR_C_RELS),
+            {
+                f"driver/common/litenpu_plan_validator{suffix}.c"
+                for suffix in ("", "_plan", "_reloc", "_payload", "_hardening")
+            },
+        )
+        for rel in sorted(cl.PHASE3A_VALIDATOR_C_RELS):
+            with self.subTest(validator_rel=rel):
+                self.assertTrue(cl.is_phase3a_validator_c_rel(rel))
+                self.assertTrue(cl.is_phase3a_source_scan_target(rel))
+                self.assertTrue(cl.is_phase3a_approved_layout_plan_module(rel))
+        self.assertFalse(
+            cl.is_phase3a_validator_c_rel(
+                "driver/common/litenpu_plan_validator_internal.h"
+            )
+        )
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE4_LOADER_C_REL))
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE4_LOADER_HEADER_REL))
         self.assertTrue(
@@ -216,6 +240,52 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertTrue(cl.is_phase3a_approved_layout_plan_module(cl.PHASE3A_LAYOUT_F32_C_REL))
         self.assertTrue(cl.is_phase3a_approved_layout_plan_module(cl.PHASE3A_LAYOUT_HELPER_C_REL))
         self.assertTrue(cl.is_phase3a_approved_layout_plan_module(cl.PHASE3A_LAYOUT_HELPER_HEADER_REL))
+        validator_internal_h = (
+            "driver/include/internal/litenpu_plan_validator_internal.h"
+        )
+        self.assertIn(validator_internal_h, cl.PHASE3A_APPROVED_HEADER_RELS)
+        self.assertTrue(
+            cl.is_phase3a_approved_layout_plan_module(validator_internal_h)
+        )
+        validator_header_text = _read_repo(validator_internal_h)
+        self.assertEqual(
+            cl.scan_ownership_include_direction(
+                validator_internal_h, validator_header_text, stage="P8.S4"
+            ),
+            [],
+        )
+        # All five validator owner C files may include the private header once
+        # its P8.S4 activation is reached; metadata readiness is not a P8.S3
+        # rule/metric activation.
+        for validator_rel in sorted(cl.PHASE3A_VALIDATOR_C_RELS):
+            with self.subTest(validator_owner_include=validator_rel):
+                self.assertEqual(
+                    cl.scan_ownership_include_direction(
+                        validator_rel, _read_repo(validator_rel), stage="P8.S4"
+                    ),
+                    [],
+                )
+        # Declaration-only private-header body guard is wired for P8.S4 activation;
+        # it rejects static inline/function bodies and mutable globals without
+        # activating a new ownership rule in check_layers at P8.S3.
+        for bad_header_body in (
+            "static inline int probe(void) { return 0; }\n",
+            "int probe(void) { return 0; }\n",
+            "static int probe_global;\n",
+            "struct validator_probe { int x; };\n",
+        ):
+            with self.subTest(bad_header_body=bad_header_body):
+                body_hits = cl.scan_ownership_include_direction(
+                    validator_internal_h, bad_header_body, stage="P8.S4"
+                )
+                self.assertTrue(body_hits)
+                self.assertTrue(
+                    all(
+                        v.rule == cl.RULE_OWNERSHIP_INCLUDE_DIRECTION
+                        for v in body_hits
+                    ),
+                    body_hits,
+                )
 
         for rel in (
             "doc/COMPATIBILITY.md",
@@ -776,6 +846,15 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             ),
             [],
         )
+        self.assertIn("compiler/desc_layout.py", cl.PHASE3A_PYTHON_LAYOUT_OWNER_RELS)
+        self.assertEqual(
+            cl.scan_layout_primitive_ownership(
+                "compiler/desc_layout.py",
+                "def out_stride(desc, cfg):\n    return 0\n"
+                "def src1_stride(desc, cfg):\n    return 0\n",
+            ),
+            [],
+        )
         py_hits = cl.scan_layout_primitive_ownership(
             "compiler/plan_builder.py", py_probe
         )
@@ -828,15 +907,28 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         )
 
     def test_05_validator_no_layout_derivation(self):
-        rel = cl.PHASE3A_VALIDATOR_C_REL
-        self.assertEqual(
-            cl.scan_validator_no_layout_derivation(rel, _read_repo(rel)), []
-        )
+        validator_rels = sorted(cl.PHASE3A_VALIDATOR_C_RELS)
+        self.assertEqual(len(validator_rels), 5)
+        for rel in validator_rels:
+            with self.subTest(rel=rel):
+                self.assertEqual(
+                    cl.scan_validator_no_layout_derivation(
+                        rel, _read_repo(rel)
+                    ),
+                    [],
+                )
         self.assertEqual(
             cl.scan_validator_no_layout_derivation(
                 cl.PHASE3A_LAYOUT_C_REL,
                 '#include "compiler/lowering.h"\n'
                 "int f(void) { return lp_layout_copy_strided(0, 0, 0, 0); }\n",
+            ),
+            [],
+        )
+        self.assertEqual(
+            cl.scan_validator_no_layout_derivation(
+                "driver/common/litenpu_plan_validator_internal.h",
+                "int probe(void) { return compute_stride(1, 2); }\n",
             ),
             [],
         )
@@ -846,9 +938,12 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             'static const char *s = "lp_layout_copy_strided compute_stride";\n'
             "int ok(void) { return 0; }\n"
         )
-        self.assertEqual(
-            cl.scan_validator_no_layout_derivation(rel, comment_probe), []
-        )
+        for rel in validator_rels:
+            with self.subTest(rel=rel):
+                self.assertEqual(
+                    cl.scan_validator_no_layout_derivation(rel, comment_probe),
+                    [],
+                )
 
         probe = (
             '#include "compiler/lowering.h"\n'
@@ -863,36 +958,40 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "    return rc;\n"
             "}\n"
         )
-        hits = cl.scan_validator_no_layout_derivation(rel, probe)
-        self.assertTrue(hits)
-        self.assertTrue(
-            all(v.rule == cl.RULE_VALIDATOR_LAYOUT_DERIVATION for v in hits),
-            hits,
-        )
-        self._assert_deterministic(hits)
-        symbols = {v.symbol for v in hits}
-        self.assertTrue(
-            {
-                "compiler/lowering.h",
-                "layout_normalize.h",
-                "lp_layout_copy_strided",
-                "compute_stride",
-                "derive_layout",
-                "layout_build",
-            }.issubset(symbols),
-            sorted(symbols),
-        )
+        for rel in validator_rels:
+            with self.subTest(rel=rel):
+                hits = cl.scan_validator_no_layout_derivation(rel, probe)
+                self.assertTrue(hits)
+                self.assertTrue(
+                    all(
+                        v.rule == cl.RULE_VALIDATOR_LAYOUT_DERIVATION
+                        for v in hits
+                    ),
+                    hits,
+                )
+                self._assert_deterministic(hits)
+                symbols = {v.symbol for v in hits}
+                self.assertTrue(
+                    {
+                        "compiler/lowering.h",
+                        "layout_normalize.h",
+                        "lp_layout_copy_strided",
+                        "compute_stride",
+                        "derive_layout",
+                        "layout_build",
+                    }.issubset(symbols),
+                    sorted(symbols),
+                )
 
-        files = {
-            "driver/common/litenpu_plan_validator.c": (
-                '#include "compiler/lowering.h"\n'
-                "/* lp_layout_transpose compute_stride ignored */\n"
-                "int probe(void) {\n"
-                "    return lp_layout_copy_strided(0, 0, 0, 0) + "
-                "compute_stride(4, 8);\n"
-                "}\n"
-            )
-        }
+        synthetic_probe = (
+            '#include "compiler/lowering.h"\n'
+            "/* lp_layout_transpose compute_stride ignored */\n"
+            "int probe(void) {\n"
+            "    return lp_layout_copy_strided(0, 0, 0, 0) + "
+            "compute_stride(4, 8);\n"
+            "}\n"
+        )
+        files = {rel: synthetic_probe for rel in validator_rels}
         with _synthetic_tree(files) as root:
             result = cl.check_repo(
                 root, baseline={"exceptions": []}, use_git=False
@@ -905,7 +1004,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertTrue(val_findings)
         self.assertEqual(
             {v.path for v in val_findings},
-            {"driver/common/litenpu_plan_validator.c"},
+            set(validator_rels),
         )
         self.assertTrue(
             {
@@ -914,6 +1013,126 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 "compute_stride",
             }.issubset({v.symbol for v in val_findings})
         )
+
+    def test_05b_validator_submodule_ownership_group_baseline_and_five_modules(self):
+        self.assertEqual(cl.VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION, "P8.S4")
+        self.assertEqual(
+            cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+            "validator_submodule_ownership",
+        )
+        self.assertIn(
+            cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP, cl.OWNERSHIP_RULES
+        )
+        self.assertIn(cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP, cl.RULE_NAMES)
+        baseline_rules = {
+            entry.get("rule")
+            for entry in self.baseline.get("exceptions", [])
+            if isinstance(entry, dict)
+        }
+        self.assertNotIn(
+            cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP, baseline_rules
+        )
+        manifest = cl.OWNERSHIP_MANIFEST
+        section = manifest["validator_submodule_ownership"]
+        self.assertEqual(section["activation"], "P8.S4")
+        self.assertEqual(
+            section["rule"], cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP
+        )
+        self.assertEqual(
+            tuple(section["owner_groups"]),
+            (
+                "validator_main",
+                "validator_plan",
+                "validator_reloc",
+                "validator_payload",
+                "validator_hardening",
+            ),
+        )
+        self.assertEqual(
+            tuple(section["owner_files"]), tuple(cl.VALIDATOR_OWNER_FILES)
+        )
+        self.assertEqual(
+            section["private_header"], cl.VALIDATOR_PRIVATE_HEADER
+        )
+        self.assertEqual(len(section["narrow_api"]), 9)
+        self.assertEqual(
+            tuple(section["narrow_api"]), tuple(cl.VALIDATOR_NARROW_APIS)
+        )
+        restricted = manifest["restricted_private_headers"][
+            "litenpu_plan_validator_internal.h"
+        ]
+        self.assertEqual(
+            restricted["allowed"], frozenset(cl.VALIDATOR_OWNER_FILES)
+        )
+        self.assertEqual(restricted["activation"], "P8.S4")
+        self.assertTrue(restricted["declaration_only"])
+        self.assertEqual(cl.CHECK_LAYERS_OWNERSHIP_STAGE, "P8.S8")
+        self.assertEqual(
+            cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR,
+            "operator_metadata_manual_mirror",
+        )
+        self.assertIn(
+            cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR,
+            cl.OPERATOR_METADATA_RULES,
+        )
+        self.assertIn(cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR, cl.RULE_NAMES)
+        baseline_rule_names = {
+            entry.get("rule")
+            for entry in self.baseline.get("exceptions", [])
+            if isinstance(entry, dict)
+        }
+        self.assertNotIn(
+            cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR, baseline_rule_names
+        )
+        validator_rels = sorted(cl.PHASE3A_VALIDATOR_C_RELS)
+        self.assertEqual(len(validator_rels), 5)
+        for rel in validator_rels:
+            self.assertEqual(cl.ownership_owner_group(rel), cl.VALIDATOR_OWNER_GROUPS[rel])
+            self.assertEqual(
+                cl.OWNERSHIP_MANIFEST["group_activation"][
+                    cl.VALIDATOR_OWNER_GROUPS[rel]
+                ],
+                "P8.S4",
+            )
+        # Synthetic five-module layout-derivation probe fires both the legacy
+        # validator_layout_derivation rule and the new ownership rule for every
+        # validator file, never baselined.
+        probe = (
+            '#include "compiler/lowering.h"\n'
+            "int probe(void) { return compute_stride(4, 8) + "
+            "lp_layout_copy_strided(0, 0, 0, 0); }\n"
+        )
+        files = {
+            rel: probe for rel in validator_rels
+        }
+        files["driver/common/litenpu_plan_loader.c"] = (
+            '#include "litenpu_plan_validator_internal.h"\n'
+        )
+        with _synthetic_tree(files) as root:
+            result = cl.check_repo(
+                root, baseline={"exceptions": []}, use_git=False
+            )
+            new_hits = [
+                v for v in result.non_baselined
+                if v.rule == cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP
+            ]
+            self.assertEqual(
+                {v.path for v in new_hits if v.path in validator_rels},
+                set(validator_rels),
+            )
+            self.assertTrue(any(
+                v.path == "driver/common/litenpu_plan_loader.c"
+                and v.symbol == "litenpu_plan_validator_internal.h"
+                for v in new_hits
+            ), new_hits)
+            legacy_hits = [
+                v for v in result.non_baselined
+                if v.rule == cl.RULE_VALIDATOR_LAYOUT_DERIVATION
+            ]
+            self.assertEqual({v.path for v in legacy_hits}, set(validator_rels))
+            self.assertEqual(
+                cl.classify_findings(new_hits, self.baseline)[0], []
+            )
 
     def test_06_mock_hardware_overlap_claim(self):
         mock_rel = cl.PHASE3A_MOCK_PLAN_RUNTIME_REL
@@ -1078,11 +1297,15 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         new_rules = set(_NEW_PHASE3A_RULES) | set(_NEW_PHASE4_RULES)
         legacy_rules = set(_LEGACY_BAN_RULES)
         ownership_rules = set(_OWNERSHIP_RULES)
+        operator_metadata_rules = set(_OPERATOR_METADATA_RULES)
         for entry in self.baseline.get("exceptions", []):
             if isinstance(entry, dict):
                 self.assertNotIn(entry.get("rule"), new_rules, entry)
                 self.assertNotIn(entry.get("rule"), legacy_rules, entry)
                 self.assertNotIn(entry.get("rule"), ownership_rules, entry)
+                self.assertNotIn(
+                    entry.get("rule"), operator_metadata_rules, entry
+                )
 
         files = {
             "compiler/injected_template.py": (
@@ -1175,13 +1398,18 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 )
                 + "\n"
             ),
+            "compiler/capabilities.py": (
+                '_MIRROR_OP_NAMES = frozenset({"Conv"})\n'
+            ),
         }
         with _synthetic_tree(files) as root:
             result = cl.check_repo(
                 root, baseline=self.baseline, use_git=False
             )
         self.assertGreater(len(result.non_baselined), 0)
-        expected_rules = new_rules | legacy_rules | ownership_rules
+        expected_rules = (
+            new_rules | legacy_rules | ownership_rules | operator_metadata_rules
+        )
         new_findings = [
             v for v in result.findings if v.rule in expected_rules
         ]
@@ -1254,12 +1482,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             ),
             [],
         )
-        self.assertEqual(
-            cl.scan_validator_no_layout_derivation(
-                cl.PHASE3A_VALIDATOR_C_REL, ""
-            ),
-            [],
-        )
+        for validator_rel in sorted(cl.PHASE3A_VALIDATOR_C_RELS):
+            self.assertEqual(
+                cl.scan_validator_no_layout_derivation(validator_rel, ""),
+                [],
+            )
         self.assertEqual(
             cl.scan_mock_hardware_overlap_claim("tools/empty.py", ""), []
         )
@@ -2160,7 +2387,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                     cl.scan_loader_no_layout_derivation(rel, comment_probe), []
                 )
         for other in (
-            cl.PHASE3A_VALIDATOR_C_REL,
+            *sorted(cl.PHASE3A_VALIDATOR_C_RELS),
             cl.PHASE3A_LAYOUT_C_REL,
             "compiler/passes/layout_normalize.py",
         ):
@@ -2168,17 +2395,18 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 self.assertEqual(
                     cl.scan_loader_no_layout_derivation(other, probe), []
                 )
-        validator_hits = cl.scan_validator_no_layout_derivation(
-            cl.PHASE3A_VALIDATOR_C_REL, probe
-        )
-        self.assertTrue(validator_hits)
-        self.assertTrue(
-            all(
-                v.rule == cl.RULE_VALIDATOR_LAYOUT_DERIVATION
-                for v in validator_hits
-            ),
-            validator_hits,
-        )
+        for validator_rel in sorted(cl.PHASE3A_VALIDATOR_C_RELS):
+            validator_hits = cl.scan_validator_no_layout_derivation(
+                validator_rel, probe
+            )
+            self.assertTrue(validator_hits)
+            self.assertTrue(
+                all(
+                    v.rule == cl.RULE_VALIDATOR_LAYOUT_DERIVATION
+                    for v in validator_hits
+                ),
+                validator_hits,
+            )
 
         emulator_rel = cl.EMULATOR_REL
         emulator_math_rel = cl.EMULATOR_MATH_REL

@@ -67,6 +67,7 @@ from litenpu.driver import (  # noqa: E402
     get_driver_include_dir,
     get_driver_internal_include_dir,
 )
+from test.harness.validator_sources import _validator_sources  # noqa: E402
 
 
 def _find_tool(env_var: str, *names: str) -> str | None:
@@ -144,9 +145,10 @@ def _compile_v6_loader_probe(work: Path, cc: str, env: dict[str, str]) -> Path:
     build_dir = work / "v6_loader_probe_build"
     build_dir.mkdir(parents=True, exist_ok=True)
     inc_dir = _REPO_ROOT / "driver" / "include" / "internal"
+    validator_sources = _validator_sources()
     sources = (
         ("litenpu_plan_loader.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"),
-        ("litenpu_plan_validator.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"),
+        *((f"{src.stem}.o", src) for src in validator_sources),
         ("litenpu_reloc_binding.o", _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"),
         ("v6_loader_probe.o", _REPO_ROOT / "test" / "c_fixtures" / "v6_loader_probe.c"),
     )
@@ -163,7 +165,7 @@ def _compile_v6_loader_probe(work: Path, cc: str, env: dict[str, str]) -> Path:
     probe_bin = build_dir / "v6_loader_probe"
     link = subprocess.run(
         [cc, str(build_dir / "v6_loader_probe.o"), str(build_dir / "litenpu_plan_loader.o"),
-         str(build_dir / "litenpu_plan_validator.o"),
+         *[str(build_dir / f"{src.stem}.o") for src in validator_sources],
          str(build_dir / "litenpu_reloc_binding.o"),
          "-o", str(probe_bin)],
         cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=120, check=False,

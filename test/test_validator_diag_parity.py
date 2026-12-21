@@ -6,8 +6,9 @@
 
 """P2.S2 single-pass validator diagnostic/order snapshot test.
 
-Compiles `litenpu_plan_validator.c`, `litenpu_plan_loader.c`, and a strict C99
-host probe.  For a curated malformed/valid fixture corpus it asserts:
+Compiles the five `litenpu_plan_validator*.c` owner modules (via shared
+`test.harness.validator_sources._validator_sources()`), `litenpu_plan_loader.c`,
+and a strict C99 host probe.  For a curated malformed/valid fixture corpus it asserts:
 
   * exact return code and structured `lp_load_diag_t` snapshot fields from
     `lp_plan_validate_v6_package_ctx_diag()` (single-pass validator with diag);
@@ -47,6 +48,7 @@ from litenpu.common import (  # noqa: E402
 from litenpu.compiler import plan_builder as pb  # noqa: E402
 from litenpu.compiler import plan_schema as ps  # noqa: E402
 from litenpu.compiler import _hw_desc_contract_gen as hwd  # noqa: E402
+from test.harness.validator_sources import _validator_sources  # noqa: E402
 from test.test_plan_loader import (  # noqa: E402
     _build_binding_package,
     _build_qdq_gemm_onnx,
@@ -62,7 +64,6 @@ _BUILD_DIR = Path(get_build_dir(
 ))
 _INCLUDE_DIR = _REPO_ROOT / "driver" / "include" / "internal"
 _LOADER_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"
-_VALIDATOR_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"
 _BINDING_SRC = _REPO_ROOT / "driver" / "common" / "litenpu_reloc_binding.c"
 
 _PROBE_SRC = r'''
@@ -194,7 +195,12 @@ def _compile_probe() -> Path:
     probe_src = _BUILD_DIR / "validator_diag_single_probe.c"
     probe_src.write_text(_PROBE_SRC, encoding="utf-8")
     objs: list[Path] = []
-    for src in (_LOADER_SRC, _VALIDATOR_SRC, _BINDING_SRC, probe_src):
+    for src in (
+        _LOADER_SRC,
+        *_validator_sources(),
+        _BINDING_SRC,
+        probe_src,
+    ):
         obj = _BUILD_DIR / (src.stem + ".o")
         cmd = [
             *cc, "-std=c99", "-Wall", "-Wextra", "-Werror",

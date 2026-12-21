@@ -65,10 +65,22 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
     layout headers may not contain logic-bearing function definitions or
     static-inline bodies; layout modules may only include freestanding layout
     contract headers, and canonical Python layout helpers live only in
-    `compiler/layout_normalize.py`;
-  - `driver/common/litenpu_plan_validator.c` remains pure validation/reloc apply
-    (no layout-transform references, layout/stride/tail/quant derivation helpers, or
-    compiler/lowering includes);
+    `compiler/layout_normalize.py` and the pure descriptor layout module
+    `compiler/desc_layout.py`;
+  - the five `driver/common/litenpu_plan_validator*.c` owner modules remain pure
+    validation/reloc apply (no layout-transform references, layout/stride/tail/quant
+    derivation helpers, or compiler/lowering includes); their shared private header
+    `driver/include/internal/litenpu_plan_validator_internal.h` is declaration-only
+    and owner-internal;
+  - P8.S4 `validator_submodule_ownership` (rule registered in `OWNERSHIP_RULES`/
+    `RULE_NAMES`, never baselined): only the five validator `.c` owner modules may
+    include `litenpu_plan_validator_internal.h`; the private header is declaration-only
+    (no static inline/function-body/logic-or-mutable-global definitions); the five
+    submodules call each other only through declared narrow APIs (`lp_pv_*` declared in
+    the private header plus existing shared loader-header bridge declarations), never
+    through another submodule's file-local `static` helper/private state or undeclared
+    cross-submodule calls; the five-module prefix layout-derivation scans are included
+    in the same ownership metric;
   - `driver/common/litenpu_plan_loader.c` and
     `driver/include/internal/litenpu_plan_loader.h` stay pure v6 load/view/binding
     code (no layout/stride/tail/quant/geometry derivation helpers, layout transforms,
@@ -191,6 +203,30 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
     `prepared_graph_cross_layer_ptrs=0`, `session_executor_direct_kops=0`, and
     `graph_handle_owner_violations=0` (12-key active set; P7.S1/P7.S2 retain the
     9-key active set with these counts informational).
+* Phase 8 operator-metadata manual-mirror guard (P8.S8; `OPERATOR_METADATA_RULES`,
+  never baselined):
+  - Python module-level assignments in `compiler/capabilities.py`,
+    `compiler/compiler_diagnostics.py`, `compiler/frontend_onnx.py`,
+    `compiler/operators.py`, all `compiler/onnx_frontend/**/*.py`, and all
+    `compiler/passes/**/*.py` must not hand-mirror operator/ONNX names, `OpType`
+    member lists, opcode numeric sets, or capability metadata field dicts; the
+    generated `compiler/_op_registry_gen.py` is exempt, and only the exact seven
+    `OPERATOR_METADATA_EXEMPT_SYMBOLS` hand policy/fusion/lowering sets are
+    exempt (`BOUNDARY_PASS_LAYER_OPS` must derive from the generated
+    `boundary_passthrough` query). `frontend_onnx._NODE_DISPATCH` stays a literal
+    key->handler table; `compiler/operators.py` stays a pure query module with no
+    callables/registration/hooks/dynamic dispatch.
+  - C scans reject the legacy `lp_pv_op_type_known` helper/switch mirrors and
+    require generated `lp_op_registry_op_known()` in
+    `driver/common/litenpu_plan_validator_payload.c`; reject
+    `lv_family_from_op_type`/`LITENPU_OP_*` switch-case mirrors and require
+    generated `lp_op_registry_liveness_family()` in
+    `driver/common/litenpu_liveness.c`; and require
+    `driver/include/internal/litenpu_hw_regs.h` to consume generated
+    `LP_OP_TYPE_*` aliases (the only descriptor-opcode exceptions are
+    `LITENPU_OP_SET_BASE`/`LITENPU_OP_NOP_FENCE`, which must derive from
+    `LITENPU_DESC_OP_*`). Generated contract files, the four frozen C CPU
+    fallback files, tests, docs, and tools are outside the scan targets.
 
 Baseline exceptions live in `tools/architecture_baseline.json`. Every exception is
 matched by `(rule, path, match)` (no line numbers), so unrelated edits do not churn
@@ -204,6 +240,7 @@ import ast
 import bisect
 from collections import Counter
 from dataclasses import dataclass
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -269,6 +306,8 @@ RULE_RUNTIME_PROBE_DIRECT_FIELD_ACCESS = "runtime_probe_direct_field_access"
 RULE_PREPARED_GRAPH_CROSS_LAYER_PTR = "prepared_graph_cross_layer_ptr"
 RULE_SESSION_EXECUTOR_DIRECT_KOPS = "session_executor_direct_kops"
 RULE_GRAPH_HANDLE_OWNER_VIOLATION = "graph_handle_owner_violation"
+RULE_VALIDATOR_SUBMODULE_OWNERSHIP = "validator_submodule_ownership"
+RULE_OPERATOR_METADATA_MANUAL_MIRROR = "operator_metadata_manual_mirror"
 
 # Backward-compatible canonical aliases used by existing Phase 6 tests/importers.
 DESC_EMITTER_RULE = RULE_DESCRIPTOR_EMITTER_REINTRODUCTION
@@ -313,6 +352,10 @@ OWNERSHIP_RULES = (
     RULE_PREPARED_GRAPH_CROSS_LAYER_PTR,
     RULE_SESSION_EXECUTOR_DIRECT_KOPS,
     RULE_GRAPH_HANDLE_OWNER_VIOLATION,
+    RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+)
+OPERATOR_METADATA_RULES = (
+    RULE_OPERATOR_METADATA_MANUAL_MIRROR,
 )
 LEGACY_BAN_RULES = (
     RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
@@ -325,6 +368,7 @@ RULES_PHASE4 = PHASE4_RULES
 RULES_PHASE6 = PHASE6_RULES
 RULES_CPU_FALLBACK_FREEZE = CPU_FALLBACK_FREEZE_RULES
 RULES_OWNERSHIP = OWNERSHIP_RULES
+RULES_OPERATOR_METADATA = OPERATOR_METADATA_RULES
 RULES_LEGACY_BAN = LEGACY_BAN_RULES
 RULE_NAMES = frozenset({
     RULE_COMPILER_RUNTIME_IMPORT,
@@ -352,6 +396,7 @@ RULE_NAMES = frozenset({
     *PHASE6_RULES,
     *CPU_FALLBACK_FREEZE_RULES,
     *OWNERSHIP_RULES,
+    *OPERATOR_METADATA_RULES,
 })
 
 TOP_LEVEL_PACKAGES = frozenset({
@@ -386,6 +431,7 @@ ORACLE_FORBIDDEN_PREFIXES = (
     "litenpu.compiler.plan_payload",
     "litenpu.compiler.plan_schema",
     "litenpu.compiler.layout_normalize",
+    "litenpu.compiler.desc_layout",
     "litenpu.compiler.lowering",
     "litenpu.compiler.lowering_context",
     "litenpu.compiler.lowering_passes",
@@ -413,11 +459,22 @@ ORACLE_FORBIDDEN_DYNAMIC_NAMES = frozenset({
     "__builtins__",
 })
 
+PURE_GENERATED_ORACLE_MODULE = "litenpu.compiler._plan_contract_gen"
+
+
+def _oracle_generated_symbol_allowed(name: str) -> bool:
+    """Generated pure constants module exposes only LP_*/LITENPU_* data constants."""
+    return name.startswith(("LP_", "LITENPU_"))
+
+
 ORACLE_ALLOWED_MODULE_PATHS = frozenset({
     "litenpu",
     "litenpu.common",
     "litenpu.compiler",
     "litenpu.compiler.emulator_math",
+    # P8.S2 generated pure constants (no functions/imports/math); emulator consumes only
+    # generated wire/op constants, never shared plan/layout helpers.
+    PURE_GENERATED_ORACLE_MODULE,
 })
 
 # Explicit pure-constant/enum/data-structure allowlist for `litenpu.common` imports in the
@@ -724,6 +781,11 @@ KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_exec_shape_cache_internal.h",
     "litenpu_exec_async_internal.h",
     "litenpu_exec_error_internal.h",
+    "litenpu_plan_validator_plan.c",
+    "litenpu_plan_validator_reloc.c",
+    "litenpu_plan_validator_payload.c",
+    "litenpu_plan_validator_hardening.c",
+    "litenpu_plan_validator_internal.h",
     "litenpu_cpu_fallback.c",
     "litenpu_cmd_builder.c",
     "litenpu_cmd_builder.h",
@@ -739,6 +801,7 @@ KERNEL_CORE_FORBIDDEN_COMMON_PREFIXES = (
     "litenpu_model_",
     "litenpu_model.",
     "litenpu_runner_",
+    "litenpu_plan_validator_",
 )
 
 KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
@@ -769,6 +832,11 @@ KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_exec_shape_cache_internal.h",
     "litenpu_exec_async_internal.h",
     "litenpu_exec_error_internal.h",
+    "litenpu_plan_validator_plan.c",
+    "litenpu_plan_validator_reloc.c",
+    "litenpu_plan_validator_payload.c",
+    "litenpu_plan_validator_hardening.c",
+    "litenpu_plan_validator_internal.h",
     "litenpu_cpu_fallback.c",
     "litenpu_cmd_builder.c",
     "litenpu_cmd_builder.h",
@@ -784,6 +852,7 @@ KERNEL_BUS_FORBIDDEN_COMMON_PREFIXES = (
     "litenpu_model_",
     "litenpu_model.",
     "litenpu_runner_",
+    "litenpu_plan_validator_",
 )
 
 _LEGACY_LXSL_REF_RE = re.compile(
@@ -930,6 +999,11 @@ _KNOWN_COMMON_SRC = frozenset({
     "litenpu_reloc_binding.c",
     "litenpu_scheduler.c",
     "litenpu_session.c",
+    "litenpu_plan_validator.c",
+    "litenpu_plan_validator_plan.c",
+    "litenpu_plan_validator_reloc.c",
+    "litenpu_plan_validator_payload.c",
+    "litenpu_plan_validator_hardening.c",
 })
 _KNOWN_BACKEND_SRC = frozenset({
     "backend_baremetal.c",
@@ -1217,6 +1291,29 @@ VALIDATOR_OWNER_FILES = (
     "driver/common/litenpu_plan_validator_payload.c",
     "driver/common/litenpu_plan_validator_hardening.c",
 )
+VALIDATOR_OWNER_GROUPS = {
+    "driver/common/litenpu_plan_validator.c": "validator_main",
+    "driver/common/litenpu_plan_validator_plan.c": "validator_plan",
+    "driver/common/litenpu_plan_validator_reloc.c": "validator_reloc",
+    "driver/common/litenpu_plan_validator_payload.c": "validator_payload",
+    "driver/common/litenpu_plan_validator_hardening.c": "validator_hardening",
+}
+VALIDATOR_PRIVATE_HEADER = (
+    "driver/include/internal/litenpu_plan_validator_internal.h"
+)
+VALIDATOR_OWNER_PREFIX = "driver/common/litenpu_plan_validator"
+VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION = "P8.S4"
+VALIDATOR_NARROW_APIS = (
+    "lp_pv_owner_step_for_template",
+    "lp_pv_validate_access_conflicts_raw",
+    "lp_pv_validate_constants_payload",
+    "lp_pv_validate_load_hardening",
+    "lp_pv_validate_name_ref",
+    "lp_pv_validate_relocs_raw",
+    "lp_pv_validate_source_op",
+    "lp_pv_validate_tile_loop_raw",
+    "lp_pv_validate_waits_raw",
+)
 
 OWNERSHIP_STAGE_ORDER = (
     "P5.S2", "P5.S3", "P5.S4", "P5",
@@ -1226,9 +1323,10 @@ OWNERSHIP_STAGE_ORDER = (
     "P10.S1", "P10.S2", "P10",
 )
 # Current ownership stage enforced by repository-wide `check_layers.py` scans
-# (monotonically advances with each ownership stage; P7.S3 activates the kernel
-# batch/fence/graph-handle single-owner boundary plus backend include rules).
-CHECK_LAYERS_OWNERSHIP_STAGE = "P7.S3"
+# (monotonically advances with each ownership stage; P8.S4 activates validator
+# submodule ownership/private-header/include rules and the validator metric;
+# P8.S8 activates the operator-metadata manual-mirror guard).
+CHECK_LAYERS_OWNERSHIP_STAGE = "P8.S8"
 
 # Stage at which each owner group's private fields become threshold-enforced.  Prior to the
 # activation stage, non-owner accesses are reported only as informational `pending_legacy`
@@ -1505,6 +1603,16 @@ OWNERSHIP_MANIFEST = {
         "owner_group": "runtime",
         "scan_globs": RUNTIME_PROBE_GUARD_SCAN_GLOBS,
         "exempt_files": RUNTIME_PROBE_GUARD_EXEMPT_FILES,
+    },
+    "validator_submodule_ownership": {
+        "activation": VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION,
+        "rule": RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+        "owner_groups": tuple(VALIDATOR_OWNER_GROUPS.values()),
+        "owner_files": VALIDATOR_OWNER_FILES,
+        "submodules": VALIDATOR_OWNER_GROUPS,
+        "private_header": VALIDATOR_PRIVATE_HEADER,
+        "narrow_api": VALIDATOR_NARROW_APIS,
+        "prefix": VALIDATOR_OWNER_PREFIX,
     },
     "shared_headers": OWNERSHIP_SHARED_HEADERS,
     "core_owner_files": CORE_OWNER_FILES,
@@ -2237,7 +2345,10 @@ PHASE3A_APPROVED_PYTHON_RELS = frozenset({
     "compiler/plan_payload.py",
     "compiler/plan_builder.py",
     "compiler/layout_normalize.py",
+    "compiler/desc_layout.py",
     "compiler/_plan_contract_gen.py",
+    "compiler/_op_registry_gen.py",
+    "compiler/operators.py",
     # Phase 4 explicit pass pipeline / normalized IR / emitter / diagnostics modules.
     "compiler/lowering_context.py",
     "compiler/plan_ir.py",
@@ -2261,6 +2372,10 @@ PHASE3A_APPROVED_C_RELS = frozenset({
     "driver/common/litenpu_layout_runtime.c",
     "driver/common/litenpu_layout_view.c",
     "driver/common/litenpu_plan_validator.c",
+    "driver/common/litenpu_plan_validator_plan.c",
+    "driver/common/litenpu_plan_validator_reloc.c",
+    "driver/common/litenpu_plan_validator_payload.c",
+    "driver/common/litenpu_plan_validator_hardening.c",
     "driver/common/litenpu_plan_loader.c",
 })
 PHASE3A_APPROVED_HEADER_RELS = frozenset({
@@ -2270,6 +2385,7 @@ PHASE3A_APPROVED_HEADER_RELS = frozenset({
     "driver/include/internal/litenpu_layout_view.h",
     "driver/include/internal/litenpu_plan_contract_gen.h",
     "driver/include/internal/litenpu_plan_loader.h",
+    "driver/include/internal/litenpu_plan_validator_internal.h",
 })
 PHASE3A_APPROVED_LAYOUT_PLAN_RELS = (
     PHASE3A_APPROVED_PYTHON_RELS
@@ -2297,7 +2413,9 @@ PHASE3A_LAYOUT_C_MODULES = frozenset({
     PHASE3A_LAYOUT_RUNTIME_C_REL,
     PHASE3A_LAYOUT_HELPER_C_REL,
 })
-PHASE3A_VALIDATOR_C_REL = "driver/common/litenpu_plan_validator.c"
+PHASE3A_VALIDATOR_C_REL_PREFIX = VALIDATOR_OWNER_PREFIX
+PHASE3A_VALIDATOR_C_RELS = frozenset(VALIDATOR_OWNER_FILES)
+PHASE3A_VALIDATOR_C_REL_SUFFIX = ".c"
 PHASE4_LOADER_C_REL = "driver/common/litenpu_plan_loader.c"
 PHASE4_LOADER_HEADER_REL = "driver/include/internal/litenpu_plan_loader.h"
 PHASE4_LOADER_NO_LAYOUT_DERIVATION_RELS = frozenset({
@@ -2305,7 +2423,10 @@ PHASE4_LOADER_NO_LAYOUT_DERIVATION_RELS = frozenset({
     PHASE4_LOADER_HEADER_REL,
 })
 PHASE3A_MOCK_PLAN_RUNTIME_REL = "test/harness/mock_plan_runtime.py"
-PHASE3A_PYTHON_LAYOUT_OWNER_RELS = frozenset({"compiler/layout_normalize.py"})
+PHASE3A_PYTHON_LAYOUT_OWNER_RELS = frozenset({
+    "compiler/layout_normalize.py",
+    "compiler/desc_layout.py",
+})
 # Default prefix rules for compiler layout/plan modules. New pass/plan/layout modules are
 # scanned without needing an explicit allowlist entry in PHASE3A_APPROVED_PYTHON_RELS.
 PHASE3A_APPROVED_PYTHON_PACKAGE_PREFIXES = ("compiler/passes/",)
@@ -3127,7 +3248,7 @@ def _oracle_module_bindings(rel_path: str, tree: ast.AST) -> dict[str, str]:
                     continue
                 local = alias.asname or alias.name
                 candidate = f"{base}.{alias.name}" if base else alias.name
-                if base in ("litenpu.common", "litenpu.compiler.emulator_math"):
+                if base in ("litenpu.common", "litenpu.compiler.emulator_math", "litenpu.compiler._plan_contract_gen"):
                     # Direct pure-symbol / private-helper imports are not module aliases.
                     continue
                 if base == "litenpu":
@@ -3274,7 +3395,7 @@ def _scan_oracle_shared_symbols(rel_path: str, tree: ast.AST) -> list[Violation]
                 ))
                 return out
             if current == "litenpu.compiler":
-                if next_path == "litenpu.compiler.emulator_math":
+                if next_path == "litenpu.compiler.emulator_math" or next_path in ORACLE_ALLOWED_MODULE_PATHS:
                     current = next_path
                     continue
                 out.append((
@@ -3285,6 +3406,16 @@ def _scan_oracle_shared_symbols(rel_path: str, tree: ast.AST) -> list[Violation]
                 ))
                 return out
             if _oracle_is_private_math_path(current):
+                return out
+            if current == PURE_GENERATED_ORACLE_MODULE:
+                # Generated pure constants module: only direct LP_*/LITENPU_* constants.
+                if not _oracle_generated_symbol_allowed(attr):
+                    out.append((
+                        RULE_ORACLE_SHARED_MATH_SYMBOL,
+                        attr,
+                        f"clean-room v6 oracle {rel_path} may access only generated "
+                        f"LP_*/LITENPU_* constants on {current!r}, got {attr!r}",
+                    ))
                 return out
             if current.startswith("litenpu.") or _module_matches_prefix(
                 current, ORACLE_FORBIDDEN_PREFIXES
@@ -3386,9 +3517,9 @@ def _scan_oracle_shared_symbols(rel_path: str, tree: ast.AST) -> list[Violation]
                             "data structures are allowed)",
                         )
                 elif base_canon == "litenpu.compiler":
-                    if alias.name == "emulator_math":
-                        continue
                     candidate = f"{base_canon}.{alias.name}"
+                    if alias.name == "emulator_math" or candidate in ORACLE_ALLOWED_MODULE_PATHS:
+                        continue
                     if _module_matches_prefix(candidate, ORACLE_FORBIDDEN_PREFIXES) is None:
                         emit(
                             RULE_ORACLE_INDEPENDENCE_IMPORT,
@@ -3407,6 +3538,15 @@ def _scan_oracle_shared_symbols(rel_path: str, tree: ast.AST) -> list[Violation]
                         )
                 elif base_canon == "litenpu.compiler.emulator_math":
                     continue
+                elif base_canon == PURE_GENERATED_ORACLE_MODULE:
+                    if not _oracle_generated_symbol_allowed(alias.name):
+                        emit(
+                            RULE_ORACLE_SHARED_MATH_SYMBOL,
+                            node.lineno,
+                            alias.name,
+                            f"clean-room v6 oracle {rel_path} may import only generated "
+                            f"LP_*/LITENPU_* constants from {base_canon!r}, got {alias.name!r}",
+                        )
                 else:
                     if (
                         alias.name in ORACLE_FORBIDDEN_SHARED_SYMBOLS
@@ -4441,7 +4581,8 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
     declaration-only (logic-bearing function bodies and `static inline` definitions
     are rejected). Layout modules may include only freestanding layout contract
     headers. Python: canonical layout helpers live only in
-    `compiler/layout_normalize.py`; helper definitions matching layout-like prefixes
+    `compiler/layout_normalize.py` and the pure descriptor layout module
+    `compiler/desc_layout.py`; helper definitions matching layout-like prefixes
     are rejected in every other scanned Python module, and unapproved top-level
     compiler layout modules (`compiler/layout*.py`, `compiler/lp_layout*.py`) are
     rejected by path even when they define no matching helper symbol.
@@ -4626,7 +4767,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                     message=(
                         "unapproved Python layout module path; canonical Python layout "
                         "helper/primitive code must live only in "
-                        "compiler/layout_normalize.py"
+                        "compiler/layout_normalize.py or compiler/desc_layout.py"
                     ),
                 ))
             for lineno, line in enumerate(text.splitlines(), 1):
@@ -4641,8 +4782,8 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                     symbol=symbol,
                     message=(
                         "canonical Python layout helper/primitive must live only in "
-                        f"compiler/layout_normalize.py; duplicate definition {symbol!r} "
-                        f"in {rel_path}"
+                        "compiler/layout_normalize.py or compiler/desc_layout.py; "
+                        f"duplicate definition {symbol!r} in {rel_path}"
                     ),
                 ))
     return sorted(set(findings), key=lambda v: v.sort_key())
@@ -4704,15 +4845,26 @@ def _scan_no_layout_derivation(
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
+def is_phase3a_validator_c_rel(rel_path: str) -> bool:
+    """Return True for the five `driver/common/litenpu_plan_validator*.c` owner modules."""
+    path = Path(rel_path).as_posix()
+    return (
+        path.startswith(PHASE3A_VALIDATOR_C_REL_PREFIX)
+        and path.endswith(PHASE3A_VALIDATOR_C_REL_SUFFIX)
+        and "/" not in path[len("driver/common/"):]
+        and Path(path).parent.as_posix() == "driver/common"
+    )
+
+
 def scan_validator_no_layout_derivation(rel_path: str, text: str) -> list[Violation]:
-    """Enforce pure validation/reloc apply discipline in the Phase 3A plan validator."""
-    if rel_path != PHASE3A_VALIDATOR_C_REL:
+    """Enforce pure validation/reloc apply discipline across the plan validator modules."""
+    if not is_phase3a_validator_c_rel(rel_path):
         return []
     return _scan_no_layout_derivation(
         rel_path,
         text,
         rule=RULE_VALIDATOR_LAYOUT_DERIVATION,
-        subject="driver/common/litenpu_plan_validator.c",
+        subject="driver/common/litenpu_plan_validator*.c",
     )
 
 
@@ -5042,9 +5194,11 @@ _DESC_EMITTER_SOURCE_SUFFIXES = frozenset({
 _HWD_GENERATED_CONTRACT_RELS = frozenset({
     "compiler/_hw_desc_contract_gen.py",
     "compiler/_plan_contract_gen.py",
+    "compiler/_op_registry_gen.py",
     "compiler/_contract_gen.py",
     "driver/include/internal/litenpu_hw_desc_contract_gen.h",
     "driver/include/internal/litenpu_plan_contract_gen.h",
+    "driver/include/internal/litenpu_op_registry_gen.h",
     "driver/include/internal/litenpu_capability_gen.h",
     "driver/kernel/include/uapi/litenpu_contract_gen.h",
 })
@@ -6156,6 +6310,2377 @@ def scan_cpu_fallback_freeze(rel_path: str, text: str) -> list[Violation]:
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
+# Operator Registry Parity (P8.S7 metric scanner) ---------------------------------------------------
+# This is the shared, side-effect-free evaluator behind the `operator_registry_parity_failures`
+# ownership metric (P8.S7+).  It is deliberately not a `RULE_NAMES` entry: P8.S7 activates only the
+# parity metric, while the P8.S8 manual-mirror guard adds its own zero-baseline rule.  The scanner
+# reads every artifact from the supplied `repo_root` (so synthetic/tamper fixture trees are checked
+# statically instead of importing live modules from this checkout).
+
+OPERATOR_REGISTRY_PARITY_RULE = "operator_registry_parity"
+OPERATOR_REGISTRY_PARITY_OWNER_GROUP = "operator_registry"
+_OPERATOR_PARITY_LIVENESS_FAMILIES = (
+    "NONE",
+    "GEMM_CONV",
+    "NORM",
+    "POINTWISE",
+    "TRANSPOSE",
+    "GATHER",
+    "DATA_MOVE",
+    "CPU_FALLBACK",
+    "LAYOUT",
+    "SYNC",
+    "UNKNOWN",
+)
+_OPERATOR_PARITY_LIVENESS_ASSIGNABLE = frozenset(_OPERATOR_PARITY_LIVENESS_FAMILIES[:7])
+_OPERATOR_PARITY_DIAG_GROUPS = ("MAC", "NORM", "POINTWISE_SIMPLE", "METADATA_CPU")
+_OPERATOR_PARITY_FROZEN_FLAGS = (
+    "cf_exec_case",
+    "cs_build_desc_switch_case",
+    "cs_build_desc_token",
+    "cs_validate_case",
+    "cs_step_helpers_token",
+)
+_OPERATOR_PARITY_DISPATCH_EXCEPTION_NOTE = (
+    "Folded by the ONNX frontend constant-expression prepass; "
+    "not a node-dispatch operator."
+)
+_OPERATOR_PARITY_REQUIRED_FILES = (
+    "spec/plan_contract.json",
+    "spec/ops.json",
+    "compiler/_plan_contract_gen.py",
+    "driver/include/internal/litenpu_plan_contract_gen.h",
+    "compiler/_op_registry_gen.py",
+    "driver/include/internal/litenpu_op_registry_gen.h",
+    "compiler/operators.py",
+    "compiler/capabilities.py",
+    "compiler/compiler_diagnostics.py",
+    "compiler/frontend_onnx.py",
+    "compiler/onnx_frontend/utils.py",
+    "compiler/passes/entry_binding.py",
+    "compiler/passes/pad_elimination.py",
+    "compiler/passes/fallback_diagnostics.py",
+    "common.py",
+    "driver/include/internal/litenpu_hw_regs.h",
+    "driver/common/litenpu_liveness.c",
+    "driver/include/internal/litenpu_liveness.h",
+    "driver/common/litenpu_plan_validator_payload.c",
+    "driver/common/litenpu_cpu_fallback.c",
+    "driver/common/litenpu_cpu_fallback_ops.c",
+    "driver/common/litenpu_cpu_step.c",
+    "driver/common/litenpu_cpu_step_helpers.c",
+    "test/test_step_kind_coverage.py",
+    "test/model_matrix/builders.py",
+    "test/model_matrix/models.json",
+    "test/harness/models.py",
+)
+_OPERATOR_PARITY_EXEMPT_POLICY_SETS = (
+    ("compiler/capabilities.py", "_W4_DTYPE_CAPABLE_ONNX_OPS", "onnx"),
+    ("compiler/capabilities.py", "_CORE_BASE_EPILOGUE_PRODUCERS", "onnx"),
+    ("compiler/capabilities.py", "_CORE_BASE_BIAS_PRODUCERS", "onnx"),
+    ("compiler/passes/entry_binding.py", "_FUSABLE_PRE_OPS", "optype"),
+    ("compiler/passes/entry_binding.py", "_SPATIAL_POOL_OPS", "optype"),
+    ("compiler/passes/pad_elimination.py", "_STRIDED_ENTRY_CONSUMER_OPS", "optype"),
+    ("compiler/passes/fallback_diagnostics.py", "_GLUE_CPU_OPS", "optype"),
+)
+_OPERATOR_PARITY_REMOVED_CAPABILITY_SYMBOLS = frozenset({
+    "_ONNX_NONLINEAR_OPS",
+    "_ONNX_BOUNDARY_OP_NAMES",
+    "_ONNX_LINEAR_OP_NAMES",
+    "_ONNX_SPATIAL_POOL_OP_NAMES",
+    "_ONNX_TRANSFORMER_OP_NAMES",
+    "_ONNX_POINTWISE_OP_NAMES",
+    "_ONNX_CPU_FALLBACK_OP_NAMES",
+})
+_OPERATOR_PARITY_OPERATOR_PUBLIC_API = frozenset({
+    "op_names",
+    "op_aliases",
+    "op_codes",
+    "op_exists",
+    "canonical_op_name",
+    "op_code",
+    "op_metadata",
+    "ops_with_boundary_passthrough",
+    "boundary_passthrough_op_names",
+    "op_onnx_members",
+    "op_frozen_surface",
+    "diagnostic_groups",
+    "diagnostic_group_ops",
+    "diagnostic_groups_for_op",
+    "liveness_families",
+    "liveness_family_ops",
+    "liveness_family_for_op",
+    "frozen_tokens",
+    "onnx_op_names",
+    "onnx_op_exists",
+    "onnx_metadata",
+    "onnx_dispatch_ops",
+    "onnx_dispatch_exceptions",
+    "onnx_nonlinear_ops",
+    "onnx_static_const_ops",
+})
+_OPERATOR_PARITY_DIAGNOSTIC_GROUP_ASSIGNMENTS = (
+    ("_MAC_OPS", "MAC"),
+    ("_NORM_OPS", "NORM"),
+    ("_POINTWISE_SIMPLE_OPS", "POINTWISE_SIMPLE"),
+    ("_METADATA_CPU_OPS", "METADATA_CPU"),
+)
+_GEN_CONTRACTS_PARITY_MODULE: Any = None
+
+
+def _operator_parity_finding(
+    rel_path: str,
+    symbol: str,
+    message: str,
+    line: int = 1,
+) -> Violation:
+    return Violation(
+        rule=OPERATOR_REGISTRY_PARITY_RULE,
+        path=rel_path,
+        line=int(line),
+        symbol=str(symbol),
+        message=str(message),
+    )
+
+
+def _load_gen_contracts_for_parity() -> Any:
+    """Load the pure generator module once for schema validation / rendered-artifact parity."""
+    global _GEN_CONTRACTS_PARITY_MODULE
+    if _GEN_CONTRACTS_PARITY_MODULE is not None:
+        return _GEN_CONTRACTS_PARITY_MODULE
+    path = REPO_ROOT / "tools" / "gen_contracts.py"
+    spec = importlib.util.spec_from_file_location("_litenpu_gen_contracts_parity", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load generator for parity: {path.name}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _GEN_CONTRACTS_PARITY_MODULE = module
+    return module
+
+
+def _operator_parity_json_loads(text: str) -> Any:
+    def _no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
+    return json.loads(text, object_pairs_hook=_no_duplicates)
+
+
+def _op_ast_find_assignments(tree: ast.AST, name: str) -> list[ast.AST]:
+    found: list[ast.AST] = []
+    for node in getattr(tree, "body", ()):
+        if isinstance(node, ast.Assign):
+            if any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in node.targets
+            ):
+                found.append(node)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id == name:
+                found.append(node)
+    return found
+
+
+def _op_ast_assignment_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        target = node.targets[0]
+        if isinstance(target, ast.Name):
+            return target.id
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return node.target.id
+    return None
+
+
+def _op_ast_call_qualified(node: ast.AST) -> str | None:
+    if not isinstance(node, ast.Call):
+        return None
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return f"{func.value.id}.{func.attr}"
+    return None
+
+
+def _op_ast_is_operators_call(node: ast.AST, attr: str) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and _op_ast_call_qualified(node) == f"operators.{attr}"
+    )
+
+
+def _op_ast_function(tree: ast.AST, name: str) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    for node in getattr(tree, "body", ()):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return node
+    return None
+
+
+def _op_ast_contains_call(node: ast.AST, qualified: str) -> bool:
+    return any(
+        _op_ast_call_qualified(child) == qualified
+        for child in ast.walk(node)
+    )
+
+
+def _op_ast_contains_meta_key(node: ast.AST, key: str) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Subscript):
+            sl = child.slice
+            if isinstance(sl, ast.Constant) and sl.value == key:
+                if isinstance(child.value, ast.Name) and child.value.id == "meta":
+                    return True
+    return False
+
+
+def _op_ast_docstring_nodes(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            body = getattr(node, "body", ())
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                if isinstance(body[0].value.value, str):
+                    ids.add(id(body[0].value))
+    return ids
+
+
+def _op_ast_string_constants(tree: ast.AST, *, skip_docstrings: bool = True) -> list[tuple[int, str]]:
+    doc_ids = _op_ast_docstring_nodes(tree) if skip_docstrings else set()
+    out: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in doc_ids
+        ):
+            out.append((int(getattr(node, "lineno", 1) or 1), node.value))
+    return out
+
+
+def _op_ast_module_assignment_op_literals(
+    rel_path: str,
+    tree: ast.AST,
+    names: set[str],
+    *,
+    allowed_assignments: frozenset[str] = frozenset(),
+) -> list[Violation]:
+    findings: list[Violation] = []
+    for node in getattr(tree, "body", ()):
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
+            continue
+        symbols: list[str] = []
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    symbols.append(target.id)
+        elif isinstance(node.target, ast.Name):
+            symbols.append(node.target.id)
+        if not symbols:
+            continue
+        if any(symbol in allowed_assignments for symbol in symbols):
+            continue
+        value = node.value
+        if value is None:
+            continue
+        hits = sorted({
+            child.value
+            for child in ast.walk(value)
+            if isinstance(child, ast.Constant)
+            and isinstance(child.value, str)
+            and child.value in names
+        })
+        if hits:
+            findings.append(_operator_parity_finding(
+                rel_path,
+                ",".join(hits[:4]),
+                "module-level operator/ONNX literal mirror found in assignment "
+                f"{'/'.join(symbols)}: {hits[:8]}",
+                int(getattr(node, "lineno", 1) or 1),
+            ))
+    return findings
+
+
+def _op_ast_eval_static(node: ast.AST, env: dict[str, Any]) -> Any:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in env:
+            raise ValueError(f"unresolved name {node.id}")
+        return env[node.id]
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        values = [_op_ast_eval_static(item, env) for item in node.elts]
+        if isinstance(node, ast.List):
+            return values
+        if isinstance(node, ast.Tuple):
+            return tuple(values)
+        return set(values)
+    if isinstance(node, ast.Dict):
+        result: dict[Any, Any] = {}
+        for key, value in zip(node.keys, node.values):
+            if key is None:
+                spread = _op_ast_eval_static(value, env)
+                if not isinstance(spread, dict):
+                    raise ValueError("unsupported mapping spread")
+                result.update(spread)
+            else:
+                result[_op_ast_eval_static(key, env)] = _op_ast_eval_static(value, env)
+        return result
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and len(node.args) == 1 and not node.keywords:
+        ctor = {"frozenset": frozenset, "tuple": tuple, "list": list, "set": set}.get(node.func.id)
+        if ctor is not None:
+            return ctor(_op_ast_eval_static(node.args[0], env))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        val = _op_ast_eval_static(node.operand, env)
+        return -val if isinstance(node.op, ast.USub) else +val
+    raise ValueError(f"unsupported static expression: {type(node).__name__}")
+
+
+def _op_ast_eval_module_env(tree: ast.AST) -> dict[str, Any]:
+    env: dict[str, Any] = {}
+    for node in getattr(tree, "body", ()):
+        name = _op_ast_assignment_name(node)
+        if name is None:
+            continue
+        value = node.value
+        if value is None:
+            continue
+        try:
+            env[name] = _op_ast_eval_static(value, env)
+        except ValueError:
+            continue
+    return env
+
+
+def _op_ast_policy_members(node: ast.AST) -> list[str]:
+    value = node
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id in ("frozenset", "tuple", "list", "set")
+        and len(value.args) == 1
+    ):
+        value = value.args[0]
+    if isinstance(value, (ast.Set, ast.Tuple, ast.List)):
+        members: list[str] = []
+        for elt in value.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                members.append(elt.value)
+            elif (
+                isinstance(elt, ast.Attribute)
+                and isinstance(elt.value, ast.Name)
+                and elt.value.id == "OpType"
+            ):
+                members.append(elt.attr)
+            else:
+                raise ValueError("unsupported policy set member")
+        return members
+    raise ValueError("unsupported policy set expression")
+
+
+def _op_frozen_token_to_canonical(
+    token: str,
+    canonical_set: set[str],
+    aliases: dict[str, str],
+) -> str | None:
+    prefix = "LITENPU_OP_"
+    if not token.startswith(prefix):
+        return None
+    raw = token[len(prefix):]
+    if raw in canonical_set:
+        return raw
+    if raw in aliases and aliases[raw] in canonical_set:
+        return aliases[raw]
+    return None
+
+
+def collect_operator_registry_parity_findings(
+    repo_root: Path = REPO_ROOT,
+) -> list[Violation]:
+    """Return real parity findings across spec/generated/consumers/frozen/test-matrix surfaces.
+
+    P8.S7 metric scanner: deterministic, stdlib-only, reads every input from `repo_root`.
+    A clean tree returns `[]`; any schema/tamper/drift/missing-file condition returns findings.
+    """
+    root = Path(repo_root)
+    findings: list[Violation] = []
+    texts: dict[str, str] = {}
+    for rel in _OPERATOR_PARITY_REQUIRED_FILES:
+        path = root / rel
+        if not path.is_file():
+            findings.append(_operator_parity_finding(
+                rel, "missing-file",
+                f"required operator-registry parity input missing: {rel}",
+            ))
+            continue
+        try:
+            texts[rel] = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            findings.append(_operator_parity_finding(
+                rel, "unreadable", f"unable to read {rel}: {exc}",
+            ))
+
+    if "spec/plan_contract.json" not in texts or "spec/ops.json" not in texts:
+        return sorted(set(findings), key=lambda v: v.sort_key())
+    try:
+        plan_spec = _operator_parity_json_loads(texts["spec/plan_contract.json"])
+        ops_spec = _operator_parity_json_loads(texts["spec/ops.json"])
+    except Exception as exc:
+        findings.append(_operator_parity_finding(
+            "spec/ops.json", "json",
+            f"operator/plan spec JSON invalid: {exc}",
+        ))
+        return sorted(set(findings), key=lambda v: v.sort_key())
+
+    gc: Any = None
+    try:
+        gc = _load_gen_contracts_for_parity()
+    except Exception as exc:
+        findings.append(_operator_parity_finding(
+            "tools/gen_contracts.py", "generator-load",
+            f"unable to load contract generator for parity: {exc}",
+        ))
+
+    spec_ok = True
+    if gc is not None:
+        try:
+            gc.validate_plan_spec(plan_spec)
+        except Exception as exc:
+            spec_ok = False
+            findings.append(_operator_parity_finding(
+                "spec/plan_contract.json", "validation", str(exc),
+            ))
+        try:
+            gc.validate_ops_spec(ops_spec, plan_spec)
+        except Exception as exc:
+            spec_ok = False
+            findings.append(_operator_parity_finding(
+                "spec/ops.json", "validation", str(exc),
+            ))
+
+    if not isinstance(plan_spec, dict) or not isinstance(ops_spec, dict):
+        findings.append(_operator_parity_finding(
+            "spec/ops.json", "schema", "operator/plan spec root must be a JSON object",
+        ))
+        return sorted(set(findings), key=lambda v: v.sort_key())
+    if plan_spec.get("enum_aliases") != {"op_type": {"SOFTMAX": "SOFTMAX_FP32"}}:
+        spec_ok = False
+        findings.append(_operator_parity_finding(
+            "spec/plan_contract.json", "enum_aliases.op_type",
+            "plan contract op_type aliases must be exactly {'SOFTMAX': 'SOFTMAX_FP32'}",
+        ))
+    if ops_spec.get("aliases") != {"SOFTMAX": "SOFTMAX_FP32"}:
+        spec_ok = False
+        findings.append(_operator_parity_finding(
+            "spec/ops.json", "aliases",
+            "ops spec aliases must be exactly {'SOFTMAX': 'SOFTMAX_FP32'}",
+        ))
+
+    if spec_ok and gc is not None:
+        generated_checks = (
+            ("compiler/_plan_contract_gen.py",
+             lambda: gc.render_plan_python_module(plan_spec)),
+            ("driver/include/internal/litenpu_plan_contract_gen.h",
+             lambda: gc.render_plan_contract_header(plan_spec)),
+            ("compiler/_op_registry_gen.py",
+             lambda: gc.render_op_registry_python_module(ops_spec, plan_spec)),
+            ("driver/include/internal/litenpu_op_registry_gen.h",
+             lambda: gc.render_op_registry_header(ops_spec, plan_spec)),
+        )
+        for rel, renderer in generated_checks:
+            if rel not in texts:
+                continue
+            try:
+                expected = renderer()
+            except Exception as exc:
+                findings.append(_operator_parity_finding(
+                    rel, "render", f"unable to render expected {rel}: {exc}",
+                ))
+                continue
+            if texts[rel] != expected:
+                findings.append(_operator_parity_finding(
+                    rel, "generated-content",
+                    f"{rel} differs from generator output for spec/plan_contract.json "
+                    "/ spec/ops.json",
+                    int(next(
+                        (
+                            idx for idx, (got_line, exp_line) in enumerate(
+                                zip(texts[rel].splitlines(), expected.splitlines()), 1
+                            )
+                            if got_line != exp_line
+                        ),
+                        1,
+                    )),
+                ))
+
+    try:
+        canonical_names = [str(op["name"]) for op in ops_spec["ops"]]
+        canonical_set = set(canonical_names)
+        aliases = {str(k): str(v) for k, v in ops_spec["aliases"].items()}
+        op_by_name = {str(op["name"]): op for op in ops_spec["ops"]}
+        onnx_list = list(ops_spec["onnx_ops"])
+        onnx_by_name = {str(entry["op_name"]): entry for entry in onnx_list}
+        onnx_names = set(onnx_by_name)
+        dispatch_ops = frozenset(
+            str(entry["op_name"]) for entry in onnx_list if bool(entry["dispatch"])
+        )
+        dispatch_exceptions = {
+            str(entry["op_name"]): entry["dispatch_note"]
+            for entry in onnx_list if not bool(entry["dispatch"])
+        }
+        nonlinear_ops = frozenset(
+            str(entry["op_name"]) for entry in onnx_list
+            if "nonlinear" in entry["frontend_roles"]
+        )
+        static_const_ops = frozenset(
+            str(entry["op_name"]) for entry in onnx_list
+            if "static_const" in entry["frontend_roles"]
+        )
+        if dispatch_exceptions != {"DequantizeLinear": _OPERATOR_PARITY_DISPATCH_EXCEPTION_NOTE}:
+            spec_ok = False
+            findings.append(_operator_parity_finding(
+                "spec/ops.json", "dispatch_exception",
+                "dispatch=false exception must be exactly DequantizeLinear with the "
+                "canonical dispatch_note",
+            ))
+        if "DequantizeLinear" in dispatch_ops:
+            spec_ok = False
+            findings.append(_operator_parity_finding(
+                "spec/ops.json", "DequantizeLinear",
+                "DequantizeLinear must remain dispatch=false",
+            ))
+    except Exception as exc:
+        findings.append(_operator_parity_finding(
+            "spec/ops.json", "derive",
+            f"unable to derive expected operator metadata tables from ops spec: {exc}",
+        ))
+        return sorted(set(findings), key=lambda v: v.sort_key())
+    if not spec_ok:
+        return sorted(set(findings), key=lambda v: v.sort_key())
+
+    expected_names = canonical_set | onnx_names
+
+    # ---- Python parsing helpers for static consumers (independent of live imports) ----
+    parsed: dict[str, ast.AST] = {}
+    for rel in (
+        "compiler/operators.py",
+        "compiler/capabilities.py",
+        "compiler/compiler_diagnostics.py",
+        "compiler/frontend_onnx.py",
+        "compiler/onnx_frontend/utils.py",
+        "compiler/passes/entry_binding.py",
+        "compiler/passes/pad_elimination.py",
+        "compiler/passes/fallback_diagnostics.py",
+        "common.py",
+        "test/test_step_kind_coverage.py",
+        "test/model_matrix/builders.py",
+        "test/harness/models.py",
+    ):
+        if rel not in texts:
+            continue
+        try:
+            parsed[rel] = ast.parse(texts[rel], filename=rel)
+        except SyntaxError as exc:
+            findings.append(_operator_parity_finding(
+                rel, "syntax", f"unable to parse parity consumer: {exc.msg}",
+                int(exc.lineno or 1),
+            ))
+
+    # ---- Module-level literal mirrors (P8.S7 parity pre-check; P8.S8 adds the dedicated guard)
+    allowed_literal_assignments: dict[str, frozenset[str]] = {
+        "compiler/capabilities.py": frozenset(
+            name for rel, name, _kind in _OPERATOR_PARITY_EXEMPT_POLICY_SETS
+            if rel == "compiler/capabilities.py"
+        ),
+        "compiler/frontend_onnx.py": frozenset({"_NODE_DISPATCH"}),
+        "compiler/operators.py": frozenset({"__all__"}),
+        "compiler/passes/entry_binding.py": frozenset({
+            "_FUSABLE_PRE_OPS", "_SPATIAL_POOL_OPS",
+        }),
+        "compiler/passes/pad_elimination.py": frozenset({
+            "_STRIDED_ENTRY_CONSUMER_OPS",
+        }),
+        "compiler/passes/fallback_diagnostics.py": frozenset({"_GLUE_CPU_OPS"}),
+    }
+    for rel in (
+        "compiler/operators.py",
+        "compiler/capabilities.py",
+        "compiler/compiler_diagnostics.py",
+        "compiler/frontend_onnx.py",
+        "compiler/onnx_frontend/utils.py",
+        "compiler/passes/entry_binding.py",
+        "compiler/passes/pad_elimination.py",
+        "compiler/passes/fallback_diagnostics.py",
+    ):
+        tree = parsed.get(rel)
+        if tree is None:
+            continue
+        findings.extend(_op_ast_module_assignment_op_literals(
+            rel, tree, expected_names,
+            allowed_assignments=allowed_literal_assignments.get(rel, frozenset()),
+        ))
+
+    # ---- compiler/operators.py: thin pure lookup module (no metadata literals / hooks) ----
+    op_tree = parsed.get("compiler/operators.py")
+    if op_tree is not None:
+        op_rel = "compiler/operators.py"
+        imports_registry = any(
+            isinstance(node, ast.ImportFrom)
+            and any(alias.name == "_op_registry_gen" for alias in node.names)
+            for node in op_tree.body
+        ) or any(
+            isinstance(node, ast.Import)
+            and any("_op_registry_gen" in alias.name for alias in node.names)
+            for node in op_tree.body
+        )
+        if not imports_registry:
+            findings.append(_operator_parity_finding(
+                op_rel, "_op_registry_gen",
+                "compiler/operators.py must import generated _op_registry_gen tables",
+            ))
+        api = _op_ast_find_assignments(op_tree, "__all__")
+        if len(api) != 1:
+            findings.append(_operator_parity_finding(
+                op_rel, "__all__",
+                "compiler/operators.py must define exactly one __all__ export list",
+            ))
+        else:
+            try:
+                exported = _op_ast_eval_static(api[0].value, {})
+            except Exception as exc:
+                exported = None
+                findings.append(_operator_parity_finding(
+                    op_rel, "__all__", f"unable to evaluate operators __all__: {exc}",
+                ))
+            if isinstance(exported, (list, tuple)):
+                exported_set = {str(x) for x in exported}
+                if exported_set != _OPERATOR_PARITY_OPERATOR_PUBLIC_API:
+                    findings.append(_operator_parity_finding(
+                        op_rel, "__all__",
+                        "operators.py public API __all__ drifted: missing="
+                        f"{sorted(_OPERATOR_PARITY_OPERATOR_PUBLIC_API - exported_set)} "
+                        f"extra={sorted(exported_set - _OPERATOR_PARITY_OPERATOR_PUBLIC_API)}",
+                    ))
+                defined_functions = {
+                    node.name for node in op_tree.body if isinstance(node, ast.FunctionDef)
+                }
+                missing_defs = sorted(exported_set - defined_functions)
+                if missing_defs:
+                    findings.append(_operator_parity_finding(
+                        op_rel, missing_defs[0],
+                        f"operators.py __all__ names not defined: {missing_defs}",
+                    ))
+        for lineno, value in _op_ast_string_constants(op_tree):
+            if value in expected_names:
+                findings.append(_operator_parity_finding(
+                    op_rel, value,
+                    f"compiler/operators.py contains literal operator/ONNX name {value!r}",
+                    lineno,
+                ))
+        for hook in _scan_phase3a_dynamic_python(op_rel, texts[op_rel], op_tree):
+            findings.append(_operator_parity_finding(
+                op_rel, hook.symbol, hook.message, hook.line,
+            ))
+        for node in op_tree.body:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                symbol = _op_ast_assignment_name(node)
+                if symbol in (None, "__all__"):
+                    continue
+                findings.append(_operator_parity_finding(
+                    op_rel, symbol,
+                    f"compiler/operators.py must stay a pure query module without "
+                    f"module-level data assignment {symbol!r}",
+                    int(getattr(node, "lineno", 1) or 1),
+                ))
+
+    # ---- compiler/capabilities.py: metadata derived from operators; no literal lists ----
+    cap_tree = parsed.get("compiler/capabilities.py")
+    if cap_tree is not None:
+        cap_rel = "compiler/capabilities.py"
+        cap_names = {
+            _op_ast_assignment_name(node) for node in cap_tree.body
+            if isinstance(node, (ast.Assign, ast.AnnAssign))
+        } | {
+            node.name for node in cap_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        for removed in sorted(_OPERATOR_PARITY_REMOVED_CAPABILITY_SYMBOLS):
+            if removed in cap_names:
+                findings.append(_operator_parity_finding(
+                    cap_rel, removed,
+                    f"removed hand-written capability symbol {removed!r} was reintroduced",
+                ))
+        if "from litenpu.compiler import operators" not in texts[cap_rel] and not any(
+            isinstance(node, ast.ImportFrom)
+            and any(alias.name == "operators" for alias in node.names)
+            for node in cap_tree.body
+        ):
+            findings.append(_operator_parity_finding(
+                cap_rel, "operators",
+                "compiler/capabilities.py must consume compiler.operators",
+            ))
+        for list_name, method_name in (
+            ("_OPERATOR_CAPABILITY_LIST", "op_names"),
+            ("_ONNX_OP_CAPABILITY_LIST", "onnx_op_names"),
+        ):
+            matches = _op_ast_find_assignments(cap_tree, list_name)
+            if len(matches) != 1:
+                findings.append(_operator_parity_finding(
+                    cap_rel, list_name,
+                    f"capabilities.py must define {list_name} once from operators.{method_name}()",
+                ))
+            else:
+                value = matches[0].value
+                if (
+                    not isinstance(value, ast.Call)
+                    or _op_ast_call_qualified(value) != "tuple"
+                    or not _op_ast_contains_call(value, f"operators.{method_name}")
+                ):
+                    findings.append(_operator_parity_finding(
+                        cap_rel, list_name,
+                        f"{list_name} must be a tuple comprehension over operators.{method_name}()",
+                        int(getattr(matches[0], "lineno", 1) or 1),
+                    ))
+        boundary_nodes = _op_ast_find_assignments(cap_tree, "BOUNDARY_PASS_LAYER_OPS")
+        if len(boundary_nodes) != 1:
+            findings.append(_operator_parity_finding(
+                cap_rel, "BOUNDARY_PASS_LAYER_OPS",
+                "capabilities.py must define BOUNDARY_PASS_LAYER_OPS once",
+            ))
+        else:
+            value = boundary_nodes[0].value
+            if (
+                not isinstance(value, ast.Call)
+                or _op_ast_call_qualified(value) != "frozenset"
+                or not _op_ast_contains_call(value, "operators.ops_with_boundary_passthrough")
+                or any(isinstance(child, ast.Constant) and isinstance(child.value, int)
+                       and not isinstance(child.value, bool)
+                       for child in ast.walk(value))
+            ):
+                findings.append(_operator_parity_finding(
+                    cap_rel, "BOUNDARY_PASS_LAYER_OPS",
+                    "BOUNDARY_PASS_LAYER_OPS must derive from "
+                    "operators.ops_with_boundary_passthrough() (no literal codes)",
+                    int(getattr(boundary_nodes[0], "lineno", 1) or 1),
+                ))
+
+        def _check_capability_ctor(
+            fn_name: str, ctor_name: str, expected_fields: dict[str, str | None],
+        ) -> None:
+            fn = _op_ast_function(cap_tree, fn_name)
+            if fn is None:
+                findings.append(_operator_parity_finding(
+                    cap_rel, fn_name, f"capabilities.py missing metadata constructor {fn_name}",
+                ))
+                return
+            returns = [
+                node for node in ast.walk(fn)
+                if isinstance(node, ast.Return) and isinstance(node.value, ast.Call)
+                and _op_ast_call_qualified(node.value) == ctor_name
+            ]
+            if len(returns) != 1:
+                findings.append(_operator_parity_finding(
+                    cap_rel, fn_name,
+                    f"{fn_name} must return exactly one {ctor_name}(...) from generated metadata",
+                ))
+                return
+            keywords = {kw.arg: kw.value for kw in returns[0].value.keywords}
+            if set(keywords) != set(expected_fields):
+                findings.append(_operator_parity_finding(
+                    cap_rel, fn_name,
+                    f"{fn_name} {ctor_name} fields mismatch: got {sorted(keywords)} "
+                    f"expected {sorted(expected_fields)}",
+                ))
+                return
+            for field, meta_key in expected_fields.items():
+                expr = keywords[field]
+                if meta_key is None:
+                    if not (
+                        isinstance(expr, ast.Subscript)
+                        and isinstance(expr.value, ast.Name)
+                        and expr.value.id == "OpType"
+                    ):
+                        findings.append(_operator_parity_finding(
+                            cap_rel, f"{fn_name}.{field}",
+                            f"{fn_name}.{field} must derive from OpType[name]",
+                        ))
+                elif field == "required_features":
+                    # The helper extracts `meta["required_features"]` into a local
+                    # variable (and optionally parses it) before passing it to the ctor.
+                    continue
+                elif not _op_ast_contains_meta_key(expr, meta_key):
+                    findings.append(_operator_parity_finding(
+                        cap_rel, f"{fn_name}.{field}",
+                        f"{fn_name}.{field} must read generated metadata key {meta_key!r}",
+                    ))
+            if "required_features" in expected_fields:
+                if not _op_ast_contains_meta_key(fn, "required_features"):
+                    findings.append(_operator_parity_finding(
+                        cap_rel, f"{fn_name}.required_features",
+                        f"{fn_name} must derive required_features from generated metadata",
+                    ))
+
+        _check_capability_ctor(
+            "_operator_capability_from_metadata",
+            "OperatorCapability",
+            {
+                "op_type": None,
+                "category": "category",
+                "hw_capable": "hw_capable",
+                "required_features": "required_features",
+                "note": "note",
+            },
+        )
+        _check_capability_ctor(
+            "_onnx_capability_from_metadata",
+            "OnnxOpCapability",
+            {
+                "op_name": "op_name",
+                "kind": "kind",
+                "required_features": "required_features",
+                "hw_capable": "hw_capable",
+                "compiler_supported": "compiler_supported",
+                "boundary_passthrough": "boundary_passthrough",
+                "core_base_fusable": "core_base_fusable",
+                "layout": "layout",
+                "shape_constraint": "shape_constraint",
+                "axis_constraint": "axis_constraint",
+                "allowed_modes": "allowed_modes",
+                "hw_modes": "hw_modes",
+                "notes": "notes",
+            },
+        )
+        if not _op_ast_contains_call(cap_tree, "operators.op_metadata"):
+            findings.append(_operator_parity_finding(
+                cap_rel, "operators.op_metadata",
+                "capabilities.py does not query operators.op_metadata",
+            ))
+        if not _op_ast_contains_call(cap_tree, "operators.onnx_metadata"):
+            findings.append(_operator_parity_finding(
+                cap_rel, "operators.onnx_metadata",
+                "capabilities.py does not query operators.onnx_metadata",
+            ))
+        if not _op_ast_contains_call(cap_tree, "operators.ops_with_boundary_passthrough"):
+            findings.append(_operator_parity_finding(
+                cap_rel, "operators.ops_with_boundary_passthrough",
+                "capabilities.py does not derive boundary passthrough ops via operators",
+            ))
+
+    # ---- compiler/compiler_diagnostics.py: diagnostic groups from operators ----
+    diag_tree = parsed.get("compiler/compiler_diagnostics.py")
+    if diag_tree is not None:
+        diag_rel = "compiler/compiler_diagnostics.py"
+        helper = _op_ast_function(diag_tree, "_diagnostic_group_op_types")
+        if helper is None:
+            findings.append(_operator_parity_finding(
+                diag_rel, "_diagnostic_group_op_types",
+                "compiler_diagnostics.py missing generated diagnostic-group helper",
+            ))
+        elif not _op_ast_contains_call(helper, "operators.diagnostic_group_ops"):
+            findings.append(_operator_parity_finding(
+                diag_rel, "_diagnostic_group_op_types",
+                "_diagnostic_group_op_types must call operators.diagnostic_group_ops",
+            ))
+        for symbol, group in _OPERATOR_PARITY_DIAGNOSTIC_GROUP_ASSIGNMENTS:
+            matches = _op_ast_find_assignments(diag_tree, symbol)
+            if len(matches) != 1:
+                findings.append(_operator_parity_finding(
+                    diag_rel, symbol,
+                    f"compiler_diagnostics.py must define {symbol} once from metadata",
+                ))
+                continue
+            value = matches[0].value
+            if (
+                not isinstance(value, ast.Call)
+                or _op_ast_call_qualified(value) != "_diagnostic_group_op_types"
+                or len(value.args) != 1
+                or not (isinstance(value.args[0], ast.Constant) and value.args[0].value == group)
+            ):
+                findings.append(_operator_parity_finding(
+                    diag_rel, symbol,
+                    f"{symbol} must be _diagnostic_group_op_types({group!r})",
+                    int(getattr(matches[0], "lineno", 1) or 1),
+                ))
+
+    # ---- compiler/onnx_frontend/utils.py: nonlinear/static-const sets via operators ----
+    utils_tree = parsed.get("compiler/onnx_frontend/utils.py")
+    if utils_tree is not None:
+        utils_rel = "compiler/onnx_frontend/utils.py"
+        for symbol, method in (
+            ("_NONLINEAR_OPS", "onnx_nonlinear_ops"),
+            ("_STATIC_CONST_OPS", "onnx_static_const_ops"),
+        ):
+            matches = _op_ast_find_assignments(utils_tree, symbol)
+            if len(matches) != 1 or not _op_ast_is_operators_call(matches[0].value, method):
+                findings.append(_operator_parity_finding(
+                    utils_rel, symbol,
+                    f"{symbol} must alias operators.{method}() (generated set)",
+                ))
+
+    # ---- compiler/frontend_onnx.py: 85 key->handler dispatch + single exception ----
+    fe_tree = parsed.get("compiler/frontend_onnx.py")
+    if fe_tree is not None:
+        fe_rel = "compiler/frontend_onnx.py"
+        dispatch_nodes = _op_ast_find_assignments(fe_tree, "_NODE_DISPATCH")
+        if len(dispatch_nodes) != 1:
+            findings.append(_operator_parity_finding(
+                fe_rel, "_NODE_DISPATCH",
+                "frontend_onnx.py must define _NODE_DISPATCH exactly once",
+            ))
+        else:
+            value = dispatch_nodes[0].value
+            if not isinstance(value, ast.Dict):
+                findings.append(_operator_parity_finding(
+                    fe_rel, "_NODE_DISPATCH",
+                    "_NODE_DISPATCH must remain a static dict literal of handlers",
+                    int(getattr(dispatch_nodes[0], "lineno", 1) or 1),
+                ))
+            else:
+                direct_keys: list[str] = []
+                direct_seen: set[str] = set()
+                duplicate_keys: list[str] = []
+                expanded: list[str] = []
+                for key_node, val_node in zip(value.keys, value.values):
+                    if key_node is None:
+                        if (
+                            isinstance(val_node, ast.DictComp)
+                            and len(val_node.generators) == 1
+                            and not val_node.generators[0].ifs
+                            and isinstance(val_node.generators[0].iter, ast.Name)
+                            and val_node.generators[0].iter.id == "_NONLINEAR_OPS"
+                        ):
+                            expanded.extend(sorted(nonlinear_ops))
+                        else:
+                            findings.append(_operator_parity_finding(
+                                fe_rel, "_NODE_DISPATCH",
+                                "unsupported dynamic spread in _NODE_DISPATCH; only "
+                                "generated _NONLINEAR_OPS expansion is allowed",
+                                int(getattr(val_node, "lineno", 1) or 1),
+                            ))
+                        continue
+                    if isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
+                        key = key_node.value
+                        if key in direct_seen:
+                            duplicate_keys.append(key)
+                        direct_seen.add(key)
+                        direct_keys.append(key)
+                    else:
+                        findings.append(_operator_parity_finding(
+                            fe_rel, "_NODE_DISPATCH",
+                            "non-literal key in _NODE_DISPATCH is forbidden",
+                            int(getattr(key_node, "lineno", 1) or 1),
+                        ))
+                if duplicate_keys:
+                    findings.append(_operator_parity_finding(
+                        fe_rel, ", ".join(sorted(set(duplicate_keys))),
+                        f"_NODE_DISPATCH has duplicate literal keys: {sorted(set(duplicate_keys))}",
+                    ))
+                handler_keys = set(direct_keys) | set(expanded)
+                if handler_keys != set(dispatch_ops):
+                    findings.append(_operator_parity_finding(
+                        fe_rel, "_NODE_DISPATCH",
+                        "_NODE_DISPATCH key set != spec dispatch=true set: missing="
+                        f"{sorted(set(dispatch_ops) - handler_keys)} extra="
+                        f"{sorted(handler_keys - set(dispatch_ops))}",
+                    ))
+                if "DequantizeLinear" in handler_keys:
+                    findings.append(_operator_parity_finding(
+                        fe_rel, "DequantizeLinear",
+                        "DequantizeLinear must stay out of _NODE_DISPATCH (dispatch exception)",
+                    ))
+                if handler_keys & set(dispatch_exceptions):
+                    findings.append(_operator_parity_finding(
+                        fe_rel, "_NODE_DISPATCH",
+                        "dispatch exception collision in _NODE_DISPATCH",
+                    ))
+        for lineno, value in _op_ast_string_constants(fe_tree):
+            if value in onnx_names and value not in dispatch_ops and value != "DequantizeLinear":
+                findings.append(_operator_parity_finding(
+                    fe_rel, value,
+                    f"frontend_onnx.py mentions non-dispatched ONNX op literal {value!r}",
+                    lineno,
+                ))
+
+    # ---- 7 explicit hand policy sets: every member must resolve in spec/OpType ----
+    valid_optype_members = canonical_set | set(aliases)
+    for rel, symbol, kind in _OPERATOR_PARITY_EXEMPT_POLICY_SETS:
+        tree = parsed.get(rel)
+        if tree is None:
+            continue
+        matches = _op_ast_find_assignments(tree, symbol)
+        if len(matches) != 1:
+            findings.append(_operator_parity_finding(
+                rel, symbol,
+                f"hand policy set {symbol} must be defined exactly once",
+            ))
+            continue
+        try:
+            members = _op_ast_policy_members(matches[0].value)
+        except ValueError as exc:
+            findings.append(_operator_parity_finding(
+                rel, symbol, f"unable to parse hand policy set {symbol}: {exc}",
+                int(getattr(matches[0], "lineno", 1) or 1),
+            ))
+            continue
+        if not members:
+            findings.append(_operator_parity_finding(
+                rel, symbol, f"hand policy set {symbol} must not be empty",
+            ))
+        allowed = onnx_names if kind == "onnx" else valid_optype_members
+        for member in sorted(set(members)):
+            if member not in allowed:
+                findings.append(_operator_parity_finding(
+                    rel, member,
+                    f"hand policy set {symbol} member {member!r} not in spec/OpType",
+                    int(getattr(matches[0], "lineno", 1) or 1),
+                ))
+
+    # ---- common.py OpType consumes generated LP_OP_TYPE_MEMBERS ----
+    common_tree = parsed.get("common.py")
+    if common_tree is not None:
+        common_rel = "common.py"
+        op_type_nodes = _op_ast_find_assignments(common_tree, "OpType")
+        if len(op_type_nodes) != 1:
+            findings.append(_operator_parity_finding(
+                common_rel, "OpType",
+                "common.py must construct OpType once from generated LP_OP_TYPE_MEMBERS",
+            ))
+        else:
+            value = op_type_nodes[0].value
+            ok = (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id == "IntEnum"
+                and len(value.args) == 2
+                and isinstance(value.args[0], ast.Constant)
+                and value.args[0].value == "OpType"
+                and isinstance(value.args[1], ast.Attribute)
+                and value.args[1].attr == "LP_OP_TYPE_MEMBERS"
+                and isinstance(value.args[1].value, ast.Name)
+                and value.args[1].value.id == "_PLAN_GEN"
+            )
+            if not ok:
+                findings.append(_operator_parity_finding(
+                    common_rel, "OpType",
+                    "common.py OpType must be IntEnum('OpType', _PLAN_GEN.LP_OP_TYPE_MEMBERS)",
+                    int(getattr(op_type_nodes[0], "lineno", 1) or 1),
+                ))
+
+    # ---- litenpu_hw_regs.h: topological LITENPU_OP_* aliases consume LP_OP_TYPE_* ----
+    if "driver/include/internal/litenpu_hw_regs.h" in texts:
+        hw_rel = "driver/include/internal/litenpu_hw_regs.h"
+        macro_re = re.compile(
+            r"^\s*#define\s+(LITENPU_OP_[A-Z0-9_]+)\s+([^\n]+?)\s*$", re.M
+        )
+        descriptor_alias_exceptions = {"LITENPU_OP_SET_BASE", "LITENPU_OP_NOP_FENCE"}
+        found_macros: dict[str, tuple[str, int]] = {}
+        for match in macro_re.finditer(texts[hw_rel]):
+            name = match.group(1)
+            if name in ("LITENPU_OP_T_DEFINED", *descriptor_alias_exceptions):
+                continue
+            line = texts[hw_rel][:match.start()].count("\n") + 1
+            found_macros[name] = (match.group(2).strip(), line)
+        expected_macro_names = {
+            f"LITENPU_OP_{name}" for name in canonical_names
+        } | {f"LITENPU_OP_{alias}" for alias in aliases}
+        if set(found_macros) != expected_macro_names:
+            findings.append(_operator_parity_finding(
+                hw_rel, "LITENPU_OP_*",
+                "topological LITENPU_OP_* macro set drifted: missing="
+                f"{sorted(expected_macro_names - set(found_macros))} extra="
+                f"{sorted(set(found_macros) - expected_macro_names)}",
+            ))
+        for macro_name, (rhs, line) in sorted(found_macros.items()):
+            op_name = macro_name[len("LITENPU_OP_"):]
+            expected_code = (
+                int(plan_spec["enums"]["op_type"][aliases[op_name]])
+                if op_name in aliases else
+                int(plan_spec["enums"]["op_type"][op_name])
+            )
+            ref_match = re.fullmatch(r"LP_OP_TYPE_([A-Z0-9_]+)", rhs)
+            resolved_code = None
+            if ref_match:
+                ref = ref_match.group(1)
+                if ref in plan_spec["enums"]["op_type"]:
+                    resolved_code = int(plan_spec["enums"]["op_type"][ref])
+                elif ref in aliases:
+                    resolved_code = int(plan_spec["enums"]["op_type"][aliases[ref]])
+            if resolved_code != expected_code:
+                findings.append(_operator_parity_finding(
+                    hw_rel, macro_name,
+                    f"{macro_name} must consume generated LP_OP_TYPE_* resolving to "
+                    f"code {expected_code} (got {rhs!r})",
+                    line,
+                ))
+
+    # ---- C liveness header enum + consumer migration ----
+    if "driver/include/internal/litenpu_liveness.h" in texts:
+        liv_h_rel = "driver/include/internal/litenpu_liveness.h"
+        block = re.search(
+            r"typedef\s+enum\s*\{([^}]*)\}\s*litenpu_liveness_family_t\s*;",
+            texts[liv_h_rel], re.S,
+        )
+        if block is None:
+            findings.append(_operator_parity_finding(
+                liv_h_rel, "litenpu_liveness_family_t",
+                "litenpu_liveness_family_t enum not found",
+            ))
+        else:
+            entries: list[tuple[str, int]] = []
+            next_val = 0
+            for raw_item in block.group(1).split(","):
+                item = re.sub(r"/\*.*?\*/", "", raw_item, flags=re.S).strip()
+                if not item:
+                    continue
+                match = re.match(r"^(LITENPU_LIVENESS_FAMILY_[A-Z0-9_]+)(?:\s*=\s*([0-9]+))?$", item)
+                if not match:
+                    findings.append(_operator_parity_finding(
+                        liv_h_rel, item[:40],
+                        f"unexpected liveness family enum entry: {item!r}",
+                    ))
+                    continue
+                val = int(match.group(2)) if match.group(2) is not None else next_val
+                entries.append((match.group(1)[len("LITENPU_LIVENESS_FAMILY_"):], val))
+                next_val = val + 1
+            expected_enum = [
+                (name, idx)
+                for idx, name in enumerate(_OPERATOR_PARITY_LIVENESS_FAMILIES)
+            ]
+            if entries != expected_enum:
+                findings.append(_operator_parity_finding(
+                    liv_h_rel, "litenpu_liveness_family_t",
+                    f"litenpu_liveness_family_t enum drifted: got {entries}",
+                ))
+    if "driver/common/litenpu_liveness.c" in texts:
+        liv_rel = "driver/common/litenpu_liveness.c"
+        liv_raw = texts[liv_rel]
+        liv_stripped = _strip_c_comments_and_strings(liv_raw)
+        if '#include "litenpu_op_registry_gen.h"' not in liv_raw:
+            findings.append(_operator_parity_finding(
+                liv_rel, "litenpu_op_registry_gen.h",
+                "litenpu_liveness.c must include generated litenpu_op_registry_gen.h",
+            ))
+        if re.search(r"\blv_family_from_op_type\b", liv_stripped):
+            findings.append(_operator_parity_finding(
+                liv_rel, "lv_family_from_op_type",
+                "legacy hand-written lv_family_from_op_type op mirror must stay removed",
+            ))
+        if not re.search(
+            r"\blp_op_registry_liveness_family\s*\(\s*rec\.op_type\s*\)", liv_stripped
+        ):
+            findings.append(_operator_parity_finding(
+                liv_rel, "lp_op_registry_liveness_family(rec.op_type)",
+                "litenpu_liveness.c must return generated "
+                "lp_op_registry_liveness_family(rec.op_type)",
+            ))
+        if re.search(r"\bcase\s+LITENPU_OP_[A-Z0-9_]+\b", liv_stripped):
+            findings.append(_operator_parity_finding(
+                liv_rel, "case LITENPU_OP_*",
+                "legacy LITENPU_OP_* liveness family switch cases must stay removed",
+            ))
+    if "driver/common/litenpu_plan_validator_payload.c" in texts:
+        pv_rel = "driver/common/litenpu_plan_validator_payload.c"
+        pv_raw = texts[pv_rel]
+        pv_stripped = _strip_c_comments_and_strings(pv_raw)
+        if '#include "litenpu_op_registry_gen.h"' not in pv_raw:
+            findings.append(_operator_parity_finding(
+                pv_rel, "litenpu_op_registry_gen.h",
+                "validator payload module must include generated litenpu_op_registry_gen.h",
+            ))
+        if re.search(r"\blp_pv_op_type_known\b", pv_stripped):
+            findings.append(_operator_parity_finding(
+                pv_rel, "lp_pv_op_type_known",
+                "legacy hand-written lp_pv_op_type_known mirror must stay removed",
+            ))
+        if not re.search(
+            r"\blp_op_registry_op_known\s*\(\s*rec\.op_type\s*\)\s*==\s*0\b",
+            pv_stripped,
+        ):
+            findings.append(_operator_parity_finding(
+                pv_rel, "lp_op_registry_op_known(rec.op_type)",
+                "validator payload module must reject unknown op types through "
+                "lp_op_registry_op_known(rec.op_type) == 0",
+            ))
+
+    # ---- frozen C CPU fallback surface parity (spec flags <-> frozen manifest/files) ----
+    frozen_flag_constants: tuple[tuple[str, Any], ...] = (
+        ("cf_exec_case", CPU_FALLBACK_FROZEN_CF_EXEC_CASES),
+        ("cs_build_desc_switch_case", CPU_FALLBACK_FROZEN_CS_BUILD_DESC_CASES),
+        ("cs_build_desc_token", CPU_FALLBACK_FROZEN_CS_BUILD_DESC_OP_COUNTS),
+        ("cs_validate_case", CPU_FALLBACK_FROZEN_CS_VALIDATE_CASES),
+        ("cs_step_helpers_token", CPU_FALLBACK_FROZEN_FILE_OPS[
+            "driver/common/litenpu_cpu_step_helpers.c"
+        ]),
+    )
+    for flag, actual_container in frozen_flag_constants:
+        expected_ops = {
+            str(op["name"]) for op in ops_spec["ops"]
+            if bool(op["frozen_cpu_surface"][flag])
+        }
+        actual_tokens = list(actual_container.keys() if isinstance(actual_container, dict)
+                             else actual_container)
+        resolved: list[str | None] = [
+            _op_frozen_token_to_canonical(str(tok), canonical_set, aliases)
+            for tok in actual_tokens
+        ]
+        unknown = [str(tok) for tok, canon in zip(actual_tokens, resolved) if canon is None]
+        if unknown:
+            findings.append(_operator_parity_finding(
+                "tools/check_layers.py", flag,
+                f"frozen manifest {flag} has unknown op tokens: {unknown}",
+            ))
+        resolved_names = [canon for canon in resolved if canon is not None]
+        if (
+            len(resolved_names) != len(expected_ops)
+            or set(resolved_names) != expected_ops
+        ):
+            findings.append(_operator_parity_finding(
+                "spec/ops.json", flag,
+                f"frozen_cpu_surface.{flag} parity mismatch: spec="
+                f"{sorted(expected_ops)} frozen-manifest={sorted(resolved_names)}",
+            ))
+
+    expected_file_ops: dict[str, set[str]] = {
+        "driver/common/litenpu_cpu_fallback.c": {
+            str(op["name"]) for op in ops_spec["ops"]
+            if bool(op["frozen_cpu_surface"]["cf_exec_case"])
+        },
+        "driver/common/litenpu_cpu_fallback_ops.c": set(),
+        "driver/common/litenpu_cpu_step.c": {
+            str(op["name"]) for op in ops_spec["ops"]
+            if bool(op["frozen_cpu_surface"]["cf_exec_case"])
+        } | {"QUANTIZE_INPUT", "DEQUANTIZE_OUTPUT"},
+        "driver/common/litenpu_cpu_step_helpers.c": {
+            str(op["name"]) for op in ops_spec["ops"]
+            if bool(op["frozen_cpu_surface"]["cs_step_helpers_token"])
+        },
+    }
+    for rel in ("driver/common/litenpu_cpu_fallback.c",
+                "driver/common/litenpu_cpu_fallback_ops.c",
+                "driver/common/litenpu_cpu_step.c",
+                "driver/common/litenpu_cpu_step_helpers.c"):
+        actual_tokens = CPU_FALLBACK_FROZEN_FILE_OPS.get(rel, frozenset())
+        resolved_file = [
+            _op_frozen_token_to_canonical(str(tok), canonical_set, aliases)
+            for tok in actual_tokens
+        ]
+        if any(c is None for c in resolved_file):
+            findings.append(_operator_parity_finding(
+                rel, "frozen-file-ops",
+                f"frozen file op token set has unknown tokens for {rel}",
+            ))
+        actual_names = {c for c in resolved_file if c is not None}
+        if actual_names != expected_file_ops[rel]:
+            findings.append(_operator_parity_finding(
+                rel, "frozen-file-ops",
+                f"{rel} frozen op surface mismatch: expected={sorted(expected_file_ops[rel])} "
+                f"manifest={sorted(actual_names)}",
+            ))
+        if rel not in texts:
+            continue
+        freeze_hits = scan_cpu_fallback_freeze(rel, texts[rel])
+        for hit in freeze_hits:
+            findings.append(_operator_parity_finding(
+                rel, hit.symbol,
+                f"frozen C CPU fallback surface drift: {hit.message}",
+                hit.line,
+            ))
+
+    # ---- test_step_kind_coverage maps/values parity ----
+    step_tree = parsed.get("test/test_step_kind_coverage.py")
+    if step_tree is not None:
+        step_rel = "test/test_step_kind_coverage.py"
+        step_env = _op_ast_eval_module_env(step_tree)
+        plan_kinds = plan_spec.get("enums", {}).get("step_kind")
+        if step_env.get("EXPECTED_STEP_KINDS") != plan_kinds:
+            findings.append(_operator_parity_finding(
+                step_rel, "EXPECTED_STEP_KINDS",
+                "EXPECTED_STEP_KINDS must equal spec/enums.step_kind",
+            ))
+        closed_kinds = set(step_env.get("EXPECTED_STEP_KINDS", {}))
+        optype_map = step_env.get("OPTYPE_STEP_KINDS")
+        onnx_step_map = step_env.get("ONNX_OP_STEP_KINDS")
+        onnx_to_optype = step_env.get("ONNX_OP_TO_OPTYPES")
+        if not isinstance(optype_map, dict) or set(optype_map) != canonical_set:
+            findings.append(_operator_parity_finding(
+                step_rel, "OPTYPE_STEP_KINDS",
+                "OPTYPE_STEP_KINDS keys must equal the 32 canonical spec operator names",
+            ))
+        else:
+            for op_name, kinds in sorted(optype_map.items()):
+                try:
+                    kind_set = set(kinds)
+                except TypeError:
+                    findings.append(_operator_parity_finding(
+                        step_rel, op_name, "OPTYPE_STEP_KINDS values must be kind sets",
+                    ))
+                    continue
+                if not kind_set or not kind_set <= closed_kinds:
+                    findings.append(_operator_parity_finding(
+                        step_rel, op_name,
+                        f"OPTYPE_STEP_KINDS[{op_name!r}] uses unknown step kinds "
+                        f"{sorted(kind_set - closed_kinds)}",
+                    ))
+        if not isinstance(onnx_step_map, dict) or not isinstance(onnx_to_optype, dict):
+            findings.append(_operator_parity_finding(
+                step_rel, "ONNX_OP_STEP_KINDS",
+                "ONNX_OP_STEP_KINDS/ONNX_OP_TO_OPTYPES must remain static mappings",
+            ))
+        else:
+            if set(onnx_step_map) != set(onnx_to_optype):
+                findings.append(_operator_parity_finding(
+                    step_rel, "ONNX_OP_STEP_KINDS",
+                    "ONNX_OP_STEP_KINDS and ONNX_OP_TO_OPTYPES key sets differ",
+                ))
+            unknown_onnx = sorted(set(onnx_step_map) - onnx_names)
+            if unknown_onnx:
+                findings.append(_operator_parity_finding(
+                    step_rel, "ONNX_OP_STEP_KINDS",
+                    f"step-kind coverage references unknown ONNX ops: {unknown_onnx}",
+                ))
+            for onnx_op, kinds in sorted(onnx_step_map.items()):
+                kind_set = set(kinds) if isinstance(kinds, (set, frozenset, tuple, list)) else set()
+                if not kind_set or not kind_set <= closed_kinds:
+                    findings.append(_operator_parity_finding(
+                        step_rel, onnx_op,
+                        f"ONNX_OP_STEP_KINDS[{onnx_op!r}] uses unknown step kinds "
+                        f"{sorted(kind_set - closed_kinds)}",
+                    ))
+            for onnx_op, optypes in sorted(onnx_to_optype.items()):
+                if not isinstance(optypes, (set, frozenset, tuple, list)):
+                    findings.append(_operator_parity_finding(
+                        step_rel, onnx_op,
+                        f"ONNX_OP_TO_OPTYPES[{onnx_op!r}] must be a set of OpTypes",
+                    ))
+                    continue
+                unknown_ops = sorted(set(optypes) - canonical_set)
+                if unknown_ops:
+                    findings.append(_operator_parity_finding(
+                        step_rel, onnx_op,
+                        f"ONNX_OP_TO_OPTYPES[{onnx_op!r}] references unknown OpTypes "
+                        f"{unknown_ops}",
+                    ))
+
+    # ---- model-matrix builders/harness literal ONNX op usage parity ----
+    for rel in ("test/model_matrix/builders.py", "test/harness/models.py"):
+        tree = parsed.get(rel)
+        if tree is None:
+            continue
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "make_node"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                op_name = node.args[0].value
+                if op_name not in onnx_names:
+                    findings.append(_operator_parity_finding(
+                        rel, op_name,
+                        f"{rel} builds ONNX op {op_name!r} missing from spec/ops.json",
+                        int(getattr(node, "lineno", 1) or 1),
+                    ))
+    if "test/model_matrix/models.json" in texts:
+        try:
+            rows = _operator_parity_json_loads(texts["test/model_matrix/models.json"])
+            if not isinstance(rows, list) or not rows:
+                findings.append(_operator_parity_finding(
+                    "test/model_matrix/models.json", "rows",
+                    "model matrix JSON must be a non-empty list",
+                ))
+        except Exception as exc:
+            findings.append(_operator_parity_finding(
+                "test/model_matrix/models.json", "json",
+                f"model matrix JSON invalid: {exc}",
+            ))
+
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def count_operator_registry_parity_failures(
+    repo_root: Path = REPO_ROOT,
+) -> int:
+    """Return the active `operator_registry_parity_failures` metric value."""
+    return len(collect_operator_registry_parity_findings(repo_root))
+
+
+# Operator Metadata Manual-Mirror Guard (P8.S8+) -----------------------------------------------------
+# Zero-baseline rule behind the `operator_metadata_manual_mirror_findings` metric.  The scanner is
+# shared by `check_layers.py` and `ownership_metrics.py` (no duplicated rule logic).
+
+OPERATOR_METADATA_MANUAL_MIRROR_ACTIVATION = "P8.S8"
+OPERATOR_METADATA_MANUAL_MIRROR_OWNER_GROUP = "operator_metadata"
+OPERATOR_METADATA_EXEMPT_SYMBOLS = frozenset({
+    ("compiler/capabilities.py", "_W4_DTYPE_CAPABLE_ONNX_OPS"),
+    ("compiler/capabilities.py", "_CORE_BASE_EPILOGUE_PRODUCERS"),
+    ("compiler/capabilities.py", "_CORE_BASE_BIAS_PRODUCERS"),
+    ("compiler/passes/entry_binding.py", "_FUSABLE_PRE_OPS"),
+    ("compiler/passes/entry_binding.py", "_SPATIAL_POOL_OPS"),
+    ("compiler/passes/pad_elimination.py", "_STRIDED_ENTRY_CONSUMER_OPS"),
+    ("compiler/passes/fallback_diagnostics.py", "_GLUE_CPU_OPS"),
+})
+# Descriptor-opcode aliases allowed in `litenpu_hw_regs.h`; they must consume `LITENPU_DESC_OP_*`
+# (not topological `OpType` values or numeric literals).
+LITENPU_HW_REGS_DESC_OPCODE_ALIASES = frozenset({
+    "LITENPU_OP_SET_BASE",
+    "LITENPU_OP_NOP_FENCE",
+})
+_OPERATOR_METADATA_HW_REGS_DESC_OPCODE_TARGETS = {
+    "LITENPU_OP_SET_BASE": "LITENPU_DESC_OP_SET_BASE",
+    "LITENPU_OP_NOP_FENCE": "LITENPU_DESC_OP_NOP_FENCE",
+}
+OPERATOR_METADATA_PYTHON_SCAN_EXACT_RELS = frozenset({
+    "compiler/capabilities.py",
+    "compiler/compiler_diagnostics.py",
+    "compiler/frontend_onnx.py",
+    "compiler/operators.py",
+})
+OPERATOR_METADATA_PYTHON_SCAN_PREFIXES = (
+    "compiler/onnx_frontend/",
+    "compiler/passes/",
+)
+OPERATOR_METADATA_VALIDATOR_C_PREFIX = "driver/common/litenpu_plan_validator"
+OPERATOR_METADATA_VALIDATOR_PAYLOAD_REL = "driver/common/litenpu_plan_validator_payload.c"
+OPERATOR_METADATA_LIVENESS_REL = "driver/common/litenpu_liveness.c"
+OPERATOR_METADATA_HW_REGS_REL = "driver/include/internal/litenpu_hw_regs.h"
+_OPERATOR_METADATA_OP_SYMBOL_RE = re.compile(
+    r"(?:^|_)(?:OPS|OP_NAMES|OPCODES|CAPABILITY(?:_LIST)?|CAPABILITIES|REGISTRY)(?:$|_)"
+)
+_OPERATOR_METADATA_HOOK_IDENT_RE = re.compile(
+    r"(?i)(?:(?:^|_)(?:register|unregister)(?:_|$)|"
+    r"(?:callback|hook|fnptr|function_ptr|function_pointer)|"
+    r"dispatch_table|handler_map)"
+)
+_OPERATOR_METADATA_FORBIDDEN_OPERATORS_CALLS = frozenset({
+    "eval", "exec", "compile", "__import__", "import_module",
+    "getattr", "setattr", "delattr", "globals", "locals",
+})
+_OPERATOR_METADATA_C_INT_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:0[xX][0-9A-Fa-f]+|\d+)[uUlL]*(?![A-Za-z0-9_])"
+)
+
+
+@dataclass(frozen=True)
+class _OperatorMetadataMirrorCatalog:
+    canonical_names: frozenset[str]
+    canonical_codes: frozenset[int]
+    aliases: frozenset[str]
+    optype_members: frozenset[str]
+    onnx_names: frozenset[str]
+    op_literal_names: frozenset[str]
+    capability_fields: frozenset[str]
+
+
+def _operator_metadata_mirror_catalog(repo_root: Path) -> _OperatorMetadataMirrorCatalog:
+    """Load the operator/ONNX name and metadata-field catalog from spec JSON files.
+
+    The supplied `repo_root` is tried first (synthetic/fixture trees); if it does not contain the
+    spec files the live repository spec is used as a fallback so injected synthetic files are
+    still scanned against the real operator universe.
+    """
+    root = Path(repo_root)
+    last_error: Exception | None = None
+    for base in (root, REPO_ROOT):
+        ops_path = base / "spec" / "ops.json"
+        plan_path = base / "spec" / "plan_contract.json"
+        if not ops_path.is_file() or not plan_path.is_file():
+            continue
+        try:
+            ops_spec = _operator_parity_json_loads(ops_path.read_text(encoding="utf-8"))
+            plan_spec = _operator_parity_json_loads(plan_path.read_text(encoding="utf-8"))
+            canonical_names = frozenset(
+                str(entry["name"]) for entry in ops_spec["ops"]
+            )
+            canonical_codes = frozenset(
+                int(value) for value in plan_spec["enums"]["op_type"].values()
+            )
+            aliases = frozenset(str(name) for name in ops_spec.get("aliases", ()))
+            onnx_names = frozenset(
+                str(entry["op_name"]) for entry in ops_spec["onnx_ops"]
+            )
+            capability_fields: set[str] = {"op_type", "name", "op_name"}
+            for entry in ops_spec["ops"]:
+                capability_fields.update(str(key) for key in entry)
+            for entry in ops_spec["onnx_ops"]:
+                capability_fields.update(str(key) for key in entry)
+            return _OperatorMetadataMirrorCatalog(
+                canonical_names=canonical_names,
+                canonical_codes=canonical_codes,
+                aliases=aliases,
+                optype_members=canonical_names | aliases,
+                onnx_names=onnx_names,
+                op_literal_names=canonical_names | aliases | onnx_names,
+                capability_fields=frozenset(capability_fields),
+            )
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            last_error = exc
+            continue
+    if last_error is not None:
+        raise ValueError(
+            f"unable to load operator metadata mirror catalog: {last_error}"
+        ) from last_error
+    return _OperatorMetadataMirrorCatalog(
+        canonical_names=frozenset(),
+        canonical_codes=frozenset(),
+        aliases=frozenset(),
+        optype_members=frozenset(),
+        onnx_names=frozenset(),
+        op_literal_names=frozenset(),
+        capability_fields=frozenset(),
+    )
+
+
+def _operator_metadata_mirror_finding(
+    rel_path: str,
+    line: int,
+    symbol: str,
+    message: str,
+) -> Violation:
+    return Violation(
+        rule=RULE_OPERATOR_METADATA_MANUAL_MIRROR,
+        path=rel_path,
+        line=int(line),
+        symbol=str(symbol),
+        message=str(message),
+    )
+
+
+def is_operator_metadata_manual_mirror_scan_target(rel_path: str) -> bool:
+    """Return True for production Python/C paths covered by the P8.S8 manual-mirror guard."""
+    rel = Path(rel_path).as_posix()
+    if rel in _HWD_GENERATED_CONTRACT_RELS:
+        return False
+    suffix = Path(rel).suffix
+    if suffix == ".py":
+        if rel in OPERATOR_METADATA_PYTHON_SCAN_EXACT_RELS:
+            return True
+        return any(rel.startswith(prefix) for prefix in OPERATOR_METADATA_PYTHON_SCAN_PREFIXES)
+    if suffix == ".c" and rel.startswith(OPERATOR_METADATA_VALIDATOR_C_PREFIX):
+        return True
+    return rel in (OPERATOR_METADATA_LIVENESS_REL, OPERATOR_METADATA_HW_REGS_REL)
+
+
+def _operator_metadata_mirror_iter_module_statements(
+    body: list[ast.stmt],
+) -> Iterable[ast.stmt]:
+    """Yield module-level statements, descending only into top-level control blocks."""
+    for stmt in body:
+        yield stmt
+        if isinstance(stmt, ast.If):
+            yield from _operator_metadata_mirror_iter_module_statements(stmt.body)
+            yield from _operator_metadata_mirror_iter_module_statements(stmt.orelse)
+        elif isinstance(stmt, ast.Try):
+            yield from _operator_metadata_mirror_iter_module_statements(stmt.body)
+            yield from _operator_metadata_mirror_iter_module_statements(stmt.orelse)
+            yield from _operator_metadata_mirror_iter_module_statements(stmt.finalbody)
+            for handler in stmt.handlers:
+                yield from _operator_metadata_mirror_iter_module_statements(handler.body)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _operator_metadata_mirror_iter_module_statements(stmt.body)
+
+
+def _operator_metadata_mirror_assignment_symbols(node: ast.AST) -> list[str]:
+    symbols: list[str] = []
+    if isinstance(node, ast.Assign):
+        for target in node.targets:
+            for child in ast.walk(target):
+                if isinstance(child, ast.Name):
+                    symbols.append(child.id)
+    elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        symbols.append(node.target.id)
+    return symbols
+
+
+def _operator_metadata_mirror_optype_aliases(tree: ast.AST) -> set[str]:
+    aliases = {"OpType"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if module in ("litenpu.common", "common"):
+                for alias in node.names:
+                    if alias.name == "OpType":
+                        aliases.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in ("litenpu.common", "common"):
+                    # `common.OpType.GEMM` is handled via the attribute chain below.
+                    aliases.add((alias.asname or alias.name) + ".OpType")
+    return aliases
+
+
+def _operator_metadata_mirror_is_optype_attr(
+    node: ast.Attribute,
+    optype_aliases: set[str],
+) -> bool:
+    value = node.value
+    if isinstance(value, ast.Name) and value.id in optype_aliases:
+        return True
+    if isinstance(value, ast.Attribute) and value.attr == "OpType":
+        return True
+    return False
+
+
+def _operator_metadata_mirror_is_optype_subscript(
+    node: ast.Subscript,
+    optype_aliases: set[str],
+    members: frozenset[str],
+) -> bool:
+    value = node.value
+    if isinstance(value, ast.Name) and value.id in optype_aliases:
+        pass
+    elif isinstance(value, ast.Attribute) and value.attr == "OpType":
+        pass
+    else:
+        return False
+    sl = node.slice
+    return isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value in members
+
+
+def _operator_metadata_mirror_unwrap_constructor(node: ast.AST) -> ast.AST:
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in ("frozenset", "set", "tuple", "list")
+        and len(node.args) == 1
+        and not node.keywords
+    ):
+        return node.args[0]
+    return node
+
+
+def _operator_metadata_mirror_allowed_node_dispatch(value: ast.AST) -> bool:
+    if not isinstance(value, ast.Dict):
+        return False
+    for key, val in zip(value.keys, value.values):
+        if key is None:
+            if not (
+                isinstance(val, ast.DictComp)
+                and len(val.generators) == 1
+                and not val.generators[0].ifs
+                and isinstance(val.generators[0].iter, ast.Name)
+                and val.generators[0].iter.id == "_NONLINEAR_OPS"
+            ):
+                return False
+        elif not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            return False
+        if not isinstance(val, (ast.Name, ast.Attribute, ast.DictComp)):
+            return False
+    return True
+
+
+def _operator_metadata_mirror_static_str(node: ast.AST | None) -> str | None:
+    """Fold statically-known string expressions (implicit/explicit concat, literals, f-strings)."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _operator_metadata_mirror_static_str(node.left)
+        right = _operator_metadata_mirror_static_str(node.right)
+        if left is not None and right is not None:
+            return left + right
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for part in node.values:
+            if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                parts.append(part.value)
+            elif (
+                isinstance(part, ast.FormattedValue)
+                and part.conversion == -1
+                and part.format_spec is None
+            ):
+                inner = _operator_metadata_mirror_static_str(part.value)
+                if inner is None:
+                    return None
+                parts.append(inner)
+            else:
+                return None
+        return "".join(parts)
+    return None
+
+
+def _operator_metadata_mirror_static_strings(value: ast.AST) -> set[str]:
+    """Return every statically-known string value appearing in an expression tree."""
+    found: set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        text = _operator_metadata_mirror_static_str(node)
+        if text is not None:
+            found.add(text)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    visit(value)
+    return found
+
+
+def _operator_metadata_mirror_boundary_is_derived(value: ast.AST) -> bool:
+    """Require BOUNDARY_PASS_LAYER_OPS to be a direct generated-metadata query."""
+    if not isinstance(value, ast.Call):
+        return False
+    func = value.func
+    if isinstance(func, ast.Attribute) and func.attr == "ops_with_boundary_passthrough":
+        return not value.args and not value.keywords
+    if (
+        isinstance(func, ast.Name)
+        and func.id in ("frozenset", "set", "tuple", "list", "sorted")
+        and len(value.args) == 1
+        and not value.keywords
+    ):
+        return _operator_metadata_mirror_boundary_is_derived(value.args[0])
+    return False
+
+
+def _operator_metadata_mirror_code_literals(
+    value: ast.AST,
+    catalog: _OperatorMetadataMirrorCatalog,
+) -> list[int]:
+    codes = catalog.canonical_codes
+    if not codes:
+        return []
+    hits: set[int] = set()
+    for node in ast.walk(value):
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)) and node.elts:
+            values: list[int] = []
+            all_int = True
+            for elt in node.elts:
+                if (
+                    isinstance(elt, ast.Constant)
+                    and isinstance(elt.value, int)
+                    and not isinstance(elt.value, bool)
+                ):
+                    values.append(int(elt.value))
+                else:
+                    all_int = False
+                    break
+            if all_int:
+                distinct = set(values)
+                if len(distinct) >= 2 and distinct <= codes:
+                    hits.update(distinct)
+        elif isinstance(node, ast.Dict):
+            for key in node.keys:
+                if (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, int)
+                    and not isinstance(key.value, bool)
+                    and int(key.value) in codes
+                ):
+                    hits.add(int(key.value))
+    return sorted(hits)
+
+
+def _operator_metadata_mirror_scan_operators_python(
+    rel_path: str,
+    tree: ast.AST,
+    catalog: _OperatorMetadataMirrorCatalog,
+) -> list[Violation]:
+    found: dict[tuple[int, str], Violation] = {}
+
+    def add(line: int, symbol: str, message: str) -> None:
+        key = (int(line), str(symbol))
+        if key not in found:
+            found[key] = _operator_metadata_mirror_finding(
+                rel_path, line, symbol, message
+            )
+
+    doc_nodes = _op_ast_docstring_nodes(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == "*":
+                    add(
+                        int(getattr(node, "lineno", 1) or 1),
+                        "*",
+                        "compiler/operators.py must not use wildcard imports",
+                    )
+                    continue
+                for candidate in (alias.name, alias.asname or ""):
+                    if candidate == "Callable" or candidate.endswith(".Callable"):
+                        add(
+                            int(getattr(node, "lineno", 1) or 1),
+                            "Callable",
+                            "compiler/operators.py must stay a pure query module without "
+                            "Callable/function-pointer dispatch",
+                        )
+                    elif candidate and _OPERATOR_METADATA_HOOK_IDENT_RE.search(candidate):
+                        add(
+                            int(getattr(node, "lineno", 1) or 1),
+                            candidate,
+                            "compiler/operators.py must not import/register hooks or "
+                            f"callbacks ({candidate!r})",
+                        )
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "*":
+                    add(
+                        int(getattr(node, "lineno", 1) or 1),
+                        "*",
+                        "compiler/operators.py must not use wildcard imports",
+                    )
+                    continue
+                for candidate in (alias.name, alias.asname or ""):
+                    if candidate == "Callable" or candidate.endswith(".Callable"):
+                        add(
+                            int(getattr(node, "lineno", 1) or 1),
+                            "Callable",
+                            "compiler/operators.py must stay a pure query module without "
+                            "Callable/function-pointer dispatch",
+                        )
+                    elif candidate and _OPERATOR_METADATA_HOOK_IDENT_RE.search(candidate):
+                        add(
+                            int(getattr(node, "lineno", 1) or 1),
+                            candidate,
+                            "compiler/operators.py must not import/register hooks or "
+                            f"callbacks ({candidate!r})",
+                        )
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in doc_nodes:
+                continue
+            if node.value == "Callable":
+                add(
+                    int(getattr(node, "lineno", 1) or 1),
+                    "Callable",
+                    "compiler/operators.py must not reference Callable/function pointers",
+                )
+        if isinstance(node, ast.Name):
+            if node.id == "Callable":
+                add(
+                    int(getattr(node, "lineno", 1) or 1),
+                    "Callable",
+                    "compiler/operators.py must not use Callable/function pointers",
+                )
+            elif _OPERATOR_METADATA_HOOK_IDENT_RE.search(node.id):
+                add(
+                    int(getattr(node, "lineno", 1) or 1),
+                    node.id,
+                    "compiler/operators.py must not use hook/callback/registration "
+                    f"identifiers ({node.id!r})",
+                )
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "Callable":
+                add(
+                    int(getattr(node, "lineno", 1) or 1),
+                    "Callable",
+                    "compiler/operators.py must not use Callable/function pointers",
+                )
+            elif _OPERATOR_METADATA_HOOK_IDENT_RE.search(node.attr):
+                add(
+                    int(getattr(node, "lineno", 1) or 1),
+                    node.attr,
+                    "compiler/operators.py must not use hook/callback/registration "
+                    f"attributes ({node.attr!r})",
+                )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _OPERATOR_METADATA_HOOK_IDENT_RE.search(node.name):
+                add(
+                    int(getattr(node, "lineno", 1) or 1),
+                    node.name,
+                    "compiler/operators.py must not define hook/callback/registration "
+                    f"helpers ({node.name!r})",
+                )
+        elif isinstance(node, ast.arg):
+            if node.arg == "Callable":
+                add(
+                    int(getattr(node, "lineno", 1) or 1),
+                    "Callable",
+                    "compiler/operators.py must not use Callable annotations",
+                )
+            elif _OPERATOR_METADATA_HOOK_IDENT_RE.search(node.arg):
+                add(
+                    int(getattr(node, "lineno", 1) or 1),
+                    node.arg,
+                    "compiler/operators.py must not accept hook/callback/registration "
+                    f"parameters ({node.arg!r})",
+                )
+        elif isinstance(node, ast.Call):
+            func = node.func
+            call_name: str | None = None
+            if isinstance(func, ast.Name):
+                call_name = func.id
+            elif isinstance(func, ast.Attribute):
+                call_name = func.attr
+            if call_name in _OPERATOR_METADATA_FORBIDDEN_OPERATORS_CALLS:
+                add(
+                    int(getattr(node, "lineno", 1) or 1),
+                    call_name,
+                    "compiler/operators.py must not use dynamic dispatch/import calls "
+                    f"({call_name!r})",
+                )
+
+    for stmt in _operator_metadata_mirror_iter_module_statements(list(tree.body)):
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            continue
+        symbols = _operator_metadata_mirror_assignment_symbols(stmt)
+        if not symbols:
+            continue
+        if all(symbol in ("__all__",) for symbol in symbols):
+            continue
+        # `__all__` is the only allowed module-level data assignment; any other
+        # data/function table is a hand-maintained mirror in a pure query module.
+        for symbol in symbols:
+            if symbol == "__all__":
+                continue
+            add(
+                int(getattr(stmt, "lineno", 1) or 1),
+                symbol,
+                "compiler/operators.py must stay a pure query module without module-level "
+                f"data assignment {symbol!r}",
+            )
+    return sorted(found.values(), key=lambda v: v.sort_key())
+
+
+def _scan_operator_metadata_manual_mirror_python(
+    rel_path: str,
+    text: str,
+    tree: ast.AST,
+    catalog: _OperatorMetadataMirrorCatalog,
+) -> list[Violation]:
+    findings: list[Violation] = []
+    if rel_path == "compiler/operators.py":
+        findings.extend(
+            _operator_metadata_mirror_scan_operators_python(rel_path, tree, catalog)
+        )
+    optype_aliases = _operator_metadata_mirror_optype_aliases(tree)
+    for stmt in _operator_metadata_mirror_iter_module_statements(list(tree.body)):
+        if not isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            continue
+        value = stmt.value
+        if value is None:
+            continue
+        symbols = _operator_metadata_mirror_assignment_symbols(stmt)
+        if not symbols:
+            continue
+        non_exempt = [
+            symbol for symbol in symbols
+            if (rel_path, symbol) not in OPERATOR_METADATA_EXEMPT_SYMBOLS
+        ]
+        if not non_exempt:
+            continue
+        symbol_label = ",".join(dict.fromkeys(non_exempt))
+        line = int(getattr(stmt, "lineno", 1) or 1)
+        if (
+            rel_path == "compiler/frontend_onnx.py"
+            and non_exempt == ["_NODE_DISPATCH"]
+            and _operator_metadata_mirror_allowed_node_dispatch(value)
+        ):
+            continue
+
+        op_literal_hits = {
+            text for text in _operator_metadata_mirror_static_strings(value)
+            if text in catalog.op_literal_names
+        }
+        optype_attr_hits: set[str] = set()
+        capability_field_hits: set[str] = set()
+        for child in ast.walk(value):
+            if isinstance(child, ast.Attribute) and child.attr in catalog.optype_members:
+                if _operator_metadata_mirror_is_optype_attr(child, optype_aliases):
+                    optype_attr_hits.add(child.attr)
+            elif isinstance(child, ast.Subscript):
+                if _operator_metadata_mirror_is_optype_subscript(
+                    child, optype_aliases, catalog.optype_members
+                ):
+                    sl = child.slice
+                    if isinstance(sl, ast.Constant) and isinstance(sl.value, str):
+                        optype_attr_hits.add(sl.value)
+            if isinstance(child, ast.Dict):
+                for key in child.keys:
+                    folded_key = _operator_metadata_mirror_static_str(key)
+                    if folded_key in catalog.capability_fields:
+                        capability_field_hits.add(folded_key)
+            elif isinstance(child, ast.keyword):
+                if child.arg in catalog.capability_fields:
+                    capability_field_hits.add(child.arg)
+
+        code_literal_hits = _operator_metadata_mirror_code_literals(value, catalog)
+        op_symbolish = any(
+            _OPERATOR_METADATA_OP_SYMBOL_RE.search(symbol) for symbol in non_exempt
+        )
+        literal_collection_mirror = False
+        if op_symbolish:
+            node = _operator_metadata_mirror_unwrap_constructor(value)
+            if isinstance(node, (ast.List, ast.Tuple, ast.Set, ast.Dict)):
+                literal_collection_mirror = True
+        boundary_underived = any(
+            symbol == "BOUNDARY_PASS_LAYER_OPS"
+            and not _operator_metadata_mirror_boundary_is_derived(value)
+            for symbol in non_exempt
+        )
+
+        evidence: list[str] = []
+        if op_literal_hits:
+            evidence.append(
+                "operator/ONNX name literals " + repr(sorted(op_literal_hits)[:8])
+            )
+        if optype_attr_hits:
+            evidence.append(
+                "OpType member literals " + repr(sorted(optype_attr_hits)[:8])
+            )
+        if capability_field_hits:
+            evidence.append(
+                "capability metadata field literals "
+                + repr(sorted(capability_field_hits)[:8])
+            )
+        if code_literal_hits:
+            evidence.append(
+                "opcode numeric literals " + repr(sorted(code_literal_hits)[:8])
+            )
+        if literal_collection_mirror:
+            evidence.append("literal operator-list collection")
+        if boundary_underived:
+            evidence.append(
+                "BOUNDARY_PASS_LAYER_OPS must derive from generated "
+                "boundary_passthrough metadata"
+            )
+        if evidence:
+            findings.append(_operator_metadata_mirror_finding(
+                rel_path,
+                line,
+                symbol_label,
+                "hand-written operator metadata mirror in module-level assignment "
+                f"{symbol_label}: " + "; ".join(evidence),
+            ))
+    return findings
+
+
+def _operator_metadata_mirror_numeric_case_codes(
+    stripped: str,
+    catalog: _OperatorMetadataMirrorCatalog | None,
+) -> list[tuple[int, int]]:
+    """Return (value, first_line) for numeric `case` opcode labels (mirror heuristic)."""
+    if catalog is None or not catalog.canonical_codes:
+        return []
+    found: dict[int, int] = {}
+    for match in re.finditer(
+        r"\bcase\s+(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*:", stripped
+    ):
+        token = match.group(1)
+        try:
+            value = int(token, 16) if token.lower().startswith("0x") else int(token, 10)
+        except ValueError:
+            continue
+        if value in catalog.canonical_codes and value not in found:
+            found[value] = stripped[:match.start()].count("\n") + 1
+    if len(found) < 4:
+        return []
+    return sorted((value, line) for value, line in found.items())
+
+def _scan_operator_metadata_manual_mirror_c(
+    rel_path: str,
+    text: str,
+    catalog: _OperatorMetadataMirrorCatalog | None = None,
+) -> list[Violation]:
+    found: dict[tuple[int, str], Violation] = {}
+
+    def add(line: int, symbol: str, message: str) -> None:
+        key = (int(line), str(symbol))
+        if key not in found:
+            found[key] = _operator_metadata_mirror_finding(
+                rel_path, line, symbol, message
+            )
+
+    if rel_path == OPERATOR_METADATA_LIVENESS_REL:
+        comments_cleaned = _strip_c_comments_keep_strings(text)
+        if not re.search(
+            r'^\s*#\s*include\s+"litenpu_op_registry_gen\.h"',
+            comments_cleaned, re.M
+        ):
+            add(
+                1,
+                "litenpu_op_registry_gen.h",
+                "litenpu_liveness.c must include generated litenpu_op_registry_gen.h",
+            )
+        stripped = _strip_c_comments_and_strings(text)
+        for match in re.finditer(r"\blv_family_from_op_type\b", stripped):
+            add(
+                stripped[:match.start()].count("\n") + 1,
+                "lv_family_from_op_type",
+                "legacy hand-written lv_family_from_op_type liveness mirror must stay removed",
+            )
+        for match in re.finditer(r"\bswitch\s*\(([^()]*)\)", stripped):
+            control = match.group(1)
+            if re.search(r"\b(?:op_type|op)\b", control):
+                add(
+                    stripped[:match.start()].count("\n") + 1,
+                    "switch(" + control.strip() + ")",
+                    "hand-written liveness family switch over operator type is forbidden; "
+                    "call generated lp_op_registry_liveness_family()",
+                )
+        for match in re.finditer(
+            r"\bcase\s+((?:LITENPU_OP_|LP_OP_TYPE_)[A-Z0-9_]+)", stripped
+        ):
+            add(
+                stripped[:match.start()].count("\n") + 1,
+                match.group(1),
+                "hand-written liveness LITENPU_OP_*/LP_OP_TYPE_* switch case mirror is forbidden",
+            )
+        numeric_cases = _operator_metadata_mirror_numeric_case_codes(stripped, catalog)
+        if numeric_cases:
+            add(
+                min(line for _value, line in numeric_cases),
+                "numeric-opcode-cases",
+                "hand-written numeric opcode-case liveness mirror is forbidden "
+                f"(values={[value for value, _line in numeric_cases[:8]]})",
+            )
+        for match in re.finditer(r"\bLITENPU_OP_[A-Z0-9_]+\b", stripped):
+            token = match.group(0)
+            if token in ("LITENPU_OP_NOP", "LITENPU_OP_TRANSPOSE_2D"):
+                # Existing step-kind special markers (LP_STEP_TRANSPOSE / CPU NOP),
+                # not an op-type family mirror.
+                continue
+            add(
+                stripped[:match.start()].count("\n") + 1,
+                token,
+                f"hand-written liveness op-type token mirror {token} is forbidden",
+            )
+        for match in re.finditer(r"\bLP_OP_TYPE_[A-Z0-9_]+\b", stripped):
+            token = match.group(0)
+            add(
+                stripped[:match.start()].count("\n") + 1,
+                token,
+                f"litenpu_liveness.c must query generated registry instead of op token {token}",
+            )
+        if not re.search(r"\blp_op_registry_liveness_family\s*\(", stripped):
+            add(
+                1,
+                "lp_op_registry_liveness_family",
+                "litenpu_liveness.c must call generated lp_op_registry_liveness_family()",
+            )
+        return sorted(found.values(), key=lambda v: v.sort_key())
+
+    if rel_path.startswith(OPERATOR_METADATA_VALIDATOR_C_PREFIX) and rel_path.endswith(".c"):
+        stripped = _strip_c_comments_and_strings(text)
+        for match in re.finditer(r"\blp_pv_op_type_known\b", stripped):
+            add(
+                stripped[:match.start()].count("\n") + 1,
+                "lp_pv_op_type_known",
+                "legacy hand-written lp_pv_op_type_known validator mirror must stay removed",
+            )
+        for match in re.finditer(r"\bswitch\s*\(([^()]*)\)", stripped):
+            control = match.group(1)
+            if re.search(r"\b(?:op_type|op)\b", control):
+                add(
+                    stripped[:match.start()].count("\n") + 1,
+                    "switch(" + control.strip() + ")",
+                    "hand-written validator switch over operator type is forbidden; "
+                    "call generated lp_op_registry_op_known()",
+                )
+        for match in re.finditer(
+            r"\bcase\s+((?:LITENPU_OP_|LP_OP_TYPE_)[A-Z0-9_]+)", stripped
+        ):
+            add(
+                stripped[:match.start()].count("\n") + 1,
+                match.group(1),
+                "hand-written validator LITENPU_OP_*/LP_OP_TYPE_* switch case mirror "
+                "is forbidden",
+            )
+        numeric_cases = _operator_metadata_mirror_numeric_case_codes(stripped, catalog)
+        if numeric_cases:
+            add(
+                min(line for _value, line in numeric_cases),
+                "numeric-opcode-cases",
+                "hand-written numeric opcode-case validator mirror is forbidden "
+                f"(values={[value for value, _line in numeric_cases[:8]]})",
+            )
+        if rel_path == OPERATOR_METADATA_VALIDATOR_PAYLOAD_REL:
+            comments_cleaned = _strip_c_comments_keep_strings(text)
+            if not re.search(
+                r'^\s*#\s*include\s+"litenpu_op_registry_gen\.h"',
+                comments_cleaned, re.M
+            ):
+                add(
+                    1,
+                    "litenpu_op_registry_gen.h",
+                    "validator payload module must include generated litenpu_op_registry_gen.h",
+                )
+            if not re.search(r"\blp_op_registry_op_known\s*\(", stripped):
+                add(
+                    1,
+                    "lp_op_registry_op_known",
+                    "validator payload module must call generated "
+                    "lp_op_registry_op_known()",
+                )
+        return sorted(found.values(), key=lambda v: v.sort_key())
+
+    if rel_path == OPERATOR_METADATA_HW_REGS_REL:
+        comments_cleaned = _strip_c_comments_keep_strings(text)
+        if not re.search(
+            r'^\s*#\s*include\s+"litenpu_plan_contract_gen\.h"',
+            comments_cleaned, re.M
+        ):
+            add(
+                1,
+                "litenpu_plan_contract_gen.h",
+                "litenpu_hw_regs.h must include generated litenpu_plan_contract_gen.h "
+                "and consume LP_OP_TYPE_* definitions",
+            )
+        stripped = _strip_c_comments_and_strings(text)
+        seen_descriptor_aliases: set[str] = set()
+        expected_topology_macros: set[str] = set()
+        if catalog is not None and catalog.canonical_names:
+            expected_topology_macros = {
+                "LITENPU_OP_" + name
+                for name in (catalog.canonical_names | catalog.aliases)
+            }
+        for line_no, line in enumerate(stripped.splitlines(), 1):
+            match = re.match(
+                r"^\s*#\s*define\s+(LITENPU_OP_[A-Z0-9_]+)\b(.*)$", line
+            )
+            if not match:
+                continue
+            name = match.group(1)
+            rhs = match.group(2).strip()
+            if name.endswith("_T_DEFINED"):
+                continue
+            has_int_literal = bool(
+                _OPERATOR_METADATA_C_INT_LITERAL_RE.search(rhs)
+            )
+            if name in LITENPU_HW_REGS_DESC_OPCODE_ALIASES:
+                seen_descriptor_aliases.add(name)
+                expected = _OPERATOR_METADATA_HW_REGS_DESC_OPCODE_TARGETS[name]
+                if not re.search(r"\b" + re.escape(expected) + r"\b", rhs):
+                    add(
+                        line_no,
+                        name,
+                        f"descriptor-opcode alias {name} must consume generated "
+                        f"{expected} (not OpType/numeric mirror)",
+                    )
+                elif has_int_literal:
+                    add(
+                        line_no,
+                        name,
+                        f"descriptor-opcode alias {name} must not contain numeric "
+                        f"literal mirror: {rhs!r}",
+                    )
+                continue
+            if expected_topology_macros and name not in expected_topology_macros:
+                add(
+                    line_no,
+                    name,
+                    f"unexpected topological operator macro alias {name} is not a "
+                    "generated canonical/alias OpType name",
+                )
+            if not re.search(r"\bLP_OP_TYPE_[A-Z0-9_]+\b", rhs):
+                add(
+                    line_no,
+                    name,
+                    f"topological operator macro {name} must consume generated "
+                    f"LP_OP_TYPE_* definition (numeric/enum mirror forbidden): {rhs!r}",
+                )
+            elif has_int_literal:
+                add(
+                    line_no,
+                    name,
+                    f"topological operator macro {name} must not contain numeric "
+                    f"literal mirror: {rhs!r}",
+                )
+        for alias_name in sorted(
+            LITENPU_HW_REGS_DESC_OPCODE_ALIASES - seen_descriptor_aliases
+        ):
+            expected = _OPERATOR_METADATA_HW_REGS_DESC_OPCODE_TARGETS[alias_name]
+            add(
+                1,
+                alias_name,
+                f"descriptor-opcode alias {alias_name} must consume generated "
+                f"{expected}",
+            )
+        # Any other use of a non-guard `LITENPU_OP_*` token (enum/const/static mirror) is
+        # rejected; only `#define` definitions (validated above) and `#ifndef/#ifdef`
+        # guards are allowed.
+        for match in re.finditer(r"\bLITENPU_OP_[A-Z0-9_]+\b", stripped):
+            token = match.group(0)
+            if token.endswith("_T_DEFINED"):
+                continue
+            line_start = stripped.rfind("\n", 0, match.start()) + 1
+            line_end = stripped.find("\n", match.start())
+            if line_end < 0:
+                line_end = len(stripped)
+            line = stripped[line_start:line_end].strip()
+            if re.match(r"^#\s*define\s+" + re.escape(token) + r"\b", line):
+                continue
+            if re.match(
+                r"^#\s*(?:ifndef|ifdef)\s+" + re.escape(token) + r"\b", line
+            ):
+                continue
+            add(
+                stripped[:match.start()].count("\n") + 1,
+                token,
+                f"topological LITENPU_OP_* enum/numeric mirror token {token} is "
+                "forbidden outside generated LP_OP_TYPE_* #define aliases",
+            )
+        return sorted(found.values(), key=lambda v: v.sort_key())
+
+    return []
+
+
+def scan_operator_metadata_manual_mirror(
+    rel_path: str,
+    text: str,
+    *,
+    tree: ast.AST | None = None,
+    repo_root: Path = REPO_ROOT,
+    catalog: _OperatorMetadataMirrorCatalog | None = None,
+) -> list[Violation]:
+    """Scan one production Python/C file for hand-written operator metadata mirrors."""
+    rel = Path(rel_path).as_posix()
+    if not is_operator_metadata_manual_mirror_scan_target(rel):
+        return []
+    suffix = Path(rel).suffix
+    if suffix == ".py":
+        if catalog is None:
+            catalog = _operator_metadata_mirror_catalog(repo_root)
+        if tree is None:
+            try:
+                tree = ast.parse(text, filename=rel)
+            except SyntaxError:
+                return []
+        findings = _scan_operator_metadata_manual_mirror_python(
+            rel, text, tree, catalog
+        )
+    else:
+        if catalog is None:
+            catalog = _operator_metadata_mirror_catalog(repo_root)
+        findings = _scan_operator_metadata_manual_mirror_c(rel, text, catalog)
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def collect_operator_metadata_manual_mirror_findings(
+    repo_root: Path = REPO_ROOT,
+) -> list[Violation]:
+    """Return deterministic real findings for the P8.S8 manual-mirror guard."""
+    root = Path(repo_root)
+    try:
+        catalog = _operator_metadata_mirror_catalog(root)
+    except ValueError:
+        return []
+    findings: list[Violation] = []
+    for rel in list_working_files(root):
+        if not is_operator_metadata_manual_mirror_scan_target(rel):
+            continue
+        path = root / rel
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        findings.extend(
+            scan_operator_metadata_manual_mirror(
+                rel, text, repo_root=root, catalog=catalog
+            )
+        )
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def count_operator_metadata_manual_mirror_findings(
+    repo_root: Path = REPO_ROOT,
+) -> int:
+    """Return the active `operator_metadata_manual_mirror_findings` metric value."""
+    return len(collect_operator_metadata_manual_mirror_findings(repo_root))
+
 
 # Ownership Scanners (P5.S2+) ------------------------------------------------------------------------
 
@@ -6968,6 +9493,131 @@ def _kernel_graph_boundary_manifest_failures(data: dict[str, Any]) -> list[str]:
     return failures
 
 
+def _validator_submodule_manifest_failures(
+    data: dict[str, Any],
+    *,
+    repo_root: Path | None = None,
+) -> list[str]:
+    """Validate the P8.S4 validator submodule ownership manifest section."""
+    failures: list[str] = []
+    section = data.get("validator_submodule_ownership")
+    if not isinstance(section, dict):
+        return ["validator_submodule_ownership: manifest section missing"]
+    if section.get("activation") != VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION:
+        failures.append(
+            "validator_submodule_ownership: activation must be "
+            f"{VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION!r}"
+        )
+    rule = section.get("rule")
+    if rule != RULE_VALIDATOR_SUBMODULE_OWNERSHIP:
+        failures.append(
+            "validator_submodule_ownership: rule must be "
+            f"{RULE_VALIDATOR_SUBMODULE_OWNERSHIP!r} (got {rule!r})"
+        )
+    if rule not in OWNERSHIP_RULES or rule not in RULE_NAMES:
+        failures.append(
+            "validator_submodule_ownership: rule must be registered in "
+            "OWNERSHIP_RULES and RULE_NAMES"
+        )
+    if RULE_VALIDATOR_SUBMODULE_OWNERSHIP not in OWNERSHIP_RULES:
+        failures.append(
+            "validator_submodule_ownership: RULE_VALIDATOR_SUBMODULE_OWNERSHIP "
+            "missing from OWNERSHIP_RULES"
+        )
+    if RULE_VALIDATOR_SUBMODULE_OWNERSHIP not in RULE_NAMES:
+        failures.append(
+            "validator_submodule_ownership: RULE_VALIDATOR_SUBMODULE_OWNERSHIP "
+            "missing from RULE_NAMES"
+        )
+    expected_groups = tuple(VALIDATOR_OWNER_GROUPS.values())
+    if tuple(section.get("owner_groups", ())) != expected_groups:
+        failures.append(
+            "validator_submodule_ownership: owner_groups must be exactly "
+            f"{list(expected_groups)!r} (got {section.get('owner_groups')!r})"
+        )
+    expected_files = tuple(VALIDATOR_OWNER_FILES)
+    if tuple(section.get("owner_files", ())) != expected_files:
+        failures.append(
+            "validator_submodule_ownership: owner_files drift from "
+            "VALIDATOR_OWNER_FILES"
+        )
+    submodules = section.get("submodules")
+    if not isinstance(submodules, dict):
+        failures.append(
+            "validator_submodule_ownership: submodules mapping missing"
+        )
+    elif dict(submodules) != dict(VALIDATOR_OWNER_GROUPS):
+        failures.append(
+            "validator_submodule_ownership: submodules mapping must be exactly "
+            "the five VALIDATOR_OWNER_GROUPS entries"
+        )
+    owner_groups = data.get("owner_groups", {})
+    for rel, group in sorted(VALIDATOR_OWNER_GROUPS.items()):
+        if owner_groups.get(group) != frozenset({rel}):
+            failures.append(
+                f"validator_submodule_ownership: owner group {group} must map "
+                f"exactly to {rel}"
+            )
+    private_header = section.get("private_header")
+    if private_header != VALIDATOR_PRIVATE_HEADER:
+        failures.append(
+            "validator_submodule_ownership: private_header must be "
+            f"{VALIDATOR_PRIVATE_HEADER!r}"
+        )
+    restricted = data.get("restricted_private_headers", {}).get(
+        "litenpu_plan_validator_internal.h"
+    )
+    if not isinstance(restricted, dict):
+        failures.append(
+            "validator_submodule_ownership: restricted private header entry missing"
+        )
+    else:
+        if frozenset(restricted.get("allowed", ())) != frozenset(VALIDATOR_OWNER_FILES):
+            failures.append(
+                "validator_submodule_ownership: private header allowed set must be "
+                "exactly the five validator owner .c files"
+            )
+        if restricted.get("activation") != VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION:
+            failures.append(
+                "validator_submodule_ownership: private header activation must be "
+                f"{VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION!r}"
+            )
+        if not restricted.get("declaration_only"):
+            failures.append(
+                "validator_submodule_ownership: private header must be declaration-only"
+            )
+    narrow = tuple(section.get("narrow_api", ()))
+    if narrow != tuple(VALIDATOR_NARROW_APIS):
+        failures.append(
+            "validator_submodule_ownership: narrow_api must be exactly "
+            f"{list(VALIDATOR_NARROW_APIS)!r} (got {list(narrow)!r})"
+        )
+    if section.get("prefix") != VALIDATOR_OWNER_PREFIX:
+        failures.append(
+            "validator_submodule_ownership: prefix must be "
+            f"{VALIDATOR_OWNER_PREFIX!r}"
+        )
+    if repo_root is not None:
+        header_path = Path(repo_root) / VALIDATOR_PRIVATE_HEADER
+        if header_path.is_file():
+            try:
+                actual_apis = _validator_declared_apis_from_text(
+                    header_path.read_text(encoding="utf-8")
+                )
+            except (OSError, UnicodeDecodeError):
+                actual_apis = set()
+            expected_apis = set(narrow)
+            if actual_apis != expected_apis:
+                extra = sorted(actual_apis - expected_apis)
+                missing = sorted(expected_apis - actual_apis)
+                failures.append(
+                    "validator_submodule_ownership: private header prototypes "
+                    f"must match manifest narrow_api exactly (extra={extra}, "
+                    f"missing={missing})"
+                )
+    return failures
+
+
 def ownership_manifest_consistency_failures(
     repo_root: Path = REPO_ROOT,
     manifest: dict[str, Any] | None = None,
@@ -6979,6 +9629,7 @@ def ownership_manifest_consistency_failures(
     failures.extend(_single_error_diag_manifest_failures(data))
     failures.extend(_runtime_probe_guard_manifest_failures(data))
     failures.extend(_kernel_graph_boundary_manifest_failures(data))
+    failures.extend(_validator_submodule_manifest_failures(data, repo_root=repo_root))
     file_owner: dict[str, str] = {}
     owner_groups = data.get("owner_groups", {})
     for group in sorted(owner_groups):
@@ -8805,6 +11456,14 @@ def ownership_forbidden_include_reason(
             for hdr, owner in CORE_SUBMODULE_INTERNAL_HEADERS.items():
                 if base == hdr and file_path != owner:
                     return (True, source_group, f"core submodule must not include another owner's private header {base}")
+        # The validator private header is governed by the explicit
+        # restricted_private_headers allowlist above (P8.S4 activation), not by
+        # the generic validator prefix ban.
+        if (
+            base == "litenpu_plan_validator_internal.h"
+            and file_path in VALIDATOR_OWNER_FILES
+        ):
+            return None
         if base in forbidden_basenames or base.startswith(tuple(forbidden_prefixes)):
             return (
                 True,
@@ -8849,6 +11508,433 @@ def scan_ownership_include_direction(
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
+_C_DECL_SPECIFIER_KEYWORDS = frozenset({
+    "auto", "bool", "char", "const", "double", "enum", "extern", "float",
+    "inline", "int", "long", "register", "restrict", "short", "signed",
+    "static", "struct", "typedef", "union", "unsigned", "void", "volatile",
+    "_Bool", "_Complex", "_Imaginary", "_Atomic", "_Thread_local",
+    "__restrict", "__restrict__", "typeof", "__typeof__",
+})
+_C_DECL_IGNORE_FIRST_IDENTS = frozenset({
+    "_Static_assert", "static_assert", "__extension__", "__asm__", "asm",
+})
+
+
+def _c_strip_attributes(
+    tokens: list[tuple[str, str, int, int]]
+) -> list[tuple[str, str, int, int]]:
+    """Remove `__attribute__((...))`/`__declspec(...)`/-style attribute groups."""
+    out: list[tuple[str, str, int, int]] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if tok[0] == "ident" and tok[1] in (
+            "__attribute__", "__attribute", "__declspec", "_Alignas", "alignas",
+        ):
+            i += 1
+            if i < n and tokens[i][1] == "(":
+                depth = 1
+                i += 1
+                while i < n and depth > 0:
+                    if tokens[i][1] == "(":
+                        depth += 1
+                    elif tokens[i][1] == ")":
+                        depth -= 1
+                    i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _c_matching_token(
+    tokens: list[tuple[str, str, int, int]],
+    open_idx: int,
+    opening: str = "(",
+    closing: str = ")",
+) -> int | None:
+    if open_idx < 0 or open_idx >= len(tokens) or tokens[open_idx][1] != opening:
+        return None
+    depth = 0
+    for idx in range(open_idx, len(tokens)):
+        val = tokens[idx][1]
+        if val == opening:
+            depth += 1
+        elif val == closing:
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
+def _c_skip_brace_block(
+    tokens: list[tuple[str, str, int, int]],
+    open_idx: int,
+    limit: int,
+) -> int:
+    """Return index just after the matching `}` for `{` at `open_idx`."""
+    depth = 1
+    idx = open_idx + 1
+    while idx < limit and depth > 0:
+        val = tokens[idx][1]
+        if val == "{":
+            depth += 1
+        elif val == "}":
+            depth -= 1
+        idx += 1
+    return idx
+
+
+def _c_top_level_find(
+    tokens: list[tuple[str, str, int, int]],
+    target: str,
+) -> int | None:
+    paren = bracket = brace = 0
+    for idx, tok in enumerate(tokens):
+        val = tok[1]
+        if val == target and paren == 0 and bracket == 0 and brace == 0:
+            return idx
+        if val == "(":
+            paren += 1
+        elif val == ")":
+            paren = max(0, paren - 1)
+        elif val == "[":
+            bracket += 1
+        elif val == "]":
+            bracket = max(0, bracket - 1)
+        elif val == "{":
+            brace += 1
+        elif val == "}":
+            brace = max(0, brace - 1)
+    return None
+
+
+def _c_split_top_level_commas(
+    tokens: list[tuple[str, str, int, int]]
+) -> list[list[tuple[str, str, int, int]]]:
+    segments: list[list[tuple[str, str, int, int]]] = []
+    cur: list[tuple[str, str, int, int]] = []
+    paren = bracket = brace = 0
+    for tok in tokens:
+        val = tok[1]
+        if val == "(":
+            paren += 1
+        elif val == ")":
+            paren = max(0, paren - 1)
+        elif val == "[":
+            bracket += 1
+        elif val == "]":
+            bracket = max(0, bracket - 1)
+        elif val == "{":
+            brace += 1
+        elif val == "}":
+            brace = max(0, brace - 1)
+        if val == "," and paren == 0 and bracket == 0 and brace == 0:
+            segments.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+    segments.append(cur)
+    return segments
+
+
+def _c_function_header_info(
+    stmt: list[tuple[str, str, int, int]]
+) -> dict[str, Any] | None:
+    """Return function-definition header info for tokens before a top-level `{`."""
+    cleaned = _c_strip_attributes(stmt)
+    if not cleaned or cleaned[-1][1] != ")":
+        return None
+    if cleaned[0][1] == "typedef":
+        return None
+    if _c_top_level_find(cleaned, "=") is not None:
+        return None
+    depth = 0
+    open_idx = None
+    for idx in range(len(cleaned) - 1, -1, -1):
+        val = cleaned[idx][1]
+        if val == ")":
+            depth += 1
+        elif val == "(":
+            depth -= 1
+            if depth == 0:
+                open_idx = idx
+                break
+    if open_idx is None or open_idx == 0:
+        return None
+    name_tok = cleaned[open_idx - 1]
+    if name_tok[0] != "ident" or name_tok[1] in _C_DECL_SPECIFIER_KEYWORDS:
+        return None
+    return {
+        "name": name_tok[1],
+        "line": int(name_tok[3]),
+        "is_static": any(
+            tok[1] == "static" for tok in cleaned[:open_idx - 1]
+        ),
+    }
+
+
+def _c_top_level_items(
+    tokens: list[tuple[str, str, int, int]],
+    start: int = 0,
+    end: int | None = None,
+) -> list[dict[str, Any]]:
+    """Parse top-level C declarations/function definitions under brace bodies."""
+    if end is None:
+        end = len(tokens)
+    items: list[dict[str, Any]] = []
+    i = start
+    stmt: list[tuple[str, str, int, int]] = []
+    stmt_start = 0
+    paren = bracket = 0
+    while i < end:
+        tok = tokens[i]
+        val = tok[1]
+        if (
+            not stmt
+            and tok[0] == "ident"
+            and val == "extern"
+            and i + 1 < end
+            and tokens[i + 1][1] == "{"
+        ):
+            close = _c_matching_token(tokens, i + 1, "{", "}")
+            if close is None or close > end:
+                close = end
+            items.extend(_c_top_level_items(tokens, i + 2, close))
+            i = close + 1
+            continue
+        if not stmt:
+            stmt_start = int(tok[3])
+        if val == "(":
+            paren += 1
+            stmt.append(tok)
+            i += 1
+            continue
+        if val == ")":
+            paren = max(0, paren - 1)
+            stmt.append(tok)
+            i += 1
+            continue
+        if val == "[":
+            bracket += 1
+            stmt.append(tok)
+            i += 1
+            continue
+        if val == "]":
+            bracket = max(0, bracket - 1)
+            stmt.append(tok)
+            i += 1
+            continue
+        if val == "{" and paren == 0 and bracket == 0:
+            func = _c_function_header_info(stmt)
+            if func is not None:
+                close = _c_matching_token(tokens, i, "{", "}")
+                if close is None or close >= end:
+                    close = end - 1
+                items.append({
+                    "kind": "function",
+                    "tokens": list(stmt),
+                    "line": stmt_start,
+                    "function": func,
+                })
+                i = close + 1
+                stmt = []
+                paren = bracket = 0
+                continue
+            close = _c_matching_token(tokens, i, "{", "}")
+            if close is None or close >= end:
+                close = end - 1
+            stmt.extend(tokens[i:close + 1])
+            i = close + 1
+            continue
+        if val == ";" and paren == 0 and bracket == 0:
+            stmt.append(tok)
+            items.append({
+                "kind": "decl",
+                "tokens": list(stmt),
+                "line": stmt_start,
+                "function": None,
+            })
+            stmt = []
+            paren = bracket = 0
+            i += 1
+            continue
+        if val == "}" and paren == 0 and bracket == 0:
+            i += 1
+            continue
+        stmt.append(tok)
+        i += 1
+    return items
+
+
+def _c_declarator_info(
+    segment: list[tuple[str, str, int, int]]
+) -> dict[str, Any] | None:
+    toks = _c_strip_attributes(segment)
+    while toks and toks[-1][1] == ";":
+        toks.pop()
+    if not toks:
+        return None
+    eq_idx = _c_top_level_find(toks, "=")
+    decl = toks[:eq_idx] if eq_idx is not None else toks
+    if not decl:
+        return None
+    has_init = eq_idx is not None
+    name: str | None = None
+    line = int(decl[0][3])
+    is_function = False
+    idx = 0
+    while idx < len(decl):
+        if decl[idx][1] == "(":
+            close = _c_matching_token(decl, idx, "(", ")")
+            if close is None:
+                idx += 1
+                continue
+            inner = _c_strip_attributes(decl[idx + 1:close])
+            if inner and inner[0][1] == "*":
+                inner_paren = next(
+                    (k for k, tok in enumerate(inner) if tok[1] == "("),
+                    None,
+                )
+                if inner_paren is not None:
+                    if inner_paren > 0:
+                        prev = inner[inner_paren - 1]
+                        if (
+                            prev[0] == "ident"
+                            and prev[1] not in _C_DECL_SPECIFIER_KEYWORDS
+                        ):
+                            name = prev[1]
+                            line = int(prev[3])
+                            is_function = True
+                else:
+                    idents = [
+                        tok for tok in inner
+                        if tok[0] == "ident"
+                        and tok[1] not in _C_DECL_SPECIFIER_KEYWORDS
+                    ]
+                    if idents:
+                        name = idents[-1][1]
+                        line = int(idents[-1][3])
+                        is_function = False
+                if name is not None:
+                    break
+            idx = close + 1
+            continue
+        idx += 1
+    if name is None:
+        paren_idx = _c_top_level_find(decl, "(")
+        if paren_idx is not None and paren_idx > 0:
+            prev = decl[paren_idx - 1]
+            if (
+                prev[0] == "ident"
+                and prev[1] not in _C_DECL_SPECIFIER_KEYWORDS
+            ):
+                name = prev[1]
+                line = int(prev[3])
+                is_function = True
+    if name is None:
+        array_idx = _c_top_level_find(decl, "[")
+        part = decl[:array_idx] if array_idx is not None else decl
+        idents = [
+            tok for tok in part
+            if tok[0] == "ident"
+            and tok[1] not in _C_DECL_SPECIFIER_KEYWORDS
+        ]
+        if idents:
+            name = idents[-1][1]
+            line = int(idents[-1][3])
+            is_function = False
+    if name is None:
+        return None
+    has_array = _c_top_level_find(decl, "[") is not None
+    if has_array:
+        is_function = False
+    return {
+        "name": name,
+        "line": line,
+        "is_function": is_function,
+        "has_initializer": has_init,
+        "has_array": has_array,
+    }
+
+
+def _c_classify_declaration(
+    stmt: list[tuple[str, str, int, int]]
+) -> dict[str, Any]:
+    """Classify a top-level declaration statement (tokens include trailing `;`)."""
+    toks = _c_strip_attributes(stmt)
+    while toks and toks[-1][1] == ";":
+        toks.pop()
+    result: dict[str, Any] = {
+        "kind": "ignore",
+        "variables": [],
+        "functions": [],
+        "types": [],
+        "is_static": False,
+    }
+    if not toks:
+        return result
+    result["is_static"] = any(tok[1] == "static" for tok in toks)
+    first = toks[0]
+    if first[0] == "ident" and first[1] in _C_DECL_IGNORE_FIRST_IDENTS:
+        return result
+    if first[0] == "ident" and first[1] == "typedef":
+        segments = _c_split_top_level_commas(toks[1:])
+        for seg in segments:
+            info = _c_declarator_info(seg)
+            if info is not None:
+                result["types"].append((info["name"], info["line"]))
+        result["kind"] = "typedef"
+        return result
+    if first[0] == "ident" and first[1] == "extern":
+        if _c_top_level_find(toks, "=") is None:
+            result["kind"] = "extern"
+            return result
+        toks = toks[1:]
+    if first[0] == "ident" and first[1] in ("struct", "union", "enum"):
+        brace_idx = _c_top_level_find(toks, "{")
+        if brace_idx is not None:
+            tag_tok = next(
+                (tok for tok in toks[1:brace_idx] if tok[0] == "ident"),
+                None,
+            )
+            if tag_tok is not None:
+                result["types"].append((tag_tok[1], int(tag_tok[3])))
+            close = _c_matching_token(toks, brace_idx, "{", "}")
+            if close is not None and close + 1 < len(toks):
+                trailing = toks[close + 1:]
+                for seg in _c_split_top_level_commas(trailing):
+                    info = _c_declarator_info(seg)
+                    if info is not None and not info["is_function"]:
+                        result["variables"].append(
+                            (info["name"], info["line"])
+                        )
+            result["kind"] = "type_definition"
+            return result
+        if len(toks) == 2 and toks[1][0] == "ident":
+            result["kind"] = "opaque_forward"
+            return result
+    segments = _c_split_top_level_commas(toks)
+    for seg in segments:
+        info = _c_declarator_info(seg)
+        if info is None:
+            continue
+        if info["is_function"]:
+            result["functions"].append((info["name"], info["line"]))
+        else:
+            result["variables"].append((info["name"], info["line"]))
+    if result["variables"] and result["functions"]:
+        result["kind"] = "mixed"
+    elif result["variables"]:
+        result["kind"] = "object"
+    elif result["functions"]:
+        result["kind"] = "prototype"
+    else:
+        result["kind"] = "ignore"
+    return result
+
+
 def _ownership_header_body_violations(
     rel_path: str,
     text: str,
@@ -8883,14 +11969,20 @@ def _ownership_header_body_violations(
         # Private layout headers that explicitly permit inline type definitions (runner split
         # layout header) still forbid function bodies, static inline logic, and mutable globals.
         if not restricted.get("allow_type_definitions", False):
-            for m in re.finditer(r"\b(?:struct|union)\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", stripped):
+            for m in re.finditer(
+                r"\b(?:struct|union|enum)\s+[A-Za-z_][A-Za-z0-9_]*\s*\{",
+                stripped,
+            ):
                 line = stripped[:m.start()].count("\n") + 1
                 findings.append(Violation(
                     rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
                     path=path,
                     line=line,
                     symbol="struct-definition",
-                    message=f"{name} is declaration-only; struct definitions are forbidden",
+                    message=(
+                        f"{name} is declaration-only; struct/union/enum "
+                        "definitions are forbidden"
+                    ),
                 ))
         # No static inline / function bodies.
         for m in re.finditer(r"\bstatic\s+inline\b", stripped):
@@ -8913,57 +12005,547 @@ def _ownership_header_body_violations(
                 symbol="function-body",
                 message=f"{name} is declaration-only; function bodies are forbidden",
             ))
-        # No mutable global definitions at file scope. Split top-level `;` statements;
-        # allow preprocessor/include-guard lines, typedefs, opaque struct/union forward
-        # declarations, `extern` declarations, and function prototypes (have `(`).
-        code_lines = stripped.splitlines()
-        stmt_chars: list[str] = []
-        stmt_start_line = 1
-        paren = brace = 0
-        for lineno, raw_line in enumerate(code_lines, 1):
-            line = raw_line
-            if not line.strip():
+        # No object/mutable-global definitions at file scope (including braced,
+        # array, function-call, function-pointer, and multi-line initializers).
+        # Parse top-level declarations/function headers with token-aware brace and
+        # parenthesis matching instead of character-level heuristics.
+        header_tokens = _c_tokenize_ownership(
+            _validator_blank_preprocessor_lines(stripped)
+        )
+        for item in _c_top_level_items(header_tokens):
+            if item["kind"] != "decl":
                 continue
-            if not stmt_chars and line.lstrip().startswith("#"):
-                continue
-            if not stmt_chars:
-                stmt_start_line = lineno
-            for ch in line:
-                if ch == "(":
-                    paren += 1
-                elif ch == ")":
-                    paren = max(0, paren - 1)
-                elif ch == "{":
-                    brace += 1
-                elif ch == "}":
-                    brace = max(0, brace - 1)
-                stmt_chars.append(ch)
-                if ch == "}" and paren == 0 and brace == 0:
-                    # A top-level block/struct/function body ends a declaration unit even
-                    # without a trailing `;` (e.g. a static inline definition).
-                    stmt_chars = []
-                    continue
-                if ch == ";" and paren == 0 and brace == 0:
-                    stmt = "".join(stmt_chars).strip()
-                    stmt_chars = []
-                    if not stmt or stmt.startswith("#"):
-                        continue
-                    if re.match(r"^(?:extern|typedef|struct|union|enum)\b", stmt):
-                        continue
-                    if "(" in stmt:
-                        # Function prototype declaration; declaration-only header permits.
-                        continue
-                    if re.match(r"^[A-Za-z_][A-Za-z0-9_\s\*]*\b[A-Za-z_][A-Za-z0-9_]*\b", stmt):
-                        findings.append(Violation(
-                            rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
-                            path=path,
-                            line=stmt_start_line,
-                            symbol="global-variable",
-                            message=f"{name} is declaration-only; mutable global definitions are forbidden",
-                        ))
-            if stmt_chars and not stmt_chars[-1].isspace():
-                stmt_chars.append("\n")
+            decl = _c_classify_declaration(item["tokens"])
+            if decl["variables"]:
+                findings.append(Violation(
+                    rule=RULE_OWNERSHIP_INCLUDE_DIRECTION,
+                    path=path,
+                    line=int(item["line"]),
+                    symbol="global-variable",
+                    message=(
+                        f"{name} is declaration-only; mutable global/object "
+                        "definitions are forbidden"
+                    ),
+                ))
     return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+# Validator submodule ownership scanner (P8.S4) ----------------------------------------------------
+
+_VALIDATOR_SHARED_BRIDGE_DECLARATIONS = {
+    # Existing declaration-only loader/validator bridge declared in the shared
+    # `litenpu_plan_loader_internal.h` (kept outside the validator private header).
+    "litenpu_plan_loader_internal.h": frozenset({"lp_ld_eval_desc_full_ctx"}),
+}
+_VALIDATOR_PRIVATE_HEADER_ALLOWED_INCLUDES = frozenset({
+    "litenpu_types.h",
+    "litenpu_plan.h",
+    "litenpu_plan_loader.h",
+    "stdint.h",
+    "stddef.h",
+    "stdbool.h",
+})
+_VALIDATOR_CALL_KEYWORDS = frozenset({
+    "if", "for", "while", "switch", "return", "sizeof", "do", "else",
+    "case", "break", "continue", "goto", "typeof", "__typeof__",
+})
+
+
+def _validator_blank_preprocessor_lines(text: str) -> str:
+    """Blank preprocessor directive lines while preserving line count/offsets."""
+    out: list[str] = []
+    for line in text.splitlines(keepends=True):
+        if line.lstrip().startswith("#"):
+            out.append("".join(
+                ch if ch in ("\n", "\r") else " " for ch in line
+            ))
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+def _validator_parse_module_symbols(text: str) -> dict[str, dict[str, dict[str, Any]]]:
+    """Return top-level function/variable/macro/type definitions for one C TU."""
+    stripped = _strip_c_comments_and_strings(text)
+    clean = _validator_blank_preprocessor_lines(stripped)
+    tokens = _c_tokenize_ownership(clean)
+    functions: dict[str, dict[str, Any]] = {}
+    variables: dict[str, dict[str, Any]] = {}
+    macros: dict[str, dict[str, Any]] = {}
+    types: dict[str, dict[str, Any]] = {}
+    for item in _c_top_level_items(tokens):
+        if item["kind"] == "function":
+            info = item["function"]
+            functions[info["name"]] = {
+                "line": int(info["line"]),
+                "is_static": bool(info["is_static"]),
+            }
+            continue
+        decl = _c_classify_declaration(item["tokens"])
+        if decl["kind"] in ("typedef", "type_definition"):
+            for type_name, type_line in decl["types"]:
+                types[type_name] = {
+                    "line": int(type_line),
+                    "is_local_type": True,
+                }
+        if decl["variables"]:
+            for var_name, var_line in decl["variables"]:
+                variables[var_name] = {
+                    "line": int(var_line),
+                    "is_static": bool(decl["is_static"]),
+                }
+    for match in re.finditer(
+        r"(?m)^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)", stripped
+    ):
+        name = match.group(1)
+        line = stripped[:match.start()].count("\n") + 1
+        macros[name] = {"line": line}
+    return {
+        "functions": functions,
+        "variables": variables,
+        "macros": macros,
+        "types": types,
+    }
+
+
+def _validator_declared_apis_from_text(text: str) -> set[str]:
+    """Extract top-level function declaration/definition names from C text."""
+    apis: set[str] = set()
+    stripped = _strip_c_comments_and_strings(text)
+    blanked = _validator_blank_preprocessor_lines(stripped)
+    tokens = _c_tokenize_ownership(blanked)
+    for item in _c_top_level_items(tokens):
+        if item["kind"] == "function":
+            apis.add(item["function"]["name"])
+            continue
+        decl = _c_classify_declaration(item["tokens"])
+        for name, _line in decl["functions"]:
+            apis.add(name)
+    return apis
+
+
+def _validator_ident_occurrences(text: str) -> list[tuple[str, int, bool]]:
+    """Return `(identifier, line, is_call)` occurrences outside comments/strings."""
+    clean = _validator_blank_preprocessor_lines(
+        _strip_c_comments_and_strings(text)
+    )
+    tokens = _c_tokenize_ownership(clean)
+    occurrences: list[tuple[str, int, bool]] = []
+    for idx, tok in enumerate(tokens):
+        if tok[0] != "ident":
+            continue
+        name = tok[1]
+        is_call = (
+            idx + 1 < len(tokens)
+            and tokens[idx + 1][1] == "("
+            and name not in _VALIDATOR_CALL_KEYWORDS
+        )
+        occurrences.append((name, int(tok[3]), is_call))
+    return occurrences
+
+
+_VALIDATOR_PP_KEYWORDS = frozenset({
+    "include", "define", "undef", "ifdef", "ifndef", "if", "elif", "else",
+    "endif", "pragma", "error", "warning", "line", "defined",
+})
+
+
+def _validator_preprocessor_ident_occurrences(text: str) -> list[tuple[str, int]]:
+    """Return identifier occurrences in preprocessor directives (including guards)."""
+    stripped = _strip_c_comments_and_strings(text)
+    out: list[tuple[str, int]] = []
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        if not line.lstrip().startswith("#"):
+            continue
+        for match in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_]*\b", line):
+            name = match.group(0)
+            if name in _VALIDATOR_PP_KEYWORDS:
+                continue
+            out.append((name, lineno))
+    return out
+
+
+def collect_validator_submodule_violations(
+    repo_root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+) -> list[Violation]:
+    """Collect P8.S4 validator submodule ownership findings across the working tree."""
+    data = manifest or OWNERSHIP_MANIFEST
+    root = Path(repo_root)
+    findings: list[Violation] = []
+    owner_set = frozenset(VALIDATOR_OWNER_FILES)
+    private_header_base = Path(VALIDATOR_PRIVATE_HEADER).name
+
+    # Manifest registration failures fail closed as the same ownership rule.
+    for failure in _validator_submodule_manifest_failures(data):
+        findings.append(Violation(
+            rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+            path="tools/check_layers.py",
+            line=1,
+            symbol="manifest",
+            message=failure,
+        ))
+
+    try:
+        working_files = list_working_files(root)
+    except OSError:
+        working_files = []
+    texts: dict[str, str] = {}
+    c_like_rels: list[str] = []
+    header_rels: list[str] = []
+    for rel in working_files:
+        suffix = Path(rel).suffix
+        if suffix not in (".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh"):
+            continue
+        path = root / rel
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        texts[rel] = text
+        c_like_rels.append(rel)
+        if suffix in (".h", ".hpp", ".hh"):
+            header_rels.append(rel)
+
+    # 1) Only the five validator owner .c translation units may include the private header.
+    for rel in sorted(c_like_rels):
+        if rel in owner_set:
+            continue
+        for lineno, inc in _ownership_extract_includes(texts[rel]):
+            if _ownership_header_basename(inc) == private_header_base:
+                findings.append(Violation(
+                    rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                    path=rel,
+                    line=lineno,
+                    symbol=private_header_base,
+                    message=(
+                        "validator private header may only be included by the five "
+                        "validator owner .c modules"
+                    ),
+                ))
+
+    # 2) Private header declaration-only body/logic/mutable-global/function-macro checks.
+    private_header_text = texts.get(VALIDATOR_PRIVATE_HEADER)
+    if private_header_text is not None:
+        for violation in _ownership_header_body_violations(
+            VALIDATOR_PRIVATE_HEADER,
+            private_header_text,
+            manifest=data,
+            stage=VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION,
+        ):
+            findings.append(Violation(
+                rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                path=VALIDATOR_PRIVATE_HEADER,
+                line=int(violation.line),
+                symbol=violation.symbol,
+                message=f"validator private header: {violation.message}",
+            ))
+        # Private header include whitelist (declaration-only shared project headers).
+        for lineno, inc in _ownership_extract_includes(private_header_text):
+            base = _ownership_header_basename(inc)
+            if base not in _VALIDATOR_PRIVATE_HEADER_ALLOWED_INCLUDES:
+                findings.append(Violation(
+                    rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                    path=VALIDATOR_PRIVATE_HEADER,
+                    line=lineno,
+                    symbol=base,
+                    message=(
+                        "validator private header include is not in the "
+                        "declaration-only allowed include whitelist"
+                    ),
+                ))
+        header_stripped = _strip_c_comments_and_strings(private_header_text)
+        guard_match = re.search(
+            r"(?m)^\s*#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)",
+            header_stripped,
+        )
+        guard_name = guard_match.group(1) if guard_match else None
+        for match in re.finditer(
+            r"(?m)^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)(\s*\()?",
+            header_stripped,
+        ):
+            macro_name = match.group(1)
+            if guard_name is not None and macro_name == guard_name:
+                continue
+            line = header_stripped[:match.start()].count("\n") + 1
+            is_function_like = match.group(2) is not None
+            findings.append(Violation(
+                rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                path=VALIDATOR_PRIVATE_HEADER,
+                line=line,
+                symbol=macro_name,
+                message=(
+                    "validator private header is declaration-only; "
+                    + (
+                        "function-like macros are forbidden"
+                        if is_function_like else "macros are forbidden"
+                    )
+                ),
+            ))
+
+    # 3) Five-module prefix layout-derivation guard + unregistered module check.
+    validator_module_rels = sorted(
+        rel for rel in c_like_rels
+        if is_phase3a_validator_c_rel(rel)
+    )
+    for rel in validator_module_rels:
+        if rel not in owner_set:
+            findings.append(Violation(
+                rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                path=rel,
+                line=1,
+                symbol=Path(rel).name,
+                message=(
+                    "unregistered validator module; only the five fixed "
+                    "litenpu_plan_validator*.c owners are permitted"
+                ),
+            ))
+        for inc_line, inc in _ownership_extract_includes(texts[rel]):
+            inc_base = _ownership_header_basename(inc)
+            if (
+                inc_base.startswith("litenpu_plan_validator")
+                and inc_base != Path(VALIDATOR_PRIVATE_HEADER).name
+            ):
+                findings.append(Violation(
+                    rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                    path=rel,
+                    line=inc_line,
+                    symbol=inc_base,
+                    message=(
+                        "validator module may only include the declaration-only "
+                        "litenpu_plan_validator_internal.h private header"
+                    ),
+                ))
+        for violation in scan_validator_no_layout_derivation(rel, texts[rel]):
+            findings.append(Violation(
+                rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                path=rel,
+                line=int(violation.line),
+                symbol=violation.symbol,
+                message=f"validator prefix layout-derivation guard: {violation.message}",
+            ))
+
+    # 4) Cross-submodule narrow-API discipline. Only the manifest's exact narrow
+    # API allowlist (9 APIs) plus the documented shared loader/validator bridge is
+    # authorized; header declarations outside the manifest allowlist fail closed.
+    section = data.get("validator_submodule_ownership")
+    narrow_list = (
+        section.get("narrow_api", ()) if isinstance(section, dict) else ()
+    )
+    narrow_apis = frozenset(str(name) for name in narrow_list)
+    declared_apis: set[str] = set()
+    header_apis: set[str] = set()
+    if private_header_text is not None:
+        header_apis = _validator_declared_apis_from_text(private_header_text)
+        for api in sorted(header_apis - narrow_apis):
+            blanked_header = _validator_blank_preprocessor_lines(
+                _strip_c_comments_and_strings(private_header_text)
+            )
+            match = re.search(rf"\b{re.escape(api)}\s*\(", blanked_header)
+            line = (
+                blanked_header[:match.start()].count("\n") + 1
+                if match is not None else 1
+            )
+            findings.append(Violation(
+                rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                path=VALIDATOR_PRIVATE_HEADER,
+                line=line,
+                symbol=api,
+                message=(
+                    "validator private header prototype is not in the manifest "
+                    "narrow_api allowlist"
+                ),
+            ))
+        declared_apis = set(header_apis & narrow_apis)
+    else:
+        declared_apis = set(narrow_apis)
+    header_texts_by_name: dict[str, list[tuple[str, str]]] = {}
+    for rel in sorted(header_rels):
+        header_texts_by_name.setdefault(Path(rel).name, []).append(
+            (rel, texts[rel])
+        )
+    for hdr_name, bridge_apis in _VALIDATOR_SHARED_BRIDGE_DECLARATIONS.items():
+        matching = header_texts_by_name.get(hdr_name, [])
+        if matching:
+            bridge_declared: set[str] = set()
+            for _rel, hdr_text in matching:
+                bridge_declared.update(
+                    _validator_declared_apis_from_text(hdr_text)
+                )
+            declared_apis.update(bridge_apis & bridge_declared)
+        else:
+            # Preserve the pre-existing shared loader/validator bridge declaration
+            # when scanning a synthetic tree that only carries the five modules.
+            declared_apis.update(bridge_apis)
+
+    module_symbols: dict[str, dict[str, dict[str, Any]]] = {}
+    for rel in validator_module_rels:
+        module_symbols[rel] = _validator_parse_module_symbols(texts[rel])
+
+    for rel in validator_module_rels:
+        parsed_local = module_symbols[rel]
+        local_names = (
+            set(parsed_local["functions"])
+            | set(parsed_local["variables"])
+            | set(parsed_local["macros"])
+            | set(parsed_local["types"])
+        )
+        occurrences = _validator_ident_occurrences(texts[rel])
+        pp_occurrences = _validator_preprocessor_ident_occurrences(texts[rel])
+        seen_refs: set[tuple[str, int, str]] = set()
+        for other_rel in validator_module_rels:
+            if other_rel == rel:
+                continue
+            other = module_symbols[other_rel]
+            for name, spec in sorted(other["functions"].items()):
+                if name in local_names:
+                    continue
+                for occ_name, occ_line, is_call in occurrences:
+                    if occ_name != name:
+                        continue
+                    key = (name, occ_line, other_rel)
+                    if key in seen_refs:
+                        continue
+                    seen_refs.add(key)
+                    if spec["is_static"]:
+                        findings.append(Violation(
+                            rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                            path=rel,
+                            line=occ_line,
+                            symbol=name,
+                            message=(
+                                "cross-submodule reference to file-local static "
+                                f"validator helper {name!r} owned by {other_rel}"
+                            ),
+                        ))
+                    elif name not in declared_apis:
+                        findings.append(Violation(
+                            rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                            path=rel,
+                            line=occ_line,
+                            symbol=name,
+                            message=(
+                                "undeclared cross-submodule validator call to "
+                                f"{name!r} defined in {other_rel}; declare it in "
+                                "litenpu_plan_validator_internal.h or an included "
+                                "shared internal header"
+                            ),
+                        ))
+            for name, spec in sorted(other["variables"].items()):
+                if name in local_names:
+                    continue
+                for occ_name, occ_line, _is_call in occurrences:
+                    if occ_name != name:
+                        continue
+                    key = (name, occ_line, other_rel)
+                    if key in seen_refs:
+                        continue
+                    seen_refs.add(key)
+                    findings.append(Violation(
+                        rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                        path=rel,
+                        line=occ_line,
+                        symbol=name,
+                        message=(
+                            "cross-submodule access to private validator state "
+                            f"{name!r} owned by {other_rel}"
+                        ),
+                    ))
+            for name in sorted(other["macros"]):
+                if name in local_names:
+                    continue
+                macro_hits = [
+                    (occ_name, occ_line)
+                    for occ_name, occ_line, _is_call in occurrences
+                    if occ_name == name
+                ] + [
+                    (occ_name, occ_line)
+                    for occ_name, occ_line in pp_occurrences
+                    if occ_name == name
+                ]
+                for obs_name, occ_line in macro_hits:
+                    key = (obs_name, occ_line, other_rel)
+                    if key in seen_refs:
+                        continue
+                    seen_refs.add(key)
+                    findings.append(Violation(
+                        rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                        path=rel,
+                        line=occ_line,
+                        symbol=obs_name,
+                        message=(
+                            "cross-submodule reference to private validator macro "
+                            f"{obs_name!r} owned by {other_rel}"
+                        ),
+                    ))
+            for name in sorted(other["types"]):
+                if name in local_names:
+                    continue
+                for occ_name, occ_line, _is_call in occurrences:
+                    if occ_name != name:
+                        continue
+                    key = (occ_name, occ_line, other_rel)
+                    if key in seen_refs:
+                        continue
+                    seen_refs.add(key)
+                    findings.append(Violation(
+                        rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                        path=rel,
+                        line=occ_line,
+                        symbol=occ_name,
+                        message=(
+                            "cross-submodule reference to private validator type "
+                            f"{occ_name!r} owned by {other_rel}"
+                        ),
+                    ))
+
+        # Undeclared validator-private cross calls (including symbols with no definition).
+        for occ_name, occ_line, is_call in occurrences:
+            if not is_call or not occ_name.startswith("lp_pv_"):
+                continue
+            if occ_name in local_names:
+                continue
+            if occ_name in declared_apis:
+                continue
+            # Skip macro/type-like uses that are not actual calls (already filtered
+            # by `is_call`) and avoid duplicate findings for a known other-module
+            # definition (handled above).
+            defined_in_other = any(
+                occ_name in module_symbols[other_rel]["functions"]
+                for other_rel in validator_module_rels
+                if other_rel != rel
+            )
+            if defined_in_other and any(
+                v.path == rel and v.line == occ_line and v.symbol == occ_name
+                for v in findings
+            ):
+                continue
+            findings.append(Violation(
+                rule=RULE_VALIDATOR_SUBMODULE_OWNERSHIP,
+                path=rel,
+                line=occ_line,
+                symbol=occ_name,
+                message=(
+                    "undeclared cross-submodule validator call "
+                    f"{occ_name!r}; narrow cross-module APIs must be declared in "
+                    "litenpu_plan_validator_internal.h"
+                ),
+            ))
+
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_validator_submodule_ownership(
+    repo_root: Path = REPO_ROOT,
+    *,
+    manifest: dict[str, Any] | None = None,
+    stage: str | None = VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION,
+) -> list[Violation]:
+    """Repo-level P8.S4 validator submodule ownership guard (active from P8.S4)."""
+    if not ownership_stage_active(stage, VALIDATOR_SUBMODULE_OWNERSHIP_ACTIVATION):
+        return []
+    return collect_validator_submodule_violations(repo_root, manifest=manifest)
 
 
 def _ownership_collect_include_graph(root: Path) -> dict[str, list[tuple[int, str]]]:
@@ -11591,6 +15173,18 @@ def check_repo(
         findings.extend(
             _p7s3_graph_handle_definition_violations(root)
         )
+
+    # P8.S4 validator submodule ownership rule (repo-level five-module guard).
+    if ownership_stage_active(CHECK_LAYERS_OWNERSHIP_STAGE, "P8.S4"):
+        findings.extend(scan_validator_submodule_ownership(
+            root, stage=CHECK_LAYERS_OWNERSHIP_STAGE
+        ))
+
+    # P8.S8 operator-metadata manual-mirror rule (repo-level Python/C scan).
+    if ownership_stage_active(
+        CHECK_LAYERS_OWNERSHIP_STAGE, OPERATOR_METADATA_MANUAL_MIRROR_ACTIVATION
+    ):
+        findings.extend(collect_operator_metadata_manual_mirror_findings(root))
 
     # Deduplicate preserving deterministic order.
     findings = sorted(set(findings), key=lambda v: v.sort_key())

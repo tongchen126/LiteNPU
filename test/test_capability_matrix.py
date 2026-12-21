@@ -23,6 +23,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -89,6 +90,38 @@ def _find_tool(env_var: str, *names: str) -> str | None:
 
 def _rel_to_repo(path: Path) -> str:
     return os.path.relpath(str(path), str(_REPO_ROOT))
+
+
+# P8.S2 op/wire contract expected values (independent literals; mirrors test_common_abi.py).
+_P8S2CM_OP_TYPE_CANONICAL = (('NOP', 0), ('GEMM', 1), ('CONV2D', 2), ('DEPTHWISE_CONV2D', 3), ('CONV_TRANSPOSE2D', 4), ('BATCHED_MATMUL', 5), ('QUANTIZE_INPUT', 16), ('DEQUANTIZE_OUTPUT', 17), ('MAXPOOL2D', 18), ('AVGPOOL2D', 19), ('GLOBAL_AVGPOOL2D', 20), ('FLATTEN_RESHAPE', 21), ('ELEMWISE_ADD', 22), ('ARGMAX', 23), ('SOFTMAX_FP32', 24), ('ELEMWISE_MUL', 25), ('LUT_ACT', 26), ('CONCAT', 27), ('SLICE', 28), ('RESIZE_NEAREST', 29), ('PAD', 30), ('TRANSPOSE_2D', 31), ('LAYERNORM', 32), ('RMSNORM', 33), ('GATHER', 34), ('GLOBAL_MAXPOOL2D', 35), ('RESIZE_BILINEAR', 36), ('DEPTH_TO_SPACE', 37), ('GROUPNORM', 38), ('REDUCE_OP', 39), ('WHERE_SELECT', 40), ('PRELU', 41))
+_P8S2CM_OP_TYPE_ALIASES = {'SOFTMAX': 'SOFTMAX_FP32'}
+_P8S2CM_OP_TYPE_MEMBERS = (('NOP', 0), ('GEMM', 1), ('CONV2D', 2), ('DEPTHWISE_CONV2D', 3), ('CONV_TRANSPOSE2D', 4), ('BATCHED_MATMUL', 5), ('QUANTIZE_INPUT', 16), ('DEQUANTIZE_OUTPUT', 17), ('MAXPOOL2D', 18), ('AVGPOOL2D', 19), ('GLOBAL_AVGPOOL2D', 20), ('FLATTEN_RESHAPE', 21), ('ELEMWISE_ADD', 22), ('ARGMAX', 23), ('SOFTMAX_FP32', 24), ('SOFTMAX', 24), ('ELEMWISE_MUL', 25), ('LUT_ACT', 26), ('CONCAT', 27), ('SLICE', 28), ('RESIZE_NEAREST', 29), ('PAD', 30), ('TRANSPOSE_2D', 31), ('LAYERNORM', 32), ('RMSNORM', 33), ('GATHER', 34), ('GLOBAL_MAXPOOL2D', 35), ('RESIZE_BILINEAR', 36), ('DEPTH_TO_SPACE', 37), ('GROUPNORM', 38), ('REDUCE_OP', 39), ('WHERE_SELECT', 40), ('PRELU', 41))
+_P8S2CM_ACT_TYPES = {'NONE': 0, 'RELU': 1, 'RELU6': 2, 'CLAMP': 3}
+_P8S2CM_LAYER_FLAGS = {'NONE': 0, 'HW_ACCELERATED': 1, 'PER_CHANNEL_REQ': 2, 'IM2COL_NEEDED': 4, 'IN_PLACE_ALIAS': 8, 'FUSED_LUT': 16, 'STRIDED_IN': 32, 'STRIDED_OUT': 64, 'BROADCAST_IN2': 128, 'ASYM_WEIGHT_ZP': 256, 'GROUP_QUANT': 512, 'TRANSPOSE_B': 1024, 'SPATIAL_IM2COL': 2048, 'PAD64_IN': 4096, 'PAD64_OUT': 8192, 'TILE_BLOCKED_IN': 16384, 'TILE_BLOCKED_OUT': 32768}
+_P8S2CM_SUBFLAGS = {'IN2_UINT8': 1, 'STRIDED_IN2': 2, 'PRE_LUT_UINT8': 4, 'POOL_EXCLUDE_PAD': 8, 'AXIS_H': 16, 'AXIS_W': 32, 'FLAT_STREAM': 64, 'DECONV_INTERLEAVE': 128}
+_P8S2CM_SPATIAL_AUX = {'GLOBAL_POOL': 1, 'EXCLUDE_PAD': 2, 'POOL_BYPASS': 4, 'CACHE_RESET': 8}
+_P8S2CM_LAYER_SPACE = {'IN_ONCHIP': 8192, 'IN2_ONCHIP': 16384, 'OUT_ONCHIP': 32768}
+_P8S2CM_TRANSPOSE_SUBOP = {'MAT2D': 0, 'SWAP_MID': 1}
+_P8S2CM_REDUCE_MODES = {'MEAN': 0, 'MAX': 1, 'MIN': 2, 'SUM': 3}
+_P8S2CM_RESIZE_COORDS = {'HALF_PIXEL': 0, 'ALIGN_CORNERS': 2, 'ASYMMETRIC': 4}
+_P8S2CM_PAD_MODES = {'CONSTANT': 0, 'EDGE': 1, 'REFLECT': 2}
+_P8S2CM_D2S_FLAGS = {'CRD': 1, 'S2D': 2}
+_P8S2CM_GATHER_R0 = {'WEIGHT_TABLE': 1, 'CONST_INDICES': 2}
+_P8S2CM_IO_DIR = {'INPUT': 0, 'OUTPUT': 1, 'STATE_INOUT': 2}
+_P8S2CM_IO_LAYOUT = {'RAW': 0, 'NCHW': 1, 'NCL': 2, 'NHWC': 3, 'LOGICAL': 4}
+_P8S2CM_IO_PREPACK = {'NONE': 0, 'CH_PAD_NHWC': 1}
+_P8S2CM_WIRE_SCALARS = {'LP_CONSTANTS_MAGIC': 844120908, 'LP_CONSTANTS_VERSION': 2, 'LP_CONSTANTS_HEADER_BYTES': 64, 'LP_CONSTANTS_ALIGNMENT': 64, 'LP_OP_RECORD_MAGIC': 827346764, 'LP_OP_RECORD_VERSION': 1, 'LP_OP_RECORD_BYTES': 128, 'LP_OP_RECORD_USED_BYTES': 84, 'LP_OP_RECORD_TAIL_BYTES': 44, 'LP_OP_RECORD_SLOT_NONE': 65535, 'LP_OP_RECORD_SLOT_MAX': 6, 'LP_V6_IO_RECORD_BYTES': 64, 'LP_V6_IO_RECORD_NAME_BYTES': 24, 'LP_GEMM_PARAMS_VERSION': 1, 'LP_GEMM_PARAMS_BYTES': 128, 'LP_GEMM_PARAMS_FLAG_PER_CHANNEL': 1, 'LP_GEMM_PARAMS_FLAG_CANONICAL_ROW_MAJOR': 2, 'LP_GEMM_PARAMS_FLAG_ASYM_WEIGHT_ZP': 4, 'LP_GEMM_PARAMS_FLAG_TAIL_FROZEN': 8, 'LP_GEMM_PARAMS_FLAG_ALL_MASK': 15, 'LP_EPILOGUE_RECORD_BYTES': 12, 'LP_PAYLOAD_OP_KIND_GEMM': 1, 'LP_PAYLOAD_FLAG_PER_CHANNEL': 1, 'LP_PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS': 2, 'LP_PAYLOAD_ACT_TYPE_SHIFT': 8, 'LP_PAYLOAD_ACT_TYPE_MASK': 255, 'LP_PAYLOAD_FLAG_ALL_MASK': 65283}
+_P8S2CM_WIRE_FORMATS = {'LP_CONSTANTS_HEADER_FMT': '<16I', 'LP_OP_RECORD_FMT': '<IHBBBBHHH6H4H6H6I2h2b6B44x', 'LP_V6_IO_RECORD_FMT': '<BBBBIIIfIIII24sBBBB', 'LP_GEMM_PARAMS_FMT': '<IIIIIIIIIIIHHHHHHBBBBBBBBiiiiIIIIIIIIIIII', 'LP_EPILOGUE_RECORD_FMT': '<iiBbBB'}
+_P8S2CM_CONSTANTS_HEADER_FIELDS = ('magic', 'version', 'record_count', 'weights_offset', 'weights_size', 'epilogue_offset', 'epilogue_size', 'params_offset', 'params_size', 'aux_offset', 'aux_size', 'op_records_offset', 'op_records_size', 'io_records_offset', 'io_records_size', 'total_size')
+_P8S2CM_CONSTANTS_HEADER_OFFSETS = {'magic': 0, 'version': 4, 'record_count': 8, 'weights_offset': 12, 'weights_size': 16, 'epilogue_offset': 20, 'epilogue_size': 24, 'params_offset': 28, 'params_size': 32, 'aux_offset': 36, 'aux_size': 40, 'op_records_offset': 44, 'op_records_size': 48, 'io_records_offset': 52, 'io_records_size': 56, 'total_size': 60}
+_P8S2CM_OP_RECORD_FIELDS = ('magic', 'version', 'op_type', 'act_type', 'in_dtype', 'w_dtype', 'out_dtype', 'layer_flags', 'reserved_u16', 'in_h', 'in_w', 'in_c', 'out_h', 'out_w', 'out_c', 'm_padded', 'n_padded', 'k_padded', 'kernel_packed', 'input_slot', 'input2_slot', 'output_slot', 'weight_slot', 'epilogue_slot', 'reserved_slot', 'in_arena_off', 'in2_arena_off', 'out_arena_off', 'weight_pkg_off', 'epilogue_pkg_off', 'pads_packed', 'clamp_min', 'clamp_max', 'in_zp', 'out_zp', 'param0', 'param1', 'param2', 'param3', 'param4', 'param5')
+_P8S2CM_OP_RECORD_OFFSETS = {'magic': 0, 'version': 4, 'op_type': 6, 'act_type': 7, 'in_dtype': 8, 'w_dtype': 9, 'out_dtype': 10, 'layer_flags': 12, 'reserved_u16': 14, 'in_h': 16, 'in_w': 18, 'in_c': 20, 'out_h': 22, 'out_w': 24, 'out_c': 26, 'm_padded': 28, 'n_padded': 30, 'k_padded': 32, 'kernel_packed': 34, 'input_slot': 36, 'input2_slot': 38, 'output_slot': 40, 'weight_slot': 42, 'epilogue_slot': 44, 'reserved_slot': 46, 'in_arena_off': 48, 'in2_arena_off': 52, 'out_arena_off': 56, 'weight_pkg_off': 60, 'epilogue_pkg_off': 64, 'pads_packed': 68, 'clamp_min': 72, 'clamp_max': 74, 'in_zp': 76, 'out_zp': 77, 'param0': 78, 'param1': 79, 'param2': 80, 'param3': 81, 'param4': 82, 'param5': 83}
+_P8S2CM_V6_IO_RECORD_FIELDS = ('direction', 'dtype', 'zp', 'ndim', 'arena_offset', 'byte_size', 'row_stride_bytes', 'scale', 'shape0', 'shape1', 'shape2', 'shape3', 'name', 'layout', 'prepack_kind', 'prepack_pad_value', 'prepack_flags')
+_P8S2CM_V6_IO_RECORD_OFFSETS = {'direction': 0, 'dtype': 1, 'zp': 2, 'ndim': 3, 'arena_offset': 4, 'byte_size': 8, 'row_stride_bytes': 12, 'scale': 16, 'shape0': 20, 'shape1': 24, 'shape2': 28, 'shape3': 32, 'name': 36, 'layout': 60, 'prepack_kind': 61, 'prepack_pad_value': 62, 'prepack_flags': 63}
+_P8S2CM_GEMM_PARAMS_FIELDS = ('version', 'm', 'n', 'k', 'm_padded', 'n_padded', 'k_padded', 'm_tiles', 'n_tiles', 'k_tiles', 'tile_count', 'tile_m', 'tile_n', 'tile_k', 'simd_k', 'flags', 'reserved_u16', 'in_dtype', 'w_dtype', 'out_dtype', 'act_type', 'reserved_u8_0', 'reserved_u8_1', 'reserved_u8_2', 'reserved_u8_3', 'in_zp', 'out_zp', 'clamp_min', 'clamp_max', 'weight_offset', 'weight_bytes', 'weight_row_stride_bytes', 'epilogue_offset', 'epilogue_count', 'epilogue_record_bytes', 'weight_scale_ref', 'weight_scale_count', 'weight_zp_ref', 'weight_zp_count', 'in_scale_ref', 'out_scale_ref')
+_P8S2CM_GEMM_PARAMS_OFFSETS = {'version': 0, 'm': 4, 'n': 8, 'k': 12, 'm_padded': 16, 'n_padded': 20, 'k_padded': 24, 'm_tiles': 28, 'n_tiles': 32, 'k_tiles': 36, 'tile_count': 40, 'tile_m': 44, 'tile_n': 46, 'tile_k': 48, 'simd_k': 50, 'flags': 52, 'reserved_u16': 54, 'in_dtype': 56, 'w_dtype': 57, 'out_dtype': 58, 'act_type': 59, 'reserved_u8_0': 60, 'reserved_u8_1': 61, 'reserved_u8_2': 62, 'reserved_u8_3': 63, 'in_zp': 64, 'out_zp': 68, 'clamp_min': 72, 'clamp_max': 76, 'weight_offset': 80, 'weight_bytes': 84, 'weight_row_stride_bytes': 88, 'epilogue_offset': 92, 'epilogue_count': 96, 'epilogue_record_bytes': 100, 'weight_scale_ref': 104, 'weight_scale_count': 108, 'weight_zp_ref': 112, 'weight_zp_count': 116, 'in_scale_ref': 120, 'out_scale_ref': 124}
+_P8S2CM_EPILOGUE_FIELDS = ('effective_bias', 'mult', 'rshift', 'w_zp', 'flags', 'reserved')
+_P8S2CM_EPILOGUE_OFFSETS = {'effective_bias': 0, 'mult': 4, 'rshift': 8, 'w_zp': 9, 'flags': 10, 'reserved': 11}
 
 
 class TestCapabilityMatrix(unittest.TestCase):
@@ -1400,6 +1433,11 @@ class TestCapabilityMatrix(unittest.TestCase):
 
         # Committed generated artifacts match deterministic renderer output and check CLI.
         rendered = gen_contracts.render_contracts(spec)
+        self.assertEqual(
+            set(rendered.keys()),
+            {p.as_posix() for p in gen_contracts.GENERATED_RELS},
+        )
+        self.assertEqual(len(rendered), 9)
         for rel, expected_text in rendered.items():
             self.assertEqual(
                 (_REPO_ROOT / rel).read_text(encoding="utf-8"), expected_text,
@@ -1547,7 +1585,8 @@ class TestCapabilityMatrix(unittest.TestCase):
         out = base / "out"
         (root / "spec").mkdir(parents=True, exist_ok=True)
         out.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(self.spec_path, root / "spec" / "capability_geometry.json")
+        for name in ("capability_geometry.json", "plan_contract.json", "ops.json"):
+            shutil.copyfile(_REPO_ROOT / "spec" / name, root / "spec" / name)
         rel_root = _rel_to_repo(root)
         rel_out = _rel_to_repo(out)
         write = subprocess.run(
@@ -1559,11 +1598,8 @@ class TestCapabilityMatrix(unittest.TestCase):
             capture_output=True, text=True, timeout=30, check=False,
         )
         self.assertEqual(write.returncode, 0, write.stderr)
-        gen_rels = [
-            "compiler/_contract_gen.py",
-            "driver/include/internal/litenpu_capability_gen.h",
-            "driver/kernel/include/uapi/litenpu_contract_gen.h",
-        ]
+        gen_rels = sorted(p.as_posix() for p in gen_contracts.GENERATED_RELS)
+        self.assertEqual(len(gen_rels), 9)
         for rel in gen_rels:
             with self.subTest(tamper=rel):
                 generated = out / rel
@@ -1603,6 +1639,92 @@ class TestCapabilityMatrix(unittest.TestCase):
         for bad in bad_specs:
             with self.assertRaises(ValueError):
                 gen_contracts.validate_spec(bad)
+
+    def test_06b_p8s6_ops_spec_fallback_missing_and_tamper(self) -> None:
+        base = get_build_dir(
+            "refactor", "swstack2", "P8", "S6", "partB", "test_capability_matrix", "ops_spec"
+        )
+        shutil.rmtree(base, ignore_errors=True)
+        # Legacy fixture root (only capability_geometry.json) falls back to repo plan/ops specs.
+        legacy_root = base / "legacy_root"
+        legacy_out = base / "legacy_out"
+        (legacy_root / "spec").mkdir(parents=True, exist_ok=True)
+        legacy_out.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            _REPO_ROOT / "spec" / "capability_geometry.json",
+            legacy_root / "spec" / "capability_geometry.json",
+        )
+        rel_legacy_root = _rel_to_repo(legacy_root)
+        rel_legacy_out = _rel_to_repo(legacy_out)
+        write = subprocess.run(
+            [
+                sys.executable, "tools/gen_contracts.py", "--write",
+                "--root", rel_legacy_root, "--output-dir", rel_legacy_out,
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(write.returncode, 0, write.stderr)
+        for rel in sorted(p.as_posix() for p in gen_contracts.GENERATED_RELS):
+            self.assertTrue((legacy_out / rel).is_file(), rel)
+        check = subprocess.run(
+            [
+                sys.executable, "tools/gen_contracts.py", "--check",
+                "--root", rel_legacy_root, "--output-dir", rel_legacy_out,
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn("Contract check OK", check.stdout)
+
+        # Explicit --ops-spec paths never fall back; a missing file is a hard error.
+        missing_path = base / "missing_ops.json"
+        missing = subprocess.run(
+            [
+                sys.executable, "tools/gen_contracts.py", "--check",
+                "--ops-spec", _rel_to_repo(missing_path),
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertIn("Contract check error", missing.stderr)
+
+        # Tampering fixture spec/ops.json makes --check fail even with matching outputs.
+        fresh_root = base / "fresh_root"
+        fresh_out = base / "fresh_out"
+        (fresh_root / "spec").mkdir(parents=True, exist_ok=True)
+        fresh_out.mkdir(parents=True, exist_ok=True)
+        for name in ("capability_geometry.json", "plan_contract.json", "ops.json"):
+            shutil.copyfile(_REPO_ROOT / "spec" / name, fresh_root / "spec" / name)
+        rel_fresh_root = _rel_to_repo(fresh_root)
+        rel_fresh_out = _rel_to_repo(fresh_out)
+        write_fresh = subprocess.run(
+            [
+                sys.executable, "tools/gen_contracts.py", "--write",
+                "--root", rel_fresh_root, "--output-dir", rel_fresh_out,
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(write_fresh.returncode, 0, write_fresh.stderr)
+        ops_path = fresh_root / "spec" / "ops.json"
+        original_ops_text = ops_path.read_text(encoding="utf-8")
+        ops_spec = json.loads(original_ops_text)
+        ops_spec["ops"][0]["note"] = str(ops_spec["ops"][0]["note"]) + " (tampered)"
+        ops_path.write_text(json.dumps(ops_spec, indent=2) + "\n", encoding="utf-8")
+        tampered = subprocess.run(
+            [
+                sys.executable, "tools/gen_contracts.py", "--check",
+                "--root", rel_fresh_root, "--output-dir", rel_fresh_out,
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertNotEqual(tampered.returncode, 0)
+        self.assertIn("STALE", tampered.stderr)
+        ops_path.write_text(original_ops_text, encoding="utf-8")
 
     # 6. Compiler architecture boundaries ----------------------------------------------------------
 
@@ -2117,6 +2239,465 @@ class TestCapabilityMatrix(unittest.TestCase):
                 (_REPO_ROOT / rel).read_text(encoding="utf-8"), expected_text,
                 f"generated artifact {rel} out of date",
             )
+
+
+    # P8.S2 generated op/wire contract interface tests -------------------------------------------------
+
+    @staticmethod
+    def _parse_plan_contract_defines(header_text: str) -> dict[str, str]:
+        raw: dict[str, str] = {}
+        for line in header_text.splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("#define LP_"):
+                continue
+            parts = stripped.split(None, 2)
+            if len(parts) != 3:
+                continue
+            _kw, name, value = parts
+            if name not in raw:
+                raw[name] = value.strip()
+        return raw
+
+    @staticmethod
+    def _resolve_plan_contract_define(name: str, raw: dict[str, str], seen=None) -> int:
+        if seen is None:
+            seen = set()
+        if name in seen:
+            raise AssertionError(f"cyclic macro alias {name}")
+        seen.add(name)
+        value = raw[name]
+        shift_match = re.fullmatch(r"\(\s*(0x[0-9A-Fa-f]+|[0-9]+)[uU]?\s*<<\s*([0-9]+)\s*\)", value)
+        if shift_match is not None:
+            return int(shift_match.group(1), 0) << int(shift_match.group(2))
+        for suffix in ("ULL", "ull", "UL", "ul", "U", "u", "L", "l"):
+            if value.endswith(suffix):
+                value = value[: -len(suffix)]
+                break
+        try:
+            return int(value, 0)
+        except ValueError:
+            if value in raw:
+                return TestCapabilityMatrix._resolve_plan_contract_define(value, raw, seen)
+            raise AssertionError(f"cannot resolve macro {name} -> {raw[name]!r}")
+
+    def test_11_p8s2_plan_contract_generated_interface_and_consumer_parity(self) -> None:
+        from litenpu.compiler import _plan_contract_gen as plan_gen
+        from litenpu.compiler import plan_payload as pp
+
+        plan_spec = json.loads((_REPO_ROOT / "spec" / "plan_contract.json").read_text(encoding="utf-8"))
+        enums = plan_spec["enums"]
+        self.assertEqual(list(enums["op_type"].items()), list(_P8S2CM_OP_TYPE_CANONICAL))
+        self.assertEqual(len(enums["op_type"]), 32)
+        self.assertEqual(plan_spec["enum_aliases"], {"op_type": dict(_P8S2CM_OP_TYPE_ALIASES)})
+        self.assertEqual(enums["act_type"], _P8S2CM_ACT_TYPES)
+        self.assertEqual(enums["layer_flags"], _P8S2CM_LAYER_FLAGS)
+        self.assertEqual(enums["subflags"], _P8S2CM_SUBFLAGS)
+        self.assertEqual(enums["spatial_aux"], _P8S2CM_SPATIAL_AUX)
+        self.assertEqual(enums["norm_aux"], {"CAUSAL_ROW_INC": 1})
+        self.assertEqual(enums["layer_space"], _P8S2CM_LAYER_SPACE)
+        self.assertEqual(enums["transpose_subop"], _P8S2CM_TRANSPOSE_SUBOP)
+        self.assertEqual(enums["reduce_mode"], _P8S2CM_REDUCE_MODES)
+        self.assertEqual(enums["resize_mode"], {"BILINEAR": 1})
+        self.assertEqual(enums["resize_coord"], _P8S2CM_RESIZE_COORDS)
+        self.assertEqual(enums["pad_mode"], _P8S2CM_PAD_MODES)
+        self.assertEqual(enums["d2s_flag"], _P8S2CM_D2S_FLAGS)
+        self.assertEqual(enums["r0"], {"PAD64_IN2": 1})
+        self.assertEqual(enums["softmax_r0"], {"CAUSAL_MASK": 1})
+        self.assertEqual(enums["gather_r0"], _P8S2CM_GATHER_R0)
+        self.assertEqual(enums["io_dir"], _P8S2CM_IO_DIR)
+        self.assertEqual(enums["io_layout"], _P8S2CM_IO_LAYOUT)
+        self.assertEqual(enums["io_prepack"], _P8S2CM_IO_PREPACK)
+
+        wire = plan_spec["wire"]
+        self.assertEqual(
+            set(wire),
+            {"constants_header", "op_record", "v6_io_record", "gemm_params",
+             "epilogue_record", "compute_payload"},
+        )
+        ch = wire["constants_header"]
+        self.assertEqual((ch["magic"], ch["version"], ch["bytes"], ch["alignment"], ch["format"]),
+                         (844120908, 2, 64, 64, "<16I"))
+        self.assertEqual(tuple(ch["regions"]),
+                         ("weights", "epilogue", "params", "aux", "op_records", "io_records"))
+        self.assertEqual(tuple(f["name"] for f in ch["fields"]), _P8S2CM_CONSTANTS_HEADER_FIELDS)
+        self.assertEqual({f["name"]: f["offset"] for f in ch["fields"]},
+                         _P8S2CM_CONSTANTS_HEADER_OFFSETS)
+        self.assertTrue(all(f["size"] == 4 for f in ch["fields"]))
+
+        op = wire["op_record"]
+        self.assertEqual(
+            (op["magic"], op["version"], op["bytes"], op["used_bytes"], op["tail_bytes"],
+             op["slot_none"], op["slot_max"], op["format"]),
+            (827346764, 1, 128, 84, 44, 65535, 6, "<IHBBBBHHH6H4H6H6I2h2b6B44x"),
+        )
+        self.assertEqual(tuple(f["name"] for f in op["fields"]), _P8S2CM_OP_RECORD_FIELDS)
+        self.assertEqual({f["name"]: f["offset"] for f in op["fields"]},
+                         _P8S2CM_OP_RECORD_OFFSETS)
+        io = wire["v6_io_record"]
+        self.assertEqual((io["bytes"], io["name_bytes"], io["format"]),
+                         (64, 24, "<BBBBIIIfIIII24sBBBB"))
+        self.assertEqual(tuple(f["name"] for f in io["fields"]), _P8S2CM_V6_IO_RECORD_FIELDS)
+        self.assertEqual({f["name"]: f["offset"] for f in io["fields"]},
+                         _P8S2CM_V6_IO_RECORD_OFFSETS)
+        gp = wire["gemm_params"]
+        self.assertEqual((gp["version"], gp["bytes"], gp["format"]),
+                         (1, 128, "<IIIIIIIIIIIHHHHHHBBBBBBBBiiiiIIIIIIIIIIII"))
+        self.assertEqual(gp["flags"], {
+            "PER_CHANNEL": 1, "CANONICAL_ROW_MAJOR": 2,
+            "ASYM_WEIGHT_ZP": 4, "TAIL_FROZEN": 8,
+        })
+        self.assertEqual(gp["flag_all_mask"], 15)
+        self.assertEqual(tuple(f["name"] for f in gp["fields"]), _P8S2CM_GEMM_PARAMS_FIELDS)
+        self.assertEqual({f["name"]: f["offset"] for f in gp["fields"]},
+                         _P8S2CM_GEMM_PARAMS_OFFSETS)
+        ep = wire["epilogue_record"]
+        self.assertEqual((ep["bytes"], ep["format"]), (12, "<iiBbBB"))
+        self.assertEqual(tuple(f["name"] for f in ep["fields"]), _P8S2CM_EPILOGUE_FIELDS)
+        self.assertEqual({f["name"]: f["offset"] for f in ep["fields"]},
+                         _P8S2CM_EPILOGUE_OFFSETS)
+        cp = wire["compute_payload"]
+        self.assertEqual(
+            (cp["op_kind_gemm"], cp["flags"], cp["act_type_shift"], cp["act_type_mask"],
+             cp["flag_all_mask"]),
+            (1, {"PER_CHANNEL": 1, "CANONICAL_ROW_MAJOR_WEIGHTS": 2}, 8, 255, 65283),
+        )
+
+        # Generated Python exports (constants + metadata containers).
+        self.assertEqual(list(plan_gen.LP_OP_TYPE_CODES.items()), list(_P8S2CM_OP_TYPE_CANONICAL))
+        self.assertEqual(plan_gen.LP_OP_TYPE_ALIASES, _P8S2CM_OP_TYPE_ALIASES)
+        self.assertEqual(list(plan_gen.LP_OP_TYPE_MEMBERS.items()), list(_P8S2CM_OP_TYPE_MEMBERS))
+        group_specs = (
+            ("LP_ACT_TYPE_", _P8S2CM_ACT_TYPES, False),
+            ("LP_LAYER_FLAG_", _P8S2CM_LAYER_FLAGS, False),
+            ("LP_SUBFLAG_", _P8S2CM_SUBFLAGS, False),
+            ("LP_SPATIAL_AUX_", _P8S2CM_SPATIAL_AUX, False),
+            ("LP_LAYER_SPACE_", _P8S2CM_LAYER_SPACE, False),
+            ("LP_TRANSPOSE_SUBOP_", _P8S2CM_TRANSPOSE_SUBOP, False),
+            ("LP_REDUCE_MODE_", _P8S2CM_REDUCE_MODES, False),
+            ("LP_RESIZE_COORD_", _P8S2CM_RESIZE_COORDS, False),
+            ("LP_PAD_MODE_", _P8S2CM_PAD_MODES, False),
+            ("LP_D2S_FLAG_", _P8S2CM_D2S_FLAGS, False),
+            ("LP_GATHER_R0_", _P8S2CM_GATHER_R0, False),
+            ("LP_IO_DIR_", _P8S2CM_IO_DIR, False),
+            ("LP_IO_LAYOUT_", _P8S2CM_IO_LAYOUT, False),
+            ("LP_IO_PREPACK_", _P8S2CM_IO_PREPACK, False),
+        )
+        for prefix, mapping, _unused in group_specs:
+            for name, val in mapping.items():
+                self.assertEqual(getattr(plan_gen, f"{prefix}{name}"), val, f"{prefix}{name}")
+        self.assertEqual(plan_gen.LP_NORM_AUX_CAUSAL_ROW_INC, 1)
+        self.assertEqual(plan_gen.LP_RESIZE_MODE_BILINEAR, 1)
+        self.assertEqual(plan_gen.LP_R0_PAD64_IN2, 1)
+        self.assertEqual(plan_gen.LP_SOFTMAX_R0_CAUSAL_MASK, 1)
+        for name, val in _P8S2CM_WIRE_SCALARS.items():
+            self.assertEqual(getattr(plan_gen, name), val, name)
+        for name, fmt in _P8S2CM_WIRE_FORMATS.items():
+            self.assertEqual(getattr(plan_gen, name), fmt, name)
+        self.assertEqual(plan_gen.LP_CONSTANTS_REGION_NAMES,
+                         ("weights", "epilogue", "params", "aux", "op_records", "io_records"))
+        self.assertEqual(plan_gen.LP_CONSTANTS_HEADER_FIELDS, _P8S2CM_CONSTANTS_HEADER_FIELDS)
+        self.assertEqual(plan_gen.LP_CONSTANTS_HEADER_OFFSETS, _P8S2CM_CONSTANTS_HEADER_OFFSETS)
+        self.assertEqual(plan_gen.LP_OP_RECORD_FIELDS, _P8S2CM_OP_RECORD_FIELDS)
+        self.assertEqual(plan_gen.LP_OP_RECORD_OFFSETS, _P8S2CM_OP_RECORD_OFFSETS)
+        self.assertEqual(plan_gen.LP_V6_IO_RECORD_FIELDS, _P8S2CM_V6_IO_RECORD_FIELDS)
+        self.assertEqual(plan_gen.LP_V6_IO_RECORD_OFFSETS, _P8S2CM_V6_IO_RECORD_OFFSETS)
+        self.assertEqual(plan_gen.LP_GEMM_PARAMS_FIELDS, _P8S2CM_GEMM_PARAMS_FIELDS)
+        self.assertEqual(plan_gen.LP_GEMM_PARAMS_OFFSETS, _P8S2CM_GEMM_PARAMS_OFFSETS)
+        self.assertEqual(plan_gen.LP_EPILOGUE_RECORD_FIELDS, _P8S2CM_EPILOGUE_FIELDS)
+        self.assertEqual(plan_gen.LP_EPILOGUE_RECORD_OFFSETS, _P8S2CM_EPILOGUE_OFFSETS)
+        for prefix, mapping in (
+            ("LP_CONSTANTS_HEADER_OFFSET_", _P8S2CM_CONSTANTS_HEADER_OFFSETS),
+            ("LP_OP_RECORD_OFFSET_", _P8S2CM_OP_RECORD_OFFSETS),
+            ("LP_V6_IO_RECORD_OFFSET_", _P8S2CM_V6_IO_RECORD_OFFSETS),
+            ("LP_GEMM_PARAMS_OFFSET_", _P8S2CM_GEMM_PARAMS_OFFSETS),
+            ("LP_EPILOGUE_RECORD_OFFSET_", _P8S2CM_EPILOGUE_OFFSETS),
+        ):
+            for field, val in mapping.items():
+                self.assertEqual(getattr(plan_gen, f"{prefix}{field.upper()}"), val)
+
+        # Full generated C header parity: every LP_* integer macro equals the generated Python value;
+        # the only extra C macros are the intentional alias macros (no numeric literal mirror).
+        gen_header = (
+            _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_plan_contract_gen.h"
+        ).read_text(encoding="utf-8")
+        raw_defs = self._parse_plan_contract_defines(gen_header)
+        c_values = {
+            name: self._resolve_plan_contract_define(name, raw_defs)
+            for name in raw_defs
+        }
+        py_values = {
+            name: int(val)
+            for name, val in vars(plan_gen).items()
+            if name.startswith("LP_") and isinstance(val, int) and not isinstance(val, bool)
+        }
+        c_aliases = {
+            "LP_OP_TYPE_SOFTMAX",
+            "LP_SECTION_EXEC_PLAN", "LP_SECTION_TENSORS", "LP_SECTION_STEPS",
+            "LP_SECTION_BUFFERS", "LP_SECTION_TEMPLATES", "LP_SECTION_RELOCS",
+            "LP_SECTION_NAMES", "LP_SECTION_CONSTANTS",
+        }
+        self.assertEqual(set(c_values), set(py_values) | c_aliases)
+        for name, val in py_values.items():
+            self.assertEqual(c_values[name], val, name)
+        self.assertEqual(raw_defs["LP_OP_TYPE_SOFTMAX"], "LP_OP_TYPE_SOFTMAX_FP32")
+
+        # Python consumer parity: common.py enums/constants.
+        self.assertEqual(
+            list(common.OpType.__members__.items()),
+            list(_P8S2CM_OP_TYPE_MEMBERS),
+        )
+        self.assertIs(common.OpType.SOFTMAX, common.OpType.SOFTMAX_FP32)
+        self.assertEqual(list(common.ActType.__members__.items()),
+                         list(_P8S2CM_ACT_TYPES.items()))
+        self.assertEqual(
+            {name: int(member) for name, member in common.LayerFlags.__members__.items()},
+            _P8S2CM_LAYER_FLAGS,
+        )
+        for prefix, mapping in (
+            ("SUBFLAG_", _P8S2CM_SUBFLAGS),
+            ("SPATIAL_AUX_", _P8S2CM_SPATIAL_AUX),
+            ("LAYER_SPACE_", _P8S2CM_LAYER_SPACE),
+            ("TRANSPOSE_SUBOP_", _P8S2CM_TRANSPOSE_SUBOP),
+            ("REDUCE_MODE_", _P8S2CM_REDUCE_MODES),
+            ("RESIZE_COORD_", _P8S2CM_RESIZE_COORDS),
+            ("PAD_MODE_", _P8S2CM_PAD_MODES),
+            ("D2S_FLAG_", _P8S2CM_D2S_FLAGS),
+            ("GATHER_R0_", _P8S2CM_GATHER_R0),
+            ("IO_DIR_", _P8S2CM_IO_DIR),
+        ):
+            for name, val in mapping.items():
+                self.assertEqual(getattr(common, f"{prefix}{name}"), val,
+                                 f"common.{prefix}{name}")
+        for name, val in (
+            ("NORM_AUX_CAUSAL_ROW_INC", 1),
+            ("RESIZE_MODE_BILINEAR", 1),
+            ("R0_PAD64_IN2", 1),
+            ("SOFTMAX_R0_CAUSAL_MASK", 1),
+            ("IO_PREPACK_NONE", 0),
+            ("IO_PREPACK_CH_PAD_NHWC", 1),
+        ):
+            self.assertEqual(getattr(common, name), val, f"common.{name}")
+        for name in ("RAW", "NCHW", "NCL"):
+            self.assertEqual(getattr(common, f"IO_LAYOUT_{name}"),
+                             _P8S2CM_IO_LAYOUT[name])
+        for name in ("NHWC", "LOGICAL"):
+            if hasattr(common, f"IO_LAYOUT_{name}"):
+                self.assertEqual(getattr(common, f"IO_LAYOUT_{name}"),
+                                 _P8S2CM_IO_LAYOUT[name])
+
+        # Python consumer parity: plan_payload public wire constants/metadata.
+        self.assertEqual(pp.CONSTANTS_MAGIC, 844120908)
+        self.assertEqual(pp.CONSTANTS_VERSION, 2)
+        self.assertEqual(pp.CONSTANTS_HEADER_BYTES, 64)
+        self.assertEqual(pp.CONSTANTS_HEADER_FMT, "<16I")
+        self.assertEqual(pp.CONSTANTS_HEADER_FIELDS, _P8S2CM_CONSTANTS_HEADER_FIELDS)
+        self.assertEqual(dict(pp.CONSTANTS_HEADER_OFFSETS), _P8S2CM_CONSTANTS_HEADER_OFFSETS)
+        self.assertEqual(tuple(pp.CONSTANTS_REGION_NAMES),
+                         ("weights", "epilogue", "params", "aux", "op_records", "io_records"))
+        self.assertEqual(pp.CONSTANTS_ALIGNMENT_BYTES, 64)
+        self.assertEqual(pp.OP_RECORD_MAGIC, 827346764)
+        self.assertEqual(pp.OP_RECORD_VERSION, 1)
+        self.assertEqual(pp.OP_RECORD_BYTES, 128)
+        self.assertEqual(pp.OP_RECORD_USED_BYTES, 84)
+        self.assertEqual(pp.OP_RECORD_TAIL_BYTES, 44)
+        self.assertEqual(pp.OP_RECORD_SLOT_NONE, 65535)
+        self.assertEqual(pp.OP_RECORD_FIELDS, _P8S2CM_OP_RECORD_FIELDS)
+        self.assertEqual(dict(pp.OP_RECORD_OFFSETS), _P8S2CM_OP_RECORD_OFFSETS)
+        self.assertEqual(pp.OP_RECORD_FMT, "<IHBBBBHHH6H4H6H6I2h2b6B44x")
+        self.assertEqual(pp.V6_IO_RECORD_BYTES, 64)
+        self.assertEqual(pp.V6_IO_RECORD_NAME_BYTES, 24)
+        self.assertEqual(pp.V6_IO_RECORD_FMT, "<BBBBIIIfIIII24sBBBB")
+        self.assertEqual(pp.V6_IO_RECORD_FIELDS, _P8S2CM_V6_IO_RECORD_FIELDS)
+        self.assertEqual(pp.PAYLOAD_OP_KIND_GEMM, 1)
+        self.assertEqual(pp.PAYLOAD_FLAG_PER_CHANNEL, 1)
+        self.assertEqual(pp.PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS, 2)
+        self.assertEqual(pp.PAYLOAD_ACT_TYPE_SHIFT, 8)
+        self.assertEqual(pp.PAYLOAD_ACT_TYPE_MASK, 255)
+        self.assertEqual(pp.GEMM_PARAMS_VERSION, 1)
+        self.assertEqual(pp.GEMM_PARAMS_BYTES, 128)
+        self.assertEqual(pp.GEMM_PARAMS_FMT, "<IIIIIIIIIIIHHHHHHBBBBBBBBiiiiIIIIIIIIIIII")
+        self.assertEqual(pp.GEMM_PARAMS_FLAG_PER_CHANNEL, 1)
+        self.assertEqual(pp.GEMM_PARAMS_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS, 2)
+        self.assertEqual(pp.GEMM_PARAMS_FLAG_ASYM_WEIGHT_ZP, 4)
+        self.assertEqual(pp.GEMM_PARAMS_FLAG_TAIL_FROZEN, 8)
+        self.assertEqual(dict(pp.GEMM_PARAMS_OFFSETS), _P8S2CM_GEMM_PARAMS_OFFSETS)
+        self.assertEqual(pp.EPILOGUE_RECORD_BYTES, 12)
+        self.assertEqual(pp.EPILOGUE_RECORD_FMT, "<iiBbBB")
+
+        # Python consumer parity: emulator uses only generated constants for wire metadata
+        # (no manual numeric/format mirrors; oracle math independence stays enforced separately).
+        import ast as _ast
+        from litenpu.compiler import emulator as emu
+        emu_source = (_REPO_ROOT / "compiler" / "emulator.py").read_text(encoding="utf-8")
+        emu_tree = _ast.parse(emu_source)
+        generated_imports = [
+            node for node in _ast.walk(emu_tree)
+            if isinstance(node, _ast.ImportFrom) and (
+                node.module == "litenpu.compiler._plan_contract_gen"
+                or (
+                    node.module == "litenpu.compiler"
+                    and any(alias.name == "_plan_contract_gen" for alias in node.names)
+                )
+            )
+        ]
+        self.assertTrue(generated_imports, "emulator.py must import generated plan constants")
+        for attr, expected in (
+            ("_V6_LCP2_MAGIC", 844120908),
+            ("_V6_LCP2_VERSION", 2),
+            ("_V6_LCP2_HEADER_BYTES", 64),
+            ("_V6_LCP2_HEADER_FMT", "<16I"),
+            ("_V6_OP_RECORD_MAGIC", 827346764),
+            ("_V6_OP_RECORD_VERSION", 1),
+            ("_V6_OP_RECORD_BYTES", 128),
+            ("_V6_OP_RECORD_USED_BYTES", 84),
+            ("_V6_OP_RECORD_FMT", "<IHBBBBHHH6H4H6H6I2h2b6B44x"),
+            ("_V6_OP_RECORD_SLOT_NONE", 65535),
+            ("_V6_OP_RECORD_SLOT_MAX", 6),
+            ("_V6_IO_RECORD_BYTES", 64),
+            ("_V6_IO_RECORD_FMT", "<BBBBIIIfIIII24sBBBB"),
+            ("_V6_LAYER_SPACE_IN_ONCHIP", 8192),
+            ("_V6_LAYER_SPACE_IN2_ONCHIP", 16384),
+            ("_V6_LAYER_SPACE_OUT_ONCHIP", 32768),
+        ):
+            self.assertEqual(getattr(emu, attr), expected, f"emulator.{attr}")
+        self.assertEqual(set(getattr(emu, "_V6_RELOC32_OFFSETS")),
+                         {4, 8, 12, 16, 36, 40})
+        for literal in (
+            "0x3250434C", "0x31504F4C", '"<16I"',
+            '"<IHBBBBHHH6H4H6H6I2h2b6B44x"', '"<BBBBIIIfIIII24sBBBB"',
+        ):
+            self.assertNotIn(literal, emu_source,
+                             f"emulator.py retains manual wire constant mirror {literal}")
+
+    def test_12_p8s2_plan_contract_negative_fixtures_rejected(self) -> None:
+        base = self.work / "p8s2_negatives"
+        shutil.rmtree(base, ignore_errors=True)
+        root = base / "root"
+        out = base / "out"
+        (root / "spec").mkdir(parents=True, exist_ok=True)
+        out.mkdir(parents=True, exist_ok=True)
+        for name in ("capability_geometry.json", "plan_contract.json", "ops.json"):
+            shutil.copyfile(_REPO_ROOT / "spec" / name, root / "spec" / name)
+        rel_root = _rel_to_repo(root)
+        rel_out = _rel_to_repo(out)
+        clean_text = (root / "spec" / "plan_contract.json").read_text(encoding="utf-8")
+        clean_plan = json.loads(clean_text)
+        self.assertEqual(gen_contracts.validate_plan_spec(clean_plan), None)
+        self.assertEqual(gen_contracts.load_plan_spec(root=root), clean_plan)
+        write = subprocess.run(
+            [sys.executable, "tools/gen_contracts.py", "--write",
+             "--root", rel_root, "--output-dir", rel_out],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(write.returncode, 0, write.stderr)
+
+        def mutate(fn):
+            plan = json.loads(clean_text)
+            fn(plan)
+            return plan
+
+        cases = {
+            "duplicate_code": (
+                lambda p: p["enums"]["op_type"].__setitem__("PRELU", 0),
+                "duplicate integer code",
+            ),
+            "unknown_alias_target": (
+                lambda p: p["enum_aliases"]["op_type"].__setitem__("SOFTMAX", "NO_SUCH_OP"),
+                "targets unknown canonical member",
+            ),
+            "alias_conflict": (
+                lambda p: p["enum_aliases"]["op_type"].__setitem__("GEMM", "SOFTMAX_FP32"),
+                "collides with canonical op_type member",
+            ),
+            "missing_canonical": (
+                lambda p: p["enums"]["op_type"].pop("PRELU"),
+                "must define exactly 32 canonical operators",
+            ),
+            "extra_canonical": (
+                lambda p: p["enums"]["op_type"].__setitem__("EXTRA_OP", 42),
+                "must define exactly 32 canonical operators",
+            ),
+            "missing_alias": (
+                lambda p: p["enum_aliases"].__setitem__("op_type", {}),
+                "must define exactly 1 alias",
+            ),
+            "extra_alias": (
+                lambda p: p["enum_aliases"]["op_type"].__setitem__(
+                    "SOFTMAX_ALIAS", "SOFTMAX_FP32"
+                ),
+                "must define exactly 1 alias",
+            ),
+            "unknown_alias_group": (
+                lambda p: p["enum_aliases"].__setitem__("dtype", {}),
+                "unsupported enum key",
+            ),
+        }
+        try:
+            for name, (fn, msg) in cases.items():
+                with self.subTest(case=name):
+                    plan = mutate(fn)
+                    (root / "spec" / "plan_contract.json").write_text(
+                        json.dumps(plan, indent=2) + "\n", encoding="utf-8"
+                    )
+                    with self.assertRaisesRegex(ValueError, msg):
+                        gen_contracts.load_plan_spec(root=root)
+                    with self.assertRaisesRegex(ValueError, msg):
+                        gen_contracts.validate_plan_spec(plan)
+                    with self.assertRaisesRegex(ValueError, msg):
+                        gen_contracts.render_contracts(self.spec, plan)
+                    check = subprocess.run(
+                        [sys.executable, "tools/gen_contracts.py", "--check",
+                         "--root", rel_root, "--output-dir", rel_out],
+                        cwd=str(_REPO_ROOT), env=self.env,
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )
+                    self.assertEqual(check.returncode, 2, check.stderr)
+                    self.assertIn("Contract check error", check.stderr)
+                    self.assertIn(msg, check.stderr)
+        finally:
+            (root / "spec" / "plan_contract.json").write_text(clean_text, encoding="utf-8")
+        self.assertEqual(gen_contracts.load_plan_spec(root=root), clean_plan)
+
+    def test_13_p8s2_descriptor_and_golden_bytes_invariant(self) -> None:
+        # Existing generated descriptor/capability/UAPI artifacts are byte-identical to the
+        # pre-P8.S2 values (P8.S2 only adds plan-contract op/wire constants).
+        expected_hashes = {
+            "compiler/_hw_desc_contract_gen.py":
+                "62abd93423f0bb36d99e6a932771fac603b20e02287231ddde2d6d439f328958",
+            "driver/include/internal/litenpu_hw_desc_contract_gen.h":
+                "c8581f620497744e8a761ddb9724fc322fcd2c239ed0f47e31fc4be023c79e65",
+            "compiler/_contract_gen.py":
+                "bb34d0724f725abf394da96bcaf19d6af8f4cd0e1cd100578bdd06823086c14e",
+            "driver/include/internal/litenpu_capability_gen.h":
+                "7e212d95e702a8a228cf39b95adf32f84b2e70a9cc7b17ea7dc205deb7be196d",
+            "driver/kernel/include/uapi/litenpu_contract_gen.h":
+                "c374d2f231bfcf06c28aa038873755c454c7f4261f05d6e6ae5c361e62673719",
+        }
+        for rel, expected in expected_hashes.items():
+            actual = hashlib.sha256((_REPO_ROOT / rel).read_bytes()).hexdigest()
+            self.assertEqual(actual, expected, f"{rel} changed unexpectedly in P8.S2")
+
+        plan_spec = json.loads((_REPO_ROOT / "spec" / "plan_contract.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan_spec["hw_tile_desc"]["bytes"], 64)
+        self.assertEqual(plan_spec["hw_tile_desc"]["reloc32_fields"], {
+            "in_base": 4, "weight_base": 8, "epi_base": 12, "out_base": 16,
+            "in2_base": 36, "in2_stride": 40,
+        })
+        # Frozen golden corpus input/output bytes are unchanged (only source provenance may
+        # be refreshed when oracle source changes; binary expectations remain frozen).
+        golden_dir = _REPO_ROOT / "test" / "golden"
+        manifest = json.loads((golden_dir / "manifest.json").read_text(encoding="utf-8"))
+        digest = hashlib.sha256()
+        for entry in sorted(manifest["entries"], key=lambda e: e["id"]):
+            for section in ("input", "output"):
+                rel = entry[section]["file"]
+                digest.update(rel.encode("utf-8"))
+                digest.update(b"\x00")
+                digest.update((golden_dir / rel).read_bytes())
+                digest.update(b"\x00")
+        self.assertEqual(digest.hexdigest(),
+                         "ebe9d1ab5ed9a058aafb39151ff1364f81e67314ee9a23b6e3171eaad173ce78")
 
 
 if __name__ == "__main__":

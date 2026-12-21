@@ -5,7 +5,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Private cross-file helpers shared between `driver/common/litenpu_plan_loader.c`
- * and `driver/common/litenpu_plan_validator.c`. Not part of the public driver API.
+ * and the five `driver/common/litenpu_plan_validator*.c` owner modules. Not part
+ * of the public driver API.
  *
  * Freestanding C99: the inline helpers here contain the single shared
  * implementations of unaligned little-endian wire reads/writes, CRC32,
@@ -861,8 +862,8 @@ static inline int lp_ld_map_hwd_eval_failure(
 }
 
 /*
- * Single shared definition (in `litenpu_plan_validator.c`) so the generated
- * descriptor rule tables/evaluator are linked once.
+ * Single shared definition (in `litenpu_plan_validator_hardening.c`) so the
+ * generated descriptor rule tables/evaluator are linked once.
  */
 int lp_ld_eval_desc_full_ctx(
     const uint8_t                      *desc,

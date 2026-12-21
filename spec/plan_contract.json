@@ -4834,6 +4834,147 @@
       "TILE": 0,
       "OP_SET_BASE": 1,
       "OP_NOP_FENCE": 2
+    },
+    "op_type": {
+      "NOP": 0,
+      "GEMM": 1,
+      "CONV2D": 2,
+      "DEPTHWISE_CONV2D": 3,
+      "CONV_TRANSPOSE2D": 4,
+      "BATCHED_MATMUL": 5,
+      "QUANTIZE_INPUT": 16,
+      "DEQUANTIZE_OUTPUT": 17,
+      "MAXPOOL2D": 18,
+      "AVGPOOL2D": 19,
+      "GLOBAL_AVGPOOL2D": 20,
+      "FLATTEN_RESHAPE": 21,
+      "ELEMWISE_ADD": 22,
+      "ARGMAX": 23,
+      "SOFTMAX_FP32": 24,
+      "ELEMWISE_MUL": 25,
+      "LUT_ACT": 26,
+      "CONCAT": 27,
+      "SLICE": 28,
+      "RESIZE_NEAREST": 29,
+      "PAD": 30,
+      "TRANSPOSE_2D": 31,
+      "LAYERNORM": 32,
+      "RMSNORM": 33,
+      "GATHER": 34,
+      "GLOBAL_MAXPOOL2D": 35,
+      "RESIZE_BILINEAR": 36,
+      "DEPTH_TO_SPACE": 37,
+      "GROUPNORM": 38,
+      "REDUCE_OP": 39,
+      "WHERE_SELECT": 40,
+      "PRELU": 41
+    },
+    "act_type": {
+      "NONE": 0,
+      "RELU": 1,
+      "RELU6": 2,
+      "CLAMP": 3
+    },
+    "layer_flags": {
+      "NONE": 0,
+      "HW_ACCELERATED": 1,
+      "PER_CHANNEL_REQ": 2,
+      "IM2COL_NEEDED": 4,
+      "IN_PLACE_ALIAS": 8,
+      "FUSED_LUT": 16,
+      "STRIDED_IN": 32,
+      "STRIDED_OUT": 64,
+      "BROADCAST_IN2": 128,
+      "ASYM_WEIGHT_ZP": 256,
+      "GROUP_QUANT": 512,
+      "TRANSPOSE_B": 1024,
+      "SPATIAL_IM2COL": 2048,
+      "PAD64_IN": 4096,
+      "PAD64_OUT": 8192,
+      "TILE_BLOCKED_IN": 16384,
+      "TILE_BLOCKED_OUT": 32768
+    },
+    "subflags": {
+      "IN2_UINT8": 1,
+      "STRIDED_IN2": 2,
+      "PRE_LUT_UINT8": 4,
+      "POOL_EXCLUDE_PAD": 8,
+      "AXIS_H": 16,
+      "AXIS_W": 32,
+      "FLAT_STREAM": 64,
+      "DECONV_INTERLEAVE": 128
+    },
+    "spatial_aux": {
+      "GLOBAL_POOL": 1,
+      "EXCLUDE_PAD": 2,
+      "POOL_BYPASS": 4,
+      "CACHE_RESET": 8
+    },
+    "norm_aux": {
+      "CAUSAL_ROW_INC": 1
+    },
+    "layer_space": {
+      "IN_ONCHIP": 8192,
+      "IN2_ONCHIP": 16384,
+      "OUT_ONCHIP": 32768
+    },
+    "transpose_subop": {
+      "MAT2D": 0,
+      "SWAP_MID": 1
+    },
+    "reduce_mode": {
+      "MEAN": 0,
+      "MAX": 1,
+      "MIN": 2,
+      "SUM": 3
+    },
+    "resize_mode": {
+      "BILINEAR": 1
+    },
+    "resize_coord": {
+      "HALF_PIXEL": 0,
+      "ALIGN_CORNERS": 2,
+      "ASYMMETRIC": 4
+    },
+    "pad_mode": {
+      "CONSTANT": 0,
+      "EDGE": 1,
+      "REFLECT": 2
+    },
+    "d2s_flag": {
+      "CRD": 1,
+      "S2D": 2
+    },
+    "r0": {
+      "PAD64_IN2": 1
+    },
+    "softmax_r0": {
+      "CAUSAL_MASK": 1
+    },
+    "gather_r0": {
+      "WEIGHT_TABLE": 1,
+      "CONST_INDICES": 2
+    },
+    "io_dir": {
+      "INPUT": 0,
+      "OUTPUT": 1,
+      "STATE_INOUT": 2
+    },
+    "io_layout": {
+      "RAW": 0,
+      "NCHW": 1,
+      "NCL": 2,
+      "NHWC": 3,
+      "LOGICAL": 4
+    },
+    "io_prepack": {
+      "NONE": 0,
+      "CH_PAD_NHWC": 1
+    }
+  },
+  "enum_aliases": {
+    "op_type": {
+      "SOFTMAX": "SOFTMAX_FP32"
     }
   },
   "errors": {
@@ -4891,6 +5032,679 @@
     "compute_payload_bytes": 32,
     "gemm_tensor_ref_none": 65535,
     "convention": "COMPUTE_HW step with payload_kind GEMM references one 32-byte lp_compute_payload_t at step.payload_offset in CONSTANTS; payload fields reference TENSORS indices (65535 = none) and optional params range inside CONSTANTS. payload_kind NONE permits opaque constants bytes or zero-length payload."
+  },
+  "wire": {
+    "constants_header": {
+      "magic": 844120908,
+      "version": 2,
+      "bytes": 64,
+      "alignment": 64,
+      "format": "<16I",
+      "regions": [
+        "weights",
+        "epilogue",
+        "params",
+        "aux",
+        "op_records",
+        "io_records"
+      ],
+      "fields": [
+        {
+          "name": "magic",
+          "offset": 0,
+          "size": 4
+        },
+        {
+          "name": "version",
+          "offset": 4,
+          "size": 4
+        },
+        {
+          "name": "record_count",
+          "offset": 8,
+          "size": 4
+        },
+        {
+          "name": "weights_offset",
+          "offset": 12,
+          "size": 4
+        },
+        {
+          "name": "weights_size",
+          "offset": 16,
+          "size": 4
+        },
+        {
+          "name": "epilogue_offset",
+          "offset": 20,
+          "size": 4
+        },
+        {
+          "name": "epilogue_size",
+          "offset": 24,
+          "size": 4
+        },
+        {
+          "name": "params_offset",
+          "offset": 28,
+          "size": 4
+        },
+        {
+          "name": "params_size",
+          "offset": 32,
+          "size": 4
+        },
+        {
+          "name": "aux_offset",
+          "offset": 36,
+          "size": 4
+        },
+        {
+          "name": "aux_size",
+          "offset": 40,
+          "size": 4
+        },
+        {
+          "name": "op_records_offset",
+          "offset": 44,
+          "size": 4
+        },
+        {
+          "name": "op_records_size",
+          "offset": 48,
+          "size": 4
+        },
+        {
+          "name": "io_records_offset",
+          "offset": 52,
+          "size": 4
+        },
+        {
+          "name": "io_records_size",
+          "offset": 56,
+          "size": 4
+        },
+        {
+          "name": "total_size",
+          "offset": 60,
+          "size": 4
+        }
+      ]
+    },
+    "op_record": {
+      "magic": 827346764,
+      "version": 1,
+      "bytes": 128,
+      "used_bytes": 84,
+      "tail_bytes": 44,
+      "slot_none": 65535,
+      "slot_max": 6,
+      "format": "<IHBBBBHHH6H4H6H6I2h2b6B44x",
+      "fields": [
+        {
+          "name": "magic",
+          "offset": 0,
+          "size": 4
+        },
+        {
+          "name": "version",
+          "offset": 4,
+          "size": 2
+        },
+        {
+          "name": "op_type",
+          "offset": 6,
+          "size": 1
+        },
+        {
+          "name": "act_type",
+          "offset": 7,
+          "size": 1
+        },
+        {
+          "name": "in_dtype",
+          "offset": 8,
+          "size": 1
+        },
+        {
+          "name": "w_dtype",
+          "offset": 9,
+          "size": 1
+        },
+        {
+          "name": "out_dtype",
+          "offset": 10,
+          "size": 2
+        },
+        {
+          "name": "layer_flags",
+          "offset": 12,
+          "size": 2
+        },
+        {
+          "name": "reserved_u16",
+          "offset": 14,
+          "size": 2
+        },
+        {
+          "name": "in_h",
+          "offset": 16,
+          "size": 2
+        },
+        {
+          "name": "in_w",
+          "offset": 18,
+          "size": 2
+        },
+        {
+          "name": "in_c",
+          "offset": 20,
+          "size": 2
+        },
+        {
+          "name": "out_h",
+          "offset": 22,
+          "size": 2
+        },
+        {
+          "name": "out_w",
+          "offset": 24,
+          "size": 2
+        },
+        {
+          "name": "out_c",
+          "offset": 26,
+          "size": 2
+        },
+        {
+          "name": "m_padded",
+          "offset": 28,
+          "size": 2
+        },
+        {
+          "name": "n_padded",
+          "offset": 30,
+          "size": 2
+        },
+        {
+          "name": "k_padded",
+          "offset": 32,
+          "size": 2
+        },
+        {
+          "name": "kernel_packed",
+          "offset": 34,
+          "size": 2
+        },
+        {
+          "name": "input_slot",
+          "offset": 36,
+          "size": 2
+        },
+        {
+          "name": "input2_slot",
+          "offset": 38,
+          "size": 2
+        },
+        {
+          "name": "output_slot",
+          "offset": 40,
+          "size": 2
+        },
+        {
+          "name": "weight_slot",
+          "offset": 42,
+          "size": 2
+        },
+        {
+          "name": "epilogue_slot",
+          "offset": 44,
+          "size": 2
+        },
+        {
+          "name": "reserved_slot",
+          "offset": 46,
+          "size": 2
+        },
+        {
+          "name": "in_arena_off",
+          "offset": 48,
+          "size": 4
+        },
+        {
+          "name": "in2_arena_off",
+          "offset": 52,
+          "size": 4
+        },
+        {
+          "name": "out_arena_off",
+          "offset": 56,
+          "size": 4
+        },
+        {
+          "name": "weight_pkg_off",
+          "offset": 60,
+          "size": 4
+        },
+        {
+          "name": "epilogue_pkg_off",
+          "offset": 64,
+          "size": 4
+        },
+        {
+          "name": "pads_packed",
+          "offset": 68,
+          "size": 4
+        },
+        {
+          "name": "clamp_min",
+          "offset": 72,
+          "size": 2
+        },
+        {
+          "name": "clamp_max",
+          "offset": 74,
+          "size": 2
+        },
+        {
+          "name": "in_zp",
+          "offset": 76,
+          "size": 1
+        },
+        {
+          "name": "out_zp",
+          "offset": 77,
+          "size": 1
+        },
+        {
+          "name": "param0",
+          "offset": 78,
+          "size": 1
+        },
+        {
+          "name": "param1",
+          "offset": 79,
+          "size": 1
+        },
+        {
+          "name": "param2",
+          "offset": 80,
+          "size": 1
+        },
+        {
+          "name": "param3",
+          "offset": 81,
+          "size": 1
+        },
+        {
+          "name": "param4",
+          "offset": 82,
+          "size": 1
+        },
+        {
+          "name": "param5",
+          "offset": 83,
+          "size": 1
+        }
+      ]
+    },
+    "v6_io_record": {
+      "bytes": 64,
+      "name_bytes": 24,
+      "format": "<BBBBIIIfIIII24sBBBB",
+      "fields": [
+        {
+          "name": "direction",
+          "offset": 0,
+          "size": 1
+        },
+        {
+          "name": "dtype",
+          "offset": 1,
+          "size": 1
+        },
+        {
+          "name": "zp",
+          "offset": 2,
+          "size": 1
+        },
+        {
+          "name": "ndim",
+          "offset": 3,
+          "size": 1
+        },
+        {
+          "name": "arena_offset",
+          "offset": 4,
+          "size": 4
+        },
+        {
+          "name": "byte_size",
+          "offset": 8,
+          "size": 4
+        },
+        {
+          "name": "row_stride_bytes",
+          "offset": 12,
+          "size": 4
+        },
+        {
+          "name": "scale",
+          "offset": 16,
+          "size": 4
+        },
+        {
+          "name": "shape0",
+          "offset": 20,
+          "size": 4
+        },
+        {
+          "name": "shape1",
+          "offset": 24,
+          "size": 4
+        },
+        {
+          "name": "shape2",
+          "offset": 28,
+          "size": 4
+        },
+        {
+          "name": "shape3",
+          "offset": 32,
+          "size": 4
+        },
+        {
+          "name": "name",
+          "offset": 36,
+          "size": 24
+        },
+        {
+          "name": "layout",
+          "offset": 60,
+          "size": 1
+        },
+        {
+          "name": "prepack_kind",
+          "offset": 61,
+          "size": 1
+        },
+        {
+          "name": "prepack_pad_value",
+          "offset": 62,
+          "size": 1
+        },
+        {
+          "name": "prepack_flags",
+          "offset": 63,
+          "size": 1
+        }
+      ]
+    },
+    "gemm_params": {
+      "version": 1,
+      "bytes": 128,
+      "format": "<IIIIIIIIIIIHHHHHHBBBBBBBBiiiiIIIIIIIIIIII",
+      "flags": {
+        "PER_CHANNEL": 1,
+        "CANONICAL_ROW_MAJOR": 2,
+        "ASYM_WEIGHT_ZP": 4,
+        "TAIL_FROZEN": 8
+      },
+      "flag_all_mask": 15,
+      "fields": [
+        {
+          "name": "version",
+          "offset": 0,
+          "size": 4
+        },
+        {
+          "name": "m",
+          "offset": 4,
+          "size": 4
+        },
+        {
+          "name": "n",
+          "offset": 8,
+          "size": 4
+        },
+        {
+          "name": "k",
+          "offset": 12,
+          "size": 4
+        },
+        {
+          "name": "m_padded",
+          "offset": 16,
+          "size": 4
+        },
+        {
+          "name": "n_padded",
+          "offset": 20,
+          "size": 4
+        },
+        {
+          "name": "k_padded",
+          "offset": 24,
+          "size": 4
+        },
+        {
+          "name": "m_tiles",
+          "offset": 28,
+          "size": 4
+        },
+        {
+          "name": "n_tiles",
+          "offset": 32,
+          "size": 4
+        },
+        {
+          "name": "k_tiles",
+          "offset": 36,
+          "size": 4
+        },
+        {
+          "name": "tile_count",
+          "offset": 40,
+          "size": 4
+        },
+        {
+          "name": "tile_m",
+          "offset": 44,
+          "size": 2
+        },
+        {
+          "name": "tile_n",
+          "offset": 46,
+          "size": 2
+        },
+        {
+          "name": "tile_k",
+          "offset": 48,
+          "size": 2
+        },
+        {
+          "name": "simd_k",
+          "offset": 50,
+          "size": 2
+        },
+        {
+          "name": "flags",
+          "offset": 52,
+          "size": 2
+        },
+        {
+          "name": "reserved_u16",
+          "offset": 54,
+          "size": 2
+        },
+        {
+          "name": "in_dtype",
+          "offset": 56,
+          "size": 1
+        },
+        {
+          "name": "w_dtype",
+          "offset": 57,
+          "size": 1
+        },
+        {
+          "name": "out_dtype",
+          "offset": 58,
+          "size": 1
+        },
+        {
+          "name": "act_type",
+          "offset": 59,
+          "size": 1
+        },
+        {
+          "name": "reserved_u8_0",
+          "offset": 60,
+          "size": 1
+        },
+        {
+          "name": "reserved_u8_1",
+          "offset": 61,
+          "size": 1
+        },
+        {
+          "name": "reserved_u8_2",
+          "offset": 62,
+          "size": 1
+        },
+        {
+          "name": "reserved_u8_3",
+          "offset": 63,
+          "size": 1
+        },
+        {
+          "name": "in_zp",
+          "offset": 64,
+          "size": 4
+        },
+        {
+          "name": "out_zp",
+          "offset": 68,
+          "size": 4
+        },
+        {
+          "name": "clamp_min",
+          "offset": 72,
+          "size": 4
+        },
+        {
+          "name": "clamp_max",
+          "offset": 76,
+          "size": 4
+        },
+        {
+          "name": "weight_offset",
+          "offset": 80,
+          "size": 4
+        },
+        {
+          "name": "weight_bytes",
+          "offset": 84,
+          "size": 4
+        },
+        {
+          "name": "weight_row_stride_bytes",
+          "offset": 88,
+          "size": 4
+        },
+        {
+          "name": "epilogue_offset",
+          "offset": 92,
+          "size": 4
+        },
+        {
+          "name": "epilogue_count",
+          "offset": 96,
+          "size": 4
+        },
+        {
+          "name": "epilogue_record_bytes",
+          "offset": 100,
+          "size": 4
+        },
+        {
+          "name": "weight_scale_ref",
+          "offset": 104,
+          "size": 4
+        },
+        {
+          "name": "weight_scale_count",
+          "offset": 108,
+          "size": 4
+        },
+        {
+          "name": "weight_zp_ref",
+          "offset": 112,
+          "size": 4
+        },
+        {
+          "name": "weight_zp_count",
+          "offset": 116,
+          "size": 4
+        },
+        {
+          "name": "in_scale_ref",
+          "offset": 120,
+          "size": 4
+        },
+        {
+          "name": "out_scale_ref",
+          "offset": 124,
+          "size": 4
+        }
+      ]
+    },
+    "epilogue_record": {
+      "bytes": 12,
+      "format": "<iiBbBB",
+      "fields": [
+        {
+          "name": "effective_bias",
+          "offset": 0,
+          "size": 4
+        },
+        {
+          "name": "mult",
+          "offset": 4,
+          "size": 4
+        },
+        {
+          "name": "rshift",
+          "offset": 8,
+          "size": 1
+        },
+        {
+          "name": "w_zp",
+          "offset": 9,
+          "size": 1
+        },
+        {
+          "name": "flags",
+          "offset": 10,
+          "size": 1
+        },
+        {
+          "name": "reserved",
+          "offset": 11,
+          "size": 1
+        }
+      ]
+    },
+    "compute_payload": {
+      "op_kind_gemm": 1,
+      "flags": {
+        "PER_CHANNEL": 1,
+        "CANONICAL_ROW_MAJOR_WEIGHTS": 2
+      },
+      "act_type_shift": 8,
+      "act_type_mask": 255,
+      "flag_all_mask": 65283
+    }
   },
   "structs": {
     "lp_hw_geometry_t": {

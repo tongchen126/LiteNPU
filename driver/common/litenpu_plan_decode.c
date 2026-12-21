@@ -6,7 +6,8 @@
  *
  * Phase 5 zero-allocation v6 CONSTANTS wire decoders (pure unpackers: LCP2
  * header, OpRecord, GemmParams, ComputePayload). All semantic validation is
- * performed once at load time by `litenpu_plan_validator.c`; these routines
+ * performed once at load time by the five `litenpu_plan_validator*.c` owner
+ * modules; these routines
  * only unpack already-validated records and keep defensive pointer/range
  * checks so truncated/malformed inputs never read out of bounds.
  *
@@ -32,7 +33,7 @@ int lp_decode_constants_header(
         return LITENPU_ERR_NULL_PTR;
     }
     LITENPU_TEST_PLAN_CACHE_INC(litenpu_test_plan_decode_constants_calls);
-    if (raw_bytes < LP_DEC_CONSTANTS_HEADER_BYTES) {
+    if (raw_bytes < LP_CONSTANTS_HEADER_BYTES) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
     lp_dec_unpack_constants_header(raw, out);
@@ -51,7 +52,7 @@ int lp_decode_constants_for_package(
         return LITENPU_OK;
     }
     if (loaded->constants_raw == NULL ||
-        loaded->constants_bytes < LP_DEC_CONSTANTS_HEADER_BYTES) {
+        loaded->constants_bytes < LP_CONSTANTS_HEADER_BYTES) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
     return lp_decode_constants_header(loaded->constants_raw,
@@ -69,7 +70,7 @@ int lp_decode_op_record(
         return LITENPU_ERR_NULL_PTR;
     }
     LITENPU_TEST_PLAN_CACHE_INC(litenpu_test_plan_decode_op_record_calls);
-    if (raw_bytes < LP_DEC_OP_RECORD_BYTES) {
+    if (raw_bytes < LP_OP_RECORD_BYTES) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
     lp_dec_unpack_op_record(raw, out);
@@ -93,12 +94,13 @@ static int dec_decode_op_record_at_hdr(
     if (loaded->constants_raw == NULL) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
-    off = (uint64_t)hdr->op_records_offset + ((uint64_t)index << 7);
-    if (off + (uint64_t)LP_DEC_OP_RECORD_BYTES > (uint64_t)loaded->constants_bytes) {
+    off = (uint64_t)hdr->op_records_offset +
+          (uint64_t)index * (uint64_t)LP_OP_RECORD_BYTES;
+    if (off + (uint64_t)LP_OP_RECORD_BYTES > (uint64_t)loaded->constants_bytes) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
     return lp_decode_op_record(loaded->constants_raw + (size_t)off,
-                               LP_DEC_OP_RECORD_BYTES, out);
+                               LP_OP_RECORD_BYTES, out);
 }
 
 int lp_decode_op_record_at(
@@ -117,7 +119,7 @@ int lp_decode_op_record_at(
             return LITENPU_ERR_BOUNDS;
         }
         if (loaded->plan_cache->op_records[index].magic ==
-            (uint32_t)LP_DEC_OP_RECORD_MAGIC) {
+            (uint32_t)LP_OP_RECORD_MAGIC) {
             *out = loaded->plan_cache->op_records[index];
             return LITENPU_OK;
         }
@@ -197,7 +199,7 @@ int lp_decode_step_op_record(
             return LITENPU_ERR_BOUNDS;
         }
         if (loaded->plan_cache->op_records[step_index].magic ==
-            (uint32_t)LP_DEC_OP_RECORD_MAGIC) {
+            (uint32_t)LP_OP_RECORD_MAGIC) {
             *out = loaded->plan_cache->op_records[step_index];
             return LITENPU_OK;
         }
@@ -277,7 +279,7 @@ int lp_decode_gemm_params(
     if (raw == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (raw_bytes < LP_DEC_GEMM_PARAMS_BYTES) {
+    if (raw_bytes < LP_GEMM_PARAMS_BYTES) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
     lp_dec_unpack_gemm_params(raw, out);
@@ -299,12 +301,12 @@ int lp_decode_step_gemm_params(
     if (rc != LITENPU_OK) {
         return rc;
     }
-    if (cp.params_size != LP_DEC_GEMM_PARAMS_BYTES ||
+    if (cp.params_size != LP_GEMM_PARAMS_BYTES ||
         loaded->constants_raw == NULL ||
-        (uint64_t)cp.params_offset + (uint64_t)LP_DEC_GEMM_PARAMS_BYTES >
+        (uint64_t)cp.params_offset + (uint64_t)LP_GEMM_PARAMS_BYTES >
             (uint64_t)loaded->constants_bytes) {
         return LITENPU_ERR_BAD_PLAN;
     }
     return lp_decode_gemm_params(loaded->constants_raw + cp.params_offset,
-                                 LP_DEC_GEMM_PARAMS_BYTES, out);
+                                 LP_GEMM_PARAMS_BYTES, out);
 }

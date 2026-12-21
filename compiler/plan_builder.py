@@ -840,17 +840,8 @@ def _build_metadata(
             "reloc_width_bits": 32,
             "reloc_kind": "BASE_PLUS_OFFSET",
             "reloc_fields": [name for name, _off in pp.TILE_TEMPLATE_RELOC_FIELDS],
-            "reloc32_allowed_fields": [
-                "in_base", "weight_base", "epi_base", "out_base", "in2_base", "in2_stride"
-            ],
-            "reloc32_allowed_offsets": [
-                int(pp.HW_TILE_DESC_OFFSET_IN_BASE),
-                int(pp.HW_TILE_DESC_OFFSET_WEIGHT_BASE),
-                int(pp.HW_TILE_DESC_OFFSET_EPI_BASE),
-                int(pp.HW_TILE_DESC_OFFSET_OUT_BASE),
-                int(pp.HW_TILE_DESC_OFFSET_IN2_BASE),
-                int(pp.HW_TILE_DESC_OFFSET_IN2_STRIDE),
-            ],
+            "reloc32_allowed_fields": [name for name, _off in pp.TILE_TEMPLATE_RELOC32_FIELDS],
+            "reloc32_allowed_offsets": [int(off) for _name, off in pp.TILE_TEMPLATE_RELOC32_FIELDS],
             "op_set_base_supported": True,
             "op_set_base_reloc_width_bits": 64,
             "op_set_base_reloc64_offset": int(ps.LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET),

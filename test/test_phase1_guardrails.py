@@ -119,8 +119,16 @@ class TestPhase1Guardrails(unittest.TestCase):
             except (OSError, UnicodeDecodeError):
                 continue
             rel = path.relative_to(_REPO_ROOT).as_posix()
+            # P8.S6 generated operator metadata (compiler/_op_registry_gen.py)
+            # carries the schema field name `cs_build_desc_switch_case`, whose
+            # letters contain `c_sw`; sanitize that exact schema key before the
+            # legacy token substring scan so `c_sw` is still rejected everywhere
+            # else (standalone or embedded in other identifiers).
+            legacy_text = text.replace(
+                "cs_build_desc_switch_case", "<frozen_switch_schema_key>"
+            )
             for token in forbidden:
-                if token in text:
+                if token in legacy_text:
                     hits.append(f"{rel}: {token}")
             if xsim_tier_re.search(text):
                 hits.append(f"{rel}: xsim")

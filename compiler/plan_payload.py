@@ -89,179 +89,54 @@ from litenpu.common import (
     OpType,
 )
 from litenpu.compiler import _hw_desc_contract_gen as hwd
+from litenpu.compiler import _plan_contract_gen as plan_gen
 
 # Constants Section Layout -------------------------------------------------------------------------
 
 # Phase 4 v6 CONSTANTS directory (`LCP2`, version 2, 64 bytes, 16 x u32).  The
 # legacy R1 `LCP1`/version-1 header is intentionally no longer accepted.
-CONSTANTS_MAGIC = 0x3250434C  # b"LCP2" in little-endian byte order.
-CONSTANTS_VERSION = 2
-CONSTANTS_HEADER_BYTES = 64
-CONSTANTS_HEADER_FMT = "<16I"
+CONSTANTS_MAGIC = plan_gen.LP_CONSTANTS_MAGIC  # b"LCP2" in little-endian byte order.
+CONSTANTS_VERSION = plan_gen.LP_CONSTANTS_VERSION
+CONSTANTS_HEADER_BYTES = plan_gen.LP_CONSTANTS_HEADER_BYTES
+CONSTANTS_HEADER_FMT = plan_gen.LP_CONSTANTS_HEADER_FMT
 
-CONSTANTS_HEADER_FIELDS: tuple[str, ...] = (
-    "magic",
-    "version",
-    "record_count",
-    "weights_offset",
-    "weights_size",
-    "epilogue_offset",
-    "epilogue_size",
-    "params_offset",
-    "params_size",
-    "aux_offset",
-    "aux_size",
-    "op_records_offset",
-    "op_records_size",
-    "io_records_offset",
-    "io_records_size",
-    "total_size",
-)
-CONSTANTS_HEADER_OFFSETS: Mapping[str, int] = {
-    name: idx * 4 for idx, name in enumerate(CONSTANTS_HEADER_FIELDS)
-}
-CONSTANTS_REGION_NAMES: tuple[str, ...] = (
-    "weights",
-    "epilogue",
-    "params",
-    "aux",
-    "op_records",
-    "io_records",
-)
-CONSTANTS_ALIGNMENT_BYTES = 64
+CONSTANTS_HEADER_FIELDS: tuple[str, ...] = plan_gen.LP_CONSTANTS_HEADER_FIELDS
+CONSTANTS_HEADER_OFFSETS: Mapping[str, int] = plan_gen.LP_CONSTANTS_HEADER_OFFSETS
+CONSTANTS_REGION_NAMES: tuple[str, ...] = plan_gen.LP_CONSTANTS_REGION_NAMES
+CONSTANTS_ALIGNMENT_BYTES = plan_gen.LP_CONSTANTS_ALIGNMENT
 
 # OpRecord Constants (128 bytes, magic "LOP1", version 1) -----------------------------------------
 
-OP_RECORD_MAGIC = 0x31504F4C  # b"LOP1" in little-endian byte order.
-OP_RECORD_VERSION = 1
-OP_RECORD_BYTES = 128
-OP_RECORD_USED_BYTES = 84
-OP_RECORD_TAIL_BYTES = OP_RECORD_BYTES - OP_RECORD_USED_BYTES
-OP_RECORD_SLOT_NONE = 0xFFFF
+OP_RECORD_MAGIC = plan_gen.LP_OP_RECORD_MAGIC  # b"LOP1" in little-endian byte order.
+OP_RECORD_VERSION = plan_gen.LP_OP_RECORD_VERSION
+OP_RECORD_BYTES = plan_gen.LP_OP_RECORD_BYTES
+OP_RECORD_USED_BYTES = plan_gen.LP_OP_RECORD_USED_BYTES
+OP_RECORD_TAIL_BYTES = plan_gen.LP_OP_RECORD_TAIL_BYTES
+OP_RECORD_SLOT_NONE = plan_gen.LP_OP_RECORD_SLOT_NONE
+OP_RECORD_SLOT_MAX = plan_gen.LP_OP_RECORD_SLOT_MAX
 
-OP_RECORD_FIELDS: tuple[str, ...] = (
-    "magic",
-    "version",
-    "op_type",
-    "act_type",
-    "in_dtype",
-    "w_dtype",
-    "out_dtype",
-    "layer_flags",
-    "reserved_u16",
-    "in_h",
-    "in_w",
-    "in_c",
-    "out_h",
-    "out_w",
-    "out_c",
-    "m_padded",
-    "n_padded",
-    "k_padded",
-    "kernel_packed",
-    "input_slot",
-    "input2_slot",
-    "output_slot",
-    "weight_slot",
-    "epilogue_slot",
-    "reserved_slot",
-    "in_arena_off",
-    "in2_arena_off",
-    "out_arena_off",
-    "weight_pkg_off",
-    "epilogue_pkg_off",
-    "pads_packed",
-    "clamp_min",
-    "clamp_max",
-    "in_zp",
-    "out_zp",
-    "param0",
-    "param1",
-    "param2",
-    "param3",
-    "param4",
-    "param5",
-)
-OP_RECORD_OFFSETS: Mapping[str, int] = {
-    "magic": 0,
-    "version": 4,
-    "op_type": 6,
-    "act_type": 7,
-    "in_dtype": 8,
-    "w_dtype": 9,
-    "out_dtype": 10,
-    "layer_flags": 12,
-    "reserved_u16": 14,
-    "in_h": 16,
-    "in_w": 18,
-    "in_c": 20,
-    "out_h": 22,
-    "out_w": 24,
-    "out_c": 26,
-    "m_padded": 28,
-    "n_padded": 30,
-    "k_padded": 32,
-    "kernel_packed": 34,
-    "input_slot": 36,
-    "input2_slot": 38,
-    "output_slot": 40,
-    "weight_slot": 42,
-    "epilogue_slot": 44,
-    "reserved_slot": 46,
-    "in_arena_off": 48,
-    "in2_arena_off": 52,
-    "out_arena_off": 56,
-    "weight_pkg_off": 60,
-    "epilogue_pkg_off": 64,
-    "pads_packed": 68,
-    "clamp_min": 72,
-    "clamp_max": 74,
-    "in_zp": 76,
-    "out_zp": 77,
-    "param0": 78,
-    "param1": 79,
-    "param2": 80,
-    "param3": 81,
-    "param4": 82,
-    "param5": 83,
-}
-OP_RECORD_FMT = "<IHBBBBHHH6H4H6H6I2h2b6B44x"
+OP_RECORD_FIELDS: tuple[str, ...] = plan_gen.LP_OP_RECORD_FIELDS
+OP_RECORD_OFFSETS: Mapping[str, int] = plan_gen.LP_OP_RECORD_OFFSETS
+OP_RECORD_FMT = plan_gen.LP_OP_RECORD_FMT
 assert struct.calcsize(OP_RECORD_FMT) == OP_RECORD_BYTES
 
 # V6 IO Binding Record (64 bytes, stored in the LCP2 io_records region) ---------------------------
 
-V6_IO_RECORD_BYTES = 64
-V6_IO_RECORD_FMT = "<BBBBIIIfIIII24sBBBB"
-V6_IO_RECORD_NAME_BYTES = 24
-V6_IO_RECORD_FIELDS: tuple[str, ...] = (
-    "direction",
-    "dtype",
-    "zp",
-    "ndim",
-    "arena_offset",
-    "byte_size",
-    "row_stride_bytes",
-    "scale",
-    "shape0",
-    "shape1",
-    "shape2",
-    "shape3",
-    "name",
-    "layout",
-    "prepack_kind",
-    "prepack_pad_value",
-    "prepack_flags",
-)
+V6_IO_RECORD_BYTES = plan_gen.LP_V6_IO_RECORD_BYTES
+V6_IO_RECORD_FMT = plan_gen.LP_V6_IO_RECORD_FMT
+V6_IO_RECORD_NAME_BYTES = plan_gen.LP_V6_IO_RECORD_NAME_BYTES
+V6_IO_RECORD_FIELDS: tuple[str, ...] = plan_gen.LP_V6_IO_RECORD_FIELDS
+V6_IO_RECORD_OFFSETS: Mapping[str, int] = plan_gen.LP_V6_IO_RECORD_OFFSETS
 assert struct.calcsize(V6_IO_RECORD_FMT) == V6_IO_RECORD_BYTES
 
 # Compute Payload Constants ------------------------------------------------------------------------
 
 # `lp_compute_payload_t` is packed by `compiler.plan_schema.ComputePayload` (32 bytes).
-PAYLOAD_OP_KIND_GEMM = 1  # Matches `OpType.GEMM` numeric code.
-PAYLOAD_FLAG_PER_CHANNEL = 1 << 0
-PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS = 1 << 1
-PAYLOAD_ACT_TYPE_SHIFT = 8
-PAYLOAD_ACT_TYPE_MASK = 0xFF
+PAYLOAD_OP_KIND_GEMM = plan_gen.LP_PAYLOAD_OP_KIND_GEMM  # Matches `OpType.GEMM` numeric code.
+PAYLOAD_FLAG_PER_CHANNEL = plan_gen.LP_PAYLOAD_FLAG_PER_CHANNEL
+PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS = plan_gen.LP_PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS
+PAYLOAD_ACT_TYPE_SHIFT = plan_gen.LP_PAYLOAD_ACT_TYPE_SHIFT
+PAYLOAD_ACT_TYPE_MASK = plan_gen.LP_PAYLOAD_ACT_TYPE_MASK
 
 
 def make_gemm_payload_flags(
@@ -295,72 +170,17 @@ def decode_gemm_payload_flags(flags: int) -> dict[str, Any]:
 
 # GemmParams (128 bytes) ---------------------------------------------------------------------------
 
-GEMM_PARAMS_VERSION = 1
-GEMM_PARAMS_FLAG_PER_CHANNEL = 1 << 0
-GEMM_PARAMS_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS = 1 << 1
-GEMM_PARAMS_FLAG_ASYM_WEIGHT_ZP = 1 << 2
-GEMM_PARAMS_FLAG_TAIL_FROZEN = 1 << 3
+GEMM_PARAMS_VERSION = plan_gen.LP_GEMM_PARAMS_VERSION
+GEMM_PARAMS_FLAG_PER_CHANNEL = plan_gen.LP_GEMM_PARAMS_FLAG_PER_CHANNEL
+GEMM_PARAMS_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS = plan_gen.LP_GEMM_PARAMS_FLAG_CANONICAL_ROW_MAJOR
+GEMM_PARAMS_FLAG_ASYM_WEIGHT_ZP = plan_gen.LP_GEMM_PARAMS_FLAG_ASYM_WEIGHT_ZP
+GEMM_PARAMS_FLAG_TAIL_FROZEN = plan_gen.LP_GEMM_PARAMS_FLAG_TAIL_FROZEN
 
-# Ordered (field_name, struct_format, repeat) specification; used to build both the wire
-# pack/unpack format and the published field-offset table deterministically.
-_GEMM_PARAMS_FIELD_SPECS: tuple[tuple[str, str, int], ...] = (
-    ("version", "I", 1),
-    ("m", "I", 1),
-    ("n", "I", 1),
-    ("k", "I", 1),
-    ("m_padded", "I", 1),
-    ("n_padded", "I", 1),
-    ("k_padded", "I", 1),
-    ("m_tiles", "I", 1),
-    ("n_tiles", "I", 1),
-    ("k_tiles", "I", 1),
-    ("tile_count", "I", 1),
-    ("tile_m", "H", 1),
-    ("tile_n", "H", 1),
-    ("tile_k", "H", 1),
-    ("simd_k", "H", 1),
-    ("flags", "H", 1),
-    ("reserved_u16", "H", 1),
-    ("in_dtype", "B", 1),
-    ("w_dtype", "B", 1),
-    ("out_dtype", "B", 1),
-    ("act_type", "B", 1),
-    ("reserved_u8_0", "B", 1),
-    ("reserved_u8_1", "B", 1),
-    ("reserved_u8_2", "B", 1),
-    ("reserved_u8_3", "B", 1),
-    ("in_zp", "i", 1),
-    ("out_zp", "i", 1),
-    ("clamp_min", "i", 1),
-    ("clamp_max", "i", 1),
-    ("weight_offset", "I", 1),
-    ("weight_bytes", "I", 1),
-    ("weight_row_stride_bytes", "I", 1),
-    ("epilogue_offset", "I", 1),
-    ("epilogue_count", "I", 1),
-    ("epilogue_record_bytes", "I", 1),
-    ("weight_scale_ref", "I", 1),
-    ("weight_scale_count", "I", 1),
-    ("weight_zp_ref", "I", 1),
-    ("weight_zp_count", "I", 1),
-    ("in_scale_ref", "I", 1),
-    ("out_scale_ref", "I", 1),
-)
-_GEMM_PARAMS_FORMAT_PARTS: list[str] = []
-_GEMM_PARAMS_OFFSETS: dict[str, int] = {}
-_GEMM_PARAMS_FIELDS: list[str] = []
-_off = 0
-for _fname, _ffmt, _frep in _GEMM_PARAMS_FIELD_SPECS:
-    _GEMM_PARAMS_OFFSETS[_fname] = _off
-    _GEMM_PARAMS_FIELDS.extend([_fname] * _frep)
-    _GEMM_PARAMS_FORMAT_PARTS.append(f"{_frep if _frep > 1 else ''}{_ffmt}")
-    _off += struct.calcsize("<" + _ffmt) * _frep
-
-GEMM_PARAMS_FMT = "<" + "".join(_GEMM_PARAMS_FORMAT_PARTS)
-GEMM_PARAMS_BYTES = struct.calcsize(GEMM_PARAMS_FMT)
-GEMM_PARAMS_OFFSETS: Mapping[str, int] = dict(_GEMM_PARAMS_OFFSETS)
-assert GEMM_PARAMS_BYTES == 128
-assert _off == GEMM_PARAMS_BYTES
+_GEMM_PARAMS_FIELDS: tuple[str, ...] = plan_gen.LP_GEMM_PARAMS_FIELDS
+GEMM_PARAMS_FMT = plan_gen.LP_GEMM_PARAMS_FMT
+GEMM_PARAMS_BYTES = plan_gen.LP_GEMM_PARAMS_BYTES
+GEMM_PARAMS_OFFSETS: Mapping[str, int] = plan_gen.LP_GEMM_PARAMS_OFFSETS
+assert struct.calcsize(GEMM_PARAMS_FMT) == GEMM_PARAMS_BYTES
 
 
 @dataclass(frozen=True)
@@ -401,7 +221,7 @@ class GemmParams:
     weight_row_stride_bytes: int = 0
     epilogue_offset: int = 0
     epilogue_count: int = 0
-    epilogue_record_bytes: int = 12
+    epilogue_record_bytes: int = plan_gen.LP_EPILOGUE_RECORD_BYTES
     weight_scale_ref: int = 0
     weight_scale_count: int = 0
     weight_zp_ref: int = 0
@@ -428,7 +248,7 @@ class GemmParams:
 
     @staticmethod
     def _field_names() -> tuple[str, ...]:
-        return tuple(name for name, _fmt, _rep in _GEMM_PARAMS_FIELD_SPECS)
+        return tuple(_GEMM_PARAMS_FIELDS)
 
 
 def pack_gemm_params(params: GemmParams | Mapping[str, Any]) -> bytes:
@@ -444,8 +264,8 @@ def unpack_gemm_params(data: bytes | bytearray | memoryview) -> GemmParams:
 
 # Epilogue Records (12 bytes) ----------------------------------------------------------------------
 
-EPILOGUE_RECORD_BYTES = 12
-EPILOGUE_RECORD_FMT = "<iiBbBB"
+EPILOGUE_RECORD_BYTES = plan_gen.LP_EPILOGUE_RECORD_BYTES
+EPILOGUE_RECORD_FMT = plan_gen.LP_EPILOGUE_RECORD_FMT
 
 
 @dataclass(frozen=True)
@@ -856,7 +676,7 @@ class V6IoRecord:
     SIZE_BYTES = V6_IO_RECORD_BYTES
     FIELDS = V6_IO_RECORD_FIELDS
 
-    direction: int = 0
+    direction: int = plan_gen.LP_IO_DIR_INPUT
     dtype: int = int(DType.INT8)
     zp: int = 0
     ndim: int = 1
@@ -869,8 +689,8 @@ class V6IoRecord:
     shape2: int = 1
     shape3: int = 1
     name: str = ""
-    layout: int = 0
-    prepack_kind: int = 0
+    layout: int = plan_gen.LP_IO_LAYOUT_RAW
+    prepack_kind: int = plan_gen.LP_IO_PREPACK_NONE
     prepack_pad_value: int = 0
     prepack_flags: int = 0
 
@@ -930,14 +750,14 @@ class V6IoRecord:
             raise ValueError(
                 f"V6IoRecord must be exactly {V6_IO_RECORD_BYTES} bytes, got {len(raw)}."
             )
-        fields = list(struct.unpack(V6_IO_RECORD_FMT, raw))
-        dtype = int(fields[1]) & 0xFF
-        zp_raw = int(fields[2]) & 0xFF
+        fields = dict(zip(V6_IO_RECORD_FIELDS, struct.unpack(V6_IO_RECORD_FMT, raw)))
+        dtype = int(fields["dtype"]) & 0xFF
+        zp_raw = int(fields["zp"]) & 0xFF
         if _io_zp_is_unsigned(dtype):
             zp = zp_raw
         else:
             zp = zp_raw - 256 if zp_raw >= 128 else zp_raw
-        name_raw = fields[12]
+        name_raw = fields["name"]
         if b"\x00" in name_raw:
             head, tail = name_raw.split(b"\x00", 1)
             if tail != b"\x00" * len(tail):
@@ -949,30 +769,30 @@ class V6IoRecord:
         except UnicodeDecodeError as exc:
             raise ValueError(f"V6IoRecord name is not valid UTF-8: {exc}") from exc
         return cls(
-            direction=int(fields[0]) & 0xFF,
+            direction=int(fields["direction"]) & 0xFF,
             dtype=dtype,
             zp=zp,
-            ndim=int(fields[3]) & 0xFF,
-            arena_offset=int(fields[4]),
-            byte_size=int(fields[5]),
-            row_stride_bytes=int(fields[6]),
-            scale=float(fields[7]),
-            shape0=int(fields[8]),
-            shape1=int(fields[9]),
-            shape2=int(fields[10]),
-            shape3=int(fields[11]),
+            ndim=int(fields["ndim"]) & 0xFF,
+            arena_offset=int(fields["arena_offset"]),
+            byte_size=int(fields["byte_size"]),
+            row_stride_bytes=int(fields["row_stride_bytes"]),
+            scale=float(fields["scale"]),
+            shape0=int(fields["shape0"]),
+            shape1=int(fields["shape1"]),
+            shape2=int(fields["shape2"]),
+            shape3=int(fields["shape3"]),
             name=name,
-            layout=int(fields[13]) & 0xFF,
-            prepack_kind=int(fields[14]) & 0xFF,
-            prepack_pad_value=int(fields[15]) & 0xFF,
-            prepack_flags=int(fields[16]) & 0xFF,
+            layout=int(fields["layout"]) & 0xFF,
+            prepack_kind=int(fields["prepack_kind"]) & 0xFF,
+            prepack_pad_value=int(fields["prepack_pad_value"]) & 0xFF,
+            prepack_flags=int(fields["prepack_flags"]) & 0xFF,
         )
 
     @classmethod
     def from_package_io_binding(cls, binding: Any) -> "V6IoRecord":
         """Convert a ``common.PackageIOBinding``-compatible record to a clean v6 IO record."""
         return cls(
-            direction=int(getattr(binding, "direction", 0)),
+            direction=int(getattr(binding, "direction", plan_gen.LP_IO_DIR_INPUT)),
             dtype=int(getattr(binding, "dtype", int(DType.INT8))),
             zp=int(getattr(binding, "zp", 0)),
             ndim=int(getattr(binding, "ndim", 1)),
@@ -985,8 +805,8 @@ class V6IoRecord:
             shape2=int(getattr(binding, "shape2", 1)),
             shape3=int(getattr(binding, "shape3", 1)),
             name=_truncate_io_name(getattr(binding, "name", "")).decode("utf-8"),
-            layout=int(getattr(binding, "layout", 0)),
-            prepack_kind=int(getattr(binding, "prepack_kind", 0)),
+            layout=int(getattr(binding, "layout", plan_gen.LP_IO_LAYOUT_RAW)),
+            prepack_kind=int(getattr(binding, "prepack_kind", plan_gen.LP_IO_PREPACK_NONE)),
             prepack_pad_value=int(getattr(binding, "prepack_pad_value", 0)),
             prepack_flags=int(getattr(binding, "prepack_flags", 0)),
         )
@@ -1092,7 +912,9 @@ class ConstantsHeader:
             raise ValueError(
                 f"ConstantsHeader requires {CONSTANTS_HEADER_BYTES} bytes, got {len(raw)}."
             )
-        vals = struct.unpack_from(CONSTANTS_HEADER_FMT, raw, 0)
+        vals = struct.unpack_from(
+            CONSTANTS_HEADER_FMT, raw, plan_gen.LP_CONSTANTS_HEADER_OFFSET_MAGIC
+        )
         return cls(**dict(zip(CONSTANTS_HEADER_FIELDS, vals)))
 
     def to_dict(self) -> dict[str, int]:
@@ -1346,12 +1168,18 @@ TILE_TEMPLATE_OFFSET_PAD_ZP_CFG = HW_TILE_DESC_OFFSET_PAD_ZP_CFG
 TILE_TEMPLATE_OFFSET_TILE_COORD = HW_TILE_DESC_OFFSET_TILE_COORD
 TILE_TEMPLATE_OFFSET_ADDR_SPACE_CFG = HW_TILE_DESC_OFFSET_ADDR_SPACE_CFG
 
-# The four 32-bit address operand fields patched by `lp_reloc_t` in R1 GEMM templates.
+# The 32-bit `HWTileDesc` fields whitelisted for width-32 relocation (generated contract).
+TILE_TEMPLATE_RELOC32_FIELDS: tuple[tuple[str, int], ...] = tuple(
+    (name, int(hwd.HWD_FIELD_OFFSETS[name]))
+    for name in hwd.HWD_FIELD_NAMES
+    if int(hwd.HWD_FIELD_OFFSETS[name]) in plan_gen.LP_HW_TILE_DESC_RELOC32_OFFSETS
+)
+# R1 GEMM template compatibility view (the four base-operand fields; offsets generated).
 TILE_TEMPLATE_RELOC_FIELDS: tuple[tuple[str, int], ...] = (
-    ("in_base", HW_TILE_DESC_OFFSET_IN_BASE),
-    ("weight_base", HW_TILE_DESC_OFFSET_WEIGHT_BASE),
-    ("epi_base", HW_TILE_DESC_OFFSET_EPI_BASE),
-    ("out_base", HW_TILE_DESC_OFFSET_OUT_BASE),
+    ("in_base", plan_gen.LP_HW_TILE_DESC_RELOC32_IN_BASE_OFFSET),
+    ("weight_base", plan_gen.LP_HW_TILE_DESC_RELOC32_WEIGHT_BASE_OFFSET),
+    ("epi_base", plan_gen.LP_HW_TILE_DESC_RELOC32_EPI_BASE_OFFSET),
+    ("out_base", plan_gen.LP_HW_TILE_DESC_RELOC32_OUT_BASE_OFFSET),
 )
 
 # Deterministic per-buffer-role `AddrSpaceID` mapping for R1 GEMM plans (see module docstring).
@@ -1547,6 +1375,7 @@ __all__ = [
     "OP_RECORD_USED_BYTES",
     "OP_RECORD_TAIL_BYTES",
     "OP_RECORD_SLOT_NONE",
+    "OP_RECORD_SLOT_MAX",
     "OP_RECORD_FIELDS",
     "OP_RECORD_OFFSETS",
     "OP_RECORD_FMT",
@@ -1559,6 +1388,7 @@ __all__ = [
     "V6_IO_RECORD_FMT",
     "V6_IO_RECORD_NAME_BYTES",
     "V6_IO_RECORD_FIELDS",
+    "V6_IO_RECORD_OFFSETS",
     "V6IoRecord",
     "pack_v6_io_record",
     "unpack_v6_io_record",
@@ -1643,6 +1473,7 @@ __all__ = [
     "TILE_TEMPLATE_OFFSET_TILE_COORD",
     "TILE_TEMPLATE_OFFSET_ADDR_SPACE_CFG",
     "TILE_TEMPLATE_RELOC_FIELDS",
+    "TILE_TEMPLATE_RELOC32_FIELDS",
     "BUFFER_ROLE_SPACE_IDS",
     "UNUSED_SPACE_ID",
     "buffer_role_space_id",

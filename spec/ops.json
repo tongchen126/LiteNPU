@@ -1,0 +1,2521 @@
+{
+  "schema_version": 1,
+  "aliases": {
+    "SOFTMAX": "SOFTMAX_FP32"
+  },
+  "ops": [
+    {
+      "name": "NOP",
+      "category": "metadata",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "No-op marker; no hardware submission.",
+      "diagnostic_groups": [
+        "METADATA_CPU"
+      ],
+      "liveness_family": "NONE",
+      "boundary_passthrough": true,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": false,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Identity",
+        "Dropout",
+        "Cast"
+      ]
+    },
+    {
+      "name": "GEMM",
+      "category": "linear",
+      "hw_capable": true,
+      "required_features": "CORE_BASE",
+      "note": "Base INT8 GEMM; W4 weights require LOWBIT, UINT8/asymmetric-ZP/LUT require POINTWISE.",
+      "diagnostic_groups": [
+        "MAC"
+      ],
+      "liveness_family": "GEMM_CONV",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Gemm",
+        "MatMul",
+        "QLinearMatMul",
+        "MatMulNBits"
+      ]
+    },
+    {
+      "name": "CONV2D",
+      "category": "linear",
+      "hw_capable": true,
+      "required_features": "CORE_BASE",
+      "note": "Base INT8 Conv2D (im2col can be CPU-materialized); SPATIAL2D enables on-the-fly im2col.",
+      "diagnostic_groups": [
+        "MAC"
+      ],
+      "liveness_family": "GEMM_CONV",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": true
+      },
+      "onnx_ops": [
+        "Conv",
+        "QLinearConv"
+      ]
+    },
+    {
+      "name": "DEPTHWISE_CONV2D",
+      "category": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "note": "Spatial2D depthwise Conv; UINT8/LUT/asymmetric weight ZP also need POINTWISE.",
+      "diagnostic_groups": [
+        "MAC"
+      ],
+      "liveness_family": "GEMM_CONV",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": true
+      },
+      "onnx_ops": []
+    },
+    {
+      "name": "CONV_TRANSPOSE2D",
+      "category": "linear",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "No direct HW descriptor path; eligible layers decompose into CONV2D + CPU interleave.",
+      "diagnostic_groups": [
+        "MAC"
+      ],
+      "liveness_family": "GEMM_CONV",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "ConvTranspose",
+        "QLinearConvTranspose"
+      ]
+    },
+    {
+      "name": "BATCHED_MATMUL",
+      "category": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "note": "Transformer BMM_DYN; UINT8 inputs/outputs or LUT also need POINTWISE.",
+      "diagnostic_groups": [
+        "MAC"
+      ],
+      "liveness_family": "GEMM_CONV",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": []
+    },
+    {
+      "name": "QUANTIZE_INPUT",
+      "category": "cpu_only",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "Graph boundary quantization (CPU).",
+      "diagnostic_groups": [],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": true,
+      "frozen_cpu_surface": {
+        "cf_exec_case": false,
+        "cs_build_desc_switch_case": false,
+        "cs_build_desc_token": true,
+        "cs_validate_case": false,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "QuantizeLinear"
+      ]
+    },
+    {
+      "name": "DEQUANTIZE_OUTPUT",
+      "category": "cpu_only",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "Graph exit dequantization (CPU).",
+      "diagnostic_groups": [],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": true,
+      "frozen_cpu_surface": {
+        "cf_exec_case": false,
+        "cs_build_desc_switch_case": false,
+        "cs_build_desc_token": true,
+        "cs_validate_case": false,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "DequantizeLinear"
+      ]
+    },
+    {
+      "name": "MAXPOOL2D",
+      "category": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "note": "Spatial2D max pooling; UINT8/LUT also need POINTWISE.",
+      "diagnostic_groups": [
+        "POINTWISE_SIMPLE"
+      ],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": true
+      },
+      "onnx_ops": [
+        "MaxPool"
+      ]
+    },
+    {
+      "name": "AVGPOOL2D",
+      "category": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "note": "Spatial2D average pooling; UINT8/LUT also need POINTWISE.",
+      "diagnostic_groups": [
+        "POINTWISE_SIMPLE"
+      ],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": true
+      },
+      "onnx_ops": [
+        "AveragePool",
+        "QLinearAveragePool"
+      ]
+    },
+    {
+      "name": "GLOBAL_AVGPOOL2D",
+      "category": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "note": "Spatial2D global average pooling; UINT8/LUT also need POINTWISE.",
+      "diagnostic_groups": [
+        "POINTWISE_SIMPLE"
+      ],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "GlobalAveragePool",
+        "QLinearGlobalAveragePool"
+      ]
+    },
+    {
+      "name": "FLATTEN_RESHAPE",
+      "category": "metadata",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "Zero-copy arena alias or CPU memcpy; not a TileEngine HW_ACCELERATED descriptor.",
+      "diagnostic_groups": [
+        "METADATA_CPU"
+      ],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": true,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": false,
+        "cs_build_desc_token": false,
+        "cs_validate_case": false,
+        "cs_step_helpers_token": true
+      },
+      "onnx_ops": [
+        "Flatten",
+        "Reshape",
+        "Squeeze",
+        "Unsqueeze"
+      ]
+    },
+    {
+      "name": "ELEMWISE_ADD",
+      "category": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "note": "",
+      "diagnostic_groups": [
+        "POINTWISE_SIMPLE"
+      ],
+      "liveness_family": "POINTWISE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Sub",
+        "QLinearAdd",
+        "Add"
+      ]
+    },
+    {
+      "name": "ARGMAX",
+      "category": "cpu_only",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "CPU fallback only.",
+      "diagnostic_groups": [],
+      "liveness_family": "POINTWISE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": false,
+        "cs_build_desc_token": false,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "ArgMax"
+      ]
+    },
+    {
+      "name": "SOFTMAX_FP32",
+      "category": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "note": "NormReduceEngine row Softmax (incl. causal); UINT8 needs POINTWISE (fused LUT unsupported).",
+      "diagnostic_groups": [
+        "NORM"
+      ],
+      "liveness_family": "NORM",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Softmax"
+      ]
+    },
+    {
+      "name": "ELEMWISE_MUL",
+      "category": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "note": "",
+      "diagnostic_groups": [
+        "POINTWISE_SIMPLE"
+      ],
+      "liveness_family": "POINTWISE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Mul",
+        "QLinearMul",
+        "BatchNormalization"
+      ]
+    },
+    {
+      "name": "LUT_ACT",
+      "category": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "note": "",
+      "diagnostic_groups": [
+        "POINTWISE_SIMPLE"
+      ],
+      "liveness_family": "POINTWISE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Div",
+        "QLinearSigmoid",
+        "QLinearLeakyRelu",
+        "Sigmoid",
+        "Tanh",
+        "Erf",
+        "LeakyRelu",
+        "Elu",
+        "Selu",
+        "Celu",
+        "HardSigmoid",
+        "HardSwish",
+        "Gelu",
+        "Softplus",
+        "Mish",
+        "Silu",
+        "Swish",
+        "Neg",
+        "Abs",
+        "Exp",
+        "Log",
+        "Sqrt",
+        "Reciprocal",
+        "Cos",
+        "Sin",
+        "Floor",
+        "Ceil",
+        "Sign",
+        "Relu",
+        "Clip",
+        "Pow"
+      ]
+    },
+    {
+      "name": "CONCAT",
+      "category": "dma",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "note": "DMA2DOpEngine 2D copy.",
+      "diagnostic_groups": [],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Concat",
+        "QLinearConcat",
+        "Expand",
+        "Tile"
+      ]
+    },
+    {
+      "name": "SLICE",
+      "category": "dma",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "note": "DMA2DOpEngine 2D copy.",
+      "diagnostic_groups": [],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": false,
+        "cs_step_helpers_token": true
+      },
+      "onnx_ops": [
+        "Slice",
+        "Split"
+      ]
+    },
+    {
+      "name": "RESIZE_NEAREST",
+      "category": "dma",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "note": "DMA2DOpEngine nearest-neighbor resize.",
+      "diagnostic_groups": [],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Resize",
+        "Upsample"
+      ]
+    },
+    {
+      "name": "PAD",
+      "category": "dma",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "note": "DMA2DOpEngine constant fill + 2D copy (no channel pad).",
+      "diagnostic_groups": [],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Pad"
+      ]
+    },
+    {
+      "name": "TRANSPOSE_2D",
+      "category": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "note": "MAT2D requires TRANSFORMER; SWAP_MID requires POINTWISE; UINT8 also needs POINTWISE.",
+      "diagnostic_groups": [],
+      "liveness_family": "TRANSPOSE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Transpose"
+      ]
+    },
+    {
+      "name": "LAYERNORM",
+      "category": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "note": "NormReduceEngine LayerNorm; UINT8 needs POINTWISE (fused LUT unsupported).",
+      "diagnostic_groups": [
+        "NORM"
+      ],
+      "liveness_family": "NORM",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "LayerNormalization",
+        "SimplifiedLayerNormalization"
+      ]
+    },
+    {
+      "name": "RMSNORM",
+      "category": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "note": "NormReduceEngine RMSNorm; UINT8 needs POINTWISE (fused LUT unsupported).",
+      "diagnostic_groups": [
+        "NORM"
+      ],
+      "liveness_family": "NORM",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "RMSNormalization"
+      ]
+    },
+    {
+      "name": "GATHER",
+      "category": "dma",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "note": "DMA2DOpEngine GATHER_ROWS.",
+      "diagnostic_groups": [],
+      "liveness_family": "GATHER",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Gather"
+      ]
+    },
+    {
+      "name": "GLOBAL_MAXPOOL2D",
+      "category": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "note": "Spatial2D global max pooling; UINT8/LUT also need POINTWISE.",
+      "diagnostic_groups": [
+        "POINTWISE_SIMPLE"
+      ],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "GlobalMaxPool"
+      ]
+    },
+    {
+      "name": "RESIZE_BILINEAR",
+      "category": "cpu_only",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "CPU fallback only.",
+      "diagnostic_groups": [],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": []
+    },
+    {
+      "name": "DEPTH_TO_SPACE",
+      "category": "cpu_only",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "CPU fallback only.",
+      "diagnostic_groups": [],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "DepthToSpace",
+        "SpaceToDepth"
+      ]
+    },
+    {
+      "name": "GROUPNORM",
+      "category": "cpu_only",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "CPU fallback only.",
+      "diagnostic_groups": [],
+      "liveness_family": "NORM",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "GroupNormalization",
+        "InstanceNormalization"
+      ]
+    },
+    {
+      "name": "REDUCE_OP",
+      "category": "cpu_only",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "CPU fallback only.",
+      "diagnostic_groups": [],
+      "liveness_family": "DATA_MOVE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "ReduceMean",
+        "ReduceMax",
+        "ReduceMin",
+        "ReduceSum"
+      ]
+    },
+    {
+      "name": "WHERE_SELECT",
+      "category": "cpu_only",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "CPU fallback only.",
+      "diagnostic_groups": [],
+      "liveness_family": "POINTWISE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "Where"
+      ]
+    },
+    {
+      "name": "PRELU",
+      "category": "cpu_only",
+      "hw_capable": false,
+      "required_features": "CORE_BASE",
+      "note": "CPU fallback only.",
+      "diagnostic_groups": [],
+      "liveness_family": "POINTWISE",
+      "boundary_passthrough": false,
+      "frozen_cpu_surface": {
+        "cf_exec_case": true,
+        "cs_build_desc_switch_case": true,
+        "cs_build_desc_token": true,
+        "cs_validate_case": true,
+        "cs_step_helpers_token": false
+      },
+      "onnx_ops": [
+        "PRelu"
+      ]
+    }
+  ],
+  "onnx_ops": [
+    {
+      "op_name": "Identity",
+      "kind": "boundary",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": true,
+      "core_base_fusable": false,
+      "layout": "passthrough",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Zero-cost layout/quant boundary op (metadata/alias).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Dropout",
+      "kind": "boundary",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": true,
+      "core_base_fusable": false,
+      "layout": "passthrough",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Zero-cost layout/quant boundary op (metadata/alias).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Cast",
+      "kind": "boundary",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": true,
+      "core_base_fusable": false,
+      "layout": "passthrough",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Zero-cost layout/quant boundary op (metadata/alias).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Flatten",
+      "kind": "boundary",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": true,
+      "core_base_fusable": false,
+      "layout": "passthrough",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Zero-cost layout/quant boundary op (metadata/alias).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Reshape",
+      "kind": "boundary",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": true,
+      "core_base_fusable": false,
+      "layout": "passthrough",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Zero-cost layout/quant boundary op (metadata/alias).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Squeeze",
+      "kind": "boundary",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": true,
+      "core_base_fusable": false,
+      "layout": "passthrough",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Zero-cost layout/quant boundary op (metadata/alias).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Unsqueeze",
+      "kind": "boundary",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": true,
+      "core_base_fusable": false,
+      "layout": "passthrough",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Zero-cost layout/quant boundary op (metadata/alias).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "QuantizeLinear",
+      "kind": "boundary",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": true,
+      "core_base_fusable": false,
+      "layout": "passthrough",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Zero-cost layout/quant boundary op (metadata/alias).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "DequantizeLinear",
+      "kind": "boundary",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": true,
+      "core_base_fusable": false,
+      "layout": "passthrough",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Zero-cost layout/quant boundary op (metadata/alias).",
+      "dispatch": false,
+      "dispatch_note": "Folded by the ONNX frontend constant-expression prepass; not a node-dispatch operator.",
+      "frontend_roles": [
+        "dispatch_exception",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Conv",
+      "kind": "linear",
+      "hw_capable": true,
+      "required_features": "CORE_BASE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "2d_or_4d_conv_gemm",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Base CORE_BASE GEMM/Conv2D; UINT8/W4 modifiers require POINTWISE/LOWBIT.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "QLinearConv",
+      "kind": "linear",
+      "hw_capable": true,
+      "required_features": "CORE_BASE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "2d_or_4d_conv_gemm",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Base CORE_BASE GEMM/Conv2D; UINT8/W4 modifiers require POINTWISE/LOWBIT.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Gemm",
+      "kind": "linear",
+      "hw_capable": true,
+      "required_features": "CORE_BASE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "2d_or_4d_conv_gemm",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Base CORE_BASE GEMM/Conv2D; UINT8/W4 modifiers require POINTWISE/LOWBIT.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "MatMul",
+      "kind": "linear",
+      "hw_capable": true,
+      "required_features": "CORE_BASE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "2d_or_4d_conv_gemm",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Base CORE_BASE GEMM/Conv2D; UINT8/W4 modifiers require POINTWISE/LOWBIT.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "QLinearMatMul",
+      "kind": "linear",
+      "hw_capable": true,
+      "required_features": "CORE_BASE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "2d_or_4d_conv_gemm",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Base CORE_BASE GEMM/Conv2D; UINT8/W4 modifiers require POINTWISE/LOWBIT.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "MatMulNBits",
+      "kind": "lowbit_linear",
+      "hw_capable": true,
+      "required_features": "LOWBIT",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "ops_params_group_quant",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "W4A8 MatMulNBits requires LOWBIT.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "MaxPool",
+      "kind": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "ceil_mode_0;avg_dilations_1",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Spatial2D pooling requires SPATIAL2D (ceil_mode=0; AveragePool dilations=1).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "AveragePool",
+      "kind": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "ceil_mode_0;avg_dilations_1",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Spatial2D pooling requires SPATIAL2D (ceil_mode=0; AveragePool dilations=1).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "GlobalAveragePool",
+      "kind": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "ceil_mode_0;avg_dilations_1",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Spatial2D pooling requires SPATIAL2D (ceil_mode=0; AveragePool dilations=1).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "GlobalMaxPool",
+      "kind": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "ceil_mode_0;avg_dilations_1",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Spatial2D pooling requires SPATIAL2D (ceil_mode=0; AveragePool dilations=1).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "QLinearAveragePool",
+      "kind": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "ceil_mode_0;avg_dilations_1",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Spatial2D pooling requires SPATIAL2D (ceil_mode=0; AveragePool dilations=1).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "QLinearGlobalAveragePool",
+      "kind": "spatial",
+      "hw_capable": true,
+      "required_features": "SPATIAL2D",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "ceil_mode_0;avg_dilations_1",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Spatial2D pooling requires SPATIAL2D (ceil_mode=0; AveragePool dilations=1).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "LayerNormalization",
+      "kind": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "row_major_2d_or_batched",
+      "shape_constraint": "last_axis",
+      "axis_constraint": "last_axis",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Transformer/NormReduce/Transpose HW path requires TRANSFORMER.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "SimplifiedLayerNormalization",
+      "kind": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "row_major_2d_or_batched",
+      "shape_constraint": "last_axis",
+      "axis_constraint": "last_axis",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Transformer/NormReduce/Transpose HW path requires TRANSFORMER.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "RMSNormalization",
+      "kind": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "row_major_2d_or_batched",
+      "shape_constraint": "last_axis",
+      "axis_constraint": "last_axis",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Transformer/NormReduce/Transpose HW path requires TRANSFORMER.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Softmax",
+      "kind": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "row_major_2d_or_batched",
+      "shape_constraint": "last_axis",
+      "axis_constraint": "last_axis",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Transformer/NormReduce/Transpose HW path requires TRANSFORMER.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Transpose",
+      "kind": "transformer",
+      "hw_capable": true,
+      "required_features": "TRANSFORMER",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "row_major_2d_or_batched",
+      "shape_constraint": "2d_or_4d_swap",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Transformer/NormReduce/Transpose HW path requires TRANSFORMER.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Mul",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Sub",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Div",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "QLinearAdd",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "QLinearMul",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "QLinearSigmoid",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "QLinearLeakyRelu",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Concat",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "nhwc_axis",
+      "axis_constraint": "nhwc_axis",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "QLinearConcat",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Slice",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "nhwc_axis",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Pad",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "constant_no_channel_pad",
+      "axis_constraint": "",
+      "allowed_modes": [
+        "constant",
+        "edge",
+        "reflect"
+      ],
+      "hw_modes": [
+        "constant"
+      ],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Resize",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "integer_scale_1_15",
+      "axis_constraint": "",
+      "allowed_modes": [
+        "nearest",
+        "linear",
+        "bilinear"
+      ],
+      "hw_modes": [
+        "nearest"
+      ],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Upsample",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "integer_scale_1_15",
+      "axis_constraint": "",
+      "allowed_modes": [
+        "nearest",
+        "linear",
+        "bilinear"
+      ],
+      "hw_modes": [
+        "nearest"
+      ],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Gather",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "nhwc_axis",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Sigmoid",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Tanh",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Erf",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "LeakyRelu",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Elu",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Selu",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Celu",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "HardSigmoid",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "HardSwish",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Gelu",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Softplus",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Mish",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Silu",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Swish",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear"
+      ]
+    },
+    {
+      "op_name": "Neg",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Abs",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Exp",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Log",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Sqrt",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Reciprocal",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Cos",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Sin",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Floor",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Ceil",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Sign",
+      "kind": "pointwise",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "nonlinear",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Relu",
+      "kind": "fusable_activation",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": true,
+      "layout": "NHWC",
+      "shape_constraint": "epilogue_activation",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Fuses into preceding Conv/Gemm/MatMul/MatMulNBits epilogue on CORE_BASE; standalone lowers to LUT_ACT and requires POINTWISE.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Clip",
+      "kind": "fusable_activation",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": true,
+      "layout": "NHWC",
+      "shape_constraint": "epilogue_activation",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Fuses into preceding Conv/Gemm/MatMul/MatMulNBits epilogue on CORE_BASE; standalone lowers to LUT_ACT and requires POINTWISE.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Add",
+      "kind": "fusable_bias_add",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": true,
+      "layout": "NHWC",
+      "shape_constraint": "elementwise_or_matmul_channel_bias",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Constant channel-affine bias Add after MatMul/MatMulNBits fuses into GEMM on CORE_BASE; standalone lowers to ELEMWISE_ADD/LUT_ACT and requires POINTWISE.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "BatchNormalization",
+      "kind": "batchnorm",
+      "hw_capable": true,
+      "required_features": "POINTWISE",
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC",
+      "shape_constraint": "scalar_or_per_channel_affine",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Folds into per-channel ELEMWISE_MUL+ADD or LUT_ACT; requires POINTWISE.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "ArgMax",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "channel_axis",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer; only channel axis (NCHW axis=1, else last) is supported.",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "ConvTranspose",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "QLinearConvTranspose",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "GroupNormalization",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "InstanceNormalization",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "ReduceMean",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "ReduceMax",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "ReduceMin",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "ReduceSum",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Pow",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Where",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "PRelu",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "DepthToSpace",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "SpaceToDepth",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Split",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    },
+    {
+      "op_name": "Expand",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch",
+        "static_const"
+      ]
+    },
+    {
+      "op_name": "Tile",
+      "kind": "cpu_fallback",
+      "hw_capable": false,
+      "required_features": null,
+      "compiler_supported": true,
+      "boundary_passthrough": false,
+      "core_base_fusable": false,
+      "layout": "NHWC_canonical",
+      "shape_constraint": "",
+      "axis_constraint": "",
+      "allowed_modes": [],
+      "hw_modes": [],
+      "notes": "Compiler CPU-fallback layer (no direct HW descriptor path).",
+      "dispatch": true,
+      "dispatch_note": null,
+      "frontend_roles": [
+        "node_dispatch"
+      ]
+    }
+  ]
+}

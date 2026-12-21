@@ -47,11 +47,13 @@ from litenpu.common import (  # noqa: E402
     HWTileDesc,
     HWOpMode,
     HardwareConfig,
+    LayerDesc,
     LayerFlags,
     OpType,
     get_build_dir,
     pack_addr_space_cfg,
 )
+from litenpu.compiler import desc_layout as dl  # noqa: E402
 from litenpu.compiler import plan_builder as pb  # noqa: E402
 from litenpu.compiler import plan_emitter as pe  # noqa: E402
 from litenpu.compiler import plan_payload as pp  # noqa: E402
@@ -1173,6 +1175,92 @@ class TestPlanEmitterFullModels(unittest.TestCase):
         # All other required models have no fallback steps.
         for name in ("resnet18", "mobilenetv3_small", "bert_base", "yolov8n_w4", "micro_gemm_odd_m1"):
             self.assertEqual(self.results[name].template_fallback_steps, ())
+
+    def test_10_desc_layout_helper_parity_with_emulator_independent_impl(self) -> None:
+        """Cross-implementation parity: canonical desc_layout formulas vs emulator copies."""
+        from litenpu.compiler import emulator as emu  # noqa: PLC0415
+        from litenpu.compiler import emulator_math as emu_math  # noqa: PLC0415
+
+        cfg = HardwareConfig(
+            features=HWFeature.CNN, tile_m=16, tile_n=16, tile_k=16,
+            simd_k=8, lanes_n=8, dma_bus_width=128,
+        )
+        # Alignment/padding parity over generic and anti-conflict stride cases.
+        for value in (0, 1, 3, 16, 63, 64, 65, 512, 960, 1024, 1536, 2048, 4096):
+            for align in (1, 8, 16, 64, 128):
+                self.assertEqual(dl.align_up_bytes(value, align), emu_math.align_up(value, align))
+            self.assertEqual(
+                dl.anti_conflict_stride(value), emu_math.anti_conflict_row_stride(value)
+            )
+        # Synthetic descriptor stride parity for STRIDED/PAD64 flag combinations.
+        for flags in (
+            int(LayerFlags.STRIDED_IN) | int(LayerFlags.PAD64_IN)
+            | int(LayerFlags.STRIDED_OUT) | int(LayerFlags.PAD64_OUT),
+            int(LayerFlags.PAD64_OUT),
+            int(LayerFlags.STRIDED_IN),
+            0,
+        ):
+            desc = LayerDesc(
+                op_type=int(OpType.ELEMWISE_ADD), flags=flags, in_c=1024, out_c=1024,
+                in_h=2, in_w=4, out_h=2, out_w=4,
+                reserved0=1, reserved5=1,
+            )
+            self.assertEqual(dl.src1_stride(desc, cfg), emu._src1_stride(desc, cfg.tile_n))
+            self.assertEqual(dl.src2_stride(desc, cfg), emu._src2_stride(desc, cfg.tile_n))
+            self.assertEqual(dl.dst_stride(desc, cfg), emu._dst_stride(desc, cfg.tile_n))
+        # All real required-model descriptors must agree with the independent oracle helpers.
+        checked = 0
+        for name in _ALL_MODELS:
+            _cfg, _gir, _low, normalized = self.models[name]
+            for step in normalized.steps:
+                desc = step.layer_desc
+                self.assertEqual(
+                    dl.src1_stride(desc, cfg), emu._src1_stride(desc, cfg.tile_n),
+                    msg=f"{name}/{step.name} src1 stride",
+                )
+                self.assertEqual(
+                    dl.src2_stride(desc, cfg), emu._src2_stride(desc, cfg.tile_n),
+                    msg=f"{name}/{step.name} src2 stride",
+                )
+                self.assertEqual(
+                    dl.dst_stride(desc, cfg), emu._dst_stride(desc, cfg.tile_n),
+                    msg=f"{name}/{step.name} dst stride",
+                )
+                checked += 1
+        self.assertGreater(checked, 20)
+        # Canonical dimension formulas: BMM, NORM/softmax causal+batch, transpose variants.
+        bmm = LayerDesc(
+            op_type=int(OpType.BATCHED_MATMUL), in_h=2, in_w=4, out_h=2, out_w=4,
+            in_c=8, out_c=8, reserved3=2, reserved4=0,
+        )
+        self.assertEqual(dl.aux_u16(bmm), 2)
+        self.assertEqual(dl.aux_u16(LayerDesc(reserved3=0x34, reserved4=0x12)), 0x1234)
+        self.assertEqual(dl.bmm_dims(bmm), (2, 4))
+        self.assertEqual(dl.total_out_rows(bmm), 8)
+        norm = LayerDesc(
+            op_type=int(OpType.LAYERNORM), in_c=16, out_c=16, out_h=3, out_w=5,
+            m_padded=45, reserved3=3, reserved4=0,
+        )
+        self.assertEqual(dl.norm_total_rows(norm), 45)  # batched: batch=3, m_padded != base_m
+        causal = LayerDesc(
+            op_type=int(OpType.SOFTMAX_FP32), in_c=16, out_c=16, out_h=3, out_w=5,
+            m_padded=45, reserved3=3, reserved4=0, reserved0=1,
+        )
+        self.assertEqual(dl.norm_total_rows(causal), 15)  # causal suppresses batch multiplier
+        mat2d = LayerDesc(
+            op_type=int(OpType.TRANSPOSE_2D), in_h=2, in_w=5, out_h=2, out_w=5,
+            in_c=5, out_c=5, reserved0=0, reserved3=2, reserved4=0,
+        )
+        info = dl.transpose_dims_info(mat2d)
+        self.assertTrue(info.valid, info)
+        self.assertEqual((info.batch, info.in_rows, info.out_rows), (2, 5, 5))
+        self.assertEqual(dl.total_out_rows(mat2d), 10)
+        swap = LayerDesc(
+            op_type=int(OpType.TRANSPOSE_2D), in_h=2, in_w=3, out_h=3, out_w=2,
+            in_c=4, out_c=4, reserved0=1, reserved3=0, reserved4=0,
+        )
+        self.assertEqual(dl.transpose_dims(swap), (1, 6, 6))
+        self.assertEqual(dl.transpose_dims_info(swap).error, "")
 
     def test_09_descriptor_executable_by_c_mock_executor_smoke(self) -> None:
         """Compile a tiny probe against driver/backends/mock_tile_exec.c and execute

@@ -27,6 +27,7 @@ from litenpu.common import (
     DType,
     requantize_int32,
 )
+from litenpu.compiler import operators
 
 
 # Input / Output Quantization Helpers --------------------------------------------------------------
@@ -177,59 +178,8 @@ def build_lut_256(
 
 # Nonlinear Activation Function Library ------------------------------------------------------------
 
-_NONLINEAR_OPS = {
-    "Sigmoid",
-    "Tanh",
-    "Erf",
-    "LeakyRelu",
-    "Elu",
-    "Selu",
-    "Celu",
-    "HardSigmoid",
-    "HardSwish",
-    "Gelu",
-    "Softplus",
-    "Mish",
-    "Silu",
-    "Swish",
-    "Neg",
-    "Abs",
-    "Exp",
-    "Log",
-    "Sqrt",
-    "Reciprocal",
-    "Cos",
-    "Sin",
-    "Floor",
-    "Ceil",
-    "Sign",
-}
-
-_STATIC_CONST_OPS = {
-    "DequantizeLinear",
-    "Cast",
-    "Reshape",
-    "Transpose",
-    "Unsqueeze",
-    "Squeeze",
-    "Expand",
-    "Sub",
-    "Mul",
-    "Add",
-    "Div",
-    "Identity",
-    "Neg",
-    "Abs",
-    "Exp",
-    "Log",
-    "Sqrt",
-    "Reciprocal",
-    "Cos",
-    "Sin",
-    "Floor",
-    "Ceil",
-    "Sign",
-}
+_NONLINEAR_OPS = operators.onnx_nonlinear_ops()
+_STATIC_CONST_OPS = operators.onnx_static_const_ops()
 
 
 def _get_attr(node: onnx.NodeProto, name: str, default: Any = None) -> Any:
