@@ -300,6 +300,7 @@ class NormReduceEngine(LiteXModule):
         eps_inv_u32  = Signal(32, reset_less=True)
         sm_exp_mult  = Signal(32, reset_less=True)
         sm_exp_rsh   = Signal(8,  reset_less=True)
+        sm_rnd_off_r = Signal(48, reset_less=True)
 
         # Row scan & reduction registers (`reset_less=True`, initialized by FSM per row).
         col_idx      = Signal(col_bits, reset_less=True)
@@ -462,23 +463,20 @@ class NormReduceEngine(LiteXModule):
             sm_p_hi_c.eq(sm_diff_reg * sm_mult_lat[16:32]),
         ]
 
-        sm_rsh_in_rng = Signal()
-        sm_rsh_m1_6   = Signal(6)
-        sm_rnd_s0     = Signal(48)
-        sm_rnd_s1     = Signal(48)
-        sm_rnd_s2     = Signal(48)
-        sm_rnd_s3     = Signal(48)
-        sm_rnd_s4     = Signal(48)
-        sm_rnd_s5     = Signal(48)
-        sm_rnd_off    = Signal(48)
+        sm_rnd_off_c  = Signal(48)
         sm_nudged_u48 = Signal(48)
         sm_sh_amt6    = Signal(6)
-        sm_sh_s0      = Signal(48)
-        sm_sh_s1      = Signal(48)
-        sm_sh_s2      = Signal(48)
-        sm_sh_s3      = Signal(48)
-        sm_sh_s4      = Signal(48)
-        sm_sh_s5      = Signal(48)
+        sm_sh_r4_s0   = Signal(48)
+        sm_sh_r4_s1   = Signal(48)
+        sm_sh_r4_s2   = Signal(48)
+
+        # Row-static rounding offset one-hot decode from the `rshift` parameter word; registered
+        # once per job in `PARAM_LOAD` (`sm_rnd_off_r`) so no decode mux sits in the emit path.
+        sm_rnd_decode_cases = {
+            rsh_i: sm_rnd_off_c.eq(Constant(1 << (rsh_i - 1), 48))
+            for rsh_i in range(1, 48)
+        }
+        sm_rnd_decode_cases["default"] = sm_rnd_off_c.eq(Constant(0, 48))
 
         exp_lut_cases = {
             i: sm_w_u17_c.eq(Constant(SOFTMAX_EXP_LUT_Q16[i], 17))
@@ -487,24 +485,28 @@ class NormReduceEngine(LiteXModule):
         exp_lut_cases["default"] = sm_w_u17_c.eq(0)
 
         self.comb += [
-            sm_rsh_in_rng.eq((sm_exp_rsh != 0) & (sm_exp_rsh < 48)),
-            sm_rsh_m1_6.eq((sm_exp_rsh - 1)[0:6]),
-            sm_rnd_s0.eq(Mux(sm_rsh_m1_6[0], Constant(2, 48), Constant(1, 48))),
-            sm_rnd_s1.eq(Mux(sm_rsh_m1_6[1], Cat(Constant(0, 2),  sm_rnd_s0[0:46]), sm_rnd_s0)),
-            sm_rnd_s2.eq(Mux(sm_rsh_m1_6[2], Cat(Constant(0, 4),  sm_rnd_s1[0:44]), sm_rnd_s1)),
-            sm_rnd_s3.eq(Mux(sm_rsh_m1_6[3], Cat(Constant(0, 8),  sm_rnd_s2[0:40]), sm_rnd_s2)),
-            sm_rnd_s4.eq(Mux(sm_rsh_m1_6[4], Cat(Constant(0, 16), sm_rnd_s3[0:32]), sm_rnd_s3)),
-            sm_rnd_s5.eq(Mux(sm_rsh_m1_6[5], Cat(Constant(0, 32), sm_rnd_s4[0:16]), sm_rnd_s4)),
-            sm_rnd_off.eq(Mux(sm_rsh_in_rng, sm_rnd_s5, Constant(0, 48))),
-            sm_nudged_u48.eq(sm_prod_reg + sm_rnd_off),
+            Case(param_u32_word[0:8], sm_rnd_decode_cases),
+            sm_nudged_u48.eq(sm_prod_reg + sm_rnd_off_r),
             sm_sh_amt6.eq(sm_exp_rsh[0:6]),
-            sm_sh_s0.eq(Mux(sm_sh_amt6[5], Cat(sm_nudged_reg[32:48], Constant(0, 32)), sm_nudged_reg)),
-            sm_sh_s1.eq(Mux(sm_sh_amt6[4], Cat(sm_sh_s0[16:48],      Constant(0, 16)), sm_sh_s0)),
-            sm_sh_s2.eq(Mux(sm_sh_amt6[3], Cat(sm_sh_s1[8:48],       Constant(0, 8)),  sm_sh_s1)),
-            sm_sh_s3.eq(Mux(sm_sh_amt6[2], Cat(sm_sh_s2[4:48],       Constant(0, 4)),  sm_sh_s2)),
-            sm_sh_s4.eq(Mux(sm_sh_amt6[1], Cat(sm_sh_s3[2:48],       Constant(0, 2)),  sm_sh_s3)),
-            sm_sh_s5.eq(Mux(sm_sh_amt6[0], Cat(sm_sh_s4[1:48],       Constant(0, 1)),  sm_sh_s4)),
-            sm_idx_u48.eq(Mux(sm_exp_rsh >= 48, Constant(0, 48), sm_sh_s5)),
+            Case(sm_sh_amt6[0:2], {
+                0: sm_sh_r4_s0.eq(sm_nudged_reg),
+                1: sm_sh_r4_s0.eq(Cat(sm_nudged_reg[1:48], Constant(0, 1))),
+                2: sm_sh_r4_s0.eq(Cat(sm_nudged_reg[2:48], Constant(0, 2))),
+                3: sm_sh_r4_s0.eq(Cat(sm_nudged_reg[3:48], Constant(0, 3))),
+            }),
+            Case(sm_sh_amt6[2:4], {
+                0: sm_sh_r4_s1.eq(sm_sh_r4_s0),
+                1: sm_sh_r4_s1.eq(Cat(sm_sh_r4_s0[4:48],  Constant(0, 4))),
+                2: sm_sh_r4_s1.eq(Cat(sm_sh_r4_s0[8:48],  Constant(0, 8))),
+                3: sm_sh_r4_s1.eq(Cat(sm_sh_r4_s0[12:48], Constant(0, 12))),
+            }),
+            Case(sm_sh_amt6[4:6], {
+                0: sm_sh_r4_s2.eq(sm_sh_r4_s1),
+                1: sm_sh_r4_s2.eq(Cat(sm_sh_r4_s1[16:48], Constant(0, 16))),
+                2: sm_sh_r4_s2.eq(Cat(sm_sh_r4_s1[32:48], Constant(0, 32))),
+                3: sm_sh_r4_s2.eq(Constant(0, 48)),
+            }),
+            sm_idx_u48.eq(Mux(sm_exp_rsh >= 48, Constant(0, 48), sm_sh_r4_s2)),
             sm_lut_idx_c.eq(Mux(sm_idx_u48 > 512, Constant(512, 10), sm_idx_u48[0:10])),
             Case(sm_lut_idx_r, exp_lut_cases),
         ]
@@ -563,13 +565,35 @@ class NormReduceEngine(LiteXModule):
         ]
 
         # Shared Divider & `isqrt` Step Helpers ----------------------------------------------------
-        isqrt_sum_rb = Signal(50)
-        self.comb += isqrt_sum_rb.eq(isqrt_res + isqrt_bit)
+        # `isqrt_res`/`isqrt_bit` have disjoint one-bit schedules by construction (bit shifts right
+        # by 2 while res bits stay >= p_i+2), so the two additions are exact bitwise ORs.
+        isqrt_sum_rb   = Signal(50)
+        isqrt_res_sh1  = Signal(50)
+        isqrt_res_take = Signal(50)
+        # Explicit 51-bit / 65-bit widened subtraction exposes the borrow bit without relying on
+        # assignment-context width propagation; bit50/bit64 == 0 iff minuend >= subtrahend.
+        isqrt_x_ext    = Signal(51)
+        isqrt_sum_ext  = Signal(51)
+        isqrt_diff_u51 = Signal(51)
+        div_rem_ext    = Signal(65)
+        div_sub_ext    = Signal(65)
+        div_diff_u65   = Signal(65)
+        self.comb += [
+            isqrt_sum_rb.eq(isqrt_res | isqrt_bit),
+            isqrt_res_sh1.eq(isqrt_res >> 1),
+            isqrt_res_take.eq(isqrt_res_sh1 | isqrt_bit),
+            isqrt_x_ext.eq(Cat(isqrt_x, Constant(0, 1))),
+            isqrt_sum_ext.eq(Cat(isqrt_sum_rb, Constant(0, 1))),
+            isqrt_diff_u51.eq(isqrt_x_ext - isqrt_sum_ext),
+            div_rem_ext.eq(Cat(div_rem, Constant(0, 1))),
+            div_sub_ext.eq(Cat(div_sub, Constant(0, 1))),
+            div_diff_u65.eq(div_rem_ext - div_sub_ext),
+        ]
 
         def _divider_step_stmts():
             return [
-                If(div_rem >= div_sub,
-                    NextValue(div_rem, div_rem - div_sub),
+                If(div_diff_u65[64] == 0,
+                    NextValue(div_rem, div_diff_u65[0:64]),
                     NextValue(div_q,   Cat(Constant(1, 1), div_q[0:31])),
                 ).Else(
                     NextValue(div_q,   Cat(Constant(0, 1), div_q[0:31])),
@@ -674,6 +698,7 @@ class NormReduceEngine(LiteXModule):
                     ).Else(
                         If(param_rec_idx == 0,
                             NextValue(sm_exp_rsh, param_u32_word[0:8]),
+                            NextValue(sm_rnd_off_r, sm_rnd_off_c),
                         ),
                         NextValue(param_fld_idx, 0),
                         NextValue(param_rec_idx, param_rec_idx + 1),
@@ -951,11 +976,11 @@ class NormReduceEngine(LiteXModule):
                 NextValue(div_cnt, 29),
                 NextState("NORM_INV_DIV"),
             ).Else(
-                If(isqrt_x >= isqrt_sum_rb,
-                    NextValue(isqrt_x,   isqrt_x - isqrt_sum_rb),
-                    NextValue(isqrt_res, (isqrt_res >> 1) + isqrt_bit),
+                If(isqrt_diff_u51[50] == 0,
+                    NextValue(isqrt_x,   isqrt_diff_u51[0:50]),
+                    NextValue(isqrt_res, isqrt_res_take),
                 ).Else(
-                    NextValue(isqrt_res, isqrt_res >> 1),
+                    NextValue(isqrt_res, isqrt_res_sh1),
                 ),
                 NextValue(isqrt_bit, isqrt_bit >> 2),
                 NextValue(isqrt_cnt, isqrt_cnt - 1),
