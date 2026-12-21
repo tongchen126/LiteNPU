@@ -53,6 +53,7 @@ from test.test_multi_output_e2e import (
     _build_model_c_2in_2out_aliased_long_names,
     _build_model_d_1in_9out_wide,
 )
+from tools import check_layers as cl
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _DRIVER_DIR = _REPO_ROOT / "driver"
@@ -700,12 +701,8 @@ def _run_probe(
 
 
 
-def _strip_c_source(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
-    src = re.sub(r"//[^\n]*", " ", src)
-    src = re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
-    src = re.sub(r"'(?:\\.|[^'\\])*'", "''", src)
-    return src
+# Reuse the canonical C comment/string stripper (preserves newlines and line continuations).
+_strip_c_source = cl._strip_c_comments_and_strings
 
 
 def _c_function_body(src: str, name: str) -> str:

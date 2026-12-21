@@ -28,12 +28,8 @@ if str(_REPO_ROOT) not in sys.path:
 from tools import check_layers as cl  # noqa: E402
 
 
-def _strip_c_source(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
-    src = re.sub(r"//[^\n]*", " ", src)
-    src = re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
-    src = re.sub(r"'(?:\\.|[^'\\])*'", "''", src)
-    return src
+# Reuse the canonical C comment/string stripper (preserves newlines and line continuations).
+_strip_c_source = cl._strip_c_comments_and_strings
 
 
 def _c_function_body(src: str, name: str) -> str:

@@ -18,7 +18,8 @@ Covers:
     per-op validation/span branches with an empty legacy exemption set (the
     `npu_graph.c` table-driven rewrite removed the former exemption);
   * synthetic positive/negative self-tests, allowed generated/exempt modules, and
-    real-tree zero non-baselined / zero new baseline entries.
+    baseline absence of Phase 6 rules (the real-tree clean gate lives in
+    `test/test_architecture_boundaries.py`).
 """
 
 from __future__ import annotations
@@ -67,9 +68,6 @@ class TestPhase6LintRules(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.baseline = cl.load_baseline(cl.REPO_ROOT)
-        cls.repo_result = cl.check_repo(
-            cl.REPO_ROOT, baseline=cls.baseline, use_git=None
-        )
 
     def _assert_deterministic(self, findings: list[cl.Violation]) -> None:
         self.assertEqual(
@@ -78,94 +76,21 @@ class TestPhase6LintRules(unittest.TestCase):
             "findings must be deterministically sorted and deduplicated",
         )
 
-    def test_00_real_repo_clean_no_new_rule_findings_or_baseline_entries(self):
-        result = self.repo_result
-        details = "\n".join(
-            f"{v.path}:{v.line}: [{v.rule}] {v.message}"
-            for v in result.non_baselined[:30]
-        )
-        self.assertEqual(
-            result.non_baselined,
-            [],
-            f"Found {len(result.non_baselined)} non-baselined violation(s):\n{details}",
-        )
-        self.assertTrue(result.ok)
-        self.assertEqual(len(result.findings), len(result.baselined))
-        # P9.S1 baseline: 98 baselined findings (profiling probe source-list entry
-        # migrated to driver/sources.mk at P6.S1; the kernel_core_userspace_include
-        # npu_queue.c litenpu_internal.h exception removed at P7.S2; both
-        # production_test_import adapter/demo exceptions removed at P9.S1), 0
-        # non-baselined, no new entries.
-        self.assertEqual(len(result.findings), 98)
-        summary = result.summary()
-        self.assertEqual(summary["baselined"], 98)
-        self.assertEqual(summary["non_baselined"], 0)
-        for rule in _NEW_PHASE6_RULES:
-            self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)
-        self.assertEqual(
-            [
-                v.to_dict()
-                for v in result.findings
-                if v.rule in _NEW_PHASE6_RULES
-            ],
-            [],
-        )
-
+    def test_00_baseline_has_no_new_phase6_rule_entries(self):
         baseline_entries = [
             entry
             for entry in self.baseline.get("exceptions", [])
             if isinstance(entry, dict)
         ]
-        self.assertLessEqual(len(baseline_entries), 50)
         baseline_rules = {entry.get("rule") for entry in baseline_entries}
         self.assertTrue(
             baseline_rules.isdisjoint(_NEW_PHASE6_RULES),
             "new Phase 6 lint rules must not have baseline exceptions: "
             f"{sorted(baseline_rules.intersection(_NEW_PHASE6_RULES))}",
         )
-
-        # Every current working source file must be clean under the three new rules.
-        emitted_findings: list[cl.Violation] = []
-        for rel in cl.list_working_files(cl.REPO_ROOT):
-            path = cl.REPO_ROOT / rel
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                continue
-            emitted_findings.extend(
-                cl.scan_descriptor_emitter_reintroduction(rel, text)
-            )
-            emitted_findings.extend(
-                cl.scan_descriptor_bitfield_mirror(rel, text)
-            )
-            emitted_findings.extend(
-                cl.scan_kernel_handwritten_op_branch(rel, text)
-            )
-        self.assertEqual(
-            emitted_findings,
-            [],
-            "new Phase 6 rules must be clean on the current working tree",
-        )
-
         # The sole compiler emitter no longer carries the stale legacy emitter token;
         # historical docs/build logs are intentionally outside the source scan.
         self.assertNotIn(_emit(), _read_repo("compiler/plan_emitter.py"))
-
-        # Confirm actual production/test source directories have no emitter definitions
-        # or call identifiers visible to the scanner.
-        for prefix in ("driver/", "demo/", "test/", "compiler/"):
-            for rel in cl.list_working_files(cl.REPO_ROOT):
-                if not rel.startswith(prefix):
-                    continue
-                suffix = Path(rel).suffix.lower()
-                if suffix not in cl._DESC_EMITTER_SOURCE_SUFFIXES:
-                    continue
-                text = _read_repo(rel)
-                self.assertEqual(
-                    cl.scan_descriptor_emitter_reintroduction(rel, text),
-                    [],
-                    rel,
-                )
 
     def test_01_emitter_reintroduction_positive_negative_and_scope(self):
         gemm = _emit("gemm")

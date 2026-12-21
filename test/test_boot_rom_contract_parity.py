@@ -50,7 +50,6 @@ _HAL_H = _REPO_ROOT / "software" / "include" / "litenpu_hal.h"
 _MAIN_C = _REPO_ROOT / "software" / "pcie_boot_rom" / "main.c"
 _HW_REGS_H = _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_hw_regs.h"
 _CAP_GEN_H = _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_capability_gen.h"
-_PLAN_GEN_H = _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_plan_contract_gen.h"
 _GEN_H = _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_hw_desc_contract_gen.h"
 _NPU_PCI_C = _REPO_ROOT / "driver" / "kernel" / "bus" / "npu_pci.c"
 _PCIE_TARGETS = {

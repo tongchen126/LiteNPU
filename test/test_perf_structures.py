@@ -52,52 +52,6 @@ class TestPerfStructures(unittest.TestCase):
         self.assertEqual(int(constants.get("LITENPU_FEAT_FULL", -1)), int(common.HWFeature.FULL))
         self.assertEqual(int(constants.get("LITENPU_FEAT_CNN", -1)), int(common.HWFeature.CNN))
 
-    def test_03_architecture_boundaries_pass(self):
-        result = cl.run_check(
-            cl.REPO_ROOT,
-            baseline=cl.load_baseline(cl.REPO_ROOT),
-            use_git=None,
-        )
-        self.assertTrue(result.ok, f"non-baselined violations: {result.non_baselined[:5]}")
-        summary = result.summary()
-        self.assertEqual(summary["by_rule_non_baselined"], {}, summary)
-        # Guardrails must be live (not an allow-all baseline): synthetic violations fail.
-        synthetic_cases = (
-            (
-                "driver/layer_probe.py",
-                "from litenpu.test import harness\n",
-                cl.RULE_PRODUCTION_TEST_IMPORT,
-                cl.scan_python_source,
-            ),
-            (
-                "targets/layer_probe.py",
-                "from litenpu.compiler import x\n",
-                cl.RULE_TARGETS_DEPENDENCY,
-                cl.scan_python_source,
-            ),
-            (
-                "driver/common/probe.c",
-                "__attribute__((weak)) int hook(void);\n#if defined(__linux__)\n#endif\n",
-                cl.RULE_DRIVER_COMMON_WEAK_SYMBOL,
-                cl.scan_driver_common_source,
-            ),
-            (
-                "driver/kernel/core/probe.c",
-                '#include "../../common/litenpu_runner.c"\n',
-                cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
-                lambda rel, text: cl.scan_c_source(rel, text),
-            ),
-        )
-        for rel, text, rule, scanner in synthetic_cases:
-            with self.subTest(rule=rule):
-                hits = scanner(rel, text)
-                self.assertTrue(any(v.rule == rule for v in hits), hits)
-                _, non_baselined = cl.classify_findings(hits, cl.load_baseline(cl.REPO_ROOT))
-                self.assertTrue(non_baselined, f"{rule} probe was unexpectedly baselined")
-        abs_probe = "/" + "workspace" + "/foo"
-        abs_hits = cl.find_absolute_paths_in_text(f'p = "{abs_probe}"\n', "deploy/probe.py")
-        self.assertEqual([v.rule for v in abs_hits], [cl.RULE_ABSOLUTE_PATH])
-
     def test_04_baseline_contains_no_absolute_paths(self):
         path = cl.REPO_ROOT / cl.BASELINE_REL
         hits = cl.find_absolute_paths_in_text(path.read_text(encoding="utf-8"), cl.BASELINE_REL_POSIX)

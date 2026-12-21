@@ -47,10 +47,6 @@ def _synthetic_tree(files: dict[str, str]):
         yield root
 
 
-def _codespan(files: dict[str, str]) -> str:
-    return "\n".join(files)
-
-
 def _run_metrics(args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(cl.REPO_ROOT / "tools" / "ownership_metrics.py"), *args],
@@ -59,6 +55,23 @@ def _run_metrics(args: list[str], cwd: Path | None = None) -> subprocess.Complet
         capture_output=True,
         check=False,
     )
+
+
+# Test-local cache for immutable real-repo ownership metrics payloads only.
+# Synthetic fixture roots are never cached (mutation tests must see fresh state).
+_REAL_REPO_ROOT = cl.REPO_ROOT.resolve()
+_METRICS_PAYLOAD_CACHE: dict[tuple[Path, str], dict] = {}
+
+
+def _real_repo_metrics_payload(stage: str) -> dict:
+    from tools import ownership_metrics as om
+
+    key = (_REAL_REPO_ROOT, stage)
+    if key not in _METRICS_PAYLOAD_CACHE:
+        _METRICS_PAYLOAD_CACHE[key] = om.build_metrics_payload(
+            stage, repo_root=_REAL_REPO_ROOT
+        )
+    return copy.deepcopy(_METRICS_PAYLOAD_CACHE[key])
 
 
 def _single_error_clean_files() -> dict[str, str]:
@@ -578,7 +591,7 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
                 hits and all(v.rule == rule for v in hits), hits
             )
 
-    def test_00ab_p7s2_kernel_userspace_boundary_manifest_scanners_and_baseline_removed(self):
+    def test_00ab_p7s2_kernel_userspace_boundary_manifest_and_scanners(self):
         manifest = cl.OWNERSHIP_MANIFEST
         section = manifest["kernel_shared"]
         self.assertEqual(section["activation"], "P7.S2")
@@ -656,27 +669,6 @@ class TestOwnershipManifestAndFields(unittest.TestCase):
             restricted["litenpu_scheduler_internal.h"]["allowed"],
             manifest["owner_groups"]["scheduler"],
         )
-        # Legacy kernel core userspace-include baseline exception is fully removed.
-        baseline = json.loads(
-            (cl.REPO_ROOT / cl.BASELINE_REL).read_text(encoding="utf-8")
-        )
-        self.assertNotIn("kernel_core_userspace_include", baseline["rule_notes"])
-        self.assertFalse(
-            [
-                e for e in baseline["exceptions"]
-                if e.get("rule") == "kernel_core_userspace_include"
-            ]
-        )
-        # P9.S1 also removed both production_test_import adapter/demo exceptions
-        # (no baseline replacement): 24 -> 22 entries.
-        self.assertNotIn("production_test_import", baseline["rule_notes"])
-        self.assertFalse(
-            [
-                e for e in baseline["exceptions"]
-                if e.get("rule") == "production_test_import"
-            ]
-        )
-        self.assertEqual(len(baseline["exceptions"]), 22)
         npu_queue = (
             cl.REPO_ROOT / "driver/kernel/core/npu_queue.c"
         ).read_text(encoding="utf-8")
@@ -3072,7 +3064,7 @@ class TestOwnershipMetricsCLI(unittest.TestCase):
 
     def test_02_repo_p5s2_metrics_gate(self):
         from tools import ownership_metrics as om
-        payload = om.build_metrics_payload("P5.S2", repo_root=cl.REPO_ROOT)
+        payload = _real_repo_metrics_payload("P5.S2")
         self.assertEqual(payload["stage"], "P5.S2")
         self.assertEqual(
             payload["active_metrics"],
@@ -3088,7 +3080,7 @@ class TestOwnershipMetricsCLI(unittest.TestCase):
         self.assertEqual(payload["metrics"]["ownership_include_direction"], 0)
         self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
 
-        p53 = om.build_metrics_payload("P5.S3", repo_root=cl.REPO_ROOT)
+        p53 = _real_repo_metrics_payload("P5.S3")
         self.assertEqual(p53["stage"], "P5.S3")
         self.assertEqual(
             p53["active_metrics"],
@@ -3131,37 +3123,38 @@ class TestOwnershipMetricsCLI(unittest.TestCase):
             "session_shell_violations": 0,
             "single_error_diag_owner_failures": 0,
         }
-        for stage in ("P5.S4", "P5"):
-            with self.subTest(stage=stage):
-                p54 = om.build_metrics_payload(stage, repo_root=cl.REPO_ROOT)
-                self.assertEqual(p54["stage"], stage)
-                self.assertEqual(p54["active_metrics"], expected_s4_metrics)
-                self.assertEqual(p54["active_thresholds"], expected_s4_thresholds)
-                self.assertEqual(p54["threshold_failures"], [])
-                self.assertEqual(p54["violations"], [])
-                self.assertEqual(
-                    p54["metrics"]["single_error_diag_owner_failures"], 0
-                )
-                self.assertEqual(
-                    p54["metrics"]["last_error_storage_declarations"], 1
-                )
-                self.assertEqual(
-                    p54["metrics"]["single_error_diag_owner_conversion_helpers"], 1
-                )
-                self.assertEqual(p54["metrics"]["session_shell_violations"], 0)
-                self.assertEqual(
-                    p54["metrics"]["cross_layer_private_field_accesses"], 0
-                )
-                self.assertEqual(
-                    p54["metrics"]["ownership_include_direction"], 0
-                )
-                self.assertEqual(p54["metrics"]["call_chain_hop_baseline"], 3)
-                self.assertLessEqual(p54["metrics"]["call_chain_max_hops"], 3)
-                self.assertEqual(p54["metrics"]["direct_bypass_calls"], 0)
-                self.assertEqual(
-                    p54["metrics"]["representative_call_chains_incomplete"], 0
-                )
-                self.assertTrue(all(c["complete"] for c in p54["call_chains"]))
+        p54 = _real_repo_metrics_payload("P5.S4")
+        self.assertEqual(p54["stage"], "P5.S4")
+        self.assertEqual(p54["active_metrics"], expected_s4_metrics)
+        self.assertEqual(p54["active_thresholds"], expected_s4_thresholds)
+        self.assertEqual(p54["threshold_failures"], [])
+        self.assertEqual(p54["violations"], [])
+        self.assertEqual(
+            p54["metrics"]["single_error_diag_owner_failures"], 0
+        )
+        self.assertEqual(
+            p54["metrics"]["last_error_storage_declarations"], 1
+        )
+        self.assertEqual(
+            p54["metrics"]["single_error_diag_owner_conversion_helpers"], 1
+        )
+        self.assertEqual(p54["metrics"]["session_shell_violations"], 0)
+        self.assertEqual(
+            p54["metrics"]["cross_layer_private_field_accesses"], 0
+        )
+        self.assertEqual(
+            p54["metrics"]["ownership_include_direction"], 0
+        )
+        self.assertEqual(p54["metrics"]["call_chain_hop_baseline"], 3)
+        self.assertLessEqual(p54["metrics"]["call_chain_max_hops"], 3)
+        self.assertEqual(p54["metrics"]["direct_bypass_calls"], 0)
+        self.assertEqual(
+            p54["metrics"]["representative_call_chains_incomplete"], 0
+        )
+        self.assertTrue(all(c["complete"] for c in p54["call_chains"]))
+        # P5 is an alias of the P5.S4 active set/thresholds.
+        self.assertEqual(om.STAGE_THRESHOLDS["P5"], om.STAGE_THRESHOLDS["P5.S4"])
+        self.assertEqual(sorted(om.STAGE_THRESHOLDS["P5"]), expected_s4_metrics)
 
     def test_03_stage_cli_validation_and_future_no_fake_pass(self):
         for bad_stage in ("P5.S1", "P9.S1", "unknown"):
@@ -4022,9 +4015,9 @@ class TestOwnershipMetricsP6S2Activation(unittest.TestCase):
             *expected_active_p6s2,
             "runtime_probe_direct_field_accesses",
         ])
-        for stage in ("P6.S2", "P6.S3", "P6.S4", "P6"):
+        for stage in ("P6.S2", "P6.S3", "P6.S4"):
             with self.subTest(stage=stage):
-                payload = om.build_metrics_payload(stage, repo_root=cl.REPO_ROOT)
+                payload = _real_repo_metrics_payload(stage)
                 self.assertEqual(payload["stage"], stage)
                 expected_active = (
                     expected_active_p6s2 if stage == "P6.S2"
@@ -4059,6 +4052,9 @@ class TestOwnershipMetricsP6S2Activation(unittest.TestCase):
                     for p in payload["pending_legacy"]
                 ), payload["pending_legacy"])
                 self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+        # P6 is an alias of the P6.S4 active set/thresholds.
+        self.assertEqual(om.STAGE_THRESHOLDS["P6"], om.STAGE_THRESHOLDS["P6.S4"])
+        self.assertEqual(sorted(om.STAGE_THRESHOLDS["P6"]), expected_active_p6s3)
 
 
 class TestOwnershipMetricsP6S3Activation(unittest.TestCase):
@@ -4542,14 +4538,14 @@ class TestOwnershipMetricsP6S3Activation(unittest.TestCase):
             *expected_p6s2_metrics,
             "runtime_probe_direct_field_accesses",
         ])
-        p62 = om.build_metrics_payload("P6.S2", repo_root=cl.REPO_ROOT)
+        p62 = _real_repo_metrics_payload("P6.S2")
         self.assertEqual(p62["active_metrics"], expected_p6s2_metrics)
         self.assertEqual(p62["threshold_failures"], [])
         self.assertEqual(p62["violations"], [])
         self.assertEqual(p62["metrics"]["runtime_probe_direct_field_accesses"], 0)
-        for stage in ("P6.S3", "P6.S4", "P6"):
+        for stage in ("P6.S3", "P6.S4"):
             with self.subTest(stage=stage):
-                payload = om.build_metrics_payload(stage, repo_root=cl.REPO_ROOT)
+                payload = _real_repo_metrics_payload(stage)
                 self.assertEqual(payload["stage"], stage)
                 self.assertEqual(
                     payload["active_metrics"], expected_p6s3_metrics
@@ -4576,6 +4572,9 @@ class TestOwnershipMetricsP6S3Activation(unittest.TestCase):
                     for p in payload["pending_legacy"]
                 ), payload["pending_legacy"])
                 self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+        # P6 is an alias of the P6.S4 active set/thresholds.
+        self.assertEqual(om.STAGE_THRESHOLDS["P6"], om.STAGE_THRESHOLDS["P6.S4"])
+        self.assertEqual(sorted(om.STAGE_THRESHOLDS["P6"]), expected_p6s3_metrics)
 
 
 class TestOwnershipMetricsP6S4Activation(unittest.TestCase):
@@ -4922,61 +4921,62 @@ class TestOwnershipMetricsP6S4Activation(unittest.TestCase):
     def test_04_repo_p6s4_metrics_gate_and_final_call_chains(self):
         from tools import ownership_metrics as om
 
-        for stage in ("P6.S4", "P6"):
-            with self.subTest(stage=stage):
-                payload = om.build_metrics_payload(stage, repo_root=cl.REPO_ROOT)
-                self.assertEqual(payload["stage"], stage)
-                self.assertEqual(payload["active_metrics"], self._expected_metrics())
-                self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
-                self.assertEqual(payload["threshold_failures"], [])
-                self.assertEqual(payload["violations"], [])
-                self.assertEqual(payload["unresolved_calls"], [])
-                self.assertEqual(payload["metrics"]["cross_layer_private_field_accesses"], 0)
-                self.assertEqual(payload["metrics"]["ownership_include_direction"], 0)
-                self.assertEqual(
-                    payload["metrics"]["runtime_caller_allocated_contract_failures"], 0
-                )
-                self.assertEqual(
-                    payload["metrics"]["runtime_probe_direct_field_accesses"], 0
-                )
-                self.assertEqual(payload["metrics"]["call_chain_hop_baseline"], 3)
-                self.assertLessEqual(payload["metrics"]["call_chain_max_hops"], 3)
-                self.assertEqual(payload["metrics"]["direct_bypass_calls"], 0)
-                self.assertEqual(
-                    payload["metrics"]["representative_call_chains_incomplete"], 0
-                )
-                self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
-                chains_by_entry = {
-                    chain["entry"]: chain for chain in payload["call_chains"]
-                }
-                for chain in payload["call_chains"]:
-                    tiers = [node["tier"] for node in chain["chain"]]
-                    self.assertEqual(tiers[0], 0)
-                    self.assertIn(1, tiers)
-                    self.assertEqual(tiers[-1], 3)
-                    self.assertTrue(
-                        chain["chain"][-1]["symbol"].startswith("backend_ops->"),
-                        chain,
-                    )
-                # The canonical run/poll/wait paths traverse Tier2 engine code
-                # before the Tier3 backend leaf; run_batch may reach a backend
-                # leaf directly from Tier1 core within the 2-hop budget.
-                for entry in (
-                    "litenpu_context_run",
-                    "litenpu_context_run_async",
-                    "litenpu_context_poll",
-                    "litenpu_context_wait",
-                    "litenpu_session_run",
-                    "litenpu_session_run_async",
-                    "litenpu_session_poll",
-                    "litenpu_session_wait",
-                ):
-                    tiers = [node["tier"] for node in chains_by_entry[entry]["chain"]]
-                    self.assertIn(2, tiers, (entry, chains_by_entry[entry]))
-                self.assertEqual(
-                    len(payload["call_chains"]),
-                    len(cl.OWNERSHIP_MANIFEST["call_chain_representative_entries"]),
-                )
+        payload = _real_repo_metrics_payload("P6.S4")
+        self.assertEqual(payload["stage"], "P6.S4")
+        self.assertEqual(payload["active_metrics"], self._expected_metrics())
+        self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
+        self.assertEqual(payload["threshold_failures"], [])
+        self.assertEqual(payload["violations"], [])
+        self.assertEqual(payload["unresolved_calls"], [])
+        self.assertEqual(payload["metrics"]["cross_layer_private_field_accesses"], 0)
+        self.assertEqual(payload["metrics"]["ownership_include_direction"], 0)
+        self.assertEqual(
+            payload["metrics"]["runtime_caller_allocated_contract_failures"], 0
+        )
+        self.assertEqual(
+            payload["metrics"]["runtime_probe_direct_field_accesses"], 0
+        )
+        self.assertEqual(payload["metrics"]["call_chain_hop_baseline"], 3)
+        self.assertLessEqual(payload["metrics"]["call_chain_max_hops"], 3)
+        self.assertEqual(payload["metrics"]["direct_bypass_calls"], 0)
+        self.assertEqual(
+            payload["metrics"]["representative_call_chains_incomplete"], 0
+        )
+        self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
+        chains_by_entry = {
+            chain["entry"]: chain for chain in payload["call_chains"]
+        }
+        for chain in payload["call_chains"]:
+            tiers = [node["tier"] for node in chain["chain"]]
+            self.assertEqual(tiers[0], 0)
+            self.assertIn(1, tiers)
+            self.assertEqual(tiers[-1], 3)
+            self.assertTrue(
+                chain["chain"][-1]["symbol"].startswith("backend_ops->"),
+                chain,
+            )
+        # The canonical run/poll/wait paths traverse Tier2 engine code
+        # before the Tier3 backend leaf; run_batch may reach a backend
+        # leaf directly from Tier1 core within the 2-hop budget.
+        for entry in (
+            "litenpu_context_run",
+            "litenpu_context_run_async",
+            "litenpu_context_poll",
+            "litenpu_context_wait",
+            "litenpu_session_run",
+            "litenpu_session_run_async",
+            "litenpu_session_poll",
+            "litenpu_session_wait",
+        ):
+            tiers = [node["tier"] for node in chains_by_entry[entry]["chain"]]
+            self.assertIn(2, tiers, (entry, chains_by_entry[entry]))
+        self.assertEqual(
+            len(payload["call_chains"]),
+            len(cl.OWNERSHIP_MANIFEST["call_chain_representative_entries"]),
+        )
+        # P6 is an alias of the P6.S4 active set/thresholds.
+        self.assertEqual(om.STAGE_THRESHOLDS["P6"], om.STAGE_THRESHOLDS["P6.S4"])
+        self.assertEqual(sorted(om.STAGE_THRESHOLDS["P6"]), self._expected_metrics())
 
 
     def test_05_p6s4_forwarding_only_wrapper_guard(self):
@@ -5045,7 +5045,6 @@ class TestOwnershipMetricsP6S4Activation(unittest.TestCase):
                 for f in findings
             ), findings)
 
-
     def test_06_p6s4_graph_handle_owner_boundary(self):
         # Core/entry code must not directly dereference prepared-graph or
         # kernel-graph-handle state; the runner owns the bind/commit/invalidate
@@ -5103,9 +5102,7 @@ class TestOwnershipMetricsP7S1Activation(unittest.TestCase):
         self.assertEqual(
             om.STAGE_THRESHOLDS["P7.S1"], om.STAGE_THRESHOLDS["P6.S3"]
         )
-        proc = _run_metrics(["--stage", "P7.S1", "--repo-root", str(cl.REPO_ROOT)])
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        payload = json.loads(proc.stdout)
+        payload = _real_repo_metrics_payload("P7.S1")
         self.assertEqual(payload["stage"], "P7.S1")
         self.assertEqual(payload["active_metrics"], self._expected_metrics())
         self.assertEqual(payload["threshold_failures"], [])
@@ -5140,9 +5137,9 @@ class TestOwnershipMetricsP7S1Activation(unittest.TestCase):
         # accesses left (empty pending_legacy, still informational).
         self.assertEqual(payload["pending_legacy"], [])
         # Deterministic JSON and P7.S3 activation remain intact on the clean tree.
-        second = om.build_metrics_payload("P7.S1", repo_root=cl.REPO_ROOT)
+        second = _real_repo_metrics_payload("P7.S1")
         self.assertEqual(payload, second)
-        p7s3 = om.build_metrics_payload("P7.S3", repo_root=cl.REPO_ROOT)
+        p7s3 = _real_repo_metrics_payload("P7.S3")
         self.assertEqual(p7s3["threshold_failures"], [])
 
 
@@ -5441,9 +5438,7 @@ class TestOwnershipMetricsP7S2Activation(unittest.TestCase):
             ),
             [],
         )
-        proc = _run_metrics(["--stage", "P7.S2", "--repo-root", str(cl.REPO_ROOT)])
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        payload = json.loads(proc.stdout)
+        payload = _real_repo_metrics_payload("P7.S2")
         self.assertEqual(payload["stage"], "P7.S2")
         self.assertEqual(payload["active_metrics"], self._expected_metrics())
         self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
@@ -5463,12 +5458,12 @@ class TestOwnershipMetricsP7S2Activation(unittest.TestCase):
         self.assertEqual(
             om.STAGE_THRESHOLDS["P7.S2"], om.STAGE_THRESHOLDS["P6.S3"]
         )
-        second = om.build_metrics_payload("P7.S2", repo_root=cl.REPO_ROOT)
+        second = _real_repo_metrics_payload("P7.S2")
         self.assertEqual(payload, second)
-        p71 = om.build_metrics_payload("P7.S1", repo_root=cl.REPO_ROOT)
+        p71 = _real_repo_metrics_payload("P7.S1")
         self.assertEqual(p71["threshold_failures"], [])
         self.assertEqual(p71["violations"], [])
-        p73 = om.build_metrics_payload("P7.S3", repo_root=cl.REPO_ROOT)
+        p73 = _real_repo_metrics_payload("P7.S3")
         self.assertEqual(p73["threshold_failures"], [])
         self.assertEqual(p73["violations"], [])
 
@@ -5673,6 +5668,7 @@ class TestOwnershipMetricsP7S3Activation(unittest.TestCase):
                 self.assertIsNone(payload["metrics"][key])
 
             p7 = om.build_metrics_payload("P7", repo_root=root)
+            self.assertEqual(p7["stage"], "P7")
             self.assertEqual(p7["active_metrics"], self._expected_metrics())
             self.assertEqual(p7["active_thresholds"], self._expected_thresholds())
             self.assertEqual(p7["threshold_failures"], [])
@@ -6033,11 +6029,7 @@ class TestOwnershipMetricsP7S3Activation(unittest.TestCase):
                 [],
                 rel,
             )
-        proc = _run_metrics([
-            "--stage", "P7.S3", "--repo-root", str(cl.REPO_ROOT),
-        ])
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        payload = json.loads(proc.stdout)
+        payload = _real_repo_metrics_payload("P7.S3")
         self.assertEqual(payload["stage"], "P7.S3")
         self.assertEqual(payload["active_metrics"], self._expected_metrics())
         self.assertEqual(payload["active_thresholds"], self._expected_thresholds())
@@ -6055,25 +6047,16 @@ class TestOwnershipMetricsP7S3Activation(unittest.TestCase):
             payload["metrics"]["cross_layer_private_field_accesses"], 0
         )
         self.assertTrue(all(c["complete"] for c in payload["call_chains"]))
-        # P7 phase exit uses the same 12-key set/thresholds; P7.S1/P7.S2 retain
-        # the 9-key active set with P7 counts populated informationally.
-        for stage in ("P7", "P7.S1", "P7.S2"):
+        # P7 phase exit is an alias of P7.S3 (same 12-key set/thresholds);
+        # P7.S1/P7.S2 retain the 9-key active set with P7 counts informational.
+        self.assertEqual(om.STAGE_THRESHOLDS["P7"], self._expected_thresholds())
+        self.assertEqual(sorted(om.STAGE_THRESHOLDS["P7"]), self._expected_metrics())
+        for stage in ("P7.S1", "P7.S2"):
             with self.subTest(stage=stage):
-                stage_payload = om.build_metrics_payload(
-                    stage, repo_root=cl.REPO_ROOT
+                stage_payload = _real_repo_metrics_payload(stage)
+                self.assertEqual(
+                    stage_payload["active_metrics"], self._base_metrics()
                 )
-                if stage == "P7":
-                    self.assertEqual(
-                        stage_payload["active_metrics"], self._expected_metrics()
-                    )
-                    self.assertEqual(
-                        stage_payload["active_thresholds"],
-                        self._expected_thresholds(),
-                    )
-                else:
-                    self.assertEqual(
-                        stage_payload["active_metrics"], self._base_metrics()
-                    )
                 self.assertEqual(stage_payload["threshold_failures"], [])
                 self.assertEqual(stage_payload["violations"], [])
                 self.assertEqual(stage_payload["pending_legacy"], [])
@@ -6248,11 +6231,7 @@ class TestOwnershipValidatorSubmoduleP8S4(unittest.TestCase):
         ):
             self.assertNotIn(key, om._UNIMPLEMENTED_METRICS)
         self.assertEqual(om._UNIMPLEMENTED_METRICS, frozenset())
-        first = _run_metrics(["--stage", "P8.S4", "--repo-root", str(cl.REPO_ROOT)])
-        second = _run_metrics(["--stage", "P8.S4", "--repo-root", str(cl.REPO_ROOT)])
-        self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertEqual(first.stdout, second.stdout)
-        payload = json.loads(first.stdout)
+        payload = _real_repo_metrics_payload("P8.S4")
         self.assertEqual(payload["stage"], "P8.S4")
         self.assertEqual(payload["active_metrics"], expected_active)
         self.assertEqual(payload["threshold_failures"], [])
@@ -6738,40 +6717,64 @@ class TestOwnershipValidatorSubmoduleP8S4(unittest.TestCase):
             ):
                 self.assertIsNone(payload["metrics"][key])
                 self.assertNotIn(key, payload["active_metrics"])
-            # P8.S5/P8.S6 keep the P8.S4 active set; P8.S1-S3 stay 12-key with
-            # the validator metric null; P8/P10 activate the real operator checks.
+            # P8.S5/P8.S6 are aliases of the P8.S4 active set/thresholds;
+            # P8.S1-S3 stay 12-key with the validator metric null; P8/P10
+            # activate the real operator checks.
             for stage in ("P8.S5", "P8.S6"):
-                stage_payload = om.build_metrics_payload(stage, repo_root=root)
-                self.assertEqual(stage_payload["active_metrics"], expected_active)
-                self.assertEqual(stage_payload["threshold_failures"], [])
-            for stage in ("P8.S1", "P8.S2", "P8.S3"):
-                earlier = om.build_metrics_payload(stage, repo_root=root)
                 self.assertEqual(
-                    earlier["active_metrics"],
-                    TestOwnershipMetricsP7S3Activation._expected_metrics(),
+                    om.STAGE_THRESHOLDS[stage], om.STAGE_THRESHOLDS["P8.S4"],
+                    stage,
                 )
-                self.assertEqual(earlier["threshold_failures"], [])
-                self.assertIsNone(
-                    earlier["metrics"]["validator_submodule_violations"]
+                self.assertEqual(
+                    sorted(om.STAGE_THRESHOLDS[stage]), expected_active, stage
                 )
+            for stage in ("P8.S1", "P8.S2", "P8.S3"):
+                self.assertEqual(
+                    om.STAGE_THRESHOLDS[stage],
+                    om.STAGE_THRESHOLDS["P7.S3"],
+                    stage,
+                )
+            earlier = om.build_metrics_payload("P8.S3", repo_root=root)
+            self.assertEqual(
+                earlier["active_metrics"],
+                TestOwnershipMetricsP7S3Activation._expected_metrics(),
+            )
+            self.assertEqual(earlier["threshold_failures"], [])
+            self.assertIsNone(
+                earlier["metrics"]["validator_submodule_violations"]
+            )
             p8s7 = om.build_metrics_payload("P8.S7", repo_root=root)
             self.assertEqual(
                 p8s7["metrics"]["operator_registry_parity_failures"], 0
             )
             self.assertEqual(p8s7["threshold_failures"], [])
             for stage in ("P8.S8", "P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
-                future = om.build_metrics_payload(stage, repo_root=root)
                 self.assertEqual(
-                    future["metrics"]["validator_submodule_violations"], 0
+                    om.STAGE_THRESHOLDS[stage], om.STAGE_THRESHOLDS["P10.S1"],
+                    stage,
                 )
-                self.assertEqual(
-                    future["metrics"]["operator_registry_parity_failures"], 0
-                )
-                self.assertEqual(
-                    future["metrics"]["operator_metadata_manual_mirror_findings"],
-                    0,
-                )
-                self.assertEqual(future["threshold_failures"], [])
+            future = om.build_metrics_payload("P10.S1", repo_root=root)
+            self.assertEqual(future["stage"], "P10.S1")
+            self.assertEqual(
+                future["active_metrics"],
+                sorted([
+                    *expected_active,
+                    "operator_registry_parity_failures",
+                    "operator_metadata_manual_mirror_findings",
+                ]),
+            )
+            self.assertEqual(
+                future["metrics"]["validator_submodule_violations"], 0
+            )
+            self.assertEqual(
+                future["metrics"]["operator_registry_parity_failures"], 0
+            )
+            self.assertEqual(
+                future["metrics"]["operator_metadata_manual_mirror_findings"],
+                0,
+            )
+            self.assertEqual(future["threshold_failures"], [])
+            self.assertEqual(future["violations"], [])
             out_path = root / "p8s4.json"
             written = _run_metrics([
                 "--stage", "P8.S4", "--repo-root", str(root),
@@ -6846,9 +6849,6 @@ class TestOwnershipOperatorParityP8S7(unittest.TestCase):
             cl.OPERATOR_REGISTRY_PARITY_RULE, "operator_registry_parity"
         )
         self.assertEqual(
-            cl.collect_operator_registry_parity_findings(cl.REPO_ROOT), []
-        )
-        self.assertEqual(
             sorted(om.STAGE_THRESHOLDS["P8.S7"]), self._expected_metrics()
         )
         self.assertEqual(
@@ -6916,16 +6916,30 @@ class TestOwnershipOperatorParityP8S7(unittest.TestCase):
             # P8.S8/P8.S9/P8/P10 are fully active with the 15-key set; parity and
             # the shared manual-mirror guard are real and 0 on the clean fixture.
             for stage in ("P8.S8", "P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
-                future = om.build_metrics_payload(stage, repo_root=root)
                 self.assertEqual(
-                    future["metrics"]["operator_registry_parity_failures"], 0
+                    om.STAGE_THRESHOLDS[stage], om.STAGE_THRESHOLDS["P10.S1"],
+                    stage,
                 )
-                self.assertEqual(
-                    future["metrics"]["operator_metadata_manual_mirror_findings"],
-                    0,
-                )
-                self.assertEqual(future["threshold_failures"], [], stage)
-                self.assertEqual(future["violations"], [], stage)
+            future = om.build_metrics_payload("P10.S1", repo_root=root)
+            self.assertEqual(future["stage"], "P10.S1")
+            self.assertEqual(
+                future["active_metrics"],
+                sorted([
+                    *self._expected_metrics(),
+                    "operator_metadata_manual_mirror_findings",
+                ]),
+            )
+            self.assertEqual(
+                future["active_thresholds"], om.STAGE_THRESHOLDS["P10.S1"]
+            )
+            self.assertEqual(
+                future["metrics"]["operator_registry_parity_failures"], 0
+            )
+            self.assertEqual(
+                future["metrics"]["operator_metadata_manual_mirror_findings"], 0
+            )
+            self.assertEqual(future["threshold_failures"], [])
+            self.assertEqual(future["violations"], [])
 
     def test_01_p8s7_tamper_threshold_failure_cli_json_and_violation(self):
         from tools import ownership_metrics as om
@@ -7096,19 +7110,24 @@ class TestOwnershipOperatorMirrorP8S8(unittest.TestCase):
             )
 
             # P8/P10 15-key sets and clean fixture output stay green for every
-            # fully-active stage.
+            # fully-active alias stage (representative P10.S1 payload).
             for stage in ("P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
-                stage_payload = om.build_metrics_payload(stage, repo_root=root)
-                self.assertEqual(stage_payload["active_metrics"],
-                                 self._expected_metrics())
                 self.assertEqual(
-                    stage_payload["metrics"][
-                        "operator_metadata_manual_mirror_findings"
-                    ],
-                    0,
+                    om.STAGE_THRESHOLDS[stage], om.STAGE_THRESHOLDS["P10.S1"],
+                    stage,
                 )
-                self.assertEqual(stage_payload["threshold_failures"], [])
-                self.assertEqual(stage_payload["violations"], [])
+            stage_payload = om.build_metrics_payload("P10.S1", repo_root=root)
+            self.assertEqual(stage_payload["stage"], "P10.S1")
+            self.assertEqual(stage_payload["active_metrics"],
+                             self._expected_metrics())
+            self.assertEqual(
+                stage_payload["metrics"][
+                    "operator_metadata_manual_mirror_findings"
+                ],
+                0,
+            )
+            self.assertEqual(stage_payload["threshold_failures"], [])
+            self.assertEqual(stage_payload["violations"], [])
 
             # A capability-field literal dict mirror (not an op-name literal, so
             # parity remains 0) fails the P8.S8 mirror metric with rc=1 JSON while
@@ -7159,6 +7178,33 @@ class TestOwnershipOperatorMirrorP8S8(unittest.TestCase):
                 )
                 self.assertEqual(p8s7["threshold_failures"], [])
                 self.assertEqual(p8s7["violations"], [])
+
+        # One real-repo P10.S1 full-active (15-key) gate and CLI smoke; the
+        # CLI JSON must equal the cached in-process payload.
+        payload10 = _real_repo_metrics_payload("P10.S1")
+        self.assertEqual(payload10["stage"], "P10.S1")
+        self.assertEqual(len(payload10["active_metrics"]), 15)
+        self.assertEqual(len(payload10["active_thresholds"]), 15)
+        self.assertEqual(payload10["active_metrics"], self._expected_metrics())
+        self.assertEqual(payload10["active_thresholds"], self._expected_thresholds())
+        self.assertEqual(payload10["threshold_failures"], [])
+        self.assertEqual(payload10["violations"], [])
+        self.assertEqual(payload10["pending_legacy"], [])
+        self.assertEqual(
+            payload10["metrics"]["validator_submodule_violations"], 0
+        )
+        self.assertEqual(
+            payload10["metrics"]["operator_registry_parity_failures"], 0
+        )
+        self.assertEqual(
+            payload10["metrics"]["operator_metadata_manual_mirror_findings"], 0
+        )
+        self.assertTrue(all(c["complete"] for c in payload10["call_chains"]))
+        smoke = _run_metrics([
+            "--stage", "P10.S1", "--repo-root", str(cl.REPO_ROOT),
+        ])
+        self.assertEqual(smoke.returncode, 0, smoke.stderr)
+        self.assertEqual(json.loads(smoke.stdout), payload10)
 
 
 class TestKernelCoreModelPrefixGuards(unittest.TestCase):

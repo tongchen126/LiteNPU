@@ -171,10 +171,6 @@ def _desc(fields: dict) -> tuple[int, ...]:
     return words
 
 
-def _base_flags(**kw) -> int:
-    return _flags(**kw)
-
-
 _DEFAULT_CASE_INPUTS = dict(
     tile_m=_TM, tile_n=_TN, tile_k=_TK, simd_k=_SIMD_K, lanes_n=_LANES,
     dma_bytes=_DMA_BYTES, feature_mask=_FULL_FEATS, dtype_mask=_DTYPE_MASK,

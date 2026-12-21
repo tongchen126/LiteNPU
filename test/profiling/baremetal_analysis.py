@@ -49,6 +49,7 @@ from litenpu.common import (
 )
 from litenpu.compiler import CompiledPackage
 from test.profiling.catalog import repo_root
+from tools import check_layers as cl
 
 # Constants ---------------------------------------------------------------------------------------
 
@@ -85,14 +86,6 @@ _SYS_INC_RE = re.compile(r"^\s*#\s*include\s*<([^>]+)>", re.MULTILINE)
 
 
 # Static File & Source Helpers --------------------------------------------------------------------
-
-def _strip_c_comments_and_strings(src: str) -> str:
-    pattern = re.compile(
-        r'//.*?$|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
-        re.DOTALL | re.MULTILINE,
-    )
-    return pattern.sub(" ", src)
-
 
 def _read_text(path: Path) -> str:
     try:
@@ -201,10 +194,6 @@ def _resolve_define_value(text: str, name: str, depth: int = 0) -> int | None:
         return int(eval(expr, {"__builtins__": {}}, {}))
     except Exception:
         return None
-
-
-def _bool_markers(text: str, markers: list[str]) -> dict[str, bool]:
-    return {m: (m in text) for m in markers}
 
 
 # Static Bare-Metal Topology & Source Audit -------------------------------------------------------
@@ -355,7 +344,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     main_linker = _read_text(root / "demo/baremetal/linker.ld")
     main_build = _read_text(root / "demo/baremetal/build.sh")
     demo_suite = _read_text(root / "demo/app_common/litenpu_demo_suite.c")
-    main_clean = _strip_c_comments_and_strings(main_c)
+    main_clean = cl._strip_c_comments_and_strings(main_c)
     main_make_paths = _parse_makefile_paths(main_make)
     bridge_slots = 2 if ("CSR_NPU_BRIDGE_IN_BUF_ADDR1_ADDR" in main_c and "DEMO_BM_BRIDGE_SLOTS 2u" in main_c) else 1
     main_markers = {
@@ -423,7 +412,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     runner_c = "\n".join(
         _read_text(path) for path in (*runner_sources, *runner_headers)
     )
-    runner_code_compact = re.sub(r"\s+", "", _strip_c_comments_and_strings(runner_c))
+    runner_code_compact = re.sub(r"\s+", "", cl._strip_c_comments_and_strings(runner_c))
     session_c = _read_text(root / "driver/common/litenpu_session.c")
     exec_core_c = _read_text(root / "driver/common/litenpu_exec_core.c")
     exec_io_c = _read_text(root / "driver/common/litenpu_exec_io.c")
@@ -524,7 +513,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "uses_static_staging_buf_path": "static_staging_buf" in exec_core_owners_c,
         "shared_zero_malloc_scan_ok": not bool(
             _FORBIDDEN_HEAP_IDENT.search(
-                _strip_c_comments_and_strings(
+                cl._strip_c_comments_and_strings(
                     runner_c + session_c + exec_core_owners_c + model_c +
                     bo_c + cmd_c + sched_common_c + cpu_c + diag_c
                 )
@@ -657,7 +646,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         if not p.is_file():
             continue
         raw = _read_text(p)
-        stripped = _strip_c_comments_and_strings(raw)
+        stripped = cl._strip_c_comments_and_strings(raw)
         if p in strict_header_files:
             scan_txt = stripped
             if p.name == "litenpu_types.h":

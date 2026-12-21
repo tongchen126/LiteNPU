@@ -11,7 +11,8 @@ Fast host-only tests covering:
   * `compiler.capabilities` features/presets/operator/fusion rules vs lowering predicates;
   * `compiler.diagnostics` schema v1 serialization/validation/summary contract;
   * A-03 spec/generated-artifact cross-language single-source consistency;
-  * compiler architecture import boundaries and zero non-baselined layer violations.
+  * compiler architecture import boundaries (canonical real-repo check_layers gate lives in
+    `test_architecture_boundaries`).
 """
 
 from __future__ import annotations
@@ -75,6 +76,37 @@ from litenpu.compiler import _contract_gen, lowering_passes  # noqa: E402
 from litenpu.compiler.ir import LayerIR  # noqa: E402
 from tools import check_layers as cl  # noqa: E402
 from tools import gen_contracts  # noqa: E402
+from test.harness.contract_literals import (  # noqa: E402
+    P8S2_ACT_TYPES,
+    P8S2_CONSTANTS_HEADER_FIELDS,
+    P8S2_CONSTANTS_HEADER_OFFSETS,
+    P8S2_D2S_FLAGS,
+    P8S2_EPILOGUE_FIELDS,
+    P8S2_EPILOGUE_OFFSETS,
+    P8S2_GATHER_R0,
+    P8S2_GEMM_PARAMS_FIELDS,
+    P8S2_GEMM_PARAMS_OFFSETS,
+    P8S2_IO_DIR,
+    P8S2_IO_LAYOUT,
+    P8S2_IO_PREPACK,
+    P8S2_LAYER_FLAGS,
+    P8S2_LAYER_SPACE,
+    P8S2_OP_RECORD_FIELDS,
+    P8S2_OP_RECORD_OFFSETS,
+    P8S2_OP_TYPE_ALIASES,
+    P8S2_OP_TYPE_CANONICAL,
+    P8S2_OP_TYPE_MEMBERS,
+    P8S2_PAD_MODES,
+    P8S2_REDUCE_MODES,
+    P8S2_RESIZE_COORDS,
+    P8S2_SPATIAL_AUX,
+    P8S2_SUBFLAGS,
+    P8S2_TRANSPOSE_SUBOP,
+    P8S2_V6_IO_RECORD_FIELDS,
+    P8S2_V6_IO_RECORD_OFFSETS,
+    P8S2_WIRE_FORMATS,
+    P8S2_WIRE_SCALARS,
+)
 
 
 def _find_tool(env_var: str, *names: str) -> str | None:
@@ -91,38 +123,6 @@ def _find_tool(env_var: str, *names: str) -> str | None:
 
 def _rel_to_repo(path: Path) -> str:
     return os.path.relpath(str(path), str(_REPO_ROOT))
-
-
-# P8.S2 op/wire contract expected values (independent literals; mirrors test_common_abi.py).
-_P8S2CM_OP_TYPE_CANONICAL = (('NOP', 0), ('GEMM', 1), ('CONV2D', 2), ('DEPTHWISE_CONV2D', 3), ('CONV_TRANSPOSE2D', 4), ('BATCHED_MATMUL', 5), ('QUANTIZE_INPUT', 16), ('DEQUANTIZE_OUTPUT', 17), ('MAXPOOL2D', 18), ('AVGPOOL2D', 19), ('GLOBAL_AVGPOOL2D', 20), ('FLATTEN_RESHAPE', 21), ('ELEMWISE_ADD', 22), ('ARGMAX', 23), ('SOFTMAX_FP32', 24), ('ELEMWISE_MUL', 25), ('LUT_ACT', 26), ('CONCAT', 27), ('SLICE', 28), ('RESIZE_NEAREST', 29), ('PAD', 30), ('TRANSPOSE_2D', 31), ('LAYERNORM', 32), ('RMSNORM', 33), ('GATHER', 34), ('GLOBAL_MAXPOOL2D', 35), ('RESIZE_BILINEAR', 36), ('DEPTH_TO_SPACE', 37), ('GROUPNORM', 38), ('REDUCE_OP', 39), ('WHERE_SELECT', 40), ('PRELU', 41))
-_P8S2CM_OP_TYPE_ALIASES = {'SOFTMAX': 'SOFTMAX_FP32'}
-_P8S2CM_OP_TYPE_MEMBERS = (('NOP', 0), ('GEMM', 1), ('CONV2D', 2), ('DEPTHWISE_CONV2D', 3), ('CONV_TRANSPOSE2D', 4), ('BATCHED_MATMUL', 5), ('QUANTIZE_INPUT', 16), ('DEQUANTIZE_OUTPUT', 17), ('MAXPOOL2D', 18), ('AVGPOOL2D', 19), ('GLOBAL_AVGPOOL2D', 20), ('FLATTEN_RESHAPE', 21), ('ELEMWISE_ADD', 22), ('ARGMAX', 23), ('SOFTMAX_FP32', 24), ('SOFTMAX', 24), ('ELEMWISE_MUL', 25), ('LUT_ACT', 26), ('CONCAT', 27), ('SLICE', 28), ('RESIZE_NEAREST', 29), ('PAD', 30), ('TRANSPOSE_2D', 31), ('LAYERNORM', 32), ('RMSNORM', 33), ('GATHER', 34), ('GLOBAL_MAXPOOL2D', 35), ('RESIZE_BILINEAR', 36), ('DEPTH_TO_SPACE', 37), ('GROUPNORM', 38), ('REDUCE_OP', 39), ('WHERE_SELECT', 40), ('PRELU', 41))
-_P8S2CM_ACT_TYPES = {'NONE': 0, 'RELU': 1, 'RELU6': 2, 'CLAMP': 3}
-_P8S2CM_LAYER_FLAGS = {'NONE': 0, 'HW_ACCELERATED': 1, 'PER_CHANNEL_REQ': 2, 'IM2COL_NEEDED': 4, 'IN_PLACE_ALIAS': 8, 'FUSED_LUT': 16, 'STRIDED_IN': 32, 'STRIDED_OUT': 64, 'BROADCAST_IN2': 128, 'ASYM_WEIGHT_ZP': 256, 'GROUP_QUANT': 512, 'TRANSPOSE_B': 1024, 'SPATIAL_IM2COL': 2048, 'PAD64_IN': 4096, 'PAD64_OUT': 8192, 'TILE_BLOCKED_IN': 16384, 'TILE_BLOCKED_OUT': 32768}
-_P8S2CM_SUBFLAGS = {'IN2_UINT8': 1, 'STRIDED_IN2': 2, 'PRE_LUT_UINT8': 4, 'POOL_EXCLUDE_PAD': 8, 'AXIS_H': 16, 'AXIS_W': 32, 'FLAT_STREAM': 64, 'DECONV_INTERLEAVE': 128}
-_P8S2CM_SPATIAL_AUX = {'GLOBAL_POOL': 1, 'EXCLUDE_PAD': 2, 'POOL_BYPASS': 4, 'CACHE_RESET': 8}
-_P8S2CM_LAYER_SPACE = {'IN_ONCHIP': 8192, 'IN2_ONCHIP': 16384, 'OUT_ONCHIP': 32768}
-_P8S2CM_TRANSPOSE_SUBOP = {'MAT2D': 0, 'SWAP_MID': 1}
-_P8S2CM_REDUCE_MODES = {'MEAN': 0, 'MAX': 1, 'MIN': 2, 'SUM': 3}
-_P8S2CM_RESIZE_COORDS = {'HALF_PIXEL': 0, 'ALIGN_CORNERS': 2, 'ASYMMETRIC': 4}
-_P8S2CM_PAD_MODES = {'CONSTANT': 0, 'EDGE': 1, 'REFLECT': 2}
-_P8S2CM_D2S_FLAGS = {'CRD': 1, 'S2D': 2}
-_P8S2CM_GATHER_R0 = {'WEIGHT_TABLE': 1, 'CONST_INDICES': 2}
-_P8S2CM_IO_DIR = {'INPUT': 0, 'OUTPUT': 1, 'STATE_INOUT': 2}
-_P8S2CM_IO_LAYOUT = {'RAW': 0, 'NCHW': 1, 'NCL': 2, 'NHWC': 3, 'LOGICAL': 4}
-_P8S2CM_IO_PREPACK = {'NONE': 0, 'CH_PAD_NHWC': 1}
-_P8S2CM_WIRE_SCALARS = {'LP_CONSTANTS_MAGIC': 844120908, 'LP_CONSTANTS_VERSION': 2, 'LP_CONSTANTS_HEADER_BYTES': 64, 'LP_CONSTANTS_ALIGNMENT': 64, 'LP_OP_RECORD_MAGIC': 827346764, 'LP_OP_RECORD_VERSION': 1, 'LP_OP_RECORD_BYTES': 128, 'LP_OP_RECORD_USED_BYTES': 84, 'LP_OP_RECORD_TAIL_BYTES': 44, 'LP_OP_RECORD_SLOT_NONE': 65535, 'LP_OP_RECORD_SLOT_MAX': 6, 'LP_V6_IO_RECORD_BYTES': 64, 'LP_V6_IO_RECORD_NAME_BYTES': 24, 'LP_GEMM_PARAMS_VERSION': 1, 'LP_GEMM_PARAMS_BYTES': 128, 'LP_GEMM_PARAMS_FLAG_PER_CHANNEL': 1, 'LP_GEMM_PARAMS_FLAG_CANONICAL_ROW_MAJOR': 2, 'LP_GEMM_PARAMS_FLAG_ASYM_WEIGHT_ZP': 4, 'LP_GEMM_PARAMS_FLAG_TAIL_FROZEN': 8, 'LP_GEMM_PARAMS_FLAG_ALL_MASK': 15, 'LP_EPILOGUE_RECORD_BYTES': 12, 'LP_PAYLOAD_OP_KIND_GEMM': 1, 'LP_PAYLOAD_FLAG_PER_CHANNEL': 1, 'LP_PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS': 2, 'LP_PAYLOAD_ACT_TYPE_SHIFT': 8, 'LP_PAYLOAD_ACT_TYPE_MASK': 255, 'LP_PAYLOAD_FLAG_ALL_MASK': 65283}
-_P8S2CM_WIRE_FORMATS = {'LP_CONSTANTS_HEADER_FMT': '<16I', 'LP_OP_RECORD_FMT': '<IHBBBBHHH6H4H6H6I2h2b6B44x', 'LP_V6_IO_RECORD_FMT': '<BBBBIIIfIIII24sBBBB', 'LP_GEMM_PARAMS_FMT': '<IIIIIIIIIIIHHHHHHBBBBBBBBiiiiIIIIIIIIIIII', 'LP_EPILOGUE_RECORD_FMT': '<iiBbBB'}
-_P8S2CM_CONSTANTS_HEADER_FIELDS = ('magic', 'version', 'record_count', 'weights_offset', 'weights_size', 'epilogue_offset', 'epilogue_size', 'params_offset', 'params_size', 'aux_offset', 'aux_size', 'op_records_offset', 'op_records_size', 'io_records_offset', 'io_records_size', 'total_size')
-_P8S2CM_CONSTANTS_HEADER_OFFSETS = {'magic': 0, 'version': 4, 'record_count': 8, 'weights_offset': 12, 'weights_size': 16, 'epilogue_offset': 20, 'epilogue_size': 24, 'params_offset': 28, 'params_size': 32, 'aux_offset': 36, 'aux_size': 40, 'op_records_offset': 44, 'op_records_size': 48, 'io_records_offset': 52, 'io_records_size': 56, 'total_size': 60}
-_P8S2CM_OP_RECORD_FIELDS = ('magic', 'version', 'op_type', 'act_type', 'in_dtype', 'w_dtype', 'out_dtype', 'layer_flags', 'reserved_u16', 'in_h', 'in_w', 'in_c', 'out_h', 'out_w', 'out_c', 'm_padded', 'n_padded', 'k_padded', 'kernel_packed', 'input_slot', 'input2_slot', 'output_slot', 'weight_slot', 'epilogue_slot', 'reserved_slot', 'in_arena_off', 'in2_arena_off', 'out_arena_off', 'weight_pkg_off', 'epilogue_pkg_off', 'pads_packed', 'clamp_min', 'clamp_max', 'in_zp', 'out_zp', 'param0', 'param1', 'param2', 'param3', 'param4', 'param5')
-_P8S2CM_OP_RECORD_OFFSETS = {'magic': 0, 'version': 4, 'op_type': 6, 'act_type': 7, 'in_dtype': 8, 'w_dtype': 9, 'out_dtype': 10, 'layer_flags': 12, 'reserved_u16': 14, 'in_h': 16, 'in_w': 18, 'in_c': 20, 'out_h': 22, 'out_w': 24, 'out_c': 26, 'm_padded': 28, 'n_padded': 30, 'k_padded': 32, 'kernel_packed': 34, 'input_slot': 36, 'input2_slot': 38, 'output_slot': 40, 'weight_slot': 42, 'epilogue_slot': 44, 'reserved_slot': 46, 'in_arena_off': 48, 'in2_arena_off': 52, 'out_arena_off': 56, 'weight_pkg_off': 60, 'epilogue_pkg_off': 64, 'pads_packed': 68, 'clamp_min': 72, 'clamp_max': 74, 'in_zp': 76, 'out_zp': 77, 'param0': 78, 'param1': 79, 'param2': 80, 'param3': 81, 'param4': 82, 'param5': 83}
-_P8S2CM_V6_IO_RECORD_FIELDS = ('direction', 'dtype', 'zp', 'ndim', 'arena_offset', 'byte_size', 'row_stride_bytes', 'scale', 'shape0', 'shape1', 'shape2', 'shape3', 'name', 'layout', 'prepack_kind', 'prepack_pad_value', 'prepack_flags')
-_P8S2CM_V6_IO_RECORD_OFFSETS = {'direction': 0, 'dtype': 1, 'zp': 2, 'ndim': 3, 'arena_offset': 4, 'byte_size': 8, 'row_stride_bytes': 12, 'scale': 16, 'shape0': 20, 'shape1': 24, 'shape2': 28, 'shape3': 32, 'name': 36, 'layout': 60, 'prepack_kind': 61, 'prepack_pad_value': 62, 'prepack_flags': 63}
-_P8S2CM_GEMM_PARAMS_FIELDS = ('version', 'm', 'n', 'k', 'm_padded', 'n_padded', 'k_padded', 'm_tiles', 'n_tiles', 'k_tiles', 'tile_count', 'tile_m', 'tile_n', 'tile_k', 'simd_k', 'flags', 'reserved_u16', 'in_dtype', 'w_dtype', 'out_dtype', 'act_type', 'reserved_u8_0', 'reserved_u8_1', 'reserved_u8_2', 'reserved_u8_3', 'in_zp', 'out_zp', 'clamp_min', 'clamp_max', 'weight_offset', 'weight_bytes', 'weight_row_stride_bytes', 'epilogue_offset', 'epilogue_count', 'epilogue_record_bytes', 'weight_scale_ref', 'weight_scale_count', 'weight_zp_ref', 'weight_zp_count', 'in_scale_ref', 'out_scale_ref')
-_P8S2CM_GEMM_PARAMS_OFFSETS = {'version': 0, 'm': 4, 'n': 8, 'k': 12, 'm_padded': 16, 'n_padded': 20, 'k_padded': 24, 'm_tiles': 28, 'n_tiles': 32, 'k_tiles': 36, 'tile_count': 40, 'tile_m': 44, 'tile_n': 46, 'tile_k': 48, 'simd_k': 50, 'flags': 52, 'reserved_u16': 54, 'in_dtype': 56, 'w_dtype': 57, 'out_dtype': 58, 'act_type': 59, 'reserved_u8_0': 60, 'reserved_u8_1': 61, 'reserved_u8_2': 62, 'reserved_u8_3': 63, 'in_zp': 64, 'out_zp': 68, 'clamp_min': 72, 'clamp_max': 76, 'weight_offset': 80, 'weight_bytes': 84, 'weight_row_stride_bytes': 88, 'epilogue_offset': 92, 'epilogue_count': 96, 'epilogue_record_bytes': 100, 'weight_scale_ref': 104, 'weight_scale_count': 108, 'weight_zp_ref': 112, 'weight_zp_count': 116, 'in_scale_ref': 120, 'out_scale_ref': 124}
-_P8S2CM_EPILOGUE_FIELDS = ('effective_bias', 'mult', 'rshift', 'w_zp', 'flags', 'reserved')
-_P8S2CM_EPILOGUE_OFFSETS = {'effective_bias': 0, 'mult': 4, 'rshift': 8, 'w_zp': 9, 'flags': 10, 'reserved': 11}
 
 
 class TestCapabilityMatrix(unittest.TestCase):
@@ -1729,7 +1729,7 @@ class TestCapabilityMatrix(unittest.TestCase):
 
     # 6. Compiler architecture boundaries ----------------------------------------------------------
 
-    def test_07_compiler_architecture_boundaries_and_check_layers(self) -> None:
+    def test_07_compiler_architecture_boundaries(self) -> None:
         forbidden_roots = (
             "litenpu.driver", "litenpu.adapters", "litenpu.targets",
             "litenpu.test", "litenpu.bench", "litenpu.software",
@@ -1783,21 +1783,6 @@ class TestCapabilityMatrix(unittest.TestCase):
                      "LOWBIT_GROUP_SIZES"):
             self.assertIn(name, cap_imported)
 
-        result = cl.run_check(
-            cl.REPO_ROOT,
-            baseline=cl.load_baseline(cl.REPO_ROOT),
-            use_git=None,
-        )
-        self.assertTrue(result.ok)
-        self.assertEqual(result.non_baselined, [])
-        self.assertEqual(result.summary()["by_rule_non_baselined"], {})
-        cli = subprocess.run(
-            [sys.executable, "tools/check_layers.py"],
-            cwd=str(_REPO_ROOT), env=self.env,
-            capture_output=True, text=True, timeout=60, check=False,
-        )
-        self.assertEqual(cli.returncode, 0, f"{cli.stdout}\n{cli.stderr}")
-        self.assertIn("PASS", cli.stdout.upper())
 
     # 7. V-STATIC-P2 regression: configured GeometryRules PAD64/align evaluation ------------------
 
@@ -2287,27 +2272,27 @@ class TestCapabilityMatrix(unittest.TestCase):
 
         plan_spec = json.loads((_REPO_ROOT / "spec" / "plan_contract.json").read_text(encoding="utf-8"))
         enums = plan_spec["enums"]
-        self.assertEqual(list(enums["op_type"].items()), list(_P8S2CM_OP_TYPE_CANONICAL))
+        self.assertEqual(list(enums["op_type"].items()), list(P8S2_OP_TYPE_CANONICAL))
         self.assertEqual(len(enums["op_type"]), 32)
-        self.assertEqual(plan_spec["enum_aliases"], {"op_type": dict(_P8S2CM_OP_TYPE_ALIASES)})
-        self.assertEqual(enums["act_type"], _P8S2CM_ACT_TYPES)
-        self.assertEqual(enums["layer_flags"], _P8S2CM_LAYER_FLAGS)
-        self.assertEqual(enums["subflags"], _P8S2CM_SUBFLAGS)
-        self.assertEqual(enums["spatial_aux"], _P8S2CM_SPATIAL_AUX)
+        self.assertEqual(plan_spec["enum_aliases"], {"op_type": dict(P8S2_OP_TYPE_ALIASES)})
+        self.assertEqual(enums["act_type"], P8S2_ACT_TYPES)
+        self.assertEqual(enums["layer_flags"], P8S2_LAYER_FLAGS)
+        self.assertEqual(enums["subflags"], P8S2_SUBFLAGS)
+        self.assertEqual(enums["spatial_aux"], P8S2_SPATIAL_AUX)
         self.assertEqual(enums["norm_aux"], {"CAUSAL_ROW_INC": 1})
-        self.assertEqual(enums["layer_space"], _P8S2CM_LAYER_SPACE)
-        self.assertEqual(enums["transpose_subop"], _P8S2CM_TRANSPOSE_SUBOP)
-        self.assertEqual(enums["reduce_mode"], _P8S2CM_REDUCE_MODES)
+        self.assertEqual(enums["layer_space"], P8S2_LAYER_SPACE)
+        self.assertEqual(enums["transpose_subop"], P8S2_TRANSPOSE_SUBOP)
+        self.assertEqual(enums["reduce_mode"], P8S2_REDUCE_MODES)
         self.assertEqual(enums["resize_mode"], {"BILINEAR": 1})
-        self.assertEqual(enums["resize_coord"], _P8S2CM_RESIZE_COORDS)
-        self.assertEqual(enums["pad_mode"], _P8S2CM_PAD_MODES)
-        self.assertEqual(enums["d2s_flag"], _P8S2CM_D2S_FLAGS)
+        self.assertEqual(enums["resize_coord"], P8S2_RESIZE_COORDS)
+        self.assertEqual(enums["pad_mode"], P8S2_PAD_MODES)
+        self.assertEqual(enums["d2s_flag"], P8S2_D2S_FLAGS)
         self.assertEqual(enums["r0"], {"PAD64_IN2": 1})
         self.assertEqual(enums["softmax_r0"], {"CAUSAL_MASK": 1})
-        self.assertEqual(enums["gather_r0"], _P8S2CM_GATHER_R0)
-        self.assertEqual(enums["io_dir"], _P8S2CM_IO_DIR)
-        self.assertEqual(enums["io_layout"], _P8S2CM_IO_LAYOUT)
-        self.assertEqual(enums["io_prepack"], _P8S2CM_IO_PREPACK)
+        self.assertEqual(enums["gather_r0"], P8S2_GATHER_R0)
+        self.assertEqual(enums["io_dir"], P8S2_IO_DIR)
+        self.assertEqual(enums["io_layout"], P8S2_IO_LAYOUT)
+        self.assertEqual(enums["io_prepack"], P8S2_IO_PREPACK)
 
         wire = plan_spec["wire"]
         self.assertEqual(
@@ -2320,9 +2305,9 @@ class TestCapabilityMatrix(unittest.TestCase):
                          (844120908, 2, 64, 64, "<16I"))
         self.assertEqual(tuple(ch["regions"]),
                          ("weights", "epilogue", "params", "aux", "op_records", "io_records"))
-        self.assertEqual(tuple(f["name"] for f in ch["fields"]), _P8S2CM_CONSTANTS_HEADER_FIELDS)
+        self.assertEqual(tuple(f["name"] for f in ch["fields"]), P8S2_CONSTANTS_HEADER_FIELDS)
         self.assertEqual({f["name"]: f["offset"] for f in ch["fields"]},
-                         _P8S2CM_CONSTANTS_HEADER_OFFSETS)
+                         P8S2_CONSTANTS_HEADER_OFFSETS)
         self.assertTrue(all(f["size"] == 4 for f in ch["fields"]))
 
         op = wire["op_record"]
@@ -2331,15 +2316,15 @@ class TestCapabilityMatrix(unittest.TestCase):
              op["slot_none"], op["slot_max"], op["format"]),
             (827346764, 1, 128, 84, 44, 65535, 6, "<IHBBBBHHH6H4H6H6I2h2b6B44x"),
         )
-        self.assertEqual(tuple(f["name"] for f in op["fields"]), _P8S2CM_OP_RECORD_FIELDS)
+        self.assertEqual(tuple(f["name"] for f in op["fields"]), P8S2_OP_RECORD_FIELDS)
         self.assertEqual({f["name"]: f["offset"] for f in op["fields"]},
-                         _P8S2CM_OP_RECORD_OFFSETS)
+                         P8S2_OP_RECORD_OFFSETS)
         io = wire["v6_io_record"]
         self.assertEqual((io["bytes"], io["name_bytes"], io["format"]),
                          (64, 24, "<BBBBIIIfIIII24sBBBB"))
-        self.assertEqual(tuple(f["name"] for f in io["fields"]), _P8S2CM_V6_IO_RECORD_FIELDS)
+        self.assertEqual(tuple(f["name"] for f in io["fields"]), P8S2_V6_IO_RECORD_FIELDS)
         self.assertEqual({f["name"]: f["offset"] for f in io["fields"]},
-                         _P8S2CM_V6_IO_RECORD_OFFSETS)
+                         P8S2_V6_IO_RECORD_OFFSETS)
         gp = wire["gemm_params"]
         self.assertEqual((gp["version"], gp["bytes"], gp["format"]),
                          (1, 128, "<IIIIIIIIIIIHHHHHHBBBBBBBBiiiiIIIIIIIIIIII"))
@@ -2348,14 +2333,14 @@ class TestCapabilityMatrix(unittest.TestCase):
             "ASYM_WEIGHT_ZP": 4, "TAIL_FROZEN": 8,
         })
         self.assertEqual(gp["flag_all_mask"], 15)
-        self.assertEqual(tuple(f["name"] for f in gp["fields"]), _P8S2CM_GEMM_PARAMS_FIELDS)
+        self.assertEqual(tuple(f["name"] for f in gp["fields"]), P8S2_GEMM_PARAMS_FIELDS)
         self.assertEqual({f["name"]: f["offset"] for f in gp["fields"]},
-                         _P8S2CM_GEMM_PARAMS_OFFSETS)
+                         P8S2_GEMM_PARAMS_OFFSETS)
         ep = wire["epilogue_record"]
         self.assertEqual((ep["bytes"], ep["format"]), (12, "<iiBbBB"))
-        self.assertEqual(tuple(f["name"] for f in ep["fields"]), _P8S2CM_EPILOGUE_FIELDS)
+        self.assertEqual(tuple(f["name"] for f in ep["fields"]), P8S2_EPILOGUE_FIELDS)
         self.assertEqual({f["name"]: f["offset"] for f in ep["fields"]},
-                         _P8S2CM_EPILOGUE_OFFSETS)
+                         P8S2_EPILOGUE_OFFSETS)
         cp = wire["compute_payload"]
         self.assertEqual(
             (cp["op_kind_gemm"], cp["flags"], cp["act_type_shift"], cp["act_type_mask"],
@@ -2364,24 +2349,24 @@ class TestCapabilityMatrix(unittest.TestCase):
         )
 
         # Generated Python exports (constants + metadata containers).
-        self.assertEqual(list(plan_gen.LP_OP_TYPE_CODES.items()), list(_P8S2CM_OP_TYPE_CANONICAL))
-        self.assertEqual(plan_gen.LP_OP_TYPE_ALIASES, _P8S2CM_OP_TYPE_ALIASES)
-        self.assertEqual(list(plan_gen.LP_OP_TYPE_MEMBERS.items()), list(_P8S2CM_OP_TYPE_MEMBERS))
+        self.assertEqual(list(plan_gen.LP_OP_TYPE_CODES.items()), list(P8S2_OP_TYPE_CANONICAL))
+        self.assertEqual(plan_gen.LP_OP_TYPE_ALIASES, P8S2_OP_TYPE_ALIASES)
+        self.assertEqual(list(plan_gen.LP_OP_TYPE_MEMBERS.items()), list(P8S2_OP_TYPE_MEMBERS))
         group_specs = (
-            ("LP_ACT_TYPE_", _P8S2CM_ACT_TYPES, False),
-            ("LP_LAYER_FLAG_", _P8S2CM_LAYER_FLAGS, False),
-            ("LP_SUBFLAG_", _P8S2CM_SUBFLAGS, False),
-            ("LP_SPATIAL_AUX_", _P8S2CM_SPATIAL_AUX, False),
-            ("LP_LAYER_SPACE_", _P8S2CM_LAYER_SPACE, False),
-            ("LP_TRANSPOSE_SUBOP_", _P8S2CM_TRANSPOSE_SUBOP, False),
-            ("LP_REDUCE_MODE_", _P8S2CM_REDUCE_MODES, False),
-            ("LP_RESIZE_COORD_", _P8S2CM_RESIZE_COORDS, False),
-            ("LP_PAD_MODE_", _P8S2CM_PAD_MODES, False),
-            ("LP_D2S_FLAG_", _P8S2CM_D2S_FLAGS, False),
-            ("LP_GATHER_R0_", _P8S2CM_GATHER_R0, False),
-            ("LP_IO_DIR_", _P8S2CM_IO_DIR, False),
-            ("LP_IO_LAYOUT_", _P8S2CM_IO_LAYOUT, False),
-            ("LP_IO_PREPACK_", _P8S2CM_IO_PREPACK, False),
+            ("LP_ACT_TYPE_", P8S2_ACT_TYPES, False),
+            ("LP_LAYER_FLAG_", P8S2_LAYER_FLAGS, False),
+            ("LP_SUBFLAG_", P8S2_SUBFLAGS, False),
+            ("LP_SPATIAL_AUX_", P8S2_SPATIAL_AUX, False),
+            ("LP_LAYER_SPACE_", P8S2_LAYER_SPACE, False),
+            ("LP_TRANSPOSE_SUBOP_", P8S2_TRANSPOSE_SUBOP, False),
+            ("LP_REDUCE_MODE_", P8S2_REDUCE_MODES, False),
+            ("LP_RESIZE_COORD_", P8S2_RESIZE_COORDS, False),
+            ("LP_PAD_MODE_", P8S2_PAD_MODES, False),
+            ("LP_D2S_FLAG_", P8S2_D2S_FLAGS, False),
+            ("LP_GATHER_R0_", P8S2_GATHER_R0, False),
+            ("LP_IO_DIR_", P8S2_IO_DIR, False),
+            ("LP_IO_LAYOUT_", P8S2_IO_LAYOUT, False),
+            ("LP_IO_PREPACK_", P8S2_IO_PREPACK, False),
         )
         for prefix, mapping, _unused in group_specs:
             for name, val in mapping.items():
@@ -2390,28 +2375,28 @@ class TestCapabilityMatrix(unittest.TestCase):
         self.assertEqual(plan_gen.LP_RESIZE_MODE_BILINEAR, 1)
         self.assertEqual(plan_gen.LP_R0_PAD64_IN2, 1)
         self.assertEqual(plan_gen.LP_SOFTMAX_R0_CAUSAL_MASK, 1)
-        for name, val in _P8S2CM_WIRE_SCALARS.items():
+        for name, val in P8S2_WIRE_SCALARS.items():
             self.assertEqual(getattr(plan_gen, name), val, name)
-        for name, fmt in _P8S2CM_WIRE_FORMATS.items():
+        for name, fmt in P8S2_WIRE_FORMATS.items():
             self.assertEqual(getattr(plan_gen, name), fmt, name)
         self.assertEqual(plan_gen.LP_CONSTANTS_REGION_NAMES,
                          ("weights", "epilogue", "params", "aux", "op_records", "io_records"))
-        self.assertEqual(plan_gen.LP_CONSTANTS_HEADER_FIELDS, _P8S2CM_CONSTANTS_HEADER_FIELDS)
-        self.assertEqual(plan_gen.LP_CONSTANTS_HEADER_OFFSETS, _P8S2CM_CONSTANTS_HEADER_OFFSETS)
-        self.assertEqual(plan_gen.LP_OP_RECORD_FIELDS, _P8S2CM_OP_RECORD_FIELDS)
-        self.assertEqual(plan_gen.LP_OP_RECORD_OFFSETS, _P8S2CM_OP_RECORD_OFFSETS)
-        self.assertEqual(plan_gen.LP_V6_IO_RECORD_FIELDS, _P8S2CM_V6_IO_RECORD_FIELDS)
-        self.assertEqual(plan_gen.LP_V6_IO_RECORD_OFFSETS, _P8S2CM_V6_IO_RECORD_OFFSETS)
-        self.assertEqual(plan_gen.LP_GEMM_PARAMS_FIELDS, _P8S2CM_GEMM_PARAMS_FIELDS)
-        self.assertEqual(plan_gen.LP_GEMM_PARAMS_OFFSETS, _P8S2CM_GEMM_PARAMS_OFFSETS)
-        self.assertEqual(plan_gen.LP_EPILOGUE_RECORD_FIELDS, _P8S2CM_EPILOGUE_FIELDS)
-        self.assertEqual(plan_gen.LP_EPILOGUE_RECORD_OFFSETS, _P8S2CM_EPILOGUE_OFFSETS)
+        self.assertEqual(plan_gen.LP_CONSTANTS_HEADER_FIELDS, P8S2_CONSTANTS_HEADER_FIELDS)
+        self.assertEqual(plan_gen.LP_CONSTANTS_HEADER_OFFSETS, P8S2_CONSTANTS_HEADER_OFFSETS)
+        self.assertEqual(plan_gen.LP_OP_RECORD_FIELDS, P8S2_OP_RECORD_FIELDS)
+        self.assertEqual(plan_gen.LP_OP_RECORD_OFFSETS, P8S2_OP_RECORD_OFFSETS)
+        self.assertEqual(plan_gen.LP_V6_IO_RECORD_FIELDS, P8S2_V6_IO_RECORD_FIELDS)
+        self.assertEqual(plan_gen.LP_V6_IO_RECORD_OFFSETS, P8S2_V6_IO_RECORD_OFFSETS)
+        self.assertEqual(plan_gen.LP_GEMM_PARAMS_FIELDS, P8S2_GEMM_PARAMS_FIELDS)
+        self.assertEqual(plan_gen.LP_GEMM_PARAMS_OFFSETS, P8S2_GEMM_PARAMS_OFFSETS)
+        self.assertEqual(plan_gen.LP_EPILOGUE_RECORD_FIELDS, P8S2_EPILOGUE_FIELDS)
+        self.assertEqual(plan_gen.LP_EPILOGUE_RECORD_OFFSETS, P8S2_EPILOGUE_OFFSETS)
         for prefix, mapping in (
-            ("LP_CONSTANTS_HEADER_OFFSET_", _P8S2CM_CONSTANTS_HEADER_OFFSETS),
-            ("LP_OP_RECORD_OFFSET_", _P8S2CM_OP_RECORD_OFFSETS),
-            ("LP_V6_IO_RECORD_OFFSET_", _P8S2CM_V6_IO_RECORD_OFFSETS),
-            ("LP_GEMM_PARAMS_OFFSET_", _P8S2CM_GEMM_PARAMS_OFFSETS),
-            ("LP_EPILOGUE_RECORD_OFFSET_", _P8S2CM_EPILOGUE_OFFSETS),
+            ("LP_CONSTANTS_HEADER_OFFSET_", P8S2_CONSTANTS_HEADER_OFFSETS),
+            ("LP_OP_RECORD_OFFSET_", P8S2_OP_RECORD_OFFSETS),
+            ("LP_V6_IO_RECORD_OFFSET_", P8S2_V6_IO_RECORD_OFFSETS),
+            ("LP_GEMM_PARAMS_OFFSET_", P8S2_GEMM_PARAMS_OFFSETS),
+            ("LP_EPILOGUE_RECORD_OFFSET_", P8S2_EPILOGUE_OFFSETS),
         ):
             for field, val in mapping.items():
                 self.assertEqual(getattr(plan_gen, f"{prefix}{field.upper()}"), val)
@@ -2445,26 +2430,26 @@ class TestCapabilityMatrix(unittest.TestCase):
         # Python consumer parity: common.py enums/constants.
         self.assertEqual(
             list(common.OpType.__members__.items()),
-            list(_P8S2CM_OP_TYPE_MEMBERS),
+            list(P8S2_OP_TYPE_MEMBERS),
         )
         self.assertIs(common.OpType.SOFTMAX, common.OpType.SOFTMAX_FP32)
         self.assertEqual(list(common.ActType.__members__.items()),
-                         list(_P8S2CM_ACT_TYPES.items()))
+                         list(P8S2_ACT_TYPES.items()))
         self.assertEqual(
             {name: int(member) for name, member in common.LayerFlags.__members__.items()},
-            _P8S2CM_LAYER_FLAGS,
+            P8S2_LAYER_FLAGS,
         )
         for prefix, mapping in (
-            ("SUBFLAG_", _P8S2CM_SUBFLAGS),
-            ("SPATIAL_AUX_", _P8S2CM_SPATIAL_AUX),
-            ("LAYER_SPACE_", _P8S2CM_LAYER_SPACE),
-            ("TRANSPOSE_SUBOP_", _P8S2CM_TRANSPOSE_SUBOP),
-            ("REDUCE_MODE_", _P8S2CM_REDUCE_MODES),
-            ("RESIZE_COORD_", _P8S2CM_RESIZE_COORDS),
-            ("PAD_MODE_", _P8S2CM_PAD_MODES),
-            ("D2S_FLAG_", _P8S2CM_D2S_FLAGS),
-            ("GATHER_R0_", _P8S2CM_GATHER_R0),
-            ("IO_DIR_", _P8S2CM_IO_DIR),
+            ("SUBFLAG_", P8S2_SUBFLAGS),
+            ("SPATIAL_AUX_", P8S2_SPATIAL_AUX),
+            ("LAYER_SPACE_", P8S2_LAYER_SPACE),
+            ("TRANSPOSE_SUBOP_", P8S2_TRANSPOSE_SUBOP),
+            ("REDUCE_MODE_", P8S2_REDUCE_MODES),
+            ("RESIZE_COORD_", P8S2_RESIZE_COORDS),
+            ("PAD_MODE_", P8S2_PAD_MODES),
+            ("D2S_FLAG_", P8S2_D2S_FLAGS),
+            ("GATHER_R0_", P8S2_GATHER_R0),
+            ("IO_DIR_", P8S2_IO_DIR),
         ):
             for name, val in mapping.items():
                 self.assertEqual(getattr(common, f"{prefix}{name}"), val,
@@ -2480,19 +2465,19 @@ class TestCapabilityMatrix(unittest.TestCase):
             self.assertEqual(getattr(common, name), val, f"common.{name}")
         for name in ("RAW", "NCHW", "NCL"):
             self.assertEqual(getattr(common, f"IO_LAYOUT_{name}"),
-                             _P8S2CM_IO_LAYOUT[name])
+                             P8S2_IO_LAYOUT[name])
         for name in ("NHWC", "LOGICAL"):
             if hasattr(common, f"IO_LAYOUT_{name}"):
                 self.assertEqual(getattr(common, f"IO_LAYOUT_{name}"),
-                                 _P8S2CM_IO_LAYOUT[name])
+                                 P8S2_IO_LAYOUT[name])
 
         # Python consumer parity: plan_payload public wire constants/metadata.
         self.assertEqual(pp.CONSTANTS_MAGIC, 844120908)
         self.assertEqual(pp.CONSTANTS_VERSION, 2)
         self.assertEqual(pp.CONSTANTS_HEADER_BYTES, 64)
         self.assertEqual(pp.CONSTANTS_HEADER_FMT, "<16I")
-        self.assertEqual(pp.CONSTANTS_HEADER_FIELDS, _P8S2CM_CONSTANTS_HEADER_FIELDS)
-        self.assertEqual(dict(pp.CONSTANTS_HEADER_OFFSETS), _P8S2CM_CONSTANTS_HEADER_OFFSETS)
+        self.assertEqual(pp.CONSTANTS_HEADER_FIELDS, P8S2_CONSTANTS_HEADER_FIELDS)
+        self.assertEqual(dict(pp.CONSTANTS_HEADER_OFFSETS), P8S2_CONSTANTS_HEADER_OFFSETS)
         self.assertEqual(tuple(pp.CONSTANTS_REGION_NAMES),
                          ("weights", "epilogue", "params", "aux", "op_records", "io_records"))
         self.assertEqual(pp.CONSTANTS_ALIGNMENT_BYTES, 64)
@@ -2502,13 +2487,13 @@ class TestCapabilityMatrix(unittest.TestCase):
         self.assertEqual(pp.OP_RECORD_USED_BYTES, 84)
         self.assertEqual(pp.OP_RECORD_TAIL_BYTES, 44)
         self.assertEqual(pp.OP_RECORD_SLOT_NONE, 65535)
-        self.assertEqual(pp.OP_RECORD_FIELDS, _P8S2CM_OP_RECORD_FIELDS)
-        self.assertEqual(dict(pp.OP_RECORD_OFFSETS), _P8S2CM_OP_RECORD_OFFSETS)
+        self.assertEqual(pp.OP_RECORD_FIELDS, P8S2_OP_RECORD_FIELDS)
+        self.assertEqual(dict(pp.OP_RECORD_OFFSETS), P8S2_OP_RECORD_OFFSETS)
         self.assertEqual(pp.OP_RECORD_FMT, "<IHBBBBHHH6H4H6H6I2h2b6B44x")
         self.assertEqual(pp.V6_IO_RECORD_BYTES, 64)
         self.assertEqual(pp.V6_IO_RECORD_NAME_BYTES, 24)
         self.assertEqual(pp.V6_IO_RECORD_FMT, "<BBBBIIIfIIII24sBBBB")
-        self.assertEqual(pp.V6_IO_RECORD_FIELDS, _P8S2CM_V6_IO_RECORD_FIELDS)
+        self.assertEqual(pp.V6_IO_RECORD_FIELDS, P8S2_V6_IO_RECORD_FIELDS)
         self.assertEqual(pp.PAYLOAD_OP_KIND_GEMM, 1)
         self.assertEqual(pp.PAYLOAD_FLAG_PER_CHANNEL, 1)
         self.assertEqual(pp.PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS, 2)
@@ -2521,7 +2506,7 @@ class TestCapabilityMatrix(unittest.TestCase):
         self.assertEqual(pp.GEMM_PARAMS_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS, 2)
         self.assertEqual(pp.GEMM_PARAMS_FLAG_ASYM_WEIGHT_ZP, 4)
         self.assertEqual(pp.GEMM_PARAMS_FLAG_TAIL_FROZEN, 8)
-        self.assertEqual(dict(pp.GEMM_PARAMS_OFFSETS), _P8S2CM_GEMM_PARAMS_OFFSETS)
+        self.assertEqual(dict(pp.GEMM_PARAMS_OFFSETS), P8S2_GEMM_PARAMS_OFFSETS)
         self.assertEqual(pp.EPILOGUE_RECORD_BYTES, 12)
         self.assertEqual(pp.EPILOGUE_RECORD_FMT, "<iiBbBB")
 

@@ -43,13 +43,7 @@
 #define LITENPU_CONTEXT_BATCH_LOCAL_ITEMS 16u
 #endif
 
-#define LITENPU_CTX_MAX_SHAPE_DIM       0x7FFFFFFFLL
-#define LITENPU_CTX_COUNT_LIMIT         0xFFFFFFFFULL
-#define LITENPU_CTX_DIM_LIMIT_4         4u
-#define LITENPU_CTX_DIM_LIMIT_3         3u
-#define LITENPU_CTX_PACKED_SHIFT        1u
 #define LITENPU_CTX_HOST_ALLOC_ALIGN    64u
-#define LITENPU_CTX_IO_ALLOC_ALIGN      16u
 
 LITENPU_STATIC_ASSERT(sizeof(litenpu_exec_session_block_t) +
                       sizeof(struct litenpu_exec_core) <= LITENPU_POOL_SESSION_SLOT_BYTES,

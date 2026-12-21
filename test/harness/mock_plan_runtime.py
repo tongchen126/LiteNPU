@@ -230,7 +230,6 @@ DEFAULT_BO_BASE = 0
 _GEMM_PAYLOAD_BYTES = int(ps.LP_COMPUTE_PAYLOAD_BYTES)
 _TEMPLATE_BYTES = int(pp.HW_TILE_DESC_BYTES)
 _EPILOGUE_BYTES = int(pp.EPILOGUE_RECORD_BYTES)
-_MAX_U32 = 0xFFFFFFFF
 _SLOT_NONE = int(pp.OP_RECORD_SLOT_NONE)
 
 
@@ -1026,16 +1025,6 @@ def _tensor_descriptor_stride_elems(tensor: Any, dtype_code: int | None = None) 
     if elem_b <= 0 or row_stride_bytes <= 0 or (row_stride_bytes % elem_b) != 0:
         return None
     return row_stride_bytes // elem_b
-
-
-def _tensor_for_span(parsed: ps.ParsedPackage, slot: int, offset: int) -> list[Any]:
-    out: list[Any] = []
-    for tensor in parsed.tensors:
-        for span in tensor.spans:
-            if int(span.buffer_slot) == int(slot) and int(span.byte_offset) == int(offset):
-                out.append(tensor)
-                break
-    return out
 
 
 def _desc_shape(tensor: Any) -> tuple[int, int] | None:

@@ -6,11 +6,17 @@
 
 import json
 import os
+from pathlib import Path
 import shutil
 import struct
 import tempfile
 import unittest
 import subprocess
+import sys
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 import numpy as np
 
@@ -47,251 +53,37 @@ from litenpu.common import (
     quantize_multiplier,
     requantize_int32,
 )
-
-
-# P8.S2 op/wire contract expected values (independent literals audited against the pre-P8.S2 tree).
-
-_P8S2_OP_TYPE_CANONICAL: tuple[tuple[str, int], ...] = (
-    ("NOP", 0x00),
-    ("GEMM", 0x01),
-    ("CONV2D", 0x02),
-    ("DEPTHWISE_CONV2D", 0x03),
-    ("CONV_TRANSPOSE2D", 0x04),
-    ("BATCHED_MATMUL", 0x05),
-    ("QUANTIZE_INPUT", 0x10),
-    ("DEQUANTIZE_OUTPUT", 0x11),
-    ("MAXPOOL2D", 0x12),
-    ("AVGPOOL2D", 0x13),
-    ("GLOBAL_AVGPOOL2D", 0x14),
-    ("FLATTEN_RESHAPE", 0x15),
-    ("ELEMWISE_ADD", 0x16),
-    ("ARGMAX", 0x17),
-    ("SOFTMAX_FP32", 0x18),
-    ("ELEMWISE_MUL", 0x19),
-    ("LUT_ACT", 0x1A),
-    ("CONCAT", 0x1B),
-    ("SLICE", 0x1C),
-    ("RESIZE_NEAREST", 0x1D),
-    ("PAD", 0x1E),
-    ("TRANSPOSE_2D", 0x1F),
-    ("LAYERNORM", 0x20),
-    ("RMSNORM", 0x21),
-    ("GATHER", 0x22),
-    ("GLOBAL_MAXPOOL2D", 0x23),
-    ("RESIZE_BILINEAR", 0x24),
-    ("DEPTH_TO_SPACE", 0x25),
-    ("GROUPNORM", 0x26),
-    ("REDUCE_OP", 0x27),
-    ("WHERE_SELECT", 0x28),
-    ("PRELU", 0x29),
+from test.harness.contract_literals import (
+    P8S2_ACT_TYPES,
+    P8S2_CONSTANTS_HEADER_FIELDS,
+    P8S2_CONSTANTS_HEADER_OFFSETS,
+    P8S2_D2S_FLAGS,
+    P8S2_EPILOGUE_FIELDS,
+    P8S2_EPILOGUE_OFFSETS,
+    P8S2_GATHER_R0,
+    P8S2_GEMM_PARAMS_FIELDS,
+    P8S2_GEMM_PARAMS_OFFSETS,
+    P8S2_IO_DIR,
+    P8S2_IO_LAYOUT,
+    P8S2_IO_PREPACK,
+    P8S2_LAYER_FLAGS,
+    P8S2_LAYER_SPACE,
+    P8S2_OP_RECORD_FIELDS,
+    P8S2_OP_RECORD_OFFSETS,
+    P8S2_OP_TYPE_ALIASES,
+    P8S2_OP_TYPE_CANONICAL,
+    P8S2_OP_TYPE_MEMBERS,
+    P8S2_PAD_MODES,
+    P8S2_REDUCE_MODES,
+    P8S2_RESIZE_COORDS,
+    P8S2_SPATIAL_AUX,
+    P8S2_SUBFLAGS,
+    P8S2_TRANSPOSE_SUBOP,
+    P8S2_V6_IO_RECORD_FIELDS,
+    P8S2_V6_IO_RECORD_OFFSETS,
+    P8S2_WIRE_FORMATS,
+    P8S2_WIRE_SCALARS,
 )
-_P8S2_OP_TYPE_ALIASES: dict[str, str] = {"SOFTMAX": "SOFTMAX_FP32"}
-_P8S2_OP_TYPE_MEMBERS: tuple[tuple[str, int], ...] = (
-    ("NOP", 0x00),
-    ("GEMM", 0x01),
-    ("CONV2D", 0x02),
-    ("DEPTHWISE_CONV2D", 0x03),
-    ("CONV_TRANSPOSE2D", 0x04),
-    ("BATCHED_MATMUL", 0x05),
-    ("QUANTIZE_INPUT", 0x10),
-    ("DEQUANTIZE_OUTPUT", 0x11),
-    ("MAXPOOL2D", 0x12),
-    ("AVGPOOL2D", 0x13),
-    ("GLOBAL_AVGPOOL2D", 0x14),
-    ("FLATTEN_RESHAPE", 0x15),
-    ("ELEMWISE_ADD", 0x16),
-    ("ARGMAX", 0x17),
-    ("SOFTMAX_FP32", 0x18),
-    ("SOFTMAX", 0x18),
-    ("ELEMWISE_MUL", 0x19),
-    ("LUT_ACT", 0x1A),
-    ("CONCAT", 0x1B),
-    ("SLICE", 0x1C),
-    ("RESIZE_NEAREST", 0x1D),
-    ("PAD", 0x1E),
-    ("TRANSPOSE_2D", 0x1F),
-    ("LAYERNORM", 0x20),
-    ("RMSNORM", 0x21),
-    ("GATHER", 0x22),
-    ("GLOBAL_MAXPOOL2D", 0x23),
-    ("RESIZE_BILINEAR", 0x24),
-    ("DEPTH_TO_SPACE", 0x25),
-    ("GROUPNORM", 0x26),
-    ("REDUCE_OP", 0x27),
-    ("WHERE_SELECT", 0x28),
-    ("PRELU", 0x29),
-)
-
-_P8S2_ACT_TYPES: dict[str, int] = {"NONE": 0, "RELU": 1, "RELU6": 2, "CLAMP": 3}
-_P8S2_LAYER_FLAGS: dict[str, int] = {
-    "NONE": 0,
-    "HW_ACCELERATED": 1,
-    "PER_CHANNEL_REQ": 2,
-    "IM2COL_NEEDED": 4,
-    "IN_PLACE_ALIAS": 8,
-    "FUSED_LUT": 16,
-    "STRIDED_IN": 32,
-    "STRIDED_OUT": 64,
-    "BROADCAST_IN2": 128,
-    "ASYM_WEIGHT_ZP": 256,
-    "GROUP_QUANT": 512,
-    "TRANSPOSE_B": 1024,
-    "SPATIAL_IM2COL": 2048,
-    "PAD64_IN": 4096,
-    "PAD64_OUT": 8192,
-    "TILE_BLOCKED_IN": 16384,
-    "TILE_BLOCKED_OUT": 32768,
-}
-_P8S2_SUBFLAGS: dict[str, int] = {
-    "IN2_UINT8": 1,
-    "STRIDED_IN2": 2,
-    "PRE_LUT_UINT8": 4,
-    "POOL_EXCLUDE_PAD": 8,
-    "AXIS_H": 16,
-    "AXIS_W": 32,
-    "FLAT_STREAM": 64,
-    "DECONV_INTERLEAVE": 128,
-}
-_P8S2_SPATIAL_AUX: dict[str, int] = {
-    "GLOBAL_POOL": 1,
-    "EXCLUDE_PAD": 2,
-    "POOL_BYPASS": 4,
-    "CACHE_RESET": 8,
-}
-_P8S2_LAYER_SPACE: dict[str, int] = {
-    "IN_ONCHIP": 8192,
-    "IN2_ONCHIP": 16384,
-    "OUT_ONCHIP": 32768,
-}
-_P8S2_TRANSPOSE_SUBOP: dict[str, int] = {"MAT2D": 0, "SWAP_MID": 1}
-_P8S2_REDUCE_MODES: dict[str, int] = {"MEAN": 0, "MAX": 1, "MIN": 2, "SUM": 3}
-_P8S2_RESIZE_COORDS: dict[str, int] = {
-    "HALF_PIXEL": 0,
-    "ALIGN_CORNERS": 2,
-    "ASYMMETRIC": 4,
-}
-_P8S2_PAD_MODES: dict[str, int] = {"CONSTANT": 0, "EDGE": 1, "REFLECT": 2}
-_P8S2_D2S_FLAGS: dict[str, int] = {"CRD": 1, "S2D": 2}
-_P8S2_GATHER_R0: dict[str, int] = {"WEIGHT_TABLE": 1, "CONST_INDICES": 2}
-_P8S2_IO_DIR: dict[str, int] = {"INPUT": 0, "OUTPUT": 1, "STATE_INOUT": 2}
-_P8S2_IO_LAYOUT: dict[str, int] = {
-    "RAW": 0, "NCHW": 1, "NCL": 2, "NHWC": 3, "LOGICAL": 4,
-}
-_P8S2_IO_PREPACK: dict[str, int] = {"NONE": 0, "CH_PAD_NHWC": 1}
-
-# Wire scalar/flag/offset expected values (frozen v6 wire layout; no byte changes in P8.S2).
-_P8S2_WIRE_SCALARS: dict[str, int] = {
-    "LP_CONSTANTS_MAGIC": 844120908,
-    "LP_CONSTANTS_VERSION": 2,
-    "LP_CONSTANTS_HEADER_BYTES": 64,
-    "LP_CONSTANTS_ALIGNMENT": 64,
-    "LP_OP_RECORD_MAGIC": 827346764,
-    "LP_OP_RECORD_VERSION": 1,
-    "LP_OP_RECORD_BYTES": 128,
-    "LP_OP_RECORD_USED_BYTES": 84,
-    "LP_OP_RECORD_TAIL_BYTES": 44,
-    "LP_OP_RECORD_SLOT_NONE": 65535,
-    "LP_OP_RECORD_SLOT_MAX": 6,
-    "LP_V6_IO_RECORD_BYTES": 64,
-    "LP_V6_IO_RECORD_NAME_BYTES": 24,
-    "LP_GEMM_PARAMS_VERSION": 1,
-    "LP_GEMM_PARAMS_BYTES": 128,
-    "LP_GEMM_PARAMS_FLAG_PER_CHANNEL": 1,
-    "LP_GEMM_PARAMS_FLAG_CANONICAL_ROW_MAJOR": 2,
-    "LP_GEMM_PARAMS_FLAG_ASYM_WEIGHT_ZP": 4,
-    "LP_GEMM_PARAMS_FLAG_TAIL_FROZEN": 8,
-    "LP_GEMM_PARAMS_FLAG_ALL_MASK": 15,
-    "LP_EPILOGUE_RECORD_BYTES": 12,
-    "LP_PAYLOAD_OP_KIND_GEMM": 1,
-    "LP_PAYLOAD_FLAG_PER_CHANNEL": 1,
-    "LP_PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS": 2,
-    "LP_PAYLOAD_ACT_TYPE_SHIFT": 8,
-    "LP_PAYLOAD_ACT_TYPE_MASK": 255,
-    "LP_PAYLOAD_FLAG_ALL_MASK": 65283,
-}
-_P8S2_WIRE_FORMATS: dict[str, str] = {
-    "LP_CONSTANTS_HEADER_FMT": "<16I",
-    "LP_OP_RECORD_FMT": "<IHBBBBHHH6H4H6H6I2h2b6B44x",
-    "LP_V6_IO_RECORD_FMT": "<BBBBIIIfIIII24sBBBB",
-    "LP_GEMM_PARAMS_FMT": "<IIIIIIIIIIIHHHHHHBBBBBBBBiiiiIIIIIIIIIIII",
-    "LP_EPILOGUE_RECORD_FMT": "<iiBbBB",
-}
-_P8S2_CONSTANTS_HEADER_FIELDS: tuple[str, ...] = (
-    "magic", "version", "record_count", "weights_offset", "weights_size",
-    "epilogue_offset", "epilogue_size", "params_offset", "params_size",
-    "aux_offset", "aux_size", "op_records_offset", "op_records_size",
-    "io_records_offset", "io_records_size", "total_size",
-)
-_P8S2_CONSTANTS_HEADER_OFFSETS: dict[str, int] = {
-    "magic": 0, "version": 4, "record_count": 8, "weights_offset": 12,
-    "weights_size": 16, "epilogue_offset": 20, "epilogue_size": 24,
-    "params_offset": 28, "params_size": 32, "aux_offset": 36, "aux_size": 40,
-    "op_records_offset": 44, "op_records_size": 48, "io_records_offset": 52,
-    "io_records_size": 56, "total_size": 60,
-}
-_P8S2_OP_RECORD_FIELDS: tuple[str, ...] = (
-    "magic", "version", "op_type", "act_type", "in_dtype", "w_dtype",
-    "out_dtype", "layer_flags", "reserved_u16", "in_h", "in_w", "in_c",
-    "out_h", "out_w", "out_c", "m_padded", "n_padded", "k_padded",
-    "kernel_packed", "input_slot", "input2_slot", "output_slot", "weight_slot",
-    "epilogue_slot", "reserved_slot", "in_arena_off", "in2_arena_off",
-    "out_arena_off", "weight_pkg_off", "epilogue_pkg_off", "pads_packed",
-    "clamp_min", "clamp_max", "in_zp", "out_zp", "param0", "param1", "param2",
-    "param3", "param4", "param5",
-)
-_P8S2_OP_RECORD_OFFSETS: dict[str, int] = {
-    "magic": 0, "version": 4, "op_type": 6, "act_type": 7, "in_dtype": 8,
-    "w_dtype": 9, "out_dtype": 10, "layer_flags": 12, "reserved_u16": 14,
-    "in_h": 16, "in_w": 18, "in_c": 20, "out_h": 22, "out_w": 24, "out_c": 26,
-    "m_padded": 28, "n_padded": 30, "k_padded": 32, "kernel_packed": 34,
-    "input_slot": 36, "input2_slot": 38, "output_slot": 40, "weight_slot": 42,
-    "epilogue_slot": 44, "reserved_slot": 46, "in_arena_off": 48,
-    "in2_arena_off": 52, "out_arena_off": 56, "weight_pkg_off": 60,
-    "epilogue_pkg_off": 64, "pads_packed": 68, "clamp_min": 72, "clamp_max": 74,
-    "in_zp": 76, "out_zp": 77, "param0": 78, "param1": 79, "param2": 80,
-    "param3": 81, "param4": 82, "param5": 83,
-}
-_P8S2_V6_IO_RECORD_FIELDS: tuple[str, ...] = (
-    "direction", "dtype", "zp", "ndim", "arena_offset", "byte_size",
-    "row_stride_bytes", "scale", "shape0", "shape1", "shape2", "shape3",
-    "name", "layout", "prepack_kind", "prepack_pad_value", "prepack_flags",
-)
-_P8S2_V6_IO_RECORD_OFFSETS: dict[str, int] = {
-    "direction": 0, "dtype": 1, "zp": 2, "ndim": 3, "arena_offset": 4,
-    "byte_size": 8, "row_stride_bytes": 12, "scale": 16, "shape0": 20,
-    "shape1": 24, "shape2": 28, "shape3": 32, "name": 36, "layout": 60,
-    "prepack_kind": 61, "prepack_pad_value": 62, "prepack_flags": 63,
-}
-_P8S2_GEMM_PARAMS_FIELDS: tuple[str, ...] = (
-    "version", "m", "n", "k", "m_padded", "n_padded", "k_padded", "m_tiles",
-    "n_tiles", "k_tiles", "tile_count", "tile_m", "tile_n", "tile_k", "simd_k",
-    "flags", "reserved_u16", "in_dtype", "w_dtype", "out_dtype", "act_type",
-    "reserved_u8_0", "reserved_u8_1", "reserved_u8_2", "reserved_u8_3", "in_zp",
-    "out_zp", "clamp_min", "clamp_max", "weight_offset", "weight_bytes",
-    "weight_row_stride_bytes", "epilogue_offset", "epilogue_count",
-    "epilogue_record_bytes", "weight_scale_ref", "weight_scale_count",
-    "weight_zp_ref", "weight_zp_count", "in_scale_ref", "out_scale_ref",
-)
-_P8S2_GEMM_PARAMS_OFFSETS: dict[str, int] = {
-    "version": 0, "m": 4, "n": 8, "k": 12, "m_padded": 16, "n_padded": 20,
-    "k_padded": 24, "m_tiles": 28, "n_tiles": 32, "k_tiles": 36,
-    "tile_count": 40, "tile_m": 44, "tile_n": 46, "tile_k": 48, "simd_k": 50,
-    "flags": 52, "reserved_u16": 54, "in_dtype": 56, "w_dtype": 57,
-    "out_dtype": 58, "act_type": 59, "reserved_u8_0": 60, "reserved_u8_1": 61,
-    "reserved_u8_2": 62, "reserved_u8_3": 63, "in_zp": 64, "out_zp": 68,
-    "clamp_min": 72, "clamp_max": 76, "weight_offset": 80, "weight_bytes": 84,
-    "weight_row_stride_bytes": 88, "epilogue_offset": 92, "epilogue_count": 96,
-    "epilogue_record_bytes": 100, "weight_scale_ref": 104,
-    "weight_scale_count": 108, "weight_zp_ref": 112, "weight_zp_count": 116,
-    "in_scale_ref": 120, "out_scale_ref": 124,
-}
-_P8S2_EPILOGUE_FIELDS: tuple[str, ...] = (
-    "effective_bias", "mult", "rshift", "w_zp", "flags", "reserved",
-)
-_P8S2_EPILOGUE_OFFSETS: dict[str, int] = {
-    "effective_bias": 0, "mult": 4, "rshift": 8, "w_zp": 9,
-    "flags": 10, "reserved": 11,
-}
 
 
 class TestCommonABI(unittest.TestCase):
@@ -617,28 +409,28 @@ class TestCommonABI(unittest.TestCase):
                   encoding="utf-8") as fh:
             spec = json.load(fh)
         spec_op_type = list(spec["enums"]["op_type"].items())
-        self.assertEqual(spec_op_type, list(_P8S2_OP_TYPE_CANONICAL))
+        self.assertEqual(spec_op_type, list(P8S2_OP_TYPE_CANONICAL))
         self.assertEqual(len(spec_op_type), 32)
         self.assertEqual(len({code for _, code in spec_op_type}), 32)
-        self.assertEqual(spec["enum_aliases"], {"op_type": dict(_P8S2_OP_TYPE_ALIASES)})
+        self.assertEqual(spec["enum_aliases"], {"op_type": dict(P8S2_OP_TYPE_ALIASES)})
 
         # 33 OpType.__members__ / 32 unique codes, canonical order, alias identity.
         members = list(OpType.__members__.items())
         self.assertEqual(len(members), 33)
-        self.assertEqual(members, list(_P8S2_OP_TYPE_MEMBERS))
+        self.assertEqual(members, list(P8S2_OP_TYPE_MEMBERS))
         self.assertEqual(len(list(OpType)), 32)
         self.assertEqual(len({int(m.value) for m in OpType}), 32)
         self.assertIs(OpType.SOFTMAX, OpType.SOFTMAX_FP32)
         self.assertIs(OpType["SOFTMAX"], OpType["SOFTMAX_FP32"])
         self.assertEqual(int(OpType.SOFTMAX), 0x18)
         self.assertEqual([m.name for m in OpType],
-                         [name for name, _ in _P8S2_OP_TYPE_CANONICAL])
+                         [name for name, _ in P8S2_OP_TYPE_CANONICAL])
 
         # Generated Python exports: 32 canonical constants + SOFTMAX alias + tables.
-        self.assertEqual(list(plan_gen.LP_OP_TYPE_CODES.items()), list(_P8S2_OP_TYPE_CANONICAL))
-        self.assertEqual(plan_gen.LP_OP_TYPE_ALIASES, dict(_P8S2_OP_TYPE_ALIASES))
-        self.assertEqual(list(plan_gen.LP_OP_TYPE_MEMBERS.items()), list(_P8S2_OP_TYPE_MEMBERS))
-        for name, code in _P8S2_OP_TYPE_CANONICAL:
+        self.assertEqual(list(plan_gen.LP_OP_TYPE_CODES.items()), list(P8S2_OP_TYPE_CANONICAL))
+        self.assertEqual(plan_gen.LP_OP_TYPE_ALIASES, dict(P8S2_OP_TYPE_ALIASES))
+        self.assertEqual(list(plan_gen.LP_OP_TYPE_MEMBERS.items()), list(P8S2_OP_TYPE_MEMBERS))
+        for name, code in P8S2_OP_TYPE_CANONICAL:
             self.assertEqual(getattr(plan_gen, f"LP_OP_TYPE_{name}"), code, name)
         self.assertEqual(plan_gen.LP_OP_TYPE_SOFTMAX, plan_gen.LP_OP_TYPE_SOFTMAX_FP32)
         self.assertEqual(plan_gen.LP_OP_TYPE_SOFTMAX, 0x18)
@@ -649,7 +441,7 @@ class TestCommonABI(unittest.TestCase):
         }
         self.assertEqual(
             op_attrs,
-            {f"LP_OP_TYPE_{name}" for name, _ in _P8S2_OP_TYPE_CANONICAL}
+            {f"LP_OP_TYPE_{name}" for name, _ in P8S2_OP_TYPE_CANONICAL}
             | {"LP_OP_TYPE_SOFTMAX"},
         )
 
@@ -668,7 +460,7 @@ class TestCommonABI(unittest.TestCase):
                 c_ops[parts[1]] = parts[2]
         expected_c_ops = {
             f"LP_OP_TYPE_{name}": str(code) + "u"
-            for name, code in _P8S2_OP_TYPE_CANONICAL
+            for name, code in P8S2_OP_TYPE_CANONICAL
         }
         expected_c_ops["LP_OP_TYPE_SOFTMAX"] = "LP_OP_TYPE_SOFTMAX_FP32"
         self.assertEqual(c_ops, expected_c_ops)
@@ -697,7 +489,7 @@ class TestCommonABI(unittest.TestCase):
         def sa(expr: str, name: str) -> None:
             lines.append(f"LP_P8S2_SA({expr}, {name});")
 
-        for idx, (name, code) in enumerate(_P8S2_OP_TYPE_CANONICAL):
+        for idx, (name, code) in enumerate(P8S2_OP_TYPE_CANONICAL):
             sa(f"LP_OP_TYPE_{name} == {code}u", f"op_{idx}")
             sa(f"LITENPU_OP_{name} == {code}u", f"c_op_{idx}")
             self.assertEqual(getattr(plan_gen, f"LP_OP_TYPE_{name}"), code)
@@ -709,10 +501,10 @@ class TestCommonABI(unittest.TestCase):
         sa("LITENPU_OP_SET_BASE == (uint8_t)LITENPU_DESC_OP_SET_BASE", "desc_set_base")
         sa("LITENPU_OP_NOP_FENCE == (uint8_t)LITENPU_DESC_OP_NOP_FENCE", "desc_nop_fence")
 
-        for idx, (name, val) in enumerate(_P8S2_ACT_TYPES.items()):
+        for idx, (name, val) in enumerate(P8S2_ACT_TYPES.items()):
             sa(f"LP_ACT_TYPE_{name} == {val}u", f"act_{idx}")
             sa(f"LITENPU_ACT_{name} == {val}u", f"c_act_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_LAYER_FLAGS.items()):
+        for idx, (name, val) in enumerate(P8S2_LAYER_FLAGS.items()):
             sa(f"LP_LAYER_FLAG_{name} == {val}u", f"lf_{idx}")
         # Consumer layer-flag tokens preserved by cpu_step.h (legacy HW_ACCEL token + existing set).
         for name in (
@@ -720,11 +512,11 @@ class TestCommonABI(unittest.TestCase):
             "BROADCAST_IN2", "ASYM_WEIGHT_ZP", "GROUP_QUANT", "TRANSPOSE_B",
             "SPATIAL_IM2COL", "TILE_BLOCKED_IN", "TILE_BLOCKED_OUT",
         ):
-            sa(f"LITENPU_LAYER_FLAG_{name} == {_P8S2_LAYER_FLAGS[name]}u", f"c_lf_{name}")
+            sa(f"LITENPU_LAYER_FLAG_{name} == {P8S2_LAYER_FLAGS[name]}u", f"c_lf_{name}")
         sa("LITENPU_LAYER_FLAG_HW_ACCEL == 1u", "c_lf_hw_accel")
-        for idx, (name, val) in enumerate(_P8S2_SUBFLAGS.items()):
+        for idx, (name, val) in enumerate(P8S2_SUBFLAGS.items()):
             sa(f"LP_SUBFLAG_{name} == {val}u", f"sub_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_SUBFLAGS.items()):
+        for idx, (name, val) in enumerate(P8S2_SUBFLAGS.items()):
             if name == "STRIDED_IN2":
                 lines.append(
                     f"#ifdef LITENPU_SUBFLAG_{name}\n"
@@ -733,55 +525,55 @@ class TestCommonABI(unittest.TestCase):
                 )
             else:
                 sa(f"LITENPU_SUBFLAG_{name} == {val}u", f"c_sub_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_SPATIAL_AUX.items()):
+        for idx, (name, val) in enumerate(P8S2_SPATIAL_AUX.items()):
             sa(f"LP_SPATIAL_AUX_{name} == {val}u", f"saux_{idx}")
             sa(f"LITENPU_SPATIAL_AUX_{name} == {val}u", f"c_saux_{idx}")
         sa("LP_NORM_AUX_CAUSAL_ROW_INC == 1u", "norm_aux")
         sa("LITENPU_NORM_AUX_CAUSAL_ROW_INC == 1u", "c_norm_aux")
-        for idx, (name, val) in enumerate(_P8S2_LAYER_SPACE.items()):
+        for idx, (name, val) in enumerate(P8S2_LAYER_SPACE.items()):
             sa(f"LP_LAYER_SPACE_{name} == {val}u", f"lsp_{idx}")
             sa(f"LITENPU_LAYER_SPACE_{name} == {val}u", f"c_lsp_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_TRANSPOSE_SUBOP.items()):
+        for idx, (name, val) in enumerate(P8S2_TRANSPOSE_SUBOP.items()):
             sa(f"LP_TRANSPOSE_SUBOP_{name} == {val}u", f"tsp_{idx}")
             sa(f"LITENPU_TRANSPOSE_SUBOP_{name} == {val}u", f"c_tsp_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_REDUCE_MODES.items()):
+        for idx, (name, val) in enumerate(P8S2_REDUCE_MODES.items()):
             sa(f"LP_REDUCE_MODE_{name} == {val}u", f"red_{idx}")
             sa(f"LITENPU_REDUCE_MODE_{name} == {val}u", f"c_red_{idx}")
         sa("LP_RESIZE_MODE_BILINEAR == 1u", "rs_mode")
         sa("LITENPU_RESIZE_MODE_BILINEAR == 1u", "c_rs_mode")
-        for idx, (name, val) in enumerate(_P8S2_RESIZE_COORDS.items()):
+        for idx, (name, val) in enumerate(P8S2_RESIZE_COORDS.items()):
             sa(f"LP_RESIZE_COORD_{name} == {val}u", f"rs_c_{idx}")
             sa(f"LITENPU_RESIZE_COORD_{name} == {val}u", f"c_rs_c_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_PAD_MODES.items()):
+        for idx, (name, val) in enumerate(P8S2_PAD_MODES.items()):
             sa(f"LP_PAD_MODE_{name} == {val}u", f"pad_{idx}")
             sa(f"LITENPU_PAD_MODE_{name} == {val}u", f"c_pad_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_D2S_FLAGS.items()):
+        for idx, (name, val) in enumerate(P8S2_D2S_FLAGS.items()):
             sa(f"LP_D2S_FLAG_{name} == {val}u", f"d2s_{idx}")
             sa(f"LITENPU_D2S_FLAG_{name} == {val}u", f"c_d2s_{idx}")
         sa("LP_R0_PAD64_IN2 == 1u", "r0_pad64")
         sa("LP_SOFTMAX_R0_CAUSAL_MASK == 1u", "sm_r0")
         sa("LITENPU_SOFTMAX_R0_CAUSAL_MASK == 1u", "c_sm_r0")
-        for idx, (name, val) in enumerate(_P8S2_GATHER_R0.items()):
+        for idx, (name, val) in enumerate(P8S2_GATHER_R0.items()):
             sa(f"LP_GATHER_R0_{name} == {val}u", f"g_r0_{idx}")
             sa(f"LITENPU_GATHER_R0_{name} == {val}u", f"c_g_r0_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_IO_DIR.items()):
+        for idx, (name, val) in enumerate(P8S2_IO_DIR.items()):
             sa(f"LP_IO_DIR_{name} == {val}u", f"iod_{idx}")
             sa(f"LITENPU_IO_DIR_{name} == {val}u", f"c_iod_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_IO_LAYOUT.items()):
+        for idx, (name, val) in enumerate(P8S2_IO_LAYOUT.items()):
             sa(f"LP_IO_LAYOUT_{name} == {val}u", f"iol_{idx}")
             sa(f"LITENPU_IO_LAYOUT_{name} == {val}u", f"c_iol_{idx}")
-        for idx, (name, val) in enumerate(_P8S2_IO_PREPACK.items()):
+        for idx, (name, val) in enumerate(P8S2_IO_PREPACK.items()):
             sa(f"LP_IO_PREPACK_{name} == {val}u", f"iop_{idx}")
 
         # Generated wire scalar/flag macros + consumer C aliases.
-        for idx, (name, val) in enumerate(_P8S2_WIRE_SCALARS.items()):
+        for idx, (name, val) in enumerate(P8S2_WIRE_SCALARS.items()):
             sa(f"{name} == {val}u", f"wire_{idx}")
         for idx, (name, val) in enumerate((
-            ("LP_DEC_CONSTANTS_MAGIC", _P8S2_WIRE_SCALARS["LP_CONSTANTS_MAGIC"]),
+            ("LP_DEC_CONSTANTS_MAGIC", P8S2_WIRE_SCALARS["LP_CONSTANTS_MAGIC"]),
             ("LP_DEC_CONSTANTS_VERSION", 2),
             ("LP_DEC_CONSTANTS_HEADER_BYTES", 64),
             ("LP_DEC_CONSTANTS_ALIGNMENT", 64),
-            ("LP_DEC_OP_RECORD_MAGIC", _P8S2_WIRE_SCALARS["LP_OP_RECORD_MAGIC"]),
+            ("LP_DEC_OP_RECORD_MAGIC", P8S2_WIRE_SCALARS["LP_OP_RECORD_MAGIC"]),
             ("LP_DEC_OP_RECORD_VERSION", 1),
             ("LP_DEC_OP_RECORD_BYTES", 128),
             ("LP_DEC_OP_RECORD_USED_BYTES", 84),
@@ -805,29 +597,29 @@ class TestCommonABI(unittest.TestCase):
         )):
             sa(f"{name} == {val}u", f"cdec_{idx}")
         # All generated per-record offset macros and Python-visible field tables.
-        for idx, (field, val) in enumerate(_P8S2_CONSTANTS_HEADER_OFFSETS.items()):
+        for idx, (field, val) in enumerate(P8S2_CONSTANTS_HEADER_OFFSETS.items()):
             sa(f"LP_CONSTANTS_HEADER_OFFSET_{field.upper()} == {val}u", f"coff_{idx}")
-        for idx, (field, val) in enumerate(_P8S2_OP_RECORD_OFFSETS.items()):
+        for idx, (field, val) in enumerate(P8S2_OP_RECORD_OFFSETS.items()):
             sa(f"LP_OP_RECORD_OFFSET_{field.upper()} == {val}u", f"ooff_{idx}")
-        for idx, (field, val) in enumerate(_P8S2_V6_IO_RECORD_OFFSETS.items()):
+        for idx, (field, val) in enumerate(P8S2_V6_IO_RECORD_OFFSETS.items()):
             sa(f"LP_V6_IO_RECORD_OFFSET_{field.upper()} == {val}u", f"iooff_{idx}")
-        for idx, (field, val) in enumerate(_P8S2_GEMM_PARAMS_OFFSETS.items()):
+        for idx, (field, val) in enumerate(P8S2_GEMM_PARAMS_OFFSETS.items()):
             sa(f"LP_GEMM_PARAMS_OFFSET_{field.upper()} == {val}u", f"goff_{idx}")
-        for idx, (field, val) in enumerate(_P8S2_EPILOGUE_OFFSETS.items()):
+        for idx, (field, val) in enumerate(P8S2_EPILOGUE_OFFSETS.items()):
             sa(f"LP_EPILOGUE_RECORD_OFFSET_{field.upper()} == {val}u", f"eoff_{idx}")
 
         # Python generated tuple/format parity (so C macro tables match Python metadata).
-        self.assertEqual(getattr(plan_gen, "LP_CONSTANTS_HEADER_FIELDS"), _P8S2_CONSTANTS_HEADER_FIELDS)
-        self.assertEqual(getattr(plan_gen, "LP_CONSTANTS_HEADER_OFFSETS"), _P8S2_CONSTANTS_HEADER_OFFSETS)
-        self.assertEqual(getattr(plan_gen, "LP_OP_RECORD_FIELDS"), _P8S2_OP_RECORD_FIELDS)
-        self.assertEqual(getattr(plan_gen, "LP_OP_RECORD_OFFSETS"), _P8S2_OP_RECORD_OFFSETS)
-        self.assertEqual(getattr(plan_gen, "LP_V6_IO_RECORD_FIELDS"), _P8S2_V6_IO_RECORD_FIELDS)
-        self.assertEqual(getattr(plan_gen, "LP_V6_IO_RECORD_OFFSETS"), _P8S2_V6_IO_RECORD_OFFSETS)
-        self.assertEqual(getattr(plan_gen, "LP_GEMM_PARAMS_FIELDS"), _P8S2_GEMM_PARAMS_FIELDS)
-        self.assertEqual(getattr(plan_gen, "LP_GEMM_PARAMS_OFFSETS"), _P8S2_GEMM_PARAMS_OFFSETS)
-        self.assertEqual(getattr(plan_gen, "LP_EPILOGUE_RECORD_FIELDS"), _P8S2_EPILOGUE_FIELDS)
-        self.assertEqual(getattr(plan_gen, "LP_EPILOGUE_RECORD_OFFSETS"), _P8S2_EPILOGUE_OFFSETS)
-        for name, fmt in _P8S2_WIRE_FORMATS.items():
+        self.assertEqual(getattr(plan_gen, "LP_CONSTANTS_HEADER_FIELDS"), P8S2_CONSTANTS_HEADER_FIELDS)
+        self.assertEqual(getattr(plan_gen, "LP_CONSTANTS_HEADER_OFFSETS"), P8S2_CONSTANTS_HEADER_OFFSETS)
+        self.assertEqual(getattr(plan_gen, "LP_OP_RECORD_FIELDS"), P8S2_OP_RECORD_FIELDS)
+        self.assertEqual(getattr(plan_gen, "LP_OP_RECORD_OFFSETS"), P8S2_OP_RECORD_OFFSETS)
+        self.assertEqual(getattr(plan_gen, "LP_V6_IO_RECORD_FIELDS"), P8S2_V6_IO_RECORD_FIELDS)
+        self.assertEqual(getattr(plan_gen, "LP_V6_IO_RECORD_OFFSETS"), P8S2_V6_IO_RECORD_OFFSETS)
+        self.assertEqual(getattr(plan_gen, "LP_GEMM_PARAMS_FIELDS"), P8S2_GEMM_PARAMS_FIELDS)
+        self.assertEqual(getattr(plan_gen, "LP_GEMM_PARAMS_OFFSETS"), P8S2_GEMM_PARAMS_OFFSETS)
+        self.assertEqual(getattr(plan_gen, "LP_EPILOGUE_RECORD_FIELDS"), P8S2_EPILOGUE_FIELDS)
+        self.assertEqual(getattr(plan_gen, "LP_EPILOGUE_RECORD_OFFSETS"), P8S2_EPILOGUE_OFFSETS)
+        for name, fmt in P8S2_WIRE_FORMATS.items():
             self.assertEqual(getattr(plan_gen, name), fmt, name)
 
         lines.append("int litenpu_p8s2_c99_probe(void) { return 0; }")

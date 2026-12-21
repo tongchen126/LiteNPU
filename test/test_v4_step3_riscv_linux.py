@@ -33,7 +33,6 @@ from litenpu.common import get_build_dir, get_tool_env  # noqa: E402
 
 _RISCV_LINUX_DIR = _REPO_ROOT / "demo" / "riscv_linux"
 _DRIVER_DIR      = _REPO_ROOT / "driver"
-_APP_COMMON_DIR  = _REPO_ROOT / "demo" / "app_common"
 
 
 def _find_compiler(env_var: str = "CC", default_bin: str = "gcc") -> str | None:

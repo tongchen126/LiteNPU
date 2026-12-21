@@ -6,8 +6,8 @@
 
 """Host verification helpers for the `LiteNPU` IR and golden emulator tiers.
 
-This module retains shared ABI structs and error constants, 64-byte aligned buffers,
-CSR bitfield packers, independent Migen/LiteDRAM RTL protocol helpers, and the `ir` /
+This module retains shared v6 ABI ctypes structs and error constants, CSR bitfield
+packer re-exports, independent Migen/LiteDRAM RTL protocol helpers, and the `ir` /
 `emulator` reference entry points. The `mockplan` tier is implemented separately in
 :mod:`test.harness.mock_plan_runtime`.
 """
@@ -24,10 +24,8 @@ from litex.gen import LiteXModule
 from litedram.common import LiteDRAMNativePort
 
 from litenpu.common import (
-    LITENPU_ALIGN_BYTES,
     DType,
     HWFeature,
-    HWOpMode,
     HardwareConfig,
     pack_flags_word,
     pack_quant_word,
@@ -44,126 +42,14 @@ from litenpu.frontend import TensorDMA
 # Shared C Error Codes -----------------------------------------------------------------------------
 
 LITENPU_OK                    = 0
-LITENPU_ERR_NULL_PTR          = -1
 LITENPU_ERR_ALIGNMENT         = -2
 LITENPU_ERR_HW_CAPS_MISMATCH  = -8
-LITENPU_ERR_UNSUPPORTED_OP    = -9
-LITENPU_ERR_UNSUPPORTED_DTYPE = -10
 LITENPU_ERR_HAL_DMA           = -11
 LITENPU_ERR_HAL_CFG           = -12
-LITENPU_ERR_HAL_TIMEOUT       = -13
 LITENPU_ERR_BOUNDS            = -14
 
 
-# Shared C Runtime ABI Structs & Aligned Memory ----------------------------------------------------
-
-class CHwCaps(ctypes.Structure):
-    _fields_ = [
-        ("abi_version",        ctypes.c_uint8),
-        ("simd_k",             ctypes.c_uint8),
-        ("lanes_n",            ctypes.c_uint8),
-        ("dma_bytes",          ctypes.c_uint8),
-        ("tile_m",             ctypes.c_uint8),
-        ("tile_n",             ctypes.c_uint8),
-        ("tile_k",             ctypes.c_uint8),
-        ("num_engines",        ctypes.c_uint8),
-        ("dtype_mask",         ctypes.c_uint32),
-        ("feature_mask",       ctypes.c_uint32),
-        ("onchip_arena_bytes", ctypes.c_uint32),
-    ]
-
-
-class CLayerProf(ctypes.Structure):
-    _fields_ = [
-        ("total_cycles",      ctypes.c_uint32),
-        ("hw_cycles",         ctypes.c_uint32),
-        ("hw_stall_cycles",   ctypes.c_uint32),
-        ("im2col_cycles",     ctypes.c_uint32),
-        ("compact_cycles",    ctypes.c_uint32),
-        ("cpu_op_cycles",     ctypes.c_uint32),
-        ("cache_sync_cycles", ctypes.c_uint32),
-        ("tile_dispatches",   ctypes.c_uint32),
-    ]
-
-
-class CRunStats(ctypes.Structure):
-    _fields_ = [
-        ("hw_cycles",         ctypes.c_uint64),
-        ("hw_stall_cycles",   ctypes.c_uint64),
-        ("total_cycles",      ctypes.c_uint32),
-        ("hw_wall_cycles",    ctypes.c_uint32),
-        ("im2col_cycles",     ctypes.c_uint32),
-        ("compact_cycles",    ctypes.c_uint32),
-        ("cpu_op_cycles",     ctypes.c_uint32),
-        ("cache_sync_cycles", ctypes.c_uint32),
-        ("io_copy_cycles",    ctypes.c_uint32),
-        ("tile_dispatches",   ctypes.c_uint32),
-        ("cache_sync_count",  ctypes.c_uint32),
-        ("hw_layers",         ctypes.c_uint32),
-        ("cpu_layers",        ctypes.c_uint32),
-        ("profiled_layers",   ctypes.c_uint32),
-    ]
-
-
-class CContext(ctypes.Structure):
-    _fields_ = [
-        ("hdr",                ctypes.c_void_p),
-        ("layers",             ctypes.c_void_p),
-        ("weights_blob",       ctypes.c_void_p),
-        ("epilogue_blob",      ctypes.c_void_p),
-        ("arena",              ctypes.c_void_p),
-        ("layer_prof",         ctypes.POINTER(CLayerProf)),
-        ("layer_prof_cap",     ctypes.c_uint32),
-        ("arena_capacity",     ctypes.c_uint32),
-        ("pkg_total_bytes",    ctypes.c_uint32),
-        ("max_k_chunk",        ctypes.c_uint32),
-        ("arena_dirty_cpu_lo", ctypes.c_uint32),
-        ("arena_dirty_cpu_hi", ctypes.c_uint32),
-        ("hw_caps",            CHwCaps),
-        ("last_stats",         CRunStats),
-    ]
-
-
-class CTileDesc(ctypes.Structure):
-    _fields_ = [
-        ("in_base",        ctypes.c_void_p),
-        ("weight_base",    ctypes.c_void_p),
-        ("epi_base",       ctypes.c_void_p),
-        ("out_base",       ctypes.c_void_p),
-        ("in2_base",       ctypes.c_void_p),
-        ("lut_base",       ctypes.c_void_p),
-        ("in_row_stride",  ctypes.c_uint32),
-        ("out_row_stride", ctypes.c_uint32),
-        ("in2_stride",     ctypes.c_uint32),
-        ("k_len",          ctypes.c_uint32),
-        ("spatial_cfg",    ctypes.c_uint32),
-        ("window_cfg",     ctypes.c_uint32),
-        ("pad_zp_cfg",     ctypes.c_uint32),
-        ("op_mode",        ctypes.c_uint8),
-        ("accum_init",     ctypes.c_uint8),
-        ("accum_out",      ctypes.c_uint8),
-        ("per_channel",    ctypes.c_uint8),
-        ("in_dtype",       ctypes.c_uint8),
-        ("w_dtype",        ctypes.c_uint8),
-        ("out_dtype",      ctypes.c_uint8),
-        ("fused_lut",      ctypes.c_uint8),
-        ("asym_w_zp",      ctypes.c_uint8),
-        ("modifier_flag",  ctypes.c_uint8),
-        ("out_zp",         ctypes.c_int8),
-        ("clamp_min",      ctypes.c_int8),
-        ("clamp_max",      ctypes.c_int8),
-        ("m_valid",        ctypes.c_uint8),
-        ("spatial_im2col", ctypes.c_uint8),
-        ("reuse_epi",       ctypes.c_uint8),
-        ("sp_cache_reset",  ctypes.c_uint8),
-        ("tile_blocked_in", ctypes.c_uint8),
-        ("reuse_lut",       ctypes.c_uint8),
-        ("win_hi4",         ctypes.c_uint8),
-        ("tile_coord",     ctypes.c_uint32),
-        ("in2_raw_u32",    ctypes.c_uint32),
-        ("addr_space_cfg", ctypes.c_uint32),
-    ]
-
+# Shared C Runtime ABI Structs ---------------------------------------------------------------------
 
 class CHwTileDesc(ctypes.Structure):
     _fields_ = [
@@ -216,45 +102,7 @@ class CPackageIOBinding(ctypes.Structure):
     ]
 
 
-CV6IoRecord = CPackageIOBinding
 assert ctypes.sizeof(CPackageIOBinding) == 64
-
-
-class AlignedBuffer:
-    """64-byte aligned ctypes buffer backed by Python memory."""
-
-    def __init__(self, size_bytes: int, initial_bytes: bytes | None = None):
-        alloc_len  = max(size_bytes, 64) + LITENPU_ALIGN_BYTES
-        self._raw  = (ctypes.c_uint8 * alloc_len)()
-        base_addr  = ctypes.addressof(self._raw)
-        rem        = base_addr % LITENPU_ALIGN_BYTES
-        self.pad   = 0 if rem == 0 else (LITENPU_ALIGN_BYTES - rem)
-        self.addr  = base_addr + self.pad
-        self.size  = max(size_bytes, 64)
-        if initial_bytes is not None:
-            if len(initial_bytes) > self.size:
-                raise ValueError(f"Initial bytes ({len(initial_bytes)}) exceed buffer size ({self.size}).")
-            ctypes.memmove(self.addr, initial_bytes, len(initial_bytes))
-
-    def read_bytes(self, nbytes: int | None = None, offset: int = 0) -> bytes:
-        length = self.size if nbytes is None else nbytes
-        return ctypes.string_at(self.addr + offset, length)
-
-
-def hw_caps_from_config(cfg: HardwareConfig) -> CHwCaps:
-    return CHwCaps(
-        abi_version        = cfg.abi_version,
-        simd_k             = cfg.simd_k,
-        lanes_n            = cfg.lanes_n,
-        dma_bytes          = cfg.dma_bus_width // 8,
-        tile_m             = cfg.tile_m,
-        tile_n             = cfg.tile_n,
-        tile_k             = cfg.tile_k,
-        num_engines        = cfg.num_engines,
-        dtype_mask         = cfg.dtype_mask,
-        feature_mask       = cfg.feature_mask,
-        onchip_arena_bytes = cfg.onchip_arena_bytes,
-    )
 
 
 def retarget_hw_config(base_cfg: HardwareConfig, features: HWFeature | int | str) -> HardwareConfig:
@@ -272,36 +120,7 @@ def _np_dtype_from_code(dt_code: int) -> np.dtype:
 
 
 # CSR Bitfield Packing Helpers ---------------------------------------------------------------------
-# `pack_flags_word` / `pack_quant_word` are re-exported from `litenpu.common` (shared with demos);
-# `pack_win_cfg` / `pack_pad_zp` remain harness-local RTL protocol helpers.
-
-def pack_win_cfg(
-    kh: int,
-    kw: int,
-    sh: int = 1,
-    sw: int = 1,
-    dh: int = 1,
-    dw: int = 1,
-    aux: int = 0,
-) -> int:
-    return (
-        ((kh & 0xF) << 28) |
-        ((kw & 0xF) << 24) |
-        ((sh & 0xF) << 20) |
-        ((sw & 0xF) << 16) |
-        ((dh & 0xF) << 12) |
-        ((dw & 0xF) << 8)  |
-        (aux & 0xFF)
-    )
-
-
-def pack_pad_zp(pad_t: int, pad_l: int, in_zp: int, in2_zp: int = 0) -> int:
-    return (
-        ((pad_t & 0xFF) << 24) |
-        ((pad_l & 0xFF) << 16) |
-        ((in2_zp & 0xFF) << 8) |
-        (in_zp & 0xFF)
-    )
+# `pack_flags_word` / `pack_quant_word` are re-exported from `litenpu.common` (shared with demos).
 
 
 # Shared RTL Wrapper & Passive AXI-Stream Monitor --------------------------------------------------

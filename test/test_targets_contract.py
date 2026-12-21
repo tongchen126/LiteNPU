@@ -29,9 +29,12 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 from litenpu.common import get_build_dir, get_tool_env
 from litenpu.soc.board import (
@@ -125,6 +128,19 @@ def _skip_reason(target: Path) -> str | None:
         if not found:
             return "litex_boards.platforms.aliexpress_rk_xcku5p not installed."
     return None
+
+
+def _scripts_skip_reason() -> str:
+    """Explicit reason used when the `litex-boards` parser-style scripts are unavailable."""
+    return "litex-boards .github/scripts not found; parser-style check skipped."
+
+
+def _class_skip_reason(skipped: dict[str, str]) -> str | None:
+    """Deterministic class-level `SkipTest` reason for an all-skipped target set, else `None`."""
+    if not skipped:
+        return None
+    details = "; ".join(f"{stem}: {reason}" for stem, reason in sorted(skipped.items()))
+    return f"All board-target elaborations skipped (missing environment dependencies): {details}"
 
 
 def _is_pcie(target: Path) -> bool:
@@ -259,20 +275,54 @@ class TestTargetsContract(unittest.TestCase):
                     cls.failures[stem] = err
                 else:
                     cls.out[stem] = out
+        if cls.skipped:
+            warnings.warn(
+                "test_targets_contract: skipped targets: "
+                + "; ".join(f"{stem}: {reason}" for stem, reason in sorted(cls.skipped.items())),
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if not cls.out and not cls.failures and cls.skipped:
+            raise unittest.SkipTest(_class_skip_reason(cls.skipped))
 
     def _targets(self, *, pcie_only: bool = False) -> list[tuple[Path, Path]]:
         """(target script, output dir) of all elaborated targets."""
-        found = [(t, self.out[t.stem]) for t in _TARGETS if t.stem in self.out and (_is_pcie(t) or not pcie_only)]
-        if not found:
-            self.skipTest("No target could be elaborated in this environment.")
-        return found
+        selected = [t for t in _TARGETS if _is_pcie(t) or not pcie_only]
+        found = [(t, self.out[t.stem]) for t in selected if t.stem in self.out]
+        if found:
+            return found
+        selected_stems = {t.stem for t in selected}
+        matching_failures = sorted(
+            (stem, err) for stem, err in self.failures.items() if stem in selected_stems
+        )
+        matching_skipped = sorted(
+            (stem, reason) for stem, reason in self.skipped.items() if stem in selected_stems
+        )
+        non_pcie_out = any(not _is_pcie(t) and t.stem in self.out for t in _TARGETS)
+        if (
+            pcie_only
+            and selected
+            and non_pcie_out
+            and not matching_failures
+            and selected_stems <= set(self.skipped)
+        ):
+            self.skipTest(
+                "No PCIe target elaborated; skipped="
+                + "; ".join(f"{stem}: {reason}" for stem, reason in matching_skipped)
+            )
+        self.fail(
+            f"No target could be elaborated for selection (pcie_only={pcie_only}); "
+            f"failures={matching_failures!r} skipped={matching_skipped!r}"
+        )
 
     # 1. Parser style ------------------------------------------------------------------------------
 
     def test_00_parser_style_and_alignment(self) -> None:
         scripts = _scripts_dir()
         if scripts is None:
-            self.skipTest("litex-boards .github/scripts directory not found.")
+            reason = _scripts_skip_reason()
+            warnings.warn(reason, RuntimeWarning, stacklevel=2)
+            self.skipTest(reason)
         self.assertTrue(_TARGETS, f"No target scripts found in {_TARGETS_DIR}")
         for script_name, fn_name in (
             ("check_target_parser_style.py",     "check_target"),
@@ -287,10 +337,17 @@ class TestTargetsContract(unittest.TestCase):
 
     def test_01_all_targets_elaborate(self) -> None:
         self.assertEqual(self.failures, {}, "\n\n".join(f"{k}: {v}" for k, v in self.failures.items()))
-        self.assertTrue(
-            self.out or self.skipped,
-            "No target elaborated and none was skipped.",
-        )
+        self.assertTrue(_TARGETS, f"No target scripts found in {_TARGETS_DIR}")
+        targets_by_stem = {t.stem: t for t in _TARGETS}
+        for stem, reason in sorted(self.skipped.items()):
+            with self.subTest(skipped=stem):
+                self.assertIn(stem, targets_by_stem, f"Stale skipped target `{stem}`.")
+                self.assertTrue(reason.strip(), f"Empty skip reason for `{stem}`.")
+                self.assertEqual(
+                    _skip_reason(targets_by_stem[stem]), reason,
+                    f"Stale or unexplained skip reason for `{stem}`.",
+                )
+        self.assertTrue(self.out, "No target elaborated (failures are reported above).")
 
     # 2. System Monitor constants ------------------------------------------------------------------
 
@@ -485,6 +542,257 @@ class TestTargetsContract(unittest.TestCase):
         for bad in ("", "1abc", "ctrl", "a b", None):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 litenpu_pcie_csr_map(bad)
+
+    # Explicit dependency skip/warn/fail policy (no real elaboration) ------------------------------
+
+    def test_09_dependency_skip_policy(self) -> None:
+        tc = sys.modules[__name__]
+        # `_skip_reason`: xc7k70t checks the companion platform relative to the repo root.
+        base = get_build_dir("test_targets_contract", "skip_policy")
+        base.mkdir(parents=True, exist_ok=True)
+        xc7k = Path("xc7k70t_litenpu_pcie.py")
+        rk   = Path("rk_xcku5p_litenpu_pcie.py")
+        with tempfile.TemporaryDirectory(dir=str(base)) as tmp:
+            root = Path(tmp) / "repo"
+            with mock.patch.object(tc, "_REPO_ROOT", root):
+                reason = _skip_reason(xc7k)
+                self.assertIsNotNone(reason)
+                self.assertIn("boards/platforms/xc7k70t_hyvision_pcie_opt01.py", reason)
+                platform = root.parent / "boards" / "platforms" / "xc7k70t_hyvision_pcie_opt01.py"
+                platform.parent.mkdir(parents=True)
+                platform.write_text("", encoding="utf-8")
+                self.assertIsNone(_skip_reason(xc7k))
+        # `_skip_reason`: rk_xcku5p checks the optional litex-boards platform module.
+        rk_reason = "litex_boards.platforms.aliexpress_rk_xcku5p not installed."
+        for error in (None, ModuleNotFoundError("missing"), ImportError("missing"), ValueError("bad spec")):
+            patcher = (
+                mock.patch.object(tc.importlib.util, "find_spec", return_value=None)
+                if error is None
+                else mock.patch.object(tc.importlib.util, "find_spec", side_effect=error)
+            )
+            with patcher:
+                self.assertEqual(_skip_reason(rk), rk_reason)
+        with mock.patch.object(tc.importlib.util, "find_spec", return_value=mock.Mock(origin="litex_boards/__init__.py")):
+            self.assertIsNone(_skip_reason(rk))
+        self.assertIsNone(_skip_reason(Path("zynq_litenpu_axi.py")))
+
+        # `_class_skip_reason`: pure, sorted and deterministic.
+        self.assertIsNone(_class_skip_reason({}))
+        skipped_a = {"xc7k70t_litenpu_pcie": "missing parent", "rk_xcku5p_litenpu_pcie": "missing platform"}
+        skipped_b = dict(reversed(list(skipped_a.items())))
+        reason_a = _class_skip_reason(skipped_a)
+        self.assertEqual(reason_a, _class_skip_reason(skipped_b))
+        self.assertIsNotNone(reason_a)
+        for stem, why in skipped_a.items():
+            self.assertIn(stem, reason_a)
+            self.assertIn(why, reason_a)
+        self.assertLess(reason_a.index("rk_xcku5p_litenpu_pcie"), reason_a.index("xc7k70t_litenpu_pcie"))
+
+        def _case(targets: list[Path], elaborate):
+            calls: list[str] = []
+
+            class _Case(tc.TestTargetsContract):
+                @classmethod
+                def _elaborate(cls, target: Path) -> tuple[str, Path | None, str]:
+                    calls.append(target.stem)
+                    return elaborate(target)
+
+            return _Case, calls
+
+        def _setup(case_cls) -> tuple[unittest.SkipTest | None, list[warnings.WarningMessage]]:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                try:
+                    case_cls.setUpClass()
+                except unittest.SkipTest as exc:
+                    skip_exc = exc
+                else:
+                    skip_exc = None
+            return skip_exc, caught
+
+        def _skip_warnings(caught) -> list[str]:
+            return [
+                str(w.message) for w in caught
+                if issubclass(w.category, RuntimeWarning)
+                and str(w.message).startswith("test_targets_contract: skipped targets:")
+            ]
+
+        ok = Path("zynq_litenpu_axi.py")
+
+        # All targets dependency-skipped: explicit class SkipTest + deterministic warning.
+        skip_all = {xc7k.stem: "missing parent", rk.stem: "missing platform"}
+        Case, calls = _case([xc7k, rk], lambda t: self.fail("must not elaborate skipped targets"))
+        with mock.patch.object(tc, "_TARGETS", [xc7k, rk]), \
+             mock.patch.object(tc, "_skip_reason", side_effect=lambda t: skip_all.get(t.stem)):
+            exc, caught = _setup(Case)
+            self.assertIsInstance(exc, unittest.SkipTest)
+            self.assertEqual(calls, [])
+            self.assertEqual(Case.out, {})
+            self.assertEqual(Case.failures, {})
+            self.assertEqual(Case.skipped, skip_all)
+            self.assertIn("All board-target elaborations skipped", str(exc))
+            for stem, why in skip_all.items():
+                self.assertIn(stem, str(exc))
+                self.assertIn(why, str(exc))
+            skip_warnings = _skip_warnings(caught)
+            self.assertEqual(len(skip_warnings), 1)
+            for stem, why in skip_all.items():
+                self.assertIn(f"{stem}: {why}", skip_warnings[0])
+            self.assertLess(skip_warnings[0].index(rk.stem), skip_warnings[0].index(xc7k.stem))
+
+        # Partial skip + success: no class skip, out recorded, warning visible, `test_01` passes.
+        skip_partial = {xc7k.stem: "missing parent"}
+        Case, calls = _case([xc7k, ok], lambda t: (t.stem, Path("out") / t.stem, ""))
+        with mock.patch.object(tc, "_TARGETS", [xc7k, ok]), \
+             mock.patch.object(tc, "_skip_reason", side_effect=lambda t: skip_partial.get(t.stem)):
+            exc, caught = _setup(Case)
+            self.assertIsNone(exc)
+            self.assertEqual(calls, [ok.stem])
+            self.assertEqual(Case.out, {ok.stem: Path("out") / ok.stem})
+            self.assertEqual(Case.failures, {})
+            self.assertEqual(Case.skipped, skip_partial)
+            skip_warnings = _skip_warnings(caught)
+            self.assertEqual(len(skip_warnings), 1)
+            self.assertIn(f"{xc7k.stem}: missing parent", skip_warnings[0])
+            Case("test_01_all_targets_elaborate").test_01_all_targets_elaborate()
+
+        # Partial skip + all attempted failed: corrected condition must NOT class-skip; `test_01` fails.
+        Case, calls = _case([xc7k, ok], lambda t: (t.stem, None, f"{t.stem} elaboration failed"))
+        with mock.patch.object(tc, "_TARGETS", [xc7k, ok]), \
+             mock.patch.object(tc, "_skip_reason", side_effect=lambda t: skip_partial.get(t.stem)):
+            exc, caught = _setup(Case)
+            self.assertIsNone(exc)
+            self.assertEqual(Case.out, {})
+            self.assertEqual(set(Case.failures), {ok.stem})
+            self.assertEqual(Case.skipped, skip_partial)
+            self.assertEqual(len(_skip_warnings(caught)), 1)
+            with self.assertRaises(AssertionError) as cm:
+                Case("test_01_all_targets_elaborate").test_01_all_targets_elaborate()
+            self.assertIn("elaboration failed", str(cm.exception))
+
+        # No skips + all failed: no class skip, `test_01` fails.
+        Case, calls = _case([ok], lambda t: (t.stem, None, "all failed"))
+        with mock.patch.object(tc, "_TARGETS", [ok]), \
+             mock.patch.object(tc, "_skip_reason", return_value=None):
+            exc, caught = _setup(Case)
+            self.assertIsNone(exc)
+            self.assertEqual(Case.out, {})
+            self.assertEqual(Case.skipped, {})
+            self.assertEqual(_skip_warnings(caught), [])
+            with self.assertRaises(AssertionError) as cm:
+                Case("test_01_all_targets_elaborate").test_01_all_targets_elaborate()
+            self.assertIn("all failed", str(cm.exception))
+
+        # Zero targets/failures/skips: no class skip, `test_01` fails on targets/out.
+        Case, calls = _case([], lambda t: self.fail("must not elaborate"))
+        with mock.patch.object(tc, "_TARGETS", []), \
+             mock.patch.object(tc, "_skip_reason", return_value=None):
+            exc, caught = _setup(Case)
+            self.assertIsNone(exc)
+            self.assertEqual(calls, [])
+            self.assertEqual((Case.out, Case.failures, Case.skipped), ({}, {}, {}))
+            self.assertEqual(_skip_warnings(caught), [])
+            with self.assertRaises(AssertionError) as cm:
+                Case("test_01_all_targets_elaborate").test_01_all_targets_elaborate()
+            self.assertIn("No target scripts found", str(cm.exception))
+
+        # `test_01` rejects stale/unexplained skip entries.
+        Case, _ = _case([xc7k, ok], lambda t: (t.stem, Path("out") / t.stem, ""))
+        Case.out, Case.failures, Case.skipped = {ok.stem: Path("out") / ok.stem}, {}, {"ghost": "stale"}
+        with mock.patch.object(tc, "_TARGETS", [xc7k, ok]), \
+             mock.patch.object(tc, "_skip_reason", return_value=None):
+            with self.assertRaises(AssertionError) as cm:
+                Case("test_01_all_targets_elaborate").test_01_all_targets_elaborate()
+            self.assertIn("Stale skipped target", str(cm.exception))
+            Case.skipped = {xc7k.stem: "fabricated reason"}
+            with self.assertRaises(AssertionError) as cm:
+                Case("test_01_all_targets_elaborate").test_01_all_targets_elaborate()
+            self.assertIn("Stale or unexplained skip reason", str(cm.exception))
+
+        # `_targets()` selection and skip/fail policy.
+        non_pcie = Path("xc7k70t_litenpu_baremetal.py")
+        selection = sorted([xc7k, non_pcie, rk])
+        with mock.patch.object(tc, "_TARGETS", selection):
+            case = tc.TestTargetsContract("test_01_all_targets_elaborate")
+            out_map = {
+                xc7k.stem: Path("out/xc7k_pcie"),
+                non_pcie.stem: Path("out/xc7k_baremetal"),
+                rk.stem: Path("out/rk_pcie"),
+            }
+            case.out, case.failures, case.skipped = out_map, {}, {}
+            self.assertEqual(
+                case._targets(),
+                [(t, out_map[t.stem]) for t in selection],
+            )
+            self.assertEqual(
+                case._targets(pcie_only=True),
+                [(t, out_map[t.stem]) for t in selection if _is_pcie(t)],
+            )
+
+            # Empty out + failures: fail with details.
+            case.out, case.failures, case.skipped = {}, {xc7k.stem: "elaboration boom"}, {}
+            with self.assertRaises(AssertionError) as cm:
+                case._targets(pcie_only=True)
+            self.assertIn("pcie_only=True", str(cm.exception))
+            self.assertIn(xc7k.stem, str(cm.exception))
+            self.assertIn("elaboration boom", str(cm.exception))
+
+            # PCIe-only: all matching PCIe targets skipped, non-PCIe out present -> explicit skip.
+            case.out, case.failures = {non_pcie.stem: Path("out/xc7k_baremetal")}, {}
+            case.skipped = {xc7k.stem: "missing parent", rk.stem: "missing platform"}
+            with self.assertRaises(unittest.SkipTest) as cm:
+                case._targets(pcie_only=True)
+            self.assertIn("No PCIe target elaborated; skipped=", str(cm.exception))
+            self.assertIn(f"{rk.stem}: missing platform", str(cm.exception))
+            self.assertIn(f"{xc7k.stem}: missing parent", str(cm.exception))
+            self.assertLess(str(cm.exception).index(rk.stem), str(cm.exception).index(xc7k.stem))
+
+            # Mixed PCIe failure + skip must fail (skip decision only considers matching PCIe targets).
+            case.failures = {xc7k.stem: "pcie elaboration boom"}
+            case.skipped = {rk.stem: "missing platform"}
+            with self.assertRaises(AssertionError) as cm:
+                case._targets(pcie_only=True)
+            self.assertIn("pcie_only=True", str(cm.exception))
+            self.assertIn("pcie elaboration boom", str(cm.exception))
+            self.assertIn("missing platform", str(cm.exception))
+
+            # Non-PCIe empty out never skips.
+            case.out, case.failures = {}, {}
+            case.skipped = {xc7k.stem: "missing parent", rk.stem: "missing platform"}
+            with self.assertRaises(AssertionError) as cm:
+                case._targets()
+            self.assertIn("pcie_only=False", str(cm.exception))
+
+        # PCIe-only with zero PCIe targets (or no non-PCIe output) fails, never skips.
+        with mock.patch.object(tc, "_TARGETS", [non_pcie]):
+            case = tc.TestTargetsContract("test_01_all_targets_elaborate")
+            case.out, case.failures, case.skipped = {non_pcie.stem: Path("out/bm")}, {}, {}
+            with self.assertRaises(AssertionError) as cm:
+                case._targets(pcie_only=True)
+            self.assertIn("pcie_only=True", str(cm.exception))
+        with mock.patch.object(tc, "_TARGETS", [xc7k]):
+            case = tc.TestTargetsContract("test_01_all_targets_elaborate")
+            case.out, case.failures, case.skipped = {}, {}, {xc7k.stem: "missing parent"}
+            with self.assertRaises(AssertionError) as cm:
+                case._targets(pcie_only=True)
+            self.assertIn("pcie_only=True", str(cm.exception))
+
+        # `test_00`: missing litex-boards scripts warns + skips explicitly mentioning `.github/scripts`.
+        case = tc.TestTargetsContract("test_00_parser_style_and_alignment")
+        with mock.patch.object(tc, "_scripts_dir", return_value=None):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                with self.assertRaises(unittest.SkipTest) as cm:
+                    case.test_00_parser_style_and_alignment()
+        self.assertIn(".github/scripts", str(cm.exception))
+        self.assertTrue(
+            any(
+                issubclass(w.category, RuntimeWarning) and ".github/scripts" in str(w.message)
+                for w in caught
+            )
+        )
+        if _scripts_dir() is not None:
+            case.test_00_parser_style_and_alignment()
 
 
 if __name__ == "__main__":

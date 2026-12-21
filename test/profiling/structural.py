@@ -312,20 +312,6 @@ def _runner_total_out_rows(desc: LayerDesc) -> int:
     return int(desc.out_h) * int(desc.out_w)
 
 
-def _runner_total_in_rows(desc: LayerDesc) -> int:
-    op = int(desc.op_type)
-    if op == int(OpType.BATCHED_MATMUL):
-        b, m = _bmm_dims(desc)
-        return b * m
-    if op == int(OpType.TRANSPOSE_2D):
-        dims = _transpose_dims(desc)
-        if dims is not None:
-            return dims[0] * dims[1]
-    if op in (int(OpType.LAYERNORM), int(OpType.RMSNORM), int(OpType.SOFTMAX)):
-        return _norm_total_rows(desc)
-    return int(desc.in_h) * int(desc.in_w)
-
-
 def _runner_dst_stride(desc: LayerDesc, cfg: HardwareConfig) -> int:
     tn = max(int(cfg.tile_n), 1)
     base = align_up(int(desc.out_c), tn) if (int(desc.flags) & int(LayerFlags.STRIDED_OUT)) else int(desc.out_c)

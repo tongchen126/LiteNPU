@@ -43,6 +43,7 @@ from litenpu.compiler import (
     plan_schema as ps,
 )
 from test.harness import OnnxQDQGraphBuilder
+from tools import check_layers as cl
 from litenpu.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
@@ -123,15 +124,6 @@ _FORBIDDEN_NM_SYMBOLS = frozenset({
     "pthread_create",
     "pthread_mutex_lock",
 })
-
-
-def _strip_c_comments_and_strings(src: str) -> str:
-    """Replace C block/line comments and string/char literals with spaces."""
-    pattern = re.compile(
-        r'//.*?$|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
-        re.DOTALL | re.MULTILINE,
-    )
-    return pattern.sub(" ", src)
 
 
 def _tool_env() -> dict[str, str]:
@@ -1016,7 +1008,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
 
         for path in scan_files:
             raw = path.read_text(encoding="utf-8")
-            stripped = _strip_c_comments_and_strings(raw)
+            stripped = cl._strip_c_comments_and_strings(raw)
             if path.name == "litenpu_types.h":
                 stripped = re.sub(
                     r"#\s*ifdef\s+__KERNEL__.*?#\s*else\b",

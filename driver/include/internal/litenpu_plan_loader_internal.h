@@ -9,8 +9,8 @@
  * of the public driver API.
  *
  * Freestanding C99: the inline helpers here contain the single shared
- * implementations of unaligned little-endian wire reads/writes, CRC32,
- * FNV-1a64, UTF-8 validation, section/diagnostic helpers, wire unpackers, and
+ * implementations of unaligned little-endian wire reads, CRC32 update/table,
+ * UTF-8 validation, section/diagnostic helpers, wire unpackers, and
  * tensor-quant validation so validator and loader never maintain divergent
  * copies.
  */
@@ -49,7 +49,7 @@ typedef struct {
     uint64_t hash;
 } lp_ld_section_t;
 
-/* Shared Freestanding Wire / Hash / UTF-8 Helpers ---------------------------------------------- */
+/* Shared Freestanding Wire / CRC32 / UTF-8 Helpers --------------------------------------------- */
 
 static inline uint16_t lp_ldi_rd16(const uint8_t *p)
 {
@@ -68,20 +68,6 @@ static inline uint64_t lp_ldi_rd64(const uint8_t *p)
 {
     return (uint64_t)lp_ldi_rd32(p) |
            ((uint64_t)lp_ldi_rd32(p + 4) << 32);
-}
-
-static inline void lp_ldi_wr32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu);
-    p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-
-static inline void lp_ldi_wr64(uint8_t *p, uint64_t v)
-{
-    lp_ldi_wr32(p, (uint32_t)(v & 0xFFFFFFFFULL));
-    lp_ldi_wr32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFULL));
 }
 
 static inline void lp_ldi_zero_bytes(void *dst, size_t len)
@@ -164,33 +150,6 @@ static inline uint32_t lp_ldi_crc32_update(uint32_t crc, uint8_t byte)
     };
 
     return (crc >> 8) ^ crc32_table[(crc ^ (uint32_t)byte) & 0xFFu];
-}
-
-static inline uint32_t lp_ldi_crc32(const uint8_t *data, size_t len)
-{
-    uint32_t crc = 0xFFFFFFFFu;
-    size_t   i;
-
-    if (data == NULL || len == 0u) {
-        return 0u;
-    }
-    for (i = 0u; i < len; ++i) {
-        crc = lp_ldi_crc32_update(crc, data[i]);
-    }
-    return ~crc;
-}
-
-static inline uint64_t lp_ldi_fnv1a64(const uint8_t *data, size_t len)
-{
-    uint64_t h = LP_HW_GEOMETRY_HASH_FNV1A64_OFFSET_BASIS;
-    uint64_t prime = LP_HW_GEOMETRY_HASH_FNV1A64_PRIME;
-    size_t   i;
-
-    for (i = 0u; i < len; ++i) {
-        h ^= (uint64_t)data[i];
-        h *= prime;
-    }
-    return h;
 }
 
 static inline int lp_ldi_validate_utf8(const uint8_t *s, uint32_t len)

@@ -207,7 +207,6 @@ typedef struct {
 
 const char *litenpu_liveness_reason_str(int reason_code);
 int         litenpu_liveness_reason_rc(int reason_code);
-const char *litenpu_liveness_family_str(uint8_t family);
 
 /*
  * Analyze one IO record (selected by runtime input/output ordinal

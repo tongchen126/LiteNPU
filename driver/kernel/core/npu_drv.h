@@ -310,7 +310,6 @@ void npu_mem_release_file(struct npu_file *nf);
 
 /* Graph creation & validation (npu_graph.c) ---------------------------------------------------- */
 
-void npu_graph_get(struct npu_graph *g);
 void npu_graph_put(struct npu_graph *g);
 struct npu_graph *npu_graph_lookup_get(struct npu_file *nf, u32 handle, int *err_out);
 

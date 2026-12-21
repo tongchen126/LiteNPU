@@ -67,7 +67,6 @@ _REQUIRED_MATRIX_MODELS = (
 )
 _EXTRA_MODELS = ("micro_gemm_odd_m1",)
 _ALL_MODELS = _REQUIRED_MATRIX_MODELS + _EXTRA_MODELS
-_GEMM_MODELS = ("resnet18", "mobilenetv3_small", "bert_base", "vit_b16", "micro_gemm_odd_m1")
 _SLOT_OWNERS = (
     int(ps.BufferOwner.INPUT),
     int(ps.BufferOwner.WEIGHTS),

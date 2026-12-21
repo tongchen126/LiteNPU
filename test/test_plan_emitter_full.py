@@ -98,10 +98,6 @@ def _step_index_for_name(built: pb.BuiltV6Plan, name: str) -> int:
     raise AssertionError(f"layer {name!r} not found in normalized plan.")
 
 
-def _parse_model(built: pb.BuiltV6Plan) -> pb.V6CompileResult:
-    return pb.serialize_v6_plan(built)
-
-
 def _descriptors_for_step(parsed: ps.ParsedPackage, step_index: int) -> list[pp.TileTemplate]:
     step = parsed.steps[step_index]
     out = []

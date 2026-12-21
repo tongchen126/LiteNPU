@@ -60,9 +60,6 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.baseline = cl.load_baseline(cl.REPO_ROOT)
-        cls.repo_result = cl.check_repo(
-            cl.REPO_ROOT, baseline=cls.baseline, use_git=None
-        )
 
     def _assert_deterministic(self, findings: list[cl.Violation]) -> None:
         self.assertEqual(
@@ -71,100 +68,36 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "findings must be deterministically sorted and deduplicated",
         )
 
-    def test_00_real_repo_clean_without_new_rule_findings_or_baseline_entries(self):
+    def test_00_baseline_integrity_and_new_rule_absence(self):
         baseline_file = cl.REPO_ROOT / cl.BASELINE_REL
         self.assertTrue(
             baseline_file.is_file(),
             f"Missing baseline file: {cl.BASELINE_REL.as_posix()}",
         )
-        result = self.repo_result
-        details = "\n".join(
-            f"{v.path}:{v.line}: [{v.rule}] {v.message}"
-            for v in result.non_baselined[:30]
+        entries = self.baseline.get("exceptions", [])
+        self.assertIsInstance(entries, list)
+        self.assertTrue(
+            all(isinstance(entry, dict) for entry in entries),
+            "baseline exceptions must be objects",
         )
-        self.assertEqual(
-            result.non_baselined,
-            [],
-            f"Found {len(result.non_baselined)} non-baselined violation(s):\n{details}",
-        )
-        self.assertTrue(result.ok)
-        self.assertEqual(len(result.findings), len(result.baselined))
-        self.assertLessEqual(len(result.findings), 143)
-        baseline_entries = [
-            entry
-            for entry in self.baseline.get("exceptions", [])
-            if isinstance(entry, dict)
-        ]
-        self.assertLessEqual(len(baseline_entries), 50)
-
-        summary = result.summary()
-        for rule in (
-            *_NEW_PHASE3A_RULES,
-            *_NEW_PHASE3B_RULES,
-            *_NEW_PHASE4_RULES,
-            *_CPU_FALLBACK_FREEZE_RULES,
-            *_OWNERSHIP_RULES,
-            *_OPERATOR_METADATA_RULES,
-        ):
-            self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)
-        self.assertEqual(
-            [
-                v.to_dict()
-                for v in result.findings
-                if v.rule in (
-                    *_NEW_PHASE3A_RULES,
-                    *_NEW_PHASE3B_RULES,
-                    *_NEW_PHASE4_RULES,
-                    *_CPU_FALLBACK_FREEZE_RULES,
-                    *_OWNERSHIP_RULES,
-                    *_OPERATOR_METADATA_RULES,
-                )
-            ],
-            [],
-        )
-
-        legacy_reference_findings = [
-            v
-            for v in result.findings
-            if v.rule == cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE
-        ]
-        self.assertEqual(
-            legacy_reference_findings,
-            [],
-            "legacy LXSL references must remain fully removed",
-        )
-
+        baseline_entries = list(entries)
+        for entry in baseline_entries:
+            self.assertIsInstance(entry.get("rule"), str, entry)
+            self.assertIsInstance(entry.get("path"), str, entry)
+            self.assertTrue(entry.get("match") or entry.get("matches"), entry)
         baseline_rules = {entry.get("rule") for entry in baseline_entries}
-        self.assertTrue(
-            baseline_rules.isdisjoint(_NEW_PHASE3A_RULES),
-            f"new Phase 3A rules must not be baselined: "
-            f"{sorted(baseline_rules.intersection(_NEW_PHASE3A_RULES))}",
-        )
-        self.assertTrue(
-            baseline_rules.isdisjoint(_NEW_PHASE3B_RULES),
-            f"new Phase 3B rules must not be baselined: "
-            f"{sorted(baseline_rules.intersection(_NEW_PHASE3B_RULES))}",
-        )
-        self.assertTrue(
-            baseline_rules.isdisjoint(_NEW_PHASE4_RULES),
-            f"new Phase 4 rules must not be baselined: "
-            f"{sorted(baseline_rules.intersection(_NEW_PHASE4_RULES))}",
-        )
-        self.assertTrue(
-            baseline_rules.isdisjoint(_CPU_FALLBACK_FREEZE_RULES),
-            f"CPU fallback freeze rules must not be baselined: "
-            f"{sorted(baseline_rules.intersection(_CPU_FALLBACK_FREEZE_RULES))}",
-        )
-        self.assertTrue(
-            baseline_rules.isdisjoint(_OWNERSHIP_RULES),
-            f"ownership rules must not be baselined: "
-            f"{sorted(baseline_rules.intersection(_OWNERSHIP_RULES))}",
-        )
-        self.assertTrue(
-            baseline_rules.isdisjoint(_OPERATOR_METADATA_RULES),
-            f"operator-metadata rules must not be baselined: "
-            f"{sorted(baseline_rules.intersection(_OPERATOR_METADATA_RULES))}",
-        )
+        for rules, label in (
+            (_NEW_PHASE3A_RULES, "new Phase 3A rules must not be baselined"),
+            (_NEW_PHASE3B_RULES, "new Phase 3B rules must not be baselined"),
+            (_NEW_PHASE4_RULES, "new Phase 4 rules must not be baselined"),
+            (_CPU_FALLBACK_FREEZE_RULES, "CPU fallback freeze rules must not be baselined"),
+            (_OWNERSHIP_RULES, "ownership rules must not be baselined"),
+            (_OPERATOR_METADATA_RULES, "operator-metadata rules must not be baselined"),
+        ):
+            self.assertTrue(
+                baseline_rules.isdisjoint(rules),
+                f"{label}: {sorted(baseline_rules.intersection(rules))}",
+            )
         self.assertNotIn(
             cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
             baseline_rules,
@@ -1024,14 +957,6 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP, cl.OWNERSHIP_RULES
         )
         self.assertIn(cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP, cl.RULE_NAMES)
-        baseline_rules = {
-            entry.get("rule")
-            for entry in self.baseline.get("exceptions", [])
-            if isinstance(entry, dict)
-        }
-        self.assertNotIn(
-            cl.RULE_VALIDATOR_SUBMODULE_OWNERSHIP, baseline_rules
-        )
         manifest = cl.OWNERSHIP_MANIFEST
         section = manifest["validator_submodule_ownership"]
         self.assertEqual(section["activation"], "P8.S4")
@@ -1076,14 +1001,6 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             cl.OPERATOR_METADATA_RULES,
         )
         self.assertIn(cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR, cl.RULE_NAMES)
-        baseline_rule_names = {
-            entry.get("rule")
-            for entry in self.baseline.get("exceptions", [])
-            if isinstance(entry, dict)
-        }
-        self.assertNotIn(
-            cl.RULE_OPERATOR_METADATA_MANUAL_MIRROR, baseline_rule_names
-        )
         validator_rels = sorted(cl.PHASE3A_VALIDATOR_C_RELS)
         self.assertEqual(len(validator_rels), 5)
         for rel in validator_rels:
@@ -1298,14 +1215,6 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         legacy_rules = set(_LEGACY_BAN_RULES)
         ownership_rules = set(_OWNERSHIP_RULES)
         operator_metadata_rules = set(_OPERATOR_METADATA_RULES)
-        for entry in self.baseline.get("exceptions", []):
-            if isinstance(entry, dict):
-                self.assertNotIn(entry.get("rule"), new_rules, entry)
-                self.assertNotIn(entry.get("rule"), legacy_rules, entry)
-                self.assertNotIn(entry.get("rule"), ownership_rules, entry)
-                self.assertNotIn(
-                    entry.get("rule"), operator_metadata_rules, entry
-                )
 
         files = {
             "compiler/injected_template.py": (
@@ -1629,8 +1538,96 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 )
                 self._assert_deterministic(hits)
 
+        # Ported cases preserve the full legacy-LXSL token surface beyond the
+        # generic scanner probes above.
+        for rel_path, source, expected_symbol in (
+            (
+                "deploy/build_hw.py",
+                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware\n",
+                "legacy_lxsl",
+            ),
+            (
+                "deploy/bundle.py",
+                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware\n",
+                "legacy_lxsl",
+            ),
+            (
+                "bench/analyze_bottlenecks.py",
+                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware\n",
+                "legacy_lxsl",
+            ),
+            (
+                "deploy/fake.py",
+                "from litenpu.deploy import legacy_lxsl\n",
+                "legacy_lxsl",
+            ),
+            (
+                "software/__init__.py",
+                "Helper: `litenpu.deploy.legacy_lxsl` (`firmware/legacy_lxsl/firmware/`).\n",
+                "legacy_lxsl",
+            ),
+            (
+                "deploy/fake.py",
+                '"""Transitional helper files: deploy/legacy_lxsl.py and firmware/legacy_lxsl/."""\n',
+                "legacy_lxsl",
+            ),
+            (
+                "deploy/fake.py",
+                "from litenpu.deploy.transport import LXSLClient\n",
+                "LXSLClient",
+            ),
+            (
+                "deploy/fake.py",
+                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware  # LXSLClient\n",
+                "LXSLClient",
+            ),
+            (
+                "deploy/fake.py",
+                "LEGACY_LXSL = True\n",
+                "LEGACY_LXSL",
+            ),
+            (
+                "deploy/fake.py",
+                'path = "firmware/new_lxsl_scheduler"\n',
+                "new_lxsl_scheduler",
+            ),
+            (
+                "tools/fake.py",
+                "state = JobState.DONE\n",
+                "JobState",
+            ),
+            (
+                "driver/fake.c",
+                "#define LITENPU_SCHED_DEBUG_PROFILE 2\n",
+                "LITENPU_SCHED_DEBUG_PROFILE",
+            ),
+            (
+                "driver/fake.c",
+                "/* litenpu_hal_sw_set_caps / litenpu_hal_sw.c */\n",
+                "litenpu_hal_sw_set_caps",
+            ),
+            (
+                "docs/guide.md",
+                "Removed c_sw and xsim tiers.\n",
+                "c_sw",
+            ),
+        ):
+            with self.subTest(legacy_rel=rel_path, legacy_source=source):
+                hits = cl.scan_legacy_lxsl_references(rel_path, source)
+                self.assertTrue(hits, source)
+                self.assertIn(expected_symbol, {v.symbol for v in hits})
+                self.assertTrue(
+                    all(
+                        v.rule == cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE
+                        for v in hits
+                    ),
+                    hits,
+                )
+                self._assert_deterministic(hits)
+
         # Token boundaries and benign Vivado `xsim` tool-name prose must stay clean.
         for clean_source in (
+            "from litenpu.deploy import transport\n",
             "c_switches = 1\n",
             "cs_sw = 1\n",
             "migen_simulator = 1\n",
@@ -1706,7 +1703,6 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         ):
             with self.subTest(excluded=rel):
                 self.assertFalse(cl.is_legacy_source_scan_target(rel))
-        self.assertTrue(cl._is_legacy_lxsl_scan_target("tools/probe.py"))
 
         files = {
             "tools/probe.py": 'LEGACY = "LXSL"\n',
@@ -1791,6 +1787,33 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertEqual(
             {v.symbol for v in help_hit}, {"npu_dev://", "soc://"}
         )
+        help_all = cl.scan_legacy_uri_alias_references(
+            "deploy/fake.py",
+            'HELP = "Use npu_dev://0 or soc:// or litex://"\n',
+        )
+        self.assertEqual(
+            {v.symbol for v in help_all},
+            {"npu_dev://", "soc://", "litex://"},
+        )
+        self.assertTrue(
+            all(
+                v.rule == cl.RULE_PRODUCTION_LEGACY_URI_ALIAS
+                for v in help_all
+            ),
+            help_all,
+        )
+        for canonical_uri in (
+            'URI = "npu://0"\n',
+            'URI = "baremetal://0"\n',
+            'URI = "mock://"\n',
+        ):
+            with self.subTest(canonical_uri=canonical_uri):
+                self.assertEqual(
+                    cl.scan_legacy_uri_alias_references(
+                        "driver/ok.c", canonical_uri
+                    ),
+                    [],
+                )
         canonical = 'uris = ["npu://", "npu://0", "baremetal://", "mock://"]\n'
         self.assertEqual(
             cl.scan_legacy_uri_alias_references("driver/probe.c", canonical),
@@ -1913,12 +1936,13 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         """.split()
         for rel in removed_paths:
             with self.subTest(removed=rel):
+                matched = cl.removed_legacy_path_match(rel)
+                self.assertTrue(matched, f"expected removed path match for {rel}")
                 hits = cl.scan_removed_legacy_path(rel)
                 self.assertEqual(len(hits), 1, hits)
                 self.assertEqual(hits[0].rule, cl.RULE_LEGACY_PATH_REINTRODUCED)
                 self.assertEqual(hits[0].path, rel)
-                self.assertEqual(hits[0].symbol, cl.removed_legacy_path_match(rel))
-                self.assertTrue(hits[0].symbol)
+                self.assertEqual(hits[0].symbol, matched)
 
         allowed_paths = """
             software/__init__.py
@@ -2055,17 +2079,6 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
 
 
     def test_13_phase4_v6_only_clean_build_rules(self):
-        baseline_rules = {
-            entry.get("rule")
-            for entry in self.baseline.get("exceptions", [])
-            if isinstance(entry, dict)
-        }
-        self.assertTrue(
-            baseline_rules.isdisjoint(_NEW_PHASE4_RULES),
-            f"new Phase 4 rules must not be baselined: "
-            f"{sorted(baseline_rules.intersection(_NEW_PHASE4_RULES))}",
-        )
-
         for rel in (
             "compiler/lowering_context.py",
             "compiler/passes/pipeline.py",

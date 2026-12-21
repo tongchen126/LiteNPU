@@ -118,14 +118,6 @@ class OnnxQDQGraphBuilder:
         self._uid += 1
         return f"{prefix}_{self._uid}"
 
-    @property
-    def _np_act_dt(self):
-        return np.uint8 if self.act_dtype == DType.UINT8 else np.int8
-
-    @property
-    def _default_zp(self) -> int:
-        return 128 if self.act_dtype == DType.UINT8 else 0
-
     def const(self, name: str, val) -> str:
         uid_name = self._next_id(name)
         self.inits.append(numpy_helper.from_array(np.asarray(val), uid_name))

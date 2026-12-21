@@ -4,9 +4,25 @@ Reference for software APIs a LiteNPU deployment touches: the public C11 library
 (`liblitenpu`), the internal/static-link runtime API, the Linux kernel UAPI, the framework
 adapters, and the package binary ABI shared with firmware and the production PCIe boot ROM.
 The production runtime lives in `driver/`; the former soft-core runtime was removed in the
-Phase 3B clean build (Phase 0/1/2/3A/3B committed at `899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`; Phase 5 committed at `0e4b5da`).
-**Current P9.S3 working-tree status (Phase 8 complete and committed at `b785924`; P9.S1, P9.S2 and P9.S3 implementations in the working tree: shared adapter pure IO helper, non-test model/MNIST/CSR helpers with test-harness/bench-fixture re-exports, public `derive_dtypes_for_features`, canonical 23-field `hw_config` manifest via `HW_CONFIG_MANIFEST_KEYS`/`serialize_hw_config_manifest` with mapping-driven loader (legacy manifest/CSR aliases preserved, unknown keys ignored, malformed inputs rejected), and both `production_test_import` baseline exceptions removed -> 22 baseline entries, boot-ROM HAL requantization reuse (`litenpu_requantize_scalar`) plus CSR-offset/ABI-macro/requant/boot-magic/BAR parity tests, `check_layers.py` PASS findings=98 baselined=98 non_baselined=0; Phase 9 P9.S3 complete in the working tree; Phase 9 exit and commit pending; no Phase 9 commit claimed; Phase 7 baseline independently verified PASS — `V-STATIC-P7` `build/refactor/verify/P7/static/report.md` and split reports under `build/refactor/verify/P7/static/`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md` and split reports under `build/refactor/verify/P7/sim/`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites in `.contract`; host-only verification — no board/hardware test performed, ORCH post-P7 hardware test pending/separate, board timing remains Phase 8 `V-HW-FINAL`; no Phase 7 commit hash claimed):** Phase 0/1/2/3A/3B are committed (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`); Phase 5 is committed at `0e4b5da` and independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`); Phase 6 was independently verified PASS at its exit (`V-STATIC-P6` `build/refactor/verify/P6/static/report.md`, `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`: 48 suite-runs/47 distinct modules, 350 test-runs/344 distinct tests, 0 failures/errors/skips; no Phase 6 commit hash claimed). Phase 7 implementation (retained in the committed tree) adds: generator structural invariants and dynamic capability features from `spec/plan_contract.json` with `align_semantics: metadata_only` (hardcoded `_HWD_FEATURE_NAMES` removed; generated Python/C artifacts refreshed; templates/golden unchanged); loader Option A production context (`lp_plan_validate_v6_package_ctx()`/`lp_pkg_load_and_validate_ctx()`) evaluating every template with generated full-config rules and deterministic error mapping while structural-only validation is available by clearing `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG`; compiler emitter final `evaluate_descriptor(check_config=True)` self-check (`EMITTED_DESCRIPTOR_CONTRACT`, emitted bytes unchanged) and read-only boot-ROM contract-parity tests; kernel table-driven generated full-config validator with the legacy lint exemption removed (`_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` empty; 107-case/307-row Python/C/kernel/mock parity matrix, 301 mock rows + 6 documented uint8-caps overflow skips); kernel UAPI ABI v3 + graph-create v2 structural relocs and address-free TILE/OP_SET_BASE/OP_NOP_FENCE binding (v1 remains TILE-only/zero-reloc reject), `NPU_BATCH_SPREAD` removed/reserved-rejected (`-EOPNOTSUPP`; unknown `-EINVAL`), `GROUP_WAIT` mapped to `NPU_BATCH_GROUP_FENCE`, kernel graph handle cache/lifecycle (warm create once, destroy/stale invalidation, 0 leaks); MF-22 kernel inline fence/allocation reduction + exact/coalesced range `BO_SYNC` + `wait_seq`/IRQ/10 ms wait slice preserved and bounded W=4 runtime kernel batch group submission (one `submit_batch_ext`/one group wait per chunk, in-place workspace root grow keeps 3 root BOs, warm heap/BO alloc 0, 5-item 4+1 chunks, bounded staged cold allocations 3 calls/1280 B, serial W=1 fallback without `submit_batch_ext`); MF-23 backend batch scratch reuse (warm alloc 0), hash BO lookup (2048 BOs ~1.16–1.21 probes/lookup), zero-size `BO_SYNC` skip, per-BO lifecycle unchanged at 3 ioctls + 1 mmap (`BO_MAP` retained for UAPI-safe mmap offset, disclosed), runtime/session metrics/rollback; MF-24 baremetal range-aware cache with full-flush fallback (reference LiteX VexRiscv exposes no range D-cache APIs) and optional L2 range/`flush_l2_cache`; MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate and multi-IO fixes. Measured host/mock §5.7 targets: pure 1-seg 3 sync runs 13 ioctl-class (1 graph create+3 submit+3 wait+6 sync; baseline 15), hybrid 3-seg 3 runs 39 (3+9+9+18; baseline 45), 3-item batch cold core 9 / warm 8; real-backend cold total 19 includes disclosed one-time workspace-slice grow (+10: 3 `BO_CREATE`+3 `BO_MAP`+3 `BO_DESTROY`+1 `QUERY_DEVICE`, 3 mmap; warm <=9) and one-time backend heap allocations (`backend_heap_alloc=6`: pre-P7.S1 historical 5 `graph_create` temp arrays + 1 batch scratch (P7.S1 removed graph-create temp arrays); warm 0); model BOs 3 shared across contexts (delta 0), workspace 3 roots/context, 0 leaks, explicit range `BO_SYNC` (0 full-BO/zero-size sentinel); board timing remains Phase 8 `V-HW-FINAL`. The tree has **117 root `test/test_*.py` files** (13 Phase 7 suites, 11 later performance/hardening suites, 2 Phase 2 validator/loader suites, and the P8.S7/P8.S8 `test_operator_registry.py` operator-registry parity/manual-mirror suite listed in `test/README.md`); `test/test_v4_mf01_runner_baking.py` has a minimal test-only correction for direct-BO binding-setup `OP_SET_BASE` mock cycles (0-ULP/stats assertions unchanged; fresh PASS in `V-SIM-P7` runtime-cache, superseding the earlier W6 log). Split-verification evidence registry: `build/refactor/P7/EVIDENCE_REGISTRY.md`. Per user directive, `doc/` was left untouched and excluded from this docs pass. Host-only verification performed no board/hardware test (ORCH post-P7 hardware test pending/separate).
-**Phase 5 historical baseline (committed at `0e4b5da`; independently verified PASS — `V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`):** Phase 5 implements the production v6 runtime execution path: the mechanical serial `ExecutionPlan` executor (`litenpu_executor.c`), runner sync/async/batch/baking/static-descriptor execution, the public `litenpu_context_*` execution context API, per-context workspace admission/isolation over immutable shared model-owned BOs, BO pin/free `LITENPU_ERR_BUSY` lifecycle, exact workspace range sync (`litenpu_range_sync.c`), fused FP32 input layout+quantization and output dequant+layout staging (approved pure layout modules `litenpu_layout.c`, `litenpu_layout_f32.c`, `litenpu_layout_runtime.c` plus helper `litenpu_layout_view.c` called from `litenpu_exec_io.c`; all runtime layout/stride/tail/weight/tile/group transforms and geometry derivation are delegated to approved `lp_layout_*` helpers), public load diagnostics (`litenpu_load_diag_t`), explicit pool/config/registry interfaces (`litenpu_pool.c`, `litenpu_runtime_config.h`), per-core ONCHIP affinity/reservation/binding/reclaim plus BO metadata generation/binding `onchip_generation` reset isolation (`litenpu_runtime.c`, `litenpu_scheduler.c`; B-06), exact `DMA_COHERENT_IO` external-output publish-sync skip semantics, and scheduler deferred cancel/priority/cap/core reset/watchdog wiring. Local Phase 5 implementation/fix evidence remains under `build/refactor/P5/`. Phase 4 historical status (recorded for the Phase 4 tree): the v6-only compiler/loader implementation was independently verified at Phase 4 exit (`V-STATIC-P4`/`V-SIM-P4` reports under `build/refactor/verify/P4/`; full 41/41 3-tier sweep, 63 test files at that exit, one documented opt-in skip). The former Phase 4 execution boundary (all production execution APIs returning deterministic `-9 LITENPU_ERR_UNSUPPORTED_OP`) no longer applies: `-9` is now returned only for genuinely unsupported features or capability gates (for example `tile_loop.pipe_depth > 0`, `COMPACT_ROWS`, `LITENPU_BATCH_FLAG_SPREAD`, direct runner async on non-pure-HW plans, or unsupported layout/dtype cases), not for execution in general.
+Phase 3B clean build. Phases P1–P9 are committed (P1 `4dcd0dc`, P2 `141e6cf`, P3 `3671062`,
+P4 `45b2a1b`, P5 `6fea21c`, P6 `81be8df`, P7 `2e5d7ab`, P8 `b785924`, P9 `c5d2920`); Phase 10
+cleanup (P10.S1 guard/test/dead-code/rule-dedup) and documentation closeout (P10.S2) are
+complete and staged for the final Phase 10 commit of this refactor series; final phase-exit
+verification (`V-STATIC-P10`/`V-SIM-P10`/`PERF-P10`) and the Phase 10 commit remain integrator-owned
+(see git history and phase reports; no P10 commit hash is claimed here). See
+[`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md) for the commit table,
+P10.S1 dead-code/rule-dedup audit, and kept/rejected compatibility surfaces.
+
+The production v6 runtime executes through the mechanical serial `ExecutionPlan` executor
+(`litenpu_executor.c`), runner sync/async/batch/baking/static-descriptor execution, the public
+`litenpu_context_*` execution context API (`litenpu_session_*` remains thin sugar over the shared
+execution core), model-owned shared BOs, admission/isolation with `litenpu_load_diag_t`,
+BO pin/destroy lifetime, scheduler priority/aging/cancel/timeout/watchdog/core-reset/ONCHIP
+affinity/reservation/binding and reset-generation isolation, exact `DMA_COHERENT_IO` external
+sync-skip semantics, explicit pool/config/registry interfaces, range-aware sync, fused staging,
+capability/direct-IO paths, and the frozen C CPU fallback. `-9 LITENPU_ERR_UNSUPPORTED_OP` is
+reserved for genuine capability/contract gates. Host/software verification is host-only; final phase-exit gate status is integrator-owned and not asserted here. Board
+hardware timing/verification is out of scope and not claimed.
 
 Sources of truth used for this document (paths relative to the repository root):
 
@@ -65,7 +81,7 @@ What is shared across the three modes:
   (`driver/include/litenpu.h:344-356`, including `litenpu_tensor_view_init()`).
 * **Status codes and capability bits** — `LITENPU_ERR_*` / `LITENPU_FEAT_*`
   (`driver/include/litenpu.h:39-80`).
-* **Scheduling model** — current P9.S3 working tree: immutable v6 model with validated runtime
+* **Scheduling model** — current tree: immutable v6 model with validated runtime
   metadata and immutable shared model-owned BOs (weights/epilogue/constants for the canonical
   buffer slots), plus `litenpu_context_t` execution contexts (or session sugar) owning isolated
   workspace BOs, in-flight state, and error state. Distinct contexts on one model are
@@ -688,7 +704,7 @@ int litenpu_session_run_batch(litenpu_session_t *sess, const litenpu_batch_item_
                               litenpu_run_stats_t *stats_out);
 ```
 
-**Context and concurrency rules (Phase 5 implementation complete; independently verified PASS — `build/refactor/verify/P5/static/report.md`, `build/refactor/verify/P5/sim/report.md`):**
+**Context and concurrency rules:**
 `litenpu_context_t` is the public execution concurrency unit. Create one context per
 worker/thread/infer-request from an immutable `litenpu_model_t` (which must outlive it; model
 destroy is deferred until children detach). Distinct contexts on the same model may run
@@ -834,111 +850,140 @@ removed: `litenpu_emit_*` definitions/calls and `litenpu_cmd_builder_ops.c`/
 `HWTileDesc` emitter, and `litenpu_cmd_builder.c` is a 149-line graph container/reloc/finalize
 module (42 `driver/common/*.c` modules including the P6.S1 split runner owner modules;
 literal §5.7 raw grep 25/42 is informational only, not an
-acceptance claim). **P7.S1 shared reloc/binding authority:** the freestanding helper `driver/common/litenpu_reloc_binding.c` + `driver/include/internal/litenpu_reloc_binding.h` (kernel shared subset `LITENPU_DRIVER_KERNEL_SHARED_SRCS`, `check_layers.py` owner group `reloc_binding`/shared-header/known-source registration and manifest `reloc_binding_helper`) is the single relocation/binding semantic implementation for width32 TILE field whitelist/field-space mapping, width64 address-free `OP_SET_BASE` resolution/payload-zero checks, base/offset/bias value resolution/template patching, bounds/span/address-fit checks, table validation, and per-space READ/WRITE/NO_SYNC derivation consuming generated `lp_hwd_*` contract constants. Kernel `npu_graph.c` still independently validates every user descriptor/reloc and derives `space_access_flags`; `npu_queue.c` derives binding sync flags from validated descriptor access; `backend_npu_dev.c` forwards raw canonical UAPI `npu_graph_reloc_v2`-layout relocs plus BO handle/offset only (no runtime->v2 dialect translation or READ/WRITE/NO_SYNC flag synthesis); validator, loader, runtime, scheduler, baremetal, and mock share the same helper. Kernel-mode plan graph production (`litenpu_executor.c` graph builder + runner-owned canonical reloc scratch in `litenpu_runner_kg.c`, bounded `template_count * 24 B` for kernel-ops width64 plans) populates canonical raw width64 UAPI relocations for every `OP_SET_BASE` descriptor with plan `ABS_BASE`/`BASE_PLUS_OFFSET` kind/delta preserved and strips the template address payload to address-free zero before graph-key CRC calculation (stable warm cached handles for non-cacheable caller static descriptor buffers); runtime-relocated width32 TILE fields are not re-emitted (no double translation), base-reg/no-reloc plans carry zero relocations, and legacy scheduler `graph->relocs` is still rejected by the kernel backend. Exact-capacity caller `static_desc_buf` (`static_desc_cap == desc_need`) receives a dedicated runner-owned create-time host reloc-scratch allocation for kernel width64 plans (create-time host bytes + `template_count * 24 B`, warm allocation 0, caller descriptor buffer never overflowed); `litenpu_cmd_graph_reset` clears both `uapi_relocs` and `num_uapi_relocs`. UAPI (`driver/kernel/include/uapi/litenpu.h`), v6 plan/schema/descriptor/reloc bytes, golden bytes, and RTL are unchanged. P7.S1 adds no new ownership metric keys (`tools/ownership_metrics.py --stage P7.S1` retains the 9-key P6 active set, rc=0, `threshold_failures=[]`); P7.S2 activates scheduler/kernel_core/kernel_bus field/include rules with `pending_legacy=[]` while keeping the same active set/thresholds, P7.S3 activates the 3 single-owner metrics (12-key P7.S3/P7 active set) and P8.S4 activates `validator_submodule_violations=0` (13-key active set), P8.S7 activates `operator_registry_parity_failures=0` (14-key active set), P8.S8 activates `operator_metadata_manual_mirror_findings=0` from the zero-baseline `operator_metadata_manual_mirror` mirror guard (15-key active set), and P8/P10 are fully active with that 15-key set. P7.S1 contract/static-authority/kernel-parity tests extend existing root suites and explicit probe compile lists include `litenpu_reloc_binding.c`; root test file count is now 117.
+acceptance claim).
 
-Ownership/declaration-only header rules and the Phase 6 descriptor guards
+**Shared contracts and guards:** Ownership/declaration-only header rules and descriptor guards
 (`descriptor_emitter_reintroduction`, `descriptor_bitfield_mirror`,
-`kernel_handwritten_op_branch`; baseline 22 entries after P7.S2 removed the legacy kernel_core_userspace_include exception and P9.S1 removed both production_test_import adapter/demo exceptions) are enforced by
-`tools/check_layers.py` + `test_p3a_boundary_rules.py` + `test_phase6_lint_rules.py` and
-cross-module static body/pattern guards (including `test_layout_runtime_residuals.py`).
-P5.S2–P5.S4, P6.S1, P6.S2, P6.S3, P6.S4, P7.S1, P7.S2, and P7.S3 ownership guards add `OWNERSHIP_MANIFEST`/`OWNERSHIP_RULES`
-(`ownership_private_field_access`, `ownership_include_direction`,
-`session_shell_ownership`, `single_error_diag_owner_failures`,
-`runtime_probe_direct_field_access`, `prepared_graph_cross_layer_ptr`, `session_executor_direct_kops`, `graph_handle_owner_violation`, `validator_submodule_ownership`; never baselined) plus
-`tools/ownership_metrics.py --stage P5.S2`/`--stage P5.S3`/`--stage P5.S4`/`--stage P5`/`--stage P6.S1`/`--stage P6.S2`/`--stage P6.S3`/`--stage P6.S4`/`--stage P6`/`--stage P7.S1`/`--stage P7.S2`/`--stage P7.S3`/`--stage P7`/`--stage P8.S4`/`--stage P8.S5`/`--stage P8.S6`/`--stage P8.S7`/`--stage P8.S8`/`--stage P8.S9`/`--stage P8`/`--stage P10.S1`/`--stage P10.S2`/`--stage P10`
-deterministic JSON gates and `test/test_ownership_rules.py` synthetic positive/negative tests.
+`kernel_handwritten_op_branch`) plus ownership/operator/validator rules are enforced by
+`tools/check_layers.py` + guard suites (`test_architecture_boundaries.py` canonical cached gate,
+`test_p3a_boundary_rules.py`, `test_phase6_lint_rules.py`, `test_ownership_rules.py`,
+`test_operator_registry.py`, `test_layout_runtime_residuals.py`). `OWNERSHIP_MANIFEST`/`OWNERSHIP_RULES`
+(`ownership_private_field_access`, `ownership_include_direction`, `session_shell_ownership`,
+`single_error_diag_owner_failures`, `runtime_probe_direct_field_access`,
+`prepared_graph_cross_layer_ptr`, `session_executor_direct_kops`, `graph_handle_owner_violation`,
+`validator_submodule_ownership`; never baselined) and `OPERATOR_METADATA_RULES`
+(`operator_metadata_manual_mirror`; never baselined) are paired with the deterministic
+`tools/ownership_metrics.py --stage <id>` gate. Legal stages: `P5.S2`/`P5.S3`/`P5.S4`/`P5`,
+`P6.S1`–`P6.S4`/`P6`, `P7.S1`–`P7.S3`/`P7`, `P8.S1`–`P8.S9`/`P8`, `P10.S1`/`P10.S2`/`P10`;
+`P5.S1`/unknown exits rc=2; a threshold failure still writes JSON and exits rc=1; the full 15-key
+active set applies at `P8.S8`/`P8.S9`/`P8`/`P10.S1`/`P10.S2`/`P10` (`threshold_failures=[]`,
+12/12 complete representative call chains, `max_public_to_leaf_hops<=3`, `direct_bypass_calls=0`).
 
-**P7.S2 kernel/userspace scheduler boundary:** `driver/kernel/core/npu_queue.c` no longer includes `litenpu_internal.h` or dereferences userspace scheduler/device state (`ldev->cores`/`deferred_queue`/`job_slots`/`reserved`/`retired_*`); kernel core uses the narrow scheduler lifecycle APIs (`litenpu_sched_default_timeout_ms`, `litenpu_sched_watchdog_poll`, `litenpu_sched_release_begin`/`release_fence_locked`/`release_finish`) plus `litenpu_get_core_caps`/`litenpu_get_num_cores`. Kernel-shared build inputs are explicit in `driver/sources.mk`: `LITENPU_DRIVER_KERNEL_SHARED_SRCS` (bo, reloc_binding, scheduler, scheduler_wait), `LITENPU_DRIVER_KERNEL_SHARED_HDRS` (`litenpu_internal.h`), and `LITENPU_DRIVER_KERNEL_SHARED_INTERNAL_HDRS` (19 explicit internal headers staged by `driver/kernel/Makefile`; no wildcard); `check_layers.py` `kernel_shared` manifest validates those lists, kernel core/bus direct includes use an explicit allowed-header list (forbidding `litenpu_internal.h`, scheduler-private, runner/session/context/exec/model headers), and `litenpu_scheduler_internal.h` is restricted to scheduler owner files. The ownership manifest registers kernel-restricted scheduler/device/core-state/deferred/job-slot and session/context handle fields with pointer edges (`npu_dev.ldev -> litenpu_device_t`) and activates `scheduler`/`kernel_core`/`kernel_bus` at P7.S2; `tools/architecture_baseline.json` was narrowed at P7.S2 (legacy `kernel_core_userspace_include` exception removed; P9.S1 later removed both `production_test_import` adapter/demo exceptions leaving 22 entries; current `check_layers.py` PASS findings=98 baselined=98 non_baselined=0). `tools/ownership_metrics.py --stage P7.S2` keeps the fixed 9-key P6 active metric set/thresholds unchanged, enforces kernel/scheduler private-field/include zero via the activated groups, and reports `pending_legacy=[]` (scheduler-owned pending cleared); `--stage P7.S1`/`--stage P7.S2` active semantics are unchanged (9-key set; P7 metrics populated informationally); P7.S3/P7 activate the 12-key set with `prepared_graph_cross_layer_ptrs=0`/`session_executor_direct_kops=0`/`graph_handle_owner_violations=0` and `pending_legacy=[]`. **P7.S3 kernel batch/fence/graph-handle single-owner boundary:** scheduler thin APIs `litenpu_sched_is_kernel_backend`, `litenpu_sched_kernel_batch_supported`, `litenpu_sched_submit_batch_ext`, and `litenpu_sched_wait_fence_ext` carry kernel batch/fence delegation (alongside `litenpu_sched_ensure_kernel_graph`/`litenpu_sched_kernel_graph_release`/`litenpu_sched_kernel_graph_release_handle`); `litenpu_exec_core.c` batch orchestration and `litenpu_session.c`/`litenpu_executor.c` contain no direct `litenpu_kernel_backend_ops_t`/`kops` references and no `prepared_graph`/`prepared_bindings`/`kernel_graph_handle` internal pointer use. The runner kg cache is the single graph-handle owner: `litenpu_kernel_graph_key_t`/`litenpu_kernel_graph_entry_t`/`kg_cache` live only in runner-owned `litenpu_runner.h`/`litenpu_runner_private.h`/`litenpu_runner*.c`; `litenpu_runner_kernel_graph_cache_prepare`/`litenpu_runner_kernel_graph_cache_commit`/`litenpu_runner_kernel_graph_cache_release_uncached` plus `bind_request`/`commit_prepared`/`invalidate_active` centralize cache/commit/invalidate/release (stateless executor uses `litenpu_runner_t *graph_cache_owner`, `litenpu_exec_build_hw_graph_cached` takes no caller handle, and `litenpu_runner_async_t` request fields remain runner-owned internal/test boundary only). `driver/backends/backend_npu_dev.c` dropped the residual `litenpu_runner.h` include and `driver/backends/linux_file_io.c` uses public `litenpu.h` instead of `litenpu_session.h`; backend include-direction rules are active at P7.S3 (P9.S1 later removed both `production_test_import` adapter/demo exceptions leaving 22 baseline entries; current `check_layers.py` PASS findings=98 baselined=98 non_baselined=0). `check_layers.py` registers rules `prepared_graph_cross_layer_ptr`, `session_executor_direct_kops`, and `graph_handle_owner_violation` in `OWNERSHIP_RULES`/`RULE_NAMES` (never baselined) plus manifest `kernel_graph_boundary` (activation P7.S3, owner runner); `tools/ownership_metrics.py --stage P7.S3`/`--stage P7` activates the 12-key metric set (9 P6 keys + `prepared_graph_cross_layer_ptrs=0`, `session_executor_direct_kops=0`, `graph_handle_owner_violations=0`, real scanner counts, no `null`), P7.S1/P7.S2 keep the 9-key active set with P7 counts populated informationally, and P8.S4 activates validator submodule ownership (`validator_submodule_violations=0`, 13-key active set), P8.S7 activates `operator_registry_parity_failures=0` (14-key active set), P8.S8 activates `operator_metadata_manual_mirror_findings=0` from the zero-baseline `operator_metadata_manual_mirror` mirror guard (15-key active set), and P8/P10 are fully active with that 15-key set (`pending_legacy=[]`, 12/12 representative chains complete, `call_chain_max_hops<=3`, `direct_bypass_calls=0`). `test/test_ownership_rules.py` adds P7.S3 activation/manifest/scanner positive-negative/CLI-rc1-JSON tests, `test_architecture_boundaries.py` updates the exact `RULE_NAMES` set, and `test_p3a_boundary_rules.py` adds baseline-disjoint synthetic rule triggers. **P8 status (committed at `b785924`):** P8.S1/S2/S3/S4/S5/S6/S7/S8/S9 were completed and committed at `b785924`; P8.S9 docs/index closure is complete; Phase 9 P9.S1, P9.S2 and P9.S3 implementations are complete in the working tree (Phase 9 exit V-STATIC-P9/V-SIM-P9/PERF-P9 and commit pending; no Phase 9 commit claimed). P8.S1 adds the pure shared descriptor layout helper `compiler/desc_layout.py` (shared by `layout_normalize.py`/`plan_emitter.py`, forbidden to the oracle); P8.S2 adds `spec/plan_contract.json` `enums.op_type` (32 canonical names/codes, exact prior values) + `enum_aliases.op_type` (`SOFTMAX -> SOFTMAX_FP32`; 33 `OpType.__members__`, alias identity/order) plus closed operator flag/subflag/AUX/layout/IO enums and `wire` LCP2/LOP1/V6IoRecord/GemmParams/epilogue/compute-payload constants, with `tools/gen_contracts.py --check` validating uniqueness/aliases/closed wire layout and generating `compiler/_plan_contract_gen.py` (`LP_OP_TYPE_<CANONICAL>`, `LP_OP_TYPE_SOFTMAX` alias, `LP_OP_TYPE_CODES/ALIASES/MEMBERS` + wire/offset/format metadata) and `driver/include/internal/litenpu_plan_contract_gen.h` (numeric macros incl. alias; strict C99 static-assert probe); `common.py`, `litenpu_hw_regs.h`, `plan_decode.c/.h`, `cpu_step.h`, `plan_payload.py`, and `emulator.py` consume generated constants/aliases only (emulator remains constants-only with no shared math; oracle independence keeps `desc_layout` forbidden and allows only pure generated constants); P8.S2 interface/parity/negative tests live in `test/test_common_abi.py` (33 members/32 codes/alias identity, strict C99 static-assert probe over generated + consumer headers, flags/subflags/wire parity), `test/test_capability_matrix.py` (spec/generated/Python/C/consumer parity, duplicate-code/unknown-alias/alias-conflict/missing/extra generator fixture negatives, unchanged descriptor/golden byte hashes), and `test/test_step_kind_coverage.py` (32 canonical OpType map coverage/alias). P8.S3 mechanically splits the single-pass v6 package validator into five owner modules (`litenpu_plan_validator.c` plus `litenpu_plan_validator_plan.c`/`_reloc.c`/`_payload.c`/`_hardening.c`) behind declaration-only owner-internal `driver/include/internal/litenpu_plan_validator_internal.h`; `check_layers.py` registers all five sources/header in Phase 3A and `_KNOWN_COMMON_SRC`, applies the `litenpu_plan_validator*.c` layout-derivation prefix guard across all five modules, and adds the four new `.c` files/private header plus `litenpu_plan_validator_` prefix to the kernel core/bus forbidden sets (no new ownership rule/metric; `ownership_metrics.py --stage P8.S3` keeps the 12-key P7.S3/P7 active set); all nine direct validator harnesses compile/link all five modules through the shared `test.harness.validator_sources._validator_sources()` helper (re-exported from `test.harness`; P8.S5), and `test_kernel_validator_parity_matrix.py`/`test_phase6_lint_rules.py` use it for their five-module static/real-file checks; stale single-file validator comments are cleaned (comment-only in production C, token-identical), `test_phase6_lint_rules.py` covers all five validator `.c` files, and `test_p3a_boundary_rules.py` covers five-source prefix snapshots plus declaration-only header guard readiness; P8.S4 adds the zero-baseline `validator_submodule_ownership` rule (registered in `OWNERSHIP_RULES`/`RULE_NAMES`; manifest section registers the five validator owner groups `validator_main`/`validator_plan`/`validator_reloc`/`validator_payload`/`validator_hardening`, declaration-only owner-only `litenpu_plan_validator_internal.h`, and the 9 narrow cross-module APIs), enforces owner-only private-header includes and declaration-only body/mutable-global/function-macro rules plus cross-submodule static-helper/private-state/undeclared-call bans across all five `litenpu_plan_validator*.c`, folds the validator prefix layout-derivation hits into the same scanner, activates `validator_submodule_violations=0` (13-key P8.S4–S6 active set; P8.S7 adds `operator_registry_parity_failures=0` (14-key active set) and P8.S8 adds the zero-baseline `operator_metadata_manual_mirror_findings=0` mirror guard/metric (15-key active set)) with `ownership_metrics.py --stage P8.S4` rc=0/`threshold_failures=[]`, and adds `test_ownership_rules.py` P8.S4 manifest/scanner/metrics positive/negative tests plus `RULE_NAMES`/baseline-disjoint updates; error order/diagnostics and v6 schema/descriptor/reloc/plan/golden bytes are unchanged. No v6 schema/descriptor/reloc/plan/golden bytes changed; P8.S2 adds no new active ownership/operator metrics (existing P5–P7 active set unchanged; P8.S4 activates `validator_submodule_violations=0` (13-key active set), P8.S7 activates `operator_registry_parity_failures=0` (14-key active set), P8.S8 activates `operator_metadata_manual_mirror_findings=0` from the zero-baseline `operator_metadata_manual_mirror` mirror guard (15-key active set), and P8/P10 are fully active with that 15-key set). **P8.S6 operator metadata spec + generated tables (committed at `b785924`):** `spec/ops.json` (`schema_version` 1; unique layout: top-level `aliases`, 32 canonical `ops[]` entries with member-name-only `onnx_ops` lists and boolean `boundary_passthrough`, and 86 detailed top-level `onnx_ops[]` entries with closed diagnostic/liveness/frozen/role enums and `DequantizeLinear` as the single `dispatch=false` exception carrying `dispatch_note`) is validated by `tools/gen_contracts.py` `load_ops_spec` / `validate_ops_spec` / `render_contracts` / `--ops-spec` (explicit missing paths raise; only an omitted path with a missing fixture-root `spec/ops.json` falls back to the repo spec, matching `load_plan_spec`). `GENERATED_RELS` is now 9 with `compiler/_op_registry_gen.py` (`OP_REGISTRY`, `OP_CODES` referencing P8.S2 generated constants, `OP_ALIASES`, `OP_ORDER`, `ONNX_REGISTRY`, `ONNX_DISPATCH_OPS` (85), `ONNX_DISPATCH_EXCEPTIONS` (`dict[str,str]`, 1), `ONNX_NONLINEAR_OPS`, `ONNX_STATIC_CONST_OPS`, `OP_FROZEN_TOKENS`, `DIAGNOSTIC_GROUP_OPS`, `LIVENESS_FAMILY_OPS`) and `driver/include/internal/litenpu_op_registry_gen.h` (freestanding C99 static const tables + read-only inline `lp_op_registry_op_known()` / `lp_op_registry_liveness_family()`; no dynamic hooks/callbacks), both `DO NOT EDIT`. `tools/check_layers.py` exempts both generated files in `_HWD_GENERATED_CONTRACT_RELS` (and scans `_op_registry_gen.py` as approved pure generated data), `test_phase6_lint_rules.py` lists both generated exemptions, and `test_descriptor_contract_gen.py` / `test_capability_matrix.py` copy all three spec JSON files into fixture roots and cover 9-artifact tamper, fixture `spec/ops.json` tamper, legacy-root fallback, and explicit missing `--ops-spec` negatives. **P8.S7 operator metadata consumer migration + parity tests (committed at `b785924`):** `spec/ops.json` plus its 9 generated artifacts (`GENERATED_RELS=9`: the 7 earlier generated files plus `compiler/_op_registry_gen.py` and `driver/include/internal/litenpu_op_registry_gen.h`) are the single operator-metadata source, and the new thin pure-query `compiler/operators.py` (lazy export `litenpu.compiler.operators`; listed in `PHASE3A_APPROVED_PYTHON_RELS` as approved pure Python) is the single query truth source over those generated tables (no hand-maintained op/ONNX lists, no business logic, callbacks/hooks, or dynamic dispatch; mutable lookups return copies). `compiler/capabilities.py` builds `OperatorCapability`/`OnnxOpCapability` dataclasses/mappings from generated metadata via `operators` while keeping only feature predicates/fusion policy and the 3 hand policy sets (`_W4_DTYPE_CAPABLE_ONNX_OPS`, `_CORE_BASE_EPILOGUE_PRODUCERS`, `_CORE_BASE_BIAS_PRODUCERS`); `BOUNDARY_PASS_LAYER_OPS` is derived from `spec/ops.json` `boundary_passthrough` (canonical codes `{0,16,17,21}`, no literal). `compiler/compiler_diagnostics.py` diagnostic groups (`MAC`/`NORM`/`POINTWISE_SIMPLE`/`METADATA_CPU`), `compiler/onnx_frontend/utils.py` `_NONLINEAR_OPS`/`_STATIC_CONST_OPS`, and `compiler/frontend_onnx.py` dispatch keys (`_NODE_DISPATCH` keeps its 85 hand key->handler bindings and matches generated `ONNX_DISPATCH_OPS`; `DequantizeLinear` remains the single `ONNX_DISPATCH_EXCEPTIONS` `dict[str,str]` entry with exact spec note; 86 detailed ONNX ops total) derive from the generated registry. In C, `driver/common/litenpu_plan_validator_payload.c` calls generated `lp_op_registry_op_known()` (32-case switch removed) and `driver/common/litenpu_liveness.c` calls generated `lp_op_registry_liveness_family()` (family switch removed; unknown -> `UNKNOWN`, enum values unchanged). `test/test_operator_registry.py` adds non-tautological parity/tamper/negative coverage: spec<->generated Python/C<->`OpType`/aliases<->32 `OperatorCapability`/86 ONNX metadata fields<->diagnostic groups<->liveness all 256 codes<->frontend roles/dispatch/exception/nonlinear/static-const<->frozen P3 fallback sets<->`BOUNDARY_PASS_LAYER_OPS`<->7 exempt policy sets in spec/`OpType`<->`test/model_matrix` 27 ops/`test_step_kind_coverage` maps, plus the P8.S2 interface segment (33 `OpType` members/32 codes/alias identity/strict C99 probe/duplicate-code+unknown-alias+alias-conflict generator negatives). `tools/ownership_metrics.py --stage P8.S7` activates `operator_registry_parity_failures=0` as the 14-key active set (P8.S4 13 keys + parity); P8.S8 adds the zero-baseline `operator_metadata_manual_mirror` guard/allowlists (exact 7 exempt policy sets; `BOUNDARY_PASS_LAYER_OPS` spec-derived and not exempt; descriptor-opcode alias exception `LITENPU_HW_REGS_DESC_OPCODE_ALIASES` = `SET_BASE`/`NOP_FENCE`) and activates `operator_metadata_manual_mirror_findings=0` as the 15-key active set (P8/P10 fully active); P8.S9 docs/index closure is complete (committed at `b785924`); Phase 9 P9.S1, P9.S2 and P9.S3 implementations are complete in the working tree (Phase 9 exit V-STATIC-P9/V-SIM-P9/PERF-P9 and commit pending; no Phase 9 commit claimed). Current counts: 117 root `test/test_*.py`, 42 `driver/common/*.c`, literal stride/STRIDED/PAD64 grep 25/42 informational, profiling source-pattern audit 27 patterns across 9 files, `tools/architecture_baseline.json` 22 entries, `check_layers.py` `findings=98 baselined=98 non_baselined=0`. P8.S7 changes no RTL/UAPI/v6 schema/descriptor/reloc/plan/golden bytes (P3 frozen four files zero diff). **P8.S8 operator metadata manual-mirror guard/allowlists/docs (committed at `b785924`):** `tools/check_layers.py` registers the zero-baseline `operator_metadata_manual_mirror` rule (`OPERATOR_METADATA_RULES`, in `RULE_NAMES`) scanning module-level assignments in `compiler/capabilities.py`/`compiler/compiler_diagnostics.py`/`compiler/frontend_onnx.py`/`compiler/operators.py` + all `compiler/onnx_frontend/**/*.py` + all `compiler/passes/**/*.py` (generated `_op_registry_gen.py` exempt) plus C checks on `litenpu_plan_validator*.c`/`litenpu_liveness.c`/`litenpu_hw_regs.h`; `OPERATOR_METADATA_EXEMPT_SYMBOLS` is the exact 7 hand-written policy/fusion/lowering sets (`capabilities.py::_W4_DTYPE_CAPABLE_ONNX_OPS`/`_CORE_BASE_EPILOGUE_PRODUCERS`/`_CORE_BASE_BIAS_PRODUCERS`, `passes/entry_binding.py::_FUSABLE_PRE_OPS`/`_SPATIAL_POOL_OPS`, `passes/pad_elimination.py::_STRIDED_ENTRY_CONSUMER_OPS`, `passes/fallback_diagnostics.py::_GLUE_CPU_OPS`) whose members are enforced in `spec/ops.json`/`OpType` by `test_operator_registry.py`, `BOUNDARY_PASS_LAYER_OPS` is spec-derived from `boundary_passthrough` and is not exempt, and `LITENPU_HW_REGS_DESC_OPCODE_ALIASES = frozenset({"LITENPU_OP_SET_BASE", "LITENPU_OP_NOP_FENCE"})` is the explicit descriptor-opcode alias exception (from `LITENPU_DESC_OP_*`, not `OpType`); `tools/ownership_metrics.py --stage P8.S8` activates `operator_metadata_manual_mirror_findings=0` as the 15-key active set (P8/P10 fully active with the same 15-key set; P8.S9 uses the same set and docs/index closure is complete), `test/test_operator_registry.py` adds synthetic manual-mirror positive/negative cases, and `test/test_ownership_rules.py` adds P8.S8 activation tests; P8.S9 docs/index closure is complete (committed at `b785924`); Phase 9 P9.S1, P9.S2 and P9.S3 implementations are complete in the working tree (Phase 9 exit V-STATIC-P9/V-SIM-P9/PERF-P9 and commit pending; no Phase 9 commit claimed).
-**P8.S9 docs/index closure (committed at `b785924`):** P8.S1–P8.S9 implementation stages were completed and committed at `b785924`; P8.S9 docs/index closure reconciles all tracked docs/README/AGENTS with the single operator-metadata source `spec/ops.json` + 9 generated artifacts (`GENERATED_RELS=9`) queried via thin pure-query `compiler/operators.py` (32 canonical ops/33 `OpType.__members__` with `SOFTMAX -> SOFTMAX_FP32`; 86 detailed ONNX ops; `DequantizeLinear` sole `dispatch=false` exception with `dispatch_note`, handled by the `OnnxFrontendContext` prepass/constant-expression path and no `_NODE_DISPATCH` handler), the zero-baseline `operator_metadata_manual_mirror` guard (`OPERATOR_METADATA_RULES`, exact 7 `OPERATOR_METADATA_EXEMPT_SYMBOLS`, spec-derived `BOUNDARY_PASS_LAYER_OPS` not exempt, descriptor-opcode aliases `LITENPU_OP_SET_BASE`/`LITENPU_OP_NOP_FENCE`), the frozen C CPU fallback surface (30 / 27 / 30 / 28 / 6) with new-operator intake only via `compiler/onnx_frontend/` + `compiler/passes/*` composing existing primitives, and the P5/P6 fixed header matrix (five execution-core owner `.c` files, opaque `litenpu_exec_core.h`, declaration-only `litenpu_exec_core_internal.h`/`litenpu_runner_internal.h`/`litenpu_plan_validator_internal.h`, owner-only layout `litenpu_model_internal.h` (`litenpu_model.c` only), owner-only private headers), runtime caller-allocated complete types in `litenpu_runtime.h` with narrow accessor/mutator-only access, single per-core error/diag owner policy, P5–P8 ownership guards/scanners in `tools/check_layers.py`, `tools/ownership_metrics.py --stage <id>` grammar (legal IDs exactly `P5.S2`/`P5.S3`/`P5.S4`/`P5`, `P6.S1`/`P6.S2`/`P6.S3`/`P6.S4`/`P6`, `P7.S1`/`P7.S2`/`P7.S3`/`P7`, `P8.S1`–`P8.S9`/`P8`, `P10.S1`/`P10.S2`/`P10`; `P5.S1`/unknown exits rc=2; threshold failure still writes JSON and exits rc=1; 15-key active set at `P8.S8`/`P8.S9`/`P8`/`P10.S1`/`P10.S2`/`P10`), and `test/test_ownership_rules.py` + `test/test_operator_registry.py` indexes. Explicit non-goals/deferred (future independent ADR under `doc/adr/` + explicit user approval required): operator recipe split (`compiler/ops/*`, OE2), generic versioned `OpRecord`/`ComputePayload` envelope or schema bump (OE1), L3/L4 new hardware-primitive governance (OE3), dynamic plugins/hooks/callback tables or function-pointer dispatch, new `LITENPU_OP_*`/C CPU fallback ops, and opaque runtime creation APIs/mandatory heap allocation. P8.S9 changes docs only (no production/tools/tests/spec/generated/RTL/targets/v6 schema or ABI changes) and cleans stale current-state references; Phase 8 was committed at `b785924`; Phase 9 P9.S1, P9.S2 and P9.S3 implementations are complete in the working tree (Phase 9 exit V-STATIC-P9/V-SIM-P9/PERF-P9 and commit pending; no Phase 9 commit claimed).
-P5.S4 `single_error_diag_owner_failures` enforces the single per-core `last_error[]` storage
-member in `litenpu_exec_error_internal.h` (`struct litenpu_exec_error_state`, which also holds
-the internal `ctx_last_error[]` buffer and `err_spin`; no global/static/by-value owner-state
-objects and no other `*last_error[` buffer outside that per-core struct), forbids public
-`litenpu_load_diag_t` state fields/copies in context/session/runner/delegate/core, allows
-internal `lp_load_diag_t` only as `litenpu_rt_model.load_diag`/`litenpu_rt_workspace.diag`
-runtime owner fields with const getters, and requires the single non-static pure converter
-`litenpu_exec_error_load_diag_convert()` in `litenpu_exec_error.c` (duplicate/wrong-file/static
-helpers, aliases, and multiline macros fail). `--stage P5.S4`/`--stage P5` activate
-`single_error_diag_owner_failures=0`, `last_error_storage_declarations==1`,
-`call_chain_max_hops<=3` with recorded `call_chain_hop_baseline=3`, `direct_bypass_calls=0`,
-and complete representative call chains alongside the P5.S2/P5.S3 metrics; P5.S2/P5.S3
-activation stays unchanged. `--stage P6.S1` keeps those P5 metrics active and adds the runner
-split include-direction/restricted-header edges (runtime/runner private-field thresholds stay
-informational `pending_legacy` until `--stage P6.S2`). `--stage P6.S2` keeps the same active
-metric keys/thresholds and activates the `runtime`/`runner`/`executor`/`liveness`/`layout`/
-`plan_cache`/`bo`/`backend`/`cmd_builder`/`cpu_fallback`/`diag_*` owner-group field rules (P7.S2 activates the scheduler/kernel_core/kernel_bus groups and kernel-restricted device/core-state/session/context fields with `pending_legacy=[]`):
-non-owner direct mutable-private accesses to runner/workspace/runtime fields must be zero (`cross_layer_private_field_accesses=0`,
-`ownership_include_direction=0`), and metrics reports the informational H1 runtime contract
-`runtime_caller_allocated_contract_failures` (complete caller-allocated type definitions plus
-all required narrow accessor/mutator declarations in `litenpu_runtime.h` and non-static
-definitions in `litenpu_runtime.c`; checked fail-closed by
-`ownership_manifest_completeness_failures`/`test_ownership_rules.py`). The manifest
-`runtime_caller_allocated` section registers the `runtime` owner group (`litenpu_runtime.c`/
-`litenpu_runtime_diag.c`), complete structs `litenpu_rt_sync_state_t`/`litenpu_rt_model_t`/
-`litenpu_rt_workspace_t`, readonly accessor views, and required accessor/mutator lists; the
-scanner binds declarations/parameters/casts/aliases/chains and accessor-call return types via
-`function_return_types` while `litenpu_runtime.h` remains shared-include allowed. P6.S2 adds
-runtime-owned hot-path snapshot/predicate/preparation helpers alongside the 88 required narrow
-accessors (`litenpu_rt_hot_view_get`, `litenpu_rt_hot_view_get_bindings`,
-`litenpu_rt_cache_ws_view_get`, `litenpu_rt_workspace_get_scratch_view`,
-`litenpu_rt_workspace_batch_view_get`, `litenpu_rt_workspace_sync_begin_cache_view`,
-`litenpu_rt_sync_state_cache_view`, `litenpu_rt_workspace_bindings_cached_valid`) plus
-range-sync prevalidated add fast paths and the internal `litenpu_exec_run_sync_cached_view()`
-executor entry so production callers keep using runtime-owned accessors without direct field
-access while preserving P6.S1 timing (<5% regression vs P5/P6.S1); all snapshot/view outputs are
-caller-owned by-value copies/views and the runtime owner remains the sole field reader.
-P6.S3 completes the runtime probe migration and adds the active
-`runtime_probe_direct_field_accesses=0` metric and `runtime_probe_direct_field_access` rule:
-`test/test_*.py` and `test/profiling/**/*.py` embedded C harness strings are parsed with
-docstring/comment/string exclusions and type-bound field detection (only
-`test/test_ownership_rules.py` synthetic fixtures are exempt); allowed usage is accessor-only
-reading/mutation plus full-type stack/static declarations and `wcfg.sync_state` assignment.
-The `runtime_caller_allocated` manifest completeness tests validate every complete runtime
-struct field and its readonly vs owner-private mutable split, required accessor declarations
-in `litenpu_runtime.h`, and non-static definitions in `litenpu_runtime.c`; runtime/workspace
-`pending_legacy` stays empty. P6.S3/S4/P6/P7/P8/P10 retain the probe threshold (P6.S2 keeps its
-original eight active keys/thresholds). `--stage P6.S4`/`--stage P6` complete the
-forwarding-wrapper/jump-chain convergence, graph-handle ownership unification, and final
-call-chain audit with the same 9-key P6 active set: `call_chain_max_hops<=3` (recorded
-baseline 3), `direct_bypass_calls=0`, all 12 representative `call_chains[].complete=true`
-(public `litenpu_context_*`/`litenpu_session_*` -> Tier1 execution core -> Tier2
-runner/executor/scheduler/runtime helpers -> Tier3 `backend_ops`/backend leaf), and
-representative `unresolved_calls=[]`; any unresolved non-ops/external symbol on a selected
-representative chain records `unresolved_calls` and fails `call_chain_incomplete:<entry>`,
-while non-representative auxiliary unknown symbols remain informational only. The call-graph
-scanner resolves header-defined helpers, calls inside conditions/parentheses, and skips
-indirect function-pointer calls; `ownership_forwarding_only_wrapper_findings()` with
-`OWNERSHIP_MANIFEST["call_chain_forwarding_wrapper_allowlist"]` rejects new forwarding-only
-wrappers on representative chains, and kernel graph handles are owned solely by the runner
-(`litenpu_runner_kernel_graph_bind_request`/`commit_prepared`/`invalidate_active`; core/entry
-never directly dereference `prepared_graph`/`kernel_graph_handle`). P8.S7 activates `operator_registry_parity_failures=0` (14-key active set) from the shared operator-registry parity scanner, P8.S8 activates `operator_metadata_manual_mirror_findings=0` from the zero-baseline `operator_metadata_manual_mirror` guard (15-key active set; P8/P10 fully active with that set), and P8.S4 activates `validator_submodule_violations=0` from the shared `validator_submodule_ownership` scanner. P6.S1 splits the single `runner` owner group into
-`litenpu_runner.c` (lifecycle/init/destroy, host/device helpers, introspection),
-`litenpu_runner_io.c` (IO/prepack/cache/direct-IO/pinning/copies plus hot IO stats/workspace-sync
-helpers), `litenpu_runner_templates.c` (templates/reloc/baking), `litenpu_runner_kg.c`
-(kernel graph cache/CRC/bindings), `litenpu_runner_async.c` (synchronous/async/batch execution
-orchestration, scratch layout/async slots/batch, hot execution helpers/flag validation),
-and retained `litenpu_runner_rows.c`; `litenpu_runner_internal.h` is declaration-only and
-allowed for runner modules plus existing core callers `litenpu_exec_{core,io,async}.c`, while
-owner-only `litenpu_runner_private.h` is declaration-only type layout (no function bodies/static
-inline/mutable globals; explicit `allowed_headers` edge to `litenpu_runner_internal.h`). All
-new runner `.c`/`.h` plus prefix `litenpu_runner_` are in kernel forbidden basename/prefix sets
-(unchanged public exports / `litenpu_runner.c` no longer monolithic). P5.S3 makes
-Session/Context thin shells: only `litenpu_session.c`/`litenpu_session.h` are allowed
-for the session prefix (`litenpu_session_internal.h` is deleted), handle structs expose
-only `{core, owns_heap_struct, static_slot}`, function-like/member/call macros and shell
-loops/state caches/error buffers/direct runner/scheduler/backend calls are rejected,
-`litenpu_session.c` is <=150 lines, and context bound IO/batch storage remains owned by
-`litenpu_exec_io.c`/`litenpu_exec_async.c`. P5.S2 also splits the
-execution core into five owner files (`litenpu_exec_core.c`, `litenpu_exec_io.c`,
-`litenpu_exec_shape_cache.c`, `litenpu_exec_async.c`, `litenpu_exec_error.c`) behind the
-fixed header matrix (`litenpu_exec_core.h` opaque handle/API, declaration-only
-`litenpu_exec_core_internal.h` included only by the five core owners, core-private
-`litenpu_exec_core_private.h`, per-owner `litenpu_exec_{io,shape_cache,async,error}_internal.h`,
-and `litenpu_model_internal.h` for `litenpu_model.c` only). Prepared
-relocated template copies are baked per runner when `enable_hw_baking` is true or emitted
-per-run otherwise; `static_desc_buf`/capacity supplies caller-owned descriptor storage.
+- **Fixed execution-core header matrix:** five owner `.c` files `litenpu_exec_core.c`,
+  `litenpu_exec_io.c`, `litenpu_exec_shape_cache.c`, `litenpu_exec_async.c`,
+  `litenpu_exec_error.c`; opaque `litenpu_exec_core.h`; declaration-only
+  `litenpu_exec_core_internal.h` (only the five core owners); core-private
+  `litenpu_exec_core_private.h` (`litenpu_exec_core.c` only); per-owner
+  `litenpu_exec_{io,shape_cache,async,error}_internal.h`; `litenpu_model_internal.h` for
+  `litenpu_model.c` only. Session/Context are thin shells: only `litenpu_session.c`/`.h` under
+  the session prefix (`litenpu_session_internal.h` deleted; `litenpu_session_io.c`/`_model.c`
+  removed), handle fields `{core, owns_heap_struct, static_slot}`, no forwarding macros/loops/
+  state caches/direct runner calls, `litenpu_session.c` ≤150 lines, context bound IO/batch
+  storage owned by `exec_io`/`exec_async`.
+- **Single per-core error/diag owner:** unique public `char last_error[` storage member in
+  `struct litenpu_exec_error_state` (`litenpu_exec_error_internal.h`, with internal
+  `ctx_last_error[]`/`err_spin`; no global/static/by-value owner state, non-core pointer fields,
+  or context/session/runner/delegate copies); no public `litenpu_load_diag_t` state fields/copies
+  in context/session/runner/delegate/core; internal `lp_load_diag_t` only as
+  `litenpu_rt_model.load_diag`/`litenpu_rt_workspace.diag` owner fields with const getters; one
+  non-static pure converter `litenpu_exec_error_load_diag_convert()` in `litenpu_exec_error.c`.
+  `--stage P5.S4`/`P5` activate `single_error_diag_owner_failures=0`,
+  `last_error_storage_declarations==1`, `call_chain_max_hops<=3` (baseline 3),
+  `direct_bypass_calls=0`, and complete representative chains alongside the P5.S2/P5.S3 metrics.
+- **Runtime caller-allocated ownership:** `litenpu_rt_sync_state_t`/`litenpu_rt_model_t`/
+  `litenpu_rt_workspace_t` remain complete caller-allocated definitions in shared internal
+  `litenpu_runtime.h` (stack/static allocation, `litenpu_rt_workspace_cfg_t::sync_state`, zero
+  heap/static pool/RV32, no opaque creation API) with 88 narrow accessor/mutator declarations in
+  `litenpu_runtime.h` and non-static definitions in `litenpu_runtime.c`; readonly views vs
+  owner-private mutable fields are enforced by `runtime_caller_allocated_contract_failures`
+  (informational) and non-owner direct/value/deref/cast/alias/chained/accessor-return field
+  accesses are rejected by module-level type binding while `litenpu_runtime.h` stays
+  include-allowed. Runtime-owned hot-path snapshot/preparation helpers (`litenpu_rt_hot_view_get`,
+  `litenpu_rt_cache_ws_view_get`, `litenpu_rt_workspace_get_scratch_view`,
+  `litenpu_rt_workspace_batch_view_get`, `litenpu_rt_workspace_sync_begin_cache_view`,
+  `litenpu_rt_sync_state_cache_view`, etc.) keep callers accessor-only with caller-owned
+  by-value views. `--stage P6.S3` activates `runtime_probe_direct_field_accesses=0` after the
+  complete test/profiling probe migration: `test/test_*.py` and `test/profiling/**/*.py`
+  embedded C harness strings are scanned with comment/string exclusions and type-bound field
+  detection (only `test/test_ownership_rules.py` synthetic fixtures are exempt); accessor-only
+  reads/writes, full-type stack/static declarations, and `wcfg.sync_state` assignment remain
+  allowed. Runtime/workspace `pending_legacy=[]`, `cross_layer_private_field_accesses=0`, and
+  `ownership_include_direction=0`.
+- **Runner split/scratch and call-chain audit:** the `runner` owner group covers
+  `litenpu_runner.c` (lifecycle/init/destroy, host/device helpers, introspection),
+  `litenpu_runner_io.c` (IO/prepack/cache/direct-IO/pinning/copies, hot IO stats/workspace-sync
+  helpers), `litenpu_runner_templates.c` (templates/reloc/baking), `litenpu_runner_kg.c` (kernel
+  graph cache/CRC/bindings), `litenpu_runner_async.c` (sync/async/batch orchestration, scratch
+  layout/async slots/batch, hot helpers/flag validation), and retained
+  `litenpu_runner_rows.c` (row layout/copies). Declaration-only `litenpu_runner_internal.h` is
+  allowed for runner modules plus existing core callers `litenpu_exec_{core,io,async}.c`;
+  owner-only declaration-only type-layout `litenpu_runner_private.h` allows named layout types
+  via an explicit `allowed_headers` edge to `internal.h` (no function bodies/static inline/mutable
+  globals); all runner `.c`/`.h` and prefix `litenpu_runner_` are in kernel forbidden sets. Runner
+  scratch uses the single `litenpu_runner_scratch_layout_calc()` helper with compile-time
+  worst-case/static assertions; kernel batch state has an explicit dedicated `batch_state`
+  substructure; static-profile capacity behavior is explicit/tested (no silent async-slot shrink;
+  deterministic `ARENA_TOO_SMALL`). `--stage P6.S4`/`P6` enforce the 9-key P6 set with
+  `call_chain_max_hops<=3`, `direct_bypass_calls=0`, 12/12 complete representative chains
+  (public Context/Session -> Tier1 execution core -> Tier2 runner/executor/scheduler/runtime
+  helpers -> Tier3 `backend_ops`/backend leaf), and representative `unresolved_calls=[]`;
+  selected-chain unresolved symbols fail `call_chain_incomplete:<entry>`, auxiliary unknown
+  symbols stay informational. `ownership_forwarding_only_wrapper_findings()` with the
+  forwarding-wrapper allowlist rejects new forwarding-only wrappers on representative chains;
+  prepared relocated template copies are baked per runner when `enable_hw_baking` is true or
+  emitted per-run otherwise, and `static_desc_buf`/capacity supplies caller-owned descriptor
+  storage.
+- **Reloc/binding authority, kernel boundary and graph handles:** the freestanding
+  `driver/common/litenpu_reloc_binding.c` + `driver/include/internal/litenpu_reloc_binding.h`
+  (kernel shared subset via `driver/sources.mk` `LITENPU_DRIVER_KERNEL_SHARED_SRCS`, owner group
+  `reloc_binding`, manifest `reloc_binding_helper`) is the single relocation/binding semantic
+  implementation for width32 TILE fields/field-space mapping, width64 address-free
+  `OP_SET_BASE` resolution/payload-zero checks, value/bias/template patching, bounds/span/
+  address-fit checks, table validation, and per-space READ/WRITE/NO_SYNC derivation consuming
+  generated `lp_hwd_*` constants. Kernel `npu_graph.c` independently validates every user
+  descriptor/reloc and derives `space_access_flags`; `npu_queue.c` uses narrow scheduler lifecycle
+  APIs (no `litenpu_internal.h` or userspace scheduler/device-state access); `backend_npu_dev.c`
+  forwards raw canonical UAPI `npu_graph_reloc_v2`-layout relocs plus BO handle/offset only (no
+  runtime->v2 translation/flag synthesis); validator, loader, runtime, scheduler, baremetal, and
+  mock delegate to the same helper. Kernel-shared source/header/internal-header lists are explicit
+  in `driver/sources.mk`/`driver/kernel/Makefile`; kernel core/bus direct includes use an explicit
+  allowed-header list. Kernel-mode plan graph production (`litenpu_executor.c` graph builder +
+  runner-owned canonical reloc scratch in `litenpu_runner_kg.c`, bounded `template_count * 24 B`
+  for kernel-ops width64 plans) populates canonical raw width64 UAPI relocations for every
+  `OP_SET_BASE` descriptor with plan `ABS_BASE`/`BASE_PLUS_OFFSET` kind/delta preserved and strips
+  the template address payload to address-free zero before graph-key CRC; exact-capacity caller
+  `static_desc_buf` allocates bounded create-time host reloc scratch (warm allocation 0, caller
+  buffer never overflowed); `litenpu_cmd_graph_reset` clears `uapi_relocs`/`num_uapi_relocs`; no
+  double translation is emitted for runtime-relocated width32 TILE fields; legacy scheduler
+  `graph->relocs` remains rejected by the kernel backend. Scheduler thin APIs
+  `litenpu_sched_submit_batch_ext`/`wait_fence_ext` (plus graph ensure/release helpers) carry
+  kernel batch/fence delegation; runner kg cache is the single graph-handle owner
+  (`litenpu_runner_kernel_graph_bind_request`/`commit_prepared`/`invalidate_active`; core/entry
+  never dereference `prepared_graph`/`kernel_graph_handle`). UAPI/v6 schema/descriptor/reloc
+  bytes/RTL are unchanged.
+- **Validator/operator metadata and P10 cleanup:** five validator owner modules (`litenpu_plan_validator.c`
+  + `litenpu_plan_validator_{plan,reloc,payload,hardening}.c`) sit behind declaration-only
+  owner-only `litenpu_plan_validator_internal.h` with `validator_submodule_ownership` (owner-only
+  includes, declaration-only body/no mutable globals, 9 narrow APIs, prefix layout-derivation ban)
+  and shared `_validator_sources()` harness helper. `spec/ops.json` + 9 generated artifacts
+  (`GENERATED_RELS=9`) are the single operator-metadata source queried through
+  `compiler/operators.py`; the zero-baseline `operator_metadata_manual_mirror` guard has exact 7
+  `OPERATOR_METADATA_EXEMPT_SYMBOLS`, spec-derived `BOUNDARY_PASS_LAYER_OPS`, and descriptor
+  aliases `LITENPU_OP_SET_BASE`/`LITENPU_OP_NOP_FENCE`. Additional guards include
+  `legacy_hardware_template_marker`, `phase3a_dynamic_hook_dispatch`, `layout_primitive_ownership`,
+  `validator_layout_derivation`, `mock_hardware_overlap_claim`, `loader_layout_derivation`,
+  `oracle_independence_import`, `oracle_shared_math_symbol`, `legacy_pkg_abi_version_min`,
+  `legacy_v5_package_surface`, and the four `CPU_FALLBACK_FREEZE_RULES` (`cpu_fallback_op_case_set`,
+  `cpu_fallback_op_branch_set`, `cpu_fallback_file_set`, `cpu_fallback_symbol_set`; never
+  baselined); `oracle_shared_math_symbol` locks `compiler/emulator.py` + private
+  `compiler/emulator_math.py` to allowlisted pure constants/types. Baseline
+  `tools/architecture_baseline.json` has 22 narrow entries; `check_layers.py` is
+  `PASS: findings=98 baselined=98 non_baselined=0`; `gen_contracts.py --check` is
+  `Contract check OK`. P10.S1 consolidated duplicate guard scans/ownership caches without
+  weakening fail-closed rules; see [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md)
+  for exact removed/kept items.
 
-**Phase 6 runtime additions/fixes (working tree; independently verified PASS by `V-STATIC-P6` `build/refactor/verify/P6/static/report.md` and `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`):** eligible 1-in/1-out RAW
+**Runtime direct-IO, staging reuse and CPU-fallback behavior:** eligible 1-in/1-out RAW
 dense caller-BO runner bindings use direct-IO slot overrides (borrowed caller BOs, per-slot
 logical offsets, local/async binding tables, coherent skip-sync mask) and skip input/output
 workspace copies: measured runner staging copies drop from 2 passes / 256 B to **0 passes / 0 B**
@@ -1032,13 +1077,13 @@ Measured host/mock §5.7 targets: pure 3 sync runs 13 ioctl-class, hybrid 3-seg 
 batch cold core 9 / warm 8, real-backend cold 19 with disclosed one-time workspace grow +10
 (3 `BO_CREATE`+3 `BO_MAP`+3 `BO_DESTROY`+1 `QUERY_DEVICE`, 3 mmap); model BOs 3 shared across
 contexts (delta 0), 3 workspace roots/context, warm alloc 0, explicit-range BO_SYNC
-(0 full-BO/zero-size sentinel). Board timing remains Phase 8 `V-HW-FINAL`.
+(0 full-BO/zero-size sentinel). Board/hardware timing is not claimed (host/mock evidence only).
 
 **Internal runner / bare-metal execution surfaces:** the static-link internal runner API
 (`litenpu_runner_create[_from_model]`, `litenpu_runner_run_multi`/`run`,
 `litenpu_runner_prepare_async`/`submit_async`/`poll_async`/`finish_async`/`wait_async`,
 `litenpu_runner_run_batch_bo`) and bare-metal `litenpu_bm_model_run_batch()` execute through the
-same production serial executor/CommandRing path (no Phase 4 `-9` placeholder). Direct runner
+same production serial executor/CommandRing path (real execution, not a placeholder). Direct runner
 async APIs accept pure-HW single-segment plans and return `LITENPU_ERR_UNSUPPORTED_OP` otherwise;
 the session/context async wrappers apply the synchronous-fallback behavior described above.
 
@@ -1074,7 +1119,7 @@ uint32_t litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
    library was built with `LITENPU_ENABLE_MOCK_BACKEND=1`.
 3. Load + session create with default session config, then store device/model/session in the delegate.
 
-The delegate loads v6 packages, validates the `ETLT` header/metadata, and executes through the production session/runner path: `litenpu_delegate_execute()` delegates to `litenpu_session_run()` (delegate `last_error` reflects the session). It therefore returns `-9 LITENPU_ERR_UNSUPPORTED_OP` only for genuinely unsupported features/capability gates (for example unsupported batch flags/plan features), not as a generic Phase 4 deferral. The delegate public API remains available as a device+model+session convenience wrapper, but in the current P9.S3 working tree the ORT and ExecuTorch runtime adapters do not use `litenpu_delegate_*` or `litenpu_session_*`: they hold an immutable shared `litenpu_model_t` and per-request/per-thread `litenpu_context_t` instances over public `litenpu.h` only (see §7.2 and §8.1). Phase 5 was independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`) and is committed at `0e4b5da`; Phase 6 was independently verified PASS at its exit (`V-STATIC-P6` `build/refactor/verify/P6/static/report.md`; `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`: 48 suite-runs across 47 distinct modules, 350 test-runs / 344 distinct tests, 0 failures/errors/skips). Phase 7 implementation (retained in the committed tree) was independently verified PASS (host-only: `V-STATIC-P7` `build/refactor/verify/P7/static/report.md`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites; no Phase 7 commit hash claimed; no board/hardware test performed, ORCH post-P7 hardware test pending/separate; evidence registry `build/refactor/P7/EVIDENCE_REGISTRY.md`).
+The delegate loads v6 packages, validates the `ETLT` header/metadata, and executes through the production session/runner path: `litenpu_delegate_execute()` delegates to `litenpu_session_run()` (delegate `last_error` reflects the session). It therefore returns `-9 LITENPU_ERR_UNSUPPORTED_OP` only for genuinely unsupported features/capability gates (for example unsupported batch flags/plan features), not as a generic deferral. The delegate public API remains available as a device+model+session convenience wrapper, but the ORT and ExecuTorch runtime adapters do not use `litenpu_delegate_*` or `litenpu_session_*`: they hold an immutable shared `litenpu_model_t` and per-request/per-thread `litenpu_context_t` instances over public `litenpu.h` only (see §7.2 and §8.1). See [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md) for P1–P10 commit/verification history.
 
 ---
 
@@ -1146,7 +1191,7 @@ coalescing arena (`driver/backends/backend_baremetal.c:1-10,174-230`). Opening t
 
 ## 5. Package Binary ABI Guarantees
 
-> **Phase 7 working-tree note (independently verified PASS, host-only — `V-STATIC-P7` `build/refactor/verify/P7/static/report.md`, `V-SIM-P7` `build/refactor/verify/P7/sim/report.md`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites; no Phase 7 commit hash claimed; no board/hardware test performed):** package ABI remains v6-only and the 64B `HWTileDesc` wire layout is unchanged; the generated contract enforces generator structural invariants and dynamic capability feature bits from `spec/plan_contract.json` (hardcoded `_HWD_FEATURE_NAMES` removed; `align_semantics: metadata_only`; generated `compiler/_hw_desc_contract_gen.py` and `driver/include/internal/litenpu_hw_desc_contract_gen.h` refreshed; `--check` OK). `compiler/plan_emitter.py` runs a final full-config `evaluate_descriptor(..., check_config=True)` self-check over every emitted template (raising `EMITTED_DESCRIPTOR_CONTRACT` on failure) with emitted bytes unchanged. Production model load uses loader Option A context/full-config validation; structural-only validation is selected by clearing `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG`. Kernel `driver/kernel/core/npu_graph.c` uses the generated table-driven full-config evaluator (no handwritten per-op branch; `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` empty), UAPI ABI is v3 with graph-create v2 structural relocs/address-free binding, `NPU_BATCH_SPREAD` is removed/reserved-rejected and `GROUP_WAIT` maps to `NPU_BATCH_GROUP_FENCE`. `software/` and the test golden corpus are unchanged; read-only boot-ROM parity tests cover enum/constant/packer equality.
+> **Package ABI/contract note (current tree):** package ABI remains v6-only and the 64B `HWTileDesc` wire layout is unchanged; the generated contract enforces generator structural invariants and dynamic capability feature bits from `spec/plan_contract.json` (hardcoded `_HWD_FEATURE_NAMES` removed; `align_semantics: metadata_only`; generated `compiler/_hw_desc_contract_gen.py` and `driver/include/internal/litenpu_hw_desc_contract_gen.h` refreshed; `--check` OK). `compiler/plan_emitter.py` runs a final full-config `evaluate_descriptor(..., check_config=True)` self-check over every emitted template (raising `EMITTED_DESCRIPTOR_CONTRACT` on failure) with emitted bytes unchanged. Production model load uses loader Option A context/full-config validation; structural-only validation is selected by clearing `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG`. Kernel `driver/kernel/core/npu_graph.c` uses the generated table-driven full-config evaluator (no handwritten per-op branch; `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` empty), UAPI ABI is v3 with graph-create v2 structural relocs/address-free binding, `NPU_BATCH_SPREAD` is removed/reserved-rejected and `GROUP_WAIT` maps to `NPU_BATCH_GROUP_FENCE`. `software/` and the test golden corpus are unchanged; read-only boot-ROM parity tests cover enum/constant/packer equality.
 
 > **Phase 5 historical runtime note (committed at `0e4b5da`; independently verified PASS — `V-STATIC-P5`
 > `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`):** the C runtime includes the production serial `ExecutionPlan`
@@ -1168,7 +1213,7 @@ coalescing arena (`driver/backends/backend_baremetal.c:1-10,174-230`). Opening t
 > `litenpu_pkg_header_t`/`litenpu_layer_desc_t` table/IO-binding trailer/input-prepack
 > `litenpu_pkg_io_binding_t`/`litenpu_pkg_layout64()` acceptance readers and `serialize_package`
 > are removed; only clean-reject negative tests for old-version/corrupt blobs remain (no v4/v5
-> acceptance fixtures). Phase 5 working-tree changes are not covered by the Phase 4 verification.
+> acceptance fixtures). Later-phase changes are not covered by the Phase 4 verification.
 > This section documents the current v6 schema; see `spec/plan_contract.json` and
 > `driver/include/internal/litenpu_plan.h` for exact wire fields.
 
@@ -1223,14 +1268,12 @@ of the active ABI.
 All commands assume the repository root is the working directory and `source env.sh` has been run, so
 `LITENPU_BUILD_DIR` (default `build`) is the only output location.
 
-> **Phase 5 execution note (committed at `0e4b5da`; independently verified PASS — `V-STATIC-P5`
-> `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`):** the public API flow in these recipes now executes through
-> the Phase 5 production serial executor/runner/context path; session/context `run*` APIs are no
-> longer deterministic `-9` placeholders. `-9` remains only for genuinely unsupported features or
+> **Execution note:** the public API flow in these recipes executes through the production
+> serial executor/runner/context path; session/context `run*` APIs are not `-9` placeholders. `-9` remains only for genuinely unsupported features or
 > capability gates (for example `tile_loop.pipe_depth > 0`, `COMPACT_ROWS`,
 > reserved/removed `LITENPU_BATCH_FLAG_SPREAD` bit, non-pure-HW direct runner async, or
 > unsupported layout/dtype cases). Host verification exercises the runtime over opt-in `mock://` plus the canonical
-> harness tiers; board verification remains Phase 8 work and is not claimed here.
+> harness tiers; board/hardware verification is out of scope and not claimed here.
 
 ### 6.1 Bare-metal (public API over `baremetal://`)
 
@@ -1377,7 +1420,7 @@ for (unsigned i = 0; i < 4u; ++i)
 
 ## 7. Framework Adapters
 
-In the current P9.S3 working tree both runtime adapters are thin over the public `litenpu.h` API only
+Both runtime adapters are thin over the public `litenpu.h` API only
 (no internal headers/CSR/ioctl/UAPI access, no `litenpu_session_*` or `litenpu_delegate_*` calls)
 and convert framework-owned tensors into `litenpu_tensor_view_t` with per-tensor layout selection
 derived from the public `litenpu_io_info_t` metadata (logical shape/layout, storage dtype,
@@ -1467,38 +1510,31 @@ remains resolved by FALLBACK_CLASSIFY: `litenpu_exec_inspect_plan()` counts `COM
 `LITENPU_FALLBACK_DISABLED` rejects only genuine CPU-operator fallback and accepts HW +
 layout-only plans (layout steps execute in declared order).
 
-**Phase 6 adapter/consistency evidence and truthful limitations (working tree; independently
-verified PASS by `V-STATIC-P6` `build/refactor/verify/P6/static/report.md` and `V-SIM-P6`
-`build/refactor/verify/P6/sim/report.md`):** `test/test_adapter_io_limits.py`
+**Adapter/consistency evidence and truthful limitations:** `test/test_adapter_io_limits.py`
 covers 17-in/17-out ET standalone/wrapper and ORT direct/kernel-pool 0-ULP with zero per-execute
 adapter heap allocation and one-time context view allocation; `test/test_partitioner_capability_rules.py`
-and `test/test_phase6_three_way_consistency.py` cover capability rules, partitioner parity and the
-A-09 compiler/partitioner/runtime three-way consistency check; `test/test_v4_driver_linux_and_runner.py::test_04`
-and ET `test_06`/`test_07`/`test_09` provide adapter/0-ULP coverage (fresh independent runs in `V-SIM-P6`).
-Limitations kept explicit: ORT `OrtCustomOp::KernelComputeV2` is a synchronous callback so no
-async ORT API is exposed (additive direct `compute_batch` exercises `litenpu_context_run_batch`);
-ORT/ET framework wrappers pass host views without BOs, select RAW only when the framework tensor is
-contiguous and raw-shaped (otherwise keeping LOGICAL host views), and ORT `KernelComputeV2`
-allocates outputs in the logical ONNX shape; direct zero-copy BO pass-through remains available
-through the standalone C/ET tensor-view APIs, and logical/FP32 framework-wrapper paths retain CPU
-staging copies (2 staging + 2 runner workspace copies) while raw-quantized pass-through avoids
-layout/quant staging; symmetric logical-shaped dense-logical FP32 tensors and ORT symmetric
-logical==RAW tensors stay on legacy LOGICAL to avoid ambiguous relabeling while ET channels-last
-FP32 remaps use the explicit `LITENPU_IO_LAYOUT_NHWC` marker; ET async handles
-are context-local (poll/wait/cancel on a different thread/context returns deterministic
-context-local job-not-found, or deterministic `POOL_EXHAUSTED` when all 8 retained records are
-async-protected, without clearing the owning context's active async protection, which is only
-released by a matching terminal outcome or successful cancel; timeouts keep it protected); the
-ET TLS cache holds 16 slot mappings per thread while each handle retains at
-most `kMaxRetainedContexts = 8` private contexts with token/lease-protected idle
-reuse/eviction (TLS cache eviction does not destroy contexts; handle destroy does); ET
-wrapper/standalone >16 IO uses context-owned view buffers instead of rejecting or carving a new
-arbitrary cap; ET/ORT `last_error()` returns a mutex-protected per-thread snapshot. Independent verification:
-`V-STATIC-P6` PASS zero blocking defects, `V-SIM-P6` PASS 48 suite-runs across 47 distinct modules /
-350 test-runs (344 distinct tests), 0 failures/errors/skips (historical Phase 6 record; pre-existing
-RV32 `__udivdi3`/`__umoddi3`/`__divdi3` helpers in unchanged `litenpu_layout.o`/`litenpu_exec_io.o`
-were not introduced by Phase 6 and 3 Phase 6 suites carry conditional host-compiler skip guards,
-0 executed skips). Phase 7 implementation was independently verified PASS (host-only: `V-STATIC-P7` `build/refactor/verify/P7/static/report.md`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites; no Phase 7 commit hash claimed; no board/hardware test performed, ORCH post-P7 hardware test pending/separate).
+and `test/test_phase6_three_way_consistency.py` cover capability rules, partitioner parity, and
+the A-09 compiler/partitioner/runtime three-way consistency check. Limitations kept explicit:
+ORT `OrtCustomOp::KernelComputeV2` is a synchronous callback so no async ORT API is exposed
+(additive direct `compute_batch` exercises `litenpu_context_run_batch`); ORT/ET framework wrappers
+pass host views without BOs, select RAW only when the framework tensor is contiguous and
+raw-shaped (otherwise keeping LOGICAL host views), and ORT `KernelComputeV2` allocates outputs in
+the logical ONNX shape; direct zero-copy BO pass-through remains available through the standalone
+C/ET tensor-view APIs, and logical/FP32 framework-wrapper paths retain CPU staging copies
+(2 staging + 2 runner workspace copies) while raw-quantized pass-through avoids layout/quant
+staging; symmetric logical-shaped dense-logical FP32 tensors and ORT symmetric logical==RAW tensors
+stay on LOGICAL to avoid ambiguous relabeling while ET channels-last FP32 remaps use the explicit
+`LITENPU_IO_LAYOUT_NHWC` marker; ET async handles are context-local (poll/wait/cancel on a
+different thread/context returns deterministic context-local job-not-found, or deterministic
+`POOL_EXHAUSTED` when all 8 retained records are async-protected, without clearing the owning
+context's active async protection, which is only released by a matching terminal outcome or
+successful cancel; timeouts keep it protected); the ET TLS cache holds 16 slot mappings per
+thread while each handle retains at most `kMaxRetainedContexts = 8` private contexts with
+token/lease-protected idle reuse/eviction (TLS cache eviction does not destroy contexts; handle
+destroy does); ET wrapper/standalone >16 IO uses context-owned view buffers instead of rejecting
+or carving a new arbitrary cap; ET/ORT `last_error()` returns a mutex-protected per-thread
+snapshot. Current P1–P10 verification status and commit hashes are summarized in
+[`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md).
 
 ---
 
@@ -1506,7 +1542,7 @@ were not introduced by Phase 6 and 3 Phase 6 suites carry conditional host-compi
 
 ### 8.1 Concurrency model
 
-> **Current contract (ADR-0007; implemented in Phase 5, independently verified PASS — `build/refactor/verify/P5/static/report.md`, `build/refactor/verify/P5/sim/report.md`):**
+> **Current contract (ADR-0007; implemented in the shared execution core):**
 > public execution concurrency unit is `litenpu_context_t` (execution context; internal names
 > `runner`/slot only). N contexts on one immutable model are concurrent-safe with isolated
 > workspaces and shared immutable model BOs; operations within one context are in-order;
@@ -1515,8 +1551,7 @@ were not introduced by Phase 6 and 3 Phase 6 suites carry conditional host-compi
 > stream. Thread-safety matrix: device concurrent-safe (device/backend lock), model concurrent
 > read-only safe (immutable after load), context NOT thread-safe (one per thread/infer-request),
 > BO sync/sync_range/metadata concurrent-safe but host content access requires caller
-> synchronization and explicit sync. `litenpu_session_t` is stable 1-context sugar. In the
-> current P9.S3 working tree the ORT adapter owns an immutable shared model plus a mutex-protected pool
+> synchronization and explicit sync. `litenpu_session_t` is stable 1-context sugar. The ORT adapter owns an immutable shared model plus a mutex-protected pool
 > of per-request contexts, and the ET adapter owns an immutable shared model plus handle/thread
 > TLS contexts; both execute only via public `litenpu_model_*`/`litenpu_context_*` APIs and never
 > create a session per execute or share one context concurrently across threads.
@@ -1534,9 +1569,7 @@ were not introduced by Phase 6 and 3 Phase 6 suites carry conditional host-compi
 
 ### 8.1.1 Bare-metal static capacity formula and worst-case worksheet (Phase 5)
 
-> **Phase 5 evidence (B-03/B-06 current-tree remeasurement); final layout LOC
-> splits/consolidation and doc/metric fixes applied; Phase 5 independently verified PASS
-> (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`; Phase 5 committed at `0e4b5da`).** Derived from
+> **Capacity worksheet (current-tree remeasurement).** Derived from
 > `driver/common/` (`litenpu_internal.h`, `litenpu_pool.c`, `litenpu_bo.c`, `litenpu_context.c`,
 > `litenpu_exec_core.c`, `litenpu_exec_io.c`, `litenpu_exec_shape_cache.c`,
 > `litenpu_exec_async.c`, `litenpu_exec_error.c`, `litenpu_runner.c`, `litenpu_runner_io.c`,
@@ -1706,7 +1739,7 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
     back all DDR/ONCHIP BOs and scratch. Exhaustion returns `LITENPU_ERR_ARENA_TOO_SMALL` with
     required/available ONCHIP bytes; public context admission reports `cause = ONCHIP_OOM` with
     `required_onchip_bytes`/`available_onchip_bytes` (reconstructed post-rollback from model slot
-    metadata and device availability; exact internal workspace diagnostics are not yet threaded
+    metadata and device availability; exact internal workspace diagnostics are not threaded
     through session/runner creation, so concurrent state changes are not snapshotted).
   - **DDR fallback:** `litenpu_rt_workspace_cfg_t.allow_onchip_ddr_fallback` (runtime workspace
     default `false`; runner/context/session paths enable it for public deployment) lets workspace
@@ -1788,7 +1821,7 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
     while a higher-offset reservation on the same core remains live does not make the hole
     available until the higher reservation is freed or the per-core bump high-water is rebuilt
     after safe reclaim; core reset preserves live workspace `ACTIVE` reservations); kernel
-    `npu_dev_pack_bindings`/UAPI ONCHIP space-7 binding is not implemented by Phase 7 and remains
+    `npu_dev_pack_bindings`/UAPI ONCHIP space-7 binding is not implemented and remains
     unclaimed (host mock tests do not claim kernel ONCHIP execution).
 - Workspace template/scratch copy requires `templates_bytes` (or `cfg.scratch_bytes` if non-zero);
   caller `static_scratch_buf` must supply at least that size or init fails
@@ -1939,7 +1972,7 @@ buffers; 512 descriptors / 32,768 B fits the default per-step and static pools e
 
 ### 8.4 Cache synchronisation
 
-> **Current Phase 5 behavior (implementation complete; independently verified PASS — `build/refactor/verify/P5/static/report.md`, `build/refactor/verify/P5/sim/report.md`):**
+> **Current behavior:**
 > runtime execution syncs exact workspace access ranges at HW segment boundaries using the
 > coalesced `litenpu_range_sync` plan and `litenpu_bo_sync_range()` calls. Model-owned immutable
 > slots (weights/epilogue/CONSTANTS), plan-declared ONCHIP slots (skip keys on model slot
@@ -2003,7 +2036,7 @@ buffers; 512 descriptors / 32,768 B fits the default per-step and static pools e
 
 ### 8.5 Timeouts and watchdog
 
-> **Current Phase 5 behavior (implementation complete; independently verified PASS — `build/refactor/verify/P5/static/report.md`, `build/refactor/verify/P5/sim/report.md`):** execution timeouts and scheduler watchdog/core reset are active in
+> **Current behavior:** execution timeouts and scheduler watchdog/core reset are active in
 > the runtime/scheduler paths. A timed-out async wait
 > returns `LITENPU_ERR_HAL_TIMEOUT` while keeping the context busy, request pending, and BO pins
 > retained so a later wait/poll/cancel can complete or retire it.
@@ -2101,7 +2134,7 @@ update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`
    BAR0/VRAM vtable support or UIO mapping details no longer apply. `npu://` over `litenpu_npu.ko`
    is the sole Linux production backend.
 
-3. **Batch flags in session/context (Phase 7 implementation; UAPI ABI v3; independently verified PASS host-only — `V-STATIC-P7` `build/refactor/verify/P7/static/report.md`, `V-SIM-P7` `build/refactor/verify/P7/sim/report.md`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites; no Phase 7 commit hash claimed; no board/hardware test performed).**
+3. **Batch flags in session/context (UAPI ABI v3).**
    `litenpu_session_run_batch()` / `litenpu_context_run_batch()` validate all three public flags:
    `DMA_COHERENT_IO` skips only per-frame external output-BO publish sync (`LITENPU_SYNC_TO_DEV`)
    on supported direct runner async/BO-batch and context/session batch/fallback paths via
@@ -2114,8 +2147,7 @@ update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`
    (`-EOPNOTSUPP` kernel UAPI, never a silent no-op); unknown flag bits return
    `LITENPU_ERR_INVALID_ARG` (`-EINVAL` kernel UAPI). Kernel graph-create v2 structural reloc/
    `OP_SET_BASE`/`OP_NOP_FENCE` binding and kernel/user scheduler consistency are covered by the
-   Phase 7 suites/evidence registry; kernel ONCHIP space-7 binding remains not implemented by
-   Phase 7 and is not claimed here.
+   kernel/runtime test suites; kernel ONCHIP space-7 binding is not implemented and not claimed here.
 
 4. **`demo/baremetal/README.md` `litenpu_bo_sync()` call (corrected in Phase 3B docs update).**
    The handshake description now passes the device handle first:

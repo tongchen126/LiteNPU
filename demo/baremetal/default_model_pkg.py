@@ -302,14 +302,6 @@ def _eval_golden_io(
     return b"".join(in_chunks), b"".join(out_chunks), in_offsets, in_sizes, out_offsets, out_sizes
 
 
-def _eval_single_io_golden(pkg_bytes: bytes, hw_cfg: HardwareConfig, seed: int = 42) -> tuple[bytes, bytes]:
-    """Generate 1 deterministic test input and evaluate 0-ULP output via `GoldenTileEmulator`."""
-    golden_in, golden_out, _, in_sizes, _, out_sizes = _eval_golden_io(pkg_bytes, hw_cfg, seed=seed)
-    if len(in_sizes) != 1 or len(out_sizes) != 1:
-        return b"", b""
-    return golden_in, golden_out
-
-
 # Subcommands --------------------------------------------------------------------------------------
 
 def cmd_gen_default(csr_csv: Path, out_header: Path) -> int:

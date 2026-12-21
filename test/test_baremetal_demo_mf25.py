@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 
 from litenpu.common import get_build_dir, get_tool_env
+from tools import check_layers as cl
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _MAIN_C = _REPO_ROOT / "demo" / "baremetal" / "main.c"
@@ -948,18 +949,6 @@ def _include_flags(stub_dir: Path) -> list[str]:
     ]
 
 
-def _strip_c_comments_and_strings(src: str) -> str:
-    pattern = re.compile(
-        r'//.*?$|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
-        re.DOTALL | re.MULTILINE,
-    )
-
-    def _blank(match: re.Match[str]) -> str:
-        return "".join(ch if ch == "\n" else " " for ch in match.group(0))
-
-    return pattern.sub(_blank, src)
-
-
 def _c_function_body(stripped: str, name: str) -> str:
     m = re.search(rf"\b{re.escape(name)}\s*\([^;{{}}]*\)\s*\{{", stripped)
     if m is None:
@@ -1358,7 +1347,7 @@ class TestBaremetalDemoMf25(unittest.TestCase):
 
     def test_07_post_timing_scope_source_contract(self) -> None:
         text = _SUITE_C.read_text(encoding="utf-8")
-        stripped = _strip_c_comments_and_strings(text)
+        stripped = cl._strip_c_comments_and_strings(text)
         begins = [
             m.start()
             for m in re.finditer(r"\bdemo_perf_begin\s*\(\s*dev\s*,", stripped)

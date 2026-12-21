@@ -248,12 +248,6 @@ static void npu_graph_release(struct kref *ref)
 		npu_file_put(nf);
 }
 
-void npu_graph_get(struct npu_graph *g)
-{
-	if (g)
-		kref_get(&g->refcount);
-}
-
 void npu_graph_put(struct npu_graph *g)
 {
 	if (g)

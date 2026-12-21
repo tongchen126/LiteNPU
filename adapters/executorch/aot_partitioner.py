@@ -30,8 +30,6 @@ ETLT_HEADER_SIZE = 16
 
 # Compatibility re-exports derived from the single-source `compiler.capabilities` tables
 # (used by profiling/analysis helpers; no local duplicate capability/fusion tables).
-_FALLBACK_POLICY_CODES = capabilities.FALLBACK_POLICY_CODES
-_FALLBACK_POLICY_NAMES = capabilities.FALLBACK_POLICY_NAMES
 _ZERO_COST_OPS         = capabilities.ONNX_BOUNDARY_OPS
 _SPATIAL_POOL_OPS      = capabilities.ONNX_SPATIAL_POOL_OPS
 _POINTWISE_DMA_OPS     = capabilities.ONNX_POINTWISE_DMA_OPS

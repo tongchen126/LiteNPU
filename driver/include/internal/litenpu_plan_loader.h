@@ -147,8 +147,6 @@ typedef struct {
 
 /* Safe little-endian wire unpack helpers (no unaligned wire-struct casts). */
 int lp_load_unpack_geometry(const uint8_t *raw, lp_hw_geometry_t *out);
-int lp_load_unpack_header(const uint8_t *raw, lp_pkg_v6_header_t *out);
-int lp_load_unpack_plan_header(const uint8_t *raw, lp_plan_header_t *out);
 int lp_load_unpack_tensor(const uint8_t *raw, lp_tensor_desc_t *out);
 int lp_load_unpack_buffer(const uint8_t *raw, lp_buffer_slot_t *out);
 int lp_load_unpack_step(const uint8_t *raw, lp_step_t *out);

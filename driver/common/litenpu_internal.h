@@ -33,10 +33,6 @@ static inline void litenpu_drv_memzero(void *dst, size_t n);
 static inline void litenpu_drv_memset(void *dst, uint8_t value, size_t n);
 static inline void litenpu_drv_memcpy(void *dst, const void *src, size_t n);
 
-#define LITENPU_V6_LCP2_MAGIC             LP_CONSTANTS_MAGIC
-#define LITENPU_V6_LCP2_VERSION           LP_CONSTANTS_VERSION
-#define LITENPU_V6_LCP2_HEADER_BYTES      LP_CONSTANTS_HEADER_BYTES
-#define LITENPU_V6_OP_RECORD_BYTES        LP_OP_RECORD_BYTES
 #define LITENPU_V6_IO_RECORD_BYTES        LP_V6_IO_RECORD_BYTES
 
 typedef struct {
@@ -75,23 +71,12 @@ typedef struct {
     uint8_t  prepack_flags;
 } litenpu_v6_io_record_t;
 
-static inline uint16_t litenpu_v6_rd16(const uint8_t *p)
-{
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
 static inline uint32_t litenpu_v6_rd32(const uint8_t *p)
 {
     return ((uint32_t)p[0]) |
            (((uint32_t)p[1]) << 8) |
            (((uint32_t)p[2]) << 16) |
            (((uint32_t)p[3]) << 24);
-}
-
-static inline uint64_t litenpu_v6_rd64(const uint8_t *p)
-{
-    return (uint64_t)litenpu_v6_rd32(p) |
-           ((uint64_t)litenpu_v6_rd32(p + 4) << 32);
 }
 
 /* Derive the expected 7-field hardware geometry fingerprint from one core's caps. */
@@ -432,55 +417,6 @@ static inline int litenpu_drv_v6_validate_for_device(
     return litenpu_drv_v6_load_for_device_impl(
         dev, pkg_blob, pkg_bytes, preferred_core,
         loaded_out, caps_out, core_out, diag_out, false);
-}
-
-/*
- * Admission check for an already validated package/core. MUST be called while
- * holding `litenpu_dev_admission_lock(dev)` when the caller will allocate BOs
- * before releasing it.
- */
-static inline int litenpu_drv_v6_admit_for_device(
-    litenpu_device_t         *dev,
-    const lp_loaded_package_t *pkg,
-    const litenpu_core_caps_t *core_caps,
-    lp_load_diag_t           *diag_out)
-{
-    litenpu_device_info_t dinfo;
-    int rc;
-
-    if (dev == NULL || pkg == NULL || core_caps == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
-    rc = litenpu_get_device_info(dev, &dinfo);
-    if (rc != LITENPU_OK) {
-        if (diag_out != NULL) {
-            litenpu_drv_memzero(diag_out, sizeof(*diag_out));
-            diag_out->code = rc;
-        }
-        return rc;
-    }
-    return lp_pkg_check_admission(
-        pkg,
-        dinfo.mem_total_bytes,
-        dinfo.mem_free_bytes,
-        core_caps->onchip_bytes,
-        diag_out);
-}
-
-static inline int litenpu_drv_v6_load_for_device(
-    litenpu_device_t      *dev,
-    const void            *pkg_blob,
-    size_t                 pkg_bytes,
-    uint32_t               preferred_core,
-    lp_loaded_package_t   *loaded_out,
-    litenpu_core_caps_t   *caps_out,
-    uint32_t              *core_out,
-    lp_load_diag_t        *diag_out)
-{
-    return litenpu_drv_v6_load_for_device_impl(
-        dev, pkg_blob, pkg_bytes, preferred_core,
-        loaded_out, caps_out, core_out, diag_out, true);
 }
 
 /* Built-In Zero-Malloc Static Fallback Pool Capacities ----------------------------------------- */

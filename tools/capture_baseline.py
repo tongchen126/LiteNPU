@@ -13,7 +13,6 @@ no absolute filesystem paths). Default output: `build/refactor/baseline/baseline
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -31,21 +30,14 @@ from tools import capture_structural_baseline, check_layers
 
 
 def _load_litenpu_common():
-    """Import `litenpu.common` with a flat-package fallback when not installed."""
+    """Import `litenpu.common` with the shared flat-package fallback."""
     try:
         import litenpu.common as common  # type: ignore
         return common
     except ImportError:
-        spec = importlib.util.spec_from_file_location(
-            "litenpu",
-            str(_REPO_ROOT / "__init__.py"),
-            submodule_search_locations=[str(_REPO_ROOT)],
-        )
-        if spec is None or spec.loader is None:
-            raise
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["litenpu"] = mod
-        spec.loader.exec_module(mod)
+        sys.modules.pop("litenpu", None)
+        sys.modules.pop("litenpu.common", None)
+        capture_structural_baseline._ensure_litenpu_package()
         import litenpu.common as common  # type: ignore
         return common
 

@@ -1,14 +1,14 @@
 {
   "_comment": "Architecture boundary baseline exceptions for tools/check_layers.py. Each entry is deliberately narrow: matched by rule + repo-relative path + exact symbol/token (no line numbers, no whole-directory ignores). New violations must fail the gate. Absolute path symbols omit the leading slash so this baseline file contains no absolute path literals.",
-  "_todo": "Phase 3B pruned removed legacy LXSL/software/src/firmware surfaces and resolved stale absolute-path/source-list exceptions. Phase 5 B-01/B-02 pruned stale source-list entries and moved driver/common platform/profile/hook leaks to centralized internal config and explicit link-time registry entries (no weak symbols, getenv(), or platform macros in driver/common). P7.S2 removed the driver/kernel/core npu_queue.c litenpu_internal.h include leak and its baseline exception. P9.S1 moved shared model/MNIST helpers and CSR packing helpers to non-test modules and removed the two production_test_import adapter/demo exceptions (no production_test_import baseline entries remain). Remaining work: migrate remaining test/profiling source lists and replace fixed device/module defaults with environment variables or explicit arguments; then delete corresponding baseline entries.",
+  "_todo": "Phase 3B pruned removed legacy LXSL/software/src/firmware surfaces and resolved stale absolute-path/source-list exceptions. Phase 5 B-01/B-02 pruned stale source-list entries and moved driver/common platform/profile/hook leaks to centralized internal config and explicit link-time registry entries (no weak symbols, getenv(), or platform macros in driver/common). P7.S2 removed the driver/kernel/core npu_queue.c litenpu_internal.h include leak and its baseline exception. P9.S1 moved shared model/MNIST helpers and CSR packing helpers to non-test modules and removed the two adapter/demo production-test-import exceptions (no such baseline entries remain). P10.S1 confirms test/profiling source lists are fully migrated; the only remaining source-list exception is setup.py package_data. Remaining work: migrate setup.py packaging onto the single source manifest and replace fixed device/module defaults with environment variables or explicit arguments; then delete corresponding baseline entries.",
   "rule_notes": {
     "absolute_path": {
       "reason": "Existing fixed device/sysfs/tool defaults, policy path templates, and test literals predating the generalized slash-prefixed path guard.",
       "todo": "Replace fixed device/sysfs/module defaults with UART_PORT/LITENPU_SYSFS_PCI_ROOT/env args; keep only explicit test fixtures where required."
     },
     "source_list_duplicate": {
-      "reason": "Remaining hardcoded driver source lists in setup.py package_data and profiling/test scripts.",
-      "todo": "Unify remaining builds/profiling onto the single source manifest and remove duplicate lists."
+      "reason": "Remaining hardcoded driver source list in setup.py package_data (backends/*.c,common/*.c).",
+      "todo": "Unify setup.py packaging onto the single source manifest and remove this final source-list exception."
     }
   },
   "exceptions": [

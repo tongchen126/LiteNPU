@@ -54,22 +54,7 @@ For every catalog row the runner (`verify.py`):
 > removed legacy tiers (e.g. `c_sw`, `migen_sim`, `xsim`, `fpga`) and unknown tiers are rejected
 > deterministically with `ValueError`.
 >
-> **Phase 4 coverage note (working tree; independently verified PASS `V-STATIC-P4`/`V-SIM-P4`;
-> ready for the Phase 4 commit — no commit hash claimed):** default CLI tiers are
-> `ir,emulator,mockplan`. Required proxies (`resnet18`, `mobilenetv3_small`, `bert_base`,
-> `vit_b16`, `yolov8n_w4`) and W4 proxies (`vit_w4`, `resnet18_w4`, `smollm2_w4`, `yolov8n_w4`)
-> pass 3-tier 0-ULP in evidence (`build/refactor/P4/TESTC/matrix/report.json`,
-> `build/refactor/P4/WP5C/models*/report.json`). **Full 41-row catalog 3-tier sweep passes 41/41
-> (failed_models=0, checked_bytes=37404, 0-ULP)** in `build/refactor/P4/WP5C/full/report.json`.
-> `mockplan` implements full CPU/layout opcode coverage including `CONV_TRANSPOSE2D`,
-> `RESIZE_BILINEAR`, `GROUPNORM`, `WHERE_SELECT`, `PRELU`, and standalone
-> `QUANTIZE_INPUT`/`DEQUANTIZE_OUTPUT`; truly unknown/unsupported opcodes fail loudly
-> (`MockPlanUnsupportedError`) rather than silently skipping. Independent verification PASSED:
-> `V-STATIC-P4` zero remaining defects (`build/refactor/verify/P4/static/report_r2.md`, original
-> `report.md`) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md` and `report_r3.md`,
-> original `report.md`; final delta 19/19 tests 0 skips, manifest SHA matches emulator, frozen
-> `.bin` unchanged); 63 root `test/test_*.py` files; one existing documented opt-in
-> `LITENPU_MATRIX_SIM=1` skip remains.
+> **Coverage note:** default CLI tiers are `ir,emulator,mockplan`. Required representative proxies (`resnet18`, `mobilenetv3_small`, `bert_base`, `vit_b16`, `yolov8n_w4`), W4 proxies (`vit_w4`, `resnet18_w4`, `smollm2_w4`, `yolov8n_w4`), and the full 41-row catalog 3-tier sweep passed 41/41 0-ULP in the historical Phase 4 evidence (committed at `45b2a1b`; reports under `build/refactor/P4/` and `build/refactor/verify/P4/`). `mockplan` implements full CPU/layout opcode coverage including `CONV_TRANSPOSE2D`, `RESIZE_BILINEAR`, `GROUPNORM`, `WHERE_SELECT`, `PRELU`, and standalone `QUANTIZE_INPUT`/`DEQUANTIZE_OUTPUT`; truly unknown/unsupported opcodes fail loudly (`MockPlanUnsupportedError`) rather than silently skipping. Current tree: 117 root `test/test_*.py` files (Phase 10 cleanup (P10.S1) and documentation closeout (P10.S2) complete and staged for the final Phase 10 commit; final phase-exit verification integrator-owned; see [`../../docs/software_stack_cleanup_audit.md`](../../docs/software_stack_cleanup_audit.md)); one existing documented opt-in `LITENPU_MATRIX_SIM=1` skip remains. Board/RTL cycle evidence is not claimed.
 
 ---
 

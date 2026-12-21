@@ -50,13 +50,6 @@ LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, in2_stride) ==
 LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, addr_space_cfg) ==
                       LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET, lp_hw_tile_w15_off);
 
-/* Section Cardinality Validation -------------------------------------------------------------- */
-
-int lp_plan_validate_cardinality(uint32_t exec_plan_section_count)
-{
-    return (exec_plan_section_count == 1u) ? LITENPU_OK : LITENPU_ERR_PLAN_COUNT;
-}
-
 /* Hardware Geometry Validation ----------------------------------------------------------------- */
 
 int lp_hw_geometry_validate(

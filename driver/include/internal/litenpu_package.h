@@ -115,24 +115,6 @@ static inline int litenpu_pkg_abi_supported(uint32_t abi_version)
 }
 #endif
 
-/* Shared IO dtype element-size helper (v6 V6IoRecord / public `litenpu_io_info_t`). */
-#ifndef LITENPU_PKG_IO_HELPERS_DEFINED
-#define LITENPU_PKG_IO_HELPERS_DEFINED
-static inline uint32_t litenpu_io_dtype_bytes(uint8_t dtype)
-{
-    switch (dtype) {
-    case 1u: case 2u: case 5u: case 6u:
-        return 1u;
-    case 3u: case 7u: case 8u:
-        return 2u;
-    case 4u: case 9u:
-        return 4u;
-    default:
-        return 0u;
-    }
-}
-#endif /* !LITENPU_PKG_IO_HELPERS_DEFINED */
-
 #ifdef __cplusplus
 }
 #endif

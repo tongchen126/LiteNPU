@@ -396,35 +396,6 @@ int litenpu_liveness_reason_rc(int reason_code)
     }
 }
 
-const char *litenpu_liveness_family_str(uint8_t family)
-{
-    switch ((litenpu_liveness_family_t)family) {
-    case LITENPU_LIVENESS_FAMILY_NONE:
-        return "NONE";
-    case LITENPU_LIVENESS_FAMILY_GEMM_CONV:
-        return "GEMM_CONV";
-    case LITENPU_LIVENESS_FAMILY_NORM:
-        return "NORM";
-    case LITENPU_LIVENESS_FAMILY_POINTWISE:
-        return "POINTWISE";
-    case LITENPU_LIVENESS_FAMILY_TRANSPOSE:
-        return "TRANSPOSE";
-    case LITENPU_LIVENESS_FAMILY_GATHER:
-        return "GATHER";
-    case LITENPU_LIVENESS_FAMILY_DATA_MOVE:
-        return "DATA_MOVE";
-    case LITENPU_LIVENESS_FAMILY_CPU_FALLBACK:
-        return "CPU_FALLBACK";
-    case LITENPU_LIVENESS_FAMILY_LAYOUT:
-        return "LAYOUT";
-    case LITENPU_LIVENESS_FAMILY_SYNC:
-        return "SYNC";
-    case LITENPU_LIVENESS_FAMILY_UNKNOWN:
-    default:
-        return "UNKNOWN";
-    }
-}
-
 static bool lv_family_supported(uint8_t family)
 {
     switch ((litenpu_liveness_family_t)family) {

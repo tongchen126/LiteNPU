@@ -361,15 +361,6 @@ LEGACY_BAN_RULES = (
     RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
     *PHASE3B_RULES,
 )
-# Explicit aliases grouped by phase for guard-test reuse.
-RULES_PHASE3A = PHASE3A_RULES
-RULES_PHASE3B = PHASE3B_RULES
-RULES_PHASE4 = PHASE4_RULES
-RULES_PHASE6 = PHASE6_RULES
-RULES_CPU_FALLBACK_FREEZE = CPU_FALLBACK_FREEZE_RULES
-RULES_OWNERSHIP = OWNERSHIP_RULES
-RULES_OPERATOR_METADATA = OPERATOR_METADATA_RULES
-RULES_LEGACY_BAN = LEGACY_BAN_RULES
 RULE_NAMES = frozenset({
     RULE_COMPILER_RUNTIME_IMPORT,
     RULE_TARGETS_DEPENDENCY,
@@ -6358,15 +6349,6 @@ _OPERATOR_PARITY_LIVENESS_FAMILIES = (
     "SYNC",
     "UNKNOWN",
 )
-_OPERATOR_PARITY_LIVENESS_ASSIGNABLE = frozenset(_OPERATOR_PARITY_LIVENESS_FAMILIES[:7])
-_OPERATOR_PARITY_DIAG_GROUPS = ("MAC", "NORM", "POINTWISE_SIMPLE", "METADATA_CPU")
-_OPERATOR_PARITY_FROZEN_FLAGS = (
-    "cf_exec_case",
-    "cs_build_desc_switch_case",
-    "cs_build_desc_token",
-    "cs_validate_case",
-    "cs_step_helpers_token",
-)
 _OPERATOR_PARITY_DISPATCH_EXCEPTION_NOTE = (
     "Folded by the ONNX frontend constant-expression prepass; "
     "not a node-dispatch operator."
@@ -8712,13 +8694,6 @@ def count_operator_metadata_manual_mirror_findings(
 
 OWNERSHIP_SCAN_ROOT_PREFIXES = ("driver/common/", "driver/backends/", "driver/kernel/core/")
 
-# Rule aliases; registered in RULE_NAMES/OWNERSHIP_RULES in their own activation stages
-# (session shell at P5.S3; single error/diag owner at P5.S4).
-_SESSION_SHELL_RULE_NAME = RULE_SESSION_SHELL_OWNERSHIP
-_SINGLE_ERROR_DIAG_RULE_NAME = RULE_SINGLE_ERROR_DIAG_OWNER
-
-_OWNERSHIP_FILE_GROUP_CACHE: dict[tuple[int, str], str | None] = {}
-
 
 def _ownership_owner_group_from_manifest(
     data: dict[str, Any], rel_path: str
@@ -9969,22 +9944,6 @@ def _c_matching_paren(tokens: list[tuple[str, str, int, int]], open_idx: int) ->
         if tokens[i][1] == "(":
             depth += 1
         elif tokens[i][1] == ")":
-            depth -= 1
-            if depth == 0:
-                return i
-    return None
-
-
-def _c_matching_bracket(tokens: list[tuple[str, str, int, int]], open_idx: int) -> int | None:
-    if open_idx < 0 or open_idx >= len(tokens) or tokens[open_idx][1] not in ("{", "("):
-        return None
-    opening = tokens[open_idx][1]
-    closing = "}" if opening == "{" else ")"
-    depth = 0
-    for i in range(open_idx, len(tokens)):
-        if tokens[i][1] == opening:
-            depth += 1
-        elif tokens[i][1] == closing:
             depth -= 1
             if depth == 0:
                 return i
@@ -11325,18 +11284,6 @@ def collect_graph_handle_owner_violations(
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
-def scan_graph_handle_owner_boundary(
-    repo_root: Path = REPO_ROOT,
-    *,
-    manifest: dict[str, Any] | None = None,
-    stage: str | None = "P7.S3",
-) -> list[Violation]:
-    """Repo-level P7.S3 graph-handle single-owner guard."""
-    if not ownership_stage_active(stage, "P7.S3"):
-        return []
-    return collect_graph_handle_owner_violations(repo_root, manifest=manifest)
-
-
 # Ownership include-direction scanner -----------------------------------------------------------------
 
 def _strip_c_comments_keep_strings(text: str) -> str:
@@ -11592,24 +11539,6 @@ def _c_matching_token(
             if depth == 0:
                 return idx
     return None
-
-
-def _c_skip_brace_block(
-    tokens: list[tuple[str, str, int, int]],
-    open_idx: int,
-    limit: int,
-) -> int:
-    """Return index just after the matching `}` for `{` at `open_idx`."""
-    depth = 1
-    idx = open_idx + 1
-    while idx < limit and depth > 0:
-        val = tokens[idx][1]
-        if val == "{":
-            depth += 1
-        elif val == "}":
-            depth -= 1
-        idx += 1
-    return idx
 
 
 def _c_top_level_find(
@@ -13174,9 +13103,6 @@ def ownership_forwarding_only_wrapper_findings(
 
 # Session shell scanner (P5.S3; RULE_SESSION_SHELL_OWNERSHIP) --------------------------------------
 
-_SESSION_SHELL_FIELD_ALLOWLIST = SESSION_SHELL_FIELD_ALLOWLIST
-_SESSION_SHELL_ALLOWED_FILES = SESSION_SHELL_ALLOWED_FILES
-
 _SHELL_C_KEYWORDS = frozenset({
     "if", "else", "for", "while", "do", "switch", "case", "default", "break",
     "continue", "return", "goto", "sizeof", "typeof", "_Alignof", "alignof",
@@ -13195,9 +13121,6 @@ _SHELL_CAST_ASSIGN_RE = re.compile(
     r"(?:litenpu_session_t|litenpu_context_t))\s*(?:\*\s*)?\)"
 )
 _SHELL_SIMPLE_ASSIGN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*;")
-_SHELL_FORBIDDEN_STATE_FIELDS = frozenset({
-    "ops", "hooks", "backend", "bctx", "scheduler", "runner",
-})
 _SHELL_ARRAY_DECL_RE = re.compile(
     r"(?:^|[;{}\n])\s*(?:(?:static|const|volatile|unsigned|signed)\s+)*"
     r"(?:char|short|int|long|float|double|size_t|ssize_t|bool|"
@@ -13685,12 +13608,6 @@ _DIAG_INTERNAL_FIELD_NAMES = (
     "section_id", "reserved0", "step_index", "tile_index", "field_offset",
     "expected", "actual", "required_bytes", "available_bytes",
     "required_onchip_bytes", "available_onchip_bytes",
-)
-_DIAG_PUBLIC_WRITE_RE = re.compile(
-    r"(?:->|\.)\s*(" + "|".join(_DIAG_PUBLIC_FIELD_NAMES) + r")\s*=(?!=)"
-)
-_DIAG_INTERNAL_READ_RE = re.compile(
-    r"(?:->|\.)\s*(" + "|".join(_DIAG_INTERNAL_FIELD_NAMES) + r")\b"
 )
 _DIAG_AGGREGATE_RE = re.compile(
     r"\b(?P<typedef>typedef\s+)?(?P<kind>struct|union)\s*"
@@ -15000,30 +14917,6 @@ def find_absolute_paths_in_text(text: str, rel_path: str = "<memory>") -> list[V
     return findings
 
 
-def scan_absolute_paths_in_text(text: str, rel_path: str = "<memory>") -> list[Violation]:
-    """Compatibility alias for `find_absolute_paths_in_text`."""
-    return find_absolute_paths_in_text(text, rel_path)
-
-
-def scan_absolute_paths_in_files(
-    files: Iterable[Path], root: Path = REPO_ROOT
-) -> list[Violation]:
-    """Scan an explicit list of files for hardcoded absolute filesystem paths."""
-    root = Path(root)
-    findings: list[Violation] = []
-    for fpath in files:
-        path = Path(fpath)
-        if not path.is_file():
-            continue
-        try:
-            rel = path.resolve().relative_to(root.resolve()).as_posix()
-        except ValueError:
-            rel = path.name
-        text = path.read_text(encoding="utf-8", errors="replace")
-        findings.extend(find_absolute_paths_in_text(text, rel))
-    return findings
-
-
 # Full Repository Check ----------------------------------------------------------------------------
 
 def is_legacy_source_scan_target(rel_path: str) -> bool:
@@ -15044,11 +14937,6 @@ def is_legacy_source_scan_target(rel_path: str) -> bool:
     if path.name == "Makefile":
         return True
     return path.suffix.lower() in _LEGACY_SCAN_SUFFIXES
-
-
-def _is_legacy_lxsl_scan_target(rel_path: str) -> bool:
-    """Compatibility alias for `is_legacy_source_scan_target`."""
-    return is_legacy_source_scan_target(rel_path)
 
 
 _IMPORT_SCAN_TOKENS = {

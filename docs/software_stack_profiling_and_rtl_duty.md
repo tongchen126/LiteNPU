@@ -7,7 +7,7 @@ This guide explains two closely related measurement workflows for LiteNPU:
 
 The two halves are complementary: host profiling isolates software overhead that is independent of RTL; board telemetry shows how that overhead, plus device stalls and host/device overlap, translates into wall-clock throughput. Earlier `main` vs `experimental` comparison reports archived under the locally ignored `doc/` directory used the methodology described here; this document defines the reusable method and terminology, not those historical numbers.
 
-> **Evidence boundary:** Host-side profiling and deterministic counter gates are pre-silicon engineering evidence. Board-level timing and sign-off remain Phase 8 `V-HW-FINAL` work unless an explicit board measurement is performed and recorded. No board result is implied by host fake-backend/CSR-stub numbers, and `GoldenTileEmulator` or analytical roofline models are not board measurements.
+> **Evidence boundary:** Host-side profiling and deterministic counter gates are pre-silicon engineering evidence. Board-level timing/sign-off is out of scope for the software-stack cleanup and is not claimed; only an explicit, separately documented board measurement would constitute board evidence. No board result is implied by host fake-backend/CSR-stub numbers, and `GoldenTileEmulator` or analytical roofline models are not board measurements.
 
 ---
 
@@ -386,7 +386,7 @@ Profiling every model at every layer is unnecessary for most changes. Use a smal
 - Fake kernel/fake CSR/mock backends exclude real kernel ioctl/mmap/poll/IRQ latency, DMA transfers, D-cache/L2 flush instructions, bus/Wishbone costs, and hardware compute time. They do include the actual C code paths and can isolate CPU-side regressions cleanly.
 - Mock tile math runs on the host CPU and is not representative of hardware throughput; use real `mock://` mainly for correctness and tile-call-count parity, not speed.
 - Structural mirrors and analytical roofline/emulator cycles are models, not measured RTL. They must be labeled as analytical/structural.
-- No board claim: host measurements are not a board sign-off. Real board timing belongs to Phase 8 `V-HW-FINAL` or a separately documented board measurement.
+- No board claim: host measurements are not a board sign-off. Real board timing requires a separately documented board measurement and is not claimed here.
 
 ---
 
@@ -608,7 +608,7 @@ python3 bench/run_hw_test.py \
 3. **Not a measure of software CPU overhead outside the timed scope.** Model load, package validation, context/session creation, view setup, output verification, stats aggregation, and cleanup are outside the inference-only POST/demo timer. Yet end-to-end application throughput still pays for them. Similarly, prepack/staging/copy work included inside a session call can reduce duty; work excluded from the timer can hide real wall cost. Always state the timing scope (start/end points) and report end-to-end latency/throughput alongside duty when evaluating deployment.
 4. **Not a board result when computed by an emulator/model.** `GoldenTileEmulator.last_hw_cycles` is a tile-level emulated compute-cycle estimate (and `layer_hw_cycles` a per-layer split) covering emulated tile work, not hardware DMA stalls, sub-engine timing, queue gaps, or host overhead. `bench/runners/runner.py`'s emulator backend uses a first-order analytical cycle estimate (`padded_ops / 128`) for its `hw_cycles`/GOPS fields. `bench/profiler/roofline.py::theoretical_tile_fsm_breakdown` (including `zero_stall_pe_duty_pct` and `asymptotic_zero_stall_pe_duty_pct`) is a zero-stall ideal tile-FSM model. None of these is a measured RTL duty value; only `PERF_CYCLES`/`PERF_STALL_CYCLES` and device telemetry from a board run (or a faithful mock setup explicitly labeled as host/mock) produce measured duty numbers.
 5. **Not proof of an RTL or hardware performance change.** Software stack regressions show up as low duty/`GOPS_wall` with unchanged `hw_cyc`/`GOPS_busy`; conversely, restoring on-chip placement or batching can lower wall time and raise duty without any RTL change. Check structural placement, segments/jobs, syncs, host CPU time, and `hw_cyc` before attributing a difference to hardware.
-6. **Not a Phase 8 board claim unless measured.** Pre-Phase-8 host/emulator/mock verification and tracked structural baselines do not constitute board sign-off; final board verification is planned for Phase 8 `V-HW-FINAL`. Reference to ignored historical reports does not make them tracked current claims.
+6. **Not a board claim unless measured.** Host/emulator/mock verification and tracked structural baselines do not constitute board sign-off; no board test is run or claimed in this cleanup. Reference to ignored historical reports does not make them tracked current claims.
 
 ---
 
@@ -634,7 +634,7 @@ Use this ordered checklist when `duty` or `GOPS_wall` is low or a branch regress
 2. Recompute all definitions from Section 9 yourself (aggregate vs average duty, `parallel`, `GOPS_busy × parallel`) to catch scope/clock/definition mismatches.
 3. Compare against the other branch with the same RTL/board/model/geometry/features/onchip and same timing scope.
 4. Use the structural and counter steps (3–8 above) to identify whether the difference is host runtime cost, segmentation, sync/BO_SYNC, on-chip placement/DDR traffic, queue depth/balance, or hardware compute efficiency.
-5. Archive raw logs and deterministic counters under `$LITENPU_BUILD_DIR`; report fresh vs reused evidence honestly, and do not claim board Phase 8 sign-off from host/mock or preflight tools.
+5. Archive raw logs and deterministic counters under `$LITENPU_BUILD_DIR`; report fresh vs reused evidence honestly, and do not claim board sign-off from host/mock or preflight tools.
 
 ---
 

@@ -54,7 +54,6 @@ _FIXTURE_DIR = _WORK_DIR / "fixtures"
 _PROBE_SRC = _WORK_DIR / "boundary_sync_probe.c"
 _PROBE_BIN = _WORK_DIR / "boundary_sync_probe"
 
-_HW_FEATURES = int(HWFeature.FULL)
 _HW_CFG = HardwareConfig(
     tile_m=16,
     tile_n=16,

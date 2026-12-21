@@ -34,12 +34,9 @@ from test.harness.distributions import quantize_for_graph
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # ExecuTorch AOT/runtime test constants (host-side expected outputs + ET runner args).
-_ET_MOCK_URI = "mock://?features=0x3&onchip_kb=64"
 _ET_IN_CH = 16
 _ET_OUT_CH = 16
 _ET_REF_PATTERN_COUNT = 7
-_ET_THREAD_COUNT = 4
-_ET_ITER_COUNT = 20
 _ET_INPUT_SCALE = 0.05
 _ET_RUNNER_Q_TOL = 0.25
 _ET_RUNNER_FP_TOL = 1e-4

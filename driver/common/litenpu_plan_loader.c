@@ -70,24 +70,6 @@ int lp_load_unpack_geometry(const uint8_t *raw, lp_hw_geometry_t *out)
     return LITENPU_OK;
 }
 
-int lp_load_unpack_header(const uint8_t *raw, lp_pkg_v6_header_t *out)
-{
-    if (raw == NULL || out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    lp_ldi_unpack_header(raw, out);
-    return LITENPU_OK;
-}
-
-int lp_load_unpack_plan_header(const uint8_t *raw, lp_plan_header_t *out)
-{
-    if (raw == NULL || out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    lp_ldi_unpack_plan_header(raw, out);
-    return LITENPU_OK;
-}
-
 int lp_load_unpack_tensor(const uint8_t *raw, lp_tensor_desc_t *out)
 {
     if (raw == NULL || out == NULL) {

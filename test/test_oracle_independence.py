@@ -27,7 +27,6 @@ import unittest
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _EMULATOR_REL = Path("compiler") / "emulator.py"
 _EMULATOR_MATH_REL = Path("compiler") / "emulator_math.py"
-_ORACLE_RELS = (_EMULATOR_REL, _EMULATOR_MATH_REL)
 _GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
 _GOLDEN_TEST_REL = Path("test") / "test_golden_corpus.py"
 

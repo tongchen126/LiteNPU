@@ -206,10 +206,6 @@ class PassDiagnostics:
                 return record
         return None
 
-    @property
-    def total_fallback_count(self) -> int:
-        return sum(int(r.fallback_count) for r in self.records)
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": 1,

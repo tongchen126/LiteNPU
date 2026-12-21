@@ -495,9 +495,6 @@ int lp_plan_validate_v6_package_ctx(
     uint32_t                           pkg_bytes,
     const lp_plan_validation_context_t *ctx);
 
-/* Validate exactly one EXEC_PLAN section (`count != 1` -> LITENPU_ERR_PLAN_COUNT). */
-int lp_plan_validate_cardinality(uint32_t exec_plan_section_count);
-
 /*
  * Validate waits_on entries: prior indices only, in range, acyclic, and step
  * flags reserved bits zero. If `flags & LP_STEP_FLAG_EXPLICIT_DEPS` is set, waits

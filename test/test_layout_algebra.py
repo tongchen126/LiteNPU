@@ -100,7 +100,6 @@ _DTYPE_INT32 = 0x04
 _DTYPE_INT4 = 0x05
 _DTYPE_UINT4 = 0x06
 _DTYPE_FP16 = 0x07
-_DTYPE_BF16 = 0x08
 _DTYPE_FP32 = 0x09
 
 _LAYOUT_RAW = 0
@@ -1026,8 +1025,6 @@ class LayoutCLib:
 
 _U8P = ctypes.POINTER(ctypes.c_uint8)
 _I32P = ctypes.POINTER(ctypes.c_int32)
-_TDP = ctypes.POINTER(CTensorDesc)
-_QDP = ctypes.POINTER(CQuantDesc)
 
 
 def _u8_array(data: bytes):

@@ -65,7 +65,6 @@ FIXTURE_ROOT = WORK_ROOT / "fixtures"
 
 _LNFX_MAGIC = 0x58464E4C  # "LNFX" little-endian
 _LNFX_VERSION = 1
-_HDR_WORDS = 10
 _HDR_FMT = "<10I"
 
 _SCENARIO_PLAN = "plan"

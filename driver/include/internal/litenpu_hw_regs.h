@@ -587,27 +587,6 @@ static inline uint32_t litenpu_pack_flags_word(
     return w;
 }
 
-static inline uint32_t litenpu_pack_quant_cfg_word(
-    uint8_t  out_zp_raw,
-    uint8_t  clamp_min_raw,
-    uint8_t  clamp_max_raw,
-    bool     reuse_epi,
-    bool     sp_cache_reset,
-    bool     tile_blocked_in,
-    bool     reuse_lut)
-{
-    uint32_t w = 0u;
-
-    w = lp_hwd_set_quant_cfg_out_zp(w, out_zp_raw);
-    w = lp_hwd_set_quant_cfg_clamp_min(w, clamp_min_raw);
-    w = lp_hwd_set_quant_cfg_clamp_max(w, clamp_max_raw);
-    w = lp_hwd_set_quant_cfg_reuse_epi(w, reuse_epi ? 1u : 0u);
-    w = lp_hwd_set_quant_cfg_sp_cache_reset(w, sp_cache_reset ? 1u : 0u);
-    w = lp_hwd_set_quant_cfg_tile_blocked_in(w, tile_blocked_in ? 1u : 0u);
-    w = lp_hwd_set_quant_cfg_reuse_lut(w, reuse_lut ? 1u : 0u);
-    return w;
-}
-
 static inline uint32_t litenpu_pack_window_cfg_word(
     uint8_t kh,
     uint8_t kw,
@@ -626,21 +605,6 @@ static inline uint32_t litenpu_pack_window_cfg_word(
     w = lp_hwd_set_window_cfg_sh_lo(w, sh);
     w = lp_hwd_set_window_cfg_kw_lo(w, kw);
     w = lp_hwd_set_window_cfg_kh_lo(w, kh);
-    return w;
-}
-
-static inline uint32_t litenpu_pack_pad_zp_cfg_word(
-    uint8_t pad_t,
-    uint8_t pad_l,
-    uint8_t in2_zp_raw,
-    uint8_t in_zp_raw)
-{
-    uint32_t w = 0u;
-
-    w = lp_hwd_set_pad_zp_cfg_in_zp(w, in_zp_raw);
-    w = lp_hwd_set_pad_zp_cfg_in2_zp(w, in2_zp_raw);
-    w = lp_hwd_set_pad_zp_cfg_pad_l(w, pad_l);
-    w = lp_hwd_set_pad_zp_cfg_pad_t(w, pad_t);
     return w;
 }
 

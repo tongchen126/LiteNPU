@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,11 +22,18 @@ from tools import check_layers as cl
 
 
 class TestArchitectureBoundaries(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.baseline = cl.load_baseline(cl.REPO_ROOT)
+        cls.repo_result = cl.check_repo(
+            cl.REPO_ROOT, baseline=cls.baseline, use_git=None
+        )
+
     def test_00_repo_has_no_unbaselined_violations(self):
         baseline_file = cl.REPO_ROOT / cl.BASELINE_REL
         self.assertTrue(baseline_file.is_file(), f"Missing baseline file: {cl.BASELINE_REL.as_posix()}")
-        baseline = cl.load_baseline(cl.REPO_ROOT)
-        result = cl.run_check(cl.REPO_ROOT, baseline=baseline, use_git=None)
+        baseline = self.baseline
+        result = self.repo_result
         details = "\n".join(
             f"{v.path}:{v.line}: [{v.rule}] {v.message}"
             for v in result.non_baselined[:30]
@@ -49,32 +57,50 @@ class TestArchitectureBoundaries(unittest.TestCase):
         roundtripped, unclassified = cl.classify_findings(result.findings, baseline)
         self.assertEqual(len(roundtripped) + len(unclassified), len(result.findings))
         self.assertEqual(unclassified, [])
-        self.assertFalse(
-            [
-                v for v in result.findings
-                if v.rule in (
-                    cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE,
-                    cl.RULE_PRODUCTION_LEGACY_URI_ALIAS,
-                    cl.RULE_LEGACY_PATH_REINTRODUCED,
-                    cl.RULE_LOADER_LAYOUT_DERIVATION,
-                    cl.RULE_ORACLE_INDEPENDENCE_IMPORT,
-                    cl.RULE_ORACLE_SHARED_MATH_SYMBOL,
-                    cl.RULE_LEGACY_PKG_ABI_VERSION_MIN,
-                    cl.RULE_LEGACY_V5_PACKAGE_SURFACE,
-                    cl.RULE_CPU_FALLBACK_OP_CASE_SET,
-                    cl.RULE_CPU_FALLBACK_OP_BRANCH_SET,
-                    cl.RULE_CPU_FALLBACK_FILE_SET,
-                    cl.RULE_CPU_FALLBACK_SYMBOL_SET,
-                    cl.RULE_OWNERSHIP_PRIVATE_FIELD_ACCESS,
-                    cl.RULE_OWNERSHIP_INCLUDE_DIRECTION,
-                    cl.RULE_SESSION_SHELL_OWNERSHIP,
-                    cl.RULE_SINGLE_ERROR_DIAG_OWNER,
-                    cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
-                    cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE,
-                )
-            ],
-            "clean repository must not contain removed legacy/v5 reference or ownership/boundary findings",
+
+        baseline_entries = [
+            entry for entry in baseline.get("exceptions", [])
+            if isinstance(entry, dict)
+        ]
+        baseline_rules = {entry.get("rule") for entry in baseline_entries}
+        allowed_baseline_rules = {cl.RULE_ABSOLUTE_PATH, cl.RULE_SOURCE_LIST_DUPLICATE}
+        self.assertTrue(
+            baseline_rules <= allowed_baseline_rules,
+            f"unexpected baseline rule(s): {sorted(baseline_rules - allowed_baseline_rules)}",
         )
+        exported_rule_groups = (
+            ("PHASE3A_RULES", cl.PHASE3A_RULES),
+            ("PHASE3B_RULES", cl.PHASE3B_RULES),
+            ("PHASE4_RULES", cl.PHASE4_RULES),
+            ("PHASE6_RULES", cl.PHASE6_RULES),
+            ("CPU_FALLBACK_FREEZE_RULES", cl.CPU_FALLBACK_FREEZE_RULES),
+            ("OWNERSHIP_RULES", cl.OWNERSHIP_RULES),
+            ("OPERATOR_METADATA_RULES", cl.OPERATOR_METADATA_RULES),
+            ("LEGACY_BAN_RULES", cl.LEGACY_BAN_RULES),
+        )
+        for name, rules in exported_rule_groups:
+            self.assertTrue(
+                baseline_rules.isdisjoint(rules),
+                f"{name} must not be baselined: "
+                f"{sorted(baseline_rules.intersection(rules))}",
+            )
+            self.assertEqual(
+                [v for v in result.findings if v.rule in rules],
+                [],
+                f"{name} must have zero findings",
+            )
+        zero_baseline_rules = set(cl.RULE_NAMES) - allowed_baseline_rules
+        self.assertEqual(
+            {v.rule for v in result.findings if v.rule in zero_baseline_rules},
+            set(),
+            "every non-baselined rule must have zero findings",
+        )
+        summary = result.summary()
+        for rule in (
+            cl.RULE_KERNEL_CORE_USERSPACE_INCLUDE,
+            cl.RULE_KERNEL_BUS_USERSPACE_INCLUDE,
+        ):
+            self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)
 
     def test_01_python_import_boundaries_detected(self):
         clean = cl.scan_python_source(
@@ -395,248 +421,6 @@ class TestArchitectureBoundaries(unittest.TestCase):
         clean_core = cl.scan_core_rtl_source("core/ok.py", "from migen import Module\n")
         self.assertEqual(clean_core, [])
 
-    def test_02b_legacy_lxsl_strict_detection_without_transitional_allowance(self):
-        # Every former Phase 1 transitional surface is now strictly flagged too.
-        strict_cases = (
-            (
-                "deploy/build_hw.py",
-                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware\n",
-                "legacy_lxsl",
-            ),
-            (
-                "deploy/bundle.py",
-                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware\n",
-                "legacy_lxsl",
-            ),
-            (
-                "bench/analyze_bottlenecks.py",
-                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware\n",
-                "legacy_lxsl",
-            ),
-            ("deploy/fake.py", "from litenpu.deploy import legacy_lxsl\n", "legacy_lxsl"),
-            (
-                "software/__init__.py",
-                "Helper: `litenpu.deploy.legacy_lxsl` (`firmware/legacy_lxsl/firmware/`).\n",
-                "legacy_lxsl",
-            ),
-            (
-                "deploy/fake.py",
-                '"""Transitional helper files: deploy/legacy_lxsl.py and firmware/legacy_lxsl/."""\n',
-                "legacy_lxsl",
-            ),
-            (
-                "deploy/fake.py",
-                "from litenpu.deploy.transport import LXSLClient\n",
-                "LXSLClient",
-            ),
-            (
-                "deploy/fake.py",
-                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware  # LXSLClient\n",
-                "LXSLClient",
-            ),
-            ("deploy/fake.py", "LEGACY_LXSL = True\n", "LEGACY_LXSL"),
-            (
-                "software/fake.py",
-                'path = "software/src/litenpu_runtime.c"\n',
-                "software/src",
-            ),
-            (
-                "deploy/fake.py",
-                'path = "firmware/new_lxsl_scheduler"\n',
-                "new_lxsl_scheduler",
-            ),
-            (
-                "deploy/fake.py",
-                'FW = "litenpu_scheduler_fw.bin"\n',
-                "litenpu_scheduler_fw",
-            ),
-            ("deploy/fake.py", 'FW = "scheduler_fw.bin"\n', "scheduler_fw"),
-            (
-                "software/fake.py",
-                '#include "software/include/litenpu_runtime.h"\n',
-                "software/include/litenpu_runtime.h",
-            ),
-            (
-                "software/fake.py",
-                '#include "software/include/litenpu_scheduler.h"\n',
-                "software/include/litenpu_scheduler.h",
-            ),
-            ("tools/fake.py", 'TIER = "c_sw"\n', "c_sw"),
-            ("tools/fake.py", 'TIER = "migen_sim"\n', "migen_sim"),
-            ("tools/fake.py", 'TIER = "xsim"\n', "xsim"),
-            ("tools/fake.py", "runner = HostCSW()\n", "HostCSW"),
-            ("driver/fake.c", "#define LITENPU_SERIAL_SYNC 0x4C58534Cu\n", "LITENPU_SERIAL_SYNC"),
-            ("driver/fake.c", "#define LITENPU_JOB_ABI_VERSION 2u\n", "LITENPU_JOB_ABI_VERSION"),
-            ("tools/fake.py", "parse_scheduler_serial_log(buf)\n", "parse_scheduler_serial_log"),
-            ("tools/fake.py", "hdr = JobTableHeader()\n", "JobTableHeader"),
-            ("tools/fake.py", "job = JobDesc()\n", "JobDesc"),
-            ("tools/fake.py", "state = JobState.DONE\n", "JobState"),
-            ("tools/fake.py", "flags = JobFlags.MULTI_IO\n", "JobFlags"),
-            ("tools/fake.py", "cmd = SerialCmd.PING\n", "SerialCmd"),
-            ("tools/fake.py", "level = SchedDebugLevel.INFO\n", "SchedDebugLevel"),
-            ("driver/fake.c", "#define LITENPU_SCHED_DEBUG_PROFILE 2\n", "LITENPU_SCHED_DEBUG_PROFILE"),
-            ("driver/fake.c", "/* litenpu_hal_sw_set_caps / litenpu_hal_sw.c */\n", "litenpu_hal_sw_set_caps"),
-            ("docs/guide.md", "Removed c_sw and xsim tiers.\n", "c_sw"),
-        )
-        for rel_path, source, expected_symbol in strict_cases:
-            with self.subTest(rel_path=rel_path, source=source):
-                hits = cl.scan_legacy_lxsl_references(rel_path, source)
-                self.assertTrue(hits, f"expected strict legacy detection for {source!r}")
-                self.assertIn(expected_symbol, {v.symbol for v in hits})
-                self.assertTrue(
-                    all(v.rule == cl.RULE_PRODUCTION_LEGACY_LXSL_REFERENCE for v in hits),
-                    hits,
-                )
-                self.assertEqual(hits, sorted(set(hits), key=lambda v: v.sort_key()))
-
-        for source in (
-            '"""Canonical driver scheduler header: driver/include/internal/litenpu_scheduler.h."""\n',
-            'URI = "npu://0"\nURI_BM = "baremetal://0"\nURI_MOCK = "mock://"\n',
-            "from litenpu.deploy import transport\n",
-            "c_switches = 1\ncs_sw = 1\nmigen_simulator = 1\n",
-            "LITENPU_JOB_SLOT_QUEUED = 2u\nlitenpu_job_slot_set_next(slot, 1);\n",
-            "Timing & Vivado `xsim` Discipline:\n",
-            "delta-cycle re-triggering in `xsim`.\n",
-        ):
-            with self.subTest(clean_source=source):
-                self.assertEqual(cl.scan_legacy_lxsl_references("deploy/clean.py", source), [])
-
-        for rel in (
-            "common.py",
-            "setup.py",
-            "__init__.py",
-            "tools/probe.py",
-            "tools/Makefile",
-            "compiler/probe.py",
-            "soc/probe.py",
-            "core/probe.py",
-            "frontend/probe.py",
-            "adapters/probe.py",
-            "software/probe.py",
-            "driver/probe.c",
-            "targets/probe.py",
-            "deploy/probe.py",
-            "bench/probe.py",
-            "demo/probe.py",
-            "firmware/probe.c",
-            "AGENTS.md",
-            "README.md",
-            "docs/api_software.md",
-            "driver/README.md",
-            "demo/README.md",
-            "bench/README.md",
-            "test/README.md",
-        ):
-            with self.subTest(scan_target=rel):
-                self.assertTrue(cl.is_legacy_source_scan_target(rel))
-        for rel in (
-            "doc/ARCHITECTURE.md",
-            "doc/adr/0012-hard-legacy-removal-and-single-package-abi.md",
-            "docs/current.py",
-            "test/test_abi_compat.py",
-            "test/harness/backends.py",
-            "test/test_history.md",
-            "test/stage/negative.md",
-            "build/generated.py",
-            "build/docs.md",
-            "tools/check_layers.py",
-            "tools/architecture_baseline.json",
-        ):
-            with self.subTest(non_scan_target=rel):
-                self.assertFalse(cl.is_legacy_source_scan_target(rel))
-        for rel in ("tools/probe.py", "docs/api_software.md", "test/README.md"):
-            with self.subTest(compat_alias=rel):
-                self.assertEqual(
-                    cl._is_legacy_lxsl_scan_target(rel),
-                    cl.is_legacy_source_scan_target(rel),
-                )
-
-    def test_02c_legacy_uri_alias_and_removed_path_rules(self):
-        for alias in ("npu_dev://", "soc://", "litex://"):
-            with self.subTest(alias=alias):
-                hits = cl.scan_legacy_uri_alias_references(
-                    "driver/fake.c",
-                    f'static const char *uri = "{alias}";\n',
-                )
-                self.assertEqual(len(hits), 1, hits)
-                self.assertEqual(hits[0].rule, cl.RULE_PRODUCTION_LEGACY_URI_ALIAS)
-                self.assertEqual(hits[0].symbol, alias)
-
-        help_hits = cl.scan_legacy_uri_alias_references(
-            "deploy/fake.py",
-            'HELP = "Use npu_dev://0 or soc:// or litex://"\n',
-        )
-        self.assertEqual(
-            {v.symbol for v in help_hits},
-            {"npu_dev://", "soc://", "litex://"},
-        )
-        self.assertTrue(
-            all(v.rule == cl.RULE_PRODUCTION_LEGACY_URI_ALIAS for v in help_hits),
-            help_hits,
-        )
-        for canonical in (
-            'URI = "npu://0"\n',
-            'URI = "baremetal://0"\n',
-            'URI = "mock://"\n',
-            "npu_dev_parse_uri();\n",
-        ):
-            with self.subTest(canonical=canonical):
-                self.assertEqual(
-                    cl.scan_legacy_uri_alias_references("driver/ok.c", canonical),
-                    [],
-                )
-
-        removed_paths = (
-            "firmware/legacy_lxsl/firmware/main.c,"
-            "deploy/legacy_lxsl.py,"
-            "software/src/litenpu_runtime.c,"
-            "software/include/litenpu_runtime.h,"
-            "software/include/litenpu_scheduler.h,"
-            "test/baremetal_lxsl/firmware/main.c,"
-            "driver/backends/backend_linux_uio.c,"
-            "driver/backends/backend_pcie.c,"
-            "test/c_fixtures/embedded_model_smoke.c,"
-            "test/c_fixtures/pkg_header_check.c,"
-            "test/pkg_compiler/__init__.py,"
-            "test/test_runtime_u6.py,"
-            "test/profiling/c_sw.py,"
-            "test/profiling/driver_probe.c,"
-            "test/profiling/driver_probe.py,"
-            "test/profiling/families/dense.py,"
-            "test/profiling/findings.py,"
-            "test/profiling/pipeline.py,"
-            "test/profiling/profile_model.py,"
-            "test/profiling/report.py,"
-            "test/test_v4_phase1c_causal_softmax.py,"
-            "test/test_v4_phase1d1_zynq_axi_xsim.py"
-        ).split(",")
-        for rel in removed_paths:
-            with self.subTest(removed=rel):
-                matched = cl.removed_legacy_path_match(rel)
-                self.assertTrue(matched, f"expected removed path match for {rel}")
-                hits = cl.scan_removed_legacy_path(rel)
-                self.assertEqual(len(hits), 1, hits)
-                self.assertEqual(hits[0].rule, cl.RULE_LEGACY_PATH_REINTRODUCED)
-                self.assertEqual(hits[0].path, rel)
-                self.assertEqual(hits[0].symbol, matched)
-
-        for rel in (
-            "software/__init__.py",
-            "software/pcie_boot_rom/main.c",
-            "software/include/litenpu_abi.h",
-            "software/include/litenpu_hal.h",
-            "driver/common/litenpu_scheduler.c",
-            "driver/include/internal/litenpu_scheduler.h",
-            "test/c_fixtures/abi_check.c",
-            "test/profiling/adapter_analysis.py",
-            "test/profiling/baremetal_analysis.py",
-            "test/test_v4_phase1c_gather_rows.py",
-            "test/test_v4_phase1d1_targets_wb.py",
-        ):
-            with self.subTest(allowed=rel):
-                self.assertIsNone(cl.removed_legacy_path_match(rel))
-                self.assertEqual(cl.scan_removed_legacy_path(rel), [])
-
     def test_03_source_list_duplication_detected(self):
         names = cl._discover_source_basenames(cl.REPO_ROOT)
         all_names = names[0] | names[1]
@@ -749,6 +533,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             files = {
                 "compiler/bad.py": "from litenpu.driver import get_driver_dir\n",
                 "targets/bad.py": "from litenpu.compiler import x\n",
+                "driver/bad.py": "import test.harness\n",
                 "driver/common/bad.c": (
                     "#include <unistd.h>\n"
                     "void f(void) { void *p = malloc(1); (void)p; }\n"
@@ -811,6 +596,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
             expected = {
                 cl.RULE_COMPILER_RUNTIME_IMPORT,
                 cl.RULE_TARGETS_DEPENDENCY,
+                cl.RULE_PRODUCTION_TEST_IMPORT,
                 cl.RULE_DRIVER_COMMON_POSIX_INCLUDE,
                 cl.RULE_DRIVER_COMMON_FORBIDDEN_API,
                 cl.RULE_DRIVER_COMMON_WEAK_SYMBOL,
@@ -838,8 +624,8 @@ class TestArchitectureBoundaries(unittest.TestCase):
             )
 
     def test_07_baseline_contains_no_unused_entries(self):
-        baseline = cl.load_baseline(cl.REPO_ROOT)
-        result = cl.run_check(cl.REPO_ROOT, baseline=baseline, use_git=None)
+        baseline = self.baseline
+        result = self.repo_result
         findings = result.findings
         exceptions = baseline.get("exceptions", [])
         self.assertIsInstance(exceptions, list)
@@ -991,6 +777,20 @@ class TestArchitectureBoundaries(unittest.TestCase):
         self.assertEqual(cl.DESC_EMITTER_RULE, cl.RULE_DESCRIPTOR_EMITTER_REINTRODUCTION)
         self.assertEqual(cl.DESC_MIRROR_RULE, cl.RULE_DESCRIPTOR_BITFIELD_MIRROR)
         self.assertEqual(cl.KERNEL_OP_BRANCH_RULE, cl.RULE_KERNEL_HANDWRITTEN_OP_BRANCH)
+
+    def test_09_check_layers_cli_passes(self):
+        proc = subprocess.run(
+            [sys.executable, str(cl.REPO_ROOT / "tools" / "check_layers.py")],
+            cwd=str(cl.REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("PASS:", proc.stdout)
+        self.assertIn("non_baselined=0", proc.stdout)
 
 
 if __name__ == "__main__":

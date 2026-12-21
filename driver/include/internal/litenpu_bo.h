@@ -24,7 +24,7 @@
 extern "C" {
 #endif
 
-/* Opaque Device Handle & Alignment / Anti-Conflict Helpers ------------------------------------- */
+/* Opaque Device Handle & Alignment Helpers ----------------------------------------------------- */
 
 #ifndef LITENPU_DEVICE_T_DEFINED
 #define LITENPU_DEVICE_T_DEFINED
@@ -37,16 +37,6 @@ typedef struct litenpu_device litenpu_device_t;
 
 #define LITENPU_ALIGN_UP64(val, align) \
     (((uint64_t)(val) + ((uint64_t)(align) - 1ULL)) & ~((uint64_t)(align) - 1ULL))
-
-/* Compute DDR anti-bank-conflict physical row stride (`>= 1024B` and `% 512 == 0` -> `+64B`). */
-static inline uint64_t litenpu_anti_conflict_stride64(uint64_t row_bytes)
-{
-    if (row_bytes >= (uint64_t)LITENPU_PAD64_MIN_STRIDE &&
-        (row_bytes % (uint64_t)LITENPU_PAD64_CONFLICT_MOD) == 0ULL) {
-        return LITENPU_PAD64(row_bytes) + (uint64_t)LITENPU_PAD64_EXTRA_BYTES;
-    }
-    return row_bytes;
-}
 
 /* Logical Buffer Object Partitions (1:1 with `AddrSpaceID 0..7`, plus `CMDQ_RING`) ------------- */
 
@@ -299,21 +289,6 @@ static inline litenpu_dev_addr_t litenpu_bo_dev_addr(const litenpu_bo_t *bo)
 }
 
 LITENPU_API uint64_t litenpu_bo_size(const litenpu_bo_t *bo);
-
-static inline uint64_t litenpu_bo_sub_offset(const litenpu_bo_t *bo)
-{
-    return (bo != NULL) ? bo->sub_offset : 0ULL;
-}
-
-static inline litenpu_bo_partition_t litenpu_bo_partition(const litenpu_bo_t *bo)
-{
-    return (bo != NULL) ? (litenpu_bo_partition_t)bo->partition : LITENPU_BO_RAW;
-}
-
-static inline uint8_t litenpu_bo_space_id(const litenpu_bo_t *bo)
-{
-    return (bo != NULL) ? bo->space_id : (uint8_t)LITENPU_SPACE_RAW;
-}
 
 /* On-Chip Block RAM Scratchpad (`AddrSpaceID = 7`) Bump Allocator ------------------------------ */
 

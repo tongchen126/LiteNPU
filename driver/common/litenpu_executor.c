@@ -36,16 +36,6 @@ uint32_t litenpu_test_exec_trk_from_range_calls = 0u;
 uint32_t litenpu_test_exec_sync_plan_add_slot_calls = 0u;
 #endif
 
-/* OpRecord packed kernel 5-bit field layout (shift/mask constants). */
-#define EXEC_KERNEL_PACK_MASK         0x0Fu
-#define EXEC_KERNEL_EXT_ADD           0x10u
-#define EXEC_KERNEL_KH_SHIFT          12u
-#define EXEC_KERNEL_KW_SHIFT          8u
-#define EXEC_KERNEL_SH_SHIFT          4u
-#define EXEC_KERNEL_EXT_KH_BIT        0x80u
-#define EXEC_KERNEL_EXT_KW_BIT        0x40u
-#define EXEC_KERNEL_EXT_SH_BIT        0x20u
-#define EXEC_KERNEL_EXT_SW_BIT        0x10u
 #define EXEC_GOPS_X100_MAX            ((uint32_t)UINT32_MAX)
 
 /* Freestanding 64-bit Division Helper (shift-subtract, no libgcc `/` `%`) ----------------------- */

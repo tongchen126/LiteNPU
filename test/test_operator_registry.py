@@ -10,8 +10,8 @@ Covers the single-source operator registry contract (``spec/ops.json`` +
 ``spec/plan_contract.json`` + 9 generated artifacts + thin ``compiler/operators.py``):
 
 * P8.S2 interface segment: independent 32 canonical codes, 33 ``OpType`` members,
-  ``SOFTMAX -> SOFTMAX_FP32`` alias identity, generated Python/C exports, strict
-  C99 probe, and duplicate-code/unknown-alias/alias-conflict generator negatives.
+  ``SOFTMAX -> SOFTMAX_FP32`` alias identity, and generated Python/C exports
+  (the generator negative-fixture superset lives in ``test/test_capability_matrix.py``).
 * spec <-> generated Python/C tables <-> ``OpType``/aliases <-> 32
   ``OperatorCapability``/86 ``OnnxOpCapability`` fields <-> ONNX roles/dispatch/
   exception/nonlinear/static-const <-> diagnostic groups <-> liveness 256-code
@@ -29,8 +29,8 @@ No RTL or board access is used; artifacts go under ``build/``.
 from __future__ import annotations
 
 import ast
-import copy
 from collections import Counter
+import copy
 from dataclasses import replace
 import hashlib
 import json
@@ -78,60 +78,15 @@ from test.harness.validator_sources import _validator_sources  # noqa: E402
 from test.model_matrix.catalog import get_matrix_catalog  # noqa: E402
 from tools import check_layers as cl  # noqa: E402
 from tools import gen_contracts as gc  # noqa: E402
+from test.harness.contract_literals import (  # noqa: E402
+    P8S2_OP_TYPE_ALIASES,
+    P8S2_OP_TYPE_CANONICAL,
+    P8S2_OP_TYPE_MEMBERS,
+)
 
 
 _SPEC = json.loads((_REPO_ROOT / "spec" / "ops.json").read_text(encoding="utf-8"))
 _PLAN_SPEC = json.loads((_REPO_ROOT / "spec" / "plan_contract.json").read_text(encoding="utf-8"))
-
-# Independent literals (not read from common/compiler) for non-tautological parity checks.
-_P8S2_CANONICAL = (
-    ("NOP", 0),
-    ("GEMM", 1),
-    ("CONV2D", 2),
-    ("DEPTHWISE_CONV2D", 3),
-    ("CONV_TRANSPOSE2D", 4),
-    ("BATCHED_MATMUL", 5),
-    ("QUANTIZE_INPUT", 16),
-    ("DEQUANTIZE_OUTPUT", 17),
-    ("MAXPOOL2D", 18),
-    ("AVGPOOL2D", 19),
-    ("GLOBAL_AVGPOOL2D", 20),
-    ("FLATTEN_RESHAPE", 21),
-    ("ELEMWISE_ADD", 22),
-    ("ARGMAX", 23),
-    ("SOFTMAX_FP32", 24),
-    ("ELEMWISE_MUL", 25),
-    ("LUT_ACT", 26),
-    ("CONCAT", 27),
-    ("SLICE", 28),
-    ("RESIZE_NEAREST", 29),
-    ("PAD", 30),
-    ("TRANSPOSE_2D", 31),
-    ("LAYERNORM", 32),
-    ("RMSNORM", 33),
-    ("GATHER", 34),
-    ("GLOBAL_MAXPOOL2D", 35),
-    ("RESIZE_BILINEAR", 36),
-    ("DEPTH_TO_SPACE", 37),
-    ("GROUPNORM", 38),
-    ("REDUCE_OP", 39),
-    ("WHERE_SELECT", 40),
-    ("PRELU", 41),
-)
-_P8S2_ALIASES = {"SOFTMAX": "SOFTMAX_FP32"}
-_P8S2_MEMBERS = (
-    ("NOP", 0), ("GEMM", 1), ("CONV2D", 2), ("DEPTHWISE_CONV2D", 3),
-    ("CONV_TRANSPOSE2D", 4), ("BATCHED_MATMUL", 5), ("QUANTIZE_INPUT", 16),
-    ("DEQUANTIZE_OUTPUT", 17), ("MAXPOOL2D", 18), ("AVGPOOL2D", 19),
-    ("GLOBAL_AVGPOOL2D", 20), ("FLATTEN_RESHAPE", 21), ("ELEMWISE_ADD", 22),
-    ("ARGMAX", 23), ("SOFTMAX_FP32", 24), ("SOFTMAX", 24),
-    ("ELEMWISE_MUL", 25), ("LUT_ACT", 26), ("CONCAT", 27), ("SLICE", 28),
-    ("RESIZE_NEAREST", 29), ("PAD", 30), ("TRANSPOSE_2D", 31),
-    ("LAYERNORM", 32), ("RMSNORM", 33), ("GATHER", 34),
-    ("GLOBAL_MAXPOOL2D", 35), ("RESIZE_BILINEAR", 36),
-    ("DEPTH_TO_SPACE", 37), ("GROUPNORM", 38), ("REDUCE_OP", 39),
-    ("WHERE_SELECT", 40), ("PRELU", 41),
-)
 
 # Independent legacy liveness-family table (the removed hand-written switch semantics).
 _LEGACY_LIVENESS_FAMILY_BY_OP = {
@@ -227,16 +182,32 @@ def _run_cmd(cmd: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
     )
 
 
+# Test-local cache for immutable real-repo ownership metrics payloads only.
+_REAL_REPO_ROOT = _REPO_ROOT.resolve()
+_METRICS_PAYLOAD_CACHE: dict[tuple[Path, str], dict] = {}
+
+
+def _real_repo_metrics_payload(stage: str) -> dict:
+    from tools import ownership_metrics as om
+
+    key = (_REAL_REPO_ROOT, stage)
+    if key not in _METRICS_PAYLOAD_CACHE:
+        _METRICS_PAYLOAD_CACHE[key] = om.build_metrics_payload(
+            stage, repo_root=_REAL_REPO_ROOT
+        )
+    return copy.deepcopy(_METRICS_PAYLOAD_CACHE[key])
+
+
 def _frozen_token_to_canonical(token: str) -> str | None:
     prefix = "LITENPU_OP_"
     if not token.startswith(prefix):
         return None
     raw = token[len(prefix):]
-    canonical = {name for name, _ in _P8S2_CANONICAL}
+    canonical = {name for name, _ in P8S2_OP_TYPE_CANONICAL}
     if raw in canonical:
         return raw
-    if raw in _P8S2_ALIASES:
-        return _P8S2_ALIASES[raw]
+    if raw in P8S2_OP_TYPE_ALIASES:
+        return P8S2_OP_TYPE_ALIASES[raw]
     return None
 
 
@@ -254,36 +225,36 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
         cls.gc = gc
         cls.gc.validate_plan_spec(_PLAN_SPEC)
         cls.gc.validate_ops_spec(_SPEC, _PLAN_SPEC)
-        cls.canonical_names = tuple(name for name, _ in _P8S2_CANONICAL)
+        cls.canonical_names = tuple(name for name, _ in P8S2_OP_TYPE_CANONICAL)
         cls.canonical_set = frozenset(cls.canonical_names)
         cls.op_by_name = {entry["name"]: entry for entry in _SPEC["ops"]}
         cls.onnx_by_name = {entry["op_name"]: entry for entry in _SPEC["onnx_ops"]}
         cls.onnx_names = frozenset(cls.onnx_by_name)
 
     # P8.S2 interface segment ---------------------------------------------------------------------
-    def test_01_p8s2_optype_interface_generated_and_generator_negatives(self) -> None:
-        self.assertEqual(list(_PLAN_SPEC["enums"]["op_type"].items()), list(_P8S2_CANONICAL))
+    def test_01_p8s2_optype_interface_and_generated_parity(self) -> None:
+        self.assertEqual(list(_PLAN_SPEC["enums"]["op_type"].items()), list(P8S2_OP_TYPE_CANONICAL))
         self.assertEqual(len(_PLAN_SPEC["enums"]["op_type"]), 32)
-        self.assertEqual(len({code for _, code in _P8S2_CANONICAL}), 32)
-        self.assertEqual(_PLAN_SPEC["enum_aliases"], {"op_type": dict(_P8S2_ALIASES)})
-        self.assertEqual(_SPEC["aliases"], dict(_P8S2_ALIASES))
+        self.assertEqual(len({code for _, code in P8S2_OP_TYPE_CANONICAL}), 32)
+        self.assertEqual(_PLAN_SPEC["enum_aliases"], {"op_type": dict(P8S2_OP_TYPE_ALIASES)})
+        self.assertEqual(_SPEC["aliases"], dict(P8S2_OP_TYPE_ALIASES))
 
         members = list(OpType.__members__.items())
         self.assertEqual(len(members), 33)
-        self.assertEqual(members, list(_P8S2_MEMBERS))
+        self.assertEqual(members, list(P8S2_OP_TYPE_MEMBERS))
         self.assertEqual(len(list(OpType)), 32)
         self.assertEqual(len({int(m.value) for m in OpType}), 32)
         self.assertIs(OpType.SOFTMAX, OpType.SOFTMAX_FP32)
         self.assertIs(OpType["SOFTMAX"], OpType["SOFTMAX_FP32"])
         self.assertEqual(int(OpType.SOFTMAX), 0x18)
         self.assertEqual([m.name for m in OpType], list(self.canonical_names))
-        for name, code in _P8S2_CANONICAL:
+        for name, code in P8S2_OP_TYPE_CANONICAL:
             self.assertEqual(int(OpType[name]), code)
             self.assertEqual(getattr(plan_gen, f"LP_OP_TYPE_{name}"), code)
         self.assertEqual(plan_gen.LP_OP_TYPE_SOFTMAX, plan_gen.LP_OP_TYPE_SOFTMAX_FP32)
-        self.assertEqual(list(plan_gen.LP_OP_TYPE_CODES.items()), list(_P8S2_CANONICAL))
-        self.assertEqual(plan_gen.LP_OP_TYPE_ALIASES, dict(_P8S2_ALIASES))
-        self.assertEqual(list(plan_gen.LP_OP_TYPE_MEMBERS.items()), list(_P8S2_MEMBERS))
+        self.assertEqual(list(plan_gen.LP_OP_TYPE_CODES.items()), list(P8S2_OP_TYPE_CANONICAL))
+        self.assertEqual(plan_gen.LP_OP_TYPE_ALIASES, dict(P8S2_OP_TYPE_ALIASES))
+        self.assertEqual(list(plan_gen.LP_OP_TYPE_MEMBERS.items()), list(P8S2_OP_TYPE_MEMBERS))
         op_attrs = {
             name for name in dir(plan_gen)
             if name.startswith("LP_OP_TYPE_")
@@ -291,7 +262,7 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
         }
         self.assertEqual(
             op_attrs,
-            {f"LP_OP_TYPE_{name}" for name, _ in _P8S2_CANONICAL}
+            {f"LP_OP_TYPE_{name}" for name, _ in P8S2_OP_TYPE_CANONICAL}
             | {"LP_OP_TYPE_SOFTMAX"},
         )
 
@@ -310,52 +281,11 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
                 self.assertNotIn(parts[1], c_ops, f"duplicate {parts[1]}")
                 c_ops[parts[1]] = parts[2]
         expected_c = {
-            f"LP_OP_TYPE_{name}": f"{code}u" for name, code in _P8S2_CANONICAL
+            f"LP_OP_TYPE_{name}": f"{code}u" for name, code in P8S2_OP_TYPE_CANONICAL
         }
         expected_c["LP_OP_TYPE_SOFTMAX"] = "LP_OP_TYPE_SOFTMAX_FP32"
         self.assertEqual(c_ops, expected_c)
 
-        # Generator negative fixtures: duplicate code, unknown alias target, alias conflict.
-        clean_text = (_REPO_ROOT / "spec" / "plan_contract.json").read_text(encoding="utf-8")
-        base_plan = json.loads(clean_text)
-
-        def mutate(fn):
-            plan = copy.deepcopy(base_plan)
-            fn(plan)
-            return plan
-
-        negatives = {
-            "duplicate_code": (
-                lambda p: p["enums"]["op_type"].__setitem__("PRELU", 0),
-                "duplicate integer code",
-            ),
-            "unknown_alias_target": (
-                lambda p: p["enum_aliases"]["op_type"].__setitem__(
-                    "SOFTMAX", "NO_SUCH_OP"
-                ),
-                "targets unknown canonical member",
-            ),
-            "alias_conflict": (
-                lambda p: p["enum_aliases"]["op_type"].__setitem__(
-                    "GEMM", "SOFTMAX_FP32"
-                ),
-                "collides with canonical op_type member",
-            ),
-        }
-        for label, (fn, message) in negatives.items():
-            with self.subTest(case=label):
-                bad = mutate(fn)
-                with self.assertRaisesRegex(ValueError, message):
-                    self.gc.validate_plan_spec(bad)
-                with self.assertRaisesRegex(ValueError, message):
-                    self.gc.render_contracts(
-                        json.loads(
-                            (_REPO_ROOT / "spec" / "capability_geometry.json").read_text(
-                                encoding="utf-8"
-                            )
-                        ),
-                        bad,
-                    )
 
     # spec <-> generated Python tables ------------------------------------------------------------
     def test_02_spec_ops_generated_python_tables_exact_parity(self) -> None:
@@ -364,8 +294,8 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
         self.assertEqual(len(_SPEC["ops"]), 32)
         self.assertEqual(len(_SPEC["onnx_ops"]), 86)
         self.assertEqual(reg.OP_ORDER, self.canonical_names)
-        self.assertEqual(reg.OP_ALIASES, _P8S2_ALIASES)
-        self.assertEqual(dict(reg.OP_CODES), dict(_P8S2_CANONICAL))
+        self.assertEqual(reg.OP_ALIASES, P8S2_OP_TYPE_ALIASES)
+        self.assertEqual(dict(reg.OP_CODES), dict(P8S2_OP_TYPE_CANONICAL))
         self.assertIs(reg.OP_CODES, plan_gen.LP_OP_TYPE_CODES)
 
         expected_op_fields = (
@@ -509,8 +439,8 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
     # operators.py thin query API -----------------------------------------------------------------
     def test_03_operators_thin_query_api_alias_unknown_and_copy_semantics(self) -> None:
         self.assertEqual(operators.op_names(), self.canonical_names)
-        self.assertEqual(operators.op_aliases(), dict(_P8S2_ALIASES))
-        self.assertEqual(operators.op_codes(), dict(_P8S2_CANONICAL))
+        self.assertEqual(operators.op_aliases(), dict(P8S2_OP_TYPE_ALIASES))
+        self.assertEqual(operators.op_codes(), dict(P8S2_OP_TYPE_CANONICAL))
         self.assertEqual(
             operators.boundary_passthrough_op_names(),
             tuple(
@@ -519,7 +449,7 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
             ),
         )
         expected_boundary_codes = frozenset(
-            code for name, code in _P8S2_CANONICAL
+            code for name, code in P8S2_OP_TYPE_CANONICAL
             if self.op_by_name[name]["boundary_passthrough"]
         )
         self.assertEqual(expected_boundary_codes, frozenset({0, 16, 17, 21}))
@@ -547,7 +477,7 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
 
         for name in self.canonical_names:
             entry = self.op_by_name[name]
-            code = dict(_P8S2_CANONICAL)[name]
+            code = dict(P8S2_OP_TYPE_CANONICAL)[name]
             self.assertTrue(operators.op_exists(name))
             self.assertEqual(operators.canonical_op_name(name), name)
             self.assertEqual(operators.op_code(name), code)
@@ -631,7 +561,7 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
         self.assertEqual(operators.op_code("NOP"), 0)
         aliases_copy = operators.op_aliases()
         aliases_copy.clear()
-        self.assertEqual(operators.op_aliases(), dict(_P8S2_ALIASES))
+        self.assertEqual(operators.op_aliases(), dict(P8S2_OP_TYPE_ALIASES))
         exc_copy = operators.onnx_dispatch_exceptions()
         exc_copy["X"] = "Y"
         self.assertEqual(operators.onnx_dispatch_exceptions(), {"DequantizeLinear": _DISPATCH_EXCEPTION_NOTE})
@@ -679,7 +609,7 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
             [cap.op_name for cap in capabilities._ONNX_OP_CAPABILITY_LIST],
             [entry["op_name"] for entry in _SPEC["onnx_ops"]],
         )
-        for name, code in _P8S2_CANONICAL:
+        for name, code in P8S2_OP_TYPE_CANONICAL:
             entry = self.op_by_name[name]
             op = OpType[name]
             cap = capabilities.OPERATOR_CAPABILITIES[op]
@@ -857,7 +787,7 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
         dispatch_nodes = cl._op_ast_find_assignments(fe_tree, "_NODE_DISPATCH")
         self.assertEqual(len(dispatch_nodes), 1)
         self.assertEqual(
-            [op for op, _code in _P8S2_CANONICAL if op == "SOFTMAX_FP32"],
+            [op for op, _code in P8S2_OP_TYPE_CANONICAL if op == "SOFTMAX_FP32"],
             ["SOFTMAX_FP32"],
         )
         fe_direct = [
@@ -963,7 +893,7 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
             "_STRIDED_ENTRY_CONSUMER_OPS": pad_elimination._STRIDED_ENTRY_CONSUMER_OPS,
             "_GLUE_CPU_OPS": fallback_diagnostics._GLUE_CPU_OPS,
         }
-        valid_optype_members = self.canonical_set | set(_P8S2_ALIASES)
+        valid_optype_members = self.canonical_set | set(P8S2_OP_TYPE_ALIASES)
         for name, members in optype_policies.items():
             self.assertTrue(members, name)
             for member in members:
@@ -1455,7 +1385,7 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
         )
         for stage in ("P8.S8", "P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
             self.assertEqual(sorted(om.STAGE_THRESHOLDS[stage]), expected_p8s8)
-        payload = om.build_metrics_payload("P8.S7", repo_root=_REPO_ROOT)
+        payload = _real_repo_metrics_payload("P8.S7")
         self.assertEqual(payload["stage"], "P8.S7")
         self.assertEqual(payload["active_metrics"], expected_active)
         self.assertEqual(payload["metrics"]["operator_registry_parity_failures"], 0)
@@ -1465,7 +1395,7 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
         self.assertEqual(payload["threshold_failures"], [])
         self.assertEqual(payload["violations"], [])
         self.assertEqual(payload["pending_legacy"], [])
-        p8s8 = om.build_metrics_payload("P8.S8", repo_root=_REPO_ROOT)
+        p8s8 = _real_repo_metrics_payload("P8.S8")
         self.assertEqual(p8s8["stage"], "P8.S8")
         self.assertEqual(p8s8["active_metrics"], expected_p8s8)
         self.assertEqual(
@@ -1480,13 +1410,20 @@ class TestOperatorRegistryStaticParity(unittest.TestCase):
         self.assertEqual(p8s8["violations"], [])
         self.assertEqual(p8s8["pending_legacy"], [])
         for stage in ("P8.S9", "P8", "P10.S1", "P10.S2", "P10"):
-            future = om.build_metrics_payload(stage, repo_root=_REPO_ROOT)
-            self.assertEqual(future["active_metrics"], expected_p8s8)
             self.assertEqual(
-                future["metrics"]["operator_metadata_manual_mirror_findings"], 0
+                om.STAGE_THRESHOLDS[stage], om.STAGE_THRESHOLDS["P10.S1"],
+                stage,
             )
-            self.assertEqual(future["threshold_failures"], [])
-            self.assertEqual(future["violations"], [])
+        p10 = _real_repo_metrics_payload("P10.S1")
+        self.assertEqual(p10["stage"], "P10.S1")
+        self.assertEqual(p10["active_metrics"], expected_p8s8)
+        self.assertEqual(p10["active_thresholds"], om.STAGE_THRESHOLDS["P10.S1"])
+        self.assertEqual(
+            p10["metrics"]["operator_metadata_manual_mirror_findings"], 0
+        )
+        self.assertEqual(p10["metrics"]["operator_registry_parity_failures"], 0)
+        self.assertEqual(p10["threshold_failures"], [])
+        self.assertEqual(p10["violations"], [])
 
 
 class TestOperatorMetadataManualMirrorP8S8(unittest.TestCase):
@@ -1498,7 +1435,7 @@ class TestOperatorMetadataManualMirrorP8S8(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.work_dir = cls._MIRROR_WORK_DIR
         cls.work_dir.mkdir(parents=True, exist_ok=True)
-        cls.canonical = frozenset(name for name, _ in _P8S2_CANONICAL)
+        cls.canonical = frozenset(name for name, _ in P8S2_OP_TYPE_CANONICAL)
         cls.optype_members = frozenset(OpType.__members__)
         cls.onnx_names = frozenset(
             entry["op_name"] for entry in _SPEC["onnx_ops"]
@@ -2277,7 +2214,7 @@ class TestOperatorRegistryCProbes(unittest.TestCase):
             "#define LP_P8S7_SA(cond, name) "
             "typedef char lp_p8s7_sa_##name[(cond) ? 1 : -1]",
         ]
-        for idx, (name, code) in enumerate(_P8S2_CANONICAL):
+        for idx, (name, code) in enumerate(P8S2_OP_TYPE_CANONICAL):
             lines.append(f"LP_P8S7_SA(LP_OP_TYPE_{name} == {code}u, op_{idx});")
         lines += [
             "LP_P8S7_SA(LP_OP_TYPE_SOFTMAX == LP_OP_TYPE_SOFTMAX_FP32, op_alias_same);",
@@ -2327,7 +2264,7 @@ class TestOperatorRegistryCProbes(unittest.TestCase):
         self.assertEqual(run_proc.returncode, 0, run_proc.stderr)
         rows = [line.split() for line in run_proc.stdout.splitlines() if line.strip()]
         self.assertEqual(len(rows), 256)
-        canonical_code_by_name = dict(_P8S2_CANONICAL)
+        canonical_code_by_name = dict(P8S2_OP_TYPE_CANONICAL)
         code_to_family = {
             canonical_code_by_name[name]: _LEGACY_LIVENESS_FAMILY_BY_OP[name]
             for name in canonical_code_by_name
@@ -2345,7 +2282,7 @@ class TestOperatorRegistryCProbes(unittest.TestCase):
             else:
                 self.assertEqual(known, 0, op_code)
                 self.assertEqual(family, family_code["UNKNOWN"], op_code)
-        for name, code in _P8S2_CANONICAL:
+        for name, code in P8S2_OP_TYPE_CANONICAL:
             self.assertEqual(code, int(OpType[name]))
             self.assertEqual(code, plan_gen.LP_OP_TYPE_CODES[name])
         self.assertEqual(
@@ -2457,7 +2394,7 @@ class TestOperatorRegistryCProbes(unittest.TestCase):
             int(chdr.record_count),
         ))
         consts_base = bytearray(parsed.constants)
-        canonical_codes = sorted(code for _name, code in _P8S2_CANONICAL)
+        canonical_codes = sorted(code for _name, code in P8S2_OP_TYPE_CANONICAL)
         self.assertEqual(len(canonical_codes), 32)
         self.assertEqual(int(OpType.SOFTMAX.value), 24)
         self.assertEqual(int(OpType.SOFTMAX_FP32.value), 24)
@@ -2508,7 +2445,7 @@ class TestOperatorRegistryCProbes(unittest.TestCase):
         # SOFTMAX_FP32; SOFTMAX is an alias, not a separate code value.
         self.assertIn(int(OpType.SOFTMAX), canonical_set)
         self.assertEqual(
-            dict(_P8S2_CANONICAL)["SOFTMAX_FP32"], int(OpType.SOFTMAX)
+            dict(P8S2_OP_TYPE_CANONICAL)["SOFTMAX_FP32"], int(OpType.SOFTMAX)
         )
 
 

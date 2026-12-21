@@ -114,17 +114,3 @@ _Static_assert(offsetof(litenpu_hw_tile_desc_t, pad_zp_cfg)      == 52, "hw desc
 _Static_assert(offsetof(litenpu_hw_tile_desc_t, tile_coord)      == 56, "hw desc tile_coord");
 _Static_assert(offsetof(litenpu_hw_tile_desc_t, addr_space_cfg)  == 60, "hw desc addr_space_cfg");
 _Static_assert(offsetof(litenpu_hw_tile_desc_t, desc_meta)       == 60, "hw desc desc_meta alias");
-
-int litenpu_abi_ok(void)
-{
-    return (int)LITENPU_ABI_VERSION;
-}
-
-int litenpu_pkg_abi_ok(void)
-{
-    return (LITENPU_PKG_ABI_VERSION == 6u) &&
-           litenpu_pkg_abi_supported(4u) == 0 &&
-           litenpu_pkg_abi_supported(5u) == 0 &&
-           litenpu_pkg_abi_supported(6u) == 1 &&
-           litenpu_pkg_abi_supported(7u) == 0;
-}
