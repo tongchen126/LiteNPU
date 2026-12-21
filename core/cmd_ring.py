@@ -70,6 +70,7 @@ class CommandRing(LiteXModule):
 
         dma_bytes      = dma_bus_width // 8
         beats_per_desc = HW_DESC_BYTES // dma_bytes
+        beats_shift    = log2_int(beats_per_desc)
         u32_per_beat   = dma_bus_width // 32
         total_words    = ring_depth * beats_per_desc
         addr_bits      = int(phys_addr_width)
@@ -250,16 +251,29 @@ class CommandRing(LiteXModule):
         batch_stall_reg   = Signal(32)
 
         burst_budget    = Signal(lvl_bits, reset_less=True)
-        prep_unfetched  = Signal(32, reset_less=True)
-        prep_to_wrap    = Signal(17, reset_less=True)
-        prep_sum_ext    = Signal(addr_bits + 1, reset_less=True)
+        # Compact prep captures (exact for every validated chunk-selection case).
+        prep_unf_low    = Signal(lvl_bits, reset_less=True)
+        prep_unf_hi_nz  = Signal(reset_less=True)
+        prep_tw_low     = Signal(lvl_bits, reset_less=True)
+        prep_tw_hi_nz   = Signal(reset_less=True)
         prep_cfg_bad    = Signal(reset_less=True)
         prep_dma_bad    = Signal(reset_less=True)
+        # Split fetch-address sum (`ring_base + slot_idx*64` mod 2^(addr_bits+1)).
+        total_bits      = addr_bits + 1
+        sum_lo_bits     = min(22, total_bits)
+        sum_hi_bits     = total_bits - sum_lo_bits
+        prep_sum_lo     = Signal(sum_lo_bits, reset_less=True)
+        if sum_hi_bits > 0:
+            prep_sum_carry = Signal(reset_less=True)
+            prep_sum_hi0   = Signal(sum_hi_bits, reset_less=True)
+            prep_sum_hi1   = Signal(sum_hi_bits, reset_less=True)
         fetch_addr      = Signal(addr_bits, reset_less=True)
         fetch_addr_ovf  = Signal(reset_less=True)
         cur_chunk_descs = Signal(lvl_bits, reset_less=True)
         cur_chunk_beats = Signal(chunk_bits, reset_less=True)
         cur_chunk_bytes = Signal(16, reset_less=True)
+        cur_chunk_last_beat = Signal(chunk_bits, reset_less=True)
+        fptr_after_fetch_r  = Signal(32, reset_less=True)
         fetch_beat_cnt  = Signal(chunk_bits, reset_less=True)
 
         latch_active    = Signal()
@@ -267,18 +281,23 @@ class CommandRing(LiteXModule):
         order_valid     = Signal()
         ring_size       = Signal(17)
         ring_mask       = Signal(16)
-        pending_descs   = Signal(32)
-        unfetched_descs = Signal(32)
-        ring_overflow   = Signal()
         base_misaligned = Signal()
         has_pending     = Signal()
 
         slot_idx        = Signal(16)
         to_wrap         = Signal(17)
         slot_byte_off   = Signal(22)
-        fetch_sum_ext   = Signal(addr_bits + 1)
+        unf_gt_budget_c = Signal()
         budget_cap_c    = Signal(lvl_bits)
+        tw_lt_budget_c  = Signal()
         chunk_descs_c   = Signal(lvl_bits)
+        chunk_zero_c    = Signal()
+        chunk_beats_c   = Signal(chunk_bits)
+        chunk_bytes_c   = Signal(16)
+        chunk_last_beat_c = Signal(chunk_bits)
+        ring_overflow_c = Signal()
+        unfetched_ok_c  = Signal()
+        unf_hi_nz_c     = Signal()
 
         order_cases = {
             o: ring_size.eq(1 << o)
@@ -286,12 +305,107 @@ class CommandRing(LiteXModule):
         }
         order_cases["default"] = ring_size.eq(1 << CMDQ_DEFAULT_RING_ORDER)
 
-        pad_off_bits = max(0, (addr_bits + 1) - 22)
-        off_ext_expr = (
-            Cat(slot_byte_off, Constant(0, pad_off_bits))
-            if pad_off_bits > 0 else
-            slot_byte_off[:addr_bits + 1]
+        # Width-exact split 32-bit modular difference helpers (`(a - b) mod 2^32`):
+        # parallel 16-bit halves with borrow-select avoid the serial 32-bit subtract + 32-bit
+        # compare carry chain while staying bit-exact for all 2^32 inputs.
+        def _split_diff(a, b, tag):
+            al, ah = a[0:16], a[16:32]
+            bl, bh = b[0:16], b[16:32]
+            dl  = Signal(16, name=f"cmdq_{tag}_dlo")
+            bor = Signal(name=f"cmdq_{tag}_bor")
+            dh0 = Signal(16, name=f"cmdq_{tag}_dh0")
+            dh1 = Signal(16, name=f"cmdq_{tag}_dh1")
+            self.comb += [
+                dl.eq(al - bl),
+                bor.eq(al < bl),
+                dh0.eq(ah - bh),
+                dh1.eq(ah - bh - 1),
+            ]
+            return dl, bor, dh0, dh1
+
+        def _diff_le_ring(dl, bor, dh0, dh1, tag):
+            dh_zero = Signal(name=f"cmdq_{tag}_dhz")
+            dh_one  = Signal(name=f"cmdq_{tag}_dho")
+            dl_le   = Signal(name=f"cmdq_{tag}_dlle")
+            le      = Signal(name=f"cmdq_{tag}_le")
+            self.comb += [
+                dh_zero.eq(Mux(bor, dh1 == 0, dh0 == 0)),
+                dh_one.eq(Mux(bor, dh1 == 1, dh0 == 1)),
+                dl_le.eq(dl <= ring_size[0:16]),
+                le.eq(Mux(
+                    ring_size[16],
+                    dh_zero | (dh_one & (dl == 0)),
+                    dh_zero & dl_le,
+                )),
+            ]
+            return le, dh_zero, dh_one
+
+        pend_dl, pend_bor, pend_dh0, pend_dh1 = _split_diff(self.wptr, rptr_reg, "pend")
+        unf_dl,  unf_bor,  unf_dh0,  unf_dh1  = _split_diff(self.wptr, fptr_reg, "unf")
+        rem_dl,  rem_bor,  rem_dh0,  rem_dh1  = _split_diff(self.wptr, rptr_plus1_reg, "rem")
+        fetch_dl, fetch_bor, fetch_dh0, fetch_dh1 = _split_diff(
+            self.wptr, fptr_after_fetch_r, "fetch"
         )
+        pending_le_ring, _, _ = _diff_le_ring(
+            pend_dl, pend_bor, pend_dh0, pend_dh1, "pend"
+        )
+        unfetched_le_ring, unf_dh_zero, _ = _diff_le_ring(
+            unf_dl, unf_bor, unf_dh0, unf_dh1, "unf"
+        )
+        rem_le_ring, _, _ = _diff_le_ring(rem_dl, rem_bor, rem_dh0, rem_dh1, "rem")
+        fetch_le_ring, _, _ = _diff_le_ring(
+            fetch_dl, fetch_bor, fetch_dh0, fetch_dh1, "fetch"
+        )
+
+        # Split fetch-address sum: parallel 22-bit low add and high-part +1 increment.
+        fetch_addr_c     = Signal(addr_bits)
+        fetch_addr_ovf_c = Signal()
+        if sum_hi_bits > 0:
+            sum_lo_ext        = Signal(sum_lo_bits + 1)
+            fetch_sum_hi0_c   = Signal(sum_hi_bits)
+            fetch_sum_hi1_c   = Signal(sum_hi_bits)
+            fetch_sum_hi_sel_c = Signal(sum_hi_bits)
+            fetch_sum_ovf_c   = Signal()
+            fetch_sum_lo_c    = sum_lo_ext[0:sum_lo_bits]
+            self.comb += [
+                sum_lo_ext.eq(
+                    Cat(self.ring_base[0:sum_lo_bits], Constant(0, 1)) +
+                    Cat(slot_byte_off, Constant(0, 1))
+                ),
+                fetch_sum_hi0_c.eq(
+                    Cat(self.ring_base[22:addr_bits], Constant(0, 1))
+                    if addr_bits > 22 else
+                    Constant(0, 1)
+                ),
+                fetch_sum_hi1_c.eq(fetch_sum_hi0_c + Constant(1, sum_hi_bits)),
+                fetch_sum_hi_sel_c.eq(Mux(prep_sum_carry, prep_sum_hi1, prep_sum_hi0)),
+                fetch_sum_ovf_c.eq(
+                    Mux(
+                        sum_lo_ext[sum_lo_bits],
+                        fetch_sum_hi1_c[sum_hi_bits - 1],
+                        fetch_sum_hi0_c[sum_hi_bits - 1],
+                    )
+                ),
+                fetch_addr_ovf_c.eq(fetch_sum_hi_sel_c[sum_hi_bits - 1]),
+            ]
+            if sum_hi_bits > 1:
+                self.comb += fetch_addr_c.eq(
+                    Cat(prep_sum_lo, fetch_sum_hi_sel_c[0:sum_hi_bits - 1])
+                )
+            else:
+                self.comb += fetch_addr_c.eq(prep_sum_lo)
+        else:
+            full_sum_ext     = Signal(total_bits)
+            fetch_sum_lo_c   = full_sum_ext
+            self.comb += [
+                full_sum_ext.eq(
+                    Cat(self.ring_base, Constant(0, 1)) +
+                    slot_byte_off[0:total_bits]
+                ),
+                fetch_addr_c.eq(prep_sum_lo[0:addr_bits]),
+                fetch_addr_ovf_c.eq(prep_sum_lo[addr_bits]),
+            ]
+            fetch_sum_ovf_c = full_sum_ext[addr_bits]
 
         act_w15       = self.active_words[15]
         act_opcode    = Signal(4)
@@ -306,30 +420,25 @@ class CommandRing(LiteXModule):
                 (self.ring_order <= CMDQ_MAX_RING_ORDER)
             ),
             ring_mask.eq((ring_size - 1)[:16]),
-            pending_descs.eq((self.wptr - rptr_reg)[:32]),
-            unfetched_descs.eq((self.wptr - fptr_reg)[:32]),
-            ring_overflow.eq(pending_descs > ring_size),
             base_misaligned.eq((self.ring_base[0:6] != 0) | self.ring_base_ovf),
             has_pending.eq((self.wptr != rptr_reg) & ~err_reg),
+            ring_overflow_c.eq(~pending_le_ring),
+            unfetched_ok_c.eq(unfetched_le_ring),
+            unf_hi_nz_c.eq((~unf_dh_zero) | (unf_dl[lvl_bits:16] != 0)),
 
             slot_idx.eq(fptr_reg[:16] & ring_mask),
             to_wrap.eq(ring_size - slot_idx),
             slot_byte_off.eq(Cat(Constant(0, 6), slot_idx)),
-            fetch_sum_ext.eq(Cat(self.ring_base, Constant(0, 1)) + off_ext_expr),
-            budget_cap_c.eq(
-                Mux(
-                    prep_unfetched > burst_budget,
-                    burst_budget,
-                    prep_unfetched[0:lvl_bits],
-                )
-            ),
-            chunk_descs_c.eq(
-                Mux(
-                    prep_to_wrap < budget_cap_c,
-                    prep_to_wrap[0:lvl_bits],
-                    budget_cap_c,
-                )
-            ),
+
+            # Width-exact chunk selection (all compares lvl_bits wide, no wide multiply).
+            unf_gt_budget_c.eq(prep_unf_hi_nz | (prep_unf_low > burst_budget)),
+            budget_cap_c.eq(Mux(unf_gt_budget_c, burst_budget, prep_unf_low)),
+            tw_lt_budget_c.eq((~prep_tw_hi_nz) & (prep_tw_low < budget_cap_c)),
+            chunk_descs_c.eq(Mux(tw_lt_budget_c, prep_tw_low, budget_cap_c)),
+            chunk_zero_c.eq(chunk_descs_c == 0),
+            chunk_beats_c.eq(Cat(Constant(0, beats_shift), chunk_descs_c)),
+            chunk_bytes_c.eq(Cat(Constant(0, 6), chunk_descs_c)),
+            chunk_last_beat_c.eq(chunk_beats_c - 1),
 
             act_opcode.eq(act_w15[28:32]),
             act_op_space.eq(act_w15[25:28]),
@@ -352,6 +461,42 @@ class CommandRing(LiteXModule):
             self.batch_stall_cycles.eq(batch_stall_reg),
         ]
 
+        # Registered geometry summary flags + freshness snapshot. Every retire/consume decision
+        # uses these registered flags when `geo_fresh` proves the snapshot matches the live
+        # geometry (a geometry change costs exactly one settle cycle; normal operation is +0).
+        geo_order_ok_r = Signal(reset_less=True)
+        geo_base_bad_r = Signal(reset_less=True)
+        geo_pend_ovf_r = Signal(reset_less=True)
+        geo_unf_ok_r   = Signal(reset_less=True)
+        geo_rem_ok_r   = Signal(reset_less=True)
+        geo_fetch_ok_r = Signal(reset_less=True)
+        geo_snap_bits  = 32 * 5 + 8 + 1 + addr_bits + 1
+        geo_snap_r     = Signal(geo_snap_bits, reset_less=True)
+        geo_snap_valid = Signal()
+        geo_fresh      = Signal()
+        geo_snap_cat   = Cat(
+            self.wptr,
+            rptr_reg,
+            rptr_plus1_reg,
+            fptr_reg,
+            fptr_after_fetch_r,
+            self.ring_order,
+            self.ring_order_ovf,
+            self.ring_base,
+            self.ring_base_ovf,
+        )
+        self.comb += geo_fresh.eq(geo_snap_valid & (geo_snap_r == geo_snap_cat))
+        self.sync += [
+            geo_order_ok_r.eq(order_valid),
+            geo_base_bad_r.eq(base_misaligned),
+            geo_pend_ovf_r.eq(ring_overflow_c),
+            geo_unf_ok_r.eq(unfetched_ok_c),
+            geo_rem_ok_r.eq(rem_le_ring),
+            geo_fetch_ok_r.eq(fetch_le_ring),
+            geo_snap_r.eq(geo_snap_cat),
+            geo_snap_valid.eq(1),
+        ]
+
         self.sync += If(latch_active,
             *[self.active_words[i].eq(staged_words[i]) for i in range(HW_DESC_WORDS)],
         )
@@ -359,18 +504,10 @@ class CommandRing(LiteXModule):
         self.ring_fsm = ring_fsm = ResetInserter()(FSM(reset_state="IDLE"))
         self.comb += ring_fsm.reset.eq(clr_all)
 
-        next_rptr_c        = Signal(32)
-        rem_after_c        = Signal(32)
-        unfetched_ok_c     = Signal()
         halt_err_pulse     = Signal()
         halt_use_next_rptr = Signal()
         halt_dma_err       = Signal()
         halt_cfg_err       = Signal()
-        self.comb += [
-            next_rptr_c.eq(rptr_plus1_reg),
-            rem_after_c.eq((self.wptr - rptr_plus1_reg)[:32]),
-            unfetched_ok_c.eq(((self.wptr - fptr_reg)[:32]) <= ring_size),
-        ]
 
         def _halt_on_error(use_next_rptr: bool, is_dma_err, is_cfg_err):
             return [
@@ -383,6 +520,29 @@ class CommandRing(LiteXModule):
                 NextValue(busy_reg,     0),
                 NextState("IDLE"),
             ]
+
+        def _prep_capture_stmts(preserve_bad: bool = False):
+            cfg_bad_c = (~order_valid) | ring_overflow_c | (~unfetched_ok_c)
+            dma_bad_c = base_misaligned | fetch_sum_ovf_c
+            stmts = [
+                NextValue(prep_unf_low,   unf_dl[0:lvl_bits]),
+                NextValue(prep_unf_hi_nz, unf_hi_nz_c),
+                NextValue(prep_tw_low,    to_wrap[0:lvl_bits]),
+                NextValue(prep_tw_hi_nz,  to_wrap[lvl_bits:17] != 0),
+                # A recapture after a mid-prep geometry change must retain errors already
+                # observed at PREP_FETCH (the baseline latches prep_cfg_bad/prep_dma_bad from
+                # PREP_FETCH and ORs them with live PREP_CHUNK checks).
+                NextValue(prep_cfg_bad,   (prep_cfg_bad | cfg_bad_c) if preserve_bad else cfg_bad_c),
+                NextValue(prep_dma_bad,   (prep_dma_bad | dma_bad_c) if preserve_bad else dma_bad_c),
+                NextValue(prep_sum_lo,    fetch_sum_lo_c),
+            ]
+            if sum_hi_bits > 0:
+                stmts += [
+                    NextValue(prep_sum_carry, sum_lo_ext[sum_lo_bits]),
+                    NextValue(prep_sum_hi0,   fetch_sum_hi0_c),
+                    NextValue(prep_sum_hi1,   fetch_sum_hi1_c),
+                ]
+            return stmts
 
         def _retire_and_advance(allow_back_to_back_staged: bool):
             """Retire `rptr_reg -> rptr_plus1_reg`, emit fence if `act_irq_fence`, and pick next state."""
@@ -397,7 +557,7 @@ class CommandRing(LiteXModule):
                     ).Elif(desc_level != 0,
                         NextState("WAIT_STAGED"),
                     ).Elif(self.wptr != fptr_reg,
-                        If(base_misaligned,
+                        If(geo_base_bad_r,
                             *_halt_on_error(True, 1, 0),
                         ).Else(
                             NextValue(burst_budget, ring_depth),
@@ -414,7 +574,7 @@ class CommandRing(LiteXModule):
                     If(staged_valid | (desc_level != 0),
                         NextState("WAIT_STAGED"),
                     ).Elif(self.wptr != fptr_reg,
-                        If(base_misaligned,
+                        If(geo_base_bad_r,
                             *_halt_on_error(True, 1, 0),
                         ).Else(
                             NextValue(burst_budget, ring_depth),
@@ -434,7 +594,7 @@ class CommandRing(LiteXModule):
                     NextValue(completed_seq_reg, completed_seq_reg + 1),
                     self.fence_done_pulse.eq(1),
                 ),
-                If((~order_valid) | (rem_after_c > ring_size) | (~unfetched_ok_c),
+                If((~geo_order_ok_r) | (~geo_rem_ok_r) | (~geo_unf_ok_r),
                     *_halt_on_error(True, 0, 1),
                 ).Else(
                     *post_check_branches,
@@ -452,7 +612,7 @@ class CommandRing(LiteXModule):
                 NextValue(fptr_reg,        rptr_reg),
                 NextValue(batch_cyc_reg,   0),
                 NextValue(batch_stall_reg, 0),
-                If((~order_valid) | ring_overflow,
+                If((~order_valid) | ring_overflow_c,
                     halt_err_pulse.eq(1),
                     halt_cfg_err.eq(1),
                     NextValue(busy_reg, 0),
@@ -469,30 +629,34 @@ class CommandRing(LiteXModule):
         )
 
         ring_fsm.act("PREP_FETCH",
-            NextValue(prep_unfetched, unfetched_descs),
-            NextValue(prep_to_wrap,   to_wrap),
-            NextValue(prep_sum_ext,   fetch_sum_ext),
-            NextValue(prep_cfg_bad,   (~order_valid) | ring_overflow | (~unfetched_ok_c)),
-            NextValue(prep_dma_bad,   base_misaligned | fetch_sum_ext[addr_bits]),
+            *_prep_capture_stmts(),
             NextState("PREP_CHUNK"),
         )
 
         ring_fsm.act("PREP_CHUNK",
-            If(prep_cfg_bad | (~order_valid) | ring_overflow | (~unfetched_ok_c),
+            # Evaluate freshness before any error decision: a mid-prep geometry change
+            # recaptures compact prep inputs/flags from the new geometry (+1 settle cycle),
+            # preserving baseline cfg-before-dma priority with live/recaptured flags.
+            If(~geo_fresh,
+                *_prep_capture_stmts(preserve_bad=True),
+                NextState("PREP_CHUNK"),
+            ).Elif(prep_cfg_bad,
                 *_halt_on_error(False, 0, 1),
-            ).Elif(prep_dma_bad | base_misaligned,
+            ).Elif(prep_dma_bad,
                 *_halt_on_error(False, 1, 0),
-            ).Elif(chunk_descs_c == 0,
+            ).Elif(chunk_zero_c,
                 NextState("WAIT_STAGED"),
             ).Else(
-                NextValue(fetch_addr,      prep_sum_ext[:addr_bits]),
-                NextValue(fetch_addr_ovf,  prep_sum_ext[addr_bits]),
-                NextValue(cur_chunk_descs, chunk_descs_c),
-                NextValue(cur_chunk_beats, chunk_descs_c * beats_per_desc),
-                NextValue(cur_chunk_bytes, chunk_descs_c * HW_DESC_BYTES),
-                NextValue(wr_beat_idx,     0),
-                NextValue(fetch_beat_cnt,  0),
-                NextValue(fetching_reg,    1),
+                NextValue(fetch_addr,          fetch_addr_c),
+                NextValue(fetch_addr_ovf,      fetch_addr_ovf_c),
+                NextValue(cur_chunk_descs,     chunk_descs_c),
+                NextValue(cur_chunk_beats,     chunk_beats_c),
+                NextValue(cur_chunk_bytes,     chunk_bytes_c),
+                NextValue(cur_chunk_last_beat, chunk_last_beat_c),
+                NextValue(fptr_after_fetch_r,  (fptr_reg + chunk_descs_c)[:32]),
+                NextValue(wr_beat_idx,         0),
+                NextValue(fetch_beat_cnt,      0),
+                NextValue(fetching_reg,        1),
                 NextState("ISSUE_FETCH"),
             ),
         )
@@ -506,18 +670,16 @@ class CommandRing(LiteXModule):
             ),
         )
 
-        fptr_after_fetch   = Signal(32)
-        unfetched_after_ok = Signal()
-        self.comb += [
-            fptr_after_fetch.eq((fptr_reg + cur_chunk_descs)[:32]),
-            unfetched_after_ok.eq(((self.wptr - fptr_after_fetch)[:32]) <= ring_size),
-        ]
+        is_last_beat_c = Signal()
+        self.comb += is_last_beat_c.eq(fetch_beat_cnt == cur_chunk_last_beat)
 
         ring_fsm.act("WAIT_FETCH",
-            self.rd_data.ready.eq(1),
+            # Non-last beats handshake every cycle; the last beat waits for fresh geometry flags
+            # (normally fresh already -> +0 cycles) so error/wrap decisions use registered flags.
+            self.rd_data.ready.eq(~is_last_beat_c | geo_fresh),
             If(self.dma_err_in,
                 *_halt_on_error(False, 1, 0),
-            ).Elif(self.rd_data.valid,
+            ).Elif(self.rd_data.valid & (~is_last_beat_c | geo_fresh),
                 wr_port.we.eq(1),
                 If(wr_beat_idx == (beats_per_desc - 1),
                     inc_fifo_desc.eq(1),
@@ -526,12 +688,12 @@ class CommandRing(LiteXModule):
                 ).Else(
                     NextValue(wr_beat_idx, wr_beat_idx + 1),
                 ),
-                If(fetch_beat_cnt == (cur_chunk_beats - 1),
+                If(is_last_beat_c,
                     NextValue(fetching_reg, 0),
-                    NextValue(fptr_reg,     fptr_after_fetch),
-                    If((~order_valid) | ring_overflow | (~unfetched_after_ok),
+                    NextValue(fptr_reg,     fptr_after_fetch_r),
+                    If((~geo_order_ok_r) | geo_pend_ovf_r | (~geo_fetch_ok_r),
                         *_halt_on_error(False, 0, 1),
-                    ).Elif((self.wptr != fptr_after_fetch) & (burst_budget > cur_chunk_descs),
+                    ).Elif((self.wptr != fptr_after_fetch_r) & (burst_budget > cur_chunk_descs),
                         # Ring wrap-around continuation: immediately prefetch wrapped head from `ring_base + 0`!
                         NextValue(burst_budget, burst_budget - cur_chunk_descs),
                         NextState("PREP_FETCH"),
@@ -561,6 +723,8 @@ class CommandRing(LiteXModule):
             ).Elif(act_opcode == int(DescOpcode.OP_SET_BASE),
                 If(act_op_space == int(AddrSpaceID.ONCHIP),
                     *_halt_on_error(False, 0, 1),
+                ).Elif(~geo_fresh,
+                    # Wait for registered geometry flags before side effect/retire.
                 ).Else(
                     self.op_set_base_we.eq(1),
                     If(act_irq_fence & ~self.wr_done,
@@ -570,7 +734,9 @@ class CommandRing(LiteXModule):
                     ),
                 ),
             ).Elif(act_opcode == int(DescOpcode.OP_NOP_FENCE),
-                If(act_irq_fence & ~self.wr_done,
+                If(~geo_fresh,
+                    # Wait for registered geometry flags before retire.
+                ).Elif(act_irq_fence & ~self.wr_done,
                     NextState("WAIT_FENCE_DRAIN"),
                 ).Else(
                     *_retire_and_advance(allow_back_to_back_staged=True),
@@ -587,7 +753,7 @@ class CommandRing(LiteXModule):
                     *_halt_on_error(False, self.engine_dma_err, self.engine_cfg_err),
                 ).Elif(act_irq_fence & ~self.wr_done,
                     NextState("WAIT_FENCE_DRAIN"),
-                ).Else(
+                ).Elif(geo_fresh,
                     *_retire_and_advance(allow_back_to_back_staged=True),
                 ),
             ),
@@ -597,7 +763,7 @@ class CommandRing(LiteXModule):
             NextValue(perf_active_reg, 1),
             If(self.dma_err_in | self.engine_dma_err,
                 *_halt_on_error(False, 1, 0),
-            ).Elif(self.wr_done,
+            ).Elif(self.wr_done & geo_fresh,
                 *_retire_and_advance(allow_back_to_back_staged=True),
             ),
         )

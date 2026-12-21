@@ -111,7 +111,6 @@ class ZeroPointCompensator(LiteXModule):
         self.epi_wzp_i = [Signal((8, True), name=f"zp_epi_wzp_d{d}") for d in range(drain_lanes)]
         self.corr_a_o  = [Signal((32, True), name=f"zp_corra_d{d}") for d in range(drain_lanes)]
         self.corr_b_o  = [Signal((32, True), name=f"zp_corrb_d{d}") for d in range(drain_lanes)]
-        self.corr_o    = [Signal((32, True), name=f"zp_corr_d{d}")  for d in range(drain_lanes)]
 
         # # #
 
@@ -120,7 +119,6 @@ class ZeroPointCompensator(LiteXModule):
                 self.comb += [
                     self.corr_a_o[d].eq(0),
                     self.corr_b_o[d].eq(0),
-                    self.corr_o[d].eq(0),
                 ]
             return
 
@@ -311,4 +309,3 @@ class ZeroPointCompensator(LiteXModule):
                 self.comb += self.corr_b_o[d].eq(csum_fac_r * csum_val_r[d])
             else:
                 self.comb += self.corr_b_o[d].eq(0)
-            self.comb += self.corr_o[d].eq(self.corr_a_o[d] + self.corr_b_o[d])

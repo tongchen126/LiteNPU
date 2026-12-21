@@ -177,6 +177,8 @@ class DMA2DOpEngine(LiteXModule):
         is_gather_reg = Signal()
         clr_ld_active = Signal()
         cp_done_pulse = Signal()
+        err_pulse_req = Signal()
+        err_pulse_r   = Signal()
 
         buf0_ready    = Signal()
         buf1_ready    = Signal()
@@ -221,6 +223,11 @@ class DMA2DOpEngine(LiteXModule):
             start_run.eq(self.start & ~busy_reg),
             self.busy.eq(busy_reg),
             self.done_pulse.eq(cp_done_pulse),
+            # Register the gather overflow/error pulse at the sub-engine boundary so the
+            # 48-bit gather-address carry chain terminates at a local FF instead of feeding
+            # engine/cmd_ring gating combinationally. Normal dataflow adds 0 cycles; error
+            # detection/abort shifts by +1 cycle while preserving busy/pulse ordering.
+            self.err_pulse.eq(err_pulse_r),
             self.wr_data.data.eq(wr_word_reg),
             self.wr_data.last.eq(wr_word_last),
         ]
@@ -246,6 +253,7 @@ class DMA2DOpEngine(LiteXModule):
 
         # Synchronous Handshake Registers ----------------------------------------------------------
         self.sync += [
+            err_pulse_r.eq(err_pulse_req),
             If((self.dma_err | self.err_pulse) & busy_reg,
                 busy_reg.eq(0),
                 ld_active_reg.eq(0),
@@ -730,11 +738,11 @@ class DMA2DOpEngine(LiteXModule):
             ).Elif(gath_rows_rem == 0,
                 NextState("WAIT_WR_DONE"),
             ).Elif(gath_out_ovf,
-                self.err_pulse.eq(1),
+                err_pulse_req.eq(1),
                 NextState("IDLE"),
             ).Elif(gath_idx_rem == 0,
                 If(gath_idx_ovf,
-                    self.err_pulse.eq(1),
+                    err_pulse_req.eq(1),
                     NextState("IDLE"),
                 ).Else(
                     NextState("GATH_IDX_CMD"),
@@ -778,7 +786,7 @@ class DMA2DOpEngine(LiteXModule):
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(idx_neg | idx_hi_oob,
-                self.err_pulse.eq(1),
+                err_pulse_req.eq(1),
                 NextState("IDLE"),
             ).Else(
                 NextValue(gath_p_lo,    cur_idx_u32[0:16]  * gath_in_stride),
@@ -802,7 +810,7 @@ class DMA2DOpEngine(LiteXModule):
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(gath_addr_ovf,
-                self.err_pulse.eq(1),
+                err_pulse_req.eq(1),
                 NextState("IDLE"),
             ).Else(
                 NextValue(gath_src_addr, gath_sum_ext[0:phys_addr_width]),

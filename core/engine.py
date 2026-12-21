@@ -65,6 +65,231 @@ from litenpu.core.cmd_ring import CommandRing
 
 # Tile Engine --------------------------------------------------------------------------------------
 
+def _is_pow2_int(value: int) -> bool:
+    return isinstance(value, int) and value > 0 and (value & (value - 1)) == 0
+
+
+def epilogue_pair_sz_ok(tile_n: int, dma_bus_width: int, drain_lanes: int) -> bool:
+    """Return the `EpilogueParamBuffer` `pair_sz_ok` condition without instantiating buffers.
+
+    Mirrors `core/buffers.py::EpilogueParamBuffer`: paired `(2*p, 2*p+1)` lane `{wzp, shift}`
+    banks require even `drain_lanes`; on the fast unpack path, all `fld == 2` channels sharing a
+    pair bank within one DMA beat must also share the same row (`ch // drain_lanes`).
+    """
+    dma_bytes       = dma_bus_width // 8
+    u32_per_beat    = dma_bus_width // 32
+    epi_bytes       = ((12 * tile_n + dma_bytes - 1) // dma_bytes) * dma_bytes
+    epi_total_beats = epi_bytes // dma_bytes
+    epi_fast_unpack = u32_per_beat <= (3 * drain_lanes)
+    ok = (drain_lanes % 2) == 0
+    if ok and epi_fast_unpack:
+        for b_idx in range(epi_total_beats):
+            pair_rows = {}
+            for j in range(u32_per_beat):
+                w_idx = b_idx * u32_per_beat + j
+                ch    = w_idx // 3
+                fld   = w_idx % 3
+                if ch >= tile_n or fld != 2:
+                    continue
+                pair_idx = (ch % drain_lanes) // 2
+                row      = ch // drain_lanes
+                if pair_idx in pair_rows and pair_rows[pair_idx] != row:
+                    ok = False
+                    break
+            if not ok:
+                break
+    return ok
+
+
+def _check_drain_override_type_and_geometry(lanes_n: int, tile_n: int, drain_lanes_override):
+    """Validate type/power-of-two/lane-dependent rules shared by precheck and full validation."""
+    if isinstance(drain_lanes_override, bool) or not isinstance(drain_lanes_override, int):
+        raise TypeError(
+            "drain_lanes_override must be a Python int or None, "
+            f"got {type(drain_lanes_override).__name__}: {drain_lanes_override!r}"
+        )
+    dl = int(drain_lanes_override)
+    ln = int(lanes_n)
+    tn = int(tile_n)
+    if dl < 1 or not _is_pow2_int(dl):
+        raise ValueError(
+            f"drain_lanes_override={dl} must be a positive power of two "
+            f"(lanes_n={ln}, tile_n={tn})."
+        )
+    if dl > ln or dl > tn:
+        raise ValueError(
+            f"drain_lanes_override={dl} exceeds min(lanes_n, tile_n): "
+            f"lanes_n={ln}, tile_n={tn}."
+        )
+    if ln % dl != 0:
+        raise ValueError(
+            f"drain_lanes_override={dl} must divide lanes_n={ln} "
+            f"(sub_vecs={ln}/{dl} non-integer)."
+        )
+    sub_vecs = ln // dl
+    if not _is_pow2_int(sub_vecs):
+        raise ValueError(
+            f"drain_lanes_override={dl} yields non-power-of-two sub_vecs={sub_vecs} "
+            f"(lanes_n={ln}, tile_n={tn}); sub_vecs must be a power of two."
+        )
+    if tn % dl != 0:
+        raise ValueError(
+            f"drain_lanes_override={dl} must divide tile_n={tn}."
+        )
+    if (dl % 2) != 0:
+        raise ValueError(
+            f"drain_lanes_override={dl} rejected: EpilogueParamBuffer pair_sz_ok requires even "
+            f"drain_lanes (explicit dl=1 is not supported; legacy odd lanes_n/gcd=1 fallback is "
+            f"available only with default drain_lanes_override=None; lanes_n={ln}, tile_n={tn})."
+        )
+    return dl, sub_vecs
+
+
+def precheck_drain_lanes_override(lanes_n: int, tile_n: int, drain_lanes_override) -> None:
+    """Fail-fast override checks independent of the final `dma_bus_width` (for `add_litenpu`)."""
+    if drain_lanes_override is None:
+        return
+    _check_drain_override_type_and_geometry(lanes_n, tile_n, drain_lanes_override)
+
+
+def validate_drain_lanes_override(
+    lanes_n: int,
+    tile_n: int,
+    dma_bus_width: int,
+    drain_lanes_override,
+) -> int:
+    """Full explicit-override validation; default `None` is handled by `resolve_drain_lanes`."""
+    dl, sub_vecs = _check_drain_override_type_and_geometry(
+        lanes_n, tile_n, drain_lanes_override
+    )
+    ln = int(lanes_n)
+    tn = int(tile_n)
+    dw = int(dma_bus_width)
+    if dw <= 0 or (dw % 8) != 0:
+        raise ValueError(
+            f"drain_lanes_override={dl} requires byte-aligned positive dma_bus_width, got {dw}."
+        )
+    dma_bytes    = dw // 8
+    chunks       = dma_bytes // dl if (dma_bytes % dl) == 0 else -1
+    pair_sz_ok   = (
+        epilogue_pair_sz_ok(tn, dw, dl)
+        if (dl <= dma_bytes and dma_bytes % dl == 0 and tn % dl == 0)
+        else False
+    )
+    diag = (
+        f"drain_lanes_override={dl}, lanes_n={ln}, tile_n={tn}, "
+        f"dma_bus_width={dw}, dma_bytes={dma_bytes}, sub_vecs={sub_vecs}, "
+        f"chunks_per_dma={chunks}, pair_sz_ok={pair_sz_ok}"
+    )
+    if dl > dma_bytes:
+        raise ValueError(f"{diag}: drain_lanes_override must be <= dma_bytes.")
+    if dma_bytes % dl != 0:
+        raise ValueError(f"{diag}: drain_lanes_override must divide dma_bytes.")
+    if not _is_pow2_int(chunks):
+        raise ValueError(f"{diag}: chunks_per_dma must be a power of two.")
+    if not pair_sz_ok:
+        raise ValueError(
+            f"{diag}: EpilogueParamBuffer pair_sz_ok failed for explicit drain_lanes_override."
+        )
+    return dl
+
+
+def resolve_drain_lanes(cfg: HardwareConfig, drain_lanes_override=None) -> int:
+    """Resolve effective drain lanes: default `None` preserves `math.gcd(ln, dma_bytes)`."""
+    ln        = int(cfg.lanes_n)
+    tn        = int(cfg.tile_n)
+    dw        = int(cfg.dma_bus_width)
+    dma_bytes = dw // 8
+    if drain_lanes_override is None:
+        return math.gcd(ln, dma_bytes)
+    return validate_drain_lanes_override(ln, tn, dw, drain_lanes_override)
+
+
+def _retain_spatial2d_net_names(unit):
+    """Return `unit` unchanged through an extra call frame.
+
+    `Spatial2DUnit` is no longer wrapped by `ResetInserter`; this identity call preserves the
+    historical `spatial2dunit` Migen tracer net-name segment so target timing/Tcl patterns and
+    Phase 1/3 evidence object names remain stable.
+    """
+    return unit
+
+
+# Write-Data Registered-Ready Skid Buffer ----------------------------------------------------------
+
+class _WrDataSkidBuffer(LiteXModule):
+    """2-entry registered-ready clearable skid buffer for a DMA write-data stream.
+
+    - `sink.ready = ~b1_valid` depends only on a registered valid bit (no combinational ready
+      chain from the downstream DMA sink).
+    - `source.valid/first/last/data` are driven directly from the first-entry registers.
+    - `clear` synchronously drops both entries with priority over push/pop; `first/last/data` are
+      `reset_less` because they are only observable while their entry is valid.
+    - `empty` is combinational (`~b0_valid & ~b1_valid`) and gates `wr_done_safe`.
+    """
+    def __init__(self, data_width: int):
+        self.clear  = Signal()
+        self.sink   = sink   = stream.Endpoint([("data", data_width)], name="wr_skid_sink")
+        self.source = source = stream.Endpoint([("data", data_width)], name="wr_skid_source")
+        self.empty  = Signal()
+
+        b0_valid = Signal()
+        b0_first = Signal(reset_less=True)
+        b0_last  = Signal(reset_less=True)
+        b0_data  = Signal(data_width, reset_less=True)
+        b1_valid = Signal()
+        b1_first = Signal(reset_less=True)
+        b1_last  = Signal(reset_less=True)
+        b1_data  = Signal(data_width, reset_less=True)
+
+        push = Signal()
+        pop  = Signal()
+        self.comb += [
+            sink.ready.eq(~b1_valid),
+            source.valid.eq(b0_valid),
+            source.first.eq(b0_first),
+            source.last.eq(b0_last),
+            source.data.eq(b0_data),
+            push.eq(sink.valid & ~b1_valid),
+            pop.eq(b0_valid & source.ready),
+            self.empty.eq(~b0_valid & ~b1_valid),
+        ]
+        self.sync += [
+            If(self.clear,
+                b0_valid.eq(0),
+                b1_valid.eq(0),
+            ).Elif(~b0_valid,
+                If(push,
+                    b0_valid.eq(1),
+                    b0_first.eq(sink.first),
+                    b0_last.eq(sink.last),
+                    b0_data.eq(sink.data),
+                ),
+            ).Elif(~b1_valid,
+                If(push & pop,
+                    b0_valid.eq(1),
+                    b0_first.eq(sink.first),
+                    b0_last.eq(sink.last),
+                    b0_data.eq(sink.data),
+                ).Elif(push & ~pop,
+                    b1_valid.eq(1),
+                    b1_first.eq(sink.first),
+                    b1_last.eq(sink.last),
+                    b1_data.eq(sink.data),
+                ).Elif(~push & pop,
+                    b0_valid.eq(0),
+                ),
+            ).Else(
+                If(pop,
+                    b0_first.eq(b1_first),
+                    b0_last.eq(b1_last),
+                    b0_data.eq(b1_data),
+                    b1_valid.eq(0),
+                ),
+            ),
+        ]
+
+
 class TileEngine(LiteXModule):
     """Output-Stationary `[TM, TN]` GEMM/Conv, Spatial2D & Modular Sub-Engine Tile Engine.
 
@@ -85,7 +310,13 @@ class TileEngine(LiteXModule):
                        `NormReduceEngine` (`LAYERNORM`, `RMSNORM`, `ROW_SOFTMAX`).
       - `LOWBIT`: Adds `WeightUnpacker` (`W4A8` `INT4`/`UINT4` 2x-K MAC & `GROUP_QUANT`).
     """
-    def __init__(self, cfg: HardwareConfig | None = None, cmdq_depth: int = 32, cdc_mode: bool = False):
+    def __init__(
+        self,
+        cfg: HardwareConfig | None = None,
+        cmdq_depth: int = 32,
+        cdc_mode: bool = False,
+        drain_lanes_override: int | None = None,
+    ):
         if cfg is None:
             cfg = HardwareConfig()
         cfg.validate()
@@ -113,6 +344,10 @@ class TileEngine(LiteXModule):
                 f"Weight step width ({w_step_bits}b) and dma_bus_width ({cfg.dma_bus_width}b) "
                 "must be integer multiples of one another."
             )
+
+        # Fail closed before any submodule/CSR allocation. Default `None` returns exact
+        # `math.gcd(lanes_n, dma_bytes)` and leaves legacy odd/gcd=1 geometry untouched.
+        drain_lanes = resolve_drain_lanes(cfg, drain_lanes_override)
 
         self.cfg             = cfg
         has_pointwise        = HWFeature.POINTWISE in cfg.features
@@ -173,7 +408,6 @@ class TileEngine(LiteXModule):
         dw          = cfg.dma_bus_width
         k_steps     = tk // sk
         n_groups    = tn // ln
-        drain_lanes = math.gcd(ln, dma_bytes)
         n_vecs      = tn // drain_lanes
         sub_vecs    = ln // drain_lanes
 
@@ -260,7 +494,11 @@ class TileEngine(LiteXModule):
                 )
             )
         if has_spatial2d:
-            self.spatial2d = ResetInserter()(Spatial2DUnit(cfg))
+            # `Spatial2DUnit` implements an explicit synchronous `reset` port (state/valid-only
+            # reset; datapath/counter regs are reset_less) instead of a blanket `ResetInserter`
+            # wrapper, avoiding high-fanout reset muxes. The identity call retains the stable
+            # `spatial2dunit` net-name prefix used by target timing/XDC evidence queries.
+            self.spatial2d = _retain_spatial2d_net_names(Spatial2DUnit(cfg))
         if has_transformer:
             self.transpose   = ResetInserter()(TileTransposeUnit(cfg))
             self.norm_reduce = ResetInserter()(
@@ -282,11 +520,20 @@ class TileEngine(LiteXModule):
         main_rd_data = stream.Endpoint([("data", dw)], name="main_rd_data")
         main_wr_cmd  = stream.Endpoint(cmd_layout, name="main_wr_cmd")
         main_wr_data = stream.Endpoint([("data", dw)], name="main_wr_data")
+        wr_data_up   = stream.Endpoint([("data", dw)], name="wr_data_up")
         ld_rd_cmd    = stream.Endpoint(cmd_layout, name="ld_rd_cmd")
         base_rd_cmd  = stream.Endpoint(cmd_layout, name="base_rd_cmd")
         gemm_wr_cmd  = stream.Endpoint(cmd_layout, name="gemm_wr_cmd")
         cp_wr_cmd    = stream.Endpoint(cmd_layout, name="cp_wr_cmd")
         cp_wr_data   = stream.Endpoint([("data", dw)], name="cp_wr_data")
+
+        # CTL-2 Option A: 2-entry registered-ready write-data skid between the internal
+        # transpose/pointwise/GEMM mux (`wr_data_up`) and the DMA mux client 0 sink
+        # (`main_wr_data`). `wr_done_safe` also requires both skid entries empty so completion
+        # and IRQ fences include the final skid beat + external DMA FIFO/CDC drain.
+        self.wr_data_skid = wr_data_skid = _WrDataSkidBuffer(data_width=dw)
+        wr_done_safe = Signal()
+        self.comb += wr_done_safe.eq(self.wr_done & wr_data_skid.empty)
 
         busy_reg        = Signal()
         prep_start_r    = Signal()
@@ -487,6 +734,11 @@ class TileEngine(LiteXModule):
             self.dma_mux.wr_data.connect(self.wr_data),
         ]
 
+        self.comb += [
+            wr_data_up.connect(wr_data_skid.sink),
+            wr_data_skid.source.connect(main_wr_data),
+        ]
+
         if has_pointwise:
             self.comb += [
                 *mux_dma_cmd_2to1(base_rd_cmd, self.pointwise.ld_busy, self.pointwise.rd_cmd, ld_rd_cmd),
@@ -517,13 +769,13 @@ class TileEngine(LiteXModule):
                 self.transpose.rd_data_valid.eq(main_rd_data.valid),
                 self.transpose.rd_data_data.eq(main_rd_data.data),
                 *mux_dma_cmd_2to1(main_wr_cmd, tr_wr_active, self.transpose.wr_cmd, cp_wr_cmd),
-                *mux_dma_wr_data_2to1(main_wr_data, tr_wr_active, self.transpose.wr_data, cp_wr_data),
+                *mux_dma_wr_data_2to1(wr_data_up, tr_wr_active, self.transpose.wr_data, cp_wr_data),
             ]
         else:
             self.comb += [
                 tr_rd_cmd_active.eq(0),
                 cp_wr_cmd.connect(main_wr_cmd),
-                cp_wr_data.connect(main_wr_data),
+                cp_wr_data.connect(wr_data_up),
             ]
 
         if has_spatial2d and has_transformer:
@@ -813,7 +1065,7 @@ class TileEngine(LiteXModule):
                 self.pointwise.rd_data_valid.eq(main_rd_data.valid),
                 self.pointwise.rd_data_bits.eq(main_rd_data.data),
                 self.pointwise.wr_data_ready.eq(cp_wr_data.ready),
-                self.pointwise.wr_done.eq(self.wr_done),
+                self.pointwise.wr_done.eq(wr_done_safe),
                 self.pointwise.dma_err.eq(dma_err_r),
                 self.pointwise.op_mode.eq(op_mode),
                 self.pointwise.dtype_ok.eq(dtype_ok),
@@ -844,7 +1096,7 @@ class TileEngine(LiteXModule):
 
                 self.dma_ops.reset.eq(tile_rst | abort_tile),
                 self.dma_mux.connect_subengine(dma_ops_mux_idx, self.dma_ops),
-                self.dma_ops.wr_done.eq(self.wr_done),
+                self.dma_ops.wr_done.eq(wr_done_safe),
                 self.dma_ops.dma_err.eq(dma_err_r),
                 self.dma_ops.in_base.eq(rel_in_base),
                 self.dma_ops.idx_base.eq(rel_in2_base),
@@ -905,7 +1157,7 @@ class TileEngine(LiteXModule):
 
                 self.norm_reduce.reset.eq(tile_rst | abort_tile),
                 self.dma_mux.connect_subengine(norm_mux_idx, self.norm_reduce),
-                self.norm_reduce.wr_done.eq(self.wr_done),
+                self.norm_reduce.wr_done.eq(wr_done_safe),
                 self.norm_reduce.dma_err.eq(dma_err_r),
                 self.norm_reduce.op_mode.eq(op_mode),
                 self.norm_reduce.per_channel.eq(eff_per_channel),
@@ -1670,7 +1922,7 @@ class TileEngine(LiteXModule):
             self.cmd_ring.ring_order_ovf.eq(self.cmdq_ring_order_ovf_i),
             self.cmd_ring.wptr.eq(self.cmdq_wptr_i),
             self.cmd_ring.dma_draining.eq(self.dma_draining),
-            self.cmd_ring.wr_done.eq(self.wr_done),
+            self.cmd_ring.wr_done.eq(wr_done_safe),
             self.cmd_ring.engine_busy.eq(busy_reg),
             self.cmd_ring.engine_dma_err.eq(dma_err_reg),
             self.cmd_ring.engine_cfg_err.eq(cfg_err_reg),
@@ -2618,6 +2870,16 @@ class TileEngine(LiteXModule):
                     tile_rst | abort_tile | launch_go |
                     gemm_pack_clear | self.pointwise.pack_clear_o
                 ),
+                # Deviation from plan literal (pending owner signoff): do NOT include
+                # `pointwise.pack_clear_o` here. With an on-chip arena, `TensorDMA` can accept
+                # the next pointwise chunk's `wr_cmd` while the previous chunk's last 1-2 data
+                # beats are still held in this skid; clearing on `pack_clear_o` would drop those
+                # committed beats. Tile/stream abort/reset/launch plus matrix pack clear cover
+                # every discard boundary, while the pointwise packer still clears via
+                # `packer.clear` on chunk boundaries.
+                wr_data_skid.clear.eq(
+                    tile_rst | abort_tile | launch_go | gemm_pack_clear
+                ),
                 self.packer.push_en.eq(gemm_pack_push_en | self.pointwise.pack_push_en_o),
                 self.packer.push_last.eq(
                     Mux(active_pw_op, self.pointwise.pack_push_last_o, epi_out_last)
@@ -2637,30 +2899,44 @@ class TileEngine(LiteXModule):
                 self.packer.clear.eq(
                     tile_rst | abort_tile | launch_go | gemm_pack_clear
                 ),
+                wr_data_skid.clear.eq(
+                    tile_rst | abort_tile | launch_go | gemm_pack_clear
+                ),
                 self.packer.push_en.eq(gemm_pack_push_en),
                 self.packer.push_last.eq(epi_out_last),
                 cp_wr_data.valid.eq(in_gemm_drain & self.packer.wr_valid),
             ]
 
         self.sync += [
+            # CTL-1a: keep clear-priority valid updates separate from reset-less data/last
+            # loads. Data/last registers load under exactly `dr0_ce` (or `s5_ce` for `s5_last`),
+            # removing tile_rst/abort_tile/launch_go/in_drain terms from their clock enables;
+            # cleared valid bits still make any simultaneously loaded data unobservable.
             If(tile_rst | abort_tile | launch_go | ~in_gemm_drain,
                 dr_rd_valid.eq(0),
                 dr_s1_valid.eq(0),
             ).Elif(dr0_ce,
                 dr_rd_valid.eq(~feed_done),
-                dr_rd_last.eq(dr0_src_last),
-                *[dr_rd_acc[d].eq(gemm_acc_vec[d]) for d in range(drain_lanes)],
                 dr_s1_valid.eq(dr_rd_valid),
-                dr_s1_last.eq(dr_rd_last),
-                *[dr_s1_acc[d].eq(dr_rd_acc[d]) for d in range(drain_lanes)],
-                *[dr_s1_bias[d].eq(self.epi_buf.bias_o[d]) for d in range(drain_lanes)],
-                *[dr_s1_mult[d].eq(self.epi_buf.mult_o[d]) for d in range(drain_lanes)],
-                *[dr_s1_shift[d].eq(self.epi_buf.shift_o[d]) for d in range(drain_lanes)],
             ),
             If(tile_rst | abort_tile | launch_go | ~in_any_epi_drain,
                 dr0_valid.eq(0),
             ).Elif(dr0_ce,
                 dr0_valid.eq(dr0_feed_avail),
+            ),
+            If(tile_rst | abort_tile | launch_go | ~in_any_epi_drain | ~run_fused_lut,
+                s5_valid.eq(0),
+            ).Elif(s5_ce,
+                s5_valid.eq(in_any_epi_drain & epi_source_valid),
+            ),
+            If(dr0_ce,
+                dr_rd_last.eq(dr0_src_last),
+                *[dr_rd_acc[d].eq(gemm_acc_vec[d]) for d in range(drain_lanes)],
+                dr_s1_last.eq(dr_rd_last),
+                *[dr_s1_acc[d].eq(dr_rd_acc[d]) for d in range(drain_lanes)],
+                *[dr_s1_bias[d].eq(self.epi_buf.bias_o[d]) for d in range(drain_lanes)],
+                *[dr_s1_mult[d].eq(self.epi_buf.mult_o[d]) for d in range(drain_lanes)],
+                *[dr_s1_shift[d].eq(self.epi_buf.shift_o[d]) for d in range(drain_lanes)],
                 dr0_last.eq(dr0_next_last),
                 *[dr0_acc[d].eq(dr0_acc_c[d]) for d in range(drain_lanes)],
                 *[dr0_corr_a[d].eq(dr0_corra_c[d]) for d in range(drain_lanes)],
@@ -2669,10 +2945,7 @@ class TileEngine(LiteXModule):
                 *[dr0_mult[d].eq(dr0_mult_c[d]) for d in range(drain_lanes)],
                 *[dr0_shift[d].eq(dr0_sh_c[d]) for d in range(drain_lanes)],
             ),
-            If(tile_rst | abort_tile | launch_go | ~in_any_epi_drain | ~run_fused_lut,
-                s5_valid.eq(0),
-            ).Elif(s5_ce,
-                s5_valid.eq(in_any_epi_drain & epi_source_valid),
+            If(s5_ce,
                 s5_last.eq(epi_source_last),
             ),
         ]
@@ -2717,7 +2990,7 @@ class TileEngine(LiteXModule):
         cp_fsm.act("WAIT_WR_DONE",
             If(dma_err_r,
                 NextState("IDLE"),
-            ).Elif(self.wr_done & ~ld_active_reg,
+            ).Elif(wr_done_safe & ~ld_active_reg,
                 cp_set_done.eq(1),
                 NextState("IDLE"),
             ),
@@ -2727,6 +3000,7 @@ class TileEngine(LiteXModule):
         main_rd_stall   = Signal()
         main_wr_stall   = Signal()
         main_stall      = Signal()
+        wr_wait_hs      = Signal()
         rd_grp_hdr_wait = ld_fsm.ongoing("LOAD_GRP_HDR") if (has_lowbit and lowbit_geom_ok) else 0
         rd_lut_wait     = ld_fsm.ongoing("LOAD_LUT")     if has_pointwise                  else 0
         pw_rd_wait      = self.pointwise.rd_wait         if has_pointwise                  else 0
@@ -2752,11 +3026,17 @@ class TileEngine(LiteXModule):
             ),
             main_wr_stall.eq(
                 (cp_wr_cmd.valid & ~cp_wr_cmd.ready) |
-                (cp_wr_data.valid & ~cp_wr_data.ready) |
-                ((cp_fsm.ongoing("WAIT_WR_DONE") | pw_wr_wait) & ~self.wr_done) |
+                (wr_data_up.valid & ~wr_data_up.ready) |
+                # Any completion/fence wait while wr_done_safe is low (skid nonempty or external
+                # DMA FIFO/CDC drain pending) is an unhidden stall; no skid-empty masking.
+                ((cp_fsm.ongoing("WAIT_WR_DONE") | pw_wr_wait) & ~wr_done_safe) |
                 tr_wr_stall
             ),
             main_stall.eq((main_rd_stall & ~pe_issuing) | main_wr_stall),
+            # Actual final-beat handshake progress out of the skid during WAIT_WR_DONE is not a
+            # stall; if the downstream sink or external wr_done stalls, wr_wait_hs is 0 and the
+            # wait term above counts every cycle from the first.
+            wr_wait_hs.eq(cp_fsm.ongoing("WAIT_WR_DONE") & main_wr_data.valid & main_wr_data.ready),
         ]
 
         stall_expr = main_stall
@@ -2764,7 +3044,7 @@ class TileEngine(LiteXModule):
             stall_expr = Mux(active_norm_op, self.norm_reduce.rd_stall | self.norm_reduce.wr_stall, stall_expr)
         if has_pointwise:
             stall_expr = Mux(active_dma_ops, self.dma_ops.rd_stall | self.dma_ops.wr_stall, stall_expr)
-        self.comb += stall_sig.eq(stall_expr)
+        self.comb += stall_sig.eq(stall_expr & ~wr_wait_hs)
 
         self.sync += [
             launch_go.eq(0),
