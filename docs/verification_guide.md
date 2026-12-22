@@ -349,10 +349,7 @@ Host-mock runtime test paths (run individually via `unittest`; see §2):
 * **`test/test_runner_row_resolution.py`** — runner frozen-descriptor row-layout resolution
   regression gate: static source guard forbidding heuristic candidate ranking / hand
   row-geometry derivation (row geometry/copy delegated to approved `lp_layout_*` helpers),
-  exact descriptor/IO metadata resolution across Models A/B/C/D
-  (dense, padded-row, non-aligned UINT8/INT8, INT32, prepack input, multi-input/aliased
-  multi-output) in AUTO_CPU/FORCE_CPU, deterministic `BAD_PLAN` for conflicting aliased
-  descriptors.
+  deterministic `BAD_PLAN` for conflicting aliased descriptors.
 * **`test/test_kernel_profile_consistency.py`** — shared kernel/user subset policy probe
   compiled in both hosted and kernel profiles (BO pin/free `BUSY`, fence timeout/cancel/recycled
   fence outcomes, priority/aging, cap/reset/close consistency) plus kernel UAPI probe

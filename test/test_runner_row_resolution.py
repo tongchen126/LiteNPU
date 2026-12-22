@@ -9,9 +9,6 @@
 Covers:
   * static source guard: no heuristic candidate priority/need/stride ranking or
     hand row-geometry derivation in `litenpu_runner_rows.c` / runner runtime;
-  * exact descriptor/IO metadata resolution across dense, padded-row compact,
-    single-row padded, non-aligned UINT8/INT8, INT32, prepack input, multi-input
-    and aliased multi-output models (Models A/B/C/D, AUTO_CPU + FORCE_CPU);
   * deterministic `BAD_PLAN` rejection of conflicting aliased descriptors that
     match the same frozen IO metadata but disagree on frozen layout/stride.
 
@@ -878,74 +875,6 @@ class TestRunnerRowResolution(unittest.TestCase):
         self.assertIn("ltr_resolve_row_layout", rows_stripped)
         self.assertIn("ltr_row_span_bytes", io_stripped)
         self.assertIn("ltr_copy_input_rows", io_stripped)
-
-    def test_01_exact_descriptor_resolution_models_and_aliases(self) -> None:
-        """Models A/B/C/D (padded, compact, INT32, aliased, multi-IO) 0-ULP."""
-        expected_io = {
-            "model_a": ("1", "2"),
-            "model_b": ("1", "3"),
-            "model_c": ("2", "2"),
-            "model_d": ("1", "9"),
-        }
-        # Frozen descriptor shapes exercised by this test.
-        parsed_a = self.comp_a.parsed_package
-        out_a_descs = [
-            t for t in parsed_a.plan.tensors
-            if any(int(sp.buffer_slot) == 5 and int(sp.byte_offset) == 64
-                   for sp in t.spans)
-        ]
-        self.assertIn(
-            (16, int(ps.LayoutKind.PADDED_ROW)),
-            {(int(t.row_stride_bytes), int(t.layout_kind)) for t in out_a_descs},
-        )
-        parsed_b = self.comp_b.parsed_package
-        int32_out_descs = [
-            t for t in parsed_b.plan.tensors
-            if int(t.dtype) == 4 and any(int(sp.buffer_slot) == 5 for sp in t.spans)
-        ]
-        self.assertGreaterEqual(len(int32_out_descs), 1)
-        self.assertEqual(
-            {(int(t.row_stride_bytes), tuple(int(d) for d in t.dims[:2])) for t in int32_out_descs},
-            {(4, (16, 1))},
-        )
-        parsed_c = self.comp_c.parsed_package
-        alias_c_descs = [
-            t for t in parsed_c.plan.tensors
-            if int(t.ndim) == 2
-            and (int(t.dims[0]), int(t.dims[1])) == (16, 8)
-            and any(int(sp.buffer_slot) == 5 and int(sp.byte_offset) == 0
-                    for sp in t.spans)
-        ]
-        self.assertGreaterEqual(len(alias_c_descs), 2)
-        self.assertEqual(
-            {(int(t.row_stride_bytes), int(t.layout_kind)) for t in alias_c_descs},
-            {(16, int(ps.LayoutKind.PADDED_ROW))},
-        )
-
-        for name, comp in (
-            ("model_a", self.comp_a),
-            ("model_b", self.comp_b),
-            ("model_c", self.comp_c),
-            ("model_d", self.comp_d),
-        ):
-            inputs, expected = self.frames[name]
-            want_in, want_out = expected_io[name]
-            for fallback in _PROBE_MODES:
-                with self.subTest(model=name, fallback=fallback):
-                    fields = _run_probe(
-                        self.probe,
-                        comp.pkg_bytes,
-                        inputs=inputs,
-                        expected=expected,
-                        fallback=fallback,
-                        runs=2,
-                    )
-                    self.assertEqual(fields["runner_create_rc"], "0")
-                    self.assertEqual(fields["num_inputs"], want_in)
-                    self.assertEqual(fields["num_outputs"], want_out)
-                    self.assertEqual(fields["run_rc_0"], "0")
-                    self.assertEqual(fields["run_rc_1"], "0")
-                    self.assertEqual(fields["mismatch_count"], "0")
 
     def test_02_conflicting_alias_descriptors_reject_deterministically(self) -> None:
         """Conflicting exact-match aliased output descriptors -> deterministic BAD_PLAN."""

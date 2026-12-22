@@ -92,7 +92,7 @@ test/
 ├── test_mixed_onchip_slot_fallback.py  # Mixed ONCHIP/DDR placement: slot4 ONCHIP subset + slot6 DDR sibling 0-ULP (emulator/mockplan) + capacity-limited partial + pure all-ONCHIP preservation
 ├── test_runner_destroy_dma_coherent.py # Phase 5 B-07/B-10 safe destroy lifetime with in-flight work; exact DMA_COHERENT_IO external-output sync-skip counts and 0-ULP
 ├── test_kernel_profile_consistency.py  # Phase 5 B-11 shared host/kernel policy probe + Phase 7 UAPI v3 graph-create v2 reloc/OP_SET_BASE/delta binding, BO range/pin, group wait
-├── test_runner_row_resolution.py       # Phase 5 B-05 runner frozen-descriptor row-layout resolution (no heuristic ranking or hand row geometry; approved lp_layout_* delegation), Models A/B/C/D 0-ULP + conflict BAD_PLAN
+├── test_runner_row_resolution.py       # Phase 5 B-05 runner frozen-descriptor row-layout resolution (no heuristic ranking or hand row geometry; approved lp_layout_* delegation), static guard + conflict BAD_PLAN
 ├── test_executor_boundary_sync.py      # Phase 5 C-BLOCK-1 order/liveness-aware boundary sync (stale host TO_DEV preservation, partial exact ranges, hybrid/pure-HW 0-ULP)
 ├── test_adapter_io_limits.py           # Phase 6 ET/ORT >16 IO 0-ULP, BO/RAW passthrough, zero per-execute adapter heap allocation, one-time context view buffers
 ├── test_cpu_fallback_packed_weights.py # Phase 6 CPU-fallback packed-weight mapping (GEMM/CONV2D/DWCONV tile-packed; CONV_TRANSPOSE2D/PRELU/GROUPNORM/GATHER raw) 0-ULP mock runtime + raw descriptor API
