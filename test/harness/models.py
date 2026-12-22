@@ -11,7 +11,6 @@ from litenpu.model_builders import (
     OnnxQDQGraphBuilder,
     _ListCalibrationReader,
     _build_or_reuse_mnist_cnn,
-    build_and_export_mnist_demo,
     build_parametric_causal_decoder_onnx,
     build_parametric_deconv_onnx,
     build_parametric_embedding_gather_onnx,
@@ -32,7 +31,6 @@ from litenpu.model_builders import (
 __all__ = [
     "ModelSpec",
     "OnnxQDQGraphBuilder",
-    "build_and_export_mnist_demo",
     "build_parametric_causal_decoder_onnx",
     "build_parametric_deconv_onnx",
     "build_parametric_embedding_gather_onnx",

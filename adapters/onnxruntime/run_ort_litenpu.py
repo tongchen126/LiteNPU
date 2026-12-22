@@ -58,7 +58,6 @@ from litenpu.common import (
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
 from litenpu.model_builders import OnnxQDQGraphBuilder
-from litenpu.mnist_demo import build_and_export_mnist_demo
 
 
 def _resolve_hw_config(csr_csv: Path | None) -> HardwareConfig:
@@ -122,6 +121,8 @@ def _ensure_mnist_fixture(work_dir: Path, num_samples: int) -> tuple[Path, Path]
             if int(gz["inputs_fp32"].shape[0]) < num_samples:
                 need = True
     if need:
+        from litenpu.bench.fixtures.mnist import build_and_export_mnist_demo
+
         rep = build_and_export_mnist_demo(
             output_dir=str(mnist_dir),
             arch="cnn",

@@ -15,6 +15,8 @@ bench/
 ├── run_hw_test.py              # [File 3] Deployment bundle preflight, GoldenTileEmulator checks & cycle/GOPS report
 ├── analyze_bottlenecks.py      # Level 1–3 model benchmark and offline roofline/bottleneck CLI
 ├── workloads.py                # Parametric synthetic `.pkg.bin` microbenchmark builders
+├── fixtures/
+│   └── mnist/                  # [U0] Shared MNIST fixture/CLI package (`dataset.py`, `train_export.py`)
 ├── profiler/                   # Generic cycle-share decomposition, analytical Roofline & XADC helpers
 │   ├── log_parser.py           # Generic cycle-share decomposition helper (`decompose_job_cycle_shares`, dual-clock `sys`/`npu` split)
 │   └── roofline.py             # Analytical `TileEngine` + `CommandRing` cycle model (`npu_clk_freq`) & K-sweep regression

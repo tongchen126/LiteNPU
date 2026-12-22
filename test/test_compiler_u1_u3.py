@@ -43,7 +43,7 @@ from litenpu.compiler import (
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.cli import main as cli_main
-from litenpu.mnist_demo import build_and_export_mnist_demo
+from litenpu.bench.fixtures.mnist import build_and_export_mnist_demo
 
 
 def _iter_ratio_keys(obj, prefix=""):

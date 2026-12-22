@@ -39,6 +39,7 @@
    - **File 1 — Universal Hardware Artifact Builder (`deploy/build_hw.py`)**: Runs any board target script (or reuses `--soc-dir`) to generate FPGA bitstreams (`fpga.bit`, SPI `fpga.bin`), ROM `bios.bin`, optional production PCIe boot ROM (`pcie_boot_rom.bin`), `csr.csv`, and `hw_manifest.json`.
    - **File 2 — Deployment Bundle Generator (`deploy/bundle.py`)**: Combines bitstream + optional BIOS/production boot ROM + `csr.csv` + ONNX/`.pkg.bin` models (+ optional staged input payload) into a standalone, board-ready directory (`fpga.bit`, `fpga.bin`, `bios.bin`, `pcie_boot_rom.bin` when present, `csr.csv`, `payload.bin`, `models/*`, `bundle_manifest.json`) and prints copy-pasteable manual debug/UART helper commands (`python3 deploy/transport.py commands --dir <bundle>`).
    - **File 3 — Deployment Verification & Performance Runner (`bench/run_hw_test.py`)**: Validates a deployment bundle (`bundle_manifest.json` artifacts, hardware capability metadata, reconstructed `GoldenTileEmulator` outputs), optionally programs `fpga.bit` into volatile SRAM with `--load`, and records preflight/cycle/GOPS telemetry for canonical production URIs (`npu://`, `baremetal://`; test-only opt-in `mock://` requires `--allow-mock`).
+   - **Shared MNIST Fixture/CLI (`bench/fixtures/mnist/`)**: Canonical implementations live in `train_export.py` (28x28 trainer, INT8 QDQ exporter, golden vectors) and `dataset.py` (stroke-rendered MNIST/IDX loader), runnable via `python3 -m litenpu.bench.fixtures.mnist.train_export` or the direct script. No root-level `litenpu.mnist_demo`/`litenpu.mnist_dataset` modules exist; `model_builders.py` only lazily uses the fixture for the MNIST CNN `ModelSpec`.
    - **Clean-build contract**: The tree is v6-only and has no backward compatibility with pre-3B bitstreams or `.pkg.bin` packages (rebuild both). Only canonical URIs (`npu://`, `baremetal://`, test-only opt-in `mock://`) are accepted. Retained production `software/` assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and `software/pcie_boot_rom/`; `litenpu.software` exposes only `get_include_dir()` / `get_boot_rom_dir()`. The PCIe boot ROM reuses `litenpu_requantize_scalar()` from `litenpu_hal.h` (no local requant math copy); `test/test_boot_rom_contract_parity.py` and `test/test_abi_compat.py` enforce CSR-offset, ABI/HAL numeric macro, topology/feature decode, boot magic/BAR, and requant semantics parity with strict C99 probes and mutation negatives.
 4. **High-Bandwidth Memory Access Discipline**:
    - **Never** attach production tensor DMA solely to 32-bit Wishbone (`~40–80 MiB/s`). In DDR SoCs, allocate dedicated `LiteDRAMNativePort`s via `self.sdram.crossbar.get_port()` (`128-bit` on 32-bit DDR2 @ 100 MHz -> `~1.35 GiB/s` measured) with `fifo_depth >= 32` on `LiteDRAMDMAReader` and `fifo_buffered=False` on `LiteDRAMDMAWriter`.
@@ -84,9 +85,7 @@ LiteNPU/                                    # Package root (`import litenpu`)
 │   ├── plan_contract.json                  # v6 plan/descriptor contract + P8.S2 `enums.op_type`/`enum_aliases.op_type` and wire/flag constants
 │   └── ops.json                            # Operator metadata single source (P8.S6: 32 canonical ops, aliases, 86 detailed ONNX ops; 9 generated artifacts queried via compiler/operators.py from P8.S7; P8.S8 zero-baseline manual-mirror guard + exact 7 OPERATOR_METADATA_EXEMPT_SYMBOLS)
 ├── common.py                               # Shared DType/generated OpType/ActType/LayerFlags enums, HWTileDesc/epilogue/IO metadata, fixed-point math
-├── model_builders.py                       # Shared ONNX QDQ/W4A8 graph builder, parametric model factories, and `ModelSpec` catalog
-├── mnist_demo.py                           # Shared MNIST 28x28 trainer, INT8 QDQ exporter, and golden-vector exporter
-├── mnist_dataset.py                        # Shared stroke-rendered MNIST/IDX dataset generator
+├── model_builders.py                       # Shared ONNX QDQ/W4A8 graph builder, parametric model factories, and `ModelSpec` catalog (lazily uses `bench/fixtures/mnist` for the MNIST CNN spec)
 ├── compiler/                               # [U1-U3] `litenpu.compiler`: ONNX QDQ -> IR -> passes -> v6 plan/package -> emulator
 │   ├── __init__.py
 │   ├── _plan_contract_gen.py               # Generated plan/op/wire/flag constants + `LP_OP_TYPE_CODES/ALIASES/MEMBERS` (DO NOT EDIT)
@@ -163,7 +162,7 @@ LiteNPU/                                    # Package root (`import litenpu`)
 │   ├── analyze_bottlenecks.py              # Offline Level 1–3 emulator model benchmark & analytical roofline/bottleneck analysis
 │   ├── workloads.py                        # Synthetic microbenchmark workload generators
 │   ├── fixtures/
-│   │   └── mnist/                          # [U0] Self-contained MNIST training -> FP32 & INT8 QDQ ONNX + golden vectors
+│   │   └── mnist/                          # [U0] Shared MNIST fixture/CLI package (`dataset.py`, `train_export.py`): training -> FP32 & INT8 QDQ ONNX + golden vectors
 │   ├── profiler/                           # Generic cycle-share decomposition, analytical Roofline & XADC helpers
 │   ├── bottlenecks/                        # Preset microbenchmark exports & static workload profile helpers
 │   ├── models/                             # Cached Level 1–3 real trained models & datasets (`build/bench_cache`)

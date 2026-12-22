@@ -23,15 +23,12 @@ from onnxruntime.quantization import (
 )
 from onnxruntime.quantization.shape_inference import quant_pre_process
 
-from litenpu import mnist_demo as _mnist_demo
 from litenpu.common import (
     DType,
     HWFeature,
     OpType,
     pack_int4_nibbles,
 )
-
-build_and_export_mnist_demo = _mnist_demo.build_and_export_mnist_demo
 
 
 # Model Specification & Calibration Reader ---------------------------------------------------------
@@ -1179,11 +1176,13 @@ def build_parametric_causal_decoder_onnx(
 # Canonical Model Catalog & Query API --------------------------------------------------------------
 
 def _build_or_reuse_mnist_cnn(work_dir: Path) -> str:
+    from litenpu.bench.fixtures.mnist import build_and_export_mnist_demo
+
     mnist_dir = work_dir / "_cached_mnist_cnn"
     qdq_file  = mnist_dir / "mnist_cnn_int8_qdq.onnx"
     if qdq_file.is_file():
         return str(qdq_file)
-    rep = _mnist_demo.build_and_export_mnist_demo(
+    rep = build_and_export_mnist_demo(
         output_dir           = str(mnist_dir),
         arch                 = "cnn",
         n_train              = 600,

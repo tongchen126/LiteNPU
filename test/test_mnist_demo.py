@@ -4,6 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
+import importlib.util
 import os
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ import unittest
 import numpy as np
 import onnx
 
-from litenpu.mnist_demo import build_and_export_mnist_demo
+from litenpu.bench.fixtures.mnist import build_and_export_mnist_demo
 from litenpu.common import (
     DType,
     HWFeature,
@@ -23,8 +24,9 @@ from litenpu.common import (
 
 
 class TestMnistOnnxDemo(unittest.TestCase):
-    def test_shared_helpers_and_compat_reexports(self):
-        from litenpu import model_builders, mnist_demo, mnist_dataset
+    def test_canonical_fixture_exports_and_shared_helpers(self):
+        from litenpu import model_builders
+        from litenpu.bench.fixtures import mnist as fixture_pkg
         from litenpu.bench.fixtures.mnist import (
             build_and_export_mnist_demo as fixture_build,
             generate_mnist28_dataset as fixture_generate,
@@ -35,18 +37,31 @@ class TestMnistOnnxDemo(unittest.TestCase):
         from test.harness import OnnxQDQGraphBuilder, pack_flags_word, pack_quant_word
         from test.harness import models as harness_models
 
-        self.assertIs(fixture_build, mnist_demo.build_and_export_mnist_demo)
-        self.assertIs(fixture_train_export.build_and_export_mnist_demo, mnist_demo.build_and_export_mnist_demo)
-        self.assertIs(fixture_train_export._train_cnn, mnist_demo._train_cnn)
-        self.assertIs(fixture_generate, mnist_dataset.generate_mnist28_dataset)
-        self.assertIs(fixture_load, mnist_dataset.load_idx_mnist)
-        self.assertIs(fixture_dataset.load_idx_mnist, mnist_dataset.load_idx_mnist)
-        self.assertIs(fixture_train_export.generate_mnist28_dataset, mnist_dataset.generate_mnist28_dataset)
-        self.assertIs(fixture_train_export.load_idx_mnist, mnist_dataset.load_idx_mnist)
+        self.assertIs(fixture_build, fixture_train_export.build_and_export_mnist_demo)
+        self.assertIs(fixture_build, build_and_export_mnist_demo)
+        self.assertIs(fixture_pkg.build_and_export_mnist_demo, fixture_train_export.build_and_export_mnist_demo)
+        self.assertIs(fixture_generate, fixture_dataset.generate_mnist28_dataset)
+        self.assertIs(fixture_load, fixture_dataset.load_idx_mnist)
+        self.assertIs(fixture_pkg.generate_mnist28_dataset, fixture_dataset.generate_mnist28_dataset)
+        self.assertIs(fixture_pkg.load_idx_mnist, fixture_dataset.load_idx_mnist)
+        self.assertIs(fixture_train_export.generate_mnist28_dataset, fixture_dataset.generate_mnist28_dataset)
+        self.assertIs(fixture_train_export.load_idx_mnist, fixture_dataset.load_idx_mnist)
         self.assertIs(fixture_train_export.get_build_dir, get_build_dir)
+        self.assertEqual(
+            set(fixture_pkg.__all__),
+            {"generate_mnist28_dataset", "load_idx_mnist", "build_and_export_mnist_demo"},
+        )
+        self.assertNotIn("_train_cnn", fixture_pkg.__all__)
+        self.assertFalse(hasattr(fixture_pkg, "_train_cnn"))
+        self.assertFalse(hasattr(fixture_pkg, "main"))
+        self.assertTrue(callable(fixture_train_export._train_cnn))
+        self.assertIsNone(importlib.util.find_spec("litenpu.mnist_demo"))
+        self.assertIsNone(importlib.util.find_spec("litenpu.mnist_dataset"))
+        self.assertFalse(hasattr(model_builders, "build_and_export_mnist_demo"))
+        self.assertFalse(hasattr(model_builders, "_mnist_demo"))
         self.assertIs(OnnxQDQGraphBuilder, model_builders.OnnxQDQGraphBuilder)
         self.assertIs(harness_models.OnnxQDQGraphBuilder, model_builders.OnnxQDQGraphBuilder)
-        self.assertIs(harness_models.build_and_export_mnist_demo, mnist_demo.build_and_export_mnist_demo)
+        self.assertFalse(hasattr(harness_models, "build_and_export_mnist_demo"))
         self.assertIs(pack_flags_word, common_pack_flags_word)
         self.assertIs(pack_quant_word, common_pack_quant_word)
 

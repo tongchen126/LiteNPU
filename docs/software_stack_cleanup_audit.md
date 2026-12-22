@@ -47,7 +47,7 @@ Prior clean-build commits `899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a` (Pha
 | P6 | `81be8df` | `P6: flatten runner runtime executor glue` | Runner split into `litenpu_runner.c` + `_io`/`_templates`/`_kg`/`_async`/`_rows`; caller-allocated runtime types kept complete in `litenpu_runtime.h` with narrow accessor/mutator contract and migrated probes; scratch/batch layout and call-chain/hop convergence; forwarding-wrapper guard. |
 | P7 | `2e5d7ab` | `P7: unify kernel delegation and reloc binding` | Shared freestanding `litenpu_reloc_binding.c/.h` authority; kernel uses narrow scheduler lifecycle APIs instead of userspace scheduler internals; single runner graph-handle owner and scheduler batch/fence delegation; UAPI/v6 bytes unchanged. |
 | P8 | `b785924` | `P8: deduplicate compiler-runtime contracts` | Pure `compiler/desc_layout.py`; generated op/wire constants with `enums.op_type`/alias; five-file validator + declaration-only owner header + validator ownership guard; `spec/ops.json` + 9 generated artifacts, `compiler/operators.py`, operator-registry parity and zero-baseline manual-mirror guard. |
-| P9 | `c5d2920` | `P9: clean entry layer config and boot contracts` | Shared header-only `adapters/common/litenpu_adapter_io.h`; non-test `model_builders.py`/`mnist_demo.py`/`mnist_dataset.py` with test/bench re-export shims; public `derive_dtypes_for_features`; canonical 23-field `HW_CONFIG_MANIFEST_KEYS`/`serialize_hw_config_manifest()` and mapping-driven loader; boot ROM reuses HAL `litenpu_requantize_scalar` with CSR/ABI/requant/boot-magic/BAR parity tests; 24→22 baseline exceptions. |
+| P9 | `c5d2920` | `P9: clean entry layer config and boot contracts` | Shared header-only `adapters/common/litenpu_adapter_io.h`; non-test `model_builders.py`/`mnist_demo.py`/`mnist_dataset.py` with test/bench re-export shims (root MNIST modules later consolidated into `bench/fixtures/mnist/{train_export,dataset}.py`); public `derive_dtypes_for_features`; canonical 23-field `HW_CONFIG_MANIFEST_KEYS`/`serialize_hw_config_manifest()` and mapping-driven loader; boot ROM reuses HAL `litenpu_requantize_scalar` with CSR/ABI/requant/boot-magic/BAR parity tests; 24→22 baseline exceptions. |
 | P10 | staged for final Phase 10 commit (integrator-owned) | `P10: test guard cleanup and final verification` | P10.S1 guard/test/dead-code/rule-dedup cleanup (below); P10.S2 tracked documentation/index closeout. Full-stack verification (`V-STATIC-P10`/`V-SIM-P10`/`PERF-P10`) and the Phase 10 commit remain integrator-owned (see git history and phase reports; not asserted here). |
 
 Summary documentation for the live contracts lives in [`operator_support.md`](operator_support.md)
@@ -235,8 +235,13 @@ guard/dedup group below.
   (`LITENPU_OK`, `LITENPU_ERR_ALIGNMENT`, `LITENPU_ERR_HW_CAPS_MISMATCH`, `LITENPU_ERR_BOUNDS`,
   `LITENPU_ERR_HAL_CFG`, `LITENPU_ERR_HAL_DMA`) and `test/harness/pipeline.py` import; `MockPlanRuntime.from_package`/
   `run_package`; profiling policy sets (`CPU_ONLY_OPS`, `BOUNDARY_OP_TYPES`, `_COMPACT_OPS`).
-- **P9 compatibility re-export shims:** `test/harness/models.py` and
-  `bench/fixtures/mnist/{__init__,dataset,train_export}.py` private re-exports kept intact.
+- **P9 compatibility re-export shims (current state):** `test/harness/models.py` private re-exports
+  kept intact. The MNIST implementation now lives canonically in
+  `bench/fixtures/mnist/{train_export,dataset}.py` (shared fixture/CLI package, runnable via
+  `python3 -m litenpu.bench.fixtures.mnist.train_export` or the direct script), and the root-level
+  `mnist_demo.py`/`mnist_dataset.py` modules were removed (no `litenpu.mnist_demo` /
+  `litenpu.mnist_dataset`); `model_builders.py` only lazily uses the fixture for the MNIST CNN
+  `ModelSpec`.
 - **Protected surfaces:** public ABI/UAPI/map, `software/`, `spec/**` + 9 generated artifacts,
   golden corpus/manifest, P3 frozen four fallback files, `core/`/`soc/`/`targets/`/`frontend/`,
   `tools/ownership_metrics.py` shared-scanner imports, and all active rules/scanners/wrappers in

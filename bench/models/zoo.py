@@ -288,7 +288,7 @@ def _get_or_train_mnist_lenet_weights(cache_dir: Path, mnist_ds: dict[str, Any])
         d = np.load(wt_path)
         return {k: d[k] for k in d.files}
 
-    from litenpu.mnist_demo import _train_cnn
+    from litenpu.bench.fixtures.mnist.train_export import _train_cnn
     fp_model = _train_cnn(mnist_ds["x_train"], mnist_ds["y_train"], epochs=6, batch_size=64, seed=42)
     init_map = {t.name: numpy_helper.to_array(t) for t in fp_model.graph.initializer}
 

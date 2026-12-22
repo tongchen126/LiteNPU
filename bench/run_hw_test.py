@@ -225,7 +225,7 @@ def build_mnist_benchmark_bundle(
     print_hints: bool = False,
 ) -> dict:
     """Train/export MNIST MLP + CNN INT8 QDQ models and package them via `create_deployment_bundle`."""
-    from litenpu.mnist_demo import build_and_export_mnist_demo
+    from litenpu.bench.fixtures.mnist import build_and_export_mnist_demo
 
     soc_meta = parse_soc_metadata(hw_dir) if hw_dir is not None else {}
     if hw_cfg_override is not None:

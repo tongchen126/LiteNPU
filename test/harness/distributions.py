@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from litenpu.mnist_dataset import generate_mnist28_dataset, load_idx_mnist
+from litenpu.bench.fixtures.mnist import generate_mnist28_dataset, load_idx_mnist
 from litenpu.common import DType
 from litenpu.compiler import (
     GraphIR,

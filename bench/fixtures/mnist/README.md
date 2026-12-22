@@ -1,6 +1,6 @@
 # Unit U0 Demo: Self-Contained MNIST INT8 QDQ ONNX Generator
 
-This directory provides a zero-external-download 28x28 digit classifier trainer and static **INT8 QDQ ONNX** exporter so `LiteNPU` compiler, RTL simulation, and FPGA targets can be tested immediately without hunting for external models or datasets. The shared implementation lives in `litenpu.mnist_demo` / `litenpu.mnist_dataset`; `bench/fixtures/mnist/train_export.py`, `dataset.py`, and `__init__.py` are compatibility re-exports preserving the existing CLI and import paths (`python3 -m litenpu.mnist_demo` is equivalent).
+This directory is the shared MNIST fixture/CLI package, providing a zero-external-download 28x28 digit classifier trainer and static **INT8 QDQ ONNX** exporter so `LiteNPU` compiler, RTL simulation, and FPGA targets can be tested immediately without hunting for external models or datasets. The canonical implementations live in `train_export.py` (trainer, exporter, golden vectors) and `dataset.py` (stroke-rendered MNIST/IDX loader); `__init__.py` exposes the package API. There are no root-level `litenpu.mnist_demo` / `litenpu.mnist_dataset` modules. Run the exporter via `python3 -m litenpu.bench.fixtures.mnist.train_export` or directly as `python3 bench/fixtures/mnist/train_export.py`.
 
 ## Supported Demo Architectures
 
@@ -11,15 +11,15 @@ This directory provides a zero-external-download 28x28 digit classifier trainer 
 
 ```sh
 # Generate CNN FP32 + Conv-BN-fused + INT8 QDQ ONNX + Golden .npz (writes to build/mnist_cnn)
-python3 bench/fixtures/mnist/train_export.py \
+python3 -m litenpu.bench.fixtures.mnist.train_export \
   --arch cnn --output-dir build/mnist_cnn
 
 # Generate MLP FP32 + INT8 QDQ ONNX + Golden .npz
-python3 bench/fixtures/mnist/train_export.py \
+python3 -m litenpu.bench.fixtures.mnist.train_export \
   --arch mlp --output-dir build/mnist_mlp
 
 # Optional: Train on standard LeCun IDX MNIST files if present locally
-python3 bench/fixtures/mnist/train_export.py \
+python3 -m litenpu.bench.fixtures.mnist.train_export \
   --arch cnn --mnist-dir <mnist-dir> --output-dir build/mnist_idx
 ```
 

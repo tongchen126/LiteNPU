@@ -52,7 +52,6 @@ from litenpu.common import (
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
 from litenpu.compiler.packer import compile_onnx_to_package, parse_package
-from litenpu.mnist_demo import build_and_export_mnist_demo
 from litenpu.demo.riscv_linux.prepare_model_bundle import (
     LNSM_MAGIC,
     LNSM_VERSION,
@@ -140,6 +139,8 @@ def _ensure_default_mnist(cache_dir: Path, num_samples: int) -> tuple[Path, Path
                 need_export = True
 
     if need_export:
+        from litenpu.bench.fixtures.mnist import build_and_export_mnist_demo
+
         rep = build_and_export_mnist_demo(
             output_dir           = str(cache_dir),
             arch                 = "cnn",
