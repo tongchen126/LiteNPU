@@ -75,7 +75,7 @@ if (model) litenpu_model_destroy(model);
 if (dev) litenpu_close(dev);
 ```
 
-See `demo/riscv_linux/demo_riscv_linux.c` and `demo/app_common/` for complete buffer binding, batching, accuracy checking, and statistics examples. Detailed function declarations and struct layouts are in `include/litenpu.h`.
+See `demo/app_common/demo_linux/demo_linux_main.c`, `demo/app_common/post_linux/post_linux_main.c`, and `demo/app_common/` for complete buffer binding, batching, accuracy checking, and statistics examples. Detailed function declarations and struct layouts are in `include/litenpu.h`.
 
 ## Device URI schemes
 

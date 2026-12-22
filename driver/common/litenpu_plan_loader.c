@@ -679,7 +679,7 @@ int lp_binding_apply_relocs(
     /* Phase 1: validate all relocations/bindings/values without mutating copy. */
     for (i = 0u; i < reloc_count; ++i) {
         const uint8_t *p = pkg->relocs_raw + (size_t)i * LP_RELOC_BYTES;
-        lp_reloc_t     rel;
+        lp_reloc_t     rel = {0};
         uint32_t       nbytes;
         uint64_t       end;
         uint64_t       value = 0ULL;
@@ -837,7 +837,7 @@ int lp_binding_apply_relocs(
     /* Phase 2: all checks passed; patch the template copy deterministically. */
     for (i = 0u; i < reloc_count; ++i) {
         const uint8_t *p = pkg->relocs_raw + (size_t)i * LP_RELOC_BYTES;
-        lp_reloc_t     rel;
+        lp_reloc_t     rel = {0};
         uint64_t       value = 0ULL;
         uint32_t       lhs = 0u;
         uint32_t       rhs = 0u;

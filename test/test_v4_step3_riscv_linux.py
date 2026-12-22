@@ -32,6 +32,7 @@ if str(_REPO_ROOT) not in sys.path:
 from litenpu.common import get_build_dir, get_tool_env  # noqa: E402
 
 _RISCV_LINUX_DIR = _REPO_ROOT / "demo" / "riscv_linux"
+_APP_COMMON_DIR  = _REPO_ROOT / "demo" / "app_common"
 _DRIVER_DIR      = _REPO_ROOT / "driver"
 
 
@@ -463,7 +464,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
             text=True,
         )
 
-        # Build demo_post from demo/riscv_linux/post_linux_main.c using ONLY -I driver/include + -llitenpu
+        # Build demo_post from demo/app_common/post_linux/post_linux_main.c using ONLY -I driver/include + -llitenpu
         demo_post_bin = sw_dir / "demo_post"
         subprocess.run(
             [
@@ -480,7 +481,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 "-Wextra",
                 "-Werror",
                 f"-I{_DRIVER_DIR / 'include'}",
-                str(_RISCV_LINUX_DIR / "post_linux_main.c"),
+                str(_APP_COMMON_DIR / "post_linux" / "post_linux_main.c"),
                 f"-L{sw_dir}",
                 "-Wl,-rpath,$ORIGIN",
                 "-llitenpu",
@@ -752,6 +753,50 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 expected_samples * gemm_out_bytes,
             )
 
+        # --cpu-only forces LITENPU_FALLBACK_FORCE_CPU: 0-ULP result with zero hardware jobs/cycles.
+        cpu_proc = subprocess.run(
+            [
+                str(demo_bin),
+                "--uri",
+                "mock://",
+                "--cpu-only",
+                "--verify-only",
+                "--pkg",
+                str(pkg_path),
+                "--samples",
+                str(samples_path),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        cpu_combined = cpu_proc.stdout + "\n" + cpu_proc.stderr
+        self.assertEqual(
+            cpu_proc.returncode,
+            0,
+            f"demo_riscv_linux --cpu-only failed (rc={cpu_proc.returncode}):\n{cpu_combined}",
+        )
+        self.assertIn("cpu_only=on", cpu_combined)
+        self.assertIn("RESULT: PASS (0-ULP)", cpu_combined)
+        self.assertIn("VERDICT=CPU_FALLBACK", cpu_combined)
+        cpu_hw = re.search(r"\[NPU-PERF\][^\n]*\bhw_cyc=(\d+)", cpu_combined)
+        self.assertIsNotNone(cpu_hw, f"--cpu-only missing hw_cyc telemetry:\n{cpu_combined}")
+        assert cpu_hw is not None
+        self.assertEqual(int(cpu_hw.group(1)), 0, "--cpu-only must execute zero hardware cycles")
+
+        conflict_proc = subprocess.run(
+            [str(demo_bin), "--strict-hw", "--cpu-only", "--uri", "mock://"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(conflict_proc.returncode, 0)
+        self.assertIn("mutually exclusive", conflict_proc.stderr)
+
         # Also run demo_riscv_linux against a prepare_model_bundle CNN v6 package.
         prep = _load_prepare_model_bundle()
         cnn_dir = self._work_root / "asan_cnn_bundle"
@@ -897,15 +942,16 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertIn('cp -f "${REPO_ROOT}/driver/include/litenpu.h" "${ROOTFS_DIR}/usr/include/litenpu/"', build_sh_text)
         self.assertIn("${ROOTFS_DIR}/usr/share/litenpu/post", build_sh_text)
 
-        # Zero hardcoded host paths across demo/riscv_linux/
+        # Zero hardcoded host paths across demo/riscv_linux/ and shared demo/app_common/ userspace apps
         host_files = [
             _RISCV_LINUX_DIR / "build.sh",
             _RISCV_LINUX_DIR / "build_system_images.sh",
             _RISCV_LINUX_DIR / "gen_dts.py",
             _RISCV_LINUX_DIR / "prepare_model_bundle.py",
             _RISCV_LINUX_DIR / "prepare_post_packages.py",
-            _RISCV_LINUX_DIR / "post_linux_main.c",
-            _RISCV_LINUX_DIR / "demo_riscv_linux.c",
+            _APP_COMMON_DIR / "demo_linux" / "demo_linux_main.c",
+            _APP_COMMON_DIR / "post_linux" / "post_linux_main.c",
+            _APP_COMMON_DIR / "post_host" / "post_host_main.c",
             _RISCV_LINUX_DIR / "Makefile",
             _RISCV_LINUX_DIR / "README.md",
             _RISCV_LINUX_DIR / "configs" / "linux_rv32_litex.config",
@@ -927,9 +973,14 @@ class TestStep3RISCVLinux(unittest.TestCase):
                     m,
                     f"Hardcoded {label} path '{m.group(0) if m else ''}' found in {fpath.relative_to(_REPO_ROOT)}",
                 )
-        # Ensure README does not leak other platforms' non-requested docs
+        # Platform directories keep only build assets/docs; all userspace program sources live in app_common.
         self.assertTrue((_REPO_ROOT / "demo" / "pcie_linux" / "README.md").exists())
-        self.assertFalse((_REPO_ROOT / "demo" / "zynq_linux" / "README.md").exists())
+        self.assertTrue((_REPO_ROOT / "demo" / "zynq_linux" / "README.md").exists())
+        self.assertFalse((_RISCV_LINUX_DIR / "demo_riscv_linux.c").exists())
+        self.assertFalse((_RISCV_LINUX_DIR / "post_linux_main.c").exists())
+        self.assertTrue((_APP_COMMON_DIR / "demo_linux" / "demo_linux_main.c").is_file())
+        self.assertTrue((_APP_COMMON_DIR / "post_linux" / "post_linux_main.c").is_file())
+        self.assertTrue((_APP_COMMON_DIR / "post_host" / "post_host_main.c").is_file())
 
 
 if __name__ == "__main__":

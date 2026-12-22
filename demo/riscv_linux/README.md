@@ -135,7 +135,7 @@ source env.sh
     --num-cores 1
 ```
 
-To swap in a custom `.onnx` model or iterate on `demo_riscv_linux.c` without re-running FPGA synthesis:
+To swap in a custom `.onnx` model or iterate on `demo/app_common/demo_linux/demo_linux_main.c` without re-running FPGA synthesis:
 
 ```sh
 ./demo/riscv_linux/build.sh \
@@ -169,16 +169,23 @@ Once `/init` finishes POST, use `npu://`:
 demo_riscv_linux --uri npu://
 demo_riscv_linux --uri npu:// --user-buf
 demo_riscv_linux --uri npu:// --no-irq
+demo_riscv_linux --uri npu:// --cpu-only      # force every layer onto CPU (no HW jobs)
 litenpu_diag --uri npu://
 demo_post --uri npu://
 ```
 
-## Inside `demo_riscv_linux.c`
+Execution-path options: `--strict-hw` rejects models requiring CPU fallback
+(`LITENPU_FALLBACK_DISABLED`), while `--cpu-only` forces every layer onto the CPU
+(`LITENPU_FALLBACK_FORCE_CPU`, `hw_cycles=0`); the two options are mutually exclusive.
+`mock://` selects the opt-in host software tile backend and is not the same as CPU-only.
+`--verify-only` / `--perf-only` only control which run phases execute, not the execution path.
 
-`demo_riscv_linux.c` is a concise C11 example linked against `liblitenpu.so` showing the standard lifecycle:
+## Inside `demo_linux_main.c`
+
+`demo/app_common/demo_linux/demo_linux_main.c` is a concise C11 example linked against `liblitenpu.so` showing the standard lifecycle (the RISC-V build script compiles it to `demo_riscv_linux`):
 1. **Open device:** `litenpu_open_uri(uri, &dev_cfg, &dev)` (`npu://`, or `mock://` in opt-in host test builds); Linux backends auto-register on `litenpu_open*` (no public init call; `litenpu_linux_init()` is internal-only).
 2. **Inspect hardware:** `litenpu_get_num_cores()` and public `litenpu_get_device_info()` report `num_cores`, `tile_m/n/k`, `simd_k`/`lanes_n`, `feature_mask`/`dtype_mask`, `dma_bytes`, `onchip_total_bytes`, and memory totals. Per-core detailed caps (`litenpu_get_core_caps()`) are internal/static-link only, not public API.
-3. **Load model & create session:** `litenpu_model_load_file()` loads the staged rootfs `model.pkg.bin` (`LITENPU_FALLBACK_AUTO_CPU`, or `LITENPU_FALLBACK_DISABLED` with `--strict-hw`) and inspects `litenpu_io_info_t`.
+3. **Load model & create session:** `litenpu_model_load_file()` loads the staged rootfs `model.pkg.bin` (`LITENPU_FALLBACK_AUTO_CPU`, `LITENPU_FALLBACK_DISABLED` with `--strict-hw`, or `LITENPU_FALLBACK_FORCE_CPU` with `--cpu-only`) and inspects `litenpu_io_info_t`.
 4. **Bind buffers:** `--zero-copy` (default) allocates 64B-aligned BOs via `litenpu_bo_alloc()` from `reserved-memory`; `--user-buf` uses plain `calloc` buffers (no BO; the runtime stages/syncs them).
 5. **Run & verify:** Reads `samples.bin` (`"LNSM"` v1), runs `litenpu_session_run()`, logs latency / `hw_cycles` / `stall_cycles` / `GOPS` + PLIC `irq_wakeups`, and checks `max_ulp == 0` against `GoldenTileEmulator`.
 

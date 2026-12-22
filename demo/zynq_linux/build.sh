@@ -6,6 +6,8 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Zynq-7000 / Zynq UltraScale+ standalone AXI4 Verilog IP & BIOS POST (`demo_post`) build script.
+# Userspace sources are shared from demo/app_common/ (post_host + litenpu_demo_suite);
+# this directory keeps only Zynq build assets.
 # Requires `--target <PATH>` (unless `--reuse-soc-dir <DIR>` is specified).
 #
 
@@ -302,7 +304,7 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
             -I"${REPO_ROOT}/driver/include/internal" \
             -I"${REPO_ROOT}/driver/common" \
             -I"${REPO_ROOT}/demo/app_common" \
-            -c "${REPO_ROOT}/demo/app_common/post_host_main.c" \
+            -c "${REPO_ROOT}/demo/app_common/post_host/post_host_main.c" \
             -o "${OUT_DIR}/obj_post/post_host_main.o"
         "${BUILD_CC}" -O2 \
             "${OUT_DIR}/obj_post/post_host_main.o" \

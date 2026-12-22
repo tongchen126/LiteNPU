@@ -11,7 +11,19 @@ These demos walk through four ways to run LiteNPU: over PCIe from a Linux host, 
 | [PCIe Linux](pcie_linux/README.md) | Linux host + PCIe FPGA endpoint | `litenpu_npu.ko` (`npu://`) | [`build.sh`](pcie_linux/build.sh), [`Makefile`](pcie_linux/Makefile) | Native C, ONNX Runtime, ExecuTorch |
 | [RISC-V Linux](riscv_linux/README.md) | LiteX SoC running Linux on a RISC-V soft core | `litenpu_npu.ko` (`npu://`) | [`build.sh`](riscv_linux/build.sh), [`Makefile`](riscv_linux/Makefile) | Native C, ONNX Runtime custom-op runner, ExecuTorch |
 | [Bare metal](baremetal/README.md) | LiteX soft core + optional Wishbone batch feeder | Freestanding `backend_baremetal.c` | [`build.sh`](baremetal/build.sh), [`Makefile`](baremetal/Makefile) | Compile quantized ONNX to a payload via `--onnx` |
-| [AXI export](zynq_linux/build.sh) | Standalone AXI4 RTL for Zynq or custom SoCs | AXI-Lite control, AXI4 DMA, Linux userspace lib | [`build.sh`](zynq_linux/build.sh) | Cross-compile userspace for your processor |
+| [AXI export](zynq_linux/README.md) | Standalone AXI4 RTL for Zynq or custom SoCs | AXI-Lite control, AXI4 DMA, Linux userspace lib | [`build.sh`](zynq_linux/build.sh) | Cross-compile shared `app_common` userspace for your processor |
+
+## Shared Userspace Programs (`demo/app_common/`)
+
+All Linux userspace program sources live under `demo/app_common/<program>/`; platform directories (`riscv_linux/`, `pcie_linux/`, `zynq_linux/`) keep only build scripts, board assets, and docs:
+
+| Program directory | Source | Built binaries / platforms |
+|---|---|---|
+| [`app_common/demo_linux/`](app_common/demo_linux/demo_linux_main.c) | `demo_linux_main.c` | `demo_riscv_linux`, `demo_pcie_linux` (and future `demo_zynq_linux`) |
+| [`app_common/post_linux/`](app_common/post_linux/post_linux_main.c) | `post_linux_main.c` | `demo_post` on RISC-V Linux, `post_linux` on PCIe Linux (dynamic `liblitenpu.so`) |
+| [`app_common/post_host/`](app_common/post_host/post_host_main.c) | `post_host_main.c` | `demo_post` static/BIOS-style host POST (Zynq, optional legacy PCIe) |
+
+Shared support code remains in `demo/app_common/`: `litenpu_demo_suite.{c,h}` (POST workload suite) and `gen_demo_models.py` (build-time `generated_demo_pkgs.h` generator). The bare-metal firmware entry (`demo/baremetal/main.c`) stays under `demo/baremetal/` because it is a freestanding non-Linux image.
 
 ## Shared Userspace ABI, Device URIs & Framework Adapters
 

@@ -43,7 +43,7 @@ A few important design invariants:
 - **Boot ROM handshake (`0x4c4e5052` / `"LNPR"`):** On power-up/reload, the tiny cacheless Boot ROM initializes device memory, runs an onboard `CommandRing v2` self-test, resets the accelerator and PCIe DMA/MSI state, writes `0x4c4e5052` to `ctrl_scratch`, and parks the soft CPU. The kernel driver waits for this handshake before registering NPU character-device nodes.
 - **Transaction-level Wishbone arbitration (`bus_arbiter="transaction"`):** Keeps host BAR0 MMIO accesses from colliding mid-burst with Boot ROM transactions.
 - **Pinned 64 KiB BAR0 window:** `npu_pci.c` maps `0x10000` (64 KiB) of BAR0 (`0x0000` `ctrl`, `0x2000` `litenpu`, `0x2800` `pcie_dma0`, `0x3000` `pcie_msi`, `0x3800` `pcie_phy`, `0x5800` `vram_dma`, `0x8000+` multi-core banks).
-- **Shared app sources:** `demo_pcie_linux` and `post_linux` compile straight from `demo/riscv_linux/{demo_riscv_linux.c,post_linux_main.c}` against `liblitenpu.so`.
+- **Shared app sources:** `demo_pcie_linux` and `post_linux` compile straight from `demo/app_common/demo_linux/demo_linux_main.c` and `demo/app_common/post_linux/post_linux_main.c` against `liblitenpu.so`.
 
 ## Prerequisites
 
@@ -293,7 +293,27 @@ Prints capabilities, VRAM totals, runs a 64 KiB H2C + C2H VRAM DMA round-trip te
     --pkg build/demo_pcie_linux/models/model.pkg.bin \
     --samples build/demo_pcie_linux/models/samples.bin \
     --async --group-wait --batch 4 --iters 50 --warmup 5
+
+# Stress run: strict hardware, batch=8, 200 timed async iterations (also shown in --help)
+./build/demo_pcie_linux/demo_pcie_linux \
+    --uri npu://0 \
+    --pkg build/demo_pcie_linux/models/model.pkg.bin \
+    --samples build/demo_pcie_linux/models/samples.bin \
+    --strict-hw --batch 8 --iters 200 --warmup 10 --async --perf-only
+
+# Force every layer onto CPU (LITENPU_FALLBACK_FORCE_CPU, no hardware jobs)
+./build/demo_pcie_linux/demo_pcie_linux \
+    --uri npu://0 \
+    --pkg build/demo_pcie_linux/models/model.pkg.bin \
+    --samples build/demo_pcie_linux/models/samples.bin \
+    --cpu-only --verify-only
 ```
+
+Execution-path options: `--strict-hw` rejects models requiring CPU fallback
+(`LITENPU_FALLBACK_DISABLED`), while `--cpu-only` forces every layer onto the CPU
+(`LITENPU_FALLBACK_FORCE_CPU`, `hw_cycles=0`); the two options are mutually exclusive.
+`mock://` selects the opt-in host software tile backend and is not the same as CPU-only.
+`--verify-only` / `--perf-only` only control which run phases execute, not the execution path.
 
 ### One-Command ONNX Runner (`demo/pcie_linux/run_onnx.py`)
 
@@ -312,6 +332,9 @@ python3 demo/pcie_linux/run_onnx.py \
 
 # Offline check without FPGA hardware (requires an opt-in mock-enabled library build)
 python3 demo/pcie_linux/run_onnx.py --default-mnist --uri mock:// --verify-only
+
+# Force every layer onto CPU via the shared demo binary
+python3 demo/pcie_linux/run_onnx.py --default-mnist --uri npu://0 --cpu-only --verify-only
 ```
 
 ## ONNX Runtime Integration (`liblitenpu_ort.so`)

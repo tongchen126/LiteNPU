@@ -41,8 +41,8 @@ LIB_SHARED := $(OUT_DIR)/liblitenpu.so
 LIB_STATIC := $(OUT_DIR)/liblitenpu.a
 DIAG_BIN   := $(OUT_DIR)/litenpu_diag
 
-DEMO_SRC   := $(REPO_ROOT)/demo/riscv_linux/demo_riscv_linux.c
-POST_SRC   := $(REPO_ROOT)/demo/riscv_linux/post_linux_main.c
+DEMO_SRC   := $(REPO_ROOT)/demo/app_common/demo_linux/demo_linux_main.c
+POST_SRC   := $(REPO_ROOT)/demo/app_common/post_linux/post_linux_main.c
 APP_DEMO   := $(OUT_DIR)/demo_pcie_linux
 APP_POST   := $(OUT_DIR)/post_linux
 KMOD_OUT   := $(OUT_DIR)/litenpu_npu.ko

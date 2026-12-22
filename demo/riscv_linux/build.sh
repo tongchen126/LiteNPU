@@ -310,7 +310,7 @@ build_demo_post() {
     "${cc_bin}" -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 \
         -O2 -Wall -Wextra -Werror \
         -I"${REPO_ROOT}/driver/include" \
-        -c "${SCRIPT_DIR}/post_linux_main.c" \
+        -c "${REPO_ROOT}/demo/app_common/post_linux/post_linux_main.c" \
         -o "${obj_dir}/post_linux_main.o"
     "${cc_bin}" -O2 \
         "${obj_dir}/post_linux_main.o" \

@@ -76,10 +76,18 @@ static void print_usage(const char *prog)
         "  --verify-only     Skip warmup/perf loop and verify all samples 0-ULP\n"
         "  --perf-only       Pre-fill inputs once before timed loop and skip ULP checks\n"
         "  --strict-hw       Reject models requiring CPU fallback (`LITENPU_FALLBACK_DISABLED`)\n"
+        "  --cpu-only        Force every layer onto CPU (`LITENPU_FALLBACK_FORCE_CPU`, no HW jobs)\n"
         "  --no-irq          Disable interrupt waiting (`enable_irqs = false`)\n"
         "  --zero-copy       Use `litenpu_bo_alloc` zero-copy DMA buffers (default)\n"
         "  --user-buf        Use `calloc` user-space buffers instead of BOs\n"
-        "  -h, --help        Show this help message and exit\n",
+        "  -h, --help        Show this help message and exit\n"
+        "\n"
+        "Stress example (strict hardware, async pipeline, batch=8, 200 timed iters):\n"
+        "  %s --uri npu://0 \\\n"
+        "      --pkg build/demo_pcie_linux/models/model.pkg.bin \\\n"
+        "      --samples build/demo_pcie_linux/models/samples.bin \\\n"
+        "      --strict-hw --batch 8 --iters 200 --warmup 10 --async --perf-only\n",
+        (prog != NULL) ? prog : "demo_riscv_linux",
         (prog != NULL) ? prog : "demo_riscv_linux");
 }
 
@@ -642,6 +650,7 @@ int main(int argc, char **argv)
     bool        verify_only  = false;
     bool        perf_only    = false;
     bool        strict_hw    = false;
+    bool        cpu_only     = false;
     bool        no_irq       = false;
     bool        zero_copy    = true;
     int         i;
@@ -783,6 +792,8 @@ int main(int argc, char **argv)
             verify_only = false;
         } else if (strcmp(argv[i], "--strict-hw") == 0) {
             strict_hw = true;
+        } else if (strcmp(argv[i], "--cpu-only") == 0) {
+            cpu_only = true;
         } else if (strcmp(argv[i], "--no-irq") == 0) {
             no_irq = true;
         } else if (strcmp(argv[i], "--zero-copy") == 0) {
@@ -793,6 +804,11 @@ int main(int argc, char **argv)
             fprintf(stderr, "Error: unknown option '%s'. Use --help for usage.\n", argv[i]);
             return 1;
         }
+    }
+
+    if (strict_hw && cpu_only) {
+        fprintf(stderr, "Error: --strict-hw and --cpu-only are mutually exclusive.\n");
+        return 1;
     }
 
     if (verify_only) {
@@ -829,11 +845,12 @@ int main(int argc, char **argv)
         }
     }
 
-    printf("[RISCV-LINUX-DEMO] Opened uri=%s irq=%s buffer_mode=%s strict_hw=%s batch=%u iters=%u warmup=%u\n",
+    printf("[RISCV-LINUX-DEMO] Opened uri=%s irq=%s buffer_mode=%s strict_hw=%s cpu_only=%s batch=%u iters=%u warmup=%u\n",
            opened_uri,
            dcfg.enable_irqs ? "on" : "off",
            zero_copy ? "zero-copy" : "user-buf",
            strict_hw ? "on" : "off",
+           cpu_only ? "on" : "off",
            batch,
            iters,
            warmup);
@@ -866,7 +883,13 @@ int main(int argc, char **argv)
 
     /* 3. Load compiled `.pkg.bin` model. */
     litenpu_model_cfg_init_default(&mcfg);
-    mcfg.fallback_policy = strict_hw ? LITENPU_FALLBACK_DISABLED : LITENPU_FALLBACK_AUTO_CPU;
+    if (cpu_only) {
+        mcfg.fallback_policy = LITENPU_FALLBACK_FORCE_CPU;
+    } else if (strict_hw) {
+        mcfg.fallback_policy = LITENPU_FALLBACK_DISABLED;
+    } else {
+        mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    }
 
     rc = litenpu_model_load_file(dev, pkg_path, &mcfg, &model);
     if (rc != LITENPU_OK || model == NULL) {

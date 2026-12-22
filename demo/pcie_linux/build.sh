@@ -459,7 +459,7 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
                 -I"${REPO_ROOT}/driver/include/internal" \
                 -I"${REPO_ROOT}/driver/common" \
                 -I"${REPO_ROOT}/demo/app_common" \
-                -c "${REPO_ROOT}/demo/app_common/post_host_main.c" \
+                -c "${REPO_ROOT}/demo/app_common/post_host/post_host_main.c" \
                 -o "${OUT_DIR}/obj_post/post_host_main.o"
             "${BUILD_CC}" -O2 \
                 "${OUT_DIR}/obj_post/post_host_main.o" \

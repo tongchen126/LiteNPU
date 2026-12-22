@@ -348,6 +348,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-irq", action="store_true", help="Disable interrupt waiting (polling fallback).")
     parser.add_argument("--strict-hw", action="store_true", help="Reject models requiring CPU fallback.")
     parser.add_argument(
+        "--cpu-only",
+        action="store_true",
+        help="Force every layer onto CPU (LITENPU_FALLBACK_FORCE_CPU, no hardware jobs).",
+    )
+    parser.add_argument(
         "--bin-dir",
         type=Path,
         default=get_build_dir("demo_pcie_linux"),
@@ -434,6 +439,8 @@ def main(argv: list[str] | None = None) -> int:
         cmd.append("--no-irq")
     if args.strict_hw:
         cmd.append("--strict-hw")
+    if args.cpu_only:
+        cmd.append("--cpu-only")
 
     env = os.environ.copy()
     env["LITENPU_NPU_HZ"] = str(int(round(npu_hz)))

@@ -28,7 +28,7 @@ endif
 CFLAGS := -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 \
           -O2 -Wall -Wextra -Werror -I$(REPO_ROOT)/driver/include $(EXTRA_CFLAGS)
 
-SRC        := $(HERE)/demo_riscv_linux.c
+SRC        := $(REPO_ROOT)/demo/app_common/demo_linux/demo_linux_main.c
 LIB_SHARED := $(DRIVER_DIR)/liblitenpu.so
 TARGET     := $(OUT_DIR)/demo_riscv_linux
 

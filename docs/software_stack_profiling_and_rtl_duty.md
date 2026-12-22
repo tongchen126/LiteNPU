@@ -407,7 +407,7 @@ LiteNPU hardware telemetry has three distinct time bases that must not be confla
 | `T_busy_core` | `hw_cyc / f_npu` — total hardware-active core time summed across all jobs/cores (units: core-seconds) |
 | `T_wall` | `elapsed_us` converted to seconds for the timed scope |
 | Aggregate duty | `duty_aggregate_pct = 100 × T_busy_core / T_wall` = `100 × hw_cyc × 10^6 / (f_npu × elapsed_us)`. This is the `duty_pct_x10` formula in `demo/app_common/litenpu_demo_suite.c` and the bare-metal WB bridge `duty=` output (aggregate, not divided by `N`). With `N > 1`, values above 100% mean multiple cores were active concurrently. |
-| Average per-core duty (`duty_avg`) | `duty_avg_pct = 100 × T_busy_core / (N × T_wall)` = `duty_aggregate_pct / N`. This is the `duty_avg` field in `demo/riscv_linux/post_linux_main.c` and `demo/riscv_linux/demo_riscv_linux.c`. |
+| Average per-core duty (`duty_avg`) | `duty_avg_pct = 100 × T_busy_core / (N × T_wall)` = `duty_aggregate_pct / N`. This is the `duty_avg` field in `demo/app_common/post_linux/post_linux_main.c` and `demo/app_common/demo_linux/demo_linux_main.c`. |
 | Parallelism (`parallel`) | `P = T_busy_core / T_wall = duty_aggregate_pct / 100` — effective number of concurrently active cores; bounded by `N` when jobs overlap. |
 | `GOPS_busy` (also reported as `GOPS_mean`/busy performance) | `logical_ops / (T_busy_core × 10^9)` = `logical_ops × f_npu / (hw_cyc × 10^9)`. Current telemetry prints this as `GOPS_busy`; it measures throughput normalized by **active hardware time**, independent of host idle gaps. |
 | `GOPS_wall` | `logical_ops / (T_wall × 10^9)` = `logical_ops / (elapsed_us × 1e3)`. This is what a host/application sees end to end (or within the measurement scope). Current telemetry prints `measured`/`logical GOPS` as `GOPS_wall`. |
@@ -581,7 +581,7 @@ python3 bench/run_hw_test.py \
 ```
 
   Outputs include `[RISCV-LINUX-DEMO] SUMMARY ... avg_lat_us measured=... GOPS`, `[NPU-PERF] dev=... cores=... tile=... f=... feature=... mode=... batch=... jobs=... elapsed_us=... lat_us(p50,min,max)`, `per_core_jobs=[...] hw_cyc=... stall_cyc=... T_core_us=... T_span_us=...`, and `[NPU-PERF] GOPS_wall=... GOPS_busy=... GOPS_padded=... mac_util=... duty_avg=... parallel=... stall_pct=... overhead_us_per_job=... qdepth=... balance=... VERDICT=...`. Use `--async` to test pipelining, `--zero-copy` (default) vs `--user-buf` to isolate BO/staging effects, `--strict-hw` to reject CPU fallback, and `--no-irq` to compare interrupt vs poll wait.
-- **Linux POST** (`post_linux`, built from `demo/riscv_linux/post_linux_main.c`):
+- **Linux POST** (`post_linux`, built from `demo/app_common/post_linux/post_linux_main.c`):
 
 ```sh
 ./build/demo_pcie_linux/post_linux \
