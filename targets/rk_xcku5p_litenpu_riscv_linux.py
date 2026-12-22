@@ -175,19 +175,19 @@ def main():
     parser = LiteXArgumentParser(platform=aliexpress_rk_xcku5p.Platform, description="LiteNPU RISC-V Linux (VexRiscvSMP) SoC on RK-XCKU5P.")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency.")
     parser.add_target_argument("--npu-clk-freq",           default=None, type=float,                                    help="Optional independent TileEngine clock frequency in Hz (0 or sys-clk-freq = synchronous).")
-    parser.add_target_argument("--with-cdc-xdc",           action="store_true",                                         help="Enable Phase 1 CDC XDC constraints (Vivado, async NPU clock).")
+    parser.add_target_argument("--no-cdc-xdc",             action="store_false", dest="with_cdc_xdc",                   help="Disable Phase 1 CDC XDC constraints (Vivado, async NPU clock; enabled by default).")
     parser.add_target_argument("--num-cores",              default=1, type=int,                                         help="Number of independent LiteNPUCore instances (1..8).")
     parser.add_target_argument("--litenpu-mode",           default="auto", choices=["auto", "native", "wishbone"],      help="LiteNPU TensorDMA backend mode.")
     parser.add_target_argument("--features",               default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
-    parser.add_target_argument("--tile-m",                 default=16, type=int,                                        help="TileEngine output-stationary M tile height.")
+    parser.add_target_argument("--tile-m",                 default=32, type=int,                                        help="TileEngine output-stationary M tile height.")
     parser.add_target_argument("--tile-n",                 default=32, type=int,                                        help="TileEngine output-stationary N tile width (multiple of 32 in native mode).")
     parser.add_target_argument("--tile-k",                 default=32, type=int,                                        help="TileEngine reduction K sub-tile depth (multiple of 32 in native mode).")
-    parser.add_target_argument("--simd-k",                 default=8, type=int,                                         help="SIMD INT8 dot-product width per PE lane.")
-    parser.add_target_argument("--lanes-n",                default=8, type=int,                                         help="Number of parallel output-channel PE lanes.")
-    parser.add_target_argument("--dma-fifo-depth",         default=32, type=int,                                        help="TensorDMA read/write stream FIFO depth.")
-    parser.add_target_argument("--onchip-arena-kb",        default=64, type=int,                                        help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
+    parser.add_target_argument("--simd-k",                 default=16, type=int,                                        help="SIMD INT8 dot-product width per PE lane.")
+    parser.add_target_argument("--lanes-n",                default=16, type=int,                                        help="Number of parallel output-channel PE lanes.")
+    parser.add_target_argument("--dma-fifo-depth",         default=64, type=int,                                        help="TensorDMA read/write stream FIFO depth.")
+    parser.add_target_argument("--onchip-arena-kb",        default=128, type=int,                                       help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
     parser.add_target_argument("--phys-addr-width",        default=48, type=int,                                        help="Physical DMA byte address width in bits (32..64).")
-    parser.add_target_argument("--w4-dsp-lanes",           default="8", type=str,                                       help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
+    parser.add_target_argument("--w4-dsp-lanes",           default="16", type=str,                                      help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
     parser.add_target_argument("--small-ram-style",        default="block", choices=["auto", "block", "distributed"],   help="Synthesis ram_style for small <=2-port synchronous RAMs.")
     parser.add_target_argument("--norm-max-row-bytes",     default=4096, type=int,                                      help="NormReduceEngine maximum row buffer size in bytes.")
     parser.add_target_argument("--resize-max-pixel-bytes", default=1024, type=int,                                      help="DMA2DOpEngine RESIZE_NN maximum pixel buffer size in bytes.")
@@ -208,6 +208,7 @@ def main():
     # `pythondata_cpu_vexriscv_smp/verilog/` with zero `sbt` dependency; `--with-wishbone-memory`
     # selects the pre-generated Wishbone-memory `_Ood_Wm` fallback.
     parser.set_defaults(
+        with_cdc_xdc                         = True,
         cpu_type                             = "vexriscv_smp",
         cpu_variant                          = "linux",
         hardware_breakpoints                 = 0,

@@ -4,7 +4,8 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Phase 1 CDC XDC constraint helpers shared by the Vivado board targets (`--with-cdc-xdc`).
+# Phase 1 CDC XDC constraint helpers shared by the Vivado board targets (enabled by default;
+# disable with `--no-cdc-xdc`).
 #
 # Derives Gray-counter/hold-bus `set_max_delay`/`set_bus_skew` and dual-clock async-FIFO
 # constraints from the elaborated gateware netlist. Board-agnostic; only invoked for targets

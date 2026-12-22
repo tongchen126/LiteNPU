@@ -83,7 +83,7 @@ _JTAG_CABLE = "digilent_hs2"
 # CRG ----------------------------------------------------------------------------------------------
 
 class _CRG(LiteXModule):
-    def __init__(self, platform, sys_clk_freq, npu_clk_freq=None, with_cdc_xdc=False):
+    def __init__(self, platform, sys_clk_freq, npu_clk_freq=None, with_cdc_xdc=True):
         self.rst          = Signal()
         self.cd_sys       = ClockDomain()
         self.cd_sys2x     = ClockDomain()
@@ -152,7 +152,7 @@ class LiteNPUPCIeSoC(SoCCore):
         toolchain            = "vivado",
         sys_clk_freq         = 100e6,
         npu_clk_freq         = 125e6,
-        with_cdc_xdc         = False,
+        with_cdc_xdc         = True,
         ddram_width          = 32,
         nlanes               = 4,
         pcie_dma_addr_width  = 64,
@@ -493,7 +493,7 @@ def main():
     parser = LiteXArgumentParser(platform=hyvision_pcie_opt01_revf.Platform, description="LiteNPU PCIe Gen2 Accelerator SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency in Hz.")
     parser.add_target_argument("--npu-clk-freq",           default=125e6, type=float,                                   help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
-    parser.add_target_argument("--with-cdc-xdc",           action="store_true",                                         help="Enable Phase 1 CDC XDC constraints (Vivado, async NPU clock).")
+    parser.add_target_argument("--no-cdc-xdc",             action="store_false", dest="with_cdc_xdc",                   help="Disable Phase 1 CDC XDC constraints (Vivado, async NPU clock; enabled by default).")
     parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MiB, 32=256MiB).")
     parser.add_target_argument("--nlanes",                 default=4, type=int, choices=[1, 2, 4],                      help="PCIe Gen2 lane count (1, 2, or 4).")
     parser.add_target_argument("--pcie-dma-addr-width",    default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64; 32 requires loading litenpu_npu.ko with dma_addr_bits=32).")
@@ -523,6 +523,7 @@ def main():
     parser.add_target_argument("--with-spi-flash",         action="store_true",                                         help="Enable memory-mapped SPI Flash (N25Q064A).")
 
     parser.set_defaults(
+        with_cdc_xdc                         = True,
         cpu_type                             = "vexriscv",
         cpu_variant                          = "minimal",
         uart_name                            = "serial",

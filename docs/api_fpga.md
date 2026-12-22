@@ -387,7 +387,9 @@ weight-step width `lanes_n * simd_k * 8` must be an integer multiple of (or divi
 
 Practical defaults that satisfy all of the above: `tile_m=16, tile_n=16, tile_k=16, simd_k=8,
 lanes_n=8, dma_bus_width=128`. With `--dma-bus-width 256` prefer `tile_n`/`tile_k` multiples of `32`
-(the RK-XCKU5P reference targets use `16/32/32`).
+(the RK-XCKU5P reference targets use `32/32/32` tiles with `simd_k=16`, `lanes_n=16`, and a
+`128 KiB` on-chip arena). On KU5P and XC7K70T targets, Phase 1 CDC XDC constraints are enabled by
+default for asynchronous NPU clocks (`--no-cdc-xdc` disables them).
 
 ---
 

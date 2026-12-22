@@ -29,7 +29,7 @@ python3 targets/rk_xcku5p_litenpu_riscv_linux.py --build --no-compile-gateware -
 python3 targets/rk_xcku5p_litenpu_pcie.py --build --no-compile-gateware --driver --output-dir build/rk_pcie
 ```
 
-The board runs `sys` at 100 MHz by default. The fixed 32-bit DDR4 interface gives each engine 256-bit native ports. Use multiples of 32 for `--tile-n` and `--tile-k` (default M/N/K: 16/32/32). Compile packages against the corresponding `csr.csv`.
+The board runs `sys` at 100 MHz by default. The fixed 32-bit DDR4 interface gives each engine 256-bit native ports. Use multiples of 32 for `--tile-n` and `--tile-k` (default M/N/K: 32/32/32; SIMD_K/LANES_N: 16/16; 128 KiB on-chip arena). Phase 1 CDC XDC constraints are enabled by default when an asynchronous NPU clock is used; pass `--no-cdc-xdc` to disable them. Compile packages against the corresponding `csr.csv`.
 
 All three targets share `_add_ddr4()` in `rk_xcku5p_litenpu_baremetal.py`: 32-bit DDR4 (`MT40A512M16`, 2 GiB, `l2_size=0`) with the tuned LiteDRAM `ControllerSettings(cmd_buffer_depth=16, cmd_buffer_buffered=False, read_time=128, write_time=64, refresh_postponing=4, with_auto_precharge=True)` matching XC7K70T, plus dedicated 256-bit native LiteDRAM ports for LiteNPU DMA. CPU main memory stays on the 32-bit Wishbone bus for the bare-metal (`vexriscv`/`standard`) and PCIe (cacheless `vexriscv`/`minimal` boot core) targets, matching their XC7K70T counterparts; only the Linux VexRiscvSMP target uses native CPU memory ports.
 

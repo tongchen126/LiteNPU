@@ -202,8 +202,11 @@ class TestRKXCKU5PTargets(unittest.TestCase):
         self.assertEqual(consts["litenpu_dma_bus_width"], "256")
         self.assertEqual(
             (consts["litenpu_tile_m"], consts["litenpu_tile_n"], consts["litenpu_tile_k"]),
-            ("16", "32", "32"),
+            ("32", "32", "32"),
         )
+        self.assertEqual(consts["litenpu_simd_k"], "16")
+        self.assertEqual(consts["litenpu_lanes_n"], "16")
+        self.assertEqual(consts["litenpu_onchip_arena_kb"], "128")
         self.assertEqual(consts["litenpu_mem_is_device_local"], "0")
         self.assertEqual(regions["main_ram"], (0x40000000, 0x40000000))
         self.assertIn("config_cpu_variant_standard", consts)
@@ -240,8 +243,11 @@ class TestRKXCKU5PTargets(unittest.TestCase):
         self.assertEqual(consts["litenpu_dma_bus_width"], "256")
         self.assertEqual(
             (consts["litenpu_tile_m"], consts["litenpu_tile_n"], consts["litenpu_tile_k"]),
-            ("16", "32", "32"),
+            ("32", "32", "32"),
         )
+        self.assertEqual(consts["litenpu_simd_k"], "16")
+        self.assertEqual(consts["litenpu_lanes_n"], "16")
+        self.assertEqual(consts["litenpu_onchip_arena_kb"], "128")
         self.assertEqual(consts["litenpu_feature_mask"], "3")
         self.assertEqual(consts["litenpu_num_cores"], "1")
         self.assertEqual(consts["litenpu_mem_is_device_local"], "0")
@@ -301,6 +307,13 @@ class TestRKXCKU5PTargets(unittest.TestCase):
         self.assertEqual(consts["litenpu_vram_bytes_lo"], str(2 * 1024**3))
         self.assertEqual(consts["litenpu_vram_bytes_hi"], "0")
         self.assertEqual(consts["litenpu_npu_clk_freq"], "125000000")
+        self.assertEqual(
+            (consts["litenpu_tile_m"], consts["litenpu_tile_n"], consts["litenpu_tile_k"]),
+            ("32", "32", "32"),
+        )
+        self.assertEqual(consts["litenpu_simd_k"], "16")
+        self.assertEqual(consts["litenpu_lanes_n"], "16")
+        self.assertEqual(consts["litenpu_onchip_arena_kb"], "128")
         self.assertEqual(consts["litenpu_pcie_lanes"], "4")
         self.assertEqual(consts["litenpu_xadc_temp_scale"], "507592")
         self.assertEqual(consts["litenpu_jtag_cable"], "ft2232")

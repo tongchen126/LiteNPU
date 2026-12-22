@@ -62,7 +62,7 @@ _JTAG_CABLE = "digilent_hs2"
 # CRG ----------------------------------------------------------------------------------------------
 
 class _CRG(LiteXModule):
-    def __init__(self, platform, sys_clk_freq, npu_clk_freq=None, with_cdc_xdc=False):
+    def __init__(self, platform, sys_clk_freq, npu_clk_freq=None, with_cdc_xdc=True):
         self.rst          = Signal()
         self.cd_sys       = ClockDomain()
         self.cd_sys2x     = ClockDomain()
@@ -126,7 +126,7 @@ class LiteNPUSoC(SoCCore):
         toolchain        = "vivado",
         sys_clk_freq     = 100e6,
         npu_clk_freq     = None,
-        with_cdc_xdc     = False,
+        with_cdc_xdc     = True,
         ddram_width      = 32,
         num_cores        = 1,
         litenpu_mode     = "auto",
@@ -357,7 +357,7 @@ def main():
     parser = LiteXArgumentParser(platform=hyvision_pcie_opt01_revf.Platform, description="LiteNPU Bare-Metal SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency.")
     parser.add_target_argument("--npu-clk-freq",           default=None, type=float,                                    help="Optional independent TileEngine clock frequency in Hz.")
-    parser.add_target_argument("--with-cdc-xdc",           action="store_true",                                         help="Enable Phase 1 CDC XDC constraints (Vivado, async NPU clock).")
+    parser.add_target_argument("--no-cdc-xdc",             action="store_false", dest="with_cdc_xdc",                   help="Disable Phase 1 CDC XDC constraints (Vivado, async NPU clock; enabled by default).")
     parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MB, 32=256MB).")
     parser.add_target_argument("--num-cores",              default=1, type=int,                                         help="Number of independent LiteNPUCore instances (1..8).")
     parser.add_target_argument("--litenpu-mode",           default="auto", choices=["auto", "native", "wishbone"],      help="LiteNPU TensorDMA backend mode.")
@@ -382,6 +382,7 @@ def main():
     parser.add_target_argument("--with-spi-flash",         action="store_true",                                         help="Enable memory-mapped SPI Flash (N25Q064A).")
 
     parser.set_defaults(
+        with_cdc_xdc                         = True,
         uart_name                            = "serial",
         l2_size                              = 0,
         vivado_opt_directive                 = "Explore",
