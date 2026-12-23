@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -123,11 +124,18 @@ static double read_npu_mhz_env(void)
     double hz;
 
     if (env == NULL || *env == '\0') {
+        fprintf(stderr,
+                "[RISCV-LINUX-DEMO] WARN: LITENPU_NPU_HZ not set; assuming 100.0 MHz "
+                "(export LITENPU_NPU_HZ=<litenpu_npu_clk_freq from csr.csv> for accurate "
+                "GOPS/duty telemetry)\n");
         return 100.0;
     }
     errno = 0;
     hz = strtod(env, &end);
-    if (errno != 0 || end == env || *end != '\0' || hz <= 0.0) {
+    if (errno != 0 || end == env || *end != '\0' || !isfinite(hz) || hz <= 0.0) {
+        fprintf(stderr,
+                "[RISCV-LINUX-DEMO] WARN: invalid LITENPU_NPU_HZ='%s'; assuming 100.0 MHz\n",
+                env);
         return 100.0;
     }
     return hz / 1.0e6;
@@ -1303,6 +1311,27 @@ report:
         uint64_t max_core_jobs = 0ULL;
         uint32_t c;
 
+        /*
+         * Prefer the kernel device cumulative counters for the aggregate cycle KPIs:
+         * per-job async stats are submit->completion spans that double-count overlapping
+         * in-flight jobs on the same core. Only the kernel-backed `npu://` device exposes
+         * cumulative totals; mock/direct backends return the last activation's
+         * PERF_CYCLES and must keep the per-job sum.
+         */
+        if (opened_uri != NULL && strncmp(opened_uri, "npu://", 6) == 0 &&
+            st_after.total_hw_cycles >= st_before.total_hw_cycles) {
+            uint64_t dev_delta_hw = st_after.total_hw_cycles - st_before.total_hw_cycles;
+            uint64_t dev_delta_stall = (st_after.total_stall_cycles >= st_before.total_stall_cycles)
+                ? (st_after.total_stall_cycles - st_before.total_stall_cycles) : 0ULL;
+            if (dev_delta_stall > dev_delta_hw) {
+                dev_delta_stall = dev_delta_hw;
+            }
+            if (dev_delta_hw > 0ULL && dev_delta_hw <= total_hw_cycles) {
+                total_hw_cycles    = dev_delta_hw;
+                total_stall_cycles = dev_delta_stall;
+            }
+        }
+
         double t_core_us = (f_mhz > 0.0) ? ((double)total_hw_cycles / f_mhz) : 0.0;
         double t_span_us = t_core_us;
         double gops_wall = (elapsed_us_f > 0.0)
@@ -1376,6 +1405,10 @@ report:
             verdict_str = "DEGRADED";
         } else if (total_hw_cycles == 0ULL) {
             verdict_str = "CPU_FALLBACK";
+        } else if (duty_avg > 100.0 + 1.0e-6 ||
+                   parallel > (double)num_cores + 1.0e-6 ||
+                   mac_util > 100.0 + 1.0e-6) {
+            verdict_str = "TELEMETRY_INVALID";
         } else if (batch >= 4u && qdepth < 2u) {
             verdict_str = "LOW_QDEPTH";
         }

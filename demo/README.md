@@ -25,6 +25,19 @@ All Linux userspace program sources live under `demo/app_common/<program>/`; pla
 
 Shared support code remains in `demo/app_common/`: `litenpu_demo_suite.{c,h}` (POST workload suite) and `gen_demo_models.py` (build-time `generated_demo_pkgs.h` generator). The bare-metal firmware entry (`demo/baremetal/main.c`) stays under `demo/baremetal/` because it is a freestanding non-Linux image.
 
+### Python Video Inference & Tiny LLM Demos (`demo/app_common/inference/`)
+
+Host-side Python demos run compact quantized vision models (classification, object detection, semantic segmentation) on video frames through **ONNX Runtime** (`inference/onnx/`) or **ExecuTorch** (`inference/et/`), render overlays to output AVI files, and provide an optional Tkinter dual-pane GUI (original video left, prediction right). A tiny character-level Transformer LLM text-generation demo is included for both backends.
+
+```sh
+source env.sh
+python3 demo/app_common/inference/onnx/run_detection.py --gui
+python3 demo/app_common/inference/et/run_detection.py --gui
+python3 demo/app_common/inference/onnx/run_llm.py --prompt "lite npu demo:"
+```
+
+See [`app_common/inference/README.md`](app_common/inference/README.md) for the full directory layout, model/output contracts, CLI reference, GUI controls, and verification commands.
+
 ## Shared Userspace ABI, Device URIs & Framework Adapters
 
 - **Device URIs (`litenpu_open_uri`)**:

@@ -67,10 +67,14 @@ int npu_errno_from_litenpu(int rc)
  * activation, stop at the final value when the ring returns to IDLE, and are cleared by
  * `CMDQ_CTRL_ABORT` / `CTRL_SOFT_RESET`. They are therefore *not* monotonic across activations.
  *
- * Within one activation the 32-bit counter may wrap; a modulo-2^32 delta between samples is
- * exact. Activation starts and resets zero `last_perf_cyc` / `last_stall_cyc` via
- * `npu_core_cycles_guarded_reg_write()` (the kernel MMIO write path used by the scheduler), so
- * the next sample after a reset accumulates the full new activation from 0 without ambiguity.
+ * Within one activation the 32-bit counter may wrap; a modulo-2^32 delta between normal
+ * poll-interval samples is exact. Activation starts and resets zero `last_perf_cyc` /
+ * `last_stall_cyc` via `npu_core_cycles_guarded_reg_write()` (the kernel MMIO write path used
+ * by the scheduler). As a defensive fallback for an activation restart that races a
+ * poll/query sample (for example a deferred job started by `litenpu_poll()`), a negative
+ * signed difference is treated as a reset-to-zero and only the new activation's progress
+ * (`cur`) is accumulated instead of wrapping the software delta by ~2^32. This heuristic
+ * assumes a poll interval far below 2^31 cycles (~21 s at 100 MHz).
  *
  * Caller holds `nd->irq_lock`; the CSR reads are inside the lock so a concurrent sample / reset
  * cannot interleave between read and delta update.
@@ -87,8 +91,10 @@ static void npu_sample_core_cycles_locked(struct npu_dev *nd, u32 core_id,
 	cur_perf  = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_CYCLES);
 	cur_stall = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_STALL_CYCLES);
 
-	delta_perf  = (u32)(cur_perf - chw->last_perf_cyc);
-	delta_stall = (u32)(cur_stall - chw->last_stall_cyc);
+	delta_perf  = ((int)(cur_perf - chw->last_perf_cyc) < 0) ?
+		      cur_perf : (u32)(cur_perf - chw->last_perf_cyc);
+	delta_stall = ((int)(cur_stall - chw->last_stall_cyc) < 0) ?
+		      cur_stall : (u32)(cur_stall - chw->last_stall_cyc);
 	chw->last_perf_cyc       = cur_perf;
 	chw->last_stall_cyc      = cur_stall;
 	chw->total_hw_cycles    += (u64)delta_perf;

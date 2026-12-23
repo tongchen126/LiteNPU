@@ -1097,7 +1097,8 @@ int litenpu_exec_core_run_batch(
     t0 = (core->dev->ops->now_us != NULL) ? core->dev->ops->now_us(core->dev->bctx) : 0ULL;
 
     has_kernel_batch_api = litenpu_sched_kernel_batch_supported(core->dev);
-    if (litenpu_runner_is_pure_hw_single_seg(core->runner)) {
+    if (litenpu_runner_is_pure_hw_single_seg(core->runner) &&
+        !litenpu_runner_forces_cpu(core->runner)) {
         if (!has_kernel_batch_api) {
             uint32_t want = num_items;
             if (want > litenpu_exec_async_slot_cap(core)) {
@@ -1131,7 +1132,8 @@ int litenpu_exec_core_run_batch(
     }
 
     if (has_kernel_batch_api &&
-        litenpu_runner_is_pure_hw_single_seg(core->runner)) {
+        litenpu_runner_is_pure_hw_single_seg(core->runner) &&
+        !litenpu_runner_forces_cpu(core->runner)) {
         uint32_t offset = 0u;
         while (offset < num_items) {
             uint32_t chunk = num_items - offset;
@@ -1473,7 +1475,8 @@ int litenpu_exec_core_bm_model_run_batch(
 
     t0 = (core->dev->ops->now_us != NULL) ? core->dev->ops->now_us(core->dev->bctx) : 0ULL;
 
-    if (litenpu_runner_is_pure_hw_single_seg(core->runner)) {
+    if (litenpu_runner_is_pure_hw_single_seg(core->runner) &&
+        !litenpu_runner_forces_cpu(core->runner)) {
         litenpu_runner_async_t reqs[LITENPU_RUNNER_MAX_ARENA_SLOTS];
         uint32_t               want = batch_size;
         uint32_t               nslots;

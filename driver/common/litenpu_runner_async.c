@@ -3665,6 +3665,7 @@ int litenpu_runner_run_batch_bo(
 
     t0 = runner_now_us(runner->dev);
     if (litenpu_runner_is_pure_hw_single_seg(runner) &&
+        !litenpu_runner_forces_cpu(runner) &&
         runner_has_multi_async(runner) &&
         !runner_bo_ranges_overlap(in_bo, in_need, out_bo, out_need)) {
         litenpu_runner_async_t reqs[LITENPU_RUNNER_ASYNC_MAX_SLOTS];
@@ -3926,7 +3927,7 @@ int runner_run_multi_impl(
         runner->io_stats.direct_output_binding_count =
             runner_add_sat_u64(runner->io_stats.direct_output_binding_count, 1ULL);
     }
-    exec_flags = (runner->cfg.fallback_policy == LITENPU_FALLBACK_FORCE_CPU)
+    exec_flags = litenpu_runner_forces_cpu(runner)
         ? (uint32_t)LITENPU_EXEC_FLAG_FORCE_CPU
         : (uint32_t)LITENPU_EXEC_FLAG_NONE;
     sync_input_to_dev =

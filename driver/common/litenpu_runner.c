@@ -791,6 +791,14 @@ bool litenpu_runner_is_pure_hw_single_seg(const litenpu_runner_t *runner)
     return runner->plan_info.pure_hw_single_seg;
 }
 
+bool litenpu_runner_forces_cpu(const litenpu_runner_t *runner)
+{
+    if (runner == NULL) {
+        return false;
+    }
+    return runner->cfg.fallback_policy == LITENPU_FALLBACK_FORCE_CPU;
+}
+
 int litenpu_runner_get_io_copy_stats(
     const litenpu_runner_t         *runner,
     litenpu_runner_io_copy_stats_t *stats_out)

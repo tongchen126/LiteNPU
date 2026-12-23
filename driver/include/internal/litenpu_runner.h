@@ -321,6 +321,7 @@ uint32_t litenpu_runner_num_arena_slots(const litenpu_runner_t *runner);
 uint32_t litenpu_runner_ensure_arena_slots(litenpu_runner_t *runner,
                                            uint32_t          want);
 bool     litenpu_runner_is_pure_hw_single_seg(const litenpu_runner_t *runner);
+bool     litenpu_runner_forces_cpu(const litenpu_runner_t *runner);
 uint64_t litenpu_runner_workspace_available_bytes(const litenpu_runner_t *runner);
 struct litenpu_rt_model;
 uint64_t litenpu_runner_required_scratch_bytes(const struct litenpu_rt_model *rt);

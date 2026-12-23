@@ -658,7 +658,8 @@ int sess_run_async_locked(
         st->next_async_id = 1ULL;
     }
 
-    if (!litenpu_runner_is_pure_hw_single_seg(runner)) {
+    if (!litenpu_runner_is_pure_hw_single_seg(runner) ||
+        litenpu_runner_forces_cpu(runner)) {
         slot->is_sync_fallback = true;
         slot->saved_rc = sess_run_locked(
             core, inputs, num_in, outputs, num_out,
