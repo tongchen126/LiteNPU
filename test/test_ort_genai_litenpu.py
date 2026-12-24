@@ -27,10 +27,587 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
+
+import onnx
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _tiny_llm_onnx(path: Path, inputs: list[str], outputs: list[str]) -> Path:
+    """Save a tiny zero-node ONNX stub with the requested graph IO names."""
+    from onnx import TensorProto, helper
+
+    graph = helper.make_graph(
+        [],
+        "genai_stub",
+        [helper.make_tensor_value_info(n, TensorProto.INT64, [1, "seq"]) for n in inputs],
+        [helper.make_tensor_value_info(n, TensorProto.FLOAT, [1, "seq", 8]) for n in outputs],
+    )
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 17)],
+        ir_version=8,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    onnx.save(model, str(path))
+    return path
+
+
+def _llm_cfg(model_type: str, text_model_type: str | None = None, **extra: object) -> dict:
+    cfg: dict = {
+        "model_type": model_type,
+        "text_model_type": text_model_type or model_type,
+        "architectures": [f"{model_type}ForCausalLM"],
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": 256,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 1024,
+        "tie_word_embeddings": True,
+        "bos_token_id": 1,
+        "eos_token_ids": [2],
+        "rope_scaling": None,
+        "layer_types": [],
+        "full_attention_interval": 0,
+        "linear_num_key_heads": 0,
+        "linear_num_value_heads": 0,
+        "linear_key_head_dim": 0,
+        "linear_value_head_dim": 0,
+        "linear_conv_kernel_dim": 0,
+        "vision_config": None,
+        "image_token_id": None,
+    }
+    cfg.update(extra)
+    return cfg
+
+
+def _write_fake_bundle(
+    root: Path,
+    *,
+    model_type: str,
+    text_model_type: str | None = None,
+    inputs: list[str],
+    outputs: list[str],
+    llm_cfg_extra: dict | None = None,
+    manifest_extra: dict | None = None,
+    config_json: dict | None = None,
+    genai_cfg: dict | None = None,
+    max_seq_len: int | None = None,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    _tiny_llm_onnx(root / "model.onnx", inputs, outputs)
+    manifest: dict = {
+        "schema_version": 2,
+        "repo_id": f"fake-{model_type}",
+        "llm_config": _llm_cfg(model_type, text_model_type, **(llm_cfg_extra or {})),
+    }
+    if max_seq_len is not None:
+        manifest["max_seq_len"] = int(max_seq_len)
+    if manifest_extra:
+        manifest.update(manifest_extra)
+    (root / "llm_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    if config_json is not None:
+        (root / "config.json").write_text(json.dumps(config_json, indent=2), encoding="utf-8")
+    if genai_cfg is not None:
+        (root / "genai_config.json").write_text(json.dumps(genai_cfg, indent=2), encoding="utf-8")
+    return root
+
+
+_STD_KV_INPUTS = ["input_ids", "attention_mask", "past_key_values.0.key", "past_key_values.0.value"]
+_STD_KV_OUTPUTS = ["logits", "present.0.key", "present.0.value"]
+_QWEN35_HYBRID_INPUTS = [
+    "inputs_embeds",
+    "attention_mask",
+    "position_ids",
+    "num_logits_to_keep",
+    "past_conv.0",
+    "past_recurrent.0",
+    "past_key_values.3.key",
+    "past_key_values.3.value",
+]
+_QWEN35_HYBRID_OUTPUTS = [
+    "logits",
+    "present_conv.0",
+    "present_recurrent.0",
+    "present.3.key",
+    "present.3.value",
+]
+
+
+class TestGenaiConfigAndPreflight(unittest.TestCase):
+    """Pure config-mapping, stale-config repair, and bundle compatibility preflight tests."""
+
+    def setUp(self) -> None:
+        from litenpu.common import get_build_dir
+
+        build_root = Path(get_build_dir())
+        build_root.mkdir(parents=True, exist_ok=True)
+        self._td = tempfile.TemporaryDirectory(dir=str(build_root))
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_genai_model_type_mapping_and_graph_aware_io(self) -> None:
+        from litenpu.demo.app_common.llm.llm_common import (
+            build_genai_config_dict,
+            genai_model_type_for_config,
+        )
+
+        self.assertEqual(genai_model_type_for_config({"model_type": "qwen2"}), "qwen2")
+        self.assertEqual(genai_model_type_for_config({"model_type": "qwen3"}), "qwen3")
+        self.assertEqual(genai_model_type_for_config({"model_type": "gemma3"}), "gemma3_text")
+        self.assertEqual(genai_model_type_for_config({"model_type": "gemma3_text"}), "gemma3_text")
+        self.assertEqual(genai_model_type_for_config({"model_type": "gemma3_vl_text"}), "gemma3_text")
+        self.assertEqual(genai_model_type_for_config({"model_type": "qwen3_5"}), "qwen3_5_text")
+        self.assertEqual(genai_model_type_for_config({"model_type": "qwen3_5_text"}), "qwen3_5_text")
+
+        onnx_path = _tiny_llm_onnx(self.tmp / "std.onnx", _STD_KV_INPUTS, _STD_KV_OUTPUTS)
+        gemma = _llm_cfg("gemma3", "gemma3_text")
+        gc = build_genai_config_dict(onnx_path, gemma)
+        self.assertEqual(gc["model"]["type"], "gemma3_text")
+        self.assertEqual(gc["model"]["decoder"]["inputs"]["input_ids"], "input_ids")
+        self.assertEqual(gc["model"]["decoder"]["inputs"]["past_key_names"], "past_key_values.%d.key")
+        self.assertEqual(gc["model"]["decoder"]["outputs"]["logits"], "logits")
+        json.dumps(gc)
+
+        deepseek = _llm_cfg("qwen2", "qwen2")
+        dc = build_genai_config_dict(onnx_path, deepseek)
+        self.assertEqual(dc["model"]["type"], "qwen2")
+        self.assertEqual(dc["model"]["decoder"]["inputs"]["attention_mask"], "attention_mask")
+
+        q35_onnx = _tiny_llm_onnx(
+            self.tmp / "q35.onnx", _QWEN35_HYBRID_INPUTS, _QWEN35_HYBRID_OUTPUTS
+        )
+        q35 = _llm_cfg(
+            "qwen3_5",
+            "qwen3_5_text",
+            layer_types=["linear_attention", "full_attention"],
+            full_attention_interval=2,
+        )
+        qc = build_genai_config_dict(q35_onnx, q35)
+        self.assertEqual(qc["model"]["type"], "qwen3_5_text")
+        qi = qc["model"]["decoder"]["inputs"]
+        self.assertEqual(qi["inputs_embeds"], "inputs_embeds")
+        self.assertNotIn("input_ids", qi)
+        self.assertEqual(qi["attention_mask"], "attention_mask")
+        self.assertEqual(qi["position_ids"], "position_ids")
+        self.assertEqual(qi["past_conv_names"], "past_conv.%d")
+        self.assertEqual(qi["past_recurrent_names"], "past_recurrent.%d")
+        self.assertEqual(qi["past_key_names"], "past_key_values.%d.key")
+        self.assertEqual(qi["past_value_names"], "past_key_values.%d.value")
+        qo = qc["model"]["decoder"]["outputs"]
+        self.assertEqual(qo["logits"], "logits")
+        self.assertEqual(qo["present_conv_names"], "present_conv.%d")
+        self.assertEqual(qo["present_recurrent_names"], "present_recurrent.%d")
+        self.assertEqual(qo["present_key_names"], "present.%d.key")
+        self.assertEqual(qo["present_value_names"], "present.%d.value")
+        json.dumps(qc)
+
+    def test_ensure_genai_config_repairs_stale_gemma3_preserving_valid_fields(self) -> None:
+        from litenpu.demo.app_common.llm.run_genai_litenpu import ensure_genai_config
+
+        stale = {
+            "model": {
+                "type": "gemma3",
+                "context_length": 4096,
+                "bos_token_id": 2,
+                "pad_token_id": 1,
+                "eos_token_id": [1, 106],
+                "vocab_size": 256,
+                "decoder": {
+                    "filename": "old_model.onnx",
+                    "session_options": {
+                        "log_id": "onnxruntime-genai",
+                        "provider_options": [],
+                        "custom_ops_library": "machine_local/liblitenpu_ort.so",
+                    },
+                    # Legitimate upstream/extra fields must be preserved.
+                    "sliding_window": {"window_size": 512, "slide_key_value_cache": False},
+                    "inputs": {
+                        "input_ids": "input_ids",
+                        "attention_mask": "missing_attention_tensor",
+                        "custom_extra": "seqlens_k",
+                    },
+                    "outputs": {},
+                },
+            },
+            "search": {
+                "max_length": 4096,
+                "past_present_share_buffer": True,
+                "custom_search": 7,
+            },
+        }
+        bundle = _write_fake_bundle(
+            self.tmp / "gemma_stale",
+            model_type="gemma3_text",
+            inputs=["input_ids", "attention_mask", "seqlens_k", "past_key_values.0.key", "past_key_values.0.value"],
+            outputs=_STD_KV_OUTPUTS,
+            genai_cfg=stale,
+            max_seq_len=512,
+        )
+        dst = ensure_genai_config(bundle, overwrite=False)
+        self.assertEqual(dst, bundle / "genai_config.json")
+        gcfg = json.loads(dst.read_text(encoding="utf-8"))
+        self.assertEqual(gcfg["model"]["type"], "gemma3_text")
+        self.assertEqual(gcfg["model"]["context_length"], 512)
+        dec = gcfg["model"]["decoder"]
+        self.assertEqual(dec["filename"], "model.onnx")
+        self.assertNotIn("custom_ops_library", dec["session_options"])
+        self.assertEqual(dec["sliding_window"]["window_size"], 512)
+        self.assertTrue(gcfg["search"]["past_present_share_buffer"])
+        self.assertEqual(gcfg["search"]["custom_search"], 7)
+        self.assertEqual(gcfg["search"]["max_length"], 512)
+        self.assertEqual(dec["inputs"]["input_ids"], "input_ids")
+        self.assertEqual(dec["inputs"]["attention_mask"], "attention_mask")
+        self.assertEqual(dec["inputs"]["past_key_names"], "past_key_values.%d.key")
+        self.assertEqual(dec["inputs"]["past_value_names"], "past_key_values.%d.value")
+        # Unknown/custom mappings remain untouched while stale standard ones are repaired.
+        self.assertEqual(dec["inputs"]["custom_extra"], "seqlens_k")
+        self.assertEqual(dec["outputs"]["logits"], "logits")
+        self.assertEqual(dec["outputs"]["present_key_names"], "present.%d.key")
+        self.assertEqual(dec["outputs"]["present_value_names"], "present.%d.value")
+
+        # Idempotent: a second call produces byte-identical portable JSON.
+        before = dst.read_text(encoding="utf-8")
+        ensure_genai_config(bundle, overwrite=False)
+        self.assertEqual(dst.read_text(encoding="utf-8"), before)
+
+    def test_ensure_genai_config_repairs_qwen35_stale_input_ids_to_inputs_embeds(self) -> None:
+        from litenpu.demo.app_common.llm.run_genai_litenpu import ensure_genai_config
+
+        stale = {
+            "model": {
+                "type": "qwen3_5",
+                "context_length": 262144,
+                "bos_token_id": 248044,
+                "pad_token_id": 248044,
+                "eos_token_id": [248044, 248046],
+                "vocab_size": 256,
+                "decoder": {
+                    "filename": "wrong.onnx",
+                    "inputs": {
+                        "input_ids": "input_ids",
+                        "past_key_names": "past_key_values.%d.key",
+                        "past_value_names": "past_key_values.%d.value",
+                        "attention_mask": "attention_mask",
+                        "position_ids": "position_ids",
+                    },
+                    "outputs": {
+                        "logits": "logits",
+                        "present_key_names": "present.%d.key",
+                        "present_value_names": "present.%d.value",
+                    },
+                },
+            },
+            "search": {"max_length": 4096, "past_present_share_buffer": False},
+        }
+        bundle = _write_fake_bundle(
+            self.tmp / "q35_stale",
+            model_type="qwen3_5",
+            text_model_type="qwen3_5_text",
+            inputs=_QWEN35_HYBRID_INPUTS,
+            outputs=_QWEN35_HYBRID_OUTPUTS,
+            llm_cfg_extra={
+                "layer_types": ["linear_attention", "linear_attention", "full_attention"],
+                "full_attention_interval": 3,
+            },
+            genai_cfg=stale,
+        )
+        gcfg = json.loads(ensure_genai_config(bundle).read_text(encoding="utf-8"))
+        self.assertEqual(gcfg["model"]["type"], "qwen3_5_text")
+        dec = gcfg["model"]["decoder"]
+        self.assertEqual(dec["filename"], "model.onnx")
+        self.assertNotIn("input_ids", dec["inputs"])
+        self.assertEqual(dec["inputs"]["inputs_embeds"], "inputs_embeds")
+        self.assertEqual(dec["inputs"]["past_conv_names"], "past_conv.%d")
+        self.assertEqual(dec["inputs"]["past_recurrent_names"], "past_recurrent.%d")
+        # Non-sequential KV layer id 3 still validates the standard template.
+        self.assertEqual(dec["inputs"]["past_key_names"], "past_key_values.%d.key")
+        self.assertEqual(dec["outputs"]["present_conv_names"], "present_conv.%d")
+        self.assertEqual(dec["outputs"]["present_recurrent_names"], "present_recurrent.%d")
+
+    def test_preflight_accepts_deepseek_gemma3_qwen2_qwen3(self) -> None:
+        from litenpu.demo.app_common.llm.llm_common import inspect_genai_bundle
+
+        bundles = [
+            _write_fake_bundle(
+                self.tmp / "deepseek",
+                model_type="qwen2",
+                inputs=_STD_KV_INPUTS,
+                outputs=_STD_KV_OUTPUTS,
+            ),
+            _write_fake_bundle(
+                self.tmp / "gemma3_text",
+                model_type="gemma3_text",
+                inputs=_STD_KV_INPUTS,
+                outputs=_STD_KV_OUTPUTS,
+            ),
+            _write_fake_bundle(
+                self.tmp / "gemma3_wrapper",
+                model_type="gemma3",
+                text_model_type="gemma3_text",
+                inputs=_STD_KV_INPUTS,
+                outputs=_STD_KV_OUTPUTS,
+                config_json={"model_type": "gemma3", "text_config": {"model_type": "gemma3_text"}},
+            ),
+            _write_fake_bundle(
+                self.tmp / "qwen3",
+                model_type="qwen3",
+                inputs=_STD_KV_INPUTS,
+                outputs=_STD_KV_OUTPUTS,
+            ),
+        ]
+        expected = ["qwen2", "gemma3_text", "gemma3_text", "qwen3"]
+        for bdir, exp_type in zip(bundles, expected):
+            compat = inspect_genai_bundle(bdir)
+            self.assertTrue(compat.supported, compat)
+            self.assertEqual(compat.model_type, exp_type)
+            self.assertEqual(compat.reasons, ())
+
+    def test_preflight_rejects_unsupported_conditions_with_clear_reason(self) -> None:
+        from litenpu.demo.app_common.llm.llm_common import (
+            GenaiUnsupportedBundleError,
+            inspect_genai_bundle,
+            require_genai_bundle_supported,
+        )
+
+        cases: list[tuple[Path, tuple[str, ...]]] = []
+
+        # 1. Full Qwen3.5 vision bundle (hybrid GDN + vision sidecar + inputs_embeds/embed + num_logits_to_keep).
+        q35 = _write_fake_bundle(
+            self.tmp / "q35_vision",
+            model_type="qwen3_5",
+            text_model_type="qwen3_5_text",
+            inputs=_QWEN35_HYBRID_INPUTS,
+            outputs=_QWEN35_HYBRID_OUTPUTS,
+            llm_cfg_extra={
+                "layer_types": ["linear_attention", "full_attention"],
+                "full_attention_interval": 2,
+                "vision_config": {"hidden_size": 32},
+                "image_token_id": 99,
+            },
+            manifest_extra={
+                "embed_tokens_model": "embed_tokens_q4f16.onnx",
+                "vision_encoder_model": "vision_encoder_q4f16.onnx",
+            },
+        )
+        cases.append((q35, ("hybrid", "linear_attention", "vision", "inputs_embeds", "embed_tokens_model", "num_logits_to_keep")))
+
+        # 2. Manifest-only hybrid state layout marker.
+        state_layout_bundle = _write_fake_bundle(
+            self.tmp / "state_layout",
+            model_type="qwen2",
+            inputs=_STD_KV_INPUTS,
+            outputs=_STD_KV_OUTPUTS,
+            manifest_extra={"state_layout": "hybrid_gdn"},
+        )
+        cases.append((state_layout_bundle, ("hybrid", "state_layout=hybrid_gdn")))
+
+        # 3. Vision-only sidecar on an otherwise standard text decoder.
+        vision_only = _write_fake_bundle(
+            self.tmp / "vision_only",
+            model_type="qwen2",
+            inputs=_STD_KV_INPUTS,
+            outputs=_STD_KV_OUTPUTS,
+            manifest_extra={"vision_encoder_model": "vision_encoder_q4f16.onnx"},
+        )
+        cases.append((vision_only, ("vision", "vision_encoder_model")))
+
+        # 4. inputs_embeds-only decoder without manifest hybrid metadata.
+        embeds_only = _write_fake_bundle(
+            self.tmp / "embeds_only",
+            model_type="qwen3_5_text",
+            inputs=["inputs_embeds", "attention_mask", "past_key_values.0.key", "past_key_values.0.value"],
+            outputs=_STD_KV_OUTPUTS,
+            manifest_extra={"embed_tokens_model": "embed_tokens_q4f16.onnx"},
+        )
+        cases.append((embeds_only, ("inputs_embeds", "embed_tokens_model")))
+
+        # 5. num_logits_to_keep scalar input on an otherwise standard graph.
+        num_logits = _write_fake_bundle(
+            self.tmp / "num_logits",
+            model_type="qwen2",
+            inputs=[*_STD_KV_INPUTS, "num_logits_to_keep"],
+            outputs=_STD_KV_OUTPUTS,
+        )
+        cases.append((num_logits, ("num_logits_to_keep",)))
+
+        # 6. Unknown/unsupported model_type.
+        unknown = _write_fake_bundle(
+            self.tmp / "unknown_type",
+            model_type="deepseek_v3",
+            inputs=_STD_KV_INPUTS,
+            outputs=_STD_KV_OUTPUTS,
+        )
+        cases.append((unknown, ("unsupported model_type", "deepseek_v3")))
+
+        for bdir, expected_tokens in cases:
+            compat = inspect_genai_bundle(bdir)
+            self.assertFalse(compat.supported, f"{bdir.name} unexpectedly supported")
+            joined = " | ".join(compat.reasons)
+            for tok in expected_tokens:
+                self.assertIn(tok, joined, f"{bdir.name}: missing {tok!r} in {compat.reasons}")
+            with self.assertRaises(GenaiUnsupportedBundleError) as ctx:
+                require_genai_bundle_supported(bdir)
+            msg = str(ctx.exception)
+            self.assertIn("run_ort_llm_litenpu.py", msg)
+            self.assertIn("chat_ort_litenpu.py", msg)
+            self.assertNotIn("Traceback", msg)
+        # Vision bundle hint explicitly mentions --image / pure-ORT fallback.
+        self.assertIn("--image", str(inspect_genai_bundle(q35).reasons))
+
+    def test_chat_genai_missing_or_corrupt_model_fails_fast_cleanly(self) -> None:
+        from litenpu.common import get_tool_env
+
+        missing = _write_fake_bundle(
+            self.tmp / "chat_genai_missing_model",
+            model_type="qwen2",
+            inputs=_STD_KV_INPUTS,
+            outputs=_STD_KV_OUTPUTS,
+        )
+        (missing / "model.onnx").unlink()
+        corrupt = _write_fake_bundle(
+            self.tmp / "chat_genai_corrupt_model",
+            model_type="qwen2",
+            inputs=_STD_KV_INPUTS,
+            outputs=_STD_KV_OUTPUTS,
+        )
+        (corrupt / "model.onnx").write_bytes(b"not-a-valid-onnx-model")
+        fake_plugin = self.tmp / "fake_liblitenpu_ort.so"
+        fake_plugin.write_bytes(b"not-a-real-so")
+        env = get_tool_env()
+        for bdir, expected in (
+            (missing, "model.onnx not found"),
+            (corrupt, "failed to load model.onnx"),
+        ):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "demo/app_common/llm/chat_genai_litenpu.py",
+                    "--bundle-dir",
+                    str(bdir),
+                    "--plugin",
+                    str(fake_plugin),
+                    "--uri",
+                    "npu://",
+                    "--turn",
+                    "hi",
+                ],
+                cwd=str(_REPO_ROOT),
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 2, f"{bdir.name}: {proc.stdout}\n{proc.stderr}")
+            combined = proc.stdout + proc.stderr
+            self.assertNotIn("Traceback", combined)
+            self.assertIn(expected, combined)
+            self.assertIn("run_ort_llm_litenpu.py", combined)
+
+    def test_runner_and_clis_fail_fast_before_genai_model_construction(self) -> None:
+        from litenpu.common import get_tool_env
+        from litenpu.demo.app_common.llm import run_genai_litenpu
+        from litenpu.demo.app_common.llm.llm_common import GenaiUnsupportedBundleError
+        from litenpu.demo.app_common.llm.run_genai_litenpu import LitenpuGenaiRunner
+
+        q35 = _write_fake_bundle(
+            self.tmp / "q35_cli",
+            model_type="qwen3_5",
+            text_model_type="qwen3_5_text",
+            inputs=_QWEN35_HYBRID_INPUTS,
+            outputs=_QWEN35_HYBRID_OUTPUTS,
+            llm_cfg_extra={
+                "layer_types": ["linear_attention", "full_attention"],
+                "full_attention_interval": 2,
+                "vision_config": {"hidden_size": 32},
+                "image_token_id": 99,
+            },
+            manifest_extra={
+                "embed_tokens_model": "embed_tokens_q4f16.onnx",
+                "vision_encoder_model": "vision_encoder_q4f16.onnx",
+            },
+        )
+        fake_plugin = self.tmp / "fake_liblitenpu_ort.so"
+        fake_plugin.write_bytes(b"not-a-real-so")
+
+        # Direct API: preflight rejects before importing onnxruntime_genai or og.Config/Model.
+        runner = LitenpuGenaiRunner(q35, fake_plugin, "npu://")
+        with mock.patch.object(
+            run_genai_litenpu,
+            "_import_og",
+            side_effect=AssertionError("og must not be imported for unsupported bundles"),
+        ) as import_mock:
+            with self.assertRaises(GenaiUnsupportedBundleError) as ctx:
+                runner.__enter__()
+            import_mock.assert_not_called()
+        msg = str(ctx.exception)
+        self.assertIn("run_ort_llm_litenpu.py", msg)
+        self.assertIn("--image", msg)
+        self.assertIn("inputs_embeds", msg)
+
+        # Single-turn CLI: clean non-zero exit + truthful ORT hint, zero traceback.
+        env = get_tool_env()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "demo/app_common/llm/run_genai_litenpu.py",
+                "--bundle-dir",
+                str(q35),
+                "--plugin",
+                str(fake_plugin),
+                "--uri",
+                "npu://",
+                "--prompt",
+                "hi",
+                "--max-new-tokens",
+                "2",
+            ],
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        combined = proc.stdout + proc.stderr
+        self.assertNotIn("Traceback", combined)
+        self.assertIn("run_ort_llm_litenpu.py", combined)
+        self.assertIn("chat_ort_litenpu.py", combined)
+        self.assertIn("hybrid", combined)
+
+        # Multi-turn chat CLI: same clean fail-fast behavior.
+        proc_chat = subprocess.run(
+            [
+                sys.executable,
+                "demo/app_common/llm/chat_genai_litenpu.py",
+                "--bundle-dir",
+                str(q35),
+                "--plugin",
+                str(fake_plugin),
+                "--uri",
+                "npu://",
+                "--turn",
+                "hi",
+            ],
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertNotEqual(proc_chat.returncode, 0)
+        chat_combined = proc_chat.stdout + proc_chat.stderr
+        self.assertNotIn("Traceback", chat_combined)
+        self.assertIn("run_ort_llm_litenpu.py", chat_combined)
+        self.assertIn("inputs_embeds", chat_combined)
 
 
 class TestLlmDemoImportIsolationAst(unittest.TestCase):

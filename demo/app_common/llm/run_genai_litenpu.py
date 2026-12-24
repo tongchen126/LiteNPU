@@ -42,32 +42,75 @@ if importlib.util.find_spec("litenpu") is None:
         sys.modules["litenpu"] = _mod
         _spec.loader.exec_module(_mod)
 
+from litenpu.demo.app_common.llm.chat_common import (
+    detect_chat_template,
+    resolve_capability_settings,
+)
 from litenpu.demo.app_common.llm.llm_common import (
     SPECIAL_STOP_TOKENS,
+    GenaiBundleError,
+    GenaiUnsupportedBundleError,
     build_genai_config_dict,
     format_chat_prompt,
     query_device_telemetry,
+    require_genai_bundle_supported,
     verify_bundle_hw_parity,
 )
 
 
 def ensure_genai_config(bundle_dir: Path, *, overwrite: bool = False) -> Path:
-    """Ensure `bundle_dir / 'genai_config.json'` exists and matches `model.onnx`."""
+    """Ensure `bundle_dir / 'genai_config.json'` exists and is normalized for `model.onnx`.
+
+    Existing configs are repaired when stale (wrong package `model.type` such as
+    bare `gemma3` / `qwen3_5`, wrong `filename`, missing or graph-invalid
+    inputs/outputs/templates) while preserving valid upstream/custom fields
+    (packed KV options, search overrides, extra mappings). The file is rewritten
+    only when normalization changes its contents (or `overwrite=True`).
+    """
     bundle_dir = Path(bundle_dir)
     dst = bundle_dir / "genai_config.json"
-    if dst.is_file() and not overwrite:
-        return dst
     manifest = json.loads((bundle_dir / "llm_manifest.json").read_text(encoding="utf-8"))
-    existing = json.loads(dst.read_text(encoding="utf-8")) if dst.is_file() else None
+    existing = None
+    if dst.is_file():
+        try:
+            raw_existing = json.loads(dst.read_text(encoding="utf-8"))
+            if isinstance(raw_existing, dict):
+                existing = raw_existing
+        except Exception:
+            existing = None
     max_seq = manifest.get("max_seq_len")
     cfg_dict = build_genai_config_dict(
         bundle_dir / "model.onnx",
         manifest["llm_config"],
         existing,
         max_seq_len=int(max_seq) if max_seq is not None else None,
+        repair_existing_io=True,
     )
-    dst.write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
+    if overwrite or existing is None or cfg_dict != existing:
+        dst.write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
     return dst
+
+
+def check_plugin_overlay_path(plugin_so: Path, bundle_dir: Path) -> Path:
+    """Validate `liblitenpu_ort.so` is within onnxruntime-genai's allowed overlay dirs.
+
+    onnxruntime-genai 0.20 only allows `custom_ops_library` under the model
+    folder, EP library directories, or the current working directory. Validate
+    before `og.Model(cfg)` so failures produce an actionable message instead of
+    an opaque library path exception.
+    """
+    plugin = Path(plugin_so).resolve()
+    if not plugin.is_file():
+        raise GenaiBundleError(f"custom ops plugin not found: {plugin}")
+    cwd = Path.cwd().resolve()
+    model_dir = Path(bundle_dir).resolve()
+    if not (plugin.is_relative_to(cwd) or plugin.is_relative_to(model_dir)):
+        raise GenaiBundleError(
+            "custom ops library path is not within an onnxruntime-genai allowed directory "
+            f"(model folder or current working directory): {plugin}. Run from the repository "
+            "root (cwd containing build/) or place the plugin inside the bundle directory."
+        )
+    return plugin
 
 
 def _import_og() -> Any:
@@ -104,7 +147,10 @@ class LitenpuGenaiRunner:
         self._prev_pkg_dir: str | None = None
 
     def __enter__(self) -> LitenpuGenaiRunner:
+        # Fail fast with a truthful pure-ORT hint BEFORE importing/building og.Config/Model.
+        require_genai_bundle_supported(self.bundle_dir)
         self.og = _import_og()
+        check_plugin_overlay_path(self.plugin_so, self.bundle_dir)
         ensure_genai_config(self.bundle_dir, overwrite=False)
 
         tele_before = query_device_telemetry(self.lib_so, self.uri)
@@ -153,11 +199,24 @@ class LitenpuGenaiRunner:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def _format_prompt(self, prompt: str, raw_prompt: bool) -> str:
+    def _format_prompt(
+        self,
+        prompt: str,
+        raw_prompt: bool,
+        *,
+        thinking: bool = False,
+        effort: str | None = None,
+    ) -> str:
         if raw_prompt:
             return prompt
         # Prefer consistent chat formatting (trying og_tok.apply_chat_template if a template exists).
-        return format_chat_prompt(prompt, self.bundle_dir, raw_prompt=False)
+        return format_chat_prompt(
+            prompt,
+            self.bundle_dir,
+            raw_prompt=False,
+            thinking=thinking,
+            effort=effort,
+        )
 
     def generate(
         self,
@@ -172,12 +231,19 @@ class LitenpuGenaiRunner:
         raw_prompt: bool = False,
         stream: bool = True,
         seed: int = 42,
+        thinking: bool = False,
+        effort: str | None = None,
     ) -> dict[str, Any]:
         assert self.model is not None and self.og_tok is not None, "LitenpuGenaiRunner must be entered via 'with'"
         del seed  # handled by onnxruntime-genai search config
         tele_start = query_device_telemetry(self.lib_so, self.uri)
 
-        formatted = self._format_prompt(prompt, raw_prompt=raw_prompt)
+        formatted = self._format_prompt(
+            prompt,
+            raw_prompt=raw_prompt,
+            thinking=thinking,
+            effort=effort,
+        )
         prompt_tokens = self.og_tok.encode(formatted)
         prompt_len = int(len(prompt_tokens))
         if prompt_len == 0:
@@ -308,6 +374,29 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--top-p", type=float, default=0.9, help="Nucleus sampling top-p.")
     p.add_argument("--top-k", type=int, default=50, help="Top-k sampling cap.")
     p.add_argument("--repetition-penalty", type=float, default=1.0, help="Repetition penalty (>= 1.0, default: 1.0).")
+    think_group = p.add_mutually_exclusive_group()
+    think_group.add_argument(
+        "--thinking",
+        dest="thinking",
+        action="store_true",
+        default=None,
+        help="Enable model thinking mode in the chat template (if supported; default off).",
+    )
+    think_group.add_argument(
+        "--no-thinking",
+        dest="thinking",
+        action="store_false",
+        default=None,
+        help="Disable model thinking mode in the chat template (default).",
+    )
+    p.add_argument(
+        "--effort",
+        type=str.lower,
+        default=None,
+        choices=("low", "medium", "high", "off"),
+        help="Reasoning effort (currently unsupported: native template reasoning_effort rendering is not implemented; prints a hint when non-off is requested).",
+    )
+    p.set_defaults(thinking=None)
     p.add_argument("--num-beams", type=int, default=1, help="Beam search width (default: 1).")
     p.add_argument("--verify-hw-parity", action="store_true", help="Verify 0-ULP silicon parity against GoldenTileEmulator.")
     p.add_argument("--parity-layers", type=int, default=2, help="Number of layers to check for --verify-hw-parity.")
@@ -325,6 +414,12 @@ def main(argv: list[str] | None = None) -> int:
         "runs": [],
     }
 
+    try:
+        require_genai_bundle_supported(args.bundle_dir)
+    except GenaiUnsupportedBundleError as exc:
+        print(f"[genai] {exc}", file=sys.stderr, flush=True)
+        return 2
+
     if args.verify_hw_parity:
         print(f"[parity] Checking 0-ULP hardware parity on {args.uri}...", flush=True)
         parity = verify_bundle_hw_parity(
@@ -333,36 +428,53 @@ def main(argv: list[str] | None = None) -> int:
         report["hw_parity"] = parity
         print(f"[parity] {parity}", flush=True)
 
-    with LitenpuGenaiRunner(args.bundle_dir, args.plugin, args.uri) as runner:
-        for idx, pr in enumerate(prompts):
-            print(f"\n=== [genai] Prompt {idx + 1}: {pr} ===", flush=True)
-            res = runner.generate(
-                pr,
-                max_new_tokens=args.max_new_tokens,
-                temperature=args.temperature,
-                top_p=args.top_p,
-                top_k=args.top_k,
-                repetition_penalty=args.repetition_penalty,
-                num_beams=args.num_beams,
-                raw_prompt=args.raw_prompt,
-                stream=True,
-            )
-            report["runs"].append(res)
-            print(
-                f"[metrics] engine=onnxruntime-genai prompt_toks={res['prompt_tokens']} "
-                f"gen_toks={res['generated_tokens']} TTFT={res['ttft_ms']}ms ({res['prefill_tok_s']} tok/s) "
-                f"decode={res['decode_ms_per_tok']}ms/tok ({res['decode_tok_s']} tok/s) "
-                f"load={res['session_load_s']}s",
-                flush=True,
-            )
-            if "hw_telemetry" in res:
-                t = res["hw_telemetry"]
+    try:
+        eff_thinking, eff_effort, cap_hints = resolve_capability_settings(
+            detect_chat_template(args.bundle_dir),
+            thinking=args.thinking,
+            effort=args.effort,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"invalid --effort: {exc}") from exc
+    for hint in cap_hints:
+        print(hint, flush=True)
+
+    try:
+        with LitenpuGenaiRunner(args.bundle_dir, args.plugin, args.uri) as runner:
+            for idx, pr in enumerate(prompts):
+                print(f"\n=== [genai] Prompt {idx + 1}: {pr} ===", flush=True)
+                res = runner.generate(
+                    pr,
+                    max_new_tokens=args.max_new_tokens,
+                    temperature=args.temperature,
+                    top_p=args.top_p,
+                    top_k=args.top_k,
+                    repetition_penalty=args.repetition_penalty,
+                    num_beams=args.num_beams,
+                    raw_prompt=args.raw_prompt,
+                    stream=True,
+                    thinking=eff_thinking,
+                    effort=eff_effort,
+                )
+                report["runs"].append(res)
                 print(
-                    f"[hw] device={t['device']} vram_alloc={t['vram_allocated_mib']} MiB "
-                    f"(est_1x={res['estimated_vram_1x_mib']} MiB) jobs={t['jobs_completed']} "
-                    f"per_core={t['per_core_jobs']} cycles={t['hw_cycles']} failed={t['failed_jobs']}",
+                    f"[metrics] engine=onnxruntime-genai prompt_toks={res['prompt_tokens']} "
+                    f"gen_toks={res['generated_tokens']} TTFT={res['ttft_ms']}ms ({res['prefill_tok_s']} tok/s) "
+                    f"decode={res['decode_ms_per_tok']}ms/tok ({res['decode_tok_s']} tok/s) "
+                    f"load={res['session_load_s']}s",
                     flush=True,
                 )
+                if "hw_telemetry" in res:
+                    t = res["hw_telemetry"]
+                    print(
+                        f"[hw] device={t['device']} vram_alloc={t['vram_allocated_mib']} MiB "
+                        f"(est_1x={res['estimated_vram_1x_mib']} MiB) jobs={t['jobs_completed']} "
+                        f"per_core={t['per_core_jobs']} cycles={t['hw_cycles']} failed={t['failed_jobs']}",
+                        flush=True,
+                    )
+    except GenaiBundleError as exc:
+        print(f"[genai] {exc}", file=sys.stderr, flush=True)
+        return 2
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

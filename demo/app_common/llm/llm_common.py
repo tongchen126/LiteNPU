@@ -23,6 +23,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any, Sequence
 import urllib.error
 import urllib.request
@@ -36,6 +37,7 @@ from litenpu.adapters import (
 )
 from litenpu.adapters.parallel_policy import (
     MAX_BATCH_SUBMIT_ITEMS_HARD_LIMIT,
+    MAX_PARALLEL_SHARDS_HARD_LIMIT,
     OUT_MAP_SLICE_AXIS,
     OUT_MAP_WHOLE,
     PARALLEL_MODE_TENSOR_SHARD,
@@ -46,6 +48,9 @@ from litenpu.common import HardwareConfig
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_schema as ps
 from litenpu.demo.app_common.llm.chat_common import (
+    # Re-exported from the engine-neutral chat template leaf
+    # (`<|vision_start|><|image_pad|><|vision_end|>`).
+    IMAGE_CONTENT_PLACEHOLDER,
     ChatConfig,
     detect_chat_template,
 )
@@ -77,18 +82,172 @@ CALIBRATION_PROMPTS: tuple[str, ...] = (
     "Question: Why is the sky blue during a clear day? Answer: Rayleigh scattering",
 )
 
+# Canonical HF/model-config `model_type` -> onnxruntime-genai **text decoder**
+# `model.type` mapping.  onnxruntime-genai 0.20 reserves bare `gemma3` and
+# `qwen3_5` for the multimodal model-package API (direct `og.Config(dir)` fails
+# with "Loading a model package from a directory path is not supported"); flat
+# `model.onnx` decoder bundles must use the `*_text` decoder types.  DeepSeek
+# R1 Distill Qwen models are standard Qwen2 decoders (`qwen2`), not a separate
+# GenAI type.
 _KNOWN_GENAI_MODEL_TYPES: dict[str, str] = {
     "llama": "llama",
     "llama3": "llama",
     "qwen2": "qwen2",
     "qwen3": "qwen3",
+    "qwen3_5": "qwen3_5_text",
+    "qwen3_5_text": "qwen3_5_text",
+    "qwen3_5_moe": "qwen3_5_moe_text",
+    "qwen3_5_moe_text": "qwen3_5_moe_text",
+    "qwen2_5_vl_text": "qwen2_5_vl_text",
+    "qwen3_vl_text": "qwen3_vl_text",
     "mistral": "mistral",
     "phi": "phi",
     "phi3": "phi3",
     "gemma": "gemma",
     "gemma2": "gemma2",
+    "gemma3": "gemma3_text",
+    "gemma3_text": "gemma3_text",
+    "gemma3_vl_text": "gemma3_text",
     "gpt2": "gpt2",
 }
+
+GENAI_SUPPORTED_TEXT_MODEL_TYPES: frozenset[str] = frozenset(_KNOWN_GENAI_MODEL_TYPES.values())
+
+STATE_LAYOUT_KV_ONLY = "kv_only"
+STATE_LAYOUT_HYBRID_GDN = "hybrid_gdn"
+
+
+def normalize_model_type(model_type: Any, default: str = "llama") -> str:
+    """Return a lowercase, stripped HF `model_type` (or `default` when absent)."""
+    if model_type is None:
+        return default
+    text = str(model_type).strip().lower()
+    return text if text else default
+
+
+def genai_model_type_for_config(llm_cfg: dict[str, Any]) -> str:
+    """Map an HF model config / manifest `llm_config` to a GenAI text decoder type."""
+    if not isinstance(llm_cfg, dict):
+        return "llama"
+    raw_type = normalize_model_type(llm_cfg.get("model_type"), default="")
+    text_type = normalize_model_type(llm_cfg.get("text_model_type"), default="")
+    for candidate in (raw_type, text_type):
+        if candidate in _KNOWN_GENAI_MODEL_TYPES:
+            return _KNOWN_GENAI_MODEL_TYPES[candidate]
+    return "llama"
+
+
+def resolve_text_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a flat text-model config mapping for top-level or nested HF configs.
+
+    Standard decoder-only configs (Llama/Qwen2/Qwen3/Qwen2.5) are returned as a
+    shallow copy. Wrapper configs (Qwen3.5 `qwen3_5`, multimodal Gemma3 `gemma3`)
+    start from top-level keys and apply the nested `text_config` on top, so any
+    key present in both (including token ids such as `bos_token_id` /
+    `eos_token_id`) takes the `text_config` value. Top-level metadata not
+    repeated in `text_config` (e.g. `architectures`, `vision_config`, vision
+    token ids) remains available. The wrapper `model_type` is normalized and
+    kept from the top level when present (falling back to the nested text type);
+    the nested text type is exposed separately via `LlmConfig.text_model_type`
+    and `resolve_model_types()`.
+    """
+    if not isinstance(cfg, dict):
+        raise TypeError(f"HF config must be a dict, got {type(cfg).__name__}.")
+    text = cfg.get("text_config")
+    if not isinstance(text, dict):
+        return dict(cfg)
+    merged = {k: v for k, v in cfg.items() if k != "text_config"}
+    merged.update(text)
+    top_type = normalize_model_type(cfg.get("model_type"), default="")
+    text_type = normalize_model_type(text.get("model_type"), default="")
+    if top_type:
+        merged["model_type"] = top_type
+    elif text_type:
+        merged["model_type"] = text_type
+    return merged
+
+
+def resolve_model_types(cfg: dict[str, Any]) -> tuple[str, str]:
+    """Return normalized `(model_type, text_model_type)` for a top-level or nested HF config."""
+    top_type = normalize_model_type(cfg.get("model_type"), default="")
+    text = cfg.get("text_config")
+    text_type = (
+        normalize_model_type(text.get("model_type"), default="")
+        if isinstance(text, dict)
+        else ""
+    )
+    model_type = top_type or text_type or "llama"
+    nested_text_type = text_type or model_type
+    return model_type, nested_text_type
+
+
+def _opt_float(value: Any) -> float | None:
+    return None if value is None else float(value)
+
+
+def _int_or_zero(value: Any) -> int:
+    return 0 if value is None else int(value)
+
+
+_ROPE_MAIN_BLOCK_KEYS = ("full_attention", "global_attention")
+_ROPE_LOCAL_BLOCK_KEYS = ("sliding_attention", "local_attention")
+_ROPE_BASE_KEYS = frozenset({"rope_theta", "rope_type", "type", "partial_rotary_factor"})
+
+
+def _is_nested_rope_parameters(raw_rp: dict[str, Any]) -> bool:
+    if not raw_rp:
+        return False
+    if any(k in raw_rp for k in (*_ROPE_MAIN_BLOCK_KEYS, *_ROPE_LOCAL_BLOCK_KEYS)):
+        return True
+    return all(isinstance(v, dict) for v in raw_rp.values())
+
+
+def _rope_parameters_parts(
+    raw_rp: Any,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Split HF `rope_parameters` into `(flat, main_block, local_block)`.
+
+    HF configs use either a flat parameter mapping (e.g. Qwen3.5
+    `rope_parameters.rope_theta` / `mrope_section`) or per-attention-type nested
+    blocks (e.g. Gemma3 `rope_parameters.full_attention` / `sliding_attention`).
+    """
+    if not isinstance(raw_rp, dict):
+        return {}, {}, {}
+    if not _is_nested_rope_parameters(raw_rp):
+        return dict(raw_rp), {}, {}
+    main: dict[str, Any] = {}
+    for key in _ROPE_MAIN_BLOCK_KEYS:
+        block = raw_rp.get(key)
+        if isinstance(block, dict):
+            main = block
+            break
+    if not main:
+        main = next((v for v in raw_rp.values() if isinstance(v, dict)), {})
+    local: dict[str, Any] = {}
+    for key in _ROPE_LOCAL_BLOCK_KEYS:
+        block = raw_rp.get(key)
+        if isinstance(block, dict):
+            local = block
+            break
+    return {}, main, local
+
+
+def _rope_block_has_scaling(block: dict[str, Any]) -> bool:
+    rope_type = block.get("rope_type", block.get("type"))
+    if rope_type is not None and str(rope_type).strip().lower() not in ("", "default"):
+        return True
+    return any(key not in _ROPE_BASE_KEYS for key in block)
+
+
+def _nested_rope_scaling(
+    main: dict[str, Any], local: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Return a scaling dict for nested `rope_parameters` only if scaling is configured."""
+    if _rope_block_has_scaling(main):
+        return dict(main)
+    if _rope_block_has_scaling(local):
+        return dict(local)
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -112,44 +271,257 @@ class LlmConfig:
     bos_token_id: int | None
     eos_token_ids: tuple[int, ...]
     rope_scaling: dict[str, Any] | None = None
+    rope_local_base_freq: float | None = None
+    layer_types: tuple[str, ...] = ()
+    full_attention_interval: int = 0
+    linear_num_key_heads: int = 0
+    linear_num_value_heads: int = 0
+    linear_key_head_dim: int = 0
+    linear_value_head_dim: int = 0
+    linear_conv_kernel_dim: int = 0
+    attn_output_gate: bool = False
+    partial_rotary_factor: float = 1.0
+    mrope_section: tuple[int, ...] = ()
+    mrope_interleaved: bool = False
+    attn_logit_softcapping: float | None = None
+    final_logit_softcapping: float | None = None
+    sliding_window: int = 0
+    sliding_window_pattern: int = 0
+    query_pre_attn_scalar: float | None = None
+    hidden_activation: str = "silu"
+    architectures: tuple[str, ...] = ()
+    text_model_type: str = ""
+    vision_config: dict[str, Any] | None = None
+    image_token_id: int | None = None
+    video_token_id: int | None = None
+    vision_start_token_id: int | None = None
+    vision_end_token_id: int | None = None
 
     @classmethod
     def from_hf_dict(cls, cfg: dict[str, Any], max_layers: int | None = None) -> LlmConfig:
-        hidden = int(cfg["hidden_size"])
-        n_heads = int(cfg["num_attention_heads"])
-        n_kv = int(cfg.get("num_key_value_heads", n_heads))
-        head_dim = int(cfg.get("head_dim", hidden // n_heads))
-        n_layers = int(cfg["num_hidden_layers"])
+        tc = resolve_text_config(cfg)
+        model_type, text_model_type = resolve_model_types(cfg)
+        hidden = int(tc["hidden_size"])
+        n_heads = int(tc["num_attention_heads"])
+        raw_n_kv = tc.get("num_key_value_heads")
+        n_kv = int(raw_n_kv) if raw_n_kv is not None else n_heads
+        raw_head_dim = tc.get("head_dim")
+        head_dim = int(raw_head_dim) if raw_head_dim is not None else hidden // n_heads
+        n_layers = int(tc["num_hidden_layers"])
+        slice_layers = False
         if max_layers is not None and max_layers > 0:
-            n_layers = min(n_layers, int(max_layers))
-        raw_eos = cfg.get("eos_token_id", 2)
-        if isinstance(raw_eos, list):
+            clamped = min(n_layers, int(max_layers))
+            slice_layers = clamped != n_layers
+            n_layers = clamped
+        raw_eos = tc.get("eos_token_id", 2)
+        if isinstance(raw_eos, (list, tuple)):
             eos_ids = tuple(int(x) for x in raw_eos)
         elif raw_eos is None:
             eos_ids = (2,)
         else:
             eos_ids = (int(raw_eos),)
-        raw_bos = cfg.get("bos_token_id")
+        raw_bos = tc.get("bos_token_id")
         bos_id = int(raw_bos) if raw_bos is not None else None
-        raw_rs = cfg.get("rope_scaling")
-        rope_scaling = dict(raw_rs) if isinstance(raw_rs, dict) else None
+        raw_rs = tc.get("rope_scaling")
+        raw_rp = tc.get("rope_parameters")
+        rope_flat, rope_main, rope_local = _rope_parameters_parts(raw_rp)
+        if isinstance(raw_rs, dict):
+            rope_scaling = dict(raw_rs)
+        elif rope_flat:
+            rope_scaling = dict(rope_flat)
+        elif rope_main or rope_local:
+            rope_scaling = _nested_rope_scaling(rope_main, rope_local)
+        else:
+            rope_scaling = None
+        rope_theta = tc.get("rope_theta")
+        if rope_theta is None:
+            rope_theta = rope_flat.get("rope_theta")
+        if rope_theta is None:
+            rope_theta = rope_main.get("rope_theta")
+        raw_rope_local = tc.get("rope_local_base_freq")
+        if raw_rope_local is None:
+            raw_rope_local = rope_flat.get("rope_local_base_freq")
+        if raw_rope_local is None:
+            raw_rope_local = rope_main.get("rope_local_base_freq")
+        if raw_rope_local is None:
+            raw_rope_local = rope_local.get("rope_theta")
+        partial_rotary = tc.get("partial_rotary_factor")
+        if partial_rotary is None:
+            partial_rotary = rope_flat.get("partial_rotary_factor")
+        if partial_rotary is None:
+            partial_rotary = rope_main.get("partial_rotary_factor")
+        if partial_rotary is None:
+            partial_rotary = 1.0
+        raw_mrope = tc.get("mrope_section")
+        if raw_mrope is None:
+            raw_mrope = rope_flat.get("mrope_section")
+        if raw_mrope is None:
+            raw_mrope = rope_main.get("mrope_section")
+        mrope_section = (
+            tuple(int(x) for x in raw_mrope)
+            if isinstance(raw_mrope, (list, tuple))
+            else ()
+        )
+        raw_mrope_interleaved = tc.get("mrope_interleaved")
+        if raw_mrope_interleaved is None:
+            raw_mrope_interleaved = rope_flat.get("mrope_interleaved")
+        if raw_mrope_interleaved is None:
+            raw_mrope_interleaved = rope_main.get("mrope_interleaved")
+        raw_layer_types = tc.get("layer_types")
+        layer_types = (
+            tuple(str(x) for x in raw_layer_types)
+            if isinstance(raw_layer_types, (list, tuple))
+            else ()
+        )
+        if slice_layers and layer_types:
+            layer_types = layer_types[:n_layers]
+        raw_arch = tc.get("architectures")
+        architectures = (
+            tuple(str(x) for x in raw_arch)
+            if isinstance(raw_arch, (list, tuple))
+            else ()
+        )
+        raw_vision = tc.get("vision_config")
+        vision_config = dict(raw_vision) if isinstance(raw_vision, dict) else None
+        hidden_activation = tc.get("hidden_activation")
+        if hidden_activation is None:
+            hidden_activation = tc.get("hidden_act", "silu")
         return cls(
-            model_type=str(cfg.get("model_type", "llama")),
+            model_type=model_type,
             hidden_size=hidden,
-            intermediate_size=int(cfg["intermediate_size"]),
+            intermediate_size=int(tc["intermediate_size"]),
             num_hidden_layers=n_layers,
             num_attention_heads=n_heads,
             num_key_value_heads=n_kv,
             head_dim=head_dim,
-            vocab_size=int(cfg["vocab_size"]),
-            rms_norm_eps=float(cfg.get("rms_norm_eps", 1e-5)),
-            rope_theta=float(cfg.get("rope_theta", 10000.0)),
-            max_position_embeddings=int(cfg.get("max_position_embeddings", 4096)),
-            tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)),
+            vocab_size=int(tc["vocab_size"]),
+            rms_norm_eps=float(tc.get("rms_norm_eps", 1e-5)),
+            rope_theta=float(rope_theta) if rope_theta is not None else 10000.0,
+            max_position_embeddings=int(tc.get("max_position_embeddings", 4096)),
+            tie_word_embeddings=bool(tc.get("tie_word_embeddings", False)),
             bos_token_id=bos_id,
             eos_token_ids=eos_ids,
             rope_scaling=rope_scaling,
+            rope_local_base_freq=_opt_float(raw_rope_local),
+            layer_types=layer_types,
+            full_attention_interval=_int_or_zero(tc.get("full_attention_interval")),
+            linear_num_key_heads=_int_or_zero(tc.get("linear_num_key_heads")),
+            linear_num_value_heads=_int_or_zero(tc.get("linear_num_value_heads")),
+            linear_key_head_dim=_int_or_zero(tc.get("linear_key_head_dim")),
+            linear_value_head_dim=_int_or_zero(tc.get("linear_value_head_dim")),
+            linear_conv_kernel_dim=_int_or_zero(tc.get("linear_conv_kernel_dim")),
+            attn_output_gate=bool(tc.get("attn_output_gate", False)),
+            partial_rotary_factor=float(partial_rotary),
+            mrope_section=mrope_section,
+            mrope_interleaved=bool(raw_mrope_interleaved) if raw_mrope_interleaved is not None else False,
+            attn_logit_softcapping=_opt_float(tc.get("attn_logit_softcapping")),
+            final_logit_softcapping=_opt_float(tc.get("final_logit_softcapping")),
+            sliding_window=_int_or_zero(tc.get("sliding_window")),
+            sliding_window_pattern=_int_or_zero(tc.get("sliding_window_pattern")),
+            query_pre_attn_scalar=_opt_float(tc.get("query_pre_attn_scalar")),
+            hidden_activation=str(hidden_activation or "silu"),
+            architectures=architectures,
+            text_model_type=text_model_type,
+            vision_config=vision_config,
+            image_token_id=(
+                int(tc["image_token_id"]) if tc.get("image_token_id") is not None else None
+            ),
+            video_token_id=(
+                int(tc["video_token_id"]) if tc.get("video_token_id") is not None else None
+            ),
+            vision_start_token_id=(
+                int(tc["vision_start_token_id"]) if tc.get("vision_start_token_id") is not None else None
+            ),
+            vision_end_token_id=(
+                int(tc["vision_end_token_id"]) if tc.get("vision_end_token_id") is not None else None
+            ),
         )
+
+
+@dataclass(frozen=True)
+class ModelCapabilities:
+    """Architecture/capability summary derived from an HF config or `LlmConfig`.
+
+    Phase 2 owns tokenizer chat-template capabilities (e.g. `/thinking` or
+    `/effort`); this dataclass intentionally covers only model architecture,
+    state layout, and multimodal/vision metadata.
+    """
+    architecture: str
+    model_type: str
+    text_model_type: str
+    is_hybrid_linear_attention: bool
+    state_layout: str
+    supports_image: bool
+    supports_video: bool
+    has_vision_tower: bool
+    sliding_window: int
+    sliding_window_pattern: int
+    attn_logit_softcapping: float | None
+    final_logit_softcapping: float | None
+    query_pre_attn_scalar: float | None
+    num_full_attention_layers: int
+    num_linear_attention_layers: int
+    vision_hidden_size: int = 0
+    vision_depth: int = 0
+    vision_patch_size: int = 0
+    vision_out_hidden_size: int = 0
+    vision_num_heads: int = 0
+    image_token_id: int | None = None
+    video_token_id: int | None = None
+    vision_start_token_id: int | None = None
+    vision_end_token_id: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        from dataclasses import asdict
+        return asdict(self)
+
+
+def detect_model_capabilities(config: LlmConfig | dict[str, Any]) -> ModelCapabilities:
+    """Summarize architecture/state/multimodal capabilities from a config or `LlmConfig`."""
+    cfg = config if isinstance(config, LlmConfig) else LlmConfig.from_hf_dict(config)
+    if cfg.layer_types:
+        layer_types = cfg.layer_types
+    elif cfg.full_attention_interval > 0 and cfg.num_hidden_layers > 0:
+        interval = int(cfg.full_attention_interval)
+        layer_types = tuple(
+            "full_attention" if (i + 1) % interval == 0 else "linear_attention"
+            for i in range(int(cfg.num_hidden_layers))
+        )
+    else:
+        layer_types = ("full_attention",) * int(cfg.num_hidden_layers)
+    linear_layers = sum(
+        1 for t in layer_types if t == "linear_attention" or t.startswith("linear")
+    )
+    full_layers = sum(1 for t in layer_types if "full_attention" in t)
+    is_hybrid = linear_layers > 0
+    vision = cfg.vision_config or {}
+    has_vision_tower = bool(vision)
+    return ModelCapabilities(
+        architecture=cfg.architectures[0] if cfg.architectures else cfg.model_type,
+        model_type=cfg.model_type,
+        text_model_type=cfg.text_model_type or cfg.model_type,
+        is_hybrid_linear_attention=is_hybrid,
+        state_layout=STATE_LAYOUT_HYBRID_GDN if is_hybrid else STATE_LAYOUT_KV_ONLY,
+        supports_image=has_vision_tower or cfg.image_token_id is not None,
+        supports_video=cfg.video_token_id is not None,
+        has_vision_tower=has_vision_tower,
+        sliding_window=cfg.sliding_window,
+        sliding_window_pattern=cfg.sliding_window_pattern,
+        attn_logit_softcapping=cfg.attn_logit_softcapping,
+        final_logit_softcapping=cfg.final_logit_softcapping,
+        query_pre_attn_scalar=cfg.query_pre_attn_scalar,
+        num_full_attention_layers=full_layers,
+        num_linear_attention_layers=linear_layers,
+        vision_hidden_size=_int_or_zero(vision.get("hidden_size")),
+        vision_depth=_int_or_zero(vision.get("depth", vision.get("num_hidden_layers"))),
+        vision_patch_size=_int_or_zero(vision.get("patch_size")),
+        vision_out_hidden_size=_int_or_zero(vision.get("out_hidden_size")),
+        vision_num_heads=_int_or_zero(vision.get("num_heads", vision.get("num_attention_heads"))),
+        image_token_id=cfg.image_token_id,
+        video_token_id=cfg.video_token_id,
+        vision_start_token_id=cfg.vision_start_token_id,
+        vision_end_token_id=cfg.vision_end_token_id,
+    )
 
 
 def download_hub_file(url: str, dst: Path, optional: bool = False) -> bool:
@@ -296,6 +668,28 @@ def load_hf_tokenizer(tokenizer_json: Path | str) -> Any:
     return tok
 
 
+def encode_hf_ids(
+    tok: Any,
+    text: str,
+    *,
+    add_special_tokens: bool = True,
+) -> list[int]:
+    """Encode text with a HF tokenizer, optionally suppressing post-processor special tokens.
+
+    Manual chat-template formatters emit complete template-native prompts
+    (including any BOS/role markers). Encoding those with
+    `add_special_tokens=False` avoids a tokenizer post-processor duplicating
+    BOS (e.g. DeepSeek's TemplateProcessing) on first-turn/delta/replay text.
+    """
+    if add_special_tokens:
+        return [int(x) for x in tok.encode(text).ids]
+    try:
+        enc = tok.encode(text, add_special_tokens=False)
+    except TypeError:
+        enc = tok.encode(text)
+    return [int(x) for x in enc.ids]
+
+
 def make_llm_policy_signal_model() -> onnx.ModelProto:
     """Build a minimal in-memory ONNX LLM signal stub for `resolve_parallel_profile()` `auto_rules`."""
     from onnx import TensorProto, helper
@@ -353,6 +747,37 @@ def build_llm_island_subgraph_attrs(
     return attrs
 
 
+def _w4_island_limits(tile_n: int) -> tuple[int, int]:
+    """Return `(max_shard_tiles, max_shard_out_channels)` for v6 W4A8 linear islands.
+
+    v6 OpRecord stores `in_c`/`out_c`/`n_padded` as uint16, each package step caps its
+    templates at `LP_MAX_TEMPLATE_BYTES` (64B/template), and plan header limits cap
+    per-package templates/relocs. One output tile corresponds to one 64B template and
+    4 relocations, so a shard may hold at most
+    `min(65535 // tile_n, LP_MAX_TEMPLATE_BYTES // 64, LP_MAX_TEMPLATES, LP_MAX_RELOCS // 4)`
+    tiles without splitting one projection into multiple ONNX output steps.
+    """
+    tn = max(1, int(tile_n))
+    max_step_tiles = max(1, int(ps.LP_MAX_TEMPLATE_BYTES) // int(ps.LP_HW_TILE_DESC_BYTES))
+    max_tiles = min(int(ps.LP_MAX_TEMPLATES), max(1, int(ps.LP_MAX_RELOCS) // 4))
+    max_chunks = max(1, min(0xFFFF // tn, int(max_step_tiles), int(max_tiles)))
+    return max_chunks, max_chunks * tn
+
+
+def _w4_island_min_shards(
+    projections: Sequence[W4ProjectionSpec],
+    *,
+    tile_n: int,
+) -> int:
+    """Minimum tensor-shard count so every shard fits v6 u16 out_c + template/reloc limits."""
+    if not projections:
+        return 1
+    tn = max(1, int(tile_n))
+    max_chunks, _ = _w4_island_limits(tn)
+    total_chunks = sum(max(1, (int(p[4]) + tn - 1) // tn) for p in projections)
+    return max(1, (total_chunks + max_chunks - 1) // max_chunks)
+
+
 def compile_planned_w4_islands_batch(
     islands: Sequence[tuple[str, str, int, list[W4ProjectionSpec]]],
     *,
@@ -368,18 +793,31 @@ def compile_planned_w4_islands_batch(
     Shared by both `export_llm_litenpu.py` and `rewrite_onnx_llm_litenpu.py`.
     """
     shard_target = par_prof.tensor_shard_max_shards if par_prof.tensor_shard_enabled else 1
+    max_shards = min(
+        MAX_PARALLEL_SHARDS_HARD_LIMIT,
+        max(1, int(getattr(par_prof, "max_parallel_shards", MAX_PARALLEL_SHARDS_HARD_LIMIT))),
+    )
     strip_batch_enable = bool(par_prof.row_strip_enabled and par_prof.row_strip_batch_across_cores)
 
     raw_jobs: list[tuple[bytes, HardwareConfig, str, str]] = []
     planned: list[tuple[str, list[tuple[str, str, list[ShardOutputBinding], int]]]] = []
     for island_key, file_stem, in_d, projs_packed in islands:
+        min_shards = _w4_island_min_shards(projs_packed, tile_n=hw_cfg.tile_n)
+        eff_num_shards = max(1, int(shard_target), int(min_shards))
+        if eff_num_shards > max_shards:
+            raise ValueError(
+                f"Island '{island_key}' requires at least {min_shards} tensor shards to satisfy "
+                f"v6 u16 out_c / per-step template limits (tile_n={hw_cfg.tile_n}), but "
+                f"max_parallel_shards={max_shards}."
+            )
         shard_specs = plan_llm_w4_island_shards(
             projs_packed,
             tile_n=hw_cfg.tile_n,
-            num_shards=shard_target,
+            num_shards=eff_num_shards,
             min_out_channels=par_prof.tensor_shard_min_out_channels,
             min_macs=par_prof.tensor_shard_min_macs,
             prefer_sibling_split=par_prof.tensor_shard_prefer_sibling_split,
+            min_required_shards=min_shards,
         )
         shard_entries: list[tuple[str, str, list[ShardOutputBinding], int]] = []
         if len(shard_specs) == 1:
@@ -570,6 +1008,7 @@ def plan_llm_w4_island_shards(
     min_out_channels: int,
     min_macs: int,
     prefer_sibling_split: bool = True,
+    min_required_shards: int = 1,
 ) -> list[tuple[list[W4ProjectionSpec], list[ShardOutputBinding]]]:
     """Partition prepacked W4A8 island projections across `<= num_shards` cores at 0-ULP & 1x VRAM.
 
@@ -581,19 +1020,24 @@ def plan_llm_w4_island_shards(
         0-ULP equality with the unsharded single-core island.
       * Sibling-projection islands (e.g. `gate_proj` + `up_proj` on 2 cores) assign 1 whole
         projection per shard (`OUT_MAP_WHOLE`) for 100% zero-copy on both Prefill and Decode.
+      * `min_required_shards > 1` forces splitting even below policy thresholds so that every
+        shard respects the v6 u16 `out_c` / template / reloc per-package limits.
     """
     if not projections:
         return []
     unsharded = [(list(projections), [ShardOutputBinding(j, OUT_MAP_WHOLE) for j in range(len(projections))])]
-    p_req = int(num_shards)
+    p_req = max(int(num_shards), max(1, int(min_required_shards)))
     if p_req <= 1:
         return unsharded
 
     n_dims = [int(p[4]) for p in projections]
     total_n = sum(n_dims)
     k_dim = int(projections[0][5])
-    if total_n < int(min_out_channels) or (total_n * k_dim) < int(min_macs):
+    if int(min_required_shards) <= 1 and (
+        total_n < int(min_out_channels) or (total_n * k_dim) < int(min_macs)
+    ):
         return unsharded
+    _, max_shard_channels = _w4_island_limits(tile_n)
 
     # Fast zero-copy sibling split (e.g., gate_proj || up_proj on 2 cores).
     if (
@@ -601,6 +1045,7 @@ def plan_llm_w4_island_shards(
         and len(projections) == p_req
         and min(n_dims) > 0
         and float(max(n_dims)) <= 1.25 * float(min(n_dims))
+        and max(n_dims) <= max_shard_channels
     ):
         return [
             ([projections[s]], [ShardOutputBinding(s, OUT_MAP_WHOLE)])
@@ -678,87 +1123,285 @@ def plan_llm_w4_island_shards(
 # Portable `genai_config.json` Synthesis & Normalization                      #
 # --------------------------------------------------------------------------- #
 
+_STATE_FAMILY_FILTERS = ("past_key", "past_value", "present_key", "present_value",
+                         "past_conv", "past_recurrent", "present_conv", "present_recurrent")
+_GENAI_INPUT_TEMPLATE_FAMILIES = {
+    "past_key_names": "past_key",
+    "past_value_names": "past_value",
+    "past_conv_names": "past_conv",
+    "past_recurrent_names": "past_recurrent",
+}
+_GENAI_OUTPUT_TEMPLATE_FAMILIES = {
+    "present_key_names": "present_key",
+    "present_value_names": "present_value",
+    "present_conv_names": "present_conv",
+    "present_recurrent_names": "present_recurrent",
+}
+_GENAI_DIRECT_INPUT_KEYS = ("input_ids", "inputs_embeds", "attention_mask", "position_ids")
+
+
+def _state_family_names(names: Sequence[str], family: str) -> list[str]:
+    out: list[str] = []
+    for nm in names:
+        l = str(nm).lower()
+        if family == "past_key":
+            ok = "past" in l and (l.endswith(".key") or l.endswith("_key")) and "conv" not in l and "recurrent" not in l
+        elif family == "past_value":
+            ok = "past" in l and (l.endswith(".value") or l.endswith("_value") or l.endswith(".val") or l.endswith("_val")) and "conv" not in l and "recurrent" not in l
+        elif family == "present_key":
+            ok = "present" in l and (l.endswith(".key") or l.endswith("_key")) and "conv" not in l and "recurrent" not in l
+        elif family == "present_value":
+            ok = "present" in l and (l.endswith(".value") or l.endswith("_value") or l.endswith(".val") or l.endswith("_val")) and "conv" not in l and "recurrent" not in l
+        elif family == "past_conv":
+            ok = "past" in l and "conv" in l
+        elif family == "past_recurrent":
+            ok = "past" in l and "recurrent" in l
+        elif family == "present_conv":
+            ok = "present" in l and "conv" in l
+        elif family == "present_recurrent":
+            ok = "present" in l and "recurrent" in l
+        else:
+            ok = False
+        if ok:
+            out.append(str(nm))
+    return out
+
+
+def _template_from_state_name(name: str) -> str | None:
+    matches = list(re.finditer(r"(?<!\d)(\d+)(?!\d)", name))
+    if not matches:
+        return None
+    start, end = matches[-1].span(1)
+    return f"{name[:start]}%d{name[end:]}"
+
+
+def _validate_state_template(tmpl: Any, family_names: Sequence[str]) -> bool:
+    if not isinstance(tmpl, str) or tmpl.count("%d") != 1 or not family_names:
+        return False
+    prefix, suffix = tmpl.split("%d")
+    ids: list[int] = []
+    for nm in family_names:
+        if not nm.startswith(prefix) or (suffix and not nm.endswith(suffix)):
+            return False
+        end = len(nm) - len(suffix) if suffix else len(nm)
+        mid = nm[len(prefix) : end]
+        if not mid.isdigit():
+            return False
+        ids.append(int(mid))
+    if len(set(ids)) != len(ids):
+        return False
+    return {tmpl % i for i in ids} == set(family_names)
+
+
+def _discover_state_template(family_names: Sequence[str]) -> str | None:
+    if not family_names:
+        return None
+    candidates = [_template_from_state_name(nm) for nm in family_names]
+    candidates.append(_template_from_state_name(family_names[0]))
+    for tmpl in candidates:
+        if tmpl is not None and _validate_state_template(tmpl, family_names):
+            return tmpl
+    return None
+
+
+def _derive_genai_graph_io(onnx_path: Path) -> dict[str, Any]:
+    m = onnx.load(str(onnx_path), load_external_data=False)
+    in_names = [i.name for i in m.graph.input]
+    out_names = [o.name for o in m.graph.output]
+    in_set = set(in_names)
+    out_set = set(out_names)
+    in_families = {fam: _state_family_names(in_names, fam) for fam in _STATE_FAMILY_FILTERS}
+    out_families = {fam: _state_family_names(out_names, fam) for fam in _STATE_FAMILY_FILTERS}
+    templates: dict[str, str] = {}
+    for fam in _STATE_FAMILY_FILTERS:
+        fam_names = in_families[fam] if fam.startswith("past_") else out_families[fam]
+        tmpl = _discover_state_template(fam_names)
+        if tmpl is not None:
+            templates[fam] = tmpl
+
+    inputs_cfg: dict[str, str] = {}
+    if "input_ids" in in_set:
+        inputs_cfg["input_ids"] = "input_ids"
+    elif "inputs_embeds" in in_set:
+        inputs_cfg["inputs_embeds"] = "inputs_embeds"
+    else:
+        inputs_cfg["input_ids"] = "input_ids"
+    if "past_key" in templates:
+        inputs_cfg["past_key_names"] = templates["past_key"]
+    if "past_value" in templates:
+        inputs_cfg["past_value_names"] = templates["past_value"]
+    if "past_conv" in templates:
+        inputs_cfg["past_conv_names"] = templates["past_conv"]
+    if "past_recurrent" in templates:
+        inputs_cfg["past_recurrent_names"] = templates["past_recurrent"]
+    if "attention_mask" in in_set:
+        inputs_cfg["attention_mask"] = "attention_mask"
+    if "position_ids" in in_set:
+        inputs_cfg["position_ids"] = "position_ids"
+
+    logits_name = "logits" if "logits" in out_names else (out_names[0] if out_names else "logits")
+    outputs_cfg: dict[str, str] = {"logits": logits_name}
+    if "present_key" in templates:
+        outputs_cfg["present_key_names"] = templates["present_key"]
+    if "present_value" in templates:
+        outputs_cfg["present_value_names"] = templates["present_value"]
+    if "present_conv" in templates:
+        outputs_cfg["present_conv_names"] = templates["present_conv"]
+    if "present_recurrent" in templates:
+        outputs_cfg["present_recurrent_names"] = templates["present_recurrent"]
+
+    return {
+        "inputs": inputs_cfg,
+        "outputs": outputs_cfg,
+        "in_names": in_names,
+        "out_names": out_names,
+        "in_set": in_set,
+        "out_set": out_set,
+        "in_families": in_families,
+        "out_families": out_families,
+        "templates": templates,
+    }
+
+
+def _normalize_genai_io_sections(
+    dec_sec: dict[str, Any],
+    graph_io: dict[str, Any],
+    *,
+    repair_existing: bool = False,
+) -> None:
+    in_set = graph_io["in_set"]
+    out_set = graph_io["out_set"]
+    in_families = graph_io["in_families"]
+    out_families = graph_io["out_families"]
+    inputs_default = graph_io["inputs"]
+    outputs_default = graph_io["outputs"]
+
+    raw_inputs = dec_sec.get("inputs")
+    if isinstance(raw_inputs, dict) and raw_inputs:
+        inp = dict(raw_inputs)
+        if repair_existing:
+            for key in _GENAI_DIRECT_INPUT_KEYS:
+                if key in inp and (key not in in_set or inp[key] not in in_set):
+                    inp.pop(key, None)
+            for key, fam in _GENAI_INPUT_TEMPLATE_FAMILIES.items():
+                if key in inp and not _validate_state_template(inp[key], in_families[fam]):
+                    inp.pop(key, None)
+            for key, val in inputs_default.items():
+                if key not in inp:
+                    inp[key] = val
+            if "input_ids" not in in_set:
+                inp.pop("input_ids", None)
+            if "inputs_embeds" not in in_set:
+                inp.pop("inputs_embeds", None)
+        dec_sec["inputs"] = inp
+    else:
+        dec_sec["inputs"] = deepcopy(inputs_default)
+
+    raw_outputs = dec_sec.get("outputs")
+    if isinstance(raw_outputs, dict) and raw_outputs:
+        out = dict(raw_outputs)
+        if repair_existing:
+            if "logits" in out and out["logits"] not in out_set:
+                out.pop("logits", None)
+            for key, fam in _GENAI_OUTPUT_TEMPLATE_FAMILIES.items():
+                if key in out and not _validate_state_template(out[key], out_families[fam]):
+                    out.pop(key, None)
+            for key, val in outputs_default.items():
+                if key not in out:
+                    out[key] = val
+        dec_sec["outputs"] = out
+    else:
+        dec_sec["outputs"] = deepcopy(outputs_default)
+
+
+def _default_genai_search_cfg(ctx_len: int) -> dict[str, Any]:
+    return {
+        "do_sample": False,
+        "early_stopping": True,
+        "length_penalty": 1.0,
+        "max_length": min(ctx_len, 4096),
+        "min_length": 0,
+        "num_beams": 1,
+        "num_return_sequences": 1,
+        "past_present_share_buffer": False,
+        "repetition_penalty": 1.0,
+        "temperature": 1.0,
+        "top_k": 50,
+        "top_p": 0.9,
+    }
+
+
 def build_genai_config_dict(
     onnx_path: Path,
     llm_cfg: dict[str, Any],
     existing_genai_cfg: dict[str, Any] | None = None,
     *,
     max_seq_len: int | None = None,
+    repair_existing_io: bool = False,
 ) -> dict[str, Any]:
     """Build or normalize a portable `genai_config.json` dict matching `model.onnx` IO.
 
-    When `existing_genai_cfg` already defines `model.decoder.inputs` or `outputs`
-    (e.g., upstream `onnxruntime-genai` models with packed KV / `seqlens_k` /
-    `past_present_share_buffer`), those mappings are preserved intact while
-    `filename` is normalized and any machine-local `custom_ops_library` path is
-    removed so the on-disk JSON stays 100% portable.
+    Model type is normalized to an onnxruntime-genai **text decoder** type
+    (e.g. Gemma3 `gemma3`/`gemma3_text` -> `gemma3_text`, Qwen3.5 -> `qwen3_5_text`).
+    Input/output mappings are derived from the actual `model.onnx` tensors
+    (including `inputs_embeds`-only decoders and hybrid conv/recurrent state
+    templates). Existing config mappings are preserved by default (upstream
+    packed KV/custom fields); pass `repair_existing_io=True` (used by
+    `ensure_genai_config`) to validate/drop stale standard mappings against the
+    graph and fill missing graph-derived mappings. Machine-local
+    `custom_ops_library` paths are always removed.
     """
-    m = onnx.load(str(onnx_path), load_external_data=False)
-    in_names = [i.name for i in m.graph.input]
-    out_names = [o.name for o in m.graph.output]
-    in_set = set(in_names)
-
-    past_key_fmt = "past_key_values.%d.key"
-    past_val_fmt = "past_key_values.%d.value"
-    pres_key_fmt = "present.%d.key"
-    pres_val_fmt = "present.%d.value"
-    for nm in in_names:
-        if "past" in nm and "0" in nm and (
-            nm.endswith(".key") or nm.endswith("_key")
-            or ("key" in nm and not nm.endswith("value") and not nm.endswith("values"))
-        ):
-            past_key_fmt = nm.replace("0", "%d", 1)
-            break
-    for nm in in_names:
-        if "past" in nm and "0" in nm and (
-            nm.endswith(".value") or nm.endswith("_value") or nm.endswith(".val")
-        ):
-            past_val_fmt = nm.replace("0", "%d", 1)
-            break
-    for nm in out_names:
-        if "present" in nm and "0" in nm and (
-            nm.endswith(".key") or nm.endswith("_key")
-            or ("key" in nm and not nm.endswith("value"))
-        ):
-            pres_key_fmt = nm.replace("0", "%d", 1)
-            break
-    for nm in out_names:
-        if "present" in nm and "0" in nm and (
-            nm.endswith(".value") or nm.endswith("_value") or nm.endswith(".val")
-        ):
-            pres_val_fmt = nm.replace("0", "%d", 1)
-            break
-
-    inputs_cfg: dict[str, str] = {
-        "input_ids": "input_ids",
-        "past_key_names": past_key_fmt,
-        "past_value_names": past_val_fmt,
-    }
-    if "attention_mask" in in_set:
-        inputs_cfg["attention_mask"] = "attention_mask"
-    if "position_ids" in in_set:
-        inputs_cfg["position_ids"] = "position_ids"
-
-    logits_name = "logits" if "logits" in out_names else out_names[0]
-    outputs_cfg: dict[str, str] = {
-        "logits": logits_name,
-        "present_key_names": pres_key_fmt,
-        "present_value_names": pres_val_fmt,
-    }
+    onnx_path = Path(onnx_path)
+    graph_io = _derive_genai_graph_io(onnx_path)
+    genai_type = genai_model_type_for_config(llm_cfg)
 
     if existing_genai_cfg is not None:
         cfg = deepcopy(existing_genai_cfg)
         model_sec = cfg.setdefault("model", {})
         dec_sec = model_sec.setdefault("decoder", {})
+        model_sec["type"] = genai_type
         dec_sec["filename"] = onnx_path.name
         sess_opts = dec_sec.setdefault("session_options", {})
         sess_opts.pop("custom_ops_library", None)
+        sess_opts.pop("custom_ops_libraries", None)
         sess_opts.setdefault("log_id", "onnxruntime-genai")
         sess_opts.setdefault("provider_options", [])
-        if not dec_sec.get("inputs"):
-            dec_sec["inputs"] = inputs_cfg
-        if not dec_sec.get("outputs"):
-            dec_sec["outputs"] = outputs_cfg
+
+        # Fill missing decoder geometry from the manifest config while preserving
+        # existing values the caller already supplied.
+        geometry_defaults = {
+            "head_size": llm_cfg.get("head_dim"),
+            "hidden_size": llm_cfg.get("hidden_size"),
+            "num_attention_heads": llm_cfg.get("num_attention_heads"),
+            "num_hidden_layers": llm_cfg.get("num_hidden_layers"),
+            "num_key_value_heads": llm_cfg.get("num_key_value_heads"),
+        }
+        for key, val in geometry_defaults.items():
+            if key not in dec_sec and val is not None:
+                dec_sec[key] = int(val)
+        if "context_length" not in model_sec and llm_cfg.get("max_position_embeddings") is not None:
+            model_sec["context_length"] = int(llm_cfg["max_position_embeddings"])
+        raw_eos = llm_cfg.get("eos_token_ids", [2])
+        eos_list = sorted(
+            {int(x) for x in raw_eos} if isinstance(raw_eos, (list, tuple)) else {int(raw_eos)}
+        )
+        if "eos_token_id" not in model_sec and eos_list:
+            model_sec["eos_token_id"] = eos_list if len(eos_list) > 1 else eos_list[0]
+        if "bos_token_id" not in model_sec:
+            model_sec["bos_token_id"] = (
+                int(llm_cfg["bos_token_id"]) if llm_cfg.get("bos_token_id") is not None else eos_list[0]
+            )
+        if "pad_token_id" not in model_sec:
+            model_sec["pad_token_id"] = eos_list[0]
+        if "vocab_size" not in model_sec and llm_cfg.get("vocab_size") is not None:
+            model_sec["vocab_size"] = int(llm_cfg["vocab_size"])
+        ctx_len = int(model_sec.get("context_length", llm_cfg.get("max_position_embeddings", 4096)))
+        if not isinstance(cfg.get("search"), dict):
+            cfg["search"] = _default_genai_search_cfg(ctx_len)
+
+        _normalize_genai_io_sections(
+            dec_sec, graph_io, repair_existing=bool(repair_existing_io)
+        )
         if max_seq_len is not None and max_seq_len > 0:
             cur_ctx = int(model_sec.get("context_length", max_seq_len))
             clamped_ctx = min(cur_ctx, int(max_seq_len))
@@ -768,8 +1411,6 @@ def build_genai_config_dict(
                 search_sec["max_length"] = min(int(search_sec["max_length"]), clamped_ctx)
         return cfg
 
-    raw_type = str(llm_cfg.get("model_type", "llama")).lower()
-    genai_type = _KNOWN_GENAI_MODEL_TYPES.get(raw_type, "llama")
     raw_eos = llm_cfg.get("eos_token_ids", [2])
     eos_set: set[int] = set(int(x) for x in raw_eos) if isinstance(raw_eos, (list, tuple)) else {int(raw_eos)}
     tok_json = onnx_path.parent / "tokenizer.json"
@@ -801,8 +1442,8 @@ def build_genai_config_dict(
                 "filename": onnx_path.name,
                 "head_size": int(llm_cfg["head_dim"]),
                 "hidden_size": int(llm_cfg["hidden_size"]),
-                "inputs": inputs_cfg,
-                "outputs": outputs_cfg,
+                "inputs": graph_io["inputs"],
+                "outputs": graph_io["outputs"],
                 "num_attention_heads": int(llm_cfg["num_attention_heads"]),
                 "num_hidden_layers": int(llm_cfg["num_hidden_layers"]),
                 "num_key_value_heads": int(llm_cfg["num_key_value_heads"]),
@@ -812,21 +1453,254 @@ def build_genai_config_dict(
             "type": genai_type,
             "vocab_size": int(llm_cfg["vocab_size"]),
         },
-        "search": {
-            "do_sample": False,
-            "early_stopping": True,
-            "length_penalty": 1.0,
-            "max_length": min(ctx_len, 4096),
-            "min_length": 0,
-            "num_beams": 1,
-            "num_return_sequences": 1,
-            "past_present_share_buffer": False,
-            "repetition_penalty": 1.0,
-            "temperature": 1.0,
-            "top_k": 50,
-            "top_p": 0.9,
-        },
+        "search": _default_genai_search_cfg(ctx_len),
     }
+
+
+# --------------------------------------------------------------------------- #
+# GenAI Bundle Compatibility Preflight & Truthful Pure-ORT Fallback           #
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class GenaiBundleCompatibility:
+    """Pure static compatibility check result for the onnxruntime-genai path."""
+    supported: bool
+    model_type: str
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "supported": bool(self.supported),
+            "model_type": self.model_type,
+            "reasons": list(self.reasons),
+        }
+
+
+def genai_pure_ort_fallback_hint(bundle_dir: Path | str | None = None) -> str:
+    """Return copy-pasteable pure-ORT runner/chat commands for unsupported bundles."""
+    bdir = str(bundle_dir) if bundle_dir is not None else "<bundle_dir>"
+    return (
+        "Use the pure onnxruntime path instead (full input_ids/hybrid-GDN/vision support):\n"
+        f"  python3 demo/app_common/llm/run_ort_llm_litenpu.py --bundle-dir {bdir} "
+        "--plugin <liblitenpu_ort.so> --uri npu:// --prompt \"...\" "
+        "[--image <image.png> for Qwen3.5 vision bundles]\n"
+        f"  python3 demo/app_common/llm/chat_ort_litenpu.py --bundle-dir {bdir} "
+        "--plugin <liblitenpu_ort.so> --uri npu://"
+    )
+
+
+class GenaiBundleError(RuntimeError):
+    """Clean GenAI runner configuration/preflight error (no traceback in CLIs)."""
+
+
+class GenaiUnsupportedBundleError(GenaiBundleError):
+    """Raised before `og.Config`/`og.Model` when a bundle cannot use GenAI."""
+
+    def __init__(
+        self,
+        compatibility: GenaiBundleCompatibility,
+        bundle_dir: Path | None = None,
+    ) -> None:
+        self.compatibility = compatibility
+        self.bundle_dir = bundle_dir
+        detail = "\n".join(f"  - {r}" for r in compatibility.reasons) or "  - unsupported bundle"
+        super().__init__(
+            f"onnxruntime-genai path does not support this bundle:\n{detail}\n"
+            f"{genai_pure_ort_fallback_hint(bundle_dir)}"
+        )
+
+
+def inspect_genai_bundle(bundle_dir: Path) -> GenaiBundleCompatibility:
+    """Statically inspect bundle metadata/model IO for GenAI Generator compatibility.
+
+    Detects known runtime/bundle incompatibilities without importing
+    `onnxruntime_genai` or constructing `og.Config`/`og.Model`:
+      * hybrid GDN / linear-attention state layouts (`state_layout=hybrid_gdn`,
+        `layer_types` containing `linear_attention`, conv/recurrent states),
+      * vision/multimodal bundles (`vision_encoder_model`, `vision_config`,
+        `image_token_id`),
+      * `inputs_embeds`-only decoders / separate `embed_tokens_model` sidecars,
+      * special scalar `num_logits_to_keep` graph inputs,
+      * unknown/unsupported `model_type` values.
+    """
+    bundle_dir = Path(bundle_dir)
+    reasons: list[str] = []
+
+    manifest: dict[str, Any] = {}
+    manifest_p = bundle_dir / "llm_manifest.json"
+    if manifest_p.is_file():
+        try:
+            raw_manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+            if isinstance(raw_manifest, dict):
+                manifest = raw_manifest
+        except Exception as exc:
+            reasons.append(f"failed to parse llm_manifest.json: {exc}")
+    lcfg = manifest.get("llm_config") if isinstance(manifest.get("llm_config"), dict) else {}
+
+    hf_cfg: dict[str, Any] = {}
+    cfg_p = bundle_dir / "config.json"
+    if cfg_p.is_file():
+        try:
+            raw_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            if isinstance(raw_cfg, dict):
+                hf_cfg = raw_cfg
+        except Exception:
+            hf_cfg = {}
+    text_cfg = hf_cfg.get("text_config") if isinstance(hf_cfg.get("text_config"), dict) else {}
+
+    existing_type = ""
+    genai_p = bundle_dir / "genai_config.json"
+    if genai_p.is_file():
+        try:
+            raw_g = json.loads(genai_p.read_text(encoding="utf-8"))
+            msec = raw_g.get("model") if isinstance(raw_g, dict) else None
+            if isinstance(msec, dict):
+                existing_type = normalize_model_type(msec.get("type"), default="")
+        except Exception:
+            existing_type = ""
+
+    raw_top = normalize_model_type(
+        lcfg.get("model_type") if lcfg.get("model_type") is not None else hf_cfg.get("model_type"),
+        default="",
+    )
+    raw_text = normalize_model_type(
+        lcfg.get("text_model_type") if lcfg.get("text_model_type") is not None else text_cfg.get("model_type"),
+        default="",
+    )
+    if not raw_top and not raw_text:
+        raw_top = existing_type
+
+    for role, candidate in (("model_type", raw_top), ("text_model_type", raw_text)):
+        if candidate and candidate not in _KNOWN_GENAI_MODEL_TYPES:
+            reasons.append(
+                f"unsupported {role} '{candidate}' for onnxruntime-genai "
+                "(supported text decoders include qwen2, qwen3, gemma3_text, llama)"
+            )
+    model_type = genai_model_type_for_config({"model_type": raw_top, "text_model_type": raw_text})
+    if not raw_top and not raw_text:
+        reasons.append("missing model_type metadata for onnxruntime-genai")
+
+    layer_types: list[Any] = []
+    for src in (lcfg, hf_cfg, text_cfg):
+        if isinstance(src, dict) and isinstance(src.get("layer_types"), (list, tuple)) and src.get("layer_types"):
+            layer_types = list(src["layer_types"])
+            break
+    state_layout = str(
+        lcfg.get("state_layout") or manifest.get("state_layout") or hf_cfg.get("state_layout") or ""
+    ).strip().lower()
+    linear_layers = [str(t) for t in layer_types if "linear" in str(t).lower()]
+    linear_fields = {
+        k: int(v)
+        for k, v in {
+            "linear_num_key_heads": lcfg.get("linear_num_key_heads", text_cfg.get("linear_num_key_heads")),
+            "linear_num_value_heads": lcfg.get("linear_num_value_heads", text_cfg.get("linear_num_value_heads")),
+            "linear_conv_kernel_dim": lcfg.get("linear_conv_kernel_dim", text_cfg.get("linear_conv_kernel_dim")),
+        }.items()
+        if v is not None and int(v) > 0
+    }
+    full_interval = int(lcfg.get("full_attention_interval", text_cfg.get("full_attention_interval", 0)) or 0)
+    hybrid_manifest = bool(
+        state_layout == STATE_LAYOUT_HYBRID_GDN
+        or linear_layers
+        or linear_fields
+        or full_interval > 0
+    )
+
+    vision_sidecar = manifest.get("vision_encoder_model")
+    vision_config = lcfg.get("vision_config") or text_cfg.get("vision_config") or hf_cfg.get("vision_config")
+    image_token_present = any(
+        src.get("image_token_id") is not None for src in (lcfg, text_cfg, hf_cfg)
+    )
+    vision_bundle = bool(vision_sidecar or vision_config or image_token_present)
+
+    in_names: list[str] = []
+    out_names: list[str] = []
+    graph_ok = False
+    model_p = bundle_dir / "model.onnx"
+    if model_p.is_file():
+        try:
+            m = onnx.load(str(model_p), load_external_data=False)
+            in_names = [i.name for i in m.graph.input]
+            out_names = [o.name for o in m.graph.output]
+            graph_ok = True
+        except Exception as exc:
+            reasons.append(f"failed to load model.onnx: {exc}")
+    else:
+        reasons.append(f"model.onnx not found in bundle: {model_p}")
+
+    in_set = set(in_names)
+    out_set = set(out_names)
+    has_input_ids = "input_ids" in in_set
+    inputs_embeds_only = "inputs_embeds" in in_set and not has_input_ids
+    has_num_logits_to_keep = "num_logits_to_keep" in in_set
+    embed_sidecar = manifest.get("embed_tokens_model")
+    hybrid_graph_states = any(
+        str(nm).lower().startswith(("past_conv", "past_recurrent")) for nm in in_names
+    ) or any(str(nm).lower().startswith(("present_conv", "present_recurrent")) for nm in out_names)
+
+    if hybrid_manifest or hybrid_graph_states:
+        details: list[str] = []
+        if state_layout == STATE_LAYOUT_HYBRID_GDN:
+            details.append("state_layout=hybrid_gdn")
+        if linear_layers:
+            details.append(f"layer_types contains {len(linear_layers)} linear_attention layer(s)")
+        if linear_fields:
+            details.append(", ".join(f"{k}={v}" for k, v in linear_fields.items()))
+        if full_interval > 0:
+            details.append(f"full_attention_interval={full_interval}")
+        if hybrid_graph_states:
+            details.append("model.onnx uses past_conv/past_recurrent fixed states")
+        reasons.append(
+            "hybrid linear-attention / GDN state layout is unsupported by the current "
+            f"GenAI Generator bundle/runner ({'; '.join(details)})"
+        )
+
+    if vision_bundle:
+        v_details: list[str] = []
+        if vision_sidecar:
+            v_details.append(f"vision_encoder_model={vision_sidecar}")
+        if vision_config:
+            v_details.append("vision_config present")
+        if image_token_present:
+            v_details.append("image_token_id present")
+        reasons.append(
+            "vision/multimodal image input is unsupported by the GenAI bundle/runner "
+            f"({'; '.join(v_details)}); use run_ort_llm_litenpu.py --image <path>"
+        )
+
+    if embed_sidecar or inputs_embeds_only:
+        e_details: list[str] = []
+        if embed_sidecar:
+            e_details.append(f"embed_tokens_model={embed_sidecar}")
+        if inputs_embeds_only:
+            e_details.append("model.onnx requires inputs_embeds with no input_ids")
+        reasons.append(
+            "decoder is not token-id driven for the GenAI Generator "
+            f"({'; '.join(e_details)})"
+        )
+
+    if has_num_logits_to_keep:
+        reasons.append(
+            "model.onnx requires scalar num_logits_to_keep input "
+            "(onnxruntime-genai feeds an incompatible shape)"
+        )
+
+    if graph_ok and "logits" not in out_set:
+        reasons.append("model.onnx has no 'logits' output")
+
+    return GenaiBundleCompatibility(
+        supported=not reasons,
+        model_type=model_type,
+        reasons=tuple(reasons),
+    )
+
+
+def require_genai_bundle_supported(bundle_dir: Path) -> GenaiBundleCompatibility:
+    """Return compatibility info or raise `GenaiUnsupportedBundleError` with ORT hint."""
+    compat = inspect_genai_bundle(bundle_dir)
+    if not compat.supported:
+        raise GenaiUnsupportedBundleError(compat, Path(bundle_dir))
+    return compat
 
 
 # --------------------------------------------------------------------------- #
@@ -911,14 +1785,93 @@ def query_device_telemetry(lib_so: Path, uri: str) -> dict[str, Any] | None:
         return None
 
 
-def format_chat_prompt(prompt: str, bundle_dir: Path, raw_prompt: bool = False) -> str:
-    """Format a single-turn chat prompt using the shared `chat_common` template protocol."""
+def format_chat_prompt(
+    prompt: str,
+    bundle_dir: Path,
+    raw_prompt: bool = False,
+    *,
+    thinking: bool = False,
+    effort: str | None = None,
+    num_images: int = 0,
+) -> str:
+    """Format a single-turn chat prompt using the shared `chat_common` template protocol.
+
+    When `num_images > 0`, each image emits the Qwen3.5 chat-template content
+    placeholder `<|vision_start|><|image_pad|><|vision_end|>` before the user
+    text (images-first convention matching content list `[image, text]`). The
+    text-only path (`num_images == 0`) is byte-identical to previous behavior.
+    """
+    n_img = int(num_images)
+    if n_img < 0:
+        raise ValueError(f"num_images must be >= 0, got {num_images}.")
     if raw_prompt:
+        if n_img > 0:
+            raise ValueError("Raw prompts cannot be combined with image inputs; use chat formatting.")
         return prompt
     spec = detect_chat_template(Path(bundle_dir))
     if spec.family == "plain":
+        if n_img > 0:
+            raise ValueError(
+                "Image prompt formatting requires a chatml chat template "
+                "(Qwen3.5 multimodal); bundle template family is 'plain'."
+            )
         return prompt
-    return spec.format_first_turn(ChatConfig.system_prompt, prompt)
+    user_content = prompt
+    if n_img > 0:
+        if spec.family != "chatml":
+            raise ValueError(
+                f"Image prompt formatting requires a chatml chat template; got family "
+                f"'{spec.family}'."
+            )
+        user_content = (IMAGE_CONTENT_PLACEHOLDER * n_img) + prompt
+    return spec.format_first_turn(
+        ChatConfig.system_prompt,
+        user_content,
+        thinking=thinking,
+        effort=effort,
+    )
+
+
+def _select_manifest_island_records(
+    manifest: dict[str, Any],
+    *,
+    max_layers_check: int,
+    include_lm_head: bool = True,
+) -> list[dict[str, Any]]:
+    """Select decoder islands up to `max_layers_check` plus the `lm_head` island.
+
+    Rewrite manifests keep 4 decoder islands per layer followed by the optional
+    `lm_head` island at the end; export manifests use `layers` + `lm_head_island`
+    and do not take this path.
+    """
+    islands = manifest.get("islands")
+    if not isinstance(islands, list):
+        return []
+    records = [rec for rec in islands if isinstance(rec, dict)]
+    n_decoder = max(1, int(max_layers_check)) * 4
+    selected = list(records[:n_decoder])
+    if not include_lm_head:
+        return selected
+
+    lm_head_rec: dict[str, Any] | None = None
+    for rec in records:
+        if str(rec.get("name", "")) == "lm_head":
+            lm_head_rec = rec
+            break
+    if lm_head_rec is None:
+        for rec in records:
+            outputs = rec.get("outputs")
+            if not isinstance(outputs, list):
+                continue
+            if any(
+                isinstance(out, dict) and str(out.get("orig_output", "")) == "logits"
+                for out in outputs
+            ):
+                lm_head_rec = rec
+                break
+    if lm_head_rec is not None and all(rec is not lm_head_rec for rec in selected):
+        selected.append(lm_head_rec)
+    return selected
 
 
 def verify_bundle_hw_parity(
@@ -928,6 +1881,7 @@ def verify_bundle_hw_parity(
     uri: str,
     max_layers_check: int = 2,
     seq_lens: tuple[int, ...] = (1, 35),
+    include_lm_head: bool = True,
 ) -> dict[str, Any]:
     """Verify 0-ULP bit-exact parity between live ORT `LiteNPUSubgraph` and `GoldenTileEmulator`."""
     from onnx import TensorProto, helper
@@ -960,19 +1914,26 @@ def verify_bundle_hw_parity(
     probe_islands: list[
         tuple[str, str, str, list[dict[str, Any]] | None, int, list[tuple[str, int, float]]]
     ] = []
+
+    def _append_island_record(rec: dict[str, Any]) -> None:
+        shards_rec = rec.get("shards") if int(rec.get("num_shards", 1)) >= 2 else None
+        probe_islands.append((
+            str(rec["name"]),
+            str(rec.get("m1_pkg", "")),
+            str(rec.get("prefill_pkg", "")),
+            shards_rec,
+            int(rec["in_dim"]),
+            [(str(o["name"]), int(o["out_dim"]), float(o["out_scale"])) for o in rec["outputs"]],
+        ))
+
     if "islands" in manifest:
-        n_check = min(len(manifest["islands"]), max(1, int(max_layers_check) * 4))
         n_layers = min(int(manifest["llm_config"]["num_hidden_layers"]), int(max_layers_check))
-        for rec in manifest["islands"][:n_check]:
-            shards_rec = rec.get("shards") if int(rec.get("num_shards", 1)) >= 2 else None
-            probe_islands.append((
-                str(rec["name"]),
-                str(rec.get("m1_pkg", "")),
-                str(rec.get("prefill_pkg", "")),
-                shards_rec,
-                int(rec["in_dim"]),
-                [(str(o["name"]), int(o["out_dim"]), float(o["out_scale"])) for o in rec["outputs"]],
-            ))
+        for rec in _select_manifest_island_records(
+            manifest,
+            max_layers_check=max_layers_check,
+            include_lm_head=include_lm_head,
+        ):
+            _append_island_record(rec)
     else:
         lcfg = manifest["llm_config"]
         d_model = int(lcfg["hidden_size"])
@@ -998,6 +1959,9 @@ def verify_bundle_hw_parity(
                     m1_name = f"layer_{i:02d}_{iname}_m1.pkg.bin"
                     mp_name = f"layer_{i:02d}_{iname}_m{prefill_m}.pkg.bin" if prefill_m > 1 else ""
                     probe_islands.append((f"l{i}_{iname}", m1_name, mp_name, None, in_d, outs_meta))
+        lm_head_rec = manifest.get("lm_head_island")
+        if include_lm_head and isinstance(lm_head_rec, dict):
+            _append_island_record(lm_head_rec)
 
     prev_uri = os.environ.get("LITENPU_DEVICE_URI")
     prev_pkg_dir = os.environ.get("LITENPU_ORT_PKG_DIR")
@@ -1043,6 +2007,10 @@ def verify_bundle_hw_parity(
             so = ort.SessionOptions()
             so.register_custom_ops_library(str(plugin_so))
             sess = ort.InferenceSession(probe_m.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+            # Huge LM-head islands (e.g. 32K-248K vocab) would take minutes if the Python
+            # golden emulator ran every sequence row; still 0-ULP check the full output width
+            # on the first & last row of every requested sequence length.
+            huge_output = max((int(od) for _, od, _ in outs_meta), default=0) > 32768
 
             if shards_rec is not None and len(shards_rec) >= 2:
                 shard_emus = [
@@ -1053,7 +2021,10 @@ def verify_bundle_hw_parity(
                     uq_all = rng.integers(-127, 128, size=(1, seq_len, in_d), dtype=np.int8)
                     u = uq_all.astype(np.float32) * np.float32(unit_in_scale)
                     got_list = sess.run(None, {"u": u})
-                    for r in range(seq_len):
+                    row_indices = (
+                        sorted({0, seq_len - 1}) if huge_output else list(range(seq_len))
+                    )
+                    for r in row_indices:
                         uq = uq_all[0, r : r + 1]
                         for s_i, s_info in enumerate(shards_rec):
                             ref_list = list(shard_emus[s_i].run_multi([uq]).values())
@@ -1083,7 +2054,10 @@ def verify_bundle_hw_parity(
                     uq_all = rng.integers(-127, 128, size=(1, seq_len, in_d), dtype=np.int8)
                     u = uq_all.astype(np.float32) * np.float32(unit_in_scale)
                     got_list = sess.run(None, {"u": u})
-                    for r in range(seq_len):
+                    row_indices = (
+                        sorted({0, seq_len - 1}) if huge_output else list(range(seq_len))
+                    )
+                    for r in row_indices:
                         uq = uq_all[0, r : r + 1]
                         ref_list = list(emu.run_multi([uq]).values())
                         for j, (_, od, osc) in enumerate(outs_meta):

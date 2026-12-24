@@ -8,6 +8,7 @@ This directory contains the zero-PyTorch **userspace W4A8 LLM toolchain and mult
 - **`adapters/`**: Pure library/adapter code — `parallel_policy.py`, `onnxruntime/ep_partitioner.py`, and `onnxruntime/litenpu_ort_custom_op.c` (depending strictly on public `driver/include/litenpu.h` and `adapters/common/litenpu_adapter_io.h`).
 - **`demo/app_common/llm/`** (strict acyclic DAG, **zero cross-imports between `ort` and `genai`**):
   - `llm_common.py`: Pure shared leaf (W4 quantization, tile-N-aligned sharding `plan_llm_w4_island_shards`, portable `genai_config.json`, telemetry, 0-ULP parity).
+  - `qwen35_vision.py`: Pure leaf for Qwen3.5 image input (smart_resize/bicubic/merge-block patchify, lazy host ORT CPU vision encoder wrapper, image placeholder expansion, 3D MRoPE positions, embedding merge; zero sibling imports).
   - `chat_common.py`: Engine-neutral multi-turn chat protocol, template detection, stop-string holdback streamer, `BaseChatSession`, and REPL CLI (zero `onnxruntime` / `onnxruntime_genai` imports).
   - `export_llm_litenpu.py`: SafeTensors -> LiteNPU W4A8 bundle exporter (`--parallel-profile auto|serial|llm_decoder`).
   - `rewrite_onnx_llm_litenpu.py`: Off-the-shelf ONNX LLM -> LiteNPU W4A8 bundle rewriter (`--parallel-profile auto|serial|llm_decoder`).
@@ -80,6 +81,12 @@ python3 demo/app_common/llm/rewrite_onnx_llm_litenpu.py \
   --parallel-profile serial --prefill-m 32 --workers 4
 ```
 
+### Pure-HW LM-Head Offload (`--lm-head-dtype w4`)
+
+Both `rewrite_onnx_llm_litenpu.py --lm-head-dtype w4` (default `keep`) and `export_llm_litenpu.py --lm-head-dtype w4` (default `fp16` for SafeTensors export; `keep`/`w4` for ONNX rewrite) compile the LM head as a dedicated pure-HW W4A8 NPU `lm_head` island with **0 CPU fallback steps**: dense FP16/FP32 weights are quantized with a calibrated per-token unit output scale, while an existing packed `MatMulNBits` LM head is offloaded with its prepacked weights and zero re-quantization loss. The manifest records `lm_head_island` (export) or the `lm_head` island entry (rewrite), and `verify_bundle_hw_parity` includes it alongside the limited decoder-island set (huge-vocab outputs check boundary rows `0` and `seq_len-1` over the full output width).
+
+Large vocabularies are auto-sharded to satisfy v6 plan limits (64-byte templates capped at 64 KiB per step, plus uint16 `out_c`/output headers): `compile_planned_w4_islands_batch` raises each island's shard count to the computed minimum (`max(policy shards, auto-min shards)`). For example, Qwen3.5's `N=248320` at `tile_n=32` needs **8 shards** (the plugin hard cap is `LITENPU_ORT_MAX_SHARDS=8`), while a geometry requiring more shards (e.g. `tile_n=16` needing 16) fails deterministically with a clear error. Sharded LM heads split `N` into tile-N-aligned `OUT_MAP_SLICE_AXIS` output slices with 0-ULP parity.
+
 ---
 
 ## 4. Independent Single-Turn & Multi-Turn Runners (ORT vs GenAI)
@@ -108,9 +115,46 @@ python3 demo/app_common/llm/chat_ort_litenpu.py \
   --turn "/stats"
 ```
 
+### Qwen3.5 Image Input (Single-Turn ORT Runner)
+
+`rewrite_onnx_llm_litenpu.py` copies vision sidecars (`vision_encoder*.onnx` + external `.onnx_data`, `processor_config.json`, `preprocessor_config.json`, `chat_template.jinja`) into the bundle and records `vision_encoder_model` / `processor_config` / `preprocessor_config` (+ `chat_template`) in `llm_manifest.json` when present. The host ORT CPU vision encoder runs once per runner session; image features are merged into decoder `inputs_embeds` with 3D MRoPE positions on the NPU.
+
+```bash
+python3 demo/app_common/llm/run_ort_llm_litenpu.py \
+  --bundle-dir <vision_bundle> \
+  --plugin build/demo_pcie_xcku5p_16_2_FULL_200M/liblitenpu_ort.so \
+  --uri npu:// \
+  --image photo.png --prompt "Describe the image briefly." --max-new-tokens 8
+```
+
+`--image` is repeatable (attached before user text, chatml/Qwen3.5 templates only; rejected with `--raw-prompt`). Effective resize pixels are capped at `min(--image-max-pixels or 262144, processor longest_edge)` (default 512×512 equivalent, <=256 visual tokens; 1080p inputs are safely downscaled). Preprocessing requires `cv2`; `tokenizer.json` and manifest `llm_config` must provide `image_token_id`, `vision_start_token_id`, and `vision_end_token_id`.
+
+#### Multi-Turn Qwen3.5 Image Chat (`chat_ort_litenpu.py`)
+
+The pure-ORT chat demo supports image input with persistent 3D MRoPE `rope_delta` across turns, cached visual features for O(1) fixed-state/KV `/undo`/`/retry` and rebuilds, and whole-turn context eviction that never splits an image token block:
+
+```bash
+python3 demo/app_common/llm/chat_ort_litenpu.py \
+  --bundle-dir <vision_bundle> \
+  --plugin build/demo_pcie_xcku5p_16_2_FULL_200M/liblitenpu_ort.so \
+  --uri npu:// --max-new-tokens 8 \
+  --turn "/image photo.png" \
+  --turn "Describe the image briefly." \
+  --turn "What did I just show you?" \
+  --turn "/stats"
+```
+
+- `--image PATH` (repeatable) attaches image(s) to the first user turn; `--image-max-pixels N` caps per-image pixels (default processor cap / 262144). In the REPL, `/image PATH [PATH...]` queues image(s) for the next user turn, `/image clear` empties pending images, and `/image` / `/image status` prints capability + pending metadata. `/stats` reports `supports_images`, `image_capability`, pending images, `rope_delta`, `images_in_kv`/`image_tokens_in_kv`, and image turn totals; `/history` shows per-turn image paths/grids/token counts.
+- Image input requires a bundle manifest with `vision_encoder_model` (sidecar ONNX + `.onnx_data`), vision token ids in `llm_config`, an `inputs_embeds` decoder with rank-3 `position_ids` + embedding sidecar, a `chatml` template, and the pure-ORT backend. Unsupported bundles/templates/backends (including `chat_genai_litenpu.py`, non-vision Qwen3-0.6B, DeepSeek/Gemma bundles) print a truthful `unsupported` hint and leave pending/KV state unchanged; `--image` on an unsupported model exits with code 2 without running turns.
+- Later text-only turns continue using `past_len + rope_delta` positions; later image turns recompute full-sequence 3D MRoPE positions and prefill only the delta embeddings. Context compaction budgets expanded visual tokens and evicts whole turns (or raises a clear error if a single image turn cannot fit).
+
 ### B. `onnxruntime-genai` Path (`run_genai_litenpu.py` & `chat_genai_litenpu.py`)
 
-Delegates token search/sampling, streaming detokenization, and C++ KV-cache management to `onnxruntime-genai` (`og.Config` / `og.Model` / `og.Generator`), registering `liblitenpu_ort.so` dynamically in memory via `cfg.overlay(...)` so `genai_config.json` on disk stays 100% portable.
+Delegates token search/sampling, streaming detokenization, and C++ KV-cache management to `onnxruntime-genai` (`og.Config` / `og.Model` / `og.Generator`), registering `liblitenpu_ort.so` dynamically in memory via `cfg.overlay(...)` so `genai_config.json` on disk stays 100% portable (zero hardcoded plugin paths).
+
+- **Supported flat text-decoder bundles**: standard KV-cache `qwen2` (including DeepSeek-R1-Distill-Qwen-1.5B), `qwen3`, and `gemma3_text` (Gemma3-1B). `build_genai_config_dict()` builds a portable `genai_config.json` dict matching `model.onnx` IO, normalizes `model.type` to GenAI 0.20 text-decoder types (`gemma3`/`gemma3_text`/`gemma3_vl_text` -> `gemma3_text`, `qwen3_5` -> `qwen3_5_text`, `qwen2` unchanged), sets `filename` to `model.onnx`, and always strips machine-local `custom_ops_library` paths; by default it preserves existing input/output mappings. `ensure_genai_config()` calls it with `repair_existing_io=True` to repair stale `genai_config.json` mappings (dropping graph-invalid standard inputs/outputs and KV/state templates, and filling missing graph-derived ones) while preserving valid upstream/custom fields (e.g. packed KV/search overrides), rewriting the file only when its content changes.
+- **Fail-fast unsupported bundles**: bundles with hybrid linear-attention/GDN state (`state_layout=hybrid_gdn` / `layer_types` linear_attention / `past_conv`/`past_recurrent`), vision/multimodal input (`vision_encoder_model` / `vision_config` / `image_token_id`), `inputs_embeds`-only decoders with `embed_tokens_model` sidecars, scalar `num_logits_to_keep` inputs, or unknown `model_type` values are rejected **before** `og.Config`/`og.Model` creation (exit code 2, clean message + copy-pasteable pure-ORT commands). The current Qwen3.5-0.8B text/vision bundles take this path; use `run_ort_llm_litenpu.py` / `chat_ort_litenpu.py` (including `--image` / `/image`) for Qwen3.5. The `custom_ops_library` overlay path is preflighted against GenAI 0.20's allowed directories (model folder or current working directory; run from repository root with the plugin under `build/` or place it in the bundle).
+- `/thinking`, `/effort`, and `/image` behavior on the GenAI path uses the shared `chat_common` capability-gated protocol (truthful unsupported hints for Gemma/DeepSeek plain templates and for GenAI image input; no fake state changes). GenAI runners format prompts with the shared manual `format_chat_prompt` (not `og.Tokenizer.apply_chat_template`), so thinking-capable chatml prefixes and effort capability hints stay consistent with the pure-ORT path.
 
 ```bash
 # Single-turn generation + 0-ULP silicon parity check
@@ -132,8 +176,19 @@ python3 demo/app_common/llm/chat_genai_litenpu.py \
   --turn "/stats"
 ```
 
-Interactive chat commands (supported identically by both `chat_ort_litenpu.py` and `chat_genai_litenpu.py`):
-`/help`, `/stats`, `/history`, `/undo`, `/retry`, `/clear`, `/system <text>`, `/temp <f>`, `/top_p <f>`, `/top_k <i>`, `/rep <f>`, `/max_tokens <i>`, `/exit`.
+Interactive chat commands (shared REPL protocol for both demos; `/image` is supported by pure-ORT Qwen3.5 vision bundles only and prints a truthful unsupported hint on GenAI/non-vision models):
+`/help`, `/stats`, `/history`, `/undo`, `/retry`, `/clear`, `/system <text>`, `/temp <f>`, `/top_p <f>`, `/top_k <i>`, `/rep <f>`, `/max_tokens <i>`, `/thinking on|off|status`, `/effort low|medium|high|off|status`, `/image [PATH...]|clear|status`, `/exit`.
+
+`/thinking` and `/effort` behavior (truthful capability-gated; manual Jinja-free formatter):
+
+- `/thinking on|off|status`: supported only for chatml templates whose `chat_template` declares `enable_thinking`/`<think>`. The default is **thinking off** (`ChatConfig.thinking=False`, `--no-thinking`). Assistant prompt prefixes follow each template's detected branch polarity:
+  - **Qwen3.5** (`open_on_true`): `thinking=True` → `<|im_start|>assistant\n<think>\n`; `thinking=False` → `<|im_start|>assistant\n<think>\n\n</think>\n\n`.
+  - **Qwen3** (`closed_on_false`): `thinking=True` → `<|im_start|>assistant\n`; `thinking=False` → `<|im_start|>assistant\n<think>\n\n</think>\n\n`.
+  - Plain Qwen2.5/other plain chatml templates keep `<|im_start|>assistant\n` unchanged. The Gemma (`<start_of_turn>`/`<end_of_turn>`) template family emits `<bos>` plus `<start_of_turn>{user|model}\n...<end_of_turn>\n` turns (an optional system prompt is prepended to the first user turn content as `{system}\n\n{user}` — no separate `<system>` token is emitted) and encodes with `template_owns_special_tokens=True` so the tokenizer's auto-BOS never duplicates `<bos>`; it has no `enable_thinking`/`reasoning_effort`, so `/thinking` and `/effort` stay truthfully unsupported. Unsupported models print `THINKING_UNSUPPORTED_HINT` and keep state unchanged.
+  - Per-turn `thinking` settings and assistant prefixes are recorded on `ChatTurnRecord`, so KV rebuild/eviction reproduces historical turns with their original prefixes while the current setting applies to the next/new turn. When streaming, `<think>...</think>` reasoning and tag text are filtered from stdout; the returned `response`/`reasoning` are split (an open-prefix truncated response with no tags is classified as reasoning, not answer).
+- `/effort low|medium|high|off|status`: **currently unsupported** — the manual formatter does not execute Jinja and does not implement native rendering of a template's `reasoning_effort` variable placement/semantics, and it never injects a synthetic `Reasoning effort: ...` system/user directive. `/stats` reports `supports_reasoning_effort=false` and raw scan metadata `template_mentions_reasoning_effort`. Non-off `/effort` (or `--effort`) prints a clear hint explaining either that the template lacks `reasoning_effort` or that it mentions the variable but native template rendering is not implemented; state stays unchanged/off. `ChatConfig.reasoning_effort` normalizes/validates `low|medium|high|off|None` consistently across CLI, REPL, stats, and formatters.
+
+`--thinking`/`--no-thinking` and `--effort` are also accepted by the chat and single-turn runners (capability hints print before generation; `--effort` remains off with a hint when non-off is requested).
 
 ---
 
@@ -173,9 +228,17 @@ LITENPU_HW_URI=npu:// LITENPU_HW_BUILD_DIR=build/demo_pcie_xcku5p_16_2_FULL_200M
     test/test_llm_vram_sharing.py \
     test/test_ort_llm_dynamic_m.py \
     test/test_llm_export_and_7b_scale.py \
+    test/test_llm_lm_head_offload.py \
+    test/test_llm_model_config.py \
+    test/test_llm_qwen35_rewrite.py \
+    test/test_ort_llm_hybrid_state.py \
     test/test_onnx_llm_rewriter.py \
     test/test_ort_genai_litenpu.py \
-    test/test_chat_multi_turn.py
+    test/test_qwen35_image_input.py \
+    test/test_chat_multi_turn.py \
+    test/test_chat_thinking_effort.py \
+    test/test_chat_gemma_template.py \
+    test/test_chat_qwen35_image.py
 ```
 
 ---

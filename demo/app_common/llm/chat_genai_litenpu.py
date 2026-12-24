@@ -52,6 +52,7 @@ from litenpu.demo.app_common.llm.chat_common import (
 )
 from litenpu.demo.app_common.llm.llm_common import (
     SPECIAL_STOP_TOKENS,
+    GenaiBundleError,
     query_device_telemetry,
 )
 from litenpu.demo.app_common.llm.run_genai_litenpu import LitenpuGenaiRunner
@@ -84,7 +85,12 @@ class GenaiMultiTurnBackend:
             self.gen.rewind_to(int(target))
 
     def _detect_kv_dtype(self) -> None:
-        m = onnx.load(str(self.bundle_dir / "model.onnx"), load_external_data=False)
+        try:
+            m = onnx.load(str(self.bundle_dir / "model.onnx"), load_external_data=False)
+        except Exception as exc:
+            raise GenaiBundleError(
+                f"failed to load model.onnx for KV-cache dtype detection: {exc}"
+            ) from exc
         for inp in m.graph.input:
             if "past" in inp.name and inp.type.HasField("tensor_type"):
                 if inp.type.tensor_type.elem_type == TensorProto.FLOAT16:
@@ -112,8 +118,11 @@ class GenaiMultiTurnBackend:
         return self.runner.og.Generator(self.runner.model, params)
 
     def __enter__(self) -> GenaiMultiTurnBackend:
-        self._detect_kv_dtype()
+        # Run bundle preflight (including model.onnx load/validation) before
+        # touching the graph directly, so missing/corrupt models fail cleanly
+        # through GenaiBundleError (CLI exit 2, no traceback).
         self.runner.__enter__()
+        self._detect_kv_dtype()
         assert self.runner.og_tok is not None
         self.eos_ids = set(int(x) for x in self.runner.lcfg.get("eos_token_ids", []))
         try:
@@ -366,16 +375,20 @@ def main(argv: list[str] | None = None) -> int:
         "genai",
         "Interactive & scripted multi-turn LLM chat demo on LiteNPU (onnxruntime-genai).",
     )
-    return run_chat_cli(
-        lambda args, cfg: LitenpuGenaiChatSession(
-            args.bundle_dir,
-            args.plugin,
-            args.uri,
-            config=cfg,
-        ),
-        parser,
-        argv,
-    )
+    try:
+        return run_chat_cli(
+            lambda args, cfg: LitenpuGenaiChatSession(
+                args.bundle_dir,
+                args.plugin,
+                args.uri,
+                config=cfg,
+            ),
+            parser,
+            argv,
+        )
+    except GenaiBundleError as exc:
+        print(f"[chat] {exc}", file=sys.stderr, flush=True)
+        return 2
 
 
 if __name__ == "__main__":

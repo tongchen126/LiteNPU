@@ -14,8 +14,8 @@ a hardware-ready LiteNPU bundle (`model.onnx` + `model.onnx.data` +
 `pkgs/*.pkg.bin` + `llm_manifest.json`) in one command:
 
   * Preserves all host ORT fused kernels (`com.microsoft::GroupQueryAttention`,
-    `SkipSimplifiedLayerNormalization`, `RotaryEmbedding`, embeddings, LM head)
-    intact.
+    `SkipSimplifiedLayerNormalization`, `RotaryEmbedding`, embeddings, LM head
+    when `--lm-head-dtype keep`, the default) intact.
   * Detects decoder linear projections (`com.microsoft::MatMulNBits`, dense
     `MatMul` / `Gemm`), preserving exact 4-bit weights (`B`, `scales`,
     `zero_points`) with zero re-quantization loss whenever `block_size` is
@@ -24,6 +24,11 @@ a hardware-ready LiteNPU bundle (`model.onnx` + `model.onnx.data` +
     (e.g. `gate_proj` + `up_proj`, or unfused `q_proj` + `k_proj` + `v_proj`)
     into a single multi-output `LiteNPUSubgraph` island (`{M=1, M=prefill_m}`
     sibling packages sharing `1x` VRAM BOs).
+  * Under `--lm-head-dtype w4`, compiles the LM head as its own dedicated
+    pure-HW W4A8 `LiteNPUSubgraph` island (`lm_head`): dense FP16/FP32 weights
+    are quantized, existing `MatMulNBits` LM heads reuse their prepacked 4-bit
+    weights with zero re-quantization, and large vocabularies shard along N at
+    `tile_n` boundaries via `OUT_MAP_SLICE_AXIS` (`{M=1, M=prefill_m}` packages).
   * Runs streaming-safe ORT activation tap calibration to compute exact
     1-homogeneous per-token unit output scales (`x @ W^T = alpha * ((x/alpha) @ W^T)`),
     handling both `FLOAT` and `FLOAT16`/`BFLOAT16` activations, inline biases,
@@ -83,8 +88,8 @@ from litenpu.demo.app_common.llm.llm_common import (
     dequant_w4_group_asym,
     download_hub_file,
     load_hf_tokenizer,
-    pack_ort_u4_zero_points,
     quantize_w4_group_asym,
+    resolve_text_config,
 )
 
 
@@ -112,6 +117,12 @@ _ORT_TYPE_TO_NP: dict[str, Any] = {
     "tensor(double)": np.float64,
     "tensor(int64)": np.int64,
     "tensor(int32)": np.int32,
+    "tensor(int16)": np.int16,
+    "tensor(uint32)": np.uint32,
+    "tensor(uint16)": np.uint16,
+    "tensor(uint64)": np.uint64,
+    "tensor(int8)": np.int8,
+    "tensor(uint8)": np.uint8,
     "tensor(bool)": np.bool_,
 }
 
@@ -411,120 +422,143 @@ def _find_lm_head_output_names(graph: onnx.GraphProto) -> set[str]:
     return names
 
 
-def _discover_linear_candidates(
+def _parse_linear_candidate(
+    idx: int,
+    nd: onnx.NodeProto,
+    init_map: dict[str, onnx.TensorProto],
+    base_dir: Path,
+    prod_map: dict[str, tuple[int, onnx.NodeProto]],
+    *,
+    default_block_size: int = 32,
+) -> _LinearCandidate | None:
+    """Parse one `MatMulNBits` / dense `MatMul` / `Gemm` node into a candidate."""
+    if not nd.input or not nd.output:
+        return None
+    x_in = nd.input[0]
+    y_out = nd.output[0]
+    if x_in in init_map:
+        return None
+
+    if nd.op_type == "MatMulNBits" and len(nd.input) >= 3:
+        bits = _get_int_attr(nd, "bits", 4)
+        k_dim = _get_int_attr(nd, "K", 0)
+        n_dim = _get_int_attr(nd, "N", 0)
+        bs = _get_int_attr(nd, "block_size", 32)
+        b_name, s_name = nd.input[1], nd.input[2]
+        if bits != 4 or b_name not in init_map or s_name not in init_map:
+            return None
+        if k_dim < 32 or n_dim < 16:
+            return None
+        if bs in LOWBIT_GROUP_SIZES:
+            if k_dim % bs != 0:
+                return None
+        elif k_dim % default_block_size != 0:
+            return None
+        z_name = nd.input[3] if (len(nd.input) > 3 and nd.input[3]) else None
+        if z_name is not None and z_name not in init_map:
+            return None
+        g_idx_name = nd.input[4] if (len(nd.input) > 4 and nd.input[4]) else None
+        if g_idx_name is not None:
+            if g_idx_name not in init_map:
+                return None
+            g_arr = _load_init_array(init_map[g_idx_name], base_dir).reshape(-1)[:k_dim]
+            if not np.array_equal(g_arr, np.arange(k_dim, dtype=g_arr.dtype) // bs):
+                return None
+        bias_name = nd.input[5] if (len(nd.input) > 5 and nd.input[5]) else None
+        return _LinearCandidate(
+            node_idx=idx,
+            node_name=nd.name or f"nbits_{idx}",
+            op_type="MatMulNBits",
+            x_in=x_in,
+            y_out=y_out,
+            k_dim=k_dim,
+            n_dim=n_dim,
+            block_size=bs,
+            is_nbits=True,
+            nbits_b_name=b_name,
+            nbits_s_name=s_name,
+            nbits_z_name=z_name,
+            bias_name=bias_name,
+        )
+
+    if nd.op_type in ("MatMul", "Gemm") and len(nd.input) >= 2:
+        if nd.op_type == "Gemm":
+            if (
+                _get_int_attr(nd, "transA", 0) != 0
+                or abs(_get_float_attr(nd, "alpha", 1.0) - 1.0) > 1e-6
+                or abs(_get_float_attr(nd, "beta", 1.0) - 1.0) > 1e-6
+            ):
+                return None
+        traced = _trace_const_weight(nd.input[1], init_map, prod_map)
+        if traced is None:
+            return None
+        w_init, w_ops, helper_idxs = traced
+        dims = list(init_map[w_init].dims)
+        if len(dims) != 2:
+            return None
+        # Infer effective [rows, cols] after any Transpose ops in w_ops.
+        r_dim, c_dim = int(dims[0]), int(dims[1])
+        for op_name, perm in w_ops:
+            if op_name == "Transpose":
+                if perm is None or list(perm) == [1, 0]:
+                    r_dim, c_dim = c_dim, r_dim
+        trans_b = (nd.op_type == "Gemm" and _get_int_attr(nd, "transB", 0) != 0)
+        n_dim, k_dim = (r_dim, c_dim) if trans_b else (c_dim, r_dim)
+        if k_dim < 32 or n_dim < 16 or (k_dim % default_block_size) != 0:
+            return None
+        bias_name = nd.input[2] if (nd.op_type == "Gemm" and len(nd.input) > 2 and nd.input[2]) else None
+        return _LinearCandidate(
+            node_idx=idx,
+            node_name=nd.name or f"{nd.op_type.lower()}_{idx}",
+            op_type=nd.op_type,
+            x_in=x_in,
+            y_out=y_out,
+            k_dim=k_dim,
+            n_dim=n_dim,
+            block_size=default_block_size,
+            is_nbits=False,
+            dense_w_init=w_init,
+            dense_ops=w_ops,
+            dense_trans_b=trans_b,
+            bias_name=bias_name,
+            helper_node_indices=helper_idxs,
+        )
+    return None
+
+
+def _scan_linear_candidates(
     graph: onnx.GraphProto,
     init_map: dict[str, onnx.TensorProto],
     base_dir: Path,
     *,
     max_offload_out_features: int = 65536,
     default_block_size: int = 32,
-) -> tuple[list[_LinearCandidate], _LinearCandidate | None]:
-    """Find all eligible decoder linear projections plus an optional dense LM head candidate."""
+) -> tuple[list[_LinearCandidate], list[_LinearCandidate]]:
+    """Find eligible decoder projections and all LM-head linear candidates (dense or MatMulNBits)."""
     prod_map = {out: (idx, nd) for idx, nd in enumerate(graph.node) for out in nd.output if out}
     lm_head_outs = _find_lm_head_output_names(graph)
     decoder_cands: list[_LinearCandidate] = []
-    dense_lm_head: _LinearCandidate | None = None
+    lm_head_cands: list[_LinearCandidate] = []
 
     for idx, nd in enumerate(graph.node):
-        if not nd.input or not nd.output:
-            continue
-        x_in = nd.input[0]
-        y_out = nd.output[0]
-        if x_in in init_map:
-            continue
-
-        cand: _LinearCandidate | None = None
-        if nd.op_type == "MatMulNBits" and len(nd.input) >= 3:
-            bits = _get_int_attr(nd, "bits", 4)
-            k_dim = _get_int_attr(nd, "K", 0)
-            n_dim = _get_int_attr(nd, "N", 0)
-            bs = _get_int_attr(nd, "block_size", 32)
-            b_name, s_name = nd.input[1], nd.input[2]
-            if bits != 4 or b_name not in init_map or s_name not in init_map:
-                continue
-            if k_dim < 32 or n_dim < 16:
-                continue
-            if bs in LOWBIT_GROUP_SIZES:
-                if k_dim % bs != 0:
-                    continue
-            elif k_dim % default_block_size != 0:
-                continue
-            z_name = nd.input[3] if (len(nd.input) > 3 and nd.input[3]) else None
-            if z_name is not None and z_name not in init_map:
-                continue
-            g_idx_name = nd.input[4] if (len(nd.input) > 4 and nd.input[4]) else None
-            if g_idx_name is not None:
-                if g_idx_name not in init_map:
-                    continue
-                g_arr = _load_init_array(init_map[g_idx_name], base_dir).reshape(-1)[:k_dim]
-                if not np.array_equal(g_arr, np.arange(k_dim, dtype=g_arr.dtype) // bs):
-                    continue
-            bias_name = nd.input[5] if (len(nd.input) > 5 and nd.input[5]) else None
-            cand = _LinearCandidate(
-                node_idx=idx,
-                node_name=nd.name or f"nbits_{idx}",
-                op_type="MatMulNBits",
-                x_in=x_in,
-                y_out=y_out,
-                k_dim=k_dim,
-                n_dim=n_dim,
-                block_size=bs,
-                is_nbits=True,
-                nbits_b_name=b_name,
-                nbits_s_name=s_name,
-                nbits_z_name=z_name,
-                bias_name=bias_name,
-            )
-
-        elif nd.op_type in ("MatMul", "Gemm") and len(nd.input) >= 2:
-            if nd.op_type == "Gemm":
-                if (
-                    _get_int_attr(nd, "transA", 0) != 0
-                    or abs(_get_float_attr(nd, "alpha", 1.0) - 1.0) > 1e-6
-                    or abs(_get_float_attr(nd, "beta", 1.0) - 1.0) > 1e-6
-                ):
-                    continue
-            traced = _trace_const_weight(nd.input[1], init_map, prod_map)
-            if traced is None:
-                continue
-            w_init, w_ops, helper_idxs = traced
-            dims = list(init_map[w_init].dims)
-            if len(dims) != 2:
-                continue
-            # Infer effective [rows, cols] after any Transpose ops in w_ops.
-            r_dim, c_dim = int(dims[0]), int(dims[1])
-            for op_name, perm in w_ops:
-                if op_name == "Transpose":
-                    if perm is None or list(perm) == [1, 0]:
-                        r_dim, c_dim = c_dim, r_dim
-            trans_b = (nd.op_type == "Gemm" and _get_int_attr(nd, "transB", 0) != 0)
-            n_dim, k_dim = (r_dim, c_dim) if trans_b else (c_dim, r_dim)
-            if k_dim < 32 or n_dim < 16 or (k_dim % default_block_size) != 0:
-                continue
-            bias_name = nd.input[2] if (nd.op_type == "Gemm" and len(nd.input) > 2 and nd.input[2]) else None
-            cand = _LinearCandidate(
-                node_idx=idx,
-                node_name=nd.name or f"{nd.op_type.lower()}_{idx}",
-                op_type=nd.op_type,
-                x_in=x_in,
-                y_out=y_out,
-                k_dim=k_dim,
-                n_dim=n_dim,
-                block_size=default_block_size,
-                is_nbits=False,
-                dense_w_init=w_init,
-                dense_ops=w_ops,
-                dense_trans_b=trans_b,
-                bias_name=bias_name,
-                helper_node_indices=helper_idxs,
-            )
-
+        cand = _parse_linear_candidate(
+            idx,
+            nd,
+            init_map,
+            base_dir,
+            prod_map,
+            default_block_size=default_block_size,
+        )
         if cand is None:
             continue
-        is_lm_head = (y_out in lm_head_outs) or (cand.n_dim >= max_offload_out_features)
+        is_lm_head = (cand.y_out in lm_head_outs) or (cand.n_dim >= max_offload_out_features)
         if is_lm_head:
-            if not cand.is_nbits and y_out in lm_head_outs:
-                dense_lm_head = cand
+            if cand.y_out in lm_head_outs:
+                if cand.bias_name is not None:
+                    traced_b = _trace_const_bias_1d(cand.bias_name, cand.n_dim, init_map, prod_map, base_dir)
+                    if traced_b is not None:
+                        cand.bias_f32 = traced_b[0]
+                lm_head_cands.append(cand)
             continue
         if cand.bias_name is not None:
             traced_b = _trace_const_bias_1d(cand.bias_name, cand.n_dim, init_map, prod_map, base_dir)
@@ -534,6 +568,26 @@ def _discover_linear_candidates(
             cand.bias_f32 = traced_b[0]
         decoder_cands.append(cand)
 
+    return decoder_cands, lm_head_cands
+
+
+def _discover_linear_candidates(
+    graph: onnx.GraphProto,
+    init_map: dict[str, onnx.TensorProto],
+    base_dir: Path,
+    *,
+    max_offload_out_features: int = 65536,
+    default_block_size: int = 32,
+) -> tuple[list[_LinearCandidate], _LinearCandidate | None]:
+    """Find all eligible decoder linear projections plus an optional dense LM head candidate."""
+    decoder_cands, lm_head_cands = _scan_linear_candidates(
+        graph,
+        init_map,
+        base_dir,
+        max_offload_out_features=max_offload_out_features,
+        default_block_size=default_block_size,
+    )
+    dense_lm_head = next((c for c in lm_head_cands if not c.is_nbits), None)
     return decoder_cands, dense_lm_head
 
 
@@ -549,6 +603,298 @@ def _find_meta_file(search_dirs: list[Path], filename: str) -> Path | None:
     return None
 
 
+def _ort_type_to_np_dtype(ort_type: str, default: Any = np.float32) -> Any:
+    """Map an ORT input/output type string to a numpy (or ml_dtypes) dtype."""
+    dt = _ORT_TYPE_TO_NP.get(str(ort_type))
+    if dt is not None:
+        return dt
+    if str(ort_type) == "tensor(bfloat16)":
+        try:
+            import ml_dtypes  # type: ignore
+
+            return ml_dtypes.bfloat16
+        except ImportError:
+            return np.float16
+    return default
+
+
+def _symbolic_state_dim_size(dim: str) -> int:
+    """Resolve one symbolic ONNX dim on a `past`/state input to an initial length."""
+    low = str(dim).strip().lower()
+    if not low:
+        return 1
+    if low.isdigit():
+        return int(low)
+    # Dynamic KV/state length axes start empty; symbolic batch/head axes use 1.
+    if low in ("s", "t", "l", "seq", "len", "sl", "ctx"):
+        return 0
+    if any(hint in low for hint in ("past", "sequence", "seq", "cache", "length", "context")):
+        return 0
+    return 1
+
+
+def _initial_state_shape_for_input(
+    name: str,
+    shape: Any,
+    *,
+    fallback_n_kv: int = 1,
+    fallback_head_dim: int = 64,
+) -> list[int]:
+    """Derive an initial empty/zero state shape from ONNX `past`/state input metadata.
+
+    Fixed integer dims are preserved (e.g. `past_conv.*` -> `[1, 6144, 3]`,
+    `past_recurrent.*` -> `[1, 16, 128, 128]`). Symbolic batch dims map to 1,
+    while symbolic dynamic sequence/cache length dims map to 0 (so 4D KV
+    inputs become `[1, n_kv, 0, head_dim]`). Missing (`None`) dims fall back to
+    KV geometry for 4D `past_key*` inputs and 1 otherwise.
+    """
+    dims = list(shape or ())
+    if not dims:
+        return []
+    low_name = str(name).lower()
+    is_kv_like = len(dims) == 4 and (
+        "past_key" in low_name
+        or low_name.endswith(".key")
+        or low_name.endswith(".value")
+        or "k_cache" in low_name
+        or "v_cache" in low_name
+    )
+    out: list[int] = []
+    for idx, dim in enumerate(dims):
+        if isinstance(dim, (int, np.integer)) and not isinstance(dim, bool):
+            out.append(max(0, int(dim)))
+        elif isinstance(dim, str) and dim.strip():
+            out.append(_symbolic_state_dim_size(dim))
+        elif is_kv_like:
+            if idx == 1:
+                out.append(int(fallback_n_kv))
+            elif idx == 2:
+                out.append(0)
+            elif idx == 3:
+                out.append(int(fallback_head_dim))
+            else:
+                out.append(1)
+        else:
+            out.append(1)
+    return out
+
+
+def _initial_state_array_for_input(
+    inp: Any,
+    *,
+    fallback_n_kv: int = 1,
+    fallback_head_dim: int = 64,
+) -> np.ndarray:
+    """Create an exact-dtype initial zero state array for one ORT `past`/state input."""
+    name = str(getattr(inp, "name", ""))
+    shape = _initial_state_shape_for_input(
+        name,
+        getattr(inp, "shape", None),
+        fallback_n_kv=fallback_n_kv,
+        fallback_head_dim=fallback_head_dim,
+    )
+    dtype = _ort_type_to_np_dtype(str(getattr(inp, "type", "tensor(float)")))
+    return np.zeros(shape, dtype=dtype)
+
+
+def _calibration_position_ids_for_input(seq_len: int, inp: Any) -> np.ndarray:
+    """Build calibration `position_ids` for rank-2 `[B,S]` or MRoPE rank-3 `[3,B,S]`."""
+    dtype = _ort_type_to_np_dtype(str(getattr(inp, "type", "tensor(int64)")), default=np.int64)
+    shape = list(getattr(inp, "shape", None) or ())
+    pos = np.arange(int(seq_len), dtype=dtype)
+    if len(shape) >= 3:
+        first = shape[0]
+        n_axes = int(first) if isinstance(first, (int, np.integer)) and int(first) > 0 else 3
+        # Text calibration repeats identical token positions across all MRoPE axes.
+        return np.repeat(pos.reshape(1, 1, -1), n_axes, axis=0)
+    if len(shape) == 2:
+        return pos.reshape(1, -1)
+    if len(shape) == 1:
+        return pos
+    return pos.reshape(1, -1)
+
+
+def _calibration_scalar_for_input(value: Any, inp: Any) -> np.ndarray:
+    """Build a scalar/rank-matched calibration feed respecting ONNX dtype/shape metadata."""
+    dtype = _ort_type_to_np_dtype(str(getattr(inp, "type", "tensor(int64)")), default=np.int64)
+    shape = list(getattr(inp, "shape", None) or ())
+    if len(shape) == 0:
+        return np.asarray(value, dtype=dtype)
+    if len(shape) == 1:
+        n = int(shape[0]) if isinstance(shape[0], (int, np.integer)) and int(shape[0]) > 0 else 1
+        return np.full((n,), value, dtype=dtype)
+    dims = [
+        int(d) if isinstance(d, (int, np.integer)) and int(d) > 0 else 1
+        for d in shape
+    ]
+    return np.full(dims, value, dtype=dtype)
+
+
+def _is_state_input_name(name: str) -> bool:
+    low = str(name).strip().lower()
+    if low in (
+        "input_ids",
+        "inputs_embeds",
+        "attention_mask",
+        "position_ids",
+        "cache_position",
+        "use_cache_branch",
+        "num_logits_to_keep",
+    ):
+        return False
+    return (
+        "past" in low
+        or low.endswith("_state")
+        or low.endswith(".state")
+        or "conv_state" in low
+        or "recurrent_state" in low
+        or "ssm_state" in low
+    )
+
+
+def _find_embed_tokens_model(
+    search_dirs: list[Path],
+    *,
+    model_stem: str = "",
+) -> Path | None:
+    """Locate `embed_tokens*.onnx` in search dirs (directly or under `onnx/`)."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for d in search_dirs:
+        base = Path(d)
+        for sub in (base, base / "onnx"):
+            if not sub.is_dir():
+                continue
+            for p in sorted(sub.glob("embed_tokens*.onnx")):
+                if not p.is_file():
+                    continue
+                key = p.resolve()
+                if key in seen:
+                    continue
+                seen.add(key)
+                candidates.append(p)
+    if not candidates:
+        return None
+    stem_low = str(model_stem).lower()
+    for tag in ("q4f16", "fp16", "q4", "int8", "q8", "f32"):
+        if tag in stem_low:
+            for p in candidates:
+                if tag in p.name.lower():
+                    return p
+            break
+    return candidates[0]
+
+
+def _find_vision_encoder_model(
+    search_dirs: list[Path],
+    *,
+    model_stem: str = "",
+) -> Path | None:
+    """Locate `vision_encoder*.onnx` in search dirs (directly or under `onnx/`)."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for d in search_dirs:
+        base = Path(d)
+        for sub in (base, base / "onnx"):
+            if not sub.is_dir():
+                continue
+            for pattern in ("vision_encoder*.onnx", "vision_model*.onnx"):
+                for p in sorted(sub.glob(pattern)):
+                    if not p.is_file():
+                        continue
+                    key = p.resolve()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    candidates.append(p)
+    if not candidates:
+        return None
+    stem_low = str(model_stem).lower()
+    for tag in ("q4f16", "fp16", "q4", "int8", "q8", "f32"):
+        if tag in stem_low:
+            for p in candidates:
+                if tag in p.name.lower():
+                    return p
+            break
+    for tag in ("q4f16", "fp16", "q4", "quantized", "f32"):
+        for p in candidates:
+            if tag in p.name.lower():
+                return p
+    return candidates[0]
+
+
+def _embed_tokens_feed_shape(inp_shape: Any, seq_len: int) -> tuple[int, ...]:
+    """Resolve batch-1 token-id feed shape for an `embed_tokens` ONNX input."""
+    dims = list(inp_shape or ())
+    if not dims:
+        return (1, int(seq_len))
+    out: list[int] = []
+    for idx, dim in enumerate(dims):
+        if isinstance(dim, (int, np.integer)) and not isinstance(dim, bool) and int(dim) > 0:
+            out.append(int(dim))
+        elif isinstance(dim, str) and dim.strip():
+            low = dim.strip().lower()
+            if "seq" in low or "token" in low or "length" in low:
+                out.append(int(seq_len))
+            else:
+                out.append(1)
+        else:
+            out.append(int(seq_len) if idx == len(dims) - 1 else 1)
+    return tuple(out)
+
+
+def _inputs_embeds_hidden_size(inp: Any, llm_cfg: LlmConfig) -> int:
+    """Return decoder `inputs_embeds` hidden size from ONNX shape metadata or config."""
+    shape = list(getattr(inp, "shape", None) or ())
+    if shape and isinstance(shape[-1], (int, np.integer)) and int(shape[-1]) > 0:
+        return int(shape[-1])
+    return int(llm_cfg.hidden_size)
+
+
+class _EmbedTokensRunner:
+    """Run a companion `embed_tokens*.onnx` model to produce calibration embeddings."""
+
+    def __init__(self, model_path: Path) -> None:
+        self.model_path = Path(model_path)
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        self.sess = ort.InferenceSession(
+            str(self.model_path), sess_options=so, providers=["CPUExecutionProvider"]
+        )
+        ins = self.sess.get_inputs()
+        outs = self.sess.get_outputs()
+        if not ins or not outs:
+            raise ValueError(f"embed model '{self.model_path}' has no inputs or outputs.")
+        known_in = {"input_ids", "token_ids", "tokens", "ids", "input"}
+        self.input = next((x for x in ins if x.name in known_in), ins[0])
+        self.output = next((x for x in outs if x.name == "inputs_embeds"), None)
+        if self.output is None:
+            self.output = next((x for x in outs if "embed" in x.name.lower()), outs[0])
+        self.input_dtype = _ort_type_to_np_dtype(self.input.type, default=np.int64)
+
+    def embed(self, token_ids: list[int] | np.ndarray, *, hidden_size: int, target_dtype: Any) -> np.ndarray:
+        ids_flat = np.asarray(token_ids).reshape(-1)
+        seq_len = int(ids_flat.size)
+        in_shape = _embed_tokens_feed_shape(self.input.shape, seq_len)
+        if int(np.prod(in_shape)) != seq_len:
+            if len(in_shape) == 2:
+                in_shape = (1, seq_len)
+            else:
+                raise ValueError(
+                    f"embed input shape {self.input.shape} cannot feed seq_len={seq_len}."
+                )
+        feed = np.asarray(ids_flat, dtype=self.input_dtype).reshape(in_shape)
+        arr = np.asarray(self.sess.run([self.output.name], {self.input.name: feed})[0])
+        want = (1, int(seq_len), int(hidden_size))
+        if arr.shape != want:
+            if arr.size != int(np.prod(want)):
+                raise ValueError(
+                    f"embed output shape {arr.shape} incompatible with expected {want}."
+                )
+            arr = arr.reshape(want)
+        return np.ascontiguousarray(arr.astype(target_dtype, copy=False))
+
+
 def _infer_llm_config(
     graph: onnx.GraphProto,
     search_dirs: list[Path],
@@ -557,7 +903,8 @@ def _infer_llm_config(
     cfg_p = _find_meta_file(search_dirs, "config.json")
     if cfg_p is not None:
         raw = json.loads(cfg_p.read_text(encoding="utf-8"))
-        if "hidden_size" in raw and "num_hidden_layers" in raw:
+        text_cfg = resolve_text_config(raw)
+        if "hidden_size" in text_cfg and "num_hidden_layers" in text_cfg:
             return LlmConfig.from_hf_dict(raw)
 
     genai_p = _find_meta_file(search_dirs, "genai_config.json")
@@ -717,35 +1064,91 @@ def _calibrate_via_ort_taps(
         if not prompt_seqs:
             rng = np.random.default_rng(1234)
             hi_tok = max(8, min(int(llm_cfg.vocab_size), 4096))
+            fb_len = max(1, min(32, int(max_calib_tokens)))
             for _ in range(min(4, max_calib_prompts)):
-                prompt_seqs.append([int(x) for x in rng.integers(1, hi_tok, size=32)])
+                prompt_seqs.append([int(x) for x in rng.integers(1, hi_tok, size=fb_len)])
 
         # Accumulate streaming max(|yu|) and per-prompt p99.95(|yu|) to bound host RAM.
         ymax_map: dict[str, float] = {c.y_out: 0.0 for c in candidates}
         p9995_map: dict[str, float] = {c.y_out: 0.0 for c in candidates}
         sess_inputs = sess_cal.get_inputs()
 
+        inputs_embeds_inp = next((inp for inp in sess_inputs if inp.name == "inputs_embeds"), None)
+        embed_runner: _EmbedTokensRunner | None = None
+        embed_hidden = int(llm_cfg.hidden_size)
+        embed_rng = np.random.default_rng(1234)
+        if inputs_embeds_inp is not None:
+            embed_hidden = _inputs_embeds_hidden_size(inputs_embeds_inp, llm_cfg)
+            embed_path = _find_embed_tokens_model(search_dirs, model_stem=onnx_path.stem)
+            if embed_path is not None:
+                try:
+                    embed_runner = _EmbedTokensRunner(embed_path)
+                    print(
+                        f"[rewrite] calibration inputs_embeds via embed model {embed_path} "
+                        f"(hidden={embed_hidden})",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(
+                        f"[rewrite] WARNING: embed model {embed_path} unavailable ({exc}); "
+                        f"using deterministic random inputs_embeds "
+                        f"(hidden={embed_hidden}, dtype={np.dtype(_ort_type_to_np_dtype(inputs_embeds_inp.type))})",
+                        flush=True,
+                    )
+                    embed_runner = None
+            else:
+                print(
+                    f"[rewrite] WARNING: no embed_tokens*.onnx found in search dirs "
+                    f"{[str(d) for d in search_dirs]}; using deterministic random inputs_embeds "
+                    f"(hidden={embed_hidden}, dtype={np.dtype(_ort_type_to_np_dtype(inputs_embeds_inp.type))})",
+                    flush=True,
+                )
+
         for ids in prompt_seqs:
             seq_len = len(ids)
             feeds: dict[str, np.ndarray] = {}
             for inp in sess_inputs:
-                np_dt = _ORT_TYPE_TO_NP.get(inp.type, np.float32)
+                np_dt = _ort_type_to_np_dtype(inp.type)
                 nm = inp.name
                 if nm == "input_ids":
                     feeds[nm] = np.asarray([ids], dtype=np_dt)
+                elif nm == "inputs_embeds":
+                    emb_val: np.ndarray | None = None
+                    if embed_runner is not None:
+                        try:
+                            emb_val = embed_runner.embed(
+                                ids, hidden_size=embed_hidden, target_dtype=np_dt
+                            )
+                        except Exception as exc:
+                            print(
+                                f"[rewrite] WARNING: embed model run failed ({exc}); "
+                                f"using deterministic random inputs_embeds for calibration",
+                                flush=True,
+                            )
+                            embed_runner = None
+                    if emb_val is None:
+                        emb_val = embed_rng.normal(
+                            0.0, 0.02, size=(1, seq_len, embed_hidden)
+                        ).astype(np_dt)
+                    feeds[nm] = emb_val
                 elif nm == "attention_mask":
                     feeds[nm] = np.ones((1, seq_len), dtype=np_dt)
                 elif nm == "position_ids":
-                    feeds[nm] = np.arange(seq_len, dtype=np_dt).reshape(1, seq_len)
+                    feeds[nm] = _calibration_position_ids_for_input(seq_len, inp)
                 elif nm == "cache_position":
                     feeds[nm] = np.arange(seq_len, dtype=np_dt)
+                elif nm == "num_logits_to_keep":
+                    # Optimum's export slices `[-num_logits_to_keep:]` before the LM head;
+                    # `1` selects only the last position (lowest calibration compute).
+                    feeds[nm] = _calibration_scalar_for_input(1, inp)
                 elif nm == "use_cache_branch":
                     feeds[nm] = np.asarray([False], dtype=np.bool_)
-                elif "past" in nm:
-                    shp = inp.shape
-                    n_kv = int(shp[1]) if (len(shp) >= 2 and isinstance(shp[1], int) and shp[1] > 0) else llm_cfg.num_key_value_heads
-                    h_d = int(shp[3]) if (len(shp) >= 4 and isinstance(shp[3], int) and shp[3] > 0) else llm_cfg.head_dim
-                    feeds[nm] = np.zeros((1, n_kv, 0, h_d), dtype=np_dt)
+                elif _is_state_input_name(nm):
+                    feeds[nm] = _initial_state_array_for_input(
+                        inp,
+                        fallback_n_kv=llm_cfg.num_key_value_heads,
+                        fallback_head_dim=llm_cfg.head_dim,
+                    )
                 else:
                     raise ValueError(f"Unsupported calibration graph input '{nm}' ({inp.type}, shape={inp.shape}).")
 
@@ -845,6 +1248,52 @@ def _prune_dead_const_nodes_and_inits(graph: onnx.GraphProto) -> tuple[int, int]
 # End-to-End ONNX LLM Rewrite & Compile Driver                                #
 # --------------------------------------------------------------------------- #
 
+def _copy_onnx_sidecar_with_external_data(model_path: Path, out_dir: Path) -> str:
+    """Copy an ONNX sidecar plus referenced external data files into `out_dir`.
+
+    Preserves relative external-data locations so ORT can load the copied sidecar
+    from the deployment bundle directory. Returns the bundle-relative ONNX filename.
+    """
+    model_path = Path(model_path)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst_onnx = out_dir / model_path.name
+    if model_path.resolve() != dst_onnx.resolve():
+        shutil.copy2(model_path, dst_onnx)
+
+    sidecar_meta = onnx.load(str(model_path), load_external_data=False)
+    copied: set[tuple[Path, Path]] = set()
+    for init in sidecar_meta.graph.initializer:
+        if init.data_location != TensorProto.EXTERNAL:
+            continue
+        for kv in init.external_data:
+            if kv.key != "location" or not kv.value:
+                continue
+            rel_loc = Path(kv.value)
+            if rel_loc.is_absolute() or ".." in rel_loc.parts:
+                rel_loc = Path(rel_loc.name)
+            src_data = model_path.parent / rel_loc
+            dst_data = out_dir / rel_loc
+            key = (src_data, dst_data)
+            if key in copied:
+                continue
+            copied.add(key)
+            if not src_data.is_file():
+                raise FileNotFoundError(
+                    f"sidecar model external data file missing: {src_data} "
+                    f"(referenced by {model_path})"
+                )
+            dst_data.parent.mkdir(parents=True, exist_ok=True)
+            if src_data.resolve() != dst_data.resolve():
+                shutil.copy2(src_data, dst_data)
+    return model_path.name
+
+
+def _copy_embed_tokens_sidecar(embed_path: Path, out_dir: Path) -> str:
+    """Copy `embed_tokens*.onnx` plus referenced external data files into `out_dir`."""
+    return _copy_onnx_sidecar_with_external_data(embed_path, out_dir)
+
+
 def rewrite_onnx_llm_bundle(
     onnx_path: Path,
     hw_cfg: HardwareConfig,
@@ -855,6 +1304,7 @@ def rewrite_onnx_llm_bundle(
     lm_head_dtype: str = "keep",
     max_offload_out_features: int = 65536,
     max_calib_prompts: int = 6,
+    max_calib_tokens: int = 64,
     tokenizer_dir: Path | None = None,
     workers: int = 4,
     repo_id: str | None = None,
@@ -889,19 +1339,37 @@ def rewrite_onnx_llm_bundle(
     eff_cores = par_prof.num_cores
     shard_target = par_prof.tensor_shard_max_shards if par_prof.tensor_shard_enabled else 1
 
-    candidates, dense_lm_head = _discover_linear_candidates(
+    if lm_head_dtype not in ("keep", "w4"):
+        raise ValueError(f"Unsupported lm_head_dtype={lm_head_dtype!r}; expected 'keep' or 'w4'.")
+
+    candidates, lm_head_cands = _scan_linear_candidates(
         model_proto.graph,
         init_map,
         onnx_path.parent,
         max_offload_out_features=max_offload_out_features,
         default_block_size=block_size,
     )
-    if not candidates:
+    lm_head_cand: _LinearCandidate | None = None
+    if lm_head_dtype == "w4":
+        if len(lm_head_cands) > 1:
+            names = ", ".join(c.node_name for c in lm_head_cands)
+            raise RuntimeError(f"Multiple LM head linear candidates found ({names}); expected exactly one.")
+        lm_head_cand = lm_head_cands[0] if lm_head_cands else None
+        if lm_head_cand is None:
+            raise RuntimeError(
+                f"lm_head_dtype='w4' requested but no eligible LM head linear node was found in {onnx_path}."
+            )
+        if lm_head_cand.bias_name is not None and lm_head_cand.bias_f32 is None:
+            raise RuntimeError(
+                f"LM head '{lm_head_cand.node_name}' has non-constant bias '{lm_head_cand.bias_name}'; "
+                f"cannot offload to NPU with per-token unit normalization."
+            )
+    if not candidates and lm_head_cand is None:
         raise RuntimeError(
             f"No eligible decoder MatMulNBits/MatMul/Gemm linear projections found in {onnx_path}."
         )
 
-    # Group sibling linear projections sharing the exact same (x_in, K) into one island.
+    # Group sibling decoder linear projections sharing the exact same (x_in, K) into one island.
     groups: list[list[_LinearCandidate]] = []
     group_key_to_idx: dict[tuple[str, int], int] = {}
     for c in candidates:
@@ -912,8 +1380,15 @@ def rewrite_onnx_llm_bundle(
         else:
             groups[group_key_to_idx[key]].append(c)
 
+    # The LM head is always its own dedicated island (never merged with decoder siblings).
+    lm_head_group_idx: int | None = None
+    if lm_head_cand is not None:
+        lm_head_group_idx = len(groups)
+        groups.append([lm_head_cand])
+
     print(
         f"[rewrite] src={onnx_path.name} projections={len(candidates)} fused_islands={len(groups)} "
+        f"lm_head={'npu:w4' if lm_head_cand is not None else 'host:keep'} "
         f"layers={llm_cfg.num_hidden_layers} prefill_m={prefill_m} "
         f"parallel={par_prof.name} (cores={eff_cores}, max_shards={shard_target})",
         flush=True,
@@ -921,17 +1396,19 @@ def rewrite_onnx_llm_bundle(
 
     # 1. Calibrate per-token unit output scales & discover exact runtime tensor element types.
     t_cal0 = time.monotonic()
-    extra_taps = [dense_lm_head.x_in] if dense_lm_head is not None else None
+    calib_candidates = list(candidates)
+    if lm_head_cand is not None:
+        calib_candidates.append(lm_head_cand)
     out_scales, elem_types = _calibrate_via_ort_taps(
         model_proto,
         onnx_path,
         out_dir,
-        candidates,
+        calib_candidates,
         init_map,
         llm_cfg,
         search_dirs,
         max_calib_prompts=max_calib_prompts,
-        extra_tap_names=extra_taps,
+        max_calib_tokens=max_calib_tokens,
     )
     print(f"[rewrite] ORT tap calibration done in {time.monotonic() - t_cal0:.1f}s", flush=True)
 
@@ -951,7 +1428,7 @@ def rewrite_onnx_llm_bundle(
             batch_extra: list[tuple[int, str, list[dict[str, Any]], int]] = []
             for offset, grp in enumerate(batch):
                 g_idx = b0 + offset
-                iname = f"island_{g_idx:03d}"
+                iname = "lm_head" if (lm_head_group_idx is not None and g_idx == lm_head_group_idx) else f"island_{g_idx:03d}"
                 in_d = grp[0].k_dim
                 projs_packed: list[tuple[str, np.ndarray, np.ndarray, np.ndarray | None, int, int, int, float]] = []
                 outs_meta: list[dict[str, Any]] = []
@@ -1041,66 +1518,39 @@ def rewrite_onnx_llm_bundle(
     # Determine symbolic batch/seq dim names from graph inputs for clean value_info entries.
     b_sym: str | int = "batch_size"
     s_sym: str | int = "sequence_length"
-    for gi in model_proto.graph.input:
-        if gi.name == "input_ids" and gi.type.HasField("tensor_type"):
+    for preferred_in in ("input_ids", "inputs_embeds"):
+        gi = next((x for x in model_proto.graph.input if x.name == preferred_in), None)
+        if gi is not None and gi.type.HasField("tensor_type"):
             dims = gi.type.tensor_type.shape.dim
             if len(dims) >= 2:
                 b_sym = dims[0].dim_param or (dims[0].dim_value if dims[0].dim_value > 0 else "batch_size")
                 s_sym = dims[1].dim_param or (dims[1].dim_value if dims[1].dim_value > 0 else "sequence_length")
-            break
+                break
+
+    orig_value_shapes: dict[str, list[str | int]] = {}
+    for vi in list(model_proto.graph.output) + list(model_proto.graph.value_info):
+        if not vi.name or not vi.type.HasField("tensor_type"):
+            continue
+        dims_vi = vi.type.tensor_type.shape.dim
+        if not dims_vi:
+            continue
+        shape_list: list[str | int] = []
+        for d in dims_vi:
+            if d.dim_param:
+                shape_list.append(d.dim_param)
+            elif d.dim_value > 0:
+                shape_list.append(int(d.dim_value))
+            else:
+                shape_list.append(0)
+        orig_value_shapes[vi.name] = shape_list
 
     first_idx_to_group: dict[int, int] = {grp[0].node_idx: g_i for g_i, grp in enumerate(groups)}
     replaced_indices: set[int] = {c.node_idx for grp in groups for c in grp}
-
-    # Optional dense LM head -> W4 MatMulNBits conversion when requested.
-    lm_head_replace_idx: int | None = None
-    lm_head_nodes: list[onnx.NodeProto] = []
-    if lm_head_dtype == "w4" and dense_lm_head is not None:
-        w_lm = _eval_dense_weight_nk(dense_lm_head, init_map, onnx_path.parent)
-        b_lm, s_lm, z_lm = quantize_w4_group_asym(w_lm, block_size=block_size)
-        z_lm_ort = pack_ort_u4_zero_points(z_lm, int(w_lm.shape[0]), int(w_lm.shape[1]) // int(block_size))
-        cast_to = next((arg for op_n, arg in reversed(dense_lm_head.dense_ops) if op_n == "Cast"), None)
-        fallback_lm_et = (
-            int(cast_to)
-            if cast_to is not None
-            else (init_map[dense_lm_head.dense_w_init].data_type if dense_lm_head.dense_w_init else TensorProto.FLOAT)
-        )
-        lm_act_et = elem_types.get(dense_lm_head.x_in, fallback_lm_et)
-        s_lm_arr = s_lm.astype(np.float16) if lm_act_et == TensorProto.FLOAT16 else s_lm.astype(np.float32)
-        model_proto.graph.initializer.extend([
-            numpy_helper.from_array(b_lm, "__lnpu_lm_head_B"),
-            numpy_helper.from_array(s_lm_arr, "__lnpu_lm_head_S"),
-            numpy_helper.from_array(z_lm_ort, "__lnpu_lm_head_Z"),
-        ])
-        if not any(o.domain == "com.microsoft" for o in model_proto.opset_import):
-            model_proto.opset_import.append(helper.make_opsetid("com.microsoft", 1))
-        lm_mm_out = "__lnpu_lm_head_mm" if dense_lm_head.bias_name else dense_lm_head.y_out
-        lm_head_nodes.append(
-            helper.make_node(
-                "MatMulNBits",
-                [dense_lm_head.x_in, "__lnpu_lm_head_B", "__lnpu_lm_head_S", "__lnpu_lm_head_Z"],
-                [lm_mm_out],
-                name="__lnpu_lm_head_w4",
-                domain="com.microsoft",
-                K=int(dense_lm_head.k_dim),
-                N=int(dense_lm_head.n_dim),
-                bits=4,
-                block_size=int(block_size),
-            )
-        )
-        if dense_lm_head.bias_name:
-            lm_head_nodes.append(
-                helper.make_node("Add", [lm_mm_out, dense_lm_head.bias_name], [dense_lm_head.y_out])
-            )
-        lm_head_replace_idx = dense_lm_head.node_idx
 
     new_nodes: list[onnx.NodeProto] = []
     new_value_infos: list[onnx.ValueInfoProto] = []
 
     for idx, nd in enumerate(model_proto.graph.node):
-        if idx == lm_head_replace_idx:
-            new_nodes.extend(lm_head_nodes)
-            continue
         if idx in first_idx_to_group:
             g_i = first_idx_to_group[idx]
             grp = groups[g_i]
@@ -1139,9 +1589,21 @@ def rewrite_onnx_llm_bundle(
                 )
             )
 
+            is_lm_head_group = lm_head_group_idx is not None and g_i == lm_head_group_idx
             for j, cand in enumerate(grp):
+                out_dims: list[str | int] = [b_sym, s_sym, int(cand.n_dim)]
+                if is_lm_head_group:
+                    orig_dims = orig_value_shapes.get(cand.y_out)
+                    if (
+                        orig_dims is not None
+                        and len(orig_dims) == 3
+                        and int(orig_dims[-1]) == int(cand.n_dim)
+                    ):
+                        d0 = orig_dims[0] if orig_dims[0] not in (0, None) else b_sym
+                        d1 = orig_dims[1] if orig_dims[1] not in (0, None) else s_sym
+                        out_dims = [d0, d1, int(cand.n_dim)]
                 new_value_infos.append(
-                    helper.make_tensor_value_info(npu_outs[j], TensorProto.FLOAT, [b_sym, s_sym, cand.n_dim])
+                    helper.make_tensor_value_info(npu_outs[j], TensorProto.FLOAT, out_dims)
                 )
                 y_et = elem_types.get(cand.y_out, x_et)
                 need_cast = y_et != TensorProto.FLOAT
@@ -1191,6 +1653,13 @@ def rewrite_onnx_llm_bundle(
 
     model_proto.graph.ClearField("node")
     model_proto.graph.node.extend(new_nodes)
+    # Drop stale imported `value_info` shapes before emitting the rewritten
+    # graph. Some exports annotate dynamic past/present-dependent views (e.g.
+    # KV-cache repeat/shape graphs) with a fixed `sequence_length` symbol; ORT
+    # then trusts that annotation on decode (`S=1`, `total_len>1`) and fails
+    # with a buffer-shape mismatch. ORT re-infers standard/`com.microsoft` op
+    # shapes correctly; keep only the freshly emitted LiteNPU output metadata.
+    model_proto.graph.ClearField("value_info")
     model_proto.graph.value_info.extend(new_value_infos)
 
     # 4. Garbage-collect offloaded weight initializers & dead constant Cast/Transpose helpers.
@@ -1219,6 +1688,52 @@ def rewrite_onnx_llm_bundle(
         if src_f is not None:
             (out_dir / fname).write_bytes(src_f.read_bytes())
 
+    # Copy external embed_tokens sidecar when the decoder graph consumes `inputs_embeds`.
+    embed_tokens_model: str | None = None
+    if any(gi.name == "inputs_embeds" for gi in model_proto.graph.input):
+        embed_path = _find_embed_tokens_model(search_dirs, model_stem=onnx_path.stem)
+        if embed_path is not None:
+            embed_tokens_model = _copy_embed_tokens_sidecar(embed_path, out_dir)
+            print(
+                f"[rewrite] copied embed sidecar {embed_path} -> {out_dir / embed_tokens_model}",
+                flush=True,
+            )
+
+    # Copy optional vision sidecar (Qwen3.5 multimodal): vision_encoder*.onnx (+
+    # external data) and processor/preprocessor/template metadata when present.
+    vision_encoder_model: str | None = None
+    processor_config_file: str | None = None
+    preprocessor_config_file: str | None = None
+    chat_template_file: str | None = None
+    vision_path = _find_vision_encoder_model(search_dirs, model_stem=onnx_path.stem)
+    if vision_path is not None:
+        vision_encoder_model = _copy_onnx_sidecar_with_external_data(vision_path, out_dir)
+        print(
+            f"[rewrite] copied vision sidecar {vision_path} -> {out_dir / vision_encoder_model}",
+            flush=True,
+        )
+        for manifest_key, fname, dst_attr in (
+            ("processor_config", "processor_config.json", "processor_config"),
+            ("preprocessor_config", "preprocessor_config.json", "preprocessor_config"),
+            ("chat_template", "chat_template.jinja", "chat_template"),
+        ):
+            src_meta = _find_meta_file(search_dirs, fname)
+            if src_meta is None:
+                continue
+            dst_meta = out_dir / fname
+            if src_meta.resolve() != dst_meta.resolve():
+                dst_meta.write_bytes(src_meta.read_bytes())
+            print(
+                f"[rewrite] copied vision metadata {src_meta} -> {dst_meta}",
+                flush=True,
+            )
+            if dst_attr == "processor_config":
+                processor_config_file = fname
+            elif dst_attr == "preprocessor_config":
+                preprocessor_config_file = fname
+            else:
+                chat_template_file = fname
+
     # Emit a portable `genai_config.json` matching `model.onnx` IO for direct `onnxruntime-genai` use.
     src_genai_p = _find_meta_file(search_dirs, "genai_config.json")
     src_genai_cfg = json.loads(src_genai_p.read_text(encoding="utf-8")) if src_genai_p is not None else None
@@ -1234,6 +1749,7 @@ def rewrite_onnx_llm_bundle(
         "prefill_m": int(prefill_m),
         "block_size": int(block_size),
         "lm_head_dtype": lm_head_dtype,
+        "lm_head_offloaded": bool(lm_head_cand is not None),
         "parallel_profile": par_prof.name,
         "target_cores": int(eff_cores),
         "sharded_islands": int(sharded_island_count),
@@ -1247,7 +1763,7 @@ def rewrite_onnx_llm_bundle(
             "onchip_arena_bytes": hw_cfg.onchip_arena_bytes,
             "feature_mask": int(hw_cfg.feature_mask),
         },
-        "total_offloaded_projections": len(candidates),
+        "total_offloaded_projections": len(candidates) + (1 if lm_head_cand is not None else 0),
         "total_fused_islands": len(groups),
         "pruned_helper_nodes": rm_nodes,
         "pruned_initializers": rm_inits,
@@ -1259,6 +1775,16 @@ def rewrite_onnx_llm_bundle(
         "export_elapsed_s": round(time.monotonic() - t0, 2),
         "islands": island_records,
     }
+    if embed_tokens_model is not None:
+        manifest["embed_tokens_model"] = embed_tokens_model
+    if vision_encoder_model is not None:
+        manifest["vision_encoder_model"] = vision_encoder_model
+    if processor_config_file is not None:
+        manifest["processor_config"] = processor_config_file
+    if preprocessor_config_file is not None:
+        manifest["preprocessor_config"] = preprocessor_config_file
+    if chat_template_file is not None:
+        manifest["chat_template"] = chat_template_file
     (out_dir / "llm_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(
         f"[rewrite] DONE in {manifest['export_elapsed_s']:.1f}s -> {out_dir} "
@@ -1294,10 +1820,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--lm-head-dtype",
         choices=("keep", "w4"),
         default="keep",
-        help="Keep existing LM head as-is (`keep`, default) or quantize dense FP16/FP32 LM head to W4 (`w4`).",
+        help=(
+            "LM head mode: keep existing host node untouched (`keep`, default), or compile the LM head "
+            "as a pure-HW W4A8 NPU island (`w4`: quantizes dense FP16/FP32 weights, or offloads an existing "
+            "MatMulNBits LM head with its prepacked weights and per-token unit output scaling)."
+        ),
     )
     p.add_argument("--max-offload-out-features", type=int, default=65536, help="Exclude projections with N >= limit (LM head guard).")
     p.add_argument("--calib-prompts", type=int, default=6, help="Number of ORT tap calibration prompts (default: 6).")
+    p.add_argument("--max-calib-tokens", type=int, default=64, help="Max tokens per calibration prompt (default: 64).")
     p.add_argument(
         "--parallel-profile",
         choices=("auto", "serial", "llm_decoder"),
@@ -1339,6 +1870,7 @@ def main(argv: list[str] | None = None) -> int:
         lm_head_dtype=args.lm_head_dtype,
         max_offload_out_features=args.max_offload_out_features,
         max_calib_prompts=args.calib_prompts,
+        max_calib_tokens=args.max_calib_tokens,
         tokenizer_dir=tok_dir,
         workers=args.workers,
         repo_id=args.hf_repo,

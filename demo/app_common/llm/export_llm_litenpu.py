@@ -81,7 +81,6 @@ from litenpu.demo.app_common.llm.llm_common import (
     download_hub_file as _download_file,
     load_hf_tokenizer,
     make_llm_policy_signal_model,
-    pack_ort_u4_zero_points as _pack_ort_u4_zero_points,
     quantize_w4_group_asym,
     unit_output_scale as _unit_output_scale,
 )
@@ -259,6 +258,7 @@ class LayerCalibData:
     out_scales: dict[str, float]
     pre_smooth: np.ndarray
     post_smooth: np.ndarray
+    lm_head_out_scale: float | None = None
 
 
 def _tokenize_calibration_prompts(
@@ -289,12 +289,14 @@ def calibrate_llm_layers(
     *,
     smooth_alpha: float = 0.5,
     block_size: int = 32,
+    calibrate_lm_head: bool = False,
 ) -> list[LayerCalibData]:
     """Stream layer-by-layer SmoothQuant + unit-input output scale calibration."""
     seqs = _tokenize_calibration_prompts(model_dir, cfg)
     embed = store.get_f32("model.embed_tokens.weight")
     hiddens = [embed[ids] for ids in seqs]
-    del embed
+    if not calibrate_lm_head:
+        del embed
 
     max_s = max(h.shape[0] for h in hiddens)
     cos_all, sin_all = _rope_tables_np(max(max_s, 64), cfg.head_dim, cfg.rope_theta, cfg.rope_scaling)
@@ -431,6 +433,35 @@ def calibrate_llm_layers(
             off += s_len
         hiddens = next_hiddens
 
+    if calibrate_lm_head and calib_list:
+        final_norm_w = store.get_f32("model.norm.weight")
+        if not cfg.tie_word_embeddings and store.has("lm_head.weight"):
+            lm_w = store.get_f32("lm_head.weight")
+        else:
+            lm_w = embed
+        z_cat = np.concatenate(hiddens, axis=0)
+        if z_cat.shape[0] > 16:
+            sel = np.unique(np.linspace(0, z_cat.shape[0] - 1, num=16).round().astype(np.int64))
+            z_sel = z_cat[sel]
+        else:
+            z_sel = z_cat
+        h_norm = _rmsnorm_np(z_sel, final_norm_w, cfg.rms_norm_eps)
+        u_lm, _ = _unit_normalize_rows(h_norm)
+        lm_w_q = _dequant_w4_group_asym(
+            *quantize_w4_group_asym(lm_w, block_size), *lm_w.shape, block_size
+        )
+        lm_scale = float(_unit_output_scale(u_lm @ lm_w_q.T))
+        last = calib_list[-1]
+        calib_list[-1] = LayerCalibData(
+            out_scales=last.out_scales,
+            pre_smooth=last.pre_smooth,
+            post_smooth=last.post_smooth,
+            lm_head_out_scale=lm_scale,
+        )
+        del lm_w, lm_w_q
+    if calibrate_lm_head:
+        del embed
+
     return calib_list
 
 
@@ -552,6 +583,8 @@ def build_stateful_llm_onnx(
     max_seq_len: int = 2048,
     lm_head_dtype: str = "fp16",
     block_size: int = 32,
+    lm_head_pkg: dict[str, Any] | None = None,
+    lm_head_out_scale: float | None = None,
 ) -> onnx.ModelProto:
     """Assemble the top-level stateful KV-cache ONNX model with per-token dynamic W4A8 islands."""
     nodes: list[onnx.NodeProto] = []
@@ -804,36 +837,34 @@ def build_stateful_llm_onnx(
     final_norm_w = store.get_f32("model.norm.weight")
     h_norm = _add_rmsnorm_opset17(nodes, inits, h_cur, final_norm_w, cfg.rms_norm_eps, "final_norm")
 
-    if not cfg.tie_word_embeddings and store.has("lm_head.weight"):
-        lm_w = store.get_f32("lm_head.weight")
-    else:
-        lm_w = embed_f32
-
     if lm_head_dtype == "w4":
-        b_pack, scales, zp = quantize_w4_group_asym(lm_w, block_size=block_size)
-        zp_ort = _pack_ort_u4_zero_points(zp, int(lm_w.shape[0]), int(lm_w.shape[1]) // int(block_size))
-        inits.append(numpy_helper.from_array(b_pack, "lm_head_B"))
-        inits.append(numpy_helper.from_array(scales, "lm_head_S"))
-        inits.append(numpy_helper.from_array(zp_ort, "lm_head_Z"))
+        if lm_head_pkg is None or not isinstance(lm_head_pkg.get("attrs"), dict):
+            raise ValueError("lm_head_dtype='w4' requires a compiled LM head NPU package.")
+        if lm_head_out_scale is None:
+            raise ValueError("lm_head_dtype='w4' requires a calibrated LM head output scale.")
+        u_lm, alpha_lm = _add_per_token_unit_norm(nodes, h_norm, "lm_head_u")
+        lm_npu_yu = "lm_head_yu"
         nodes.append(
             helper.make_node(
-                "MatMulNBits",
-                [h_norm, "lm_head_B", "lm_head_S", "lm_head_Z"],
-                ["logits"],
-                name="lm_head_w4",
-                domain="com.microsoft",
-                K=int(cfg.hidden_size),
-                N=int(cfg.vocab_size),
-                bits=4,
-                block_size=int(block_size),
+                LITENPU_CUSTOM_OP_NAME,
+                [u_lm],
+                [lm_npu_yu],
+                name="lm_head",
+                domain=LITENPU_CUSTOM_OP_DOMAIN,
+                **lm_head_pkg["attrs"],
             )
         )
+        value_infos.append(helper.make_tensor_value_info(lm_npu_yu, TensorProto.FLOAT, ["B", "S", cfg.vocab_size]))
+        nodes.append(helper.make_node("Mul", [lm_npu_yu, alpha_lm], ["logits"]))
         opsets = [
             helper.make_opsetid("", 17),
             helper.make_opsetid(LITENPU_CUSTOM_OP_DOMAIN, 1),
-            helper.make_opsetid("com.microsoft", 1),
         ]
     else:
+        if not cfg.tie_word_embeddings and store.has("lm_head.weight"):
+            lm_w = store.get_f32("lm_head.weight")
+        else:
+            lm_w = embed_f32
         inits.append(numpy_helper.from_array(lm_w.T.astype(np.float16), "lm_head_wt_f16"))
         nodes.append(helper.make_node("Cast", ["lm_head_wt_f16"], ["lm_head_wt_f32"], to=TensorProto.FLOAT))
         nodes.append(helper.make_node("MatMul", [h_norm, "lm_head_wt_f32"], ["logits"], name="lm_head_fp16"))
@@ -902,10 +933,19 @@ def export_llm_bundle(
         flush=True,
     )
 
+    lm_head_compiled: dict[str, Any] | None = None
+    lm_head_manifest: dict[str, Any] | None = None
+    lm_head_out_scale: float | None = None
+
     with SafeTensorsStore(model_dir) as store:
         t_cal0 = time.monotonic()
         calibs = calibrate_llm_layers(
-            store, cfg, model_dir, smooth_alpha=smooth_alpha, block_size=block_size
+            store,
+            cfg,
+            model_dir,
+            smooth_alpha=smooth_alpha,
+            block_size=block_size,
+            calibrate_lm_head=(lm_head_dtype == "w4"),
         )
         t_cal = time.monotonic() - t_cal0
         print(f"[export] Per-token SmoothQuant calibration done in {t_cal:.1f}s", flush=True)
@@ -989,6 +1029,68 @@ def export_llm_bundle(
                         f"(sharded={sharded_island_count}, cumulative 1x weight VRAM = {total_vram_1x / (1024 * 1024):.1f} MiB)",
                         flush=True,
                     )
+
+            if lm_head_dtype == "w4":
+                lm_head_out_scale = calibs[-1].lm_head_out_scale if calibs else None
+                if lm_head_out_scale is None:
+                    raise RuntimeError("LM head W4 calibration did not produce an output scale.")
+                if not cfg.tie_word_embeddings and store.has("lm_head.weight"):
+                    lm_w = store.get_f32("lm_head.weight")
+                else:
+                    lm_w = store.get_f32("model.embed_tokens.weight")
+                lm_b, lm_s, lm_z = quantize_w4_group_asym(lm_w, block_size=block_size)
+                lm_projs_packed = [(
+                    "o0",
+                    lm_b,
+                    lm_s,
+                    lm_z,
+                    int(cfg.vocab_size),
+                    int(cfg.hidden_size),
+                    int(block_size),
+                    float(lm_head_out_scale),
+                )]
+                compiled_lm = compile_planned_w4_islands_batch(
+                    [("lm_head", "lm_head", int(cfg.hidden_size), lm_projs_packed)],
+                    pkgs_dir=pkgs_dir,
+                    hw_cfg=hw_cfg,
+                    par_prof=par_prof,
+                    prefill_m=prefill_m,
+                    pool=pool,
+                )[0]
+                lm_head_compiled = {
+                    "attrs": compiled_lm["attrs"],
+                    "m1_file": compiled_lm["m1_file"],
+                    "prefill_file": compiled_lm["prefill_file"],
+                    "num_shards": int(compiled_lm["num_shards"]),
+                    "shards_manifest": compiled_lm["shards_manifest"],
+                    "m1_stats": compiled_lm["m1_stats"],
+                }
+                total_vram_1x += int(compiled_lm["vram_1x_bytes"])
+                total_hw_steps += int(compiled_lm["steps"])
+                if int(compiled_lm["num_shards"]) > 1:
+                    sharded_island_count += 1
+                lm_head_manifest = {
+                    "name": "lm_head",
+                    "num_shards": int(compiled_lm["num_shards"]),
+                    "m1_pkg": compiled_lm["m1_file"] if int(compiled_lm["num_shards"]) == 1 else "",
+                    "prefill_pkg": compiled_lm["prefill_file"] if int(compiled_lm["num_shards"]) == 1 else "",
+                    "in_dim": int(cfg.hidden_size),
+                    "outputs": [{
+                        "name": "o0",
+                        "out_dim": int(cfg.vocab_size),
+                        "out_scale": float(lm_head_out_scale),
+                        "block_size": int(block_size),
+                    }],
+                    "m1_stats": compiled_lm["m1_stats"],
+                }
+                if int(compiled_lm["num_shards"]) > 1:
+                    lm_head_manifest["shards"] = compiled_lm["shards_manifest"]
+                del lm_w, lm_b, lm_s, lm_z, lm_projs_packed
+                print(
+                    f"  [export] compiled lm_head NPU island "
+                    f"(shards={lm_head_manifest['num_shards']}, out_scale={lm_head_out_scale:.6g})",
+                    flush=True,
+                )
         finally:
             if pool is not None:
                 pool.shutdown(wait=True)
@@ -1001,6 +1103,8 @@ def export_llm_bundle(
             max_seq_len=max_seq_len,
             lm_head_dtype=lm_head_dtype,
             block_size=block_size,
+            lm_head_pkg=lm_head_compiled,
+            lm_head_out_scale=lm_head_out_scale,
         )
 
     onnx_path = out_dir / "model.onnx"
@@ -1035,6 +1139,7 @@ def export_llm_bundle(
         "block_size": int(block_size),
         "smooth_alpha": float(smooth_alpha),
         "lm_head_dtype": lm_head_dtype,
+        "lm_head_offloaded": bool(lm_head_manifest is not None),
         "parallel_profile": par_prof.name,
         "target_cores": int(eff_cores),
         "sharded_islands": int(sharded_island_count),
@@ -1056,6 +1161,8 @@ def export_llm_bundle(
         "export_elapsed_s": round(time.monotonic() - t0, 2),
         "layers": layer_stats,
     }
+    if lm_head_manifest is not None:
+        manifest["lm_head_island"] = lm_head_manifest
     (out_dir / "llm_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     print(
         f"[export] DONE in {manifest['export_elapsed_s']:.1f}s -> {out_dir} "
@@ -1089,7 +1196,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--lm-head-dtype",
         choices=("fp16", "w4", "keep"),
         default=None,
-        help="LM head mode: fp16/w4 for safetensors (default: fp16), keep/w4 for ONNX rewrite (default: keep).",
+        help=(
+            "LM head mode: fp16/w4 for safetensors (default: fp16; w4 compiles a pure-HW W4A8 NPU "
+            "`lm_head` island with calibrated per-token unit output scaling), keep/w4 for ONNX rewrite "
+            "(default: keep; w4 offloads dense or existing MatMulNBits LM head to NPU)."
+        ),
     )
     p.add_argument("--max-layers", type=int, default=None, help="Optional layer cap for fast smoke tests.")
     p.add_argument("--max-seq-len", type=int, default=2048, help="Max precomputed RoPE sequence length.")

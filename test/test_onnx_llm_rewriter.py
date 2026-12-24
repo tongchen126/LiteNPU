@@ -14,9 +14,10 @@ Covers:
     pruning, 0-ULP silicon parity (`mock://` and live `npu://`), high logit
     cosine similarity (`> 0.97`), and stateful KV-cache prefill + decode.
   * Opset-18 `FLOAT16` dense `MatMul` LLM (`FLOAT16` activations + `FLOAT16`
-    KV-cache + `Transpose` weight helpers + `lm_head_dtype="w4"` conversion),
-    verifying `FLOAT16 <-> FLOAT` casts, opset-18 `ReduceMax`, `0-ULP` parity,
-    and `FLOAT16` KV-cache execution in `LitenpuLlmRunner`.
+    KV-cache + `Transpose` weight helpers + `lm_head_dtype="w4"` pure-HW NPU
+    LM-head island offload), verifying `FLOAT16 <-> FLOAT` casts, opset-18
+    `ReduceMax`, `0-ULP` parity, and `FLOAT16` KV-cache execution in
+    `LitenpuLlmRunner`.
 """
 
 from __future__ import annotations
@@ -168,6 +169,49 @@ class TestOnnxLlmRewriter(unittest.TestCase):
             min_cos_sim=0.97,
         )
 
+    def test_rewrite_drops_stale_imported_value_info(self) -> None:
+        """Rewritten graphs must not retain stale imported intermediate shape metadata.
+
+        Exported KV-cache repeat views can carry `value_info` annotated with a
+        fixed `sequence_length` symbol that is wrong on S=1 decode; ORT then
+        fails with a buffer-shape mismatch. The rewrite emits fresh metadata
+        only for LiteNPU custom-op outputs.
+        """
+        src_dir = self.work / "src_stale_vi"
+        src_onnx = _build_synthetic_onnx_llm(src_dir, mode="q4_opset14")
+        m = onnx.load(str(src_onnx), load_external_data=False)
+        stale_name = next(
+            n.output[0]
+            for n in m.graph.node
+            if n.output and n.output[0] and n.op_type in ("MatMulNBits", "Add", "Mul")
+        )
+        m.graph.value_info.append(
+            helper.make_tensor_value_info(
+                stale_name, TensorProto.FLOAT, ["batch_size", "sequence_length", 128]
+            )
+        )
+        onnx.save_model(m, str(src_onnx))
+
+        hw_cfg = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=65536,
+            features=HWFeature.FULL,
+        )
+        out_dir = self.work / "bundle_stale_vi_mock"
+        rewrite_onnx_llm_bundle(
+            src_onnx, hw_cfg, out_dir, prefill_m=32, lm_head_dtype="keep", workers=1
+        )
+        m_out = onnx.load(str(out_dir / "model.onnx"), load_external_data=False)
+        vi_names = [vi.name for vi in m_out.graph.value_info]
+        self.assertNotIn(stale_name, vi_names)
+        self.assertTrue(vi_names)
+        self.assertTrue(all(name.startswith("__lnpu_") for name in vi_names))
+
     def test_fp16_opset18_dense_rewrite_mock(self) -> None:
         hw_cfg = HardwareConfig(
             tile_m=16,
@@ -183,19 +227,29 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         man = rewrite_onnx_llm_bundle(
             self.fp16_onnx, hw_cfg, out_dir, prefill_m=32, lm_head_dtype="w4", workers=2
         )
-        self.assertEqual(man["total_offloaded_projections"], 10)
-        self.assertEqual(man["total_fused_islands"], 8)
+        self.assertEqual(man["total_offloaded_projections"], 11)
+        self.assertEqual(man["total_fused_islands"], 9)
         self.assertEqual(man["total_cpu_fallback_steps"], 0)
+        self.assertTrue(man["lm_head_offloaded"])
         self.assertGreaterEqual(man["pruned_helper_nodes"], 10)
+        lm_rec = next(r for r in man["islands"] if r["name"] == "lm_head")
+        self.assertEqual(lm_rec["num_shards"], 1)
+        self.assertEqual(lm_rec["outputs"][0]["orig_output"], "logits_f16")
+        self.assertEqual(lm_rec["outputs"][0]["out_dim"], 256)
+        self.assertGreater(lm_rec["outputs"][0]["out_scale"], 0.0)
 
         m_out = onnx.load(str(out_dir / "model.onnx"), load_external_data=False)
         op_types = [n.op_type for n in m_out.graph.node]
-        self.assertIn("LiteNPUSubgraph", op_types)
-        self.assertIn("MatMulNBits", op_types)  # W4 LM head conversion
+        self.assertEqual(op_types.count("LiteNPUSubgraph"), 9)
+        self.assertNotIn("MatMulNBits", op_types)  # LM head is now a pure-HW NPU island
+        self.assertEqual([o.name for o in m_out.graph.output if o.name == "logits"], ["logits"])
         rmax_nodes = [n for n in m_out.graph.node if n.op_type == "ReduceMax"]
         init_names = {t.name for t in m_out.graph.initializer}
         self.assertTrue(rmax_nodes)
         self.assertTrue(all(len(n.input) == 2 and n.input[1] in init_names for n in rmax_nodes))
+        npu_lm = [n for n in m_out.graph.node if n.op_type == "LiteNPUSubgraph" and n.name == "lm_head"]
+        self.assertEqual(len(npu_lm), 1)
+        self.assertEqual(list(npu_lm[0].output), ["__lnpu_lm_head_yu_0"])
 
         self._verify_rewritten_bundle_in_subproc(
             self.fp16_onnx,
@@ -324,18 +378,24 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         man = rewrite_onnx_llm_bundle(
             edge_onnx, hw_cfg, out_dir, prefill_m=32, lm_head_dtype="w4", workers=1
         )
-        # k_lin + gate + up share `h0` -> fused into 1 island; dn is 2nd island.
-        self.assertEqual(man["total_offloaded_projections"], 4)
-        self.assertEqual(man["total_fused_islands"], 2)
+        # k_lin + gate + up share `h0` -> fused into 1 island; dn is 2nd island; dense LM head is 3rd.
+        self.assertEqual(man["total_offloaded_projections"], 5)
+        self.assertEqual(man["total_fused_islands"], 3)
         self.assertEqual(man["total_cpu_fallback_steps"], 0)
+        self.assertTrue(man["lm_head_offloaded"])
+        lm_rec = next(r for r in man["islands"] if r["name"] == "lm_head")
+        self.assertEqual(lm_rec["outputs"][0]["orig_output"], "logits")
+        self.assertEqual(lm_rec["outputs"][0]["out_dim"], vocab)
+        self.assertGreater(lm_rec["outputs"][0]["out_scale"], 0.0)
 
-        # Verify LM head W4 scales match FP32 activations (not raw FP16 weight dtype) and bias was materialized.
+        # Verify the Cast-wrapped dense LM head weight was offloaded to a pure-HW NPU island
+        # and the Cast-wrapped sibling bias was materialized as an FP32 initializer.
         m_out = onnx.load(str(out_dir / "model.onnx"), load_external_data=False)
         init_by_name = {t.name: t for t in m_out.graph.initializer}
-        mm_nodes = [n for n in m_out.graph.node if n.op_type == "MatMulNBits"]
-        self.assertEqual(len(mm_nodes), 1)
-        self.assertIn(mm_nodes[0].input[2], init_by_name)
-        self.assertEqual(init_by_name[mm_nodes[0].input[2]].data_type, TensorProto.FLOAT)
+        self.assertNotIn("MatMulNBits", [n.op_type for n in m_out.graph.node])
+        self.assertEqual([n.op_type for n in m_out.graph.node].count("LiteNPUSubgraph"), 3)
+        npu_lm = [n for n in m_out.graph.node if n.op_type == "LiteNPUSubgraph" and n.name == "lm_head"]
+        self.assertEqual(len(npu_lm), 1)
         add_bias_inits = [
             init_by_name[inp]
             for n in m_out.graph.node
