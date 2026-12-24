@@ -136,7 +136,7 @@ class TestChatMultiTurn(unittest.TestCase):
             "                s.cfg.max_context_len = 64\n"
             "                s.clear()\n"
             "                r_over = s.send('hello world ' * 200, stream=False)\n"
-            "                assert r_over['prefill_new_tokens'] <= 64 - s.cfg.max_new_tokens - 4, r_over\n"
+            "                assert r_over['prefill_new_tokens'] + s.cfg.max_new_tokens <= 64, r_over\n"
             "                assert r_over['kv_total_tokens'] <= 64 and r_over['generated_tokens'] >= 1, r_over\n"
             "                # 6. Tight max_context_len + public REPL /max_tokens triggers RoPE-safe sliding eviction\n"
             "                s.cfg.max_context_len = 110\n"

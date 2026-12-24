@@ -71,6 +71,7 @@ from litenpu.driver import (
 )
 from test.harness.llm_fixtures import (
     ensure_mock_ort_plugin_build,
+    make_llm_policy_signal_model,
     resolve_live_hw_ort_env,
 )
 
@@ -518,8 +519,6 @@ class TestParallelGroupAndPolicy(unittest.TestCase):
         self.assertEqual(diag_ser["parallel_profile"], "serial")
         self.assertEqual(diag_ser["subgraphs"][0]["parallel_mode"], "none")
         self.assertEqual(diag_ser["subgraphs"][0]["num_shards"], 1)
-
-        from litenpu.demo.app_common.llm.llm_common import make_llm_policy_signal_model
 
         sig_model = make_llm_policy_signal_model()
         self.assertEqual(

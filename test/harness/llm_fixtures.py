@@ -12,6 +12,7 @@ Consolidates:
   * Race-safe shared mock driver + ORT CustomOp plugin build helper.
   * Synthetic off-the-shelf ONNX LLM builder (`q4_opset14` & `fp16_opset18`).
   * Minimal self-contained HuggingFace BPE tokenizer writer for offline tests.
+  * Minimal ONNX LLM signal stub for `resolve_parallel_profile()` `auto_rules`.
 """
 
 from __future__ import annotations
@@ -181,6 +182,28 @@ def write_tp2_test_policy(
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_text(json.dumps(pol, indent=2), encoding="utf-8")
     return dst
+
+
+def make_llm_policy_signal_model() -> Any:
+    """Build a minimal in-memory ONNX LLM signal stub for `resolve_parallel_profile()` `auto_rules`."""
+    from onnx import TensorProto, helper
+
+    graph = helper.make_graph(
+        [helper.make_node("MatMulNBits", ["x", "w", "s"], ["y"], domain="com.microsoft")],
+        "llm_policy_signal",
+        [
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1]),
+            helper.make_tensor_value_info("past_key_values.0.key", TensorProto.FLOAT, [1, 1, 0, 1]),
+        ],
+        [
+            helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 1]),
+            helper.make_tensor_value_info("present.0.key", TensorProto.FLOAT, [1, 1, 1, 1]),
+        ],
+    )
+    return helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)],
+    )
 
 
 def resolve_live_hw_ort_env(

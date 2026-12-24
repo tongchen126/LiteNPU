@@ -42,8 +42,8 @@ from litenpu.common import (
     load_hw_config_from_dir,
 )
 from litenpu.compiler import plan_builder as pb
-from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.demo.app_common.llm.llm_common import assert_pure_hw_package
 from test.harness.llm_fixtures import (
     ensure_mock_ort_plugin_build,
     resolve_live_hw_ort_env,
@@ -419,15 +419,8 @@ class TestOrtLlmDynamicM(unittest.TestCase):
             ("post_m1", post_m1),
             ("post_m32", post_m32),
         ):
-            non_hw = [
-                s for s in res.plan.steps if int(s.kind) != int(ps.StepKind.COMPUTE_HW)
-            ]
-            self.assertEqual(
-                len(non_hw),
-                0,
-                f"{name} unexpectedly required non-HW steps: {non_hw}",
-            )
-            self.assertGreater(len(res.plan.steps), 0, f"{name} has 0 HW steps")
+            stats = assert_pure_hw_package(res, name)
+            self.assertGreater(stats["steps"], 0, f"{name} has 0 HW steps")
         return {
             "pre_m1": pre_m1.pkg_bytes,
             "pre_m32": pre_m32.pkg_bytes,

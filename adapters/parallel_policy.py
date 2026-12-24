@@ -387,7 +387,7 @@ def resolve_parallel_profile(
     max_shards = int(pol["global_limits"]["max_parallel_shards"])
     max_batch_global = int(pol["global_limits"].get("max_batch_submit_items", MAX_BATCH_SUBMIT_ITEMS_HARD_LIMIT))
     eff_cores = resolve_hw_num_cores(hw_config, hw_dir=hw_dir, num_cores=num_cores, policy=pol)
-    tile_n = int(hw_config.tile_n) if hw_config is not None else 16
+    tile_n = int(hw_config.tile_n) if hw_config is not None else int(HardwareConfig().tile_n)
 
     req = (profile_name or pol.get("default_profile") or "auto").strip()
     if req == "auto":

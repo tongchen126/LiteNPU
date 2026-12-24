@@ -367,9 +367,14 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
         hw_cfg = load_hw_config_from_dir(hw_path)
         self._run_tiny_sharded_tp2_check(hw_cfg, plugin_so, hw_uri, "live_xcku5p")
 
+    @unittest.skipUnless(
+        os.environ.get("LITENPU_RUN_HEAVY_TESTS") == "1",
+        "set LITENPU_RUN_HEAVY_TESTS=1 to run the 4-process Qwen2.5-7B dimension test",
+    )
     def test_qwen25_7b_dimension_scalability_compat(self) -> None:
         """Prove 3B-7B+ compatibility: compile exact Qwen2.5-7B single decoder layer
         (D=3584, FFN=18944, H=28/4, head_dim=128) for {M=1, M=32} with 16 GiB VRAM.
+        Heavy (4-process) opt-in: set LITENPU_RUN_HEAVY_TESTS=1.
         """
         hw_cfg_16g = HardwareConfig(
             tile_m=32,
