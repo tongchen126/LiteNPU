@@ -162,13 +162,15 @@ typedef struct {
 
 /* Per-Slot Runtime Metadata & BO Ownership ----------------------------------------------------- */
 
+#define LITENPU_RT_SLOT_FLAG_BORROWED_BO 0x0001u
+
 typedef struct {
     uint8_t       owner_class;     /* `lp_buffer_owner_t` */
     uint8_t       space_id;        /* Resolved logical `AddrSpaceID` 0..7 (ONCHIP for layout_kind ONCHIP) */
     uint8_t       layout_onchip;   /* 1 when plan tensor descriptors map this slot to `SPACE_ONCHIP` */
     uint8_t       reserved1;       /* Workspace slot: 1 when planned ONCHIP mapped to DDR ARENA fallback */
     uint16_t      slot;            /* Canonical buffer slot index == array index */
-    uint16_t      reserved2;
+    uint16_t      reserved2;       /* Model slot flags (`LITENPU_RT_SLOT_FLAG_*`) */
     uint32_t      copies;          /* Plan-declared workspace copies (>= 1) */
     uint32_t      bo_generation;   /* `bo->generation` captured for workspace-owned BO validity */
     uint64_t      plan_size_bytes; /* Raw `lp_buffer_slot_t.size` */
@@ -191,9 +193,28 @@ typedef struct {
 
 /* Runtime Model Configuration ------------------------------------------------------------------ */
 
+struct litenpu_rt_model;
+
+/*
+ * Cross-layer BO ownership & admission contract for `litenpu_rt_model_cfg_t`:
+ *   - `omit_device_params_bo`: when true on a pure-HW plan with zero slot[3]
+ *     relocations, `slot[3]` (`LP_BUF_SLOT_PARAMS`) is omitted from device VRAM
+ *     allocation (`slot[3].bo == NULL`). Callers MUST NOT create a subsequent
+ *     `LITENPU_FALLBACK_FORCE_CPU` runner/context on such a model (enforced by
+ *     `litenpu_runner_init()`).
+ *   - `shared_weights_donor`: non-owning pointer to an initialized donor on the
+ *     same device whose byte-identical read-only `slot[1]`/`slot[2]` BOs may be
+ *     borrowed (`LITENPU_RT_SLOT_FLAG_BORROWED_BO`). The model layer
+ *     (`litenpu_model.c`) MUST pin the donor via `litenpu_model_attach_child()`
+ *     BEFORE `litenpu_rt_model_init()`, retain the pin iff
+ *     `litenpu_rt_model_has_borrowed_bos()` returns true, and call
+ *     `litenpu_model_release_child()` only AFTER `litenpu_rt_model_fini()`.
+ */
 typedef struct {
-    uint32_t preferred_core; /* `LITENPU_CORE_ANY` or explicit core id */
-    bool     copy_pkg_blob;  /* true: copy blob via host_alloc; false: borrow caller blob */
+    uint32_t                       preferred_core;        /* `LITENPU_CORE_ANY` or explicit core id */
+    bool                           copy_pkg_blob;         /* true: copy blob via host_alloc; false: borrow caller blob */
+    bool                           omit_device_params_bo; /* true: omit slot[3] device VRAM BO on pure-HW plans */
+    const struct litenpu_rt_model *shared_weights_donor;  /* Non-owning donor pinned by model layer across lifetime */
 } litenpu_rt_model_cfg_t;
 
 /* Optional shared baked-template attach outcome (`shared_templates_state`). */
@@ -410,6 +431,8 @@ const litenpu_io_info_t *litenpu_rt_model_get_outputs(
 uint64_t litenpu_rt_model_get_onchip_required_bytes(
     const litenpu_rt_model_t *rt);
 uint64_t litenpu_rt_model_get_model_bo_required_bytes(
+    const litenpu_rt_model_t *rt);
+bool     litenpu_rt_model_has_borrowed_bos(
     const litenpu_rt_model_t *rt);
 uint64_t litenpu_rt_model_get_load_available_bytes(
     const litenpu_rt_model_t *rt);

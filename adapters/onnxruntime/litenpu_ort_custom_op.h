@@ -58,6 +58,13 @@ extern "C" {
 #define LITENPU_ORT_OP_DOMAIN "com.litenpu"
 #define LITENPU_ORT_OP_NAME   "LiteNPUSubgraph"
 
+/* Canonical `LiteNPUSubgraph` parallel/sharded wire-protocol limits & enum codes. */
+#define LITENPU_ORT_MAX_SHARDS         8u
+#define LITENPU_ORT_MAX_BATCH_ITEMS    16u
+#define LITENPU_ORT_OUT_MAP_WHOLE      0
+#define LITENPU_ORT_OUT_MAP_SLICE_AXIS 1
+#define LITENPU_ORT_OUT_MAP_TUPLE_LEN  5u
+
 /* Bound on idle pooled request contexts retained per kernel (excess slots are trimmed on return). */
 #ifndef LITENPU_ORT_MAX_IDLE_SLOTS
 #define LITENPU_ORT_MAX_IDLE_SLOTS 4u
@@ -180,9 +187,12 @@ struct OrtApi {
     LITENPU_ORT_PAD(074); LITENPU_ORT_PAD(075); LITENPU_ORT_PAD(076); LITENPU_ORT_PAD(077);
     /* Slot 78 */
     OrtStatus   *(ORT_API_CALL *GetAllocatorWithDefaultOptions)(OrtAllocator **out);
-    /* Slots 79..86 */
+    /* Slots 79..85 */
     LITENPU_ORT_PAD(079); LITENPU_ORT_PAD(080); LITENPU_ORT_PAD(081); LITENPU_ORT_PAD(082);
-    LITENPU_ORT_PAD(083); LITENPU_ORT_PAD(084); LITENPU_ORT_PAD(085); LITENPU_ORT_PAD(086);
+    LITENPU_ORT_PAD(083); LITENPU_ORT_PAD(084); LITENPU_ORT_PAD(085);
+    /* Slot 86: KernelInfo int64 attr */
+    OrtStatus   *(ORT_API_CALL *KernelInfoGetAttribute_int64)(
+        const OrtKernelInfo *info, const char *name, int64_t *out);
     /* Slots 87..91: KernelInfo string attr & KernelContext I/O */
     OrtStatus   *(ORT_API_CALL *KernelInfoGetAttribute_string)(
         const OrtKernelInfo *info, const char *name, char *out, size_t *size);
@@ -224,7 +234,11 @@ struct OrtApi {
     LITENPU_ORT_PAD(150); LITENPU_ORT_PAD(151); LITENPU_ORT_PAD(152); LITENPU_ORT_PAD(153);
     LITENPU_ORT_PAD(154); LITENPU_ORT_PAD(155); LITENPU_ORT_PAD(156); LITENPU_ORT_PAD(157);
     LITENPU_ORT_PAD(158); LITENPU_ORT_PAD(159); LITENPU_ORT_PAD(160); LITENPU_ORT_PAD(161);
-    LITENPU_ORT_PAD(162); LITENPU_ORT_PAD(163); LITENPU_ORT_PAD(164); LITENPU_ORT_PAD(165);
+    LITENPU_ORT_PAD(162);
+    /* Slot 163: KernelInfo int64 array attr */
+    OrtStatus   *(ORT_API_CALL *KernelInfoGetAttributeArray_int64)(
+        const OrtKernelInfo *info, const char *name, int64_t *out, size_t *size);
+    LITENPU_ORT_PAD(164); LITENPU_ORT_PAD(165);
     LITENPU_ORT_PAD(166); LITENPU_ORT_PAD(167); LITENPU_ORT_PAD(168); LITENPU_ORT_PAD(169);
     LITENPU_ORT_PAD(170); LITENPU_ORT_PAD(171); LITENPU_ORT_PAD(172); LITENPU_ORT_PAD(173);
     LITENPU_ORT_PAD(174); LITENPU_ORT_PAD(175); LITENPU_ORT_PAD(176); LITENPU_ORT_PAD(177);

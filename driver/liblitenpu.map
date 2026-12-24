@@ -20,6 +20,7 @@ LITENPU_1.0 {
         litenpu_model_cfg_init_default;
         litenpu_model_load_buffer;
         litenpu_model_load_buffer_ex;
+        litenpu_model_load_buffer_shared;
         litenpu_model_load_file;
         litenpu_model_destroy;
         litenpu_model_num_inputs;
@@ -39,6 +40,7 @@ LITENPU_1.0 {
         litenpu_context_wait;
         litenpu_context_cancel;
         litenpu_context_run_batch;
+        litenpu_run_parallel_group;
         litenpu_context_last_error;
         litenpu_session_cfg_init_default;
         litenpu_session_create;

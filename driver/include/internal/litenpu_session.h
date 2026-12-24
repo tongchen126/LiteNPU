@@ -72,6 +72,15 @@ LITENPU_API int  litenpu_model_load_buffer_ex(
     litenpu_model_t          **model_out,
     litenpu_load_diag_t       *diag_out);
 
+LITENPU_API int  litenpu_model_load_buffer_shared(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    const litenpu_model_cfg_t *cfg,
+    const litenpu_model_t     *shared_weights_donor,
+    litenpu_model_t          **model_out,
+    litenpu_load_diag_t       *diag_out);
+
 #ifndef LITENPU_FREESTANDING
 LITENPU_API int  litenpu_model_load_file(
     litenpu_device_t          *dev,
@@ -234,6 +243,17 @@ typedef struct {
     uint32_t                     num_out;
 } litenpu_batch_item_t;
 
+#ifndef LITENPU_PARALLEL_ITEM_T_DEFINED
+#define LITENPU_PARALLEL_ITEM_T_DEFINED
+typedef struct {
+    litenpu_context_t           *ctx;
+    const litenpu_tensor_view_t *inputs;
+    uint32_t                     num_in;
+    litenpu_tensor_view_t       *outputs;
+    uint32_t                     num_out;
+} litenpu_parallel_item_t;
+#endif
+
 LITENPU_API int litenpu_session_run(
     litenpu_session_t           *sess,
     const litenpu_tensor_view_t *inputs,
@@ -323,6 +343,11 @@ LITENPU_API int litenpu_context_run_batch(
     uint32_t                    num_items,
     uint32_t                    flags,
     litenpu_run_stats_t        *stats_out);
+LITENPU_API int litenpu_run_parallel_group(
+    const litenpu_parallel_item_t *items,
+    uint32_t                       num_items,
+    uint32_t                       flags,
+    litenpu_run_stats_t           *stats_out);
 LITENPU_API const char *litenpu_context_last_error(const litenpu_context_t *ctx);
 
 /* Baremetal Batch Convenience API -------------------------------------------------------------- */

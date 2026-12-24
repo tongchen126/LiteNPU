@@ -197,6 +197,16 @@ static int runner_init_common(
         r->plan_info.cpu_fallback_layers > 0u) {
         return LITENPU_ERR_HW_CAPS_MISMATCH;
     }
+    /* A model loaded with `omit_device_params_bo` (`FALLBACK_DISABLED` on pure-HW
+     * plans) omits slot[3] (`LP_BUF_SLOT_PARAMS`) from device VRAM; reject an
+     * explicit `FORCE_CPU` context override fail-fast instead of failing mid-run. */
+    if (r->cfg.fallback_policy == LITENPU_FALLBACK_FORCE_CPU &&
+        loaded->constants_bytes > 0u) {
+        const litenpu_rt_slot_t *s3 = litenpu_rt_model_get_slot(rt, 3u);
+        if (s3 != NULL && s3->plan_size_bytes > 0ULL && s3->bo == NULL) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+    }
     tbytes = loaded->templates_bytes;
     if ((tbytes % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u) {
         return LITENPU_ERR_BAD_PACKAGE;

@@ -30,6 +30,7 @@ struct litenpu_model {
     bool                           destroy_pending;
     bool                           owns_heap_struct;
     int32_t                        static_slot;
+    litenpu_model_t               *shared_donor;
 };
 
 struct litenpu_delegate {

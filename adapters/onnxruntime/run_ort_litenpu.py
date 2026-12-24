@@ -45,6 +45,11 @@ from litenpu.adapters.onnxruntime.ep_partitioner import (
     _node_all_inputs,
     partition_onnx_for_litenpu,
 )
+from litenpu.adapters.parallel_policy import (
+    OUT_MAP_TUPLE_LEN,
+    OUT_MAP_WHOLE,
+    list_parallel_profile_choices,
+)
 from litenpu.common import (
     DType,
     HWFeature,
@@ -140,17 +145,39 @@ def _ensure_mnist_fixture(work_dir: Path, num_samples: int) -> tuple[Path, Path]
     return qdq_onnx, golden_npz
 
 
-def _extract_pkg_bytes(node: onnx.NodeProto) -> bytes:
+def _extract_attr_bytes(node: onnx.NodeProto, tensor_name: str, blob_name: str | None = None) -> bytes | None:
     for attr in node.attribute:
-        if attr.name == "litenpu_pkg_tensor" and attr.type == onnx.AttributeProto.TENSOR:
+        if attr.name == tensor_name and attr.type == onnx.AttributeProto.TENSOR:
             t = attr.t
             if t.raw_data:
                 return bytes(t.raw_data)
             return bytes(t.int32_data)
+    if blob_name:
+        for attr in node.attribute:
+            if attr.name == blob_name and attr.type == onnx.AttributeProto.STRING:
+                return bytes(attr.s)
+    return None
+
+
+def _extract_attr_int(node: onnx.NodeProto, name: str, default: int = 0) -> int:
     for attr in node.attribute:
-        if attr.name == "litenpu_pkg_blob" and attr.type == onnx.AttributeProto.STRING:
-            return bytes(attr.s)
-    raise ValueError(f"Missing package attribute on node {node.name}")
+        if attr.name == name and attr.type == onnx.AttributeProto.INT:
+            return int(attr.i)
+    return int(default)
+
+
+def _extract_attr_ints(node: onnx.NodeProto, name: str) -> list[int]:
+    for attr in node.attribute:
+        if attr.name == name and attr.type == onnx.AttributeProto.INTS:
+            return [int(v) for v in attr.ints]
+    return []
+
+
+def _extract_pkg_bytes(node: onnx.NodeProto) -> bytes:
+    raw = _extract_attr_bytes(node, "litenpu_pkg_tensor", "litenpu_pkg_blob")
+    if raw is None:
+        raise ValueError(f"Missing package attribute on node {node.name}")
+    return raw
 
 
 _LITENPU_TO_NP_DTYPE: dict[DType, type[np.generic]] = {
@@ -288,6 +315,102 @@ def _emulate_subgraph_fp32(
     return [_convert_output(q_out, int(hdr.output_zp), 1.0, exp_dt)]
 
 
+def _emulate_subgraph_node_fp32(
+    node: onnx.NodeProto,
+    in_arrays: list[np.ndarray],
+    hw_cfg: HardwareConfig,
+    output_dtypes: list[int] | None = None,
+) -> list[np.ndarray]:
+    num_shards = _extract_attr_int(node, "num_shards", 0)
+    if num_shards >= 2:
+        in_offsets = _extract_attr_ints(node, "shard_in_offsets")
+        in_indices = _extract_attr_ints(node, "shard_in_indices")
+        out_offsets = _extract_attr_ints(node, "shard_out_offsets")
+        out_map = _extract_attr_ints(node, "shard_out_map")
+        n_node_outs = len(node.output)
+        out_slots: list[np.ndarray | None] = [None] * n_node_outs
+        sliced_parts: dict[int, list[tuple[int, int, int, np.ndarray]]] = {}
+        for s_idx in range(num_shards):
+            s_bytes = _extract_attr_bytes(node, f"shard_{s_idx}_pkg_tensor")
+            if s_bytes is None:
+                raise ValueError(f"Missing shard_{s_idx}_pkg_tensor on node {node.name}")
+            i0, i1 = in_offsets[s_idx], in_offsets[s_idx + 1]
+            s_ins = [in_arrays[idx] for idx in in_indices[i0:i1]]
+            o0, o1 = out_offsets[s_idx], out_offsets[s_idx + 1]
+            s_out_dtypes = [
+                output_dtypes[out_map[k * OUT_MAP_TUPLE_LEN]]
+                if (output_dtypes is not None and out_map[k * OUT_MAP_TUPLE_LEN] < len(output_dtypes))
+                else int(TensorProto.FLOAT)
+                for k in range(o0, o1)
+            ]
+            s_outs = _emulate_subgraph_fp32(s_bytes, s_ins, hw_cfg, output_dtypes=s_out_dtypes)
+            for local_j, k in enumerate(range(o0, o1)):
+                base_k = k * OUT_MAP_TUPLE_LEN
+                node_out_idx = out_map[base_k]
+                map_mode = out_map[base_k + 1]
+                axis = out_map[base_k + 2]
+                sl_off = out_map[base_k + 3]
+                sl_ext = out_map[base_k + 4]
+                if map_mode == OUT_MAP_WHOLE:
+                    out_slots[node_out_idx] = s_outs[local_j]
+                else:
+                    sliced_parts.setdefault(node_out_idx, []).append((sl_off, sl_ext, axis, s_outs[local_j]))
+        for node_out_idx, parts in sliced_parts.items():
+            parts.sort(key=lambda t: t[0])
+            axis = parts[0][2]
+            out_slots[node_out_idx] = np.ascontiguousarray(np.concatenate([p[3] for p in parts], axis=axis))
+        return [arr for arr in out_slots if arr is not None]
+
+    pkg_bytes = _extract_pkg_bytes(node)
+    # Handle ROW_STRIP 2D/3D dynamic rows across single or multiple row-aligned inputs
+    # (package compiled with M=1, runtime inputs have matching M>1 leading rows).
+    emu_probe = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
+    in_bds = [b for b in emu_probe.io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+    if in_bds and len(in_arrays) == len(in_bds):
+        arrs_np = [np.asarray(a) for a in in_arrays]
+        bd_shapes: list[tuple[int, ...]] = []
+        row_strip_ok = True
+        in_rows = -1
+        lead_shape: tuple[int, ...] = ()
+        for bd, arr in zip(in_bds, arrs_np):
+            bd_ndim = max(1, min(4, int(bd.ndim)))
+            bd_shape = (int(bd.shape0), int(bd.shape1), int(bd.shape2), int(bd.shape3))[:bd_ndim]
+            if bd_ndim not in (2, 3) or arr.ndim != bd_ndim or arr.shape[-1] != bd_shape[-1]:
+                row_strip_ok = False
+                break
+            pkg_r = bd_shape[0] if bd_ndim == 2 else (bd_shape[0] * bd_shape[1])
+            arr_r = arr.shape[0] if arr.ndim == 2 else (arr.shape[0] * arr.shape[1])
+            if pkg_r != 1 or arr_r <= 1:
+                row_strip_ok = False
+                break
+            if in_rows < 0:
+                in_rows = arr_r
+                lead_shape = tuple(arr.shape[:-1])
+            elif arr_r != in_rows or tuple(arr.shape[:-1]) != lead_shape:
+                row_strip_ok = False
+                break
+            bd_shapes.append(bd_shape)
+        if row_strip_ok and in_rows > 1:
+            flats = [arr.reshape(in_rows, arr.shape[-1]) for arr in arrs_np]
+            per_row = [
+                _emulate_subgraph_fp32(
+                    pkg_bytes,
+                    [fl[r : r + 1].reshape(sh) for fl, sh in zip(flats, bd_shapes)],
+                    hw_cfg,
+                    output_dtypes=output_dtypes,
+                )
+                for r in range(in_rows)
+            ]
+            n_outs = len(per_row[0])
+            merged: list[np.ndarray] = []
+            for j in range(n_outs):
+                cat = np.concatenate([pr[j].reshape(1, -1) for pr in per_row], axis=0)
+                out_shape = lead_shape + (cat.shape[-1],)
+                merged.append(np.ascontiguousarray(cat.reshape(out_shape)))
+            return merged
+    return _emulate_subgraph_fp32(pkg_bytes, in_arrays, hw_cfg, output_dtypes=output_dtypes)
+
+
 def _emulate_partitioned_model_reference(
     part_model: onnx.ModelProto,
     feeds: dict[str, np.ndarray],
@@ -341,13 +464,12 @@ def _emulate_partitioned_model_reference(
     ]
     if len(part_model.graph.node) == 1 and len(custom_nodes) == 1:
         cn = custom_nodes[0]
-        pkg_bytes = _extract_pkg_bytes(cn)
         cn_inputs = [
             env_tensors[name] if name in env_tensors else numpy_helper.to_array(init_map[name])
             for name in cn.input
         ]
         out_dtypes = [_vi_elem_type(o) for o in cn.output]
-        outs = _emulate_subgraph_fp32(pkg_bytes, cn_inputs, hw_cfg, output_dtypes=out_dtypes)
+        outs = _emulate_subgraph_node_fp32(cn, cn_inputs, hw_cfg, output_dtypes=out_dtypes)
         for oname, arr in zip(cn.output, outs):
             env_tensors[oname] = arr
         return _collect_graph_outputs()
@@ -432,13 +554,12 @@ def _emulate_partitioned_model_reference(
                 chunk_outs = _chunk_needed_outputs(pending_cpu, nodes[idx:])
                 _run_cpu_chunk(pending_cpu, chunk_outs)
                 pending_cpu = []
-            pkg_bytes = _extract_pkg_bytes(node)
             in_arrs = [
                 env_tensors[n] if n in env_tensors else numpy_helper.to_array(init_map[n])
                 for n in node.input
             ]
             out_dtypes = [_vi_elem_type(o) for o in node.output]
-            sub_outs = _emulate_subgraph_fp32(pkg_bytes, in_arrs, hw_cfg, output_dtypes=out_dtypes)
+            sub_outs = _emulate_subgraph_node_fp32(node, in_arrs, hw_cfg, output_dtypes=out_dtypes)
             for oname, arr in zip(node.output, sub_outs):
                 env_tensors[oname] = arr
                 _ensure_vi(oname, arr)
@@ -477,6 +598,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--embed-uri", action="store_true", help="Embed device_uri attribute directly on LiteNPUSubgraph.")
     p.add_argument("--save-partitioned", type=Path, default=None, help="Save partitioned ONNX model to path.")
     p.add_argument("--save-io-dir", type=Path, default=None, help="Save raw FP32 input/ref binaries for C++ ort_runner.")
+    p.add_argument(
+        "--parallel-profile",
+        choices=list_parallel_profile_choices(),
+        default="serial",
+        help="Multi-core parallel policy profile from spec/parallel_policy.json (default: serial).",
+    )
+    p.add_argument(
+        "--num-cores",
+        type=int,
+        default=None,
+        help="Override target core count for parallel partitioning (default: read from --csr-csv).",
+    )
     p.add_argument("--work-dir", type=Path, default=get_build_dir("ort_litenpu_run"), help="Scratch directory.")
     return p
 
@@ -507,6 +640,9 @@ def main(argv: list[str] | None = None) -> int:
         hw_config=hw_cfg,
         fallback_policy=policy,
         device_uri=args.uri if args.embed_uri else None,
+        parallel_profile=args.parallel_profile,
+        num_cores=args.num_cores,
+        hw_dir=args.csr_csv,
     )
     custom_nodes = [
         n

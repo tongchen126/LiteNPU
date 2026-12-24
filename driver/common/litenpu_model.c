@@ -41,6 +41,7 @@ static void model_finalize(litenpu_model_t *model)
 {
     litenpu_device_t *dev;
     litenpu_pool_t *pool = NULL;
+    litenpu_model_t *shared_donor;
     bool owns_heap;
     int32_t slot;
 
@@ -49,10 +50,14 @@ static void model_finalize(litenpu_model_t *model)
     }
     dev = model->dev;
     pool = (dev != NULL) ? dev->pool : NULL;
+    shared_donor = model->shared_donor;
     owns_heap = model->owns_heap_struct;
     slot = model->static_slot;
 
     litenpu_rt_model_fini(&model->rt);
+    if (shared_donor != NULL) {
+        litenpu_model_release_child(shared_donor);
+    }
 
     litenpu_drv_memzero(model, sizeof(*model));
     if (owns_heap && dev != NULL && dev->hooks.host_free != NULL) {
@@ -134,17 +139,19 @@ int litenpu_model_load_buffer(
     return litenpu_model_load_buffer_ex(dev, pkg_blob, pkg_bytes, cfg, model_out, NULL);
 }
 
-int litenpu_model_load_buffer_ex(
+static int model_load_buffer_impl(
     litenpu_device_t          *dev,
     const void                *pkg_blob,
     size_t                     pkg_bytes,
     const litenpu_model_cfg_t *cfg,
+    const litenpu_model_t     *shared_weights_donor,
     litenpu_model_t          **model_out,
     litenpu_load_diag_t       *diag_out)
 {
     litenpu_model_cfg_t eff_cfg;
     litenpu_rt_model_cfg_t rt_cfg;
     litenpu_model_t *m = NULL;
+    litenpu_model_t *donor_pin = NULL;
     lp_load_diag_t internal_diag;
     lp_load_diag_t diag_in;
     int32_t slot = -1;
@@ -162,8 +169,27 @@ int litenpu_model_load_buffer_ex(
         return LITENPU_ERR_NULL_PTR;
     }
     *model_out = NULL;
+    if (shared_weights_donor != NULL) {
+        if (shared_weights_donor->dev != dev) {
+            litenpu_exec_error_load_diag_convert(
+                diag_out, NULL, LITENPU_ERR_INVALID_ARG,
+                LITENPU_LOAD_DIAG_CAUSE_INVALID_ARGUMENT, dev);
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        donor_pin = (litenpu_model_t *)(uintptr_t)shared_weights_donor;
+        rc = litenpu_model_attach_child(donor_pin);
+        if (rc != LITENPU_OK) {
+            litenpu_exec_error_load_diag_convert(
+                diag_out, NULL, rc,
+                LITENPU_LOAD_DIAG_CAUSE_INVALID_ARGUMENT, dev);
+            return rc;
+        }
+    }
 #if defined(__SIZEOF_SIZE_T__) && (__SIZEOF_SIZE_T__ > 4)
     if (pkg_bytes > (size_t)0xFFFFFFFFu) {
+        if (donor_pin != NULL) {
+            litenpu_model_release_child(donor_pin);
+        }
         if (diag_out != NULL) {
             litenpu_drv_memzero(&diag_in, sizeof(diag_in));
             diag_in.expected       = (uint64_t)0xFFFFFFFFu;
@@ -191,6 +217,9 @@ int litenpu_model_load_buffer_ex(
             64u
         );
         if (m == NULL) {
+            if (donor_pin != NULL) {
+                litenpu_model_release_child(donor_pin);
+            }
             litenpu_drv_memzero(&diag_in, sizeof(diag_in));
             diag_in.required_bytes = (uint64_t)sizeof(struct litenpu_model);
             diag_in.available_bytes = 0ULL;
@@ -207,6 +236,9 @@ int litenpu_model_load_buffer_ex(
         rc = litenpu_pool_claim(dev->pool, LITENPU_POOL_MODEL,
                                 sizeof(struct litenpu_model), &pool_block, &slot);
         if (rc != LITENPU_OK) {
+            if (donor_pin != NULL) {
+                litenpu_model_release_child(donor_pin);
+            }
             if (diag_out != NULL) {
                 uint32_t cap = 0u;
                 uint32_t used = 0u;
@@ -231,9 +263,23 @@ int litenpu_model_load_buffer_ex(
     litenpu_drv_spin_init(&m->child_spin);
     m->active_children = 0u;
     m->destroy_pending = false;
+    m->shared_donor    = NULL;
+    /*
+     * Cross-layer contract (see `litenpu_rt_model_cfg_t`):
+     *   1. `FALLBACK_DISABLED` enables `omit_device_params_bo` on pure-HW plans
+     *      (no slot[3] VRAM BO; `litenpu_runner_init()` rejects later `FORCE_CPU`
+     *      override on models whose slot[3] BO was omitted).
+     *   2. `donor_pin` is already attached via `litenpu_model_attach_child()`
+     *      above; retain `m->shared_donor` iff `litenpu_rt_model_has_borrowed_bos`
+     *      is true and release only after `litenpu_rt_model_fini()` in `model_finalize()`.
+     */
     litenpu_rt_model_cfg_init_default(&rt_cfg);
-    rt_cfg.preferred_core = eff_cfg.preferred_core;
-    rt_cfg.copy_pkg_blob  = eff_cfg.copy_pkg_blob;
+    rt_cfg.preferred_core        = eff_cfg.preferred_core;
+    rt_cfg.copy_pkg_blob         = eff_cfg.copy_pkg_blob;
+    rt_cfg.omit_device_params_bo = (eff_cfg.fallback_policy == LITENPU_FALLBACK_DISABLED);
+    rt_cfg.shared_weights_donor  = (donor_pin != NULL)
+        ? &donor_pin->rt
+        : NULL;
     litenpu_drv_memzero(&internal_diag, sizeof(internal_diag));
     rc = litenpu_rt_model_init(&m->rt, dev, pkg_blob, pkg_bytes, &rt_cfg);
     if (rc != LITENPU_OK) {
@@ -243,10 +289,20 @@ int litenpu_model_load_buffer_ex(
         }
         internal_diag.code = rc;
         litenpu_model_destroy(m);
+        if (donor_pin != NULL) {
+            litenpu_model_release_child(donor_pin);
+        }
         litenpu_exec_error_load_diag_convert(
             diag_out, &internal_diag, rc,
             LITENPU_LOAD_DIAG_CAUSE_NONE, dev);
         return rc;
+    }
+    if (donor_pin != NULL) {
+        if (litenpu_rt_model_has_borrowed_bos(&m->rt)) {
+            m->shared_donor = donor_pin;
+        } else {
+            litenpu_model_release_child(donor_pin);
+        }
     }
     /* Optional model-owned shared baked template cache (static no-host). Failure records
      * `rt.shared_templates_state` and keeps per-runner descriptor/stream fallback usable. */
@@ -270,6 +326,31 @@ int litenpu_model_load_buffer_ex(
             LITENPU_LOAD_DIAG_CAUSE_NONE, dev);
     }
     return LITENPU_OK;
+}
+
+int litenpu_model_load_buffer_ex(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    const litenpu_model_cfg_t *cfg,
+    litenpu_model_t          **model_out,
+    litenpu_load_diag_t       *diag_out)
+{
+    return model_load_buffer_impl(
+        dev, pkg_blob, pkg_bytes, cfg, NULL, model_out, diag_out);
+}
+
+int litenpu_model_load_buffer_shared(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    const litenpu_model_cfg_t *cfg,
+    const litenpu_model_t     *shared_weights_donor,
+    litenpu_model_t          **model_out,
+    litenpu_load_diag_t       *diag_out)
+{
+    return model_load_buffer_impl(
+        dev, pkg_blob, pkg_bytes, cfg, shared_weights_donor, model_out, diag_out);
 }
 
 void litenpu_model_destroy(litenpu_model_t *model)

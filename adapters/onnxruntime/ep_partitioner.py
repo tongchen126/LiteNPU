@@ -9,11 +9,26 @@
 from copy import deepcopy
 import heapq
 import json
+from pathlib import Path
 from typing import Any
 
+import numpy as np
 import onnx
-from onnx import helper
+from onnx import helper, numpy_helper
 
+from litenpu.adapters.parallel_policy import (
+    OUT_MAP_SLICE_AXIS,
+    OUT_MAP_WHOLE,
+    PARALLEL_MODE_DAG_BRANCH,
+    PARALLEL_MODE_NONE,
+    PARALLEL_MODE_ROW_STRIP,
+    PARALLEL_MODE_TENSOR_SHARD,
+    ResolvedParallelProfile,
+    ShardOutputBinding,
+    compute_balanced_channel_slices,
+    encode_sharded_subgraph_attrs,
+    resolve_parallel_profile,
+)
 from litenpu.common import HardwareConfig, HWFeature, LayerFlags, OpType
 from litenpu.compiler import capabilities
 from litenpu.compiler.packer import compile_onnx_to_package
@@ -432,6 +447,264 @@ def _compute_fusion_contexts(
     return [_context_for(i) for i in range(len(nodes))]
 
 
+def _get_int_attr(node: onnx.NodeProto, name: str, default: int = 0) -> int:
+    for a in node.attribute:
+        if a.name == name:
+            return int(a.i)
+    return int(default)
+
+
+def _estimate_node_macs(
+    node: onnx.NodeProto,
+    vi_map: dict[str, onnx.ValueInfoProto],
+    init_map: dict[str, onnx.TensorProto],
+) -> int:
+    op = str(node.op_type)
+    if op == "Conv" and len(node.input) >= 2 and node.output:
+        w_shp = _onnx_value_shape(node.input[1], vi_map, init_map)
+        y_shp = _onnx_value_shape(node.output[0], vi_map, init_map)
+        if w_shp and len(w_shp) == 4 and y_shp and len(y_shp) == 4:
+            # y_shp = [N, C_out, H_out, W_out], w_shp = [C_out, C_in/g, kH, kW]
+            return int(y_shp[0] * y_shp[1] * y_shp[2] * y_shp[3] * w_shp[1] * w_shp[2] * w_shp[3])
+    elif op in ("Gemm", "MatMul") and len(node.input) >= 2 and node.output:
+        x_shp = _onnx_value_shape(node.input[0], vi_map, init_map)
+        y_shp = _onnx_value_shape(node.output[0], vi_map, init_map)
+        if x_shp and len(x_shp) >= 2 and y_shp and len(y_shp) >= 2:
+            m_rows = 1
+            for d in x_shp[:-1]:
+                m_rows *= int(d)
+            return int(m_rows * int(x_shp[-1]) * int(y_shp[-1]))
+    elif op == "MatMulNBits" and node.input:
+        x_shp = _onnx_value_shape(node.input[0], vi_map, init_map)
+        k_dim = _get_int_attr(node, "K", 0)
+        n_dim = _get_int_attr(node, "N", 0)
+        if x_shp and len(x_shp) >= 2 and k_dim > 0 and n_dim > 0:
+            m_rows = 1
+            for d in x_shp[:-1]:
+                m_rows *= int(d)
+            return int(m_rows * k_dim * n_dim)
+    return 0
+
+
+def _trace_const_init_and_qdq(
+    tensor_name: str,
+    nodes: list[onnx.NodeProto],
+    init_map: dict[str, onnx.TensorProto],
+) -> tuple[str | None, onnx.NodeProto | None]:
+    """Return `(init_name, dq_node_or_None)` for a direct or DequantizeLinear-wrapped initializer."""
+    if tensor_name in init_map:
+        return tensor_name, None
+    for nd in nodes:
+        if nd.op_type == "DequantizeLinear" and nd.output and nd.output[0] == tensor_name:
+            if nd.input and nd.input[0] in init_map:
+                return str(nd.input[0]), nd
+    return None, None
+
+
+def _slice_initializer_proto(
+    tp: onnx.TensorProto,
+    axis: int,
+    c0: int,
+    c1: int,
+) -> onnx.TensorProto:
+    arr = np.asarray(numpy_helper.to_array(tp))
+    ax = axis if axis >= 0 else (arr.ndim + axis)
+    sl = [slice(None)] * arr.ndim
+    sl[ax] = slice(int(c0), int(c1))
+    sliced = np.ascontiguousarray(arr[tuple(sl)])
+    return numpy_helper.from_array(sliced, name=tp.name)
+
+
+def _try_build_tensor_shard_submodels(
+    sub_model: onnx.ModelProto,
+    prof: ResolvedParallelProfile,
+    hw_config: HardwareConfig,
+) -> tuple[list[onnx.ModelProto], list[ShardOutputBinding]] | None:
+    """Split a single-layer wide Conv/Gemm/MatMul sub-model into `<= max_shards` output slices."""
+    if not prof.tensor_shard_enabled or prof.tensor_shard_max_shards < 2:
+        return None
+    try:
+        sub_model = onnx.shape_inference.infer_shapes(sub_model)
+    except Exception:
+        pass
+    g = sub_model.graph
+    if len(g.output) != 1:
+        return None
+
+    init_map = {t.name: t for t in g.initializer}
+    vi_map = _clone_value_info_map(sub_model)
+    nodes = list(g.node)
+
+    compute_indices = [
+        idx for idx, nd in enumerate(nodes)
+        if str(nd.op_type) not in ("QuantizeLinear", "DequantizeLinear", "Relu", "Clip", "Sigmoid", "Identity")
+    ]
+    if len(compute_indices) != 1:
+        return None
+    c_idx = compute_indices[0]
+    comp = nodes[c_idx]
+    op = str(comp.op_type)
+    if op not in prof.tensor_shard_allowed_ops:
+        return None
+
+    # Ensure only optional fused Relu/Clip + output Q/DQ (+ Identity rename) follow the compute node.
+    for post_nd in nodes[c_idx + 1 :]:
+        if str(post_nd.op_type) not in ("Relu", "Clip", "QuantizeLinear", "DequantizeLinear", "Identity"):
+            return None
+
+    w_init_name, w_dq = _trace_const_init_and_qdq(comp.input[1], nodes, init_map) if len(comp.input) >= 2 else (None, None)
+    if w_init_name is None:
+        return None
+    w_dims = list(init_map[w_init_name].dims)
+
+    b_init_name: str | None = None
+    b_dq: onnx.NodeProto | None = None
+    if op in ("Conv", "Gemm") and len(comp.input) >= 3 and comp.input[2]:
+        b_init_name, b_dq = _trace_const_init_and_qdq(comp.input[2], nodes, init_map)
+        if b_init_name is None:
+            return None
+
+    if op == "Conv":
+        if _get_int_attr(comp, "group", 1) != 1 or len(w_dims) != 4:
+            return None
+        w_axis = 0
+        out_axis = 1
+        c_out = int(w_dims[0])
+    elif op == "Gemm":
+        if _get_int_attr(comp, "transA", 0) != 0 or len(w_dims) != 2:
+            return None
+        trans_b = _get_int_attr(comp, "transB", 0) != 0
+        w_axis = 0 if trans_b else 1
+        out_axis = -1
+        c_out = int(w_dims[0] if trans_b else w_dims[1])
+    elif op == "MatMul":
+        if len(w_dims) != 2:
+            return None
+        w_axis = 1
+        out_axis = -1
+        c_out = int(w_dims[1])
+    else:
+        return None
+
+    macs = _estimate_node_macs(comp, vi_map, init_map)
+    if c_out < prof.tensor_shard_min_out_channels or macs < prof.tensor_shard_min_macs:
+        return None
+
+    slices = compute_balanced_channel_slices(c_out, prof.tensor_shard_max_shards, int(hw_config.tile_n))
+    if len(slices) < 2:
+        return None
+
+    out_vi = g.output[0]
+    if not out_vi.type.HasField("tensor_type") or not out_vi.type.tensor_type.shape.dim:
+        return None
+    out_ndim = len(out_vi.type.tensor_type.shape.dim)
+    res_out_axis = out_axis if out_axis >= 0 else (out_ndim + out_axis)
+    if res_out_axis < 0 or res_out_axis >= out_ndim:
+        return None
+    if int(out_vi.type.tensor_type.shape.dim[res_out_axis].dim_value) != c_out:
+        return None
+
+    # Collect per-channel quant initializers (1D length == c_out) attached to w_dq / b_dq / post Q/DQ.
+    per_ch_1d_inits: set[str] = set()
+    for qnd in [w_dq, b_dq] + [nd for nd in nodes[c_idx + 1 :] if nd.op_type in ("QuantizeLinear", "DequantizeLinear")]:
+        if qnd is None:
+            continue
+        for q_inp in qnd.input[1:]:
+            if q_inp in init_map:
+                qd = list(init_map[q_inp].dims)
+                if len(qd) == 1 and int(qd[0]) == c_out:
+                    per_ch_1d_inits.add(q_inp)
+
+    shard_models: list[onnx.ModelProto] = []
+    shard_bindings: list[ShardOutputBinding] = []
+    for s_idx, (c0, c1) in enumerate(slices):
+        sm = deepcopy(sub_model)
+        sm.graph.name = f"{g.name}_shard_{s_idx}"
+        new_inits: list[onnx.TensorProto] = []
+        for init in sm.graph.initializer:
+            if init.name == w_init_name:
+                new_inits.append(_slice_initializer_proto(init, w_axis, c0, c1))
+            elif b_init_name is not None and init.name == b_init_name:
+                b_dims = list(init.dims)
+                if len(b_dims) >= 1 and int(b_dims[-1]) == c_out:
+                    new_inits.append(_slice_initializer_proto(init, -1, c0, c1))
+                else:
+                    new_inits.append(init)
+            elif init.name in per_ch_1d_inits:
+                new_inits.append(_slice_initializer_proto(init, 0, c0, c1))
+            else:
+                new_inits.append(init)
+        sm.graph.ClearField("initializer")
+        sm.graph.initializer.extend(new_inits)
+        sm.graph.output[0].type.tensor_type.shape.dim[res_out_axis].dim_value = int(c1 - c0)
+        sm.graph.ClearField("value_info")
+        try:
+            sm = onnx.shape_inference.infer_shapes(sm)
+        except Exception:
+            pass
+        shard_models.append(sm)
+        shard_bindings.append(
+            ShardOutputBinding(
+                node_out_idx=0,
+                map_mode=OUT_MAP_SLICE_AXIS,
+                axis=out_axis,
+                slice_offset=int(c0),
+                slice_extent=int(c1 - c0),
+            )
+        )
+    return shard_models, shard_bindings
+
+
+def _try_build_row_strip_submodels(
+    sub_model: onnx.ModelProto,
+    prof: ResolvedParallelProfile,
+) -> tuple[onnx.ModelProto, onnx.ModelProto] | None:
+    """Build `(M=1, M=strip_rows)` sibling sub-models for row-independent 2D/3D encoder clusters."""
+    if not prof.row_strip_enabled or not prof.row_strip_batch_across_cores:
+        return None
+    strip_m = int(prof.row_strip_rows)
+    if strip_m < 2:
+        return None
+    g = sub_model.graph
+    if not g.input or not g.output:
+        return None
+
+    # Allow strictly row-independent linear + pointwise/norm ops (no spatial/cross-row ops).
+    for nd in g.node:
+        if str(nd.op_type) in ("Conv", "MaxPool", "AveragePool", "GlobalAveragePool", "Resize", "Softmax", "Transpose", "Reshape", "Flatten"):
+            return None
+
+    first_dims = [int(d.dim_value) for d in g.input[0].type.tensor_type.shape.dim]
+    if len(first_dims) not in (2, 3) or any(d <= 0 for d in first_dims):
+        return None
+    lead_rows = first_dims[0] if len(first_dims) == 2 else (first_dims[0] * first_dims[1])
+    if lead_rows < 2 * strip_m:
+        return None
+    for vi in list(g.input) + list(g.output):
+        dims = [int(d.dim_value) for d in vi.type.tensor_type.shape.dim]
+        if len(dims) != len(first_dims) or dims[:-1] != first_dims[:-1] or dims[-1] <= 0:
+            return None
+
+    def _clone_for_rows(rows: int, tag: str) -> onnx.ModelProto:
+        m_c = deepcopy(sub_model)
+        m_c.graph.name = f"{g.name}_{tag}"
+        for vi in list(m_c.graph.input) + list(m_c.graph.output):
+            d_list = vi.type.tensor_type.shape.dim
+            if len(d_list) == 2:
+                d_list[0].dim_value = int(rows)
+            else:
+                d_list[0].dim_value = 1
+                d_list[1].dim_value = int(rows)
+        m_c.graph.ClearField("value_info")
+        try:
+            m_c = onnx.shape_inference.infer_shapes(m_c)
+        except Exception:
+            pass
+        return m_c
+
+    return _clone_for_rows(1, "m1"), _clone_for_rows(strip_m, f"m{strip_m}")
+
+
 def _attach_partition_diagnostics(model: onnx.ModelProto, summary: dict[str, Any]) -> None:
     """Attach deterministic partition-policy diagnostics to `model.metadata_props`."""
     payload = json.dumps(summary, sort_keys=True, separators=(",", ":"))
@@ -451,6 +724,10 @@ def partition_onnx_for_litenpu(
     device_uri: str | None = None,
     *,
     diagnostics_out: list[dict[str, Any]] | None = None,
+    parallel_profile: str = "auto",
+    num_cores: int | None = None,
+    hw_dir: Path | str | None = None,
+    policy_path: Path | str | None = None,
 ) -> onnx.ModelProto:
     """Partition an ONNX model into `com.litenpu::LiteNPUSubgraph` CustomOp nodes + CPU EP nodes.
 
@@ -475,6 +752,17 @@ def partition_onnx_for_litenpu(
     num_nodes = len(graph.node)
     if num_nodes == 0:
         return model
+
+    par_profile = resolve_parallel_profile(
+        parallel_profile,
+        model=model,
+        hw_config=hw_config,
+        num_cores=num_cores,
+        hw_dir=hw_dir,
+        policy_path=policy_path,
+    )
+    eff_cores = par_profile.num_cores
+    subgraph_par_diags: list[dict[str, Any]] = []
 
     vi_map = _clone_value_info_map(model)
     init_map = {init.name: init for init in graph.initializer}
@@ -621,26 +909,294 @@ def partition_onnx_for_litenpu(
             return None
         return min(candidates, key=lambda p: abs(p - len(cluster) // 2))
 
+    def _compile_checked_submodel(sm: onnx.ModelProto) -> Any | None:
+        try:
+            comp = compile_onnx_to_package(sm, hw_config=hw_config, include_io_bindings=True)
+        except Exception:
+            return None
+        if pol_norm == "disabled":
+            cpu_layers = [
+                i for i, d in enumerate(comp.lowered.layer_descs)
+                if not (d.flags & int(LayerFlags.HW_ACCELERATED))
+                and int(d.op_type) not in _BOUNDARY_PASS_OPS
+            ]
+            if cpu_layers:
+                return None
+        return comp
+
+    def _try_split_dag_branches(
+        cluster: list[int],
+        sub_ins: list[str],
+        sub_outs: list[str],
+    ) -> tuple[list[Any], list[list[int]], list[list[ShardOutputBinding]]] | None:
+        if not par_profile.dag_branch_enabled or len(sub_outs) < 2:
+            return None
+        sub_in_set = set(sub_ins)
+        cluster_set = set(cluster)
+        # Identify pure entry Q/DQ boundary nodes fed directly by sub_ins (may be cloned per branch).
+        entry_qdq: set[int] = set()
+        changed = True
+        while changed:
+            changed = False
+            for idx in cluster:
+                if idx in entry_qdq:
+                    continue
+                nd = graph.node[idx]
+                if str(nd.op_type) in ("QuantizeLinear", "DequantizeLinear") and nd.input:
+                    src = nd.input[0]
+                    src_prod = producer_of.get(src)
+                    if src in sub_in_set or (src_prod is not None and src_prod in entry_qdq):
+                        entry_qdq.add(idx)
+                        changed = True
+
+        body = [idx for idx in cluster if idx not in entry_qdq]
+        if len(body) < 2:
+            return None
+        body_set = set(body)
+        adj: dict[int, set[int]] = {idx: set() for idx in body}
+        for idx in body:
+            for inp in _node_all_inputs(graph.node[idx]):
+                p = producer_of.get(inp)
+                if p is not None and p in body_set and p != idx:
+                    adj[idx].add(p)
+                    adj[p].add(idx)
+
+        visited: set[int] = set()
+        comps: list[list[int]] = []
+        for idx in body:
+            if idx in visited:
+                continue
+            stack = [idx]
+            visited.add(idx)
+            comp_nodes: list[int] = []
+            while stack:
+                u = stack.pop()
+                comp_nodes.append(u)
+                for v in adj[u]:
+                    if v not in visited:
+                        visited.add(v)
+                        stack.append(v)
+            comp_nodes.sort()
+            comps.append(comp_nodes)
+
+        if len(comps) < 2:
+            return None
+
+        comp_macs = [
+            sum(_estimate_node_macs(graph.node[i], vi_map, init_map) for i in c_nodes)
+            for c_nodes in comps
+        ]
+        order = sorted(range(len(comps)), key=lambda k: comp_macs[k], reverse=True)
+        n_buckets = min(len(comps), par_profile.dag_branch_max_branches)
+        buckets: list[list[int]] = [[] for _ in range(n_buckets)]
+        bucket_macs: list[int] = [0] * n_buckets
+        for ci in order:
+            bi = min(range(n_buckets), key=lambda k: bucket_macs[k])
+            buckets[bi].extend(comps[ci])
+            bucket_macs[bi] += comp_macs[ci]
+
+        heavy_buckets = sum(1 for m in bucket_macs if m >= par_profile.dag_branch_min_macs)
+        if heavy_buckets < 2:
+            return None
+
+        in_idx_map = {name: i for i, name in enumerate(sub_ins)}
+        out_idx_map = {name: i for i, name in enumerate(sub_outs)}
+        compiled_shards: list[Any] = []
+        shard_in_indices: list[list[int]] = []
+        shard_out_bindings: list[list[ShardOutputBinding]] = []
+        covered_outs: set[str] = set()
+
+        for b_i, b_body in enumerate(buckets):
+            # Pull in any entry Q/DQ nodes needed by this bucket's inputs.
+            b_nodes_set = set(b_body)
+            pull_changed = True
+            while pull_changed:
+                pull_changed = False
+                for idx in list(b_nodes_set):
+                    for inp in _node_all_inputs(graph.node[idx]):
+                        p = producer_of.get(inp)
+                        if p is not None and p in entry_qdq and p not in b_nodes_set:
+                            b_nodes_set.add(p)
+                            pull_changed = True
+            b_indices = sorted(b_nodes_set)
+            other_branch_nodes = cluster_set - b_nodes_set
+            cloned_qdq_outs = {
+                out
+                for idx in (b_nodes_set & entry_qdq)
+                for out in graph.node[idx].output
+                if out
+            }
+            if cloned_qdq_outs:
+                branch_consumers_of = dict(consumers_of)
+                for qout in cloned_qdq_outs:
+                    branch_consumers_of[qout] = [
+                        c for c in consumers_of.get(qout, ()) if c not in other_branch_nodes
+                    ]
+            else:
+                branch_consumers_of = consumers_of
+            ext_b = _build_subgraph_model(
+                base_model=model,
+                node_indices=b_indices,
+                vi_map=vi_map,
+                init_map=init_map,
+                producer_of=producer_of,
+                consumers_of=branch_consumers_of,
+                graph_outputs=graph_outputs,
+                subgraph_name=f"litenpu_subgraph_{sub_count}_branch_{b_i}",
+            )
+            if ext_b is None:
+                return None
+            sm_b, b_ins, b_outs = ext_b
+            if any(nm not in in_idx_map for nm in b_ins) or any(nm not in out_idx_map for nm in b_outs):
+                return None
+            if any(nm in covered_outs for nm in b_outs):
+                return None
+            comp_b = _compile_checked_submodel(sm_b)
+            if comp_b is None:
+                return None
+            covered_outs.update(b_outs)
+            compiled_shards.append(comp_b)
+            shard_in_indices.append([in_idx_map[nm] for nm in b_ins])
+            shard_out_bindings.append([ShardOutputBinding(out_idx_map[nm], OUT_MAP_WHOLE) for nm in b_outs])
+
+        if covered_outs != set(sub_outs):
+            return None
+        return compiled_shards, shard_in_indices, shard_out_bindings
+
     def _emit_subgraph(cluster: list[int], extracted: Any) -> None:
         nonlocal sub_count
         sub_model, sub_ins, sub_outs, compiled = extracted
-        pkg_tensor_attr = helper.make_tensor(
-            name="litenpu_pkg_tensor",
-            data_type=onnx.TensorProto.UINT8,
-            dims=[len(compiled.pkg_bytes)],
-            vals=compiled.pkg_bytes,
-            raw=True,
-        )
         node_attrs: dict[str, object] = {
-            "litenpu_pkg_blob": compiled.pkg_bytes,
-            "litenpu_pkg_tensor": pkg_tensor_attr,
             "fallback_policy": pol_norm,
-            "required_features": int(compiled.required_features),
-            "num_layers": int(compiled.header.num_steps),
-            "arena_bytes": int(compiled.header.arena_bytes),
+            "batch_split_enable": 1 if par_profile.batch_split_enabled else 0,
+            "batch_split_max_chunk": int(par_profile.batch_split_max_chunk),
+            "strip_batch_enable": 1 if (par_profile.row_strip_enabled and par_profile.row_strip_batch_across_cores) else 0,
         }
         if device_uri is not None and str(device_uri).strip():
             node_attrs["device_uri"] = str(device_uri).strip()
+
+        emitted_mode = PARALLEL_MODE_NONE
+        emitted_shards = 1
+
+        # 1. Try DAG_BRANCH parallel split across cores for independent multi-output branches.
+        dag_res = _try_split_dag_branches(cluster, sub_ins, sub_outs)
+        if dag_res is not None:
+            comp_shards, s_in_idx, s_out_bind = dag_res
+            emitted_mode = PARALLEL_MODE_DAG_BRANCH
+            emitted_shards = len(comp_shards)
+            node_attrs.update(
+                encode_sharded_subgraph_attrs(
+                    PARALLEL_MODE_DAG_BRANCH,
+                    s_in_idx,
+                    s_out_bind,
+                    batch_split_enable=par_profile.batch_split_enabled,
+                    batch_split_max_chunk=par_profile.batch_split_max_chunk,
+                    strip_batch_enable=par_profile.row_strip_enabled and par_profile.row_strip_batch_across_cores,
+                )
+            )
+            req_feats = 0
+            total_steps = 0
+            max_arena = 0
+            for s_i, sc in enumerate(comp_shards):
+                node_attrs[f"shard_{s_i}_pkg_tensor"] = helper.make_tensor(
+                    name=f"shard_{s_i}_pkg_tensor",
+                    data_type=onnx.TensorProto.UINT8,
+                    dims=[len(sc.pkg_bytes)],
+                    vals=sc.pkg_bytes,
+                    raw=True,
+                )
+                req_feats |= int(sc.required_features)
+                total_steps += int(sc.header.num_steps)
+                max_arena = max(max_arena, int(sc.header.arena_bytes))
+            node_attrs["required_features"] = req_feats
+            node_attrs["num_layers"] = total_steps
+            node_attrs["arena_bytes"] = max_arena
+        else:
+            # 2. Try ROW_STRIP ({M=1, M=strip_m} batched across cores) before TENSOR_SHARD
+            # when a 2D/3D encoder cluster has >= 2*strip_m rows (zero-copy, 1x VRAM).
+            rs_pair = _try_build_row_strip_submodels(sub_model, par_profile)
+            rs_compiled: tuple[Any, Any] | None = None
+            if rs_pair is not None:
+                c_m1 = _compile_checked_submodel(rs_pair[0])
+                c_ms = _compile_checked_submodel(rs_pair[1])
+                if c_m1 is not None and c_ms is not None:
+                    rs_compiled = (c_m1, c_ms)
+            if rs_compiled is not None:
+                c_m1, c_ms = rs_compiled
+                node_attrs["litenpu_pkg_blob"] = c_m1.pkg_bytes
+                node_attrs["litenpu_pkg_tensor"] = helper.make_tensor(
+                    name="litenpu_pkg_tensor",
+                    data_type=onnx.TensorProto.UINT8,
+                    dims=[len(c_m1.pkg_bytes)],
+                    vals=c_m1.pkg_bytes,
+                    raw=True,
+                )
+                node_attrs["litenpu_pkg_prefill_tensor"] = helper.make_tensor(
+                    name="litenpu_pkg_prefill_tensor",
+                    data_type=onnx.TensorProto.UINT8,
+                    dims=[len(c_ms.pkg_bytes)],
+                    vals=c_ms.pkg_bytes,
+                    raw=True,
+                )
+                node_attrs["required_features"] = int(c_m1.required_features)
+                node_attrs["num_layers"] = int(c_m1.header.num_steps)
+                node_attrs["arena_bytes"] = int(c_ms.header.arena_bytes)
+                emitted_mode = PARALLEL_MODE_ROW_STRIP
+            else:
+                # 3. Try TENSOR_SHARD output-channel split for single-layer wide Conv/Gemm/MatMul.
+                ts_plan = _try_build_tensor_shard_submodels(sub_model, par_profile, hw_config)
+                ts_compiled: list[Any] | None = None
+                if ts_plan is not None:
+                    ts_models, ts_bindings = ts_plan
+                    cand_c = [_compile_checked_submodel(sm_s) for sm_s in ts_models]
+                    if all(c is not None for c in cand_c):
+                        ts_compiled = cand_c
+                if ts_compiled is not None and ts_plan is not None:
+                    _, ts_bindings = ts_plan
+                    emitted_mode = PARALLEL_MODE_TENSOR_SHARD
+                    emitted_shards = len(ts_compiled)
+                    all_in_idx = list(range(len(sub_ins)))
+                    node_attrs.update(
+                        encode_sharded_subgraph_attrs(
+                            PARALLEL_MODE_TENSOR_SHARD,
+                            [all_in_idx for _ in ts_compiled],
+                            [[b] for b in ts_bindings],
+                            batch_split_enable=par_profile.batch_split_enabled,
+                            batch_split_max_chunk=par_profile.batch_split_max_chunk,
+                            strip_batch_enable=par_profile.row_strip_enabled and par_profile.row_strip_batch_across_cores,
+                        )
+                    )
+                    req_feats = 0
+                    total_steps = 0
+                    max_arena = 0
+                    for s_i, sc in enumerate(ts_compiled):
+                        node_attrs[f"shard_{s_i}_pkg_tensor"] = helper.make_tensor(
+                            name=f"shard_{s_i}_pkg_tensor",
+                            data_type=onnx.TensorProto.UINT8,
+                            dims=[len(sc.pkg_bytes)],
+                            vals=sc.pkg_bytes,
+                            raw=True,
+                        )
+                        req_feats |= int(sc.required_features)
+                        total_steps += int(sc.header.num_steps)
+                        max_arena = max(max_arena, int(sc.header.arena_bytes))
+                    node_attrs["required_features"] = req_feats
+                    node_attrs["num_layers"] = total_steps
+                    node_attrs["arena_bytes"] = max_arena
+                else:
+                    pkg_tensor_attr = helper.make_tensor(
+                        name="litenpu_pkg_tensor",
+                        data_type=onnx.TensorProto.UINT8,
+                        dims=[len(compiled.pkg_bytes)],
+                        vals=compiled.pkg_bytes,
+                        raw=True,
+                    )
+                    node_attrs["litenpu_pkg_blob"] = compiled.pkg_bytes
+                    node_attrs["litenpu_pkg_tensor"] = pkg_tensor_attr
+                    node_attrs["required_features"] = int(compiled.required_features)
+                    node_attrs["num_layers"] = int(compiled.header.num_steps)
+                    node_attrs["arena_bytes"] = int(compiled.header.arena_bytes)
+
         custom_node = helper.make_node(
             LITENPU_CUSTOM_OP_NAME,
             inputs=sub_ins,
@@ -658,6 +1214,11 @@ def partition_onnx_for_litenpu(
             node_diags[node_idx]["reason_code"] = "delegated"
             node_diags[node_idx]["constraint"] = ""
             node_diags[node_idx]["detail"] = f"subgraph={sub_count}"
+        subgraph_par_diags.append({
+            "subgraph": int(sub_count),
+            "parallel_mode": emitted_mode,
+            "num_shards": int(emitted_shards),
+        })
         sub_count += 1
 
     def _process_cluster(cluster: list[int]) -> None:
@@ -698,7 +1259,10 @@ def partition_onnx_for_litenpu(
     diag_nodes = [node_diags[i] for i in range(num_nodes)]
     summary = {
         "policy": pol_norm,
+        "parallel_profile": par_profile.name,
+        "target_cores": int(eff_cores),
         "custom_subgraphs": int(sub_count),
+        "subgraphs": subgraph_par_diags,
         "delegated_nodes": int(sum(1 for d in diag_nodes if d["action"] == "delegated")),
         "cpu_nodes": int(sum(1 for d in diag_nodes if d["action"] == "cpu")),
         "metadata_nodes": int(sum(1 for d in diag_nodes if d["action"] == "metadata")),

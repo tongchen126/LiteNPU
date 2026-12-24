@@ -1034,6 +1034,66 @@ int litenpu_exec_core_cancel_async(
     return crc;
 }
 
+static void sess_clear_async_slot_with_req_locked(
+    litenpu_exec_core_t       *core,
+    litenpu_exec_async_slot_t *slot)
+{
+    litenpu_runner_async_t *req;
+
+    if (core == NULL || slot == NULL) {
+        return;
+    }
+    req = litenpu_exec_async_slot_req(slot);
+    if (req != NULL) {
+        req->active = false;
+    }
+    litenpu_exec_async_clear_slot(core, slot);
+}
+
+static void sess_accum_run_stats(
+    litenpu_run_stats_t       *agg,
+    const litenpu_run_stats_t *src,
+    bool                       sum_layer_counts)
+{
+    if (agg == NULL || src == NULL) {
+        return;
+    }
+    agg->logical_ops += src->logical_ops;
+    agg->padded_ops  += src->padded_ops;
+    if (sum_layer_counts) {
+        agg->total_layers        += src->total_layers;
+        agg->hw_layers           += src->hw_layers;
+        agg->cpu_fallback_layers += src->cpu_fallback_layers;
+    } else {
+        agg->total_layers         = src->total_layers;
+        agg->hw_layers            = src->hw_layers;
+        agg->cpu_fallback_layers  = src->cpu_fallback_layers;
+    }
+}
+
+static void sess_finalize_agg_stats(
+    litenpu_device_t    *dev,
+    uint64_t             t0,
+    litenpu_run_stats_t *agg,
+    litenpu_run_stats_t *stats_out)
+{
+    uint64_t t1;
+
+    if (agg == NULL) {
+        return;
+    }
+    t1 = (dev != NULL && dev->ops != NULL && dev->ops->now_us != NULL)
+             ? dev->ops->now_us(dev->bctx) : t0;
+    agg->elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
+    if (agg->elapsed_us > 0ULL && agg->logical_ops > 0ULL) {
+        uint64_t gops_x100 = sess_udiv64(agg->logical_ops, agg->elapsed_us * 10ULL);
+        agg->gops_x100 = (gops_x100 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)gops_x100;
+    }
+    if (stats_out != NULL) {
+        litenpu_drv_memcpy(stats_out, agg, sizeof(*agg));
+    }
+}
+
 int litenpu_exec_core_run_batch(
     litenpu_exec_core_t          *core,
     const litenpu_batch_item_t *items,
@@ -1200,13 +1260,7 @@ int litenpu_exec_core_run_batch(
                     litenpu_runner_abort_prepared_async(core->runner);
                 }
                 for (c = 0u; c < chunk; ++c) {
-                    if (batch_slots[c] != NULL) {
-                        litenpu_runner_async_t *r = litenpu_exec_async_slot_req(batch_slots[c]);
-                        if (r != NULL) {
-                            r->active = false;
-                        }
-                        litenpu_exec_async_clear_slot(core, batch_slots[c]);
-                    }
+                    sess_clear_async_slot_with_req_locked(core, batch_slots[c]);
                 }
                 core_unlock_impl(core);
                 return rc;
@@ -1233,13 +1287,7 @@ int litenpu_exec_core_run_batch(
                     litenpu_runner_abort_prepared_async(core->runner);
                 }
                 for (c = 0u; c < prepared; ++c) {
-                    if (batch_slots[c] != NULL) {
-                        litenpu_runner_async_t *r = litenpu_exec_async_slot_req(batch_slots[c]);
-                        if (r != NULL) {
-                            r->active = false;
-                        }
-                        litenpu_exec_async_clear_slot(core, batch_slots[c]);
-                    }
+                    sess_clear_async_slot_with_req_locked(core, batch_slots[c]);
                 }
                 litenpu_exec_error_session_set(core, "submit_batch_ext failed", rc);
                 core_unlock_impl(core);
@@ -1256,13 +1304,7 @@ int litenpu_exec_core_run_batch(
                     litenpu_runner_abort_prepared_async(core->runner);
                 }
                 for (c = 0u; c < prepared; ++c) {
-                    if (batch_slots[c] != NULL) {
-                        litenpu_runner_async_t *r = litenpu_exec_async_slot_req(batch_slots[c]);
-                        if (r != NULL) {
-                            r->active = false;
-                        }
-                        litenpu_exec_async_clear_slot(core, batch_slots[c]);
-                    }
+                    sess_clear_async_slot_with_req_locked(core, batch_slots[c]);
                 }
                 litenpu_exec_error_session_set(core, "wait_fence_ext failed", rc);
                 core_unlock_impl(core);
@@ -1297,11 +1339,7 @@ int litenpu_exec_core_run_batch(
                     rc = frc;
                 }
                 if (frc == LITENPU_OK) {
-                    agg.logical_ops        += fstats.logical_ops;
-                    agg.padded_ops         += fstats.padded_ops;
-                    agg.total_layers        = fstats.total_layers;
-                    agg.hw_layers           = fstats.hw_layers;
-                    agg.cpu_fallback_layers = fstats.cpu_fallback_layers;
+                    sess_accum_run_stats(&agg, &fstats, false);
                 }
             }
             core_unlock_impl(core);
@@ -1326,13 +1364,9 @@ int litenpu_exec_core_run_batch(
                 if (rc != LITENPU_OK) {
                     goto drain;
                 }
-                agg.hw_cycles          += fstats.hw_cycles;
-                agg.stall_cycles       += fstats.stall_cycles;
-                agg.logical_ops        += fstats.logical_ops;
-                agg.padded_ops         += fstats.padded_ops;
-                agg.total_layers        = fstats.total_layers;
-                agg.hw_layers           = fstats.hw_layers;
-                agg.cpu_fallback_layers = fstats.cpu_fallback_layers;
+                agg.hw_cycles    += fstats.hw_cycles;
+                agg.stall_cycles += fstats.stall_cycles;
+                sess_accum_run_stats(&agg, &fstats, false);
             }
 
             rc = sess_run_async_impl(
@@ -1366,13 +1400,9 @@ int litenpu_exec_core_run_batch(
             if (rc == LITENPU_OK && wrc != LITENPU_OK) {
                 rc = wrc;
             } else if (wrc == LITENPU_OK) {
-                agg.hw_cycles          += fstats.hw_cycles;
-                agg.stall_cycles       += fstats.stall_cycles;
-                agg.logical_ops        += fstats.logical_ops;
-                agg.padded_ops         += fstats.padded_ops;
-                agg.total_layers        = fstats.total_layers;
-                agg.hw_layers           = fstats.hw_layers;
-                agg.cpu_fallback_layers = fstats.cpu_fallback_layers;
+                agg.hw_cycles    += fstats.hw_cycles;
+                agg.stall_cycles += fstats.stall_cycles;
+                sess_accum_run_stats(&agg, &fstats, false);
             }
         }
 
@@ -1386,15 +1416,8 @@ int litenpu_exec_core_run_batch(
         }
     }
 
-    t1 = (core->dev->ops->now_us != NULL) ? core->dev->ops->now_us(core->dev->bctx) : t0;
-    agg.elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
-    if (agg.elapsed_us > 0ULL && agg.logical_ops > 0ULL) {
-        uint64_t gops_x100 = sess_udiv64(agg.logical_ops, agg.elapsed_us * 10ULL);
-        agg.gops_x100 = (gops_x100 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)gops_x100;
-    }
-    if (stats_out != NULL) {
-        litenpu_drv_memcpy(stats_out, &agg, sizeof(agg));
-    }
+    (void)t1;
+    sess_finalize_agg_stats(core->dev, t0, &agg, stats_out);
     core_lock_impl(core);
     litenpu_exec_error_session_clear(core);
     core_unlock_impl(core);
@@ -2819,4 +2842,386 @@ int litenpu_exec_core_context_run_batch(
     }
     ctx_end(core);
     return rc;
+}
+
+int litenpu_exec_core_run_parallel_group(
+    const litenpu_parallel_item_t *items,
+    uint32_t                       num_items,
+    uint32_t                       flags,
+    litenpu_run_stats_t           *stats_out)
+{
+    litenpu_device_t *dev0 = NULL;
+    litenpu_run_stats_t agg;
+    uint64_t t0 = 0ULL;
+    uint32_t run_flags;
+    uint32_t offset = 0u;
+    bool has_kernel_batch_api;
+    int rc = LITENPU_OK;
+
+    if (items == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (num_items == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    /* Up-front pointer, single-device, whole-group distinctness, and batch-flag validation
+     * BEFORE acquiring any context (never mutate last_error of an unacquired context). */
+    {
+        uint32_t i;
+        uint32_t j;
+        litenpu_runtime_diag_t fdiag;
+        uint32_t accepted_flags = 0u;
+
+        rc = litenpu_runtime_validate_batch_flags(flags, &accepted_flags, &fdiag);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        for (i = 0u; i < num_items; ++i) {
+            litenpu_exec_core_t *ci;
+            if (items[i].ctx == NULL || items[i].ctx->core == NULL) {
+                return LITENPU_ERR_NULL_PTR;
+            }
+            ci = items[i].ctx->core;
+            if (ci->dev == NULL || ci->runner == NULL) {
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            if (i == 0u) {
+                dev0 = ci->dev;
+            } else if (ci->dev != dev0) {
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            for (j = 0u; j < i; ++j) {
+                if (items[j].ctx->core == ci) {
+                    return LITENPU_ERR_BUSY;
+                }
+            }
+        }
+    }
+
+    run_flags = flags & LITENPU_RUNNER_FLAG_DMA_COHERENT_IO;
+    litenpu_drv_memzero(&agg, sizeof(agg));
+    t0 = (dev0->ops != NULL && dev0->ops->now_us != NULL)
+             ? dev0->ops->now_us(dev0->bctx) : 0ULL;
+    has_kernel_batch_api = litenpu_sched_kernel_batch_supported(dev0);
+
+    while (offset < num_items) {
+        uint32_t chunk = num_items - offset;
+        litenpu_exec_core_t       *cores[LITENPU_SESSION_MAX_ASYNC_SLOTS];
+        litenpu_batch_item_t       resolved[LITENPU_SESSION_MAX_ASYNC_SLOTS];
+        litenpu_async_handle_t     handles[LITENPU_SESSION_MAX_ASYNC_SLOTS];
+        litenpu_exec_async_slot_t *batch_slots[LITENPU_SESSION_MAX_ASYNC_SLOTS];
+        uint32_t                   graph_handles[LITENPU_SESSION_MAX_ASYNC_SLOTS];
+        litenpu_binding_table_t    bt_copies[LITENPU_SESSION_MAX_ASYNC_SLOTS];
+        const void                *bt_ptrs[LITENPU_SESSION_MAX_ASYNC_SLOTS];
+        uint32_t acquired = 0u;
+        uint32_t c;
+        bool all_pure_hw = true;
+        uint32_t max_tmo = 0u;
+
+        if (chunk > (uint32_t)LITENPU_SESSION_MAX_ASYNC_SLOTS) {
+            chunk = (uint32_t)LITENPU_SESSION_MAX_ASYNC_SLOTS;
+        }
+        litenpu_drv_memzero(cores, sizeof(cores));
+        litenpu_drv_memzero(resolved, sizeof(resolved));
+        litenpu_drv_memzero(handles, sizeof(handles));
+        litenpu_drv_memzero(batch_slots, sizeof(batch_slots));
+        litenpu_drv_memzero(graph_handles, sizeof(graph_handles));
+        litenpu_drv_memzero(bt_copies, sizeof(bt_copies));
+        litenpu_drv_memzero(bt_ptrs, sizeof(bt_ptrs));
+
+        /* Acquire single-flight gate on every distinct context in this chunk. */
+        for (c = 0u; c < chunk; ++c) {
+            litenpu_exec_core_t *ci = items[offset + c].ctx->core;
+            if (!ctx_try_begin(ci)) {
+                rc = LITENPU_ERR_BUSY;
+                break;
+            }
+            ci->busy_handle = 0ULL;
+            cores[c] = ci;
+            acquired += 1u;
+            if (!litenpu_runner_is_pure_hw_single_seg(ci->runner) ||
+                litenpu_runner_forces_cpu(ci->runner)) {
+                all_pure_hw = false;
+            }
+            {
+                uint32_t tmo_c = (ci->cfg.timeout_ms != 0u)
+                                     ? ci->cfg.timeout_ms
+                                     : dev0->default_timeout_ms;
+                if (tmo_c > max_tmo) {
+                    max_tmo = tmo_c;
+                }
+            }
+        }
+        if (rc != LITENPU_OK) {
+            for (c = 0u; c < acquired; ++c) {
+                ctx_end(cores[c]);
+            }
+            return rc;
+        }
+
+        /* Resolve explicit or bound IO views for each context. */
+        for (c = 0u; c < chunk; ++c) {
+            litenpu_batch_item_t raw_item;
+            litenpu_drv_memzero(&raw_item, sizeof(raw_item));
+            raw_item.inputs  = items[offset + c].inputs;
+            raw_item.num_in  = items[offset + c].num_in;
+            raw_item.outputs = items[offset + c].outputs;
+            raw_item.num_out = items[offset + c].num_out;
+            if ((raw_item.num_in > 0u && raw_item.inputs == NULL) ||
+                (raw_item.num_out > 0u && raw_item.outputs == NULL)) {
+                rc = LITENPU_ERR_NULL_PTR;
+                litenpu_exec_error_context_set(
+                    cores[c], "NULL item inputs/outputs in litenpu_run_parallel_group", rc);
+                break;
+            }
+            rc = ctx_resolve_batch_item(cores[c], &raw_item, &resolved[c]);
+            if (rc != LITENPU_OK) {
+                break;
+            }
+        }
+        if (rc != LITENPU_OK) {
+            for (c = 0u; c < acquired; ++c) {
+                ctx_end(cores[c]);
+            }
+            return rc;
+        }
+
+        if (has_kernel_batch_api && all_pure_hw) {
+            litenpu_fence_t group_fence;
+            uint64_t batch_hw  = 0ULL;
+            uint64_t batch_stl = 0ULL;
+            uint32_t prepared  = 0u;
+
+            litenpu_drv_memzero(&group_fence, sizeof(group_fence));
+
+            /* Prepare each context independently (holding at most one core lock at a time). */
+            for (c = 0u; c < chunk; ++c) {
+                litenpu_exec_core_t *ci = cores[c];
+                litenpu_runner_async_t *req;
+
+                core_lock_impl(ci);
+                rc = sess_run_async_locked(
+                    ci, resolved[c].inputs, resolved[c].num_in,
+                    resolved[c].outputs, resolved[c].num_out,
+                    run_flags, true, false, false, false, 0u,
+                    &handles[c], &batch_slots[c]);
+                if (rc == LITENPU_OK) {
+                    litenpu_exec_async_slot_set_waiting(batch_slots[c], true);
+                    req = litenpu_exec_async_slot_req(batch_slots[c]);
+                    rc = litenpu_runner_kernel_graph_bind_request(
+                        ci->runner, req, &graph_handles[c], &bt_copies[c]);
+                    if (rc != LITENPU_OK) {
+                        litenpu_exec_error_session_set(
+                            ci, "litenpu_runner_kernel_graph_bind_request failed", rc);
+                        litenpu_runner_abort_prepared_async(ci->runner);
+                        sess_clear_async_slot_with_req_locked(ci, batch_slots[c]);
+                        batch_slots[c] = NULL;
+                    }
+                }
+                core_unlock_impl(ci);
+                if (rc != LITENPU_OK) {
+                    break;
+                }
+                bt_ptrs[c] = (const void *)&bt_copies[c];
+                prepared  += 1u;
+            }
+
+            if (rc != LITENPU_OK) {
+                uint32_t j;
+                for (j = 0u; j < prepared; ++j) {
+                    litenpu_exec_core_t *cj = cores[j];
+                    core_lock_impl(cj);
+                    litenpu_runner_abort_prepared_async(cj->runner);
+                    sess_clear_async_slot_with_req_locked(cj, batch_slots[j]);
+                    core_unlock_impl(cj);
+                }
+                for (j = 0u; j < acquired; ++j) {
+                    if (j == prepared) {
+                        litenpu_exec_error_context_from_session(
+                            cores[j], "Parallel group prepare failed", rc);
+                    }
+                    ctx_end(cores[j]);
+                }
+                return rc;
+            }
+
+            /* Submit all distinct contexts in one kernel SUBMIT_BATCH ioctl + single group wait. */
+            rc = litenpu_sched_submit_batch_ext(
+                dev0, graph_handles, bt_ptrs, prepared, flags, &group_fence);
+            if (rc != LITENPU_OK) {
+                uint32_t j;
+                for (j = 0u; j < prepared; ++j) {
+                    litenpu_exec_core_t *cj = cores[j];
+                    core_lock_impl(cj);
+                    if (rc == LITENPU_ERR_NOT_FOUND || rc == LITENPU_ERR_INVALID_ARG) {
+                        litenpu_runner_kernel_graph_invalidate_active(cj->runner);
+                    }
+                    litenpu_runner_abort_prepared_async(cj->runner);
+                    sess_clear_async_slot_with_req_locked(cj, batch_slots[j]);
+                    litenpu_exec_error_session_set(cj, "submit_batch_ext failed", rc);
+                    core_unlock_impl(cj);
+                    litenpu_exec_error_context_from_session(
+                        cj, "Parallel group submit failed", rc);
+                    ctx_end(cj);
+                }
+                return rc;
+            }
+
+            rc = litenpu_sched_wait_fence_ext(
+                dev0, &group_fence, max_tmo, &batch_hw, &batch_stl);
+            if (rc != LITENPU_OK) {
+                uint32_t j;
+                for (j = 0u; j < prepared; ++j) {
+                    litenpu_exec_core_t *cj = cores[j];
+                    core_lock_impl(cj);
+                    litenpu_runner_abort_prepared_async(cj->runner);
+                    sess_clear_async_slot_with_req_locked(cj, batch_slots[j]);
+                    litenpu_exec_error_session_set(cj, "wait_fence_ext failed", rc);
+                    core_unlock_impl(cj);
+                    litenpu_exec_error_context_from_session(
+                        cj, "Parallel group wait failed", rc);
+                    ctx_end(cj);
+                }
+                return rc;
+            }
+
+            agg.hw_cycles    += batch_hw;
+            agg.stall_cycles += batch_stl;
+
+            for (c = 0u; c < prepared; ++c) {
+                litenpu_exec_core_t *ci = cores[c];
+                litenpu_exec_async_slot_t *sl = batch_slots[c];
+                litenpu_runner_async_t *sreq = litenpu_exec_async_slot_req(sl);
+                litenpu_run_stats_t fstats;
+                int frc;
+
+                litenpu_drv_memzero(&fstats, sizeof(fstats));
+                core_lock_impl(ci);
+                if (sreq == NULL) {
+                    frc = LITENPU_ERR_NULL_PTR;
+                } else {
+                    frc = litenpu_runner_finish_async(ci->runner, sreq, 0ULL, 0ULL, &fstats);
+                }
+                if (frc == LITENPU_OK) {
+                    frc = litenpu_exec_async_slot_unpack_outputs(ci, sl);
+                }
+                litenpu_exec_async_clear_slot(ci, sl);
+                core_unlock_impl(ci);
+
+                if (frc == LITENPU_OK) {
+                    litenpu_exec_error_context_clear(ci);
+                    sess_accum_run_stats(&agg, &fstats, true);
+                } else {
+                    litenpu_exec_error_context_from_session(ci, "Parallel group finish failed", frc);
+                    if (rc == LITENPU_OK) {
+                        rc = frc;
+                    }
+                }
+                ctx_end(ci);
+            }
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        } else {
+            /* Non-kernel / mixed fallback: submit all async items before waiting so multi-core
+             * software/baremetal schedulers execute them concurrently across available cores.
+             * Any timed-out or un-cancellable ring-committed slot preserves single-flight busy
+             * state until retired on context destroy (never clearing submit_busy over live DMA). */
+            uint32_t submitted = 0u;
+            bool keep_busy[LITENPU_SESSION_MAX_ASYNC_SLOTS];
+
+            litenpu_drv_memzero(keep_busy, sizeof(keep_busy));
+            for (c = 0u; c < chunk; ++c) {
+                int src = sess_run_async_impl(
+                    cores[c],
+                    resolved[c].inputs, resolved[c].num_in,
+                    resolved[c].outputs, resolved[c].num_out,
+                    run_flags, false, false, false, &handles[c], NULL);
+                if (src != LITENPU_OK) {
+                    litenpu_exec_error_context_from_session(
+                        cores[c], "Parallel group async submit failed", src);
+                    rc = src;
+                    break;
+                }
+                submitted += 1u;
+            }
+            for (c = 0u; c < submitted; ++c) {
+                litenpu_run_stats_t fstats;
+                uint32_t tmo_c = (cores[c]->cfg.timeout_ms != 0u)
+                                     ? cores[c]->cfg.timeout_ms
+                                     : dev0->default_timeout_ms;
+                int wrc;
+
+                if (rc != LITENPU_OK) {
+                    int crc = litenpu_exec_core_cancel_async(cores[c], handles[c]);
+                    if (crc == LITENPU_OK) {
+                        litenpu_exec_async_slot_t *sl;
+                        core_lock_impl(cores[c]);
+                        sl = litenpu_exec_async_find_slot(cores[c], handles[c].handle_id);
+                        sess_clear_async_slot_with_req_locked(cores[c], sl);
+                        core_unlock_impl(cores[c]);
+                        continue;
+                    }
+                }
+                litenpu_drv_memzero(&fstats, sizeof(fstats));
+                wrc = litenpu_exec_core_wait(cores[c], handles[c], tmo_c, &fstats);
+                if (wrc == LITENPU_OK) {
+                    litenpu_exec_error_context_clear(cores[c]);
+                    agg.hw_cycles    += fstats.hw_cycles;
+                    agg.stall_cycles += fstats.stall_cycles;
+                    sess_accum_run_stats(&agg, &fstats, true);
+                } else {
+                    int crc;
+                    litenpu_exec_async_slot_t *sl;
+                    litenpu_exec_error_context_from_session(
+                        cores[c], "Parallel group wait failed", wrc);
+                    if (rc == LITENPU_OK) {
+                        rc = wrc;
+                    }
+                    crc = litenpu_exec_core_cancel_async(cores[c], handles[c]);
+                    core_lock_impl(cores[c]);
+                    sl = litenpu_exec_async_find_slot(cores[c], handles[c].handle_id);
+                    if (sl != NULL) {
+                        if (crc == LITENPU_OK) {
+                            sess_clear_async_slot_with_req_locked(cores[c], sl);
+                        } else {
+                            litenpu_runner_async_t req_copy = *litenpu_exec_async_slot_req(sl);
+                            int prc;
+                            core_unlock_impl(cores[c]);
+                            prc = litenpu_runner_poll_async(cores[c]->runner, &req_copy);
+                            core_lock_impl(cores[c]);
+                            sl = litenpu_exec_async_find_slot(cores[c], handles[c].handle_id);
+                            if (sl != NULL) {
+                                if (prc != LITENPU_POLL_PENDING) {
+                                    if (prc == LITENPU_POLL_DONE) {
+                                        (void)litenpu_runner_finish_async(
+                                            cores[c]->runner, &req_copy, 0ULL, 0ULL, NULL);
+                                    }
+                                    sess_clear_async_slot_with_req_locked(cores[c], sl);
+                                } else {
+                                    cores[c]->busy_handle = handles[c].handle_id;
+                                    keep_busy[c] = true;
+                                }
+                            }
+                        }
+                    }
+                    core_unlock_impl(cores[c]);
+                }
+            }
+            for (c = 0u; c < acquired; ++c) {
+                if (!keep_busy[c]) {
+                    ctx_end(cores[c]);
+                }
+            }
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        }
+
+        offset += chunk;
+    }
+
+    sess_finalize_agg_stats(dev0, t0, &agg, stats_out);
+    return LITENPU_OK;
 }

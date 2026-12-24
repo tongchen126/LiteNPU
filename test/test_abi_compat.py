@@ -1861,6 +1861,12 @@ int main(int argc, char **argv)
             + "P2_SA((int)LITENPU_LOAD_DIAG_CAUSE_ONCHIP_OOM == 5, cause_oc_oom);\n"
             + "P2_SA((int)LITENPU_LOAD_DIAG_CAUSE_POOL_EXHAUSTED == 6, cause_pool);\n"
             + "P2_SA((int)LITENPU_LOAD_DIAG_CAUSE_ARENA_TOO_SMALL == 7, cause_arena);\n"
+            + "P2_SA(sizeof(litenpu_parallel_item_t) == 40u, parallel_item_size);\n"
+            + "P2_SA(offsetof(litenpu_parallel_item_t, ctx) == 0u, parallel_item_ctx);\n"
+            + "P2_SA(offsetof(litenpu_parallel_item_t, inputs) == 8u, parallel_item_inputs);\n"
+            + "P2_SA(offsetof(litenpu_parallel_item_t, num_in) == 16u, parallel_item_num_in);\n"
+            + "P2_SA(offsetof(litenpu_parallel_item_t, outputs) == 24u, parallel_item_outputs);\n"
+            + "P2_SA(offsetof(litenpu_parallel_item_t, num_out) == 32u, parallel_item_num_out);\n"
             + "int litenpu_phase5_load_diag_abi_probe(void)\n"
             + "{\n"
             + "    void (*init_fn)(litenpu_load_diag_t *) = litenpu_load_diag_init;\n"
@@ -1868,15 +1874,22 @@ int main(int argc, char **argv)
             + "    int (*load_fn)(litenpu_device_t *, const void *, size_t,\n"
             + "                   const litenpu_model_cfg_t *, litenpu_model_t **,\n"
             + "                   litenpu_load_diag_t *) = litenpu_model_load_buffer_ex;\n"
+            + "    int (*shared_fn)(litenpu_device_t *, const void *, size_t,\n"
+            + "                     const litenpu_model_cfg_t *, const litenpu_model_t *,\n"
+            + "                     litenpu_model_t **, litenpu_load_diag_t *) =\n"
+            + "        litenpu_model_load_buffer_shared;\n"
             + "    int (*get_fn)(const litenpu_model_t *, litenpu_load_diag_t *) =\n"
             + "        litenpu_model_get_load_diag;\n"
             + "    int (*ctx_fn)(const litenpu_model_t *, const litenpu_context_cfg_t *,\n"
             + "                  litenpu_context_t **, litenpu_load_diag_t *) =\n"
             + "        litenpu_model_create_context_ex;\n"
+            + "    int (*pg_fn)(const litenpu_parallel_item_t *, uint32_t, uint32_t,\n"
+            + "                 litenpu_run_stats_t *) = litenpu_run_parallel_group;\n"
             + "    litenpu_load_diag_t d;\n"
             + "    litenpu_load_diag_init(&d);\n"
             + "    return (init_fn != NULL && name_fn != NULL && load_fn != NULL &&\n"
-            + "            get_fn != NULL && ctx_fn != NULL &&\n"
+            + "            shared_fn != NULL && get_fn != NULL && ctx_fn != NULL &&\n"
+            + "            pg_fn != NULL &&\n"
             + "            d.code == LITENPU_OK && d.cause == LITENPU_LOAD_DIAG_CAUSE_NONE &&\n"
             + "            name_fn(LITENPU_LOAD_DIAG_CAUSE_DEVICE_OOM) != NULL) ? 0 : 1;\n"
             + "}\n"
@@ -1908,8 +1921,10 @@ int main(int argc, char **argv)
             "litenpu_load_diag_init",
             "litenpu_load_diag_cause_name",
             "litenpu_model_load_buffer_ex",
+            "litenpu_model_load_buffer_shared",
             "litenpu_model_get_load_diag",
             "litenpu_model_create_context_ex",
+            "litenpu_run_parallel_group",
         )
         map_text = (_REPO_ROOT / "driver" / "liblitenpu.map").read_text(encoding="utf-8")
         for sym in new_symbols:

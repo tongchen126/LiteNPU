@@ -136,3 +136,13 @@ int litenpu_context_run_batch(
         (ctx != NULL) ? ctx->core : NULL,
         items, num_items, flags, stats_out);
 }
+
+int litenpu_run_parallel_group(
+    const litenpu_parallel_item_t *items,
+    uint32_t                       num_items,
+    uint32_t                       flags,
+    litenpu_run_stats_t           *stats_out)
+{
+    return litenpu_exec_core_run_parallel_group(
+        items, num_items, flags, stats_out);
+}

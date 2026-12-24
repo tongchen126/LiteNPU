@@ -470,6 +470,17 @@ typedef struct {
     uint32_t                     num_out;
 } litenpu_batch_item_t;
 
+#ifndef LITENPU_PARALLEL_ITEM_T_DEFINED
+#define LITENPU_PARALLEL_ITEM_T_DEFINED
+typedef struct {
+    litenpu_context_t           *ctx;
+    const litenpu_tensor_view_t *inputs;
+    uint32_t                     num_in;
+    litenpu_tensor_view_t       *outputs;
+    uint32_t                     num_out;
+} litenpu_parallel_item_t;
+#endif
+
 typedef struct {
     uint64_t elapsed_us;
     uint64_t hw_cycles;
@@ -534,6 +545,21 @@ LITENPU_API int      litenpu_model_load_buffer_ex(
     const void                *pkg_blob,
     size_t                     pkg_bytes,
     const litenpu_model_cfg_t *cfg,
+    litenpu_model_t          **model_out,
+    litenpu_load_diag_t       *diag_out);
+/*
+ * Load a sibling v6 package that shares identical read-only WEIGHTS/EPILOGUE
+ * device BOs with `shared_weights_donor` (e.g., M=32 prefill model borrowing
+ * M=1 decode model weights without duplicating VRAM). When `shared_weights_donor`
+ * is non-NULL, it must belong to `dev`; borrowed BOs pin the donor via child
+ * lifetime accounting so donor and borrower may be destroyed in any order.
+ */
+LITENPU_API int      litenpu_model_load_buffer_shared(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    const litenpu_model_cfg_t *cfg,
+    const litenpu_model_t     *shared_weights_donor,
     litenpu_model_t          **model_out,
     litenpu_load_diag_t       *diag_out);
 LITENPU_API int      litenpu_model_load_file(
@@ -607,6 +633,18 @@ LITENPU_API int         litenpu_context_run_batch(
     uint32_t                    num_items,
     uint32_t                    flags,
     litenpu_run_stats_t        *stats_out);
+/*
+ * Submit a heterogeneous group of distinct execution contexts on the same
+ * device as one parallel multi-core batch (one kernel SUBMIT_BATCH ioctl +
+ * single group fence wait when backed by the kernel driver; concurrent async
+ * submit-then-wait fallback otherwise). Each `items[i].ctx` must be non-NULL
+ * and distinct within the call.
+ */
+LITENPU_API int         litenpu_run_parallel_group(
+    const litenpu_parallel_item_t *items,
+    uint32_t                       num_items,
+    uint32_t                       flags,
+    litenpu_run_stats_t           *stats_out);
 LITENPU_API const char *litenpu_context_last_error(const litenpu_context_t *ctx);
 
 /* Session Synchronous, Async & Batch Execution Public APIs ------------------------------------- */

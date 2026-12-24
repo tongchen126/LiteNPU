@@ -1033,8 +1033,11 @@ static void rt_model_release_resources(litenpu_rt_model_t *rt)
     if (dev != NULL && slots != NULL && rt->slot_count > 0u) {
         for (i = 0u; i < rt->slot_count; ++i) {
             if (slots[i].bo != NULL) {
-                (void)litenpu_bo_free(dev, slots[i].bo);
+                if ((slots[i].reserved2 & LITENPU_RT_SLOT_FLAG_BORROWED_BO) == 0u) {
+                    (void)litenpu_bo_free(dev, slots[i].bo);
+                }
                 slots[i].bo = NULL;
+                slots[i].reserved2 &= (uint16_t)(~LITENPU_RT_SLOT_FLAG_BORROWED_BO);
             }
         }
     }
@@ -1080,13 +1083,120 @@ static void rt_model_free_slot_bos(litenpu_rt_model_t *rt, litenpu_rt_slot_t *sl
 
     for (i = 0u; i < rt->slot_count; ++i) {
         if (slots[i].bo != NULL) {
-            (void)litenpu_bo_free(rt->dev, slots[i].bo);
+            if ((slots[i].reserved2 & LITENPU_RT_SLOT_FLAG_BORROWED_BO) == 0u) {
+                (void)litenpu_bo_free(rt->dev, slots[i].bo);
+            }
             slots[i].bo = NULL;
+            slots[i].reserved2 &= (uint16_t)(~LITENPU_RT_SLOT_FLAG_BORROWED_BO);
         }
     }
 }
 
-static int rt_model_setup_slots(litenpu_rt_model_t *rt)
+static bool rt_bytes_equal(const uint8_t *a, const uint8_t *b, uint64_t len)
+{
+    uint64_t i;
+    if (len == 0ULL) {
+        return true;
+    }
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    for (i = 0ULL; i < len; ++i) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool rt_model_plan_is_pure_hw_no_params_reloc(
+    const lp_loaded_package_t *pkg)
+{
+    uint32_t i;
+
+    if (pkg == NULL || pkg->step_count == 0u) {
+        return false;
+    }
+    for (i = 0u; i < pkg->step_count; ++i) {
+        lp_step_t step;
+        litenpu_drv_memzero(&step, sizeof(step));
+        if (lp_load_read_step(pkg, i, &step) != LITENPU_OK ||
+            step.kind != (uint8_t)LP_STEP_COMPUTE_HW) {
+            return false;
+        }
+    }
+    for (i = 0u; i < pkg->reloc_count; ++i) {
+        lp_reloc_t rel;
+        litenpu_drv_memzero(&rel, sizeof(rel));
+        if (lp_load_read_reloc(pkg, i, &rel) != LITENPU_OK ||
+            rel.bo_slot == 3u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool rt_model_can_borrow_slot(
+    const litenpu_rt_model_t *rt,
+    const litenpu_rt_model_t *donor,
+    uint32_t                  slot_idx,
+    uint64_t                  bo_size_bytes,
+    litenpu_bo_t            **bo_out)
+{
+    const litenpu_rt_slot_t *donor_slot;
+    uint64_t rt_off = 0ULL;
+    uint64_t rt_len = 0ULL;
+    uint64_t donor_off = 0ULL;
+    uint64_t donor_len = 0ULL;
+
+    if (rt == NULL || donor == NULL || bo_out == NULL ||
+        !donor->initialized || donor->dev != rt->dev ||
+        (slot_idx != 1u && slot_idx != 2u) || bo_size_bytes == 0ULL) {
+        return false;
+    }
+    donor_slot = litenpu_rt_model_get_slot(donor, slot_idx);
+    if (donor_slot == NULL || donor_slot->bo == NULL ||
+        donor_slot->bo_size_bytes != bo_size_bytes ||
+        donor_slot->space_id !=
+            litenpu_rt_slot_space_id(slot_idx, donor_slot->owner_class)) {
+        return false;
+    }
+    if (slot_idx == 1u) {
+        rt_off    = (uint64_t)rt->constants_meta.weights_offset;
+        rt_len    = (uint64_t)rt->constants_meta.weights_size;
+        donor_off = (uint64_t)donor->constants_meta.weights_offset;
+        donor_len = (uint64_t)donor->constants_meta.weights_size;
+    } else {
+        rt_off    = (uint64_t)rt->constants_meta.epilogue_offset;
+        rt_len    = (uint64_t)rt->constants_meta.epilogue_size;
+        donor_off = (uint64_t)donor->constants_meta.epilogue_offset;
+        donor_len = (uint64_t)donor->constants_meta.epilogue_size;
+    }
+    if (rt_len != donor_len) {
+        return false;
+    }
+    if (rt_len > 0ULL) {
+        if (rt->loaded.constants_raw == NULL ||
+            donor->loaded.constants_raw == NULL ||
+            rt_off > (uint64_t)rt->loaded.constants_bytes ||
+            rt_len > ((uint64_t)rt->loaded.constants_bytes - rt_off) ||
+            donor_off > (uint64_t)donor->loaded.constants_bytes ||
+            donor_len > ((uint64_t)donor->loaded.constants_bytes - donor_off)) {
+            return false;
+        }
+        if (!rt_bytes_equal(rt->loaded.constants_raw + (uint32_t)rt_off,
+                            donor->loaded.constants_raw + (uint32_t)donor_off,
+                            rt_len)) {
+            return false;
+        }
+    }
+    *bo_out = donor_slot->bo;
+    return true;
+}
+
+static int rt_model_setup_slots(
+    litenpu_rt_model_t           *rt,
+    const litenpu_rt_model_cfg_t *eff_cfg)
 {
     lp_load_diag_t diag;
     litenpu_device_info_t dinfo;
@@ -1095,7 +1205,14 @@ static int rt_model_setup_slots(litenpu_rt_model_t *rt)
     uint64_t required = 0ULL;
     uint32_t count;
     uint32_t i;
+    bool omit_slot3;
+    bool any_omitted_or_borrowed = false;
+    const litenpu_rt_model_t *donor;
     int rc;
+
+    omit_slot3 = (eff_cfg != NULL && eff_cfg->omit_device_params_bo &&
+                  rt_model_plan_is_pure_hw_no_params_reloc(&rt->loaded));
+    donor = (eff_cfg != NULL) ? eff_cfg->shared_weights_donor : NULL;
 
     diag = rt->load_diag;
     count = rt->loaded.buffer_count;
@@ -1164,6 +1281,7 @@ static int rt_model_setup_slots(litenpu_rt_model_t *rt)
         slot->space_id        = litenpu_rt_slot_space_id(i, b.owner_class);
         slot->layout_onchip   = 0u;
         slot->reserved1       = 0u;
+        slot->reserved2       = 0u;
         slot->copies          = b.copies;
         slot->plan_size_bytes = b.size;
         slot->size_bytes      = b.size;
@@ -1172,6 +1290,11 @@ static int rt_model_setup_slots(litenpu_rt_model_t *rt)
         slot->bo              = NULL;
 
         if (!litenpu_rt_owner_is_model_owned(b.owner_class)) {
+            continue;
+        }
+        if (i == 3u && omit_slot3) {
+            slot->size_bytes = 0ULL;
+            any_omitted_or_borrowed = true;
             continue;
         }
         per_copy = b.size;
@@ -1204,6 +1327,17 @@ static int rt_model_setup_slots(litenpu_rt_model_t *rt)
             diag.required_bytes = total;
             rt->load_diag = diag;
             return LITENPU_ERR_NO_MEM;
+        }
+        if (donor != NULL && (i == 1u || i == 2u)) {
+            litenpu_bo_t *borrowed_bo = NULL;
+            if (rt_model_can_borrow_slot(rt, donor, i, total, &borrowed_bo)) {
+                slot->bo_size_bytes = total;
+                slot->alloc_bytes   = 0ULL;
+                slot->bo            = borrowed_bo;
+                slot->reserved2    |= LITENPU_RT_SLOT_FLAG_BORROWED_BO;
+                any_omitted_or_borrowed = true;
+                continue;
+            }
         }
         slot->bo_size_bytes = total;
         slot->alloc_bytes   = aligned;
@@ -1255,15 +1389,25 @@ static int rt_model_setup_slots(litenpu_rt_model_t *rt)
         return rc;
     }
     rt->load_available_bytes = dinfo.mem_free_bytes;
-    rc = lp_pkg_check_admission(&rt->loaded,
-                                dinfo.mem_total_bytes,
-                                dinfo.mem_free_bytes,
-                                rt->caps.onchip_bytes,
-                                &diag);
-    if (rc != LITENPU_OK) {
-        rt->load_diag = diag;
-        litenpu_dev_admission_unlock(rt->dev);
-        return rc;
+    /*
+     * Admission contract: `lp_pkg_check_admission()` checks the raw un-omitted,
+     * un-borrowed `pkg->model_resident_bytes` sum. When `omit_device_params_bo`
+     * or `shared_weights_donor` reduced the actual new device allocation
+     * (`any_omitted_or_borrowed`), skip that raw sum and enforce the exact
+     * effective checks (`onchip_required_bytes`, `required <= mem_total_bytes`,
+     * and `required <= mem_free_bytes`) immediately below.
+     */
+    if (!any_omitted_or_borrowed) {
+        rc = lp_pkg_check_admission(&rt->loaded,
+                                    dinfo.mem_total_bytes,
+                                    dinfo.mem_free_bytes,
+                                    rt->caps.onchip_bytes,
+                                    &diag);
+        if (rc != LITENPU_OK) {
+            rt->load_diag = diag;
+            litenpu_dev_admission_unlock(rt->dev);
+            return rc;
+        }
     }
     if (rt->onchip_required_bytes > rt->caps.onchip_bytes) {
         rt_diag_onchip_fail(&diag, LITENPU_ERR_ARENA_TOO_SMALL,
@@ -1298,7 +1442,8 @@ static int rt_model_setup_slots(litenpu_rt_model_t *rt)
         uint8_t *host;
 
         if (!litenpu_rt_owner_is_model_owned(slot->owner_class) ||
-            slot->bo_size_bytes == 0ULL) {
+            slot->bo_size_bytes == 0ULL ||
+            (slot->reserved2 & LITENPU_RT_SLOT_FLAG_BORROWED_BO) != 0u) {
             continue;
         }
         rc = litenpu_bo_alloc(rt->dev,
@@ -1573,7 +1718,7 @@ int litenpu_rt_model_init(
      * On allocation failure the model still loads and inspect/warm paths use the
      * pure wire-decoder fallback. */
     (void)litenpu_plan_cache_attach(rt);
-    rc = rt_model_setup_slots(rt);
+    rc = rt_model_setup_slots(rt, &eff_cfg);
     if (rc != LITENPU_OK) {
         goto fail_cleanup;
     }
@@ -1828,6 +1973,24 @@ uint64_t litenpu_rt_model_get_model_bo_required_bytes(
     const litenpu_rt_model_t *rt)
 {
     return (rt != NULL) ? rt->model_bo_required_bytes : 0ULL;
+}
+
+bool litenpu_rt_model_has_borrowed_bos(
+    const litenpu_rt_model_t *rt)
+{
+    uint32_t i;
+
+    if (rt == NULL || !rt->initialized) {
+        return false;
+    }
+    for (i = 0u; i < rt->slot_count; ++i) {
+        const litenpu_rt_slot_t *s = litenpu_rt_model_get_slot(rt, i);
+        if (s != NULL &&
+            (s->reserved2 & LITENPU_RT_SLOT_FLAG_BORROWED_BO) != 0u) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint64_t litenpu_rt_model_get_load_available_bytes(

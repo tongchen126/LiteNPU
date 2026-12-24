@@ -1,0 +1,191 @@
+{
+  "schema_version": 1,
+  "default_profile": "auto",
+  "target_cores": "auto",
+  "global_limits": {
+    "max_parallel_shards": 8,
+    "channel_align": "tile_n",
+    "max_batch_submit_items": 16
+  },
+  "auto_rules": [
+    {
+      "profile": "llm_decoder",
+      "when": {
+        "has_kv_cache_io": true
+      }
+    },
+    {
+      "profile": "llm_decoder",
+      "when": {
+        "any_ops": [
+          "MatMulNBits"
+        ]
+      }
+    },
+    {
+      "profile": "vit_encoder",
+      "when": {
+        "has_3d_token_activations": true,
+        "has_kv_cache_io": false
+      }
+    },
+    {
+      "profile": "cnn_vision",
+      "when": {
+        "any_ops": [
+          "Conv"
+        ]
+      }
+    },
+    {
+      "profile": "mlp_dense",
+      "when": {
+        "any_ops": [
+          "Gemm",
+          "MatMul"
+        ]
+      }
+    }
+  ],
+  "profiles": {
+    "serial": {
+      "description": "Strict single-core per subgraph (baseline / A-B speedup reference).",
+      "batch_split": {
+        "enabled": false,
+        "max_batch_chunk": 1
+      },
+      "row_strip": {
+        "enabled": false,
+        "strip_rows": 1,
+        "batch_across_cores": false
+      },
+      "dag_branch": {
+        "enabled": false,
+        "max_branches": 1,
+        "min_branch_macs": 0
+      },
+      "tensor_shard": {
+        "enabled": false,
+        "allowed_ops": [],
+        "prefer_sibling_split": false,
+        "min_out_channels": 0,
+        "min_macs": 0,
+        "max_shards": 1
+      }
+    },
+    "cnn_vision": {
+      "description": "Deep fused CNNs (ResNet/MobileNet/YOLO): preserve whole-graph BRAM fusion on linear chains; parallelize across batch frames, concurrent streams, independent multi-head branches, and wide single-layer Conv/Gemm heads.",
+      "batch_split": {
+        "enabled": true,
+        "max_batch_chunk": 16
+      },
+      "row_strip": {
+        "enabled": false,
+        "strip_rows": 32,
+        "batch_across_cores": false
+      },
+      "dag_branch": {
+        "enabled": true,
+        "max_branches": "num_cores",
+        "min_branch_macs": 524288
+      },
+      "tensor_shard": {
+        "enabled": true,
+        "allowed_ops": [
+          "Conv",
+          "Gemm",
+          "MatMul"
+        ],
+        "prefer_sibling_split": false,
+        "min_out_channels": 256,
+        "min_macs": 1048576,
+        "max_shards": "num_cores"
+      }
+    },
+    "vit_encoder": {
+      "description": "Vision & sequence encoders (ViT/BERT/Whisper): batch multi-token row strips across all NPU cores, parallelize independent DAG branches, and shard wide single-layer projections.",
+      "batch_split": {
+        "enabled": true,
+        "max_batch_chunk": 16
+      },
+      "row_strip": {
+        "enabled": true,
+        "strip_rows": 32,
+        "batch_across_cores": true
+      },
+      "dag_branch": {
+        "enabled": true,
+        "max_branches": "num_cores",
+        "min_branch_macs": 262144
+      },
+      "tensor_shard": {
+        "enabled": true,
+        "allowed_ops": [
+          "Gemm",
+          "MatMul"
+        ],
+        "prefer_sibling_split": false,
+        "min_out_channels": 512,
+        "min_macs": 1048576,
+        "max_shards": "num_cores"
+      }
+    },
+    "mlp_dense": {
+      "description": "Dense MLP / classifier / tabular models: batch rows and shard wide output projections across all NPU cores.",
+      "batch_split": {
+        "enabled": true,
+        "max_batch_chunk": 16
+      },
+      "row_strip": {
+        "enabled": true,
+        "strip_rows": 32,
+        "batch_across_cores": true
+      },
+      "dag_branch": {
+        "enabled": true,
+        "max_branches": "num_cores",
+        "min_branch_macs": 262144
+      },
+      "tensor_shard": {
+        "enabled": true,
+        "allowed_ops": [
+          "Gemm",
+          "MatMul"
+        ],
+        "prefer_sibling_split": false,
+        "min_out_channels": 256,
+        "min_macs": 524288,
+        "max_shards": "num_cores"
+      }
+    },
+    "llm_decoder": {
+      "description": "Autoregressive LLMs (135M-7B+): combine multi-core M-strip batching for Prefill AND output-channel/sibling sharding for M=1 Decode and short-prompt Prefill at 1.0x weight VRAM.",
+      "batch_split": {
+        "enabled": true,
+        "max_batch_chunk": 8
+      },
+      "row_strip": {
+        "enabled": true,
+        "strip_rows": 32,
+        "batch_across_cores": true
+      },
+      "dag_branch": {
+        "enabled": false,
+        "max_branches": 1,
+        "min_branch_macs": 0
+      },
+      "tensor_shard": {
+        "enabled": true,
+        "allowed_ops": [
+          "MatMulNBits",
+          "MatMul",
+          "Gemm"
+        ],
+        "prefer_sibling_split": true,
+        "min_out_channels": 256,
+        "min_macs": 131072,
+        "max_shards": "num_cores"
+      }
+    }
+  }
+}

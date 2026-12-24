@@ -1864,6 +1864,7 @@ OWNERSHIP_MANIFEST = {
                 "dev", "cfg", "pkg_blob", "pkg_bytes", "rt", "num_inputs",
                 "num_outputs", "child_spin", "active_children",
                 "destroy_pending", "owns_heap_struct", "static_slot",
+                "shared_donor",
             ),
             "readonly_fields": (),
         },

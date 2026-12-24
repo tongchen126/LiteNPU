@@ -192,6 +192,13 @@ LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_batch_item_t, num_in) == 8u, "batch nu
 LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_batch_item_t, outputs) == 16u, "batch outputs");
 LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_batch_item_t, num_out) == 24u, "batch num_out");
 
+LITENPU_P2_STATIC_ASSERT(sizeof(litenpu_parallel_item_t) == 40u, "parallel item size");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_parallel_item_t, ctx) == 0u, "parallel ctx");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_parallel_item_t, inputs) == 8u, "parallel inputs");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_parallel_item_t, num_in) == 16u, "parallel num_in");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_parallel_item_t, outputs) == 24u, "parallel outputs");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_parallel_item_t, num_out) == 32u, "parallel num_out");
+
 LITENPU_P2_STATIC_ASSERT(sizeof(litenpu_run_stats_t) == 56u, "run stats size");
 LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_run_stats_t, elapsed_us) == 0u, "stats elapsed_us");
 LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_run_stats_t, hw_cycles) == 8u, "stats hw_cycles");
