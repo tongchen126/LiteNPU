@@ -1501,6 +1501,44 @@ uint32_t LiteNPUBackend::num_outputs(const BackendHandle *handle) noexcept
     return (handle != nullptr) ? handle->num_outputs : 0u;
 }
 
+int LiteNPUBackend::input_info(const BackendHandle *handle, uint32_t idx,
+                               litenpu_io_info_t *out) const noexcept
+{
+    if (handle == nullptr || out == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (idx >= handle->num_inputs) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (handle->in_infos != nullptr) {
+        *out = handle->in_infos[idx];
+        return LITENPU_OK;
+    }
+    if (handle->model == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    return litenpu_model_get_input_info(handle->model, idx, out);
+}
+
+int LiteNPUBackend::output_info(const BackendHandle *handle, uint32_t idx,
+                                litenpu_io_info_t *out) const noexcept
+{
+    if (handle == nullptr || out == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (idx >= handle->num_outputs) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (handle->out_infos != nullptr) {
+        *out = handle->out_infos[idx];
+        return LITENPU_OK;
+    }
+    if (handle->model == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    return litenpu_model_get_output_info(handle->model, idx, out);
+}
+
 #ifdef EXECUTORCH_HEADER_AVAILABLE
 namespace {
 ScalarType map_et_scalar_type(::executorch::aten::ScalarType st) noexcept

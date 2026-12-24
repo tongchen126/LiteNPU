@@ -277,6 +277,12 @@ public:
     static const char *last_error(const BackendHandle *handle) noexcept;
     static uint32_t    num_inputs(const BackendHandle *handle) noexcept;
     static uint32_t    num_outputs(const BackendHandle *handle) noexcept;
+    /* Read immutable model IO metadata through the adapter (uses cached handle
+     * info when available, otherwise queries the immutable model). */
+    int input_info(const BackendHandle *handle, uint32_t idx,
+                   litenpu_io_info_t *out) const noexcept;
+    int output_info(const BackendHandle *handle, uint32_t idx,
+                    litenpu_io_info_t *out) const noexcept;
 };
 
 #ifdef EXECUTORCH_HEADER_AVAILABLE

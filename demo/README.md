@@ -25,18 +25,26 @@ All Linux userspace program sources live under `demo/app_common/<program>/`; pla
 
 Shared support code remains in `demo/app_common/`: `litenpu_demo_suite.{c,h}` (POST workload suite) and `gen_demo_models.py` (build-time `generated_demo_pkgs.h` generator). The bare-metal firmware entry (`demo/baremetal/main.c`) stays under `demo/baremetal/` because it is a freestanding non-Linux image.
 
-### Python Video Inference & Tiny LLM Demos (`demo/app_common/inference/`)
+### Python Video Inference & Live GUI Demos (`demo/app_common/inference/`)
 
-Host-side Python demos run compact quantized vision models (classification, object detection, semantic segmentation) on video frames through **ONNX Runtime** (`inference/onnx/`) or **ExecuTorch** (`inference/et/`), render overlays to output AVI files, and provide an optional Tkinter dual-pane GUI (original video left, prediction right). A tiny character-level Transformer LLM text-generation demo is included for both backends.
+Host-side Python demos run **real pretrained industrial vision models** on **real downloaded sample videos** through **ONNX Runtime** (`inference/onnx/`), **ExecuTorch** (`inference/et/`), or the **direct `liblitenpu.so` public C API** (`inference/library/`, via Python `ctypes`): MobileNetV2-12 (ImageNet-1k) classification, Tiny YOLOv2 (VOC-20) detection, and Fast-SCNN (Cityscapes-19) segmentation. Assets are cached under `build/inference_demo/real_assets/` (prepare with `python3 demo/app_common/inference/prepare_real_assets.py`; the legacy compact synthetic demo remains available with `--synthetic`). The direct library backend compiles source ONNX models into v6 `.pkg.bin` packages cached under `build/inference_demo/lib_models/`.
+
+`--gui` opens an auto-playing, continuously looping **live inference** Tkinter window (original video left, per-frame prediction overlay right, model/backend/device/FPS/infer-ms live info; no clicking or pre-rendering). Headless mode writes overlay AVI files.
 
 ```sh
 source env.sh
+python3 demo/app_common/inference/prepare_real_assets.py
+
+# Real models/videos + live auto-playing GUI loop
 python3 demo/app_common/inference/onnx/run_detection.py --gui
 python3 demo/app_common/inference/et/run_detection.py --gui
-python3 demo/app_common/inference/onnx/run_llm.py --prompt "lite npu demo:"
+python3 demo/app_common/inference/library/run_detection.py --gui
+python3 demo/app_common/inference/onnx/run_classification.py          # headless overlay AVI
+python3 demo/app_common/inference/library/run_classification.py       # direct liblitenpu.so backend
+python3 demo/app_common/inference/library/run_classification.py --synthetic
 ```
 
-See [`app_common/inference/README.md`](app_common/inference/README.md) for the full directory layout, model/output contracts, CLI reference, GUI controls, and verification commands.
+See [`app_common/inference/README.md`](app_common/inference/README.md) for real asset sources/licenses and cache paths, model constraints and latencies, live GUI controls, CLI options, and verification commands.
 
 ## Shared Userspace ABI, Device URIs & Framework Adapters
 
@@ -47,5 +55,5 @@ See [`app_common/inference/README.md`](app_common/inference/README.md) for the f
   - Only these canonical schemes are accepted; Phase 3B removed the former URI aliases. Clean-build bitstreams and `.pkg.bin` packages must be rebuilt from the current tree (no pre-3B compatibility). Production boot ROM assets remain under `software/pcie_boot_rom/` (`litenpu.software.get_boot_rom_dir()`).
 - **Tensor layouts (`litenpu_tensor_view_t.layout`)**:
   - `litenpu_tensor_view_init()` defaults to `LITENPU_IO_LAYOUT_RAW`, keeping raw NHWC/native buffers zero-copy in `demo_pcie_linux`, `demo_riscv_linux`, `post_linux`, and bare-metal firmware.
-  - The ONNX Runtime (`adapters/onnxruntime/`) and ExecuTorch (`adapters/executorch/`) adapters set `LITENPU_IO_LAYOUT_LOGICAL`, so `litenpu_session` handles quantization/dequantization and `NCHW <-> NHWC` / `NCL <-> NLC` transposes automatically from each v6 `.pkg.bin`'s 64-byte IO records in the LCP2 `CONSTANTS` section.
+  - The ONNX Runtime (`adapters/onnxruntime/`) and ExecuTorch (`adapters/executorch/`) adapters set `LITENPU_IO_LAYOUT_LOGICAL`, so `litenpu_session` handles quantization/dequantization and `NCHW <-> NHWC` / `NCL <-> NLC` transposes automatically from each v6 `.pkg.bin`'s 64-byte IO records in the LCP2 `CONSTANTS` section. The Python direct library demo (`demo/app_common/inference/library/`) likewise passes `LITENPU_IO_LAYOUT_LOGICAL` FP32 views to the public `liblitenpu.so` C API via `ctypes`.
 - **Keep the repo clean**: Always `source env.sh` from the repository root so build outputs go under `${LITENPU_BUILD_DIR:-build}/`.
