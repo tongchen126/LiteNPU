@@ -198,10 +198,10 @@ struct litenpu_rt_model;
 /*
  * Cross-layer BO ownership & admission contract for `litenpu_rt_model_cfg_t`:
  *   - `omit_device_params_bo`: when true on a pure-HW plan with zero slot[3]
- *     relocations, `slot[3]` (`LP_BUF_SLOT_PARAMS`) is omitted from device VRAM
- *     allocation (`slot[3].bo == NULL`). Callers MUST NOT create a subsequent
- *     `LITENPU_FALLBACK_FORCE_CPU` runner/context on such a model (enforced by
- *     `litenpu_runner_init()`).
+ *     relocations, v6 buffer slot[3] (CPU fallback params) is omitted from
+ *     device VRAM allocation (`slot[3].bo == NULL`). Callers MUST NOT create a
+ *     subsequent `LITENPU_FALLBACK_FORCE_CPU` runner/context on such a model
+ *     (enforced by `litenpu_runner_init()`).
  *   - `shared_weights_donor`: non-owning pointer to an initialized donor on the
  *     same device whose byte-identical read-only `slot[1]`/`slot[2]` BOs may be
  *     borrowed (`LITENPU_RT_SLOT_FLAG_BORROWED_BO`). The model layer

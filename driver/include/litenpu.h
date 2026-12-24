@@ -297,6 +297,14 @@ typedef struct {
 
 /* Model & Session Configuration, Tensor Binding & Execution Stats ------------------------------ */
 
+/*
+ * Model load configuration. When loading a pure-HW v6 package with
+ * `fallback_policy == LITENPU_FALLBACK_DISABLED`, the unused v6 buffer slot[3]
+ * (CPU-fallback parameter device BO) is omitted from device VRAM allocation;
+ * `litenpu_load_diag_t.required_bytes` reflects that reduced requirement and
+ * subsequent `LITENPU_FALLBACK_FORCE_CPU` context overrides are rejected with
+ * `LITENPU_ERR_INVALID_ARG`.
+ */
 typedef struct {
     litenpu_fallback_policy_t fallback_policy;
     uint32_t                  _reserved_core; /* Internal reserved compat slot (core affinity) */

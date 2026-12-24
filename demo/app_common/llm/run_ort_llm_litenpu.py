@@ -48,6 +48,7 @@ if importlib.util.find_spec("litenpu") is None:
 from litenpu.demo.app_common.llm.llm_common import (
     SPECIAL_STOP_TOKENS,
     format_chat_prompt,
+    load_hf_tokenizer,
     query_device_telemetry,
     verify_bundle_hw_parity,
 )
@@ -133,12 +134,7 @@ class LitenpuOrtRunner:
         self.head_dim = int(self.lcfg["head_dim"])
         self.eos_ids: set[int] = set(int(x) for x in self.lcfg["eos_token_ids"])
 
-        from tokenizers import Tokenizer  # type: ignore
-
-        tok = Tokenizer.from_file(str(self.bundle_dir / "tokenizer.json"))
-        if hasattr(tok, "compile") and not hasattr(tok, "encode"):
-            tok = tok.compile()
-        self.tok = tok
+        self.tok = load_hf_tokenizer(self.bundle_dir / "tokenizer.json")
         for special in SPECIAL_STOP_TOKENS:
             tid = self.tok.token_to_id(special)
             if tid is not None:

@@ -177,3 +177,14 @@ LITENPU_HW_URI=npu:// LITENPU_HW_BUILD_DIR=build/demo_pcie_xcku5p_16_2_FULL_200M
     test/test_ort_genai_litenpu.py \
     test/test_chat_multi_turn.py
 ```
+
+---
+
+## 8. Future Optimization Reference: Zero-Copy In-Place KV-Cache (`GroupQueryAttention`)
+
+> **Reference Note Only (Not Implemented):** This section records an optional future optimization direction for host-side KV-cache and attention execution; no code changes are implied at present.
+
+- **Zero Hardware / Driver / Compiler Changes**: No modifications are needed in FPGA RTL (`core/`), the C driver (`driver/`), or the v6 compiler (`compiler/`).
+- **Pure-Python Graph-Level Switch (`~100–200 LOC`)**: Add an optional flag in `export_llm_litenpu.py` / `rewrite_onnx_llm_litenpu.py` that lowers the decomposed host ONNX Attention subgraph (`Concat` + `Tile` + `MatMul` + `Softmax` + `MatMul`) into ONNX Runtime CPU's native fused `com.microsoft::GroupQueryAttention` operator and enables `"past_present_share_buffer": true` (pre-allocated in-place KV-cache buffer sharing in `genai_config.json` / ORT IO binding).
+- **Key Benefit**: Directly reuses upstream ONNX Runtime's mature zero-copy in-place KV-cache management and AVX-512 FlashAttention CPU kernels, while keeping LiteNPU's hardware tile engine, compiler, and C runtime minimal and cleanly decoupled.
+- **核心思路备忘**：完全不用动 FPGA RTL、C 驱动或 v6 编译器——只需在 Python 导出/改写器（`export_llm_litenpu.py` / `rewrite_onnx_llm_litenpu.py`）里加一个可选开关，把 Host 侧的散装 Attention 子图生成为 ORT CPU 原生加速的 `com.microsoft::GroupQueryAttention` 并打开 `"past_present_share_buffer": true`。这样用一两百行纯 Python 图改写代码，就能直接复用工业界成熟的零拷贝原地 KV-Cache + AVX-512 FlashAttention 加速，同时保持 LiteNPU 硬件与驱动的纯粹和简洁。

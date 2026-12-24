@@ -19,9 +19,11 @@ from __future__ import annotations
 import ctypes
 import fcntl
 import json
+import os
 from pathlib import Path
 import subprocess
 from typing import Any
+import unittest
 
 import numpy as np
 
@@ -162,6 +164,39 @@ def ensure_mock_ort_plugin_build(out_dir: Path | None = None) -> Path:
         finally:
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
     return dst
+
+
+def write_tp2_test_policy(
+    dst_path: Path,
+    *,
+    profile: str = "llm_decoder",
+    min_out_channels: int = 64,
+    min_macs: int = 8192,
+) -> Path:
+    """Write a test copy of `spec/parallel_policy.json` with lowered TP2 sharding thresholds."""
+    pol = json.loads((_REPO_ROOT / "spec" / "parallel_policy.json").read_text(encoding="utf-8"))
+    pol["profiles"][profile]["tensor_shard"]["min_out_channels"] = int(min_out_channels)
+    pol["profiles"][profile]["tensor_shard"]["min_macs"] = int(min_macs)
+    dst = Path(dst_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(json.dumps(pol, indent=2), encoding="utf-8")
+    return dst
+
+
+def resolve_live_hw_ort_env(
+    testcase: unittest.TestCase, *, need_ort_plugin: bool = True
+) -> tuple[str, Path, Path]:
+    """Resolve `LITENPU_HW_URI` / `LITENPU_HW_BUILD_DIR` or skip cleanly via `testcase.skipTest`."""
+    hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
+    hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
+    if not hw_uri or not hw_dir:
+        testcase.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
+    hw_path = Path(hw_dir)
+    lib_name = "liblitenpu_ort.so" if need_ort_plugin else "liblitenpu.so"
+    target_so = hw_path / lib_name
+    if not target_so.is_file():
+        testcase.skipTest(f"missing {target_so}")
+    return hw_uri, hw_path, target_so
 
 
 # --------------------------------------------------------------------------- #

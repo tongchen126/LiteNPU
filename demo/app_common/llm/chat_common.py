@@ -229,6 +229,11 @@ class BaseChatSession:
     def __exit__(self, *args: object) -> None:
         self.close()
 
+    @property
+    def kv_token_count(self) -> int:
+        """Return the current number of cached KV tokens managed by this session."""
+        return self.backend.kv_token_count()
+
     def _active_stop_strings(self) -> tuple[str, ...]:
         return self.template.stop_strings + self.cfg.stop_strings
 

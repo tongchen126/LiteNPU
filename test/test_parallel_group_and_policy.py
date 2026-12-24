@@ -34,7 +34,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
-from litenpu.adapters.onnxruntime.ep_partitioner import (
+from litenpu.adapters import (
     LITENPU_CUSTOM_OP_DOMAIN,
     LITENPU_CUSTOM_OP_NAME,
     partition_onnx_for_litenpu,
@@ -68,6 +68,10 @@ from litenpu.driver import (
     get_driver_common_dir,
     get_driver_include_dir,
     get_driver_internal_include_dir,
+)
+from test.harness.llm_fixtures import (
+    ensure_mock_ort_plugin_build,
+    resolve_live_hw_ort_env,
 )
 
 
@@ -393,24 +397,7 @@ class TestParallelGroupAndPolicy(unittest.TestCase):
         cls.work = Path(get_build_dir()) / "test_parallel_group_and_policy"
         cls.work.mkdir(parents=True, exist_ok=True)
         cls.has_gcc = shutil.which("gcc") is not None and shutil.which("make") is not None
-        cls.mock_dir = cls.work / "driver_mock"
-        if cls.has_gcc:
-            cls.mock_dir.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.run(
-                [
-                    "make",
-                    "-C",
-                    str(_REPO_ROOT / "driver"),
-                    f"OUT_DIR={cls.mock_dir}",
-                    "LITENPU_ENABLE_MOCK_BACKEND=1",
-                    "all",
-                ],
-                capture_output=True,
-                text=True,
-                env=get_tool_env(),
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"mock driver build failed:\n{proc.stdout}\n{proc.stderr}")
+        cls.mock_dir = ensure_mock_ort_plugin_build() if cls.has_gcc else (cls.work / "driver_mock")
 
     def test_policy_schema_validation_and_tamper_negatives(self) -> None:
         pol = load_parallel_policy()
@@ -438,6 +425,22 @@ class TestParallelGroupAndPolicy(unittest.TestCase):
         bad_knob["profiles"]["cnn_vision"]["multi_stream_slots"] = 4
         with self.assertRaises(ValueError):
             validate_parallel_policy(bad_knob)
+
+        # `auto_rules` and `auto_rules[].when` keys & bool types must be strictly validated.
+        bad_rule_key = deepcopy(pol)
+        bad_rule_key["auto_rules"][0]["unexpected_field"] = 1
+        with self.assertRaises(ValueError):
+            validate_parallel_policy(bad_rule_key)
+
+        bad_when_key = deepcopy(pol)
+        bad_when_key["auto_rules"][0]["when"] = {"has_kv_cache": True}
+        with self.assertRaises(ValueError):
+            validate_parallel_policy(bad_when_key)
+
+        bad_when_type = deepcopy(pol)
+        bad_when_type["auto_rules"][0]["when"] = {"has_kv_cache_io": "yes"}
+        with self.assertRaises(ValueError):
+            validate_parallel_policy(bad_when_type)
 
         # Single-source wire-protocol parity between Python policy/adapter and C header.
         hdr_text = (_REPO_ROOT / "adapters" / "onnxruntime" / "litenpu_ort_custom_op.h").read_text(encoding="utf-8")
@@ -495,6 +498,38 @@ class TestParallelGroupAndPolicy(unittest.TestCase):
         self.assertEqual(diag["target_cores"], 2)
         self.assertEqual(diag["subgraphs"][0]["parallel_mode"], "tensor_shard")
         self.assertEqual(diag["subgraphs"][0]["num_shards"], 2)
+
+        # Custom `default_profile: "serial"` must be honored when parallel_profile is omitted (None).
+        custom_ser = deepcopy(custom)
+        custom_ser["default_profile"] = "serial"
+        custom_ser_path = self.work / "custom_policy_default_serial.json"
+        custom_ser_path.write_text(json.dumps(custom_ser, indent=2), encoding="utf-8")
+        part_ser = partition_onnx_for_litenpu(
+            model,
+            hw_config=hw_cfg,
+            fallback_policy="disabled",
+            num_cores=None,
+            hw_dir=None,
+            policy_path=custom_ser_path,
+        )
+        diag_ser = json.loads(
+            next(mp.value for mp in part_ser.metadata_props if mp.key == "litenpu.partition.diagnostics")
+        )
+        self.assertEqual(diag_ser["parallel_profile"], "serial")
+        self.assertEqual(diag_ser["subgraphs"][0]["parallel_mode"], "none")
+        self.assertEqual(diag_ser["subgraphs"][0]["num_shards"], 1)
+
+        from litenpu.demo.app_common.llm.llm_common import make_llm_policy_signal_model
+
+        sig_model = make_llm_policy_signal_model()
+        self.assertEqual(
+            resolve_parallel_profile(None, model=sig_model, hw_config=hw_cfg, policy_path=custom_ser_path).name,
+            "serial",
+        )
+        self.assertEqual(
+            resolve_parallel_profile(None, model=sig_model, hw_config=hw_cfg, policy_path=custom_path).name,
+            "llm_decoder",
+        )
 
     def test_policy_auto_matching_cores_and_channel_slicing(self) -> None:
         hw_ku5p = HardwareConfig(tile_m=32, tile_n=32, tile_k=32, simd_k=16, lanes_n=16, features=HWFeature.FULL)
@@ -928,13 +963,7 @@ int main(int argc, char **argv) {
         self.assertIn("TIMEOUT_SINGLE_FLIGHT_OK", run.stdout)
 
     def test_run_parallel_group_live_hw(self) -> None:
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
-        if not (hw_path / "liblitenpu.so").is_file():
-            self.skipTest(f"missing {hw_path / 'liblitenpu.so'}")
+        hw_uri, hw_path, _ = resolve_live_hw_ort_env(self, need_ort_plugin=False)
         hw_cfg = load_hw_config_from_dir(hw_path)
         self._run_c_parallel_group_probe(
             hw_cfg,

@@ -59,6 +59,7 @@ class TestLlmDemoImportIsolationAst(unittest.TestCase):
 
         imports_by_mod: dict[str, set[str]] = {}
         sibling_edges: dict[str, set[str]] = {}
+        pkg_parts = ["litenpu", "demo", "app_common", "llm"]
         for p in py_files:
             tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
             mods: set[str] = set()
@@ -66,13 +67,24 @@ class TestLlmDemoImportIsolationAst(unittest.TestCase):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         mods.add(alias.name)
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    mods.add(node.module)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level and node.level > 0:
+                        base = pkg_parts[: max(0, len(pkg_parts) - (node.level - 1))]
+                        if node.module:
+                            mods.add(".".join([*base, node.module]))
+                        else:
+                            for alias in node.names:
+                                mods.add(".".join([*base, alias.name]))
+                    elif node.module:
+                        mods.add(node.module)
+                        if node.module == "litenpu.demo.app_common.llm":
+                            for alias in node.names:
+                                mods.add(f"litenpu.demo.app_common.llm.{alias.name}")
             imports_by_mod[p.stem] = mods
             sibs = set()
             for m in mods:
                 if m.startswith("litenpu.demo.app_common.llm."):
-                    sib = m.split(".")[-1]
+                    sib = m.split(".")[4]
                     if sib in names:
                         sibs.add(sib)
             sibling_edges[p.stem] = sibs
@@ -115,6 +127,38 @@ class TestLlmDemoImportIsolationAst(unittest.TestCase):
         for mod in sorted(sibling_edges):
             if state[mod] == 0:
                 _dfs(mod)
+
+        # 5. Demo files must import LITENPU_CUSTOM_OP_* from top-level `litenpu.adapters` (never ep_partitioner)
+        #    and importing top-level constants must stay lazy (zero eager partitioner imports).
+        for mod_name, mods in imports_by_mod.items():
+            for imp in mods:
+                self.assertNotIn(
+                    "adapters.onnxruntime.ep_partitioner",
+                    imp,
+                    f"{mod_name} should import op constants from top-level litenpu.adapters, not {imp}",
+                )
+        lazy_probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "from adapters import LITENPU_CUSTOM_OP_DOMAIN, LITENPU_CUSTOM_OP_NAME; "
+                    "assert LITENPU_CUSTOM_OP_DOMAIN == 'com.litenpu'; "
+                    "assert LITENPU_CUSTOM_OP_NAME == 'LiteNPUSubgraph'; "
+                    "loaded = [k for k in sys.modules if 'ep_partitioner' in k or 'aot_partitioner' in k]; "
+                    "assert not loaded, f'eager partitioner import: {loaded}'"
+                ),
+                str(_REPO_ROOT),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            lazy_probe.returncode,
+            0,
+            f"adapters lazy constant import probe failed:\n{lazy_probe.stdout}\n{lazy_probe.stderr}",
+        )
 
 
 class TestOrtGenaiLitenpu(unittest.TestCase):
@@ -218,15 +262,9 @@ class TestOrtGenaiLitenpu(unittest.TestCase):
     def test_genai_runner_live_hw(self) -> None:
         from litenpu.common import load_hw_config_from_dir
         from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+        from test.harness.llm_fixtures import resolve_live_hw_ort_env
 
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
-        plugin_so = hw_path / "liblitenpu_ort.so"
-        if not plugin_so.is_file():
-            self.skipTest(f"missing {plugin_so}")
+        hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
         out_dir = self.work / "bundle_genai_live"
         man = rewrite_onnx_llm_bundle(

@@ -44,6 +44,10 @@ from litenpu.common import (
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.emulator import GoldenTileEmulator
+from test.harness.llm_fixtures import (
+    ensure_mock_ort_plugin_build,
+    resolve_live_hw_ort_env,
+)
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -369,25 +373,7 @@ class TestOrtLlmDynamicM(unittest.TestCase):
             raise unittest.SkipTest("gcc/make unavailable")
         cls.work = Path(get_build_dir()) / "test_ort_llm_dynamic_m"
         cls.work.mkdir(parents=True, exist_ok=True)
-        cls.mock_dir = cls.work / "driver_mock"
-        cls.mock_dir.mkdir(parents=True, exist_ok=True)
-
-        proc = subprocess.run(
-            [
-                "make",
-                "-C",
-                str(_REPO_ROOT / "driver"),
-                f"OUT_DIR={cls.mock_dir}",
-                "LITENPU_ENABLE_MOCK_BACKEND=1",
-                "all",
-                "ort_plugin",
-            ],
-            capture_output=True,
-            text=True,
-            env=get_tool_env(),
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"mock ort_plugin build failed:\n{proc.stdout}\n{proc.stderr}")
+        cls.mock_dir = ensure_mock_ort_plugin_build()
 
         rng = np.random.default_rng(2026)
         cls.d_model = 128
@@ -648,14 +634,7 @@ class TestOrtLlmDynamicM(unittest.TestCase):
         self.assertIn("REJECTED_OK", proc.stdout)
 
     def test_dynamic_m_strip_mining_live_hw(self) -> None:
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
-        plugin_so = hw_path / "liblitenpu_ort.so"
-        if not plugin_so.is_file():
-            self.skipTest(f"missing {plugin_so}")
+        hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
         self._run_ort_dynamic_suite(hw_cfg, plugin_so, hw_uri, "live_xcku5p")
 

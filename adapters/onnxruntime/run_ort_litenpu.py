@@ -411,7 +411,7 @@ def _emulate_subgraph_node_fp32(
     return _emulate_subgraph_fp32(pkg_bytes, in_arrays, hw_cfg, output_dtypes=output_dtypes)
 
 
-def _emulate_partitioned_model_reference(
+def emulate_partitioned_model_reference(
     part_model: onnx.ModelProto,
     feeds: dict[str, np.ndarray],
     hw_cfg: HardwareConfig,
@@ -573,6 +573,10 @@ def _emulate_partitioned_model_reference(
     return _collect_graph_outputs()
 
 
+# Legacy private alias retained for existing tests importing `_emulate_partitioned_model_reference`.
+_emulate_partitioned_model_reference = emulate_partitioned_model_reference
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Partition an ONNX QDQ model and execute it via ONNX Runtime + liblitenpu_ort.so."
@@ -601,8 +605,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--parallel-profile",
         choices=list_parallel_profile_choices(),
-        default="serial",
-        help="Multi-core parallel policy profile from spec/parallel_policy.json (default: serial).",
+        default=None,
+        help="Multi-core parallel policy profile from spec/parallel_policy.json (default: policy default_profile).",
     )
     p.add_argument(
         "--num-cores",
@@ -682,7 +686,7 @@ def main(argv: list[str] | None = None) -> int:
         for idx in range(xs.shape[0]):
             x_one = np.ascontiguousarray(xs[idx : idx + 1], dtype=np.float32)
             got = np.asarray(sess.run([out_name], {in_name: x_one})[0], dtype=np.float32)
-            ref = _emulate_partitioned_model_reference(part_model, {in_name: x_one}, hw_cfg)[0]
+            ref = emulate_partitioned_model_reference(part_model, {in_name: x_one}, hw_cfg)[0]
             try:
                 diff = _max_abs_diff_checked(got, ref)
             except ValueError as exc:
@@ -732,7 +736,7 @@ def main(argv: list[str] | None = None) -> int:
 
     out_names = [o.name for o in part_model.graph.output]
     got_list = sess.run(out_names, feeds)
-    ref_list = _emulate_partitioned_model_reference(part_model, feeds, hw_cfg)
+    ref_list = emulate_partitioned_model_reference(part_model, feeds, hw_cfg)
 
     max_diff = 0.0
     for out_idx, (got, ref) in enumerate(zip(got_list, ref_list)):

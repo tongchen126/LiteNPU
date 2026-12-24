@@ -1104,7 +1104,6 @@ int litenpu_exec_core_run_batch(
     litenpu_async_handle_t handles[LITENPU_SESSION_MAX_ASYNC_SLOTS];
     litenpu_run_stats_t    agg;
     uint64_t               t0;
-    uint64_t               t1;
     uint32_t               W;
     uint32_t               k;
     uint32_t               in_flight = 0u;
@@ -1416,7 +1415,6 @@ int litenpu_exec_core_run_batch(
         }
     }
 
-    (void)t1;
     sess_finalize_agg_stats(core->dev, t0, &agg, stats_out);
     core_lock_impl(core);
     litenpu_exec_error_session_clear(core);

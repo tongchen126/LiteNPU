@@ -534,10 +534,14 @@ static int ort_alloc_slot(
 
     if (kernel->num_shards >= 2u) {
         uint32_t s;
+        uint32_t ncores = (kernel->dev != NULL) ? litenpu_get_num_cores(kernel->dev) : 1u;
+        uint32_t step = (ncores > 1u && (kernel->num_shards % ncores) != 0u)
+                            ? kernel->num_shards : 1u;
 #if defined(__GNUC__) || defined(__clang__)
-        slot->core_base = __atomic_fetch_add(&kernel->next_core_cursor, 1u, __ATOMIC_RELAXED);
+        slot->core_base = __atomic_fetch_add(&kernel->next_core_cursor, step, __ATOMIC_RELAXED);
 #else
-        slot->core_base = kernel->next_core_cursor++;
+        slot->core_base = kernel->next_core_cursor;
+        kernel->next_core_cursor += step;
 #endif
         for (s = 0u; s < kernel->num_shards; ++s) {
             uint32_t pref_core = ort_shard_preferred_core(kernel, slot, s);
@@ -2799,17 +2803,22 @@ static int ort_run_dynamic_rows_in_slot(
 
     for (row0 = 0; row0 < total_rows; ) {
         const int64_t rem = total_rows - row0;
+        const uint32_t max_chunk = (k->batch_split_max_chunk >= 1u &&
+                                    k->batch_split_max_chunk <= LITENPU_ORT_MAX_BATCH_ITEMS)
+                                       ? k->batch_split_max_chunk
+                                       : (uint32_t)LITENPU_ORT_MAX_BATCH_ITEMS;
         if (rem >= chunk_rows && chunk_rows >= 2 && k->strip_batch_enable &&
+            max_chunk >= 2u &&
             num_in <= LITENPU_ORT_STACK_IO && num_out <= LITENPU_ORT_STACK_IO) {
             int64_t full_strips = rem / chunk_rows;
             int64_t rem_after_full = rem - full_strips * chunk_rows;
-            bool fold_tail = (full_strips < (int64_t)LITENPU_ORT_MAX_BATCH_ITEMS) &&
+            bool fold_tail = (full_strips < (int64_t)max_chunk) &&
                              (rem_after_full > 1);
             if (full_strips >= 2 || (full_strips == 1 && fold_tail)) {
-                /* ROW_STRIP multi-core batch dispatch: submit up to 16 strips (including a
-                 * padded >1-row tail strip when it fits) in ONE dual-core ioctl! */
-                uint32_t batch_full = (uint32_t)((full_strips > (int64_t)LITENPU_ORT_MAX_BATCH_ITEMS)
-                                                     ? (int64_t)LITENPU_ORT_MAX_BATCH_ITEMS
+                /* ROW_STRIP multi-core batch dispatch: submit up to `max_chunk` strips
+                 * (including a padded >1-row tail strip when it fits) in ONE multi-core ioctl! */
+                uint32_t batch_full = (uint32_t)((full_strips > (int64_t)max_chunk)
+                                                     ? (int64_t)max_chunk
                                                      : full_strips);
                 uint32_t batch_total = batch_full + (fold_tail ? 1u : 0u);
                 litenpu_tensor_view_t b_in[LITENPU_ORT_MAX_BATCH_ITEMS][LITENPU_ORT_STACK_IO];

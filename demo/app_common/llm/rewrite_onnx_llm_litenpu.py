@@ -62,7 +62,7 @@ if importlib.util.find_spec("litenpu") is None:
         sys.modules["litenpu"] = _mod
         _spec.loader.exec_module(_mod)
 
-from litenpu.adapters.onnxruntime.ep_partitioner import (
+from litenpu.adapters import (
     LITENPU_CUSTOM_OP_DOMAIN,
     LITENPU_CUSTOM_OP_NAME,
 )
@@ -82,6 +82,7 @@ from litenpu.demo.app_common.llm.llm_common import (
     compile_planned_w4_islands_batch,
     dequant_w4_group_asym,
     download_hub_file,
+    load_hf_tokenizer,
     pack_ort_u4_zero_points,
     quantize_w4_group_asym,
 )
@@ -706,11 +707,7 @@ def _calibrate_via_ort_taps(
         prompt_seqs: list[list[int]] = []
         if tok_path is not None:
             try:
-                from tokenizers import Tokenizer  # type: ignore
-
-                tok = Tokenizer.from_file(str(tok_path))
-                if hasattr(tok, "compile") and not hasattr(tok, "encode"):
-                    tok = tok.compile()
+                tok = load_hf_tokenizer(tok_path)
                 for pr in CALIBRATION_PROMPTS[:max_calib_prompts]:
                     ids = [int(t) for t in tok.encode(pr).ids[:max_calib_tokens]]
                     if ids:
@@ -861,7 +858,7 @@ def rewrite_onnx_llm_bundle(
     tokenizer_dir: Path | None = None,
     workers: int = 4,
     repo_id: str | None = None,
-    parallel_profile: str = "auto",
+    parallel_profile: str | None = None,
     num_cores: int | None = None,
     hw_dir: Path | str | None = None,
     policy_path: Path | str | None = None,
@@ -1304,8 +1301,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--parallel-profile",
         choices=("auto", "serial", "llm_decoder"),
-        default="auto",
-        help="Multi-core parallel policy profile from spec/parallel_policy.json (default: auto).",
+        default=None,
+        help="Multi-core parallel policy profile from spec/parallel_policy.json (default: policy default_profile).",
     )
     p.add_argument(
         "--num-cores",

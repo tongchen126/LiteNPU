@@ -33,8 +33,16 @@ from litenpu.common import HardwareConfig, HWFeature, LayerFlags, OpType
 from litenpu.compiler import capabilities
 from litenpu.compiler.packer import compile_onnx_to_package
 
-LITENPU_CUSTOM_OP_DOMAIN = "com.litenpu"
-LITENPU_CUSTOM_OP_NAME   = "LiteNPUSubgraph"
+try:
+    from litenpu.adapters import (
+        LITENPU_CUSTOM_OP_DOMAIN,
+        LITENPU_CUSTOM_OP_NAME,
+    )
+except ImportError:
+    from adapters import (
+        LITENPU_CUSTOM_OP_DOMAIN,
+        LITENPU_CUSTOM_OP_NAME,
+    )
 
 # Compatibility aliases derived from the single-source `compiler.capabilities` tables.
 _TRIVIAL_GLUE_OPS = capabilities.ONNX_BOUNDARY_OPS
@@ -724,7 +732,7 @@ def partition_onnx_for_litenpu(
     device_uri: str | None = None,
     *,
     diagnostics_out: list[dict[str, Any]] | None = None,
-    parallel_profile: str = "auto",
+    parallel_profile: str | None = None,
     num_cores: int | None = None,
     hw_dir: Path | str | None = None,
     policy_path: Path | str | None = None,

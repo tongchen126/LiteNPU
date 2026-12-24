@@ -49,7 +49,11 @@ from litenpu.common import (
 )
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_schema as ps
-from test.harness.llm_fixtures import ensure_mock_ort_plugin_build
+from test.harness.llm_fixtures import (
+    ensure_mock_ort_plugin_build,
+    resolve_live_hw_ort_env,
+    write_tp2_test_policy,
+)
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -246,25 +250,14 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
         )
 
     def test_tiny_llm_e2e_live_hw(self) -> None:
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
-        plugin_so = hw_path / "liblitenpu_ort.so"
-        if not plugin_so.is_file():
-            self.skipTest(f"missing {plugin_so}")
+        hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
         self._run_tiny_e2e(hw_cfg, plugin_so, hw_uri, "live_xcku5p")
 
     def _run_tiny_sharded_tp2_check(
         self, hw_cfg: HardwareConfig, plugin_so: Path, uri: str, tag: str
     ) -> None:
-        pol = json.loads((_REPO_ROOT / "spec" / "parallel_policy.json").read_text(encoding="utf-8"))
-        pol["profiles"]["llm_decoder"]["tensor_shard"]["min_out_channels"] = 64
-        pol["profiles"]["llm_decoder"]["tensor_shard"]["min_macs"] = 8192
-        pol_file = self.work / "test_export_tp2_policy.json"
-        pol_file.write_text(json.dumps(pol, indent=2), encoding="utf-8")
+        pol_file = write_tp2_test_policy(self.work / "test_export_tp2_policy.json")
 
         ser_dir = self.work / f"bundle_ser_{tag}"
         tp2_dir = self.work / f"bundle_tp2_{tag}"
@@ -370,14 +363,7 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
         )
 
     def test_tiny_llm_sharded_tp2_parity_live_hw(self) -> None:
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
-        plugin_so = hw_path / "liblitenpu_ort.so"
-        if not plugin_so.is_file():
-            self.skipTest(f"missing {plugin_so}")
+        hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
         self._run_tiny_sharded_tp2_check(hw_cfg, plugin_so, hw_uri, "live_xcku5p")
 

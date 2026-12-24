@@ -42,8 +42,12 @@ from litenpu.common import (
     get_tool_env,
     load_hw_config_from_dir,
 )
+from litenpu.driver import get_driver_include_dir
 from litenpu.model_builders import OnnxQDQGraphBuilder
-from test.harness.llm_fixtures import ensure_mock_ort_plugin_build
+from test.harness.llm_fixtures import (
+    ensure_mock_ort_plugin_build,
+    resolve_live_hw_ort_env,
+)
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -378,7 +382,7 @@ class TestOrtParallelModes(unittest.TestCase):
     def test_sharded_wave_oversubscription_batch_chunk_and_multi_input_row_strip(self) -> None:
         """Verify num_shards > ncores wave fallback (2-shard on 1-core, 4-shard on 2-core),
         batch_split_max_chunk wiring, and multi-input ROW_STRIP 0-ULP reference emulation."""
-        from litenpu.adapters.onnxruntime.run_ort_litenpu import _emulate_partitioned_model_reference
+        from litenpu.adapters.onnxruntime.run_ort_litenpu import emulate_partitioned_model_reference
 
         hw_cfg = HardwareConfig(
             tile_m=16,
@@ -486,7 +490,7 @@ class TestOrtParallelModes(unittest.TestCase):
             parallel_profile="vit_encoder", num_cores=2,
         )
         self.assertEqual(_parse_partition_diag(part_mi)["subgraphs"][0]["parallel_mode"], "row_strip")
-        ref_mi = _emulate_partitioned_model_reference(part_mi, {"A": a_np, "B": b_np}, hw_cfg)[0]
+        ref_mi = emulate_partitioned_model_reference(part_mi, {"A": a_np, "B": b_np}, hw_cfg)[0]
         onnx.save(part_mi, str(sub / "mi_rs.onnx"))
         np.save(sub / "a_mi.npy", a_np)
         np.save(sub / "b_mi.npy", b_np)
@@ -539,15 +543,283 @@ class TestOrtParallelModes(unittest.TestCase):
         )
         self.assertIn("STAGE2_WAVE_CHUNK_MI_OK", proc.stdout)
 
+    def test_disjoint_multi_slot_core_placement_and_row_strip_max_chunk_mock(self) -> None:
+        """Verify two runtime regressions at the public `liblitenpu.so` ABI boundary via LD_PRELOAD spy:
+        1. Two concurrent ORT threads on a 2-shard model with 4 cores receive disjoint `{0,1}` and `{2,3}`
+           `preferred_core` assignments (zero core overlap).
+        2. Multi-input `ROW_STRIP` honors `batch_split_max_chunk = 2` on `5 * 32 = 160` rows with 0-ULP parity.
+        """
+        from litenpu.adapters.onnxruntime.run_ort_litenpu import emulate_partitioned_model_reference
+
+        hw_cfg = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=65536,
+            features=HWFeature.FULL,
+        )
+        sub = self.work / "spy_slot_and_rowstrip_chunk"
+        sub.mkdir(parents=True, exist_ok=True)
+
+        # 1. 2-shard Gemm for 4-core concurrent 2-thread slot placement check.
+        _, _, m_wgemm, x_wgemm = _build_qdq_wide_conv_and_gemm()
+        part_s2 = partition_onnx_for_litenpu(
+            m_wgemm, hw_config=hw_cfg, fallback_policy="disabled",
+            parallel_profile="mlp_dense", num_cores=2,
+        )
+        self.assertEqual(_parse_partition_diag(part_s2)["subgraphs"][0]["num_shards"], 2)
+        ref_s2 = emulate_partitioned_model_reference(part_s2, {"X": x_wgemm}, hw_cfg)[0]
+        onnx.save(part_s2, str(sub / "wg_s2.onnx"))
+        np.save(sub / "x_wg.npy", x_wgemm)
+        np.save(sub / "ref_wg.npy", ref_s2)
+
+        # 2. 160-row (5 * 32 strips) ROW_STRIP model with batch_split_max_chunk = 2.
+        rng = np.random.default_rng(7070)
+        w_rs = rng.normal(0.0, 0.12, size=(64, 64)).astype(np.float32)
+        w_sc = np.float32((float(np.max(np.abs(w_rs))) + 1e-6) / 127.0)
+        w_q = np.clip(np.round(w_rs / w_sc), -127, 127).astype(np.int8)
+        rs_inits = [
+            numpy_helper.from_array(np.array(0.04, dtype=np.float32), "a_sc"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "a_zp"),
+            numpy_helper.from_array(w_q, "w_q"),
+            numpy_helper.from_array(np.array(w_sc, dtype=np.float32), "w_sc"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "w_zp"),
+            numpy_helper.from_array(np.array(0.08, dtype=np.float32), "y_sc"),
+            numpy_helper.from_array(np.array(0, dtype=np.int8), "y_zp"),
+        ]
+        rs_nodes = [
+            helper.make_node("QuantizeLinear", ["X", "a_sc", "a_zp"], ["x_q"]),
+            helper.make_node("DequantizeLinear", ["x_q", "a_sc", "a_zp"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc", "w_zp"], ["w_dq"]),
+            helper.make_node("MatMul", ["x_dq", "w_dq"], ["y_mm"]),
+            helper.make_node("QuantizeLinear", ["y_mm", "y_sc", "y_zp"], ["y_q"]),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc", "y_zp"], ["Y"]),
+        ]
+        rs_graph = helper.make_graph(
+            rs_nodes,
+            "rs_160",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 160, 64])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 160, 64])],
+            initializer=rs_inits,
+        )
+        m_rs = helper.make_model(rs_graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+        x_rs = (rng.integers(-60, 60, size=(1, 160, 64), dtype=np.int8).astype(np.float32) * 0.04).astype(np.float32)
+        part_rs = partition_onnx_for_litenpu(
+            m_rs, hw_config=hw_cfg, fallback_policy="disabled",
+            parallel_profile="vit_encoder", num_cores=2,
+        )
+        self.assertEqual(_parse_partition_diag(part_rs)["subgraphs"][0]["parallel_mode"], "row_strip")
+        for nd in part_rs.graph.node:
+            if nd.op_type == "LiteNPUSubgraph":
+                for attr in nd.attribute:
+                    if attr.name == "batch_split_max_chunk":
+                        attr.i = 2
+        ref_rs = emulate_partitioned_model_reference(part_rs, {"X": x_rs}, hw_cfg)[0]
+        onnx.save(part_rs, str(sub / "rs_chunk2.onnx"))
+        np.save(sub / "x_rs.npy", x_rs)
+        np.save(sub / "ref_rs.npy", ref_rs)
+
+        # Build lightweight LD_PRELOAD spy matching `@LITENPU_1.0` public symbols.
+        spy_c = sub / "spy_ort_calls.c"
+        spy_map = sub / "spy_ort_calls.map"
+        spy_so = sub / "spy_ort_calls.so"
+        spy_log = sub / "spy.log"
+        spy_map.write_text(
+            "LITENPU_1.0 {\n"
+            "  global:\n"
+            "    litenpu_model_create_context_ex;\n"
+            "    litenpu_run_parallel_group;\n"
+            "    litenpu_context_run_batch;\n"
+            "  local: *;\n"
+            "};\n",
+            encoding="utf-8",
+        )
+        spy_c.write_text(
+            "#define _GNU_SOURCE\n"
+            "#include <dlfcn.h>\n"
+            "#include <pthread.h>\n"
+            "#include <stdio.h>\n"
+            "#include <stdlib.h>\n"
+            "#include <time.h>\n"
+            "#include \"litenpu.h\"\n"
+            "\n"
+            "static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;\n"
+            "static pthread_cond_t  g_cv = PTHREAD_COND_INITIALIZER;\n"
+            "static int g_pg_entered = 0;\n"
+            "\n"
+            "static void spy_log_line(const char *tag, unsigned int val) {\n"
+            "    const char *p = getenv(\"LITENPU_SPY_LOG\");\n"
+            "    FILE *f;\n"
+            "    if (!p || !p[0]) return;\n"
+            "    pthread_mutex_lock(&g_mu);\n"
+            "    f = fopen(p, \"a\");\n"
+            "    if (f) {\n"
+            "        fprintf(f, \"%s %u\\n\", tag, val);\n"
+            "        fclose(f);\n"
+            "    }\n"
+            "    pthread_mutex_unlock(&g_mu);\n"
+            "}\n"
+            "\n"
+            "static void *resolve_next(const char *sym) {\n"
+            "    void *fn = dlvsym(RTLD_NEXT, sym, \"LITENPU_1.0\");\n"
+            "    if (!fn) fn = dlsym(RTLD_NEXT, sym);\n"
+            "    if (!fn) {\n"
+            "        const char *lib_p = getenv(\"LITENPU_SPY_REAL_LIB\");\n"
+            "        static void *g_real_lib = NULL;\n"
+            "        if (g_real_lib == NULL && lib_p && lib_p[0]) {\n"
+            "            g_real_lib = dlopen(lib_p, RTLD_LAZY | RTLD_LOCAL);\n"
+            "        }\n"
+            "        if (g_real_lib != NULL) {\n"
+            "            fn = dlvsym(g_real_lib, sym, \"LITENPU_1.0\");\n"
+            "            if (!fn) fn = dlsym(g_real_lib, sym);\n"
+            "        }\n"
+            "    }\n"
+            "    return fn;\n"
+            "}\n"
+            "\n"
+            "int litenpu_model_create_context_ex(\n"
+            "    const litenpu_model_t *model,\n"
+            "    const litenpu_context_cfg_t *cfg,\n"
+            "    litenpu_context_t **ctx_out,\n"
+            "    litenpu_load_diag_t *diag_out)\n"
+            "{\n"
+            "    typedef int (*fn_t)(const litenpu_model_t *, const litenpu_context_cfg_t *,\n"
+            "                        litenpu_context_t **, litenpu_load_diag_t *);\n"
+            "    fn_t real_fn = (fn_t)resolve_next(\"litenpu_model_create_context_ex\");\n"
+            "    if (cfg != NULL) {\n"
+            "        spy_log_line(\"CTX_CORE\", (unsigned int)cfg->preferred_core);\n"
+            "    }\n"
+            "    return real_fn(model, cfg, ctx_out, diag_out);\n"
+            "}\n"
+            "\n"
+            "int litenpu_run_parallel_group(\n"
+            "    const litenpu_parallel_item_t *items,\n"
+            "    uint32_t num_items,\n"
+            "    uint32_t flags,\n"
+            "    litenpu_run_stats_t *stats_out)\n"
+            "{\n"
+            "    typedef int (*fn_t)(const litenpu_parallel_item_t *, uint32_t, uint32_t, litenpu_run_stats_t *);\n"
+            "    fn_t real_fn = (fn_t)resolve_next(\"litenpu_run_parallel_group\");\n"
+            "    if (getenv(\"LITENPU_SPY_HOLD_FIRST\") != NULL) {\n"
+            "        pthread_mutex_lock(&g_mu);\n"
+            "        g_pg_entered += 1;\n"
+            "        if (g_pg_entered == 1) {\n"
+            "            struct timespec ts;\n"
+            "            clock_gettime(CLOCK_REALTIME, &ts);\n"
+            "            ts.tv_nsec += 500000000L;\n"
+            "            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }\n"
+            "            while (g_pg_entered < 2) {\n"
+            "                if (pthread_cond_timedwait(&g_cv, &g_mu, &ts) != 0) break;\n"
+            "            }\n"
+            "        } else {\n"
+            "            pthread_cond_broadcast(&g_cv);\n"
+            "        }\n"
+            "        pthread_mutex_unlock(&g_mu);\n"
+            "    }\n"
+            "    return real_fn(items, num_items, flags, stats_out);\n"
+            "}\n"
+            "\n"
+            "int litenpu_context_run_batch(\n"
+            "    litenpu_context_t *ctx,\n"
+            "    const litenpu_batch_item_t *items,\n"
+            "    uint32_t num_items,\n"
+            "    uint32_t flags,\n"
+            "    litenpu_run_stats_t *stats_out)\n"
+            "{\n"
+            "    typedef int (*fn_t)(litenpu_context_t *, const litenpu_batch_item_t *,\n"
+            "                        uint32_t, uint32_t, litenpu_run_stats_t *);\n"
+            "    fn_t real_fn = (fn_t)resolve_next(\"litenpu_context_run_batch\");\n"
+            "    spy_log_line(\"BATCH_N\", (unsigned int)num_items);\n"
+            "    return real_fn(ctx, items, num_items, flags, stats_out);\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        cc = subprocess.run(
+            [
+                "gcc", "-std=c99", "-O2", "-shared", "-fPIC",
+                "-Wall", "-Wextra", "-Werror",
+                f"-I{get_driver_include_dir()}",
+                str(spy_c),
+                f"-Wl,--version-script={spy_map}",
+                "-ldl", "-lpthread",
+                "-o", str(spy_so),
+            ],
+            capture_output=True,
+            text=True,
+            env=get_tool_env(),
+        )
+        self.assertEqual(cc.returncode, 0, f"spy compile failed:\n{cc.stdout}\n{cc.stderr}")
+        if spy_log.exists():
+            spy_log.unlink()
+
+        worker = (
+            "import os, sys, threading, numpy as np, onnxruntime as ort\n"
+            "from pathlib import Path\n"
+            "sub, plug = Path(sys.argv[1]), Path(sys.argv[2])\n"
+            "# Part A: 2 concurrent threads on 2-shard Gemm with 4-core mock device\n"
+            "os.environ['LITENPU_DEVICE_URI'] = 'mock://4?features=15&onchip_kb=64'\n"
+            "os.environ['LITENPU_SPY_HOLD_FIRST'] = '1'\n"
+            "so = ort.SessionOptions()\n"
+            "so.register_custom_ops_library(str(plug))\n"
+            "sess = ort.InferenceSession(str(sub / 'wg_s2.onnx'), sess_options=so, providers=['CPUExecutionProvider'])\n"
+            "x_wg, ref_wg = np.load(sub / 'x_wg.npy'), np.load(sub / 'ref_wg.npy')\n"
+            "errs = []\n"
+            "def _run():\n"
+            "    try:\n"
+            "        got = sess.run(None, {'X': x_wg})[0]\n"
+            "        np.testing.assert_array_equal(got, ref_wg)\n"
+            "    except Exception as exc:\n"
+            "        errs.append(exc)\n"
+            "t0, t1 = threading.Thread(target=_run), threading.Thread(target=_run)\n"
+            "t0.start(); t1.start(); t0.join(); t1.join()\n"
+            "assert not errs, errs\n"
+            "del sess\n"
+            "# Part B: ROW_STRIP (160 rows = 5 strips) with batch_split_max_chunk=2\n"
+            "os.environ.pop('LITENPU_SPY_HOLD_FIRST', None)\n"
+            "os.environ['LITENPU_DEVICE_URI'] = 'mock://2?features=15&onchip_kb=64'\n"
+            "so2 = ort.SessionOptions()\n"
+            "so2.register_custom_ops_library(str(plug))\n"
+            "s_rs = ort.InferenceSession(str(sub / 'rs_chunk2.onnx'), sess_options=so2, providers=['CPUExecutionProvider'])\n"
+            "got_rs = s_rs.run(None, {'X': np.load(sub / 'x_rs.npy')})[0]\n"
+            "np.testing.assert_array_equal(got_rs, np.load(sub / 'ref_rs.npy'))\n"
+            "del s_rs\n"
+            "print('SPY_DISJOINT_AND_ROWSTRIP_CHUNK_OK')\n"
+        )
+        env = get_tool_env()
+        prev_preload = env.get("LD_PRELOAD", "")
+        env["LD_PRELOAD"] = f"{spy_so}:{prev_preload}" if prev_preload else str(spy_so)
+        env["LITENPU_SPY_LOG"] = str(spy_log)
+        env["LITENPU_SPY_REAL_LIB"] = str(self.mock_dir / "liblitenpu.so")
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(sub), str(self.mock_dir / "liblitenpu_ort.so")],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"spy test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("SPY_DISJOINT_AND_ROWSTRIP_CHUNK_OK", proc.stdout)
+
+        lines = [ln.strip().split() for ln in spy_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        ctx_cores = [int(v) for tag, v in lines if tag == "CTX_CORE"]
+        batch_ns = [int(v) for tag, v in lines if tag == "BATCH_N"]
+        # First 4 CTX_CORE entries belong to the two 2-shard concurrent slots on 4-core mock:
+        # slot0 -> {0,1} and slot1 -> {2,3} (disjoint across all 4 cores!).
+        self.assertGreaterEqual(len(ctx_cores), 4, f"expected >=4 shard contexts, got {ctx_cores}")
+        self.assertEqual(set(ctx_cores[:4]), {0, 1, 2, 3}, f"expected disjoint 4-core placement, got {ctx_cores[:4]}")
+        # 5 strips with max_chunk=2 -> two batch calls of 2 (+ 1 single strip); never > 2!
+        self.assertGreaterEqual(len(batch_ns), 2, f"expected batched row-strip calls, got {batch_ns}")
+        self.assertTrue(all(1 <= n <= 2 for n in batch_ns), f"row_strip exceeded max_chunk=2: {batch_ns}")
+        self.assertEqual(max(batch_ns), 2)
+
     def test_all_ort_parallel_modes_live_hw(self) -> None:
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
-        plugin_so = hw_path / "liblitenpu_ort.so"
-        if not plugin_so.is_file():
-            self.skipTest(f"missing {plugin_so}")
+        hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
         self._run_modes_suite(
             hw_cfg,

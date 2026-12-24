@@ -6,8 +6,8 @@
 
 """Shared helpers for `demo/app_common/llm/` (strict acyclic DAG, engine-neutral).
 
-Depends only on `litenpu.adapters.onnxruntime.ep_partitioner` (public op-name
-constants), `litenpu.adapters.parallel_policy`, `litenpu.common`,
+Depends only on `litenpu.adapters` (top-level public op-name constants),
+`litenpu.adapters.parallel_policy`, `litenpu.common`,
 `litenpu.compiler.plan_builder`, `litenpu.compiler.plan_schema`,
 `litenpu.demo.app_common.llm.chat_common` (pure-Python chat template leaf),
 `numpy`, and `onnx` — zero sibling imports from `export_llm_litenpu`,
@@ -30,11 +30,12 @@ import urllib.request
 import numpy as np
 import onnx
 
-from litenpu.adapters.onnxruntime.ep_partitioner import (
+from litenpu.adapters import (
     LITENPU_CUSTOM_OP_DOMAIN,
     LITENPU_CUSTOM_OP_NAME,
 )
 from litenpu.adapters.parallel_policy import (
+    MAX_BATCH_SUBMIT_ITEMS_HARD_LIMIT,
     OUT_MAP_SLICE_AXIS,
     OUT_MAP_WHOLE,
     PARALLEL_MODE_TENSOR_SHARD,
@@ -280,11 +281,46 @@ def compile_island_worker(
     return assert_pure_hw_package(res, label)
 
 
+def load_hf_tokenizer(tokenizer_json: Path | str) -> Any:
+    """Load a HuggingFace Rust `tokenizer.json` with a clear dependency error message."""
+    try:
+        from tokenizers import Tokenizer  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError(
+            "Missing Python dependency 'tokenizers'; install via 'pip install tokenizers'."
+        ) from exc
+
+    tok = Tokenizer.from_file(str(tokenizer_json))
+    if hasattr(tok, "compile") and not hasattr(tok, "encode"):
+        tok = tok.compile()
+    return tok
+
+
+def make_llm_policy_signal_model() -> onnx.ModelProto:
+    """Build a minimal in-memory ONNX LLM signal stub for `resolve_parallel_profile()` `auto_rules`."""
+    from onnx import TensorProto, helper
+
+    graph = helper.make_graph(
+        [helper.make_node("MatMulNBits", ["x", "w", "s"], ["y"], domain="com.microsoft")],
+        "llm_policy_signal",
+        [
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 1]),
+            helper.make_tensor_value_info("past_key_values.0.key", TensorProto.FLOAT, [1, 1, 0, 1]),
+        ],
+        [
+            helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1, 1]),
+            helper.make_tensor_value_info("present.0.key", TensorProto.FLOAT, [1, 1, 1, 1]),
+        ],
+    )
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)])
+
+
 def build_llm_island_subgraph_attrs(
     shard_files: Sequence[tuple[str, str]],
     shard_bindings: Sequence[Sequence[ShardOutputBinding]],
     *,
     strip_batch_enable: bool = True,
+    batch_split_max_chunk: int = MAX_BATCH_SUBMIT_ITEMS_HARD_LIMIT,
 ) -> dict[str, Any]:
     """Build canonical `LiteNPUSubgraph` node attributes for a 1-shard or N-shard W4A8 island."""
     if len(shard_files) == 1:
@@ -293,6 +329,7 @@ def build_llm_island_subgraph_attrs(
             "fallback_policy": "disabled",
             "litenpu_pkg_path": str(m1_file),
             "strip_batch_enable": 1 if strip_batch_enable else 0,
+            "batch_split_max_chunk": int(batch_split_max_chunk),
         }
         if mp_file:
             attrs["litenpu_pkg_prefill_path"] = str(mp_file)
@@ -309,6 +346,7 @@ def build_llm_island_subgraph_attrs(
             [[0] for _ in shard_files],
             shard_bindings,
             batch_split_enable=False,
+            batch_split_max_chunk=int(batch_split_max_chunk),
             strip_batch_enable=strip_batch_enable,
         )
     )
@@ -390,7 +428,10 @@ def compile_planned_w4_islands_batch(
         shard_files = [(m1_f, mp_f) for m1_f, mp_f, _b, _idx in shard_entries]
         shard_binds = [s_b for _m1, _mp, s_b, _idx in shard_entries]
         attrs = build_llm_island_subgraph_attrs(
-            shard_files, shard_binds, strip_batch_enable=strip_batch_enable
+            shard_files,
+            shard_binds,
+            strip_batch_enable=strip_batch_enable,
+            batch_split_max_chunk=int(par_prof.batch_split_max_chunk),
         )
         if len(shard_entries) == 1:
             m1_file, mp_file, _binds, m1_idx = shard_entries[0]
@@ -734,11 +775,7 @@ def build_genai_config_dict(
     tok_json = onnx_path.parent / "tokenizer.json"
     if tok_json.is_file():
         try:
-            from tokenizers import Tokenizer  # type: ignore
-
-            tok = Tokenizer.from_file(str(tok_json))
-            if hasattr(tok, "compile") and not hasattr(tok, "encode"):
-                tok = tok.compile()
+            tok = load_hf_tokenizer(tok_json)
             for sp in SPECIAL_STOP_TOKENS:
                 tid = tok.token_to_id(sp)
                 if tid is not None:

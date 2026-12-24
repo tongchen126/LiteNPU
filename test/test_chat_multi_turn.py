@@ -39,7 +39,9 @@ from litenpu.common import (
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     ensure_mock_ort_plugin_build,
+    resolve_live_hw_ort_env,
     write_minimal_hf_tokenizer,
+    write_tp2_test_policy,
 )
 
 
@@ -59,11 +61,7 @@ class TestChatMultiTurn(unittest.TestCase):
         cls.q4_onnx = build_synthetic_onnx_llm(cls.src_dir, mode="q4_opset14")
         write_minimal_hf_tokenizer(cls.src_dir, vocab_size=256)
 
-        pol = json.loads((_REPO_ROOT / "spec" / "parallel_policy.json").read_text(encoding="utf-8"))
-        pol["profiles"]["llm_decoder"]["tensor_shard"]["min_out_channels"] = 64
-        pol["profiles"]["llm_decoder"]["tensor_shard"]["min_macs"] = 8192
-        cls.tp2_policy = cls.work / "chat_tp2_policy.json"
-        cls.tp2_policy.write_text(json.dumps(pol, indent=2), encoding="utf-8")
+        cls.tp2_policy = write_tp2_test_policy(cls.work / "chat_tp2_policy.json")
 
         cls.mock_dir = ensure_mock_ort_plugin_build()
 
@@ -107,12 +105,12 @@ class TestChatMultiTurn(unittest.TestCase):
             "                # 2. O(1) undo() rollback & deterministic replay of Turn 2\n"
             "                assert s.undo() is not None  # pop Turn 3\n"
             "                assert s.undo() is not None  # pop Turn 2\n"
-            "                assert s.backend.kv_token_count() == kv_after_1, (s.backend.kv_token_count(), kv_after_1)\n"
+            "                assert s.kv_token_count == kv_after_1, (s.kv_token_count, kv_after_1)\n"
             "                r2_replay = s.send('tile matrix fast', stream=False)\n"
             "                assert r2_replay['generated_ids'] == r2['generated_ids'], (r2_replay, r2)\n"
             "                # 3. stop_strings must roll stop tokens out of KV-cache in BOTH engines\n"
             "                s.clear()\n"
-            "                assert s.backend.kv_token_count() == 0 and len(s.turns) == 0\n"
+            "                assert s.kv_token_count == 0 and len(s.turns) == 0\n"
             "                stop_s = ''\n"
             "                for i in range(2, len(r1['generated_ids'])):\n"
             "                    cand_s = s.backend.decode(r1['generated_ids'][i : i + 2])\n"
@@ -134,16 +132,16 @@ class TestChatMultiTurn(unittest.TestCase):
             "                assert handle_chat_command('/temp not_a_num', s, stream=False, quiet_metrics=True, events=ev) is True\n"
             "                assert handle_chat_command('/max_tokens -3', s, stream=False, quiet_metrics=True, events=ev) is True\n"
             "                assert handle_chat_command('/top_p 2.5', s, stream=False, quiet_metrics=True, events=ev) is True\n"
-            "                # 5. Turn-1 overlong user prompt preserves system prompt prefix\n"
+            "                # 5. Turn-1 overlong user prompt truncates cleanly via public send() within budget\n"
+            "                s.cfg.max_context_len = 64\n"
             "                s.clear()\n"
-            "                sys_ids = s.backend.encode(s.template.format_first_turn(s.cfg.system_prompt, ''))\n"
-            "                fit_ids = s._fit_first_turn_ids('hello world ' * 200, max_prompt=len(sys_ids) + 12)\n"
-            "                assert len(fit_ids) <= len(sys_ids) + 12, len(fit_ids)\n"
-            "                assert fit_ids[:3] == sys_ids[:3], (fit_ids[:5], sys_ids[:5])\n"
-            "                # 6. Tight max_context_len triggers RoPE-safe sliding eviction cleanly\n"
+            "                r_over = s.send('hello world ' * 200, stream=False)\n"
+            "                assert r_over['prefill_new_tokens'] <= 64 - s.cfg.max_new_tokens - 4, r_over\n"
+            "                assert r_over['kv_total_tokens'] <= 64 and r_over['generated_tokens'] >= 1, r_over\n"
+            "                # 6. Tight max_context_len + public REPL /max_tokens triggers RoPE-safe sliding eviction\n"
             "                s.cfg.max_context_len = 110\n"
-            "                s.cfg.max_new_tokens = 10\n"
-            "                s.backend.on_sampling_updated()\n"
+            "                s.clear()\n"
+            "                assert handle_chat_command('/max_tokens 10', s, stream=False, quiet_metrics=True, events=ev) is True\n"
             "                evict_sum = 0\n"
             "                for k in range(5):\n"
             "                    rk = s.send(f'turn {k} hello world fpga npu tile cache', stream=False)\n"
@@ -215,14 +213,7 @@ class TestChatMultiTurn(unittest.TestCase):
         )
 
     def test_multi_turn_chat_live_hw(self) -> None:
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
-        plugin_so = hw_path / "liblitenpu_ort.so"
-        if not plugin_so.is_file():
-            self.skipTest(f"missing {plugin_so}")
+        hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
         ser_dir = self.work / "bundle_chat_ser_live"
         tp2_dir = self.work / "bundle_chat_tp2_live"

@@ -41,6 +41,10 @@ from litenpu.common import (
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.driver import get_driver_include_dir
+from test.harness.llm_fixtures import (
+    ensure_mock_ort_plugin_build,
+    resolve_live_hw_ort_env,
+)
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -373,25 +377,7 @@ class TestLlmVramSharing(unittest.TestCase):
             raise unittest.SkipTest("gcc/make unavailable")
         cls.work = Path(get_build_dir()) / "test_llm_vram_sharing"
         cls.work.mkdir(parents=True, exist_ok=True)
-        cls.mock_lib_dir = cls.work / "driver_mock"
-        cls.mock_lib_dir.mkdir(parents=True, exist_ok=True)
-
-        env = get_tool_env()
-        proc = subprocess.run(
-            [
-                "make",
-                "-C",
-                str(_REPO_ROOT / "driver"),
-                f"OUT_DIR={cls.mock_lib_dir}",
-                "LITENPU_ENABLE_MOCK_BACKEND=1",
-                "all",
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"mock driver build failed:\n{proc.stdout}\n{proc.stderr}")
+        cls.mock_lib_dir = ensure_mock_ort_plugin_build()
 
         cls.probe_src = cls.work / "probe.c"
         cls.probe_src.write_text(_C_PROBE, encoding="utf-8")
@@ -516,11 +502,7 @@ class TestLlmVramSharing(unittest.TestCase):
         )
 
     def test_vram_1x_residency_and_sibling_sharing_live_hw(self) -> None:
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
+        hw_uri, hw_path, _ = resolve_live_hw_ort_env(self, need_ort_plugin=False)
         hw_cfg = load_hw_config_from_dir(hw_path)
         self._run_suite_for_hw(hw_cfg, hw_path, hw_uri, "live_hw")
 

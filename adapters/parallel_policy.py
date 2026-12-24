@@ -66,6 +66,15 @@ _ALLOWED_GLOBAL_LIMIT_KEYS = frozenset({
     "channel_align",
     "max_batch_submit_items",
 })
+_ALLOWED_AUTO_RULE_KEYS = frozenset({
+    "profile",
+    "when",
+})
+_ALLOWED_WHEN_KEYS = frozenset({
+    "has_kv_cache_io",
+    "has_3d_token_activations",
+    "any_ops",
+})
 _ALLOWED_PROFILE_KEYS = frozenset({
     "description",
     "batch_split",
@@ -209,12 +218,17 @@ def validate_parallel_policy(policy: Mapping[str, Any]) -> dict[str, Any]:
     for idx, rule in enumerate(rules):
         if not isinstance(rule, Mapping):
             raise ValueError(f"auto_rules[{idx}] must be an object.")
+        _check_allowed_keys(rule, _ALLOWED_AUTO_RULE_KEYS, f"auto_rules[{idx}]")
         pname = rule.get("profile")
         if pname not in profiles:
             raise ValueError(f"auto_rules[{idx}] references unknown profile {pname!r}.")
         when = rule.get("when")
         if not isinstance(when, Mapping) or not when:
             raise ValueError(f"auto_rules[{idx}].when must be a non-empty object.")
+        _check_allowed_keys(when, _ALLOWED_WHEN_KEYS, f"auto_rules[{idx}].when")
+        for bkey in ("has_kv_cache_io", "has_3d_token_activations"):
+            if bkey in when and not isinstance(when[bkey], bool):
+                raise ValueError(f"auto_rules[{idx}].when.{bkey} must be a boolean, got {when[bkey]!r}.")
         if "any_ops" in when:
             _validate_onnx_op_list(when["any_ops"], f"auto_rules[{idx}].when.any_ops")
 

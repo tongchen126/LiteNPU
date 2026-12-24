@@ -48,6 +48,8 @@ from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm as _build_synthetic_onnx_llm,
     ensure_mock_ort_plugin_build,
     quantize_w4_sym_zp8 as _quantize_w4_sym_zp8,
+    resolve_live_hw_ort_env,
+    write_tp2_test_policy,
 )
 
 
@@ -191,7 +193,9 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         self.assertIn("LiteNPUSubgraph", op_types)
         self.assertIn("MatMulNBits", op_types)  # W4 LM head conversion
         rmax_nodes = [n for n in m_out.graph.node if n.op_type == "ReduceMax"]
-        self.assertTrue(all(len(n.input) == 2 and n.input[1] == "__lnpu_rmax_axes" for n in rmax_nodes))
+        init_names = {t.name for t in m_out.graph.initializer}
+        self.assertTrue(rmax_nodes)
+        self.assertTrue(all(len(n.input) == 2 and n.input[1] in init_names for n in rmax_nodes))
 
         self._verify_rewritten_bundle_in_subproc(
             self.fp16_onnx,
@@ -328,10 +332,19 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         # Verify LM head W4 scales match FP32 activations (not raw FP16 weight dtype) and bias was materialized.
         m_out = onnx.load(str(out_dir / "model.onnx"), load_external_data=False)
         init_by_name = {t.name: t for t in m_out.graph.initializer}
-        self.assertIn("__lnpu_lm_head_S", init_by_name)
-        self.assertEqual(init_by_name["__lnpu_lm_head_S"].data_type, TensorProto.FLOAT)
-        self.assertIn("__lnpu_island_000_b2", init_by_name)
-        self.assertEqual(init_by_name["__lnpu_island_000_b2"].data_type, TensorProto.FLOAT)
+        mm_nodes = [n for n in m_out.graph.node if n.op_type == "MatMulNBits"]
+        self.assertEqual(len(mm_nodes), 1)
+        self.assertIn(mm_nodes[0].input[2], init_by_name)
+        self.assertEqual(init_by_name[mm_nodes[0].input[2]].data_type, TensorProto.FLOAT)
+        add_bias_inits = [
+            init_by_name[inp]
+            for n in m_out.graph.node
+            if n.op_type == "Add"
+            for inp in n.input
+            if inp in init_by_name
+        ]
+        self.assertGreaterEqual(len(add_bias_inits), 1)
+        self.assertTrue(all(t.data_type == TensorProto.FLOAT for t in add_bias_inits))
 
         # End-to-end ORT load + 0-ULP parity + cosine check proves topological & dtype validity.
         self._verify_rewritten_bundle_in_subproc(
@@ -373,14 +386,7 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         self.assertEqual(merged["model"]["decoder"]["outputs"]["custom_hidden"], "hidden_out")
 
     def test_q4_opset14_rewrite_live_hw(self) -> None:
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
-        plugin_so = hw_path / "liblitenpu_ort.so"
-        if not plugin_so.is_file():
-            self.skipTest(f"missing {plugin_so}")
+        hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
         out_dir = self.work / "bundle_q4_live"
         man = rewrite_onnx_llm_bundle(
@@ -397,13 +403,7 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         )
 
     def _make_tiny_tp2_policy(self) -> Path:
-        pol_path = _REPO_ROOT / "spec" / "parallel_policy.json"
-        pol = json.loads(pol_path.read_text(encoding="utf-8"))
-        pol["profiles"]["llm_decoder"]["tensor_shard"]["min_out_channels"] = 64
-        pol["profiles"]["llm_decoder"]["tensor_shard"]["min_macs"] = 8192
-        dst = self.work / "test_tp2_policy.json"
-        dst.write_text(json.dumps(pol, indent=2), encoding="utf-8")
-        return dst
+        return write_tp2_test_policy(self.work / "test_tp2_policy.json")
 
     def _run_sharded_tp2_parity_check(
         self, hw_cfg: HardwareConfig, plugin_so: Path, uri: str, tag: str, *, is_live_hw: bool
@@ -531,14 +531,7 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         )
 
     def test_sharded_tp2_bit_exact_parity_live_hw(self) -> None:
-        hw_uri = os.environ.get("LITENPU_HW_URI", "").strip()
-        hw_dir = os.environ.get("LITENPU_HW_BUILD_DIR", "").strip()
-        if not hw_uri or not hw_dir:
-            self.skipTest("set LITENPU_HW_URI and LITENPU_HW_BUILD_DIR for live FPGA check")
-        hw_path = Path(hw_dir)
-        plugin_so = hw_path / "liblitenpu_ort.so"
-        if not plugin_so.is_file():
-            self.skipTest(f"missing {plugin_so}")
+        hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
         self._run_sharded_tp2_parity_check(hw_cfg, plugin_so, hw_uri, "live", is_live_hw=True)
 
