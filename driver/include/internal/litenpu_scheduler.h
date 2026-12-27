@@ -481,6 +481,21 @@ typedef struct {
 int  litenpu_get_sched_stats(litenpu_device_t *dev, litenpu_sched_stats_t *stats_out);
 void litenpu_reset_sched_stats(litenpu_device_t *dev);
 
+/* Narrow per-core telemetry snapshot (`kernel_core` narrow accessor, device lock held inside). */
+typedef struct {
+    uint32_t active_jobs;
+    uint32_t in_flight_descs;
+    uint32_t queued_descs;
+    uint32_t watchdog_resets;
+    uint32_t reset_epoch;
+    uint64_t completed_jobs;
+} litenpu_sched_core_telemetry_t;
+
+int litenpu_sched_core_telemetry(
+    litenpu_device_t              *dev,
+    uint32_t                       core_id,
+    litenpu_sched_core_telemetry_t *out);
+
 #ifdef __cplusplus
 }
 #endif

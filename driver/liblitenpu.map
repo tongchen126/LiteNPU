@@ -57,6 +57,12 @@ LITENPU_1.0 {
         litenpu_delegate_last_error;
         litenpu_delegate_num_inputs;
         litenpu_delegate_num_outputs;
+        litenpu_monitor_list_devices;
+        litenpu_monitor_open;
+        litenpu_monitor_close;
+        litenpu_monitor_get_info;
+        litenpu_monitor_query;
+        litenpu_monitor_query_clients;
     local:
         *;
 };

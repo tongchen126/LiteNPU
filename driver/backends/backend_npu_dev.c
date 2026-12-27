@@ -31,6 +31,8 @@
 #include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -40,9 +42,14 @@
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
 #include "litenpu_linux.h"
+#include "litenpu_monitor.h"
 #include "litenpu_reloc_binding.h"
 #include "litenpu_scheduler.h"
 #include "uapi/litenpu.h"
+
+#if NPU_UAPI_MAX_CORES < LITENPU_MONITOR_MAX_CORES
+#error "NPU UAPI supports fewer cores than the public monitor API"
+#endif
 
 #ifndef NPU_DEV_SYS_CLASS_DIR
 #define NPU_DEV_SYS_CLASS_DIR      "/sys/class/npu"
@@ -387,21 +394,27 @@ static inline int npu_dev_parse_uri(const char *uri, char *dev_path_out, size_t 
     return npu_dev_parse_uri_ex(uri, dev_path_out, cap, NULL);
 }
 
-/* Backend Lifecycle & Topology Ops ------------------------------------------------------------- */
+/* URI Open Helper & Public Monitor API ---------------------------------------------------------- */
 
-static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_out)
+static int npu_dev_open_uri_fd(
+    const char *uri,
+    int        *fd_out,
+    char       *opened_path_out,
+    size_t      opened_path_cap,
+    int        *open_errno_out)
 {
     char dev_path[512];
     bool is_bare_default = false;
     int fd;
-    npu_dev_ctx_t *ctx;
     int rc;
 
-    (void)backend_cfg;
-    if (bctx_out == NULL) {
+    if (fd_out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    *bctx_out = NULL;
+    *fd_out = -1;
+    if (open_errno_out != NULL) {
+        *open_errno_out = 0;
+    }
 
     rc = npu_dev_parse_uri_ex(uri, dev_path, sizeof(dev_path), &is_bare_default);
     if (rc != LITENPU_OK) {
@@ -412,6 +425,10 @@ static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_ou
     if (fd < 0 && is_bare_default) {
         if (errno == ENOENT || errno == ENXIO || errno == ENODEV) {
             fd = open("/dev/npu0", O_RDWR | O_CLOEXEC);
+            if (fd >= 0) {
+                (void)snprintf(dev_path, sizeof(dev_path), "%s%c",
+                               NPU_DEV_MAX_DEFAULT_PATH, '0');
+            }
         }
         if (fd < 0 && (errno == ENOENT || errno == ENXIO || errno == ENODEV)) {
             uint32_t idx;
@@ -420,6 +437,9 @@ static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_ou
                 snprintf(cand, sizeof(cand), "/dev/npu%u", idx);
                 fd = open(cand, O_RDWR | O_CLOEXEC);
                 if (fd >= 0 || (errno != ENOENT && errno != ENXIO && errno != ENODEV)) {
+                    if (fd >= 0) {
+                        (void)snprintf(dev_path, sizeof(dev_path), "%s", cand);
+                    }
                     break;
                 }
             }
@@ -427,15 +447,873 @@ static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_ou
     } else if (fd < 0 && errno == ENOENT) {
         if (strcmp(dev_path, NPU_DEV_MAX_DEFAULT_PATH) == 0) {
             fd = open("/dev/npu0", O_RDWR | O_CLOEXEC);
+            if (fd >= 0) {
+                (void)snprintf(dev_path, sizeof(dev_path), "%s%c",
+                               NPU_DEV_MAX_DEFAULT_PATH, '0');
+            }
         } else if (strcmp(dev_path, "/dev/npu0") == 0) {
             fd = open(NPU_DEV_MAX_DEFAULT_PATH, O_RDWR | O_CLOEXEC);
+            if (fd >= 0) {
+                (void)snprintf(dev_path, sizeof(dev_path), "%s",
+                               NPU_DEV_MAX_DEFAULT_PATH);
+            }
         }
     }
     if (fd < 0) {
-        if (errno == ENOENT || errno == ENXIO || errno == ENODEV) {
-            return LITENPU_ERR_NOT_FOUND;
+        if (open_errno_out != NULL) {
+            *open_errno_out = errno;
         }
-        return npu_dev_errno_to_litenpu(errno);
+        return LITENPU_ERR_BACKEND;
+    }
+
+    *fd_out = fd;
+    if (opened_path_out != NULL && opened_path_cap > 0u) {
+        (void)snprintf(opened_path_out, opened_path_cap, "%s", dev_path);
+    }
+    return LITENPU_OK;
+}
+
+struct litenpu_monitor {
+    int                         fd;
+    struct npu_ioc_device_info  dev_info;
+    litenpu_monitor_info_t      info;
+};
+
+static void npu_monitor_copy_str(char *dst, size_t cap, const char *src)
+{
+    size_t i = 0u;
+
+    if (dst == NULL || cap == 0u) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    while ((i + 1u) < cap && src[i] != '\0') {
+        dst[i] = src[i];
+        i += 1u;
+    }
+    dst[i] = '\0';
+}
+
+static void npu_monitor_copy_buf(
+    char       *dst,
+    size_t      cap,
+    const char *src,
+    size_t      src_cap)
+{
+    size_t i = 0u;
+
+    if (dst == NULL || cap == 0u) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    while ((i + 1u) < cap && i < src_cap && src[i] != '\0') {
+        dst[i] = src[i];
+        i += 1u;
+    }
+    dst[i] = '\0';
+}
+
+static int npu_monitor_errno_to_litenpu(int err)
+{
+    switch (err) {
+    case ENOTTY:
+    case EOPNOTSUPP:
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    case ENOENT:
+    case ENODEV:
+        return LITENPU_ERR_NOT_FOUND;
+    case ENOMEM:
+    case ENOSPC:
+        return LITENPU_ERR_NO_MEM;
+    case EINVAL:
+    case EBADF:
+    case EFAULT:
+    case EPERM:
+    case EACCES:
+        return LITENPU_ERR_INVALID_ARG;
+    case EIO:
+        return LITENPU_ERR_IO;
+    default:
+        return LITENPU_ERR_BACKEND;
+    }
+}
+
+static uint32_t npu_monitor_bus_from_uapi(uint32_t bus_type)
+{
+    switch (bus_type) {
+    case NPU_BUS_TYPE_PCI:
+        return (uint32_t)LITENPU_MONITOR_BUS_PCI;
+    case NPU_BUS_TYPE_PLATFORM:
+        return (uint32_t)LITENPU_MONITOR_BUS_PLATFORM;
+    case NPU_BUS_TYPE_UNKNOWN:
+    default:
+        return (uint32_t)LITENPU_MONITOR_BUS_UNKNOWN;
+    }
+}
+
+static bool npu_monitor_parse_entry_index(const char *entry, uint32_t *idx_out)
+{
+    unsigned long idx = 0ul;
+    size_t suffix_len;
+
+    if (entry == NULL || idx_out == NULL) {
+        return false;
+    }
+    if (strcmp(entry, "npu") == 0) {
+        *idx_out = 0u;
+        return true;
+    }
+    if (strncmp(entry, "npu", 3u) != 0 || entry[3] == '\0') {
+        return false;
+    }
+    suffix_len = strlen(entry + 3u);
+    if (!npu_dev_parse_u32_idx(entry + 3u, suffix_len, &idx)) {
+        return false;
+    }
+    *idx_out = (uint32_t)idx;
+    return true;
+}
+
+static bool npu_monitor_read_sysfs_file(
+    const char *entry,
+    const char *leaf,
+    char       *buf,
+    size_t      cap)
+{
+    char path[1024];
+    FILE *fp;
+    size_t n;
+    int sn;
+
+    if (entry == NULL || leaf == NULL || buf == NULL || cap == 0u) {
+        return false;
+    }
+    sn = snprintf(path, sizeof(path), "%s/%s/%s",
+                  NPU_DEV_SYS_CLASS_DIR, entry, leaf);
+    if (sn < 0 || (size_t)sn >= sizeof(path)) {
+        return false;
+    }
+    fp = fopen(path, "r");
+    if (fp == NULL) {
+        return false;
+    }
+    if (fgets(buf, (int)cap, fp) == NULL) {
+        (void)fclose(fp);
+        return false;
+    }
+    (void)fclose(fp);
+    n = strlen(buf);
+    while (n > 0u) {
+        char c = buf[n - 1u];
+        if (c != '\n' && c != '\r' && c != ' ' && c != '\t') {
+            break;
+        }
+        buf[--n] = '\0';
+    }
+    return true;
+}
+
+static bool npu_monitor_read_class_dev(
+    const char   *entry,
+    unsigned int *major_out,
+    unsigned int *minor_out)
+{
+    char buf[64];
+    char *colon;
+    char *endp;
+    unsigned long maj;
+    unsigned long min;
+
+    if (major_out == NULL || minor_out == NULL) {
+        return false;
+    }
+    if (!npu_monitor_read_sysfs_file(entry, "dev", buf, sizeof(buf))) {
+        return false;
+    }
+    colon = strchr(buf, ':');
+    if (colon == NULL) {
+        return false;
+    }
+    *colon = '\0';
+    errno = 0;
+    maj = strtoul(buf, &endp, 10);
+    if (errno != 0 || endp == buf || *endp != '\0' || maj > UINT_MAX) {
+        return false;
+    }
+    errno = 0;
+    min = strtoul(colon + 1, &endp, 10);
+    if (errno != 0 || endp == colon + 1 || *endp != '\0' || min > UINT_MAX) {
+        return false;
+    }
+    *major_out = (unsigned int)maj;
+    *minor_out = (unsigned int)min;
+    return true;
+}
+
+static uint32_t npu_monitor_parse_link_speed(const char *raw)
+{
+    const char *p = raw;
+    char *endp = NULL;
+    double val;
+    double scaled;
+
+    if (p == NULL) {
+        return 0u;
+    }
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+        p += 1;
+    }
+    errno = 0;
+    val = strtod(p, &endp);
+    if (errno != 0 || endp == p || !(val > 0.0) || val > 1000000.0) {
+        return 0u;
+    }
+    while (*endp == ' ' || *endp == '\t') {
+        endp += 1;
+    }
+    if (strncmp(endp, "GT/s", 4u) == 0) {
+        scaled = val * 1000.0;
+        if (scaled > 4294967295.0) {
+            return 0u;
+        }
+        return (uint32_t)(scaled + 0.5);
+    }
+    if (strncmp(endp, "MT/s", 4u) == 0) {
+        if (val > 4294967295.0) {
+            return 0u;
+        }
+        return (uint32_t)(val + 0.5);
+    }
+    return 0u;
+}
+
+static uint32_t npu_monitor_read_link_speed(const char *entry, const char *leaf)
+{
+    char buf[64];
+
+    if (!npu_monitor_read_sysfs_file(entry, leaf, buf, sizeof(buf))) {
+        return 0u;
+    }
+    return npu_monitor_parse_link_speed(buf);
+}
+
+static uint32_t npu_monitor_read_link_width(const char *entry, const char *leaf)
+{
+    char buf[64];
+    const char *p;
+    char *endp = NULL;
+    unsigned long val;
+
+    if (!npu_monitor_read_sysfs_file(entry, leaf, buf, sizeof(buf))) {
+        return 0u;
+    }
+    p = buf;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+        p += 1;
+    }
+    errno = 0;
+    val = strtoul(p, &endp, 10);
+    if (errno != 0 || endp == p || *endp != '\0' || val > UINT32_MAX) {
+        return 0u;
+    }
+    return (uint32_t)val;
+}
+
+static uint32_t npu_monitor_resolve_entry_bus(
+    const char *entry,
+    char       *bdf_out,
+    size_t      bdf_cap)
+{
+    char path[1024];
+    char *resolved;
+    const char *base;
+    const char *slash;
+    int sn;
+
+    if (bdf_out != NULL && bdf_cap > 0u) {
+        bdf_out[0] = '\0';
+    }
+    if (entry == NULL) {
+        return (uint32_t)LITENPU_MONITOR_BUS_UNKNOWN;
+    }
+    sn = snprintf(path, sizeof(path), "%s/%s/device", NPU_DEV_SYS_CLASS_DIR, entry);
+    if (sn < 0 || (size_t)sn >= sizeof(path)) {
+        return (uint32_t)LITENPU_MONITOR_BUS_UNKNOWN;
+    }
+    resolved = realpath(path, NULL);
+    if (resolved == NULL) {
+        return (uint32_t)LITENPU_MONITOR_BUS_UNKNOWN;
+    }
+    slash = strrchr(resolved, '/');
+    base = (slash != NULL) ? (slash + 1) : resolved;
+    if (bdf_out != NULL && bdf_cap > 0u &&
+        litenpu_linux_normalize_bdf(base, strlen(base), bdf_out, bdf_cap)) {
+        free(resolved);
+        return (uint32_t)LITENPU_MONITOR_BUS_PCI;
+    }
+    free(resolved);
+    return (uint32_t)LITENPU_MONITOR_BUS_PLATFORM;
+}
+
+typedef struct {
+    char     sysfs_name[16];
+    char     pci_bdf[16];
+    uint32_t dev_index;
+    uint32_t bus_type;
+    uint32_t link_speed;
+    uint32_t link_width;
+    uint32_t max_link_speed;
+    uint32_t max_link_width;
+} npu_monitor_sysfs_t;
+
+static bool npu_monitor_enrich_entry(const char *entry, npu_monitor_sysfs_t *out)
+{
+    uint32_t idx = 0u;
+
+    if (entry == NULL || out == NULL) {
+        return false;
+    }
+    if (!npu_monitor_parse_entry_index(entry, &idx)) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    npu_monitor_copy_str(out->sysfs_name, sizeof(out->sysfs_name), entry);
+    out->dev_index = idx;
+    out->bus_type = npu_monitor_resolve_entry_bus(entry, out->pci_bdf,
+                                                  sizeof(out->pci_bdf));
+    out->link_speed = npu_monitor_read_link_speed(entry, "device/current_link_speed");
+    out->link_width = npu_monitor_read_link_width(entry, "device/current_link_width");
+    out->max_link_speed = npu_monitor_read_link_speed(entry, "device/max_link_speed");
+    out->max_link_width = npu_monitor_read_link_width(entry, "device/max_link_width");
+    return true;
+}
+
+static bool npu_monitor_find_class_entry(
+    int         fd,
+    const char *dev_path,
+    char       *entry_out,
+    size_t      entry_cap)
+{
+    DIR *d;
+    struct dirent *ent;
+    struct stat st;
+    bool have_rdev = false;
+    bool have_base = false;
+    bool base_found = false;
+    unsigned int want_major = 0u;
+    unsigned int want_minor = 0u;
+    char base_name[256];
+    char best_rdev[256];
+
+    if (entry_out == NULL || entry_cap == 0u) {
+        return false;
+    }
+    entry_out[0] = '\0';
+    base_name[0] = '\0';
+    best_rdev[0] = '\0';
+
+    if (fstat(fd, &st) == 0) {
+        want_major = (unsigned int)major(st.st_rdev);
+        want_minor = (unsigned int)minor(st.st_rdev);
+        have_rdev = true;
+    }
+    if (dev_path != NULL) {
+        const char *slash = strrchr(dev_path, '/');
+        const char *base = (slash != NULL) ? (slash + 1) : dev_path;
+        if (npu_dev_is_class_entry(base)) {
+            npu_monitor_copy_str(base_name, sizeof(base_name), base);
+            have_base = true;
+        }
+    }
+
+    d = opendir(NPU_DEV_SYS_CLASS_DIR);
+    if (d == NULL) {
+        return false;
+    }
+    while ((ent = readdir(d)) != NULL) {
+        if (!npu_dev_is_class_entry(ent->d_name)) {
+            continue;
+        }
+        if (have_rdev) {
+            unsigned int emaj = 0u;
+            unsigned int emin = 0u;
+            if (npu_monitor_read_class_dev(ent->d_name, &emaj, &emin) &&
+                emaj == want_major && emin == want_minor) {
+                if (best_rdev[0] == '\0' || strcmp(ent->d_name, best_rdev) < 0) {
+                    npu_monitor_copy_str(best_rdev, sizeof(best_rdev), ent->d_name);
+                }
+            }
+        }
+        if (have_base && strcmp(ent->d_name, base_name) == 0) {
+            base_found = true;
+        }
+    }
+    closedir(d);
+
+    if (best_rdev[0] != '\0') {
+        npu_monitor_copy_str(entry_out, entry_cap, best_rdev);
+        return true;
+    }
+    if (have_base && base_found) {
+        npu_monitor_copy_str(entry_out, entry_cap, base_name);
+        return true;
+    }
+    return false;
+}
+
+static void npu_monitor_fill_info(
+    const char                   *uri,
+    const struct npu_ioc_device_info *di,
+    int                           fd,
+    const char                   *dev_path,
+    litenpu_monitor_info_t       *info)
+{
+    char entry[256];
+    npu_monitor_sysfs_t en;
+
+    memset(info, 0, sizeof(*info));
+    npu_monitor_copy_str(info->uri, sizeof(info->uri), uri);
+    npu_monitor_copy_buf(info->name, sizeof(info->name), di->name, sizeof(di->name));
+    info->bus_type = (uint32_t)LITENPU_MONITOR_BUS_UNKNOWN;
+    info->dev_index = 0u;
+    info->num_cores = di->num_cores;
+    info->tile_m = di->tile_m;
+    info->tile_n = di->tile_n;
+    info->tile_k = di->tile_k;
+    info->simd_k = di->simd_k;
+    info->lanes_n = di->lanes_n;
+    info->dma_bytes = di->dma_bytes;
+    info->feature_mask = di->feature_mask;
+    info->feature_mask_any = di->feature_mask_any;
+    info->dtype_mask = di->dtype_mask;
+    info->mem_is_device_local = (uint32_t)di->mem_is_device_local;
+    info->mem_total_bytes = di->mem_total_bytes;
+    info->onchip_total_bytes = di->onchip_total_bytes;
+
+    if (npu_monitor_find_class_entry(fd, dev_path, entry, sizeof(entry)) &&
+        npu_monitor_enrich_entry(entry, &en)) {
+        npu_monitor_copy_str(info->pci_bdf, sizeof(info->pci_bdf), en.pci_bdf);
+        info->bus_type = en.bus_type;
+        info->dev_index = en.dev_index;
+        info->pci_link_speed_mts = en.link_speed;
+        info->pci_link_width = en.link_width;
+        info->pci_max_link_speed_mts = en.max_link_speed;
+        info->pci_max_link_width = en.max_link_width;
+    }
+}
+
+static int npu_monitor_dev_cmp(const void *a, const void *b)
+{
+    const litenpu_monitor_device_desc_t *da =
+        (const litenpu_monitor_device_desc_t *)a;
+    const litenpu_monitor_device_desc_t *db =
+        (const litenpu_monitor_device_desc_t *)b;
+
+    if (da->dev_index < db->dev_index) {
+        return -1;
+    }
+    if (da->dev_index > db->dev_index) {
+        return 1;
+    }
+    return strcmp(da->sysfs_name, db->sysfs_name);
+}
+
+static int npu_monitor_client_cmp(const void *a, const void *b)
+{
+    const litenpu_monitor_client_t *ca = (const litenpu_monitor_client_t *)a;
+    const litenpu_monitor_client_t *cb = (const litenpu_monitor_client_t *)b;
+
+    if (ca->pid < cb->pid) {
+        return -1;
+    }
+    if (ca->pid > cb->pid) {
+        return 1;
+    }
+    return 0;
+}
+
+LITENPU_API int litenpu_monitor_list_devices(
+    litenpu_monitor_device_desc_t *devices_out,
+    uint32_t                       max_devices,
+    uint32_t                      *count_out)
+{
+    DIR *d;
+    struct dirent *ent;
+    litenpu_monitor_device_desc_t *found = NULL;
+    uint32_t found_cnt = 0u;
+    uint32_t found_cap = 0u;
+    uint32_t copy_cnt;
+
+    if (count_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *count_out = 0u;
+    if (max_devices > 0u && devices_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+
+    d = opendir(NPU_DEV_SYS_CLASS_DIR);
+    if (d == NULL) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
+    while ((ent = readdir(d)) != NULL) {
+        npu_monitor_sysfs_t en;
+        litenpu_monitor_device_desc_t *desc;
+
+        if (!npu_dev_is_class_entry(ent->d_name)) {
+            continue;
+        }
+        if (!npu_monitor_enrich_entry(ent->d_name, &en)) {
+            continue;
+        }
+        if (found_cnt == found_cap) {
+            uint32_t new_cap = (found_cap == 0u) ? 4u : (found_cap * 2u);
+            litenpu_monitor_device_desc_t *grown;
+            if (new_cap < found_cap) {
+                closedir(d);
+                free(found);
+                return LITENPU_ERR_NO_MEM;
+            }
+            grown = (litenpu_monitor_device_desc_t *)realloc(
+                found, (size_t)new_cap * sizeof(*grown));
+            if (grown == NULL) {
+                closedir(d);
+                free(found);
+                return LITENPU_ERR_NO_MEM;
+            }
+            found = grown;
+            found_cap = new_cap;
+        }
+        desc = &found[found_cnt];
+        memset(desc, 0, sizeof(*desc));
+        (void)snprintf(desc->uri, sizeof(desc->uri), "npu://%u", en.dev_index);
+        npu_monitor_copy_str(desc->sysfs_name, sizeof(desc->sysfs_name),
+                             en.sysfs_name);
+        npu_monitor_copy_str(desc->pci_bdf, sizeof(desc->pci_bdf), en.pci_bdf);
+        desc->dev_index = en.dev_index;
+        desc->bus_type = en.bus_type;
+        found_cnt += 1u;
+    }
+    closedir(d);
+
+    if (found_cnt > 1u) {
+        qsort(found, (size_t)found_cnt, sizeof(*found), npu_monitor_dev_cmp);
+    }
+    copy_cnt = found_cnt;
+    if (copy_cnt > max_devices) {
+        copy_cnt = max_devices;
+    }
+    if (devices_out != NULL && copy_cnt > 0u) {
+        memcpy(devices_out, found, (size_t)copy_cnt * sizeof(*found));
+    }
+    *count_out = found_cnt;
+    free(found);
+    return LITENPU_OK;
+}
+
+LITENPU_API int litenpu_monitor_open(const char *uri, litenpu_monitor_t **mon_out)
+{
+    char dev_path[512];
+    int fd = -1;
+    int open_errno = 0;
+    int rc;
+    struct npu_ioc_device_info di;
+    struct litenpu_monitor *mon;
+
+    if (mon_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *mon_out = NULL;
+    if (uri == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (uri[0] == '\0') {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    rc = npu_dev_open_uri_fd(uri, &fd, dev_path, sizeof(dev_path), &open_errno);
+    if (rc != LITENPU_OK) {
+        if (rc == LITENPU_ERR_BACKEND && open_errno != 0) {
+            if (open_errno == ENOENT || open_errno == ENXIO ||
+                open_errno == ENODEV) {
+                return LITENPU_ERR_NOT_FOUND;
+            }
+            return npu_monitor_errno_to_litenpu(open_errno);
+        }
+        return rc;
+    }
+
+    memset(&di, 0, sizeof(di));
+    if (ioctl(fd, NPU_IOC_QUERY_DEVICE, &di) != 0) {
+        int err = errno;
+        (void)close(fd);
+        return npu_monitor_errno_to_litenpu(err);
+    }
+    if (di.abi_version != NPU_UAPI_ABI_VERSION ||
+        di.num_cores == 0u ||
+        di.num_cores > (uint32_t)LITENPU_MONITOR_MAX_CORES) {
+        (void)close(fd);
+        return LITENPU_ERR_BAD_ABI;
+    }
+
+    mon = (struct litenpu_monitor *)calloc(1u, sizeof(*mon));
+    if (mon == NULL) {
+        (void)close(fd);
+        return LITENPU_ERR_NO_MEM;
+    }
+    mon->fd = fd;
+    mon->dev_info = di;
+    npu_monitor_fill_info(uri, &di, fd, dev_path, &mon->info);
+    *mon_out = mon;
+    return LITENPU_OK;
+}
+
+LITENPU_API void litenpu_monitor_close(litenpu_monitor_t *mon)
+{
+    if (mon == NULL) {
+        return;
+    }
+    if (mon->fd >= 0) {
+        (void)close(mon->fd);
+        mon->fd = -1;
+    }
+    free(mon);
+}
+
+LITENPU_API int litenpu_monitor_get_info(
+    litenpu_monitor_t       *mon,
+    litenpu_monitor_info_t  *info_out)
+{
+    if (mon == NULL || info_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *info_out = mon->info;
+    return LITENPU_OK;
+}
+
+LITENPU_API int litenpu_monitor_query(
+    litenpu_monitor_t        *mon,
+    litenpu_monitor_snapshot_t *snapshot_out)
+{
+    struct npu_ioc_telemetry raw;
+    uint32_t i;
+    uint32_t bus_type;
+
+    if (mon == NULL || snapshot_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    memset(&raw, 0, sizeof(raw));
+    raw.abi_version = NPU_UAPI_ABI_VERSION;
+    raw.struct_size = (uint32_t)sizeof(raw);
+    if (ioctl(mon->fd, NPU_IOC_QUERY_TELEMETRY, &raw) != 0) {
+        return npu_monitor_errno_to_litenpu(errno);
+    }
+    if (raw.abi_version != NPU_UAPI_ABI_VERSION ||
+        raw.struct_size != (uint32_t)sizeof(raw) ||
+        raw.num_cores == 0u ||
+        raw.num_cores > (uint32_t)LITENPU_MONITOR_MAX_CORES) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+
+    memset(snapshot_out, 0, sizeof(*snapshot_out));
+    bus_type = npu_monitor_bus_from_uapi(raw.bus_type);
+    snapshot_out->timestamp_ns = raw.timestamp_ns;
+    snapshot_out->num_cores = raw.num_cores;
+    snapshot_out->bus_type = bus_type;
+    snapshot_out->mem_total_bytes = raw.mem_total_bytes;
+    snapshot_out->mem_free_bytes = raw.mem_free_bytes;
+    snapshot_out->mem_used_bytes = (raw.mem_total_bytes > raw.mem_free_bytes)
+        ? (raw.mem_total_bytes - raw.mem_free_bytes) : 0ULL;
+    snapshot_out->h2c_bytes = raw.h2c_bytes;
+    snapshot_out->c2h_bytes = raw.c2h_bytes;
+    snapshot_out->submitted_jobs = raw.submitted_jobs;
+    snapshot_out->completed_jobs = raw.completed_jobs;
+    snapshot_out->failed_jobs = raw.failed_jobs;
+    snapshot_out->active_jobs = raw.active_jobs;
+    snapshot_out->peak_qdepth = raw.peak_qdepth;
+    snapshot_out->watchdog_resets = raw.watchdog_resets;
+    snapshot_out->reserved = 0u;
+
+    for (i = 0u; i < raw.num_cores; ++i) {
+        const struct npu_ioc_core_telemetry *src = &raw.cores[i];
+        litenpu_monitor_core_t *dst = &snapshot_out->cores[i];
+        dst->busy_cycles = src->busy_cycles;
+        dst->stall_cycles = src->stall_cycles;
+        dst->completed_jobs = src->completed_jobs;
+        dst->active_jobs = src->active_jobs;
+        dst->in_flight_descs = src->in_flight_descs;
+        dst->queued_descs = src->queued_descs;
+        dst->watchdog_resets = src->watchdog_resets;
+        dst->reset_epoch = src->reset_epoch;
+    }
+
+    if (mon->info.bus_type == (uint32_t)LITENPU_MONITOR_BUS_UNKNOWN &&
+        snapshot_out->bus_type != (uint32_t)LITENPU_MONITOR_BUS_UNKNOWN) {
+        mon->info.bus_type = snapshot_out->bus_type;
+    }
+    return LITENPU_OK;
+}
+
+LITENPU_API int litenpu_monitor_query_clients(
+    litenpu_monitor_t           *mon,
+    litenpu_monitor_client_t    *clients_out,
+    uint32_t                     max_clients,
+    uint32_t                    *count_out)
+{
+    struct npu_ioc_clients_query q;
+    struct npu_ioc_client_telemetry *raw = NULL;
+    litenpu_monitor_client_t *agg = NULL;
+    uint32_t cap;
+    uint32_t filled;
+    uint32_t n_agg = 0u;
+    uint32_t i;
+    uint32_t j;
+
+    if (mon == NULL || count_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *count_out = 0u;
+    if (max_clients > 0u && clients_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+
+    memset(&q, 0, sizeof(q));
+    q.abi_version = NPU_UAPI_ABI_VERSION;
+    q.struct_size = (uint32_t)sizeof(q);
+    q.clients_ptr = 0ULL;
+    q.max_clients = 0u;
+    if (ioctl(mon->fd, NPU_IOC_QUERY_CLIENTS, &q) != 0) {
+        return npu_monitor_errno_to_litenpu(errno);
+    }
+    if (q.num_clients == 0u) {
+        return LITENPU_OK;
+    }
+
+    cap = q.num_clients;
+    if (cap > NPU_UAPI_MAX_CLIENTS) {
+        cap = NPU_UAPI_MAX_CLIENTS;
+    }
+    raw = (struct npu_ioc_client_telemetry *)calloc((size_t)cap, sizeof(*raw));
+    if (raw == NULL) {
+        return LITENPU_ERR_NO_MEM;
+    }
+
+    memset(&q, 0, sizeof(q));
+    q.abi_version = NPU_UAPI_ABI_VERSION;
+    q.struct_size = (uint32_t)sizeof(q);
+    q.clients_ptr = (uint64_t)(uintptr_t)raw;
+    q.max_clients = cap;
+    if (ioctl(mon->fd, NPU_IOC_QUERY_CLIENTS, &q) != 0) {
+        int rc = npu_monitor_errno_to_litenpu(errno);
+        free(raw);
+        return rc;
+    }
+    filled = q.num_clients;
+    if (filled > cap) {
+        filled = cap;
+    }
+    if (filled == 0u) {
+        free(raw);
+        return LITENPU_OK;
+    }
+
+    agg = (litenpu_monitor_client_t *)calloc(
+        (size_t)filled, sizeof(*agg));
+    if (agg == NULL) {
+        free(raw);
+        return LITENPU_ERR_NO_MEM;
+    }
+
+    for (i = 0u; i < filled; ++i) {
+        const struct npu_ioc_client_telemetry *rec = &raw[i];
+        litenpu_monitor_client_t *dst = NULL;
+        uint32_t core;
+
+        for (j = 0u; j < n_agg; ++j) {
+            if (agg[j].pid == rec->tgid) {
+                dst = &agg[j];
+                break;
+            }
+        }
+        if (dst == NULL) {
+            dst = &agg[n_agg];
+            n_agg += 1u;
+            memset(dst, 0, sizeof(*dst));
+            dst->pid = rec->tgid;
+        }
+        dst->open_fds += 1u;
+        if (dst->comm[0] == '\0' && rec->comm[0] != '\0') {
+            npu_monitor_copy_buf(dst->comm, sizeof(dst->comm),
+                                 rec->comm, sizeof(rec->comm));
+        }
+        dst->memory_bytes += rec->memory_bytes;
+        dst->bo_count += rec->bo_count;
+        dst->submitted_jobs += rec->submitted_jobs;
+        dst->completed_jobs += rec->completed_jobs;
+        dst->failed_jobs += rec->failed_jobs;
+        dst->active_jobs += rec->active_jobs;
+        for (core = 0u; core < (uint32_t)LITENPU_MONITOR_MAX_CORES; ++core) {
+            dst->per_core_busy_cycles[core] += rec->per_core_busy_cycles[core];
+            dst->per_core_active_jobs[core] += rec->per_core_active_jobs[core];
+        }
+    }
+
+    for (i = 0u; i < n_agg; ++i) {
+        if (agg[i].comm[0] == '\0') {
+            agg[i].comm[0] = '?';
+            agg[i].comm[1] = '\0';
+        }
+    }
+    if (n_agg > 1u) {
+        qsort(agg, (size_t)n_agg, sizeof(*agg), npu_monitor_client_cmp);
+    }
+
+    *count_out = n_agg;
+    if (clients_out != NULL && max_clients > 0u) {
+        uint32_t copy_cnt = n_agg;
+        if (copy_cnt > max_clients) {
+            copy_cnt = max_clients;
+        }
+        if (copy_cnt > 0u) {
+            memcpy(clients_out, agg, (size_t)copy_cnt * sizeof(*agg));
+        }
+    }
+    free(agg);
+    free(raw);
+    return LITENPU_OK;
+}
+
+/* Backend Lifecycle & Topology Ops ------------------------------------------------------------- */
+
+static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_out)
+{
+    int fd = -1;
+    int open_errno = 0;
+    npu_dev_ctx_t *ctx;
+    int rc;
+
+    (void)backend_cfg;
+    if (bctx_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *bctx_out = NULL;
+
+    rc = npu_dev_open_uri_fd(uri, &fd, NULL, 0u, &open_errno);
+    if (rc != LITENPU_OK) {
+        if (rc == LITENPU_ERR_BACKEND && open_errno != 0) {
+            if (open_errno == ENOENT || open_errno == ENXIO ||
+                open_errno == ENODEV) {
+                return LITENPU_ERR_NOT_FOUND;
+            }
+            return npu_dev_errno_to_litenpu(open_errno);
+        }
+        return rc;
     }
 
     ctx = (npu_dev_ctx_t *)calloc(1u, sizeof(*ctx));

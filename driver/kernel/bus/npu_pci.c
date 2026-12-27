@@ -199,6 +199,8 @@ struct npu_pci_priv {
 	struct completion         c2h_done;
 	struct npu_pci_dma_chunk  h2c_chunks[NPU_PCI_DMA_MAX_CHUNKS];
 	struct npu_pci_dma_chunk  c2h_chunks[NPU_PCI_DMA_MAX_CHUNKS];
+	atomic64_t                h2c_bytes;
+	atomic64_t                c2h_bytes;
 };
 
 /* BAR0 MMIO Accessors -------------------------------------------------------------------------- */
@@ -721,7 +723,10 @@ static int npu_pci_xfer_h2c_batch(struct npu_pci_priv *priv, u64 vram_addr,
 		goto err_abort;
 
 	/* A reader that never drains is wedged (`npu_pci_dma0_wait_idle()` already fenced the device). */
-	return npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "H2C");
+	rc = npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "H2C");
+	if (rc == 0)
+		atomic64_add((s64)batch_bytes, &priv->h2c_bytes);
+	return rc;
 
 err_abort:
 	if (pci_device_is_present(priv->pdev)) {
@@ -793,7 +798,10 @@ static int npu_pci_xfer_c2h_batch(struct npu_pci_priv *priv, u64 vram_addr,
 		goto err_abort;
 
 	/* A writer that never drains may still own host buffers: fail the transfer (device already fenced). */
-	return npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "C2H");
+	rc = npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "C2H");
+	if (rc == 0)
+		atomic64_add((s64)batch_bytes, &priv->c2h_bytes);
+	return rc;
 
 err_abort:
 	if (pci_device_is_present(priv->pdev)) {
@@ -1202,6 +1210,16 @@ static int npu_pci_finish_for_cpu(struct npu_dev *nd, struct npu_bo *bo,
 	return npu_pci_run_dma(nd, bo, off, len, false);
 }
 
+static void npu_pci_get_bus_telemetry(struct npu_dev *nd, struct npu_bus_telemetry *out)
+{
+	struct npu_pci_priv *priv = nd ? nd->bus_priv : NULL;
+
+	if (!out)
+		return;
+	out->h2c_bytes = priv ? (u64)atomic64_read(&priv->h2c_bytes) : 0ULL;
+	out->c2h_bytes = priv ? (u64)atomic64_read(&priv->c2h_bytes) : 0ULL;
+}
+
 static const struct npu_transport_ops npu_pci_transport_ops = {
 	.name                = "npu-pci",
 	.reg_read32          = npu_pci_reg_read32,
@@ -1213,6 +1231,8 @@ static const struct npu_transport_ops npu_pci_transport_ops = {
 	.finish_for_cpu      = npu_pci_finish_for_cpu,
 	.get_dma_phys_offset = npu_pci_get_dma_phys_offset,
 	.dev_release         = npu_pci_dev_release,
+	.bus_type            = NPU_BUS_TYPE_PCI,
+	.get_bus_telemetry   = npu_pci_get_bus_telemetry,
 };
 
 /* MSI Interrupt Handler ------------------------------------------------------------------------ */
@@ -1481,6 +1501,8 @@ static int npu_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	}
 	priv->pdev          = pdev;
 	priv->dma_addr_bits = dma_addr_bits;
+	atomic64_set(&priv->h2c_bytes, 0);
+	atomic64_set(&priv->c2h_bytes, 0);
 	xa_init(&priv->bo_xa);
 	mutex_init(&priv->bo_lock);
 	mutex_init(&priv->h2c_lock);

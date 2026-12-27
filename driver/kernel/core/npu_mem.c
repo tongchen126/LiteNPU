@@ -319,6 +319,8 @@ static void npu_bo_release(struct kref *ref)
 			nf->mem_bytes -= bo->alloc_size;
 		else
 			nf->mem_bytes = 0;
+		if (nf->bo_count > 0ULL)
+			nf->bo_count -= 1ULL;
 		mutex_unlock(&nd->obj_lock);
 		npu_file_put(nf);
 	}
@@ -431,6 +433,7 @@ long npu_ioctl_bo_create(struct npu_file *nf, unsigned long arg)
 		return -ENOSPC;
 	}
 	nf->mem_bytes += alloc_sz;
+	nf->bo_count  += 1ULL;
 	kref_get(&nf->refcount);
 	mutex_unlock(&nd->obj_lock);
 
@@ -443,6 +446,8 @@ long npu_ioctl_bo_create(struct npu_file *nf, unsigned long arg)
 			nf->mem_bytes -= alloc_sz;
 		else
 			nf->mem_bytes = 0;
+		if (nf->bo_count > 0ULL)
+			nf->bo_count -= 1ULL;
 		mutex_unlock(&nd->obj_lock);
 		npu_file_put(nf);
 		kfree(bo);

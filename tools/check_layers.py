@@ -1503,6 +1503,7 @@ OWNERSHIP_MANIFEST = {
             "driver/kernel/core/npu_mem.c",
             "driver/kernel/core/npu_ops.c",
             "driver/kernel/core/npu_queue.c",
+            "driver/kernel/core/npu_telemetry.c",
         }),
         "kernel_bus": frozenset({
             "driver/kernel/bus/npu_pci.c",
@@ -2113,7 +2114,8 @@ OWNERSHIP_MANIFEST = {
                 "onchip_per_core_bytes", "onchip_total_bytes", "ldev",
                 "backend_ops", "obj_lock", "bo_idr", "graph_idr", "fence_idr",
                 "irq_lock", "irq_wq", "irq_seq", "wait_seq",
-                "irq_pending_mask",
+                "irq_pending_mask", "file_list", "telemetry_attr_hw_cycles",
+                "telemetry_attr_valid",
             ),
             "readonly_fields": (),
         },

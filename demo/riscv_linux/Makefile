@@ -28,13 +28,15 @@ endif
 CFLAGS := -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 \
           -O2 -Wall -Wextra -Werror -I$(REPO_ROOT)/driver/include $(EXTRA_CFLAGS)
 
-SRC        := $(REPO_ROOT)/demo/app_common/demo_linux/demo_linux_main.c
-LIB_SHARED := $(DRIVER_DIR)/liblitenpu.so
-TARGET     := $(OUT_DIR)/demo_riscv_linux
+SRC         := $(REPO_ROOT)/demo/app_common/demo_linux/demo_linux_main.c
+MONITOR_SRC := $(REPO_ROOT)/demo/app_common/monitor/litenpu_monitor_main.c
+LIB_SHARED  := $(DRIVER_DIR)/liblitenpu.so
+TARGET      := $(OUT_DIR)/demo_riscv_linux
+TARGET_MONITOR := $(OUT_DIR)/litenpu_monitor
 
 .PHONY: all clean
 
-all: $(TARGET)
+all: $(TARGET) $(TARGET_MONITOR)
 
 $(OUT_DIR):
 	@mkdir -p $@
@@ -45,5 +47,8 @@ $(LIB_SHARED):
 $(TARGET): $(SRC) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) $(CFLAGS) $< -o $@ -L$(DRIVER_DIR) -Wl,-rpath,'$$ORIGIN' -llitenpu -pthread -lm $(EXTRA_LDFLAGS)
 
+$(TARGET_MONITOR): $(MONITOR_SRC) $(LIB_SHARED) | $(OUT_DIR)
+	$(CC) $(CFLAGS) $< -o $@ -L$(DRIVER_DIR) -Wl,-rpath,'$$ORIGIN' -llitenpu -pthread -lm $(EXTRA_LDFLAGS)
+
 clean:
-	$(RM) -f $(TARGET)
+	$(RM) -f $(TARGET) $(TARGET_MONITOR)

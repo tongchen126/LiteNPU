@@ -51,6 +51,10 @@ _NPU_IOC_MAGIC = ord("N")
 UAPI_SIZES = {
     "npu_ioc_device_info": 120,
     "npu_ioc_device_stats": 120,
+    "npu_ioc_core_telemetry": 56,
+    "npu_ioc_telemetry": 552,
+    "npu_ioc_client_telemetry": 168,
+    "npu_ioc_clients_query": 24,
     "npu_ioc_bo_create": 32,
     "npu_ioc_bo_destroy": 8,
     "npu_ioc_bo_map": 24,
@@ -71,6 +75,8 @@ UAPI_SIZES = {
 UAPI_IOCTLS = {
     "NPU_IOC_QUERY_DEVICE": (_IOC_READ, 0x00, "npu_ioc_device_info"),
     "NPU_IOC_QUERY_STATS": (_IOC_READ, 0x01, "npu_ioc_device_stats"),
+    "NPU_IOC_QUERY_TELEMETRY": (_IOC_READ | _IOC_WRITE, 0x02, "npu_ioc_telemetry"),
+    "NPU_IOC_QUERY_CLIENTS": (_IOC_READ | _IOC_WRITE, 0x03, "npu_ioc_clients_query"),
     "NPU_IOC_BO_CREATE": (_IOC_READ | _IOC_WRITE, 0x10, "npu_ioc_bo_create"),
     "NPU_IOC_BO_DESTROY": (_IOC_WRITE, 0x11, "npu_ioc_bo_destroy"),
     "NPU_IOC_BO_MAP": (_IOC_READ | _IOC_WRITE, 0x12, "npu_ioc_bo_map"),
@@ -240,6 +246,12 @@ static inline void *kvcalloc(size_t n, size_t s, gfp_t f)
 	return kshim_alloc_note(calloc(n ? n : 1, s ? s : 1),
 				(n ? n : 1) * (s ? s : 1));
 }
+static inline void *kvmalloc_array(size_t n, size_t s, gfp_t f)
+{
+	(void)f;
+	return kshim_alloc_note(calloc(n ? n : 1, s ? s : 1),
+				(n ? n : 1) * (s ? s : 1));
+}
 static inline void kfree(const void *p) { kshim_free_note(p); free((void *)p); }
 static inline void kvfree(const void *p) { kshim_free_note(p); free((void *)p); }
 static inline size_t strscpy(char *d, const char *s, size_t n) { snprintf(d, n, "%s", s); return strlen(d); }
@@ -308,6 +320,11 @@ static inline void atomic_set(atomic_t *a, int v) { a->counter = v; }
 static inline void atomic_inc(atomic_t *a) { a->counter++; }
 static inline void atomic_or(int v, atomic_t *a) { a->counter |= v; }
 static inline void atomic_andnot(int v, atomic_t *a) { a->counter &= ~v; }
+typedef struct { s64 counter; } atomic64_t;
+static inline s64 atomic64_read(const atomic64_t *a) { return a->counter; }
+static inline void atomic64_set(atomic64_t *a, s64 v) { a->counter = v; }
+static inline void atomic64_add(s64 v, atomic64_t *a) { a->counter += v; }
+static inline void atomic64_inc(atomic64_t *a) { a->counter++; }
 struct srcu_struct { int dummy; };
 static inline int init_srcu_struct(struct srcu_struct *s) { (void)s; return 0; }
 static inline void cleanup_srcu_struct(struct srcu_struct *s) { (void)s; }
@@ -326,6 +343,19 @@ static inline unsigned long msecs_to_jiffies(unsigned int ms) { return ms; }
 typedef long long ktime_t;
 static inline ktime_t ktime_get(void) { return 0; }
 static inline long long ktime_to_us(ktime_t t) { return t; }
+static unsigned long long kshim_time_ns __attribute__((unused));
+static inline unsigned long long ktime_get_ns(void) { return kshim_time_ns; }
+
+/* task identity ------------------------------------------------------------------------------- */
+struct task_struct { int tgid; int pid; char comm[16]; };
+static struct task_struct kshim_current_task __attribute__((unused));
+#define current (&kshim_current_task)
+static inline void get_task_comm(char *buf, struct task_struct *tsk)
+{
+	if (!buf)
+		return;
+	strscpy(buf, (tsk && tsk->comm[0]) ? tsk->comm : "kshim", 16);
+}
 
 /* idr (no-op stubs: lifecycle tests drive their own tables) ----------------------------------- */
 struct idr { void *slots[64]; };
@@ -1974,6 +2004,8 @@ int npu_queue_init(struct npu_dev *nd) { (void)nd; return 0; }
 void npu_queue_shutdown(struct npu_dev *nd) { (void)nd; }
 long npu_ioctl_query_device(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_query_stats(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_query_telemetry(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_query_clients(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_submit(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_wait(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
@@ -2037,15 +2069,29 @@ UAPI_C = r'''
 int main(void)
 {
 	SZ(npu_ioc_device_info); SZ(npu_ioc_device_stats); SZ(npu_ioc_bo_create);
+	SZ(npu_ioc_core_telemetry); SZ(npu_ioc_telemetry);
+	SZ(npu_ioc_client_telemetry); SZ(npu_ioc_clients_query);
 	SZ(npu_ioc_bo_destroy); SZ(npu_ioc_bo_map); SZ(npu_ioc_bo_sync); SZ(npu_ioc_bo_dmabuf);
 	SZ(npu_graph_reloc); SZ(npu_ioc_graph_create);
 	SZ(npu_graph_reloc_v2); SZ(npu_ioc_graph_create_v2); SZ(npu_ioc_graph_destroy);
 	SZ(npu_space_binding); SZ(npu_ioc_submit); SZ(npu_ioc_submit_batch); SZ(npu_ioc_wait);
 	IO(NPU_IOC_QUERY_DEVICE); IO(NPU_IOC_QUERY_STATS); IO(NPU_IOC_BO_CREATE);
+	IO(NPU_IOC_QUERY_TELEMETRY); IO(NPU_IOC_QUERY_CLIENTS);
 	IO(NPU_IOC_BO_DESTROY); IO(NPU_IOC_BO_MAP); IO(NPU_IOC_BO_SYNC);
 	IO(NPU_IOC_BO_IMPORT_DMABUF); IO(NPU_IOC_BO_EXPORT_DMABUF); IO(NPU_IOC_GRAPH_CREATE);
 	IO(NPU_IOC_GRAPH_DESTROY); IO(NPU_IOC_GRAPH_CREATE_V2); IO(NPU_IOC_SUBMIT);
 	IO(NPU_IOC_SUBMIT_BATCH); IO(NPU_IOC_WAIT);
+	printf("offsetof telemetry.cores %zu\n", offsetof(struct npu_ioc_telemetry, cores));
+	printf("offsetof telemetry.bus_type %zu\n", offsetof(struct npu_ioc_telemetry, bus_type));
+	printf("offsetof telemetry.h2c_bytes %zu\n", offsetof(struct npu_ioc_telemetry, h2c_bytes));
+	printf("offsetof core.stall_cycles %zu\n", offsetof(struct npu_ioc_core_telemetry, stall_cycles));
+	printf("offsetof core.watchdog_resets %zu\n", offsetof(struct npu_ioc_core_telemetry, watchdog_resets));
+	printf("offsetof client.comm %zu\n", offsetof(struct npu_ioc_client_telemetry, comm));
+	printf("offsetof client.memory_bytes %zu\n", offsetof(struct npu_ioc_client_telemetry, memory_bytes));
+	printf("offsetof client.per_core_busy_cycles %zu\n", offsetof(struct npu_ioc_client_telemetry, per_core_busy_cycles));
+	printf("offsetof client.per_core_active_jobs %zu\n", offsetof(struct npu_ioc_client_telemetry, per_core_active_jobs));
+	printf("offsetof clients_query.clients_ptr %zu\n", offsetof(struct npu_ioc_clients_query, clients_ptr));
+	printf("offsetof clients_query.num_clients %zu\n", offsetof(struct npu_ioc_clients_query, num_clients));
 	printf("offsetof submit.fence_id %zu\n", offsetof(struct npu_ioc_submit, fence_id));
 	printf("offsetof batch.group_fence %zu\n", offsetof(struct npu_ioc_submit_batch, group_fence));
 	printf("offsetof wait.hw_cycles %zu\n", offsetof(struct npu_ioc_wait, hw_cycles));
@@ -2072,6 +2118,8 @@ int main(void)
 	printf("const ABI %u MAXBATCH %u MAXREPEAT %u MAXDESCS %u RELOCS %u GROUP_FENCE %u\n",
 	       NPU_UAPI_ABI_VERSION, NPU_UAPI_MAX_BATCH, NPU_UAPI_MAX_REPEAT, NPU_UAPI_MAX_DESCS,
 	       NPU_UAPI_MAX_RELOCS, NPU_BATCH_GROUP_FENCE);
+	printf("telemetry consts MAX_CLIENTS %u BUS_UNKNOWN %u BUS_PCI %u BUS_PLATFORM %u\n",
+	       NPU_UAPI_MAX_CLIENTS, NPU_BUS_TYPE_UNKNOWN, NPU_BUS_TYPE_PCI, NPU_BUS_TYPE_PLATFORM);
 	printf("batch flags MASK %u GROUP_FENCE %u SPREAD_REMOVED %u\n",
 	       NPU_BATCH_FLAG_MASK, NPU_BATCH_GROUP_FENCE, NPU_BATCH_SPREAD_REMOVED);
 	printf("reloc consts W32 %u W64 %u ABS %u BASE_PLUS %u\n",
@@ -3255,6 +3303,21 @@ class TestUapiAbi(KernelHostTestBase):
         self.assertIn("offsetof batch.group_fence 24", out)
         self.assertIn("offsetof wait.hw_cycles 16", out)
         for line in (
+            "offsetof telemetry.cores 104",
+            "offsetof telemetry.bus_type 20",
+            "offsetof telemetry.h2c_bytes 40",
+            "offsetof core.stall_cycles 8",
+            "offsetof core.watchdog_resets 36",
+            "offsetof client.comm 8",
+            "offsetof client.memory_bytes 24",
+            "offsetof client.per_core_busy_cycles 72",
+            "offsetof client.per_core_active_jobs 136",
+            "offsetof clients_query.clients_ptr 0",
+            "offsetof clients_query.num_clients 12",
+            "telemetry consts MAX_CLIENTS 1024 BUS_UNKNOWN 0 BUS_PCI 1 BUS_PLATFORM 2",
+        ):
+            self.assertIn(line, out)
+        for line in (
             "offsetof reloc_v2.template_index 0",
             "offsetof reloc_v2.field_offset 4",
             "offsetof reloc_v2.offset 8",
@@ -3312,11 +3375,47 @@ class TestUapiAbi(KernelHostTestBase):
         """Fixed-width/8B-aligned UAPI v3 (v2 layout unchanged) snapshots compile on native and RV32."""
         asserts = [
             "NPU_UAPI_ABI_VERSION == 3u",
+            "NPU_UAPI_MAX_CLIENTS == 1024u",
+            "NPU_BUS_TYPE_UNKNOWN == 0u",
+            "NPU_BUS_TYPE_PCI == 1u",
+            "NPU_BUS_TYPE_PLATFORM == 2u",
             "NPU_BATCH_FLAG_MASK == NPU_BATCH_GROUP_FENCE",
             "(NPU_BATCH_FLAG_MASK & NPU_BATCH_SPREAD_REMOVED) == 0u",
         ]
         for name, size in sorted(UAPI_SIZES.items()):
             asserts.append(f"sizeof(struct {name}) == {size}u")
+        telemetry_offsets = {
+            "abi_version": 0, "struct_size": 4, "timestamp_ns": 8,
+            "num_cores": 16, "bus_type": 20, "mem_total_bytes": 24,
+            "mem_free_bytes": 32, "h2c_bytes": 40, "c2h_bytes": 48,
+            "submitted_jobs": 56, "completed_jobs": 64, "failed_jobs": 72,
+            "active_jobs": 80, "peak_qdepth": 84, "watchdog_resets": 88,
+            "reserved0": 92, "reserved1": 96, "cores": 104,
+        }
+        for field, off in telemetry_offsets.items():
+            asserts.append(f"offsetof(struct npu_ioc_telemetry, {field}) == {off}u")
+        core_offsets = {
+            "busy_cycles": 0, "stall_cycles": 8, "completed_jobs": 16,
+            "active_jobs": 24, "in_flight_descs": 28, "queued_descs": 32,
+            "watchdog_resets": 36, "reset_epoch": 40, "reserved0": 44,
+            "reserved1": 48, "reserved2": 52,
+        }
+        for field, off in core_offsets.items():
+            asserts.append(f"offsetof(struct npu_ioc_core_telemetry, {field}) == {off}u")
+        client_offsets = {
+            "tgid": 0, "pid": 4, "comm": 8, "memory_bytes": 24,
+            "bo_count": 32, "submitted_jobs": 40, "completed_jobs": 48,
+            "failed_jobs": 56, "active_jobs": 64, "reserved0": 68,
+            "per_core_busy_cycles": 72, "per_core_active_jobs": 136,
+        }
+        for field, off in client_offsets.items():
+            asserts.append(f"offsetof(struct npu_ioc_client_telemetry, {field}) == {off}u")
+        query_offsets = {
+            "clients_ptr": 0, "max_clients": 8, "num_clients": 12,
+            "abi_version": 16, "struct_size": 20,
+        }
+        for field, off in query_offsets.items():
+            asserts.append(f"offsetof(struct npu_ioc_clients_query, {field}) == {off}u")
         v2_reloc_offsets = {
             "template_index": 0, "field_offset": 4, "offset": 8, "width": 16,
             "kind": 17, "space_id": 18, "flags": 19, "reserved": 20,
@@ -3658,8 +3757,8 @@ class TestPciBusDriver(KernelHostTestBase):
 class TestKernelSourcesCompileAgainstShim(KernelHostTestBase):
     SOURCES = [
         "core/npu_main.c", "core/npu_mem.c", "core/npu_graph.c",
-        "core/npu_queue.c", "core/npu_ops.c", "bus/npu_platform.c",
-        "bus/npu_pci.c",
+        "core/npu_queue.c", "core/npu_telemetry.c", "core/npu_ops.c",
+        "bus/npu_platform.c", "bus/npu_pci.c",
     ]
 
     def _syntax(self, src: str, extra: list[str]) -> None:

@@ -48,6 +48,11 @@ struct npu_dev;
 struct npu_file;
 struct npu_bo;
 
+struct npu_bus_telemetry {
+	u64 h2c_bytes;
+	u64 c2h_bytes;
+};
+
 struct npu_transport_ops {
 	const char *name;
 
@@ -67,6 +72,9 @@ struct npu_transport_ops {
 
 	u64  (*get_dma_phys_offset)(struct npu_dev *nd, u32 core_id);
 	void (*dev_release)(struct npu_dev *nd);
+
+	u32  bus_type;
+	void (*get_bus_telemetry)(struct npu_dev *nd, struct npu_bus_telemetry *out);
 };
 
 struct npu_core_hw {
@@ -159,6 +167,10 @@ struct npu_dev {
 	atomic_t                        wait_seq;
 	atomic_t                        irq_pending_mask;
 
+	struct list_head                file_list;
+	u64                             telemetry_attr_hw_cycles[LITENPU_MAX_CORES];
+	bool                            telemetry_attr_valid;
+
 #ifdef CONFIG_DEBUG_FS
 	struct dentry                  *debugfs_dir;
 #endif
@@ -167,11 +179,20 @@ struct npu_dev {
 struct npu_file {
 	struct kref      refcount;
 	struct npu_dev  *nd;
+	struct list_head file_node;
 	struct list_head bo_list;
 	struct list_head graph_list;
 	struct list_head fence_list;
+	u32              tgid;
+	u32              pid;
+	char             comm[16];
+	u64              bo_count;
 	u64              mem_bytes;
 	bool             closing;
+	atomic64_t       submitted_jobs;
+	atomic64_t       completed_jobs;
+	atomic64_t       failed_jobs;
+	atomic64_t       per_core_busy_cycles[LITENPU_MAX_CORES];
 };
 
 struct npu_bo {
@@ -328,9 +349,13 @@ void npu_queue_shutdown(struct npu_dev *nd);
 void npu_core_handle_irq(struct npu_dev *nd, u32 core_id);
 bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
 				       u32 offset, u32 val);
+void npu_kernel_sample_core_cycles(struct npu_dev *nd, u32 core_id,
+				   u64 *hw_out, u64 *stall_out);
 
 long npu_ioctl_query_device(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_query_stats(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_query_telemetry(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_query_clients(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_submit(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_wait(struct npu_file *nf, unsigned long arg);

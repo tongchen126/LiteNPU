@@ -84,6 +84,7 @@ $(STAGE_DIR)/.staged: $(ALL_INPUTS)
 		printf '%s\n' '	core/npu_mem.o \'; \
 		printf '%s\n' '	core/npu_graph.o \'; \
 		printf '%s\n' '	core/npu_queue.o \'; \
+		printf '%s\n' '	core/npu_telemetry.o \'; \
 		printf '%s\n' '	core/npu_ops.o \'; \
 		printf '%s\n' '	$(COMMON_KBUILD_OBJS)'; \
 		printf '%s\n' 'litenpu_npu-$$(CONFIG_OF) += bus/npu_platform.o'; \

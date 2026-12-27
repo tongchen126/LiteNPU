@@ -21,6 +21,7 @@
 #include <linux/pci.h>
 #endif
 #include <linux/poll.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -59,6 +60,7 @@ struct npu_dev *npu_dev_alloc(struct device *dev)
 		return NULL;
 	}
 	kref_init(&nd->refcount);
+	INIT_LIST_HEAD(&nd->file_list);
 	nd->dev = get_device(dev);
 	return nd;
 }
@@ -294,6 +296,7 @@ static int npu_open(struct inode *inode, struct file *filp)
 {
 	struct npu_dev *nd = NULL;
 	struct npu_file *nf;
+	u32 c;
 	int idx = (int)iminor(inode) - (int)MINOR(npu_devt_base);
 
 	/* Look the device up by minor under the registry lock so open() cannot race unbind. */
@@ -315,9 +318,22 @@ static int npu_open(struct inode *inode, struct file *filp)
 
 	kref_init(&nf->refcount);
 	nf->nd = nd;
+	INIT_LIST_HEAD(&nf->file_node);
 	INIT_LIST_HEAD(&nf->bo_list);
 	INIT_LIST_HEAD(&nf->graph_list);
 	INIT_LIST_HEAD(&nf->fence_list);
+	nf->tgid = (u32)current->tgid;
+	nf->pid  = (u32)current->pid;
+	get_task_comm(nf->comm, current);
+	atomic64_set(&nf->submitted_jobs, 0);
+	atomic64_set(&nf->completed_jobs, 0);
+	atomic64_set(&nf->failed_jobs, 0);
+	for (c = 0u; c < LITENPU_MAX_CORES; ++c)
+		atomic64_set(&nf->per_core_busy_cycles[c], 0);
+
+	mutex_lock(&nd->obj_lock);
+	list_add_tail(&nf->file_node, &nd->file_list);
+	mutex_unlock(&nd->obj_lock);
 
 	filp->private_data = nf;
 	return 0;
@@ -335,6 +351,8 @@ static int npu_release(struct inode *inode, struct file *filp)
 	nd = nf->nd;
 	mutex_lock(&nd->obj_lock);
 	nf->closing = true;
+	if (!list_empty(&nf->file_node))
+		list_del_init(&nf->file_node);
 	mutex_unlock(&nd->obj_lock);
 
 	npu_queue_release_file(nf);
@@ -353,6 +371,10 @@ static long npu_ioctl_dispatch(struct npu_file *nf, unsigned int cmd, unsigned l
 		return npu_ioctl_query_device(nf, arg);
 	case NPU_IOC_QUERY_STATS:
 		return npu_ioctl_query_stats(nf, arg);
+	case NPU_IOC_QUERY_TELEMETRY:
+		return npu_ioctl_query_telemetry(nf, arg);
+	case NPU_IOC_QUERY_CLIENTS:
+		return npu_ioctl_query_clients(nf, arg);
 	case NPU_IOC_BO_CREATE:
 		return npu_ioctl_bo_create(nf, arg);
 	case NPU_IOC_BO_DESTROY:

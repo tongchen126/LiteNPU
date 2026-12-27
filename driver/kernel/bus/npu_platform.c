@@ -183,6 +183,15 @@ static u64 npu_plat_get_dma_phys_offset(struct npu_dev *nd, u32 core_id)
 	return nd->dma_phys_offset;
 }
 
+static void npu_plat_get_bus_telemetry(struct npu_dev *nd, struct npu_bus_telemetry *out)
+{
+	(void)nd;
+	if (!out)
+		return;
+	out->h2c_bytes = 0ULL;
+	out->c2h_bytes = 0ULL;
+}
+
 static const struct npu_transport_ops npu_plat_transport_ops = {
 	.name                = "npu-platform",
 	.reg_read32          = npu_plat_reg_read32,
@@ -193,6 +202,8 @@ static const struct npu_transport_ops npu_plat_transport_ops = {
 	.prep_for_device     = npu_plat_prep_for_device,
 	.finish_for_cpu      = npu_plat_finish_for_cpu,
 	.get_dma_phys_offset = npu_plat_get_dma_phys_offset,
+	.bus_type            = NPU_BUS_TYPE_PLATFORM,
+	.get_bus_telemetry   = npu_plat_get_bus_telemetry,
 };
 
 /* Device-Tree Helpers -------------------------------------------------------------------------- */

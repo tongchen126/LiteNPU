@@ -26,6 +26,13 @@ ifeq ($(filter /%,$(LITENPU_BUILD_DIR)),)
 else
   OUT_DIR ?= $(LITENPU_BUILD_DIR)/demo_pcie_linux
 endif
+# Resolve relative OUT_DIR against REPO_ROOT so `make -C demo/pcie_linux OUT_DIR=build/...`
+# (and out-of-tree kmod staging) uses the repository build directory, not demo/pcie_linux/.
+ifneq ($(filter /%,$(OUT_DIR)),)
+  override OUT_DIR := $(abspath $(OUT_DIR))
+else
+  override OUT_DIR := $(abspath $(REPO_ROOT)/$(OUT_DIR))
+endif
 
 KDIR      ?= /lib/modules/$(shell uname -r)/build
 SKIP_KMOD ?= 0
@@ -43,8 +50,10 @@ DIAG_BIN   := $(OUT_DIR)/litenpu_diag
 
 DEMO_SRC   := $(REPO_ROOT)/demo/app_common/demo_linux/demo_linux_main.c
 POST_SRC   := $(REPO_ROOT)/demo/app_common/post_linux/post_linux_main.c
+MONITOR_SRC := $(REPO_ROOT)/demo/app_common/monitor/litenpu_monitor_main.c
 APP_DEMO   := $(OUT_DIR)/demo_pcie_linux
 APP_POST   := $(OUT_DIR)/post_linux
+APP_MONITOR := $(OUT_DIR)/litenpu_monitor
 KMOD_OUT   := $(OUT_DIR)/litenpu_npu.ko
 
 DRIVER_INPUTS := $(sort $(wildcard \
@@ -94,12 +103,15 @@ $(LIB_SHARED): $(DRIVER_INPUTS) $(DRIVER_MODE_STAMP) | $(OUT_DIR)
 $(LIB_STATIC) $(DIAG_BIN): $(LIB_SHARED)
 	@test -f $@ || $(MAKE) -C $(REPO_ROOT)/driver OUT_DIR=$(OUT_DIR) CC=$(CC) AR=$(AR) LITENPU_ENABLE_MOCK_BACKEND=$(LITENPU_ENABLE_MOCK_BACKEND) all
 
-apps: $(APP_DEMO) $(APP_POST)
+apps: $(APP_DEMO) $(APP_POST) $(APP_MONITOR)
 
 $(APP_DEMO): $(DEMO_SRC) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 $(APP_POST): $(POST_SRC) $(LIB_SHARED) | $(OUT_DIR)
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+$(APP_MONITOR): $(MONITOR_SRC) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 kmod: | $(OUT_DIR)
@@ -124,7 +136,7 @@ else
 endif
 
 clean:
-	$(RM) -f $(APP_DEMO) $(APP_POST) $(KMOD_OUT) $(DRIVER_MODE_STAMP)
+	$(RM) -f $(APP_DEMO) $(APP_POST) $(APP_MONITOR) $(KMOD_OUT) $(DRIVER_MODE_STAMP)
 	$(MAKE) -C $(REPO_ROOT)/driver OUT_DIR=$(OUT_DIR) clean
 	@if [ -d "$(OUT_DIR)/kernel_npu" ]; then \
 		$(MAKE) -C $(REPO_ROOT)/driver/kernel $(KMOD_ARGS) clean || true; \

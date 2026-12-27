@@ -1222,6 +1222,33 @@ void litenpu_reset_sched_stats(litenpu_device_t *dev)
     litenpu_dev_unlock(dev);
 }
 
+int litenpu_sched_core_telemetry(
+    litenpu_device_t               *dev,
+    uint32_t                        core_id,
+    litenpu_sched_core_telemetry_t *out)
+{
+    litenpu_core_state_t *core;
+
+    if (dev == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (core_id >= dev->num_cores || core_id >= LITENPU_MAX_CORES) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    litenpu_drv_memzero(out, sizeof(*out));
+    litenpu_dev_lock(dev);
+    core = &dev->cores[core_id];
+    out->active_jobs     = core->active_jobs;
+    out->in_flight_descs = core->sw_wptr - core->hw_rptr;
+    out->queued_descs    = core->queued_descs;
+    out->watchdog_resets = core->stats.watchdog_resets;
+    out->reset_epoch     = core->reset_epoch;
+    out->completed_jobs  = core->stats.completed_jobs;
+    litenpu_dev_unlock(dev);
+    return LITENPU_OK;
+}
+
 int litenpu_get_device_stats(litenpu_device_t *dev, litenpu_device_stats_t *stats_out)
 {
     const litenpu_kernel_backend_ops_t *kops;

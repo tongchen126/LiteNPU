@@ -713,6 +713,10 @@ LITENPU_API const char *litenpu_delegate_last_error(const litenpu_delegate_t *dl
 LITENPU_API uint32_t    litenpu_delegate_num_inputs(const litenpu_delegate_t *dlg);
 LITENPU_API uint32_t    litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
 
+/* Monitoring Public APIs ----------------------------------------------------------------------- */
+
+#include "litenpu_monitor.h"
+
 #ifdef __cplusplus
 }
 #endif

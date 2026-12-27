@@ -143,6 +143,19 @@ static void npu_sample_core_cycles(struct npu_dev *nd, u32 core_id,
 	spin_unlock_irqrestore(&nd->irq_lock, flags);
 }
 
+void npu_kernel_sample_core_cycles(struct npu_dev *nd, u32 core_id,
+				   u64 *hw_out, u64 *stall_out)
+{
+	if (!nd || core_id >= nd->num_cores || core_id >= LITENPU_MAX_CORES) {
+		if (hw_out)
+			*hw_out = 0ULL;
+		if (stall_out)
+			*stall_out = 0ULL;
+		return;
+	}
+	npu_sample_core_cycles(nd, core_id, hw_out, stall_out);
+}
+
 /*
  * Kernel MMIO write guard for the three register writes that can start or clear a CommandRing
  * activation:
@@ -773,6 +786,12 @@ static bool npu_poll_fence_entry(struct npu_dev *nd, struct npu_fence_entry *fe,
 				item->done   = true;
 				item->status = (prc == LITENPU_POLL_DONE) ?
 					       0 : npu_errno_from_litenpu(prc);
+				if (fe->owner) {
+					if (item->status == 0)
+						atomic64_inc(&fe->owner->completed_jobs);
+					else
+						atomic64_inc(&fe->owner->failed_jobs);
+				}
 				if (cid < nd->num_cores) {
 					item->end_hw_cycles    = cur_hw;
 					item->end_stall_cycles = cur_st;
@@ -1094,6 +1113,7 @@ static void npu_prepare_core_cycle_baseline(struct npu_dev *nd,
 }
 
 static int npu_submit_graph_repeat(struct npu_dev *nd,
+				   struct npu_file *nf,
 				   struct npu_graph *g,
 				   const litenpu_binding_table_t *bt,
 				   const struct npu_ioc_submit *sub,
@@ -1141,6 +1161,8 @@ static int npu_submit_graph_repeat(struct npu_dev *nd,
 					      pre_hw[cid] : 0ULL;
 		items[r].start_stall_cycles = (cid < nd->num_cores && cid < NPU_UAPI_MAX_CORES) ?
 					      pre_st[cid] : 0ULL;
+		if (nf)
+			atomic64_inc(&nf->submitted_jobs);
 	}
 
 	return 0;
@@ -1213,7 +1235,7 @@ long npu_ioctl_submit(struct npu_file *nf, unsigned long arg)
 		return rc;
 	}
 
-	rc = npu_submit_graph_repeat(nd, g, &bt, &ioc, repeat, fe->hw_fences);
+	rc = npu_submit_graph_repeat(nd, nf, g, &bt, &ioc, repeat, fe->hw_fences);
 	npu_graph_put(g);
 	g = NULL;
 	if (rc) {
@@ -1422,7 +1444,7 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 			u32 repeat = npu_submit_effective_repeat(&subs[i]);
 
 			group_graphs[i] = NULL;
-			rc = npu_submit_graph_repeat(nd, g, &group_bts[i], &subs[i],
+			rc = npu_submit_graph_repeat(nd, nf, g, &group_bts[i], &subs[i],
 						     repeat, &group_fe->hw_fences[hf_pos]);
 			npu_graph_put(g);
 			if (rc)
@@ -1475,7 +1497,7 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 				goto err_unwind;
 			}
 
-			rc = npu_submit_graph_repeat(nd, g, &bt, &subs[i], repeat,
+			rc = npu_submit_graph_repeat(nd, nf, g, &bt, &subs[i], repeat,
 						     fe->hw_fences);
 			npu_graph_put(g);
 			if (rc) {

@@ -39,9 +39,13 @@
  *     and reserved-rejected with `-EOPNOTSUPP`; only `NPU_BATCH_GROUP_FENCE`
  *     (bit 1) remains supported (`NPU_BATCH_FLAG_MASK`). Unknown bits are
  *     rejected with `-EINVAL`.
+ *   - Additive v3 telemetry ioctls (`NPU_IOC_QUERY_TELEMETRY`, `NPU_IOC_QUERY_CLIENTS`)
+ *     expose raw device/per-core/per-client counters via fixed-size, 8-byte aligned
+ *     structs only; existing ioctl numbers and struct layouts are unchanged.
  */
 #define NPU_UAPI_ABI_VERSION    3u
 #define NPU_UAPI_MAX_CORES      NPU_CONTRACT_MAX_CORES
+#define NPU_UAPI_MAX_CLIENTS    1024u
 #define NPU_UAPI_MAX_BINDINGS   8u
 #define NPU_UAPI_MAX_DESCS      65536u
 #define NPU_UAPI_MAX_RELOCS     4096u
@@ -55,6 +59,11 @@
 #define NPU_SPACE_OUTPUT        4u
 #define NPU_SPACE_AUX_KV        5u
 #define NPU_SPACE_LUT           6u
+
+/* Bus types reported by `npu_ioc_telemetry.bus_type` */
+#define NPU_BUS_TYPE_UNKNOWN    0u
+#define NPU_BUS_TYPE_PCI        1u
+#define NPU_BUS_TYPE_PLATFORM   2u
 
 /* BO creation flags */
 #define NPU_BO_FLAG_HOST_RW     (1u << 0)
@@ -130,6 +139,69 @@ struct npu_ioc_device_stats {
 	uint64_t total_hw_cycles;
 	uint64_t total_stall_cycles;
 	uint64_t per_core_completed[NPU_UAPI_MAX_CORES];
+};
+
+/*
+ * Raw kernel telemetry (additive UAPI ABI v3). Fixed-size, 8-byte aligned, and
+ * pointer-free so x86_64 and RV32 user space share the exact same layout.
+ */
+struct npu_ioc_core_telemetry {
+	uint64_t busy_cycles;      /* OUT: cumulative hardware busy cycles */
+	uint64_t stall_cycles;     /* OUT: cumulative hardware DMA stall cycles */
+	uint64_t completed_jobs;   /* OUT: jobs completed on this core */
+	uint32_t active_jobs;      /* OUT: current active jobs on this core */
+	uint32_t in_flight_descs;  /* OUT: sw_wptr - hw_rptr descriptors in flight */
+	uint32_t queued_descs;     /* OUT: software-deferred queued descriptors */
+	uint32_t watchdog_resets;  /* OUT: automatic core resets */
+	uint32_t reset_epoch;      /* OUT: per-core reset/recovery epoch */
+	uint32_t reserved0;
+	uint32_t reserved1;
+	uint32_t reserved2;
+};
+
+struct npu_ioc_telemetry {
+	uint32_t abi_version;      /* IN: must be NPU_UAPI_ABI_VERSION */
+	uint32_t struct_size;      /* IN: must be sizeof(struct npu_ioc_telemetry) */
+	uint64_t timestamp_ns;     /* OUT: monotonic ktime_get_ns() stamp */
+	uint32_t num_cores;        /* OUT: active NPU core count */
+	uint32_t bus_type;         /* OUT: NPU_BUS_TYPE_* */
+	uint64_t mem_total_bytes;  /* OUT: total managed device memory pool */
+	uint64_t mem_free_bytes;   /* OUT: currently free device memory pool */
+	uint64_t h2c_bytes;        /* OUT: cumulative host-to-device DMA bytes */
+	uint64_t c2h_bytes;        /* OUT: cumulative device-to-host DMA bytes */
+	uint64_t submitted_jobs;   /* OUT: jobs submitted */
+	uint64_t completed_jobs;   /* OUT: jobs completed successfully */
+	uint64_t failed_jobs;      /* OUT: jobs failed */
+	uint32_t active_jobs;      /* OUT: current active jobs across cores */
+	uint32_t peak_qdepth;      /* OUT: peak queue depth */
+	uint32_t watchdog_resets;  /* OUT: automatic core resets */
+	uint32_t reserved0;
+	uint32_t reserved1;        /* reserved: keeps cores[] 8-byte aligned (552B total) */
+	struct npu_ioc_core_telemetry cores[NPU_UAPI_MAX_CORES];
+};
+
+/* Per-open-file raw telemetry record (168 bytes, 8-byte aligned). */
+struct npu_ioc_client_telemetry {
+	uint32_t tgid;             /* OUT: thread-group (process) id */
+	uint32_t pid;              /* OUT: thread id of the open() caller */
+	char     comm[16];         /* OUT: NUL-padded task command name */
+	uint64_t memory_bytes;     /* OUT: allocated/pinned BO bytes */
+	uint64_t bo_count;         /* OUT: live BO handle count */
+	uint64_t submitted_jobs;   /* OUT: submitted HW fence items */
+	uint64_t completed_jobs;   /* OUT: completed HW fence items */
+	uint64_t failed_jobs;      /* OUT: failed HW fence items */
+	uint32_t active_jobs;      /* OUT: currently pending HW fence items */
+	uint32_t reserved0;
+	uint64_t per_core_busy_cycles[NPU_UAPI_MAX_CORES];
+	uint32_t per_core_active_jobs[NPU_UAPI_MAX_CORES];
+};
+
+struct npu_ioc_clients_query {
+	uint64_t clients_ptr;      /* IN: user ptr to max_clients records (0 if max=0) */
+	uint32_t max_clients;      /* IN: record capacity (<= NPU_UAPI_MAX_CLIENTS) */
+	uint32_t num_clients;      /* OUT: total active open files (short-write count) */
+	uint32_t abi_version;      /* IN: must be NPU_UAPI_ABI_VERSION */
+	uint32_t struct_size;      /* IN: must be sizeof(struct npu_ioc_clients_query) */
 };
 
 /* Buffer Object (BO) Structures ---------------------------------------------------------------- */
@@ -267,6 +339,8 @@ struct npu_ioc_wait {
 
 #define NPU_IOC_QUERY_DEVICE     _IOR(NPU_IOC_MAGIC, 0x00, struct npu_ioc_device_info)
 #define NPU_IOC_QUERY_STATS      _IOR(NPU_IOC_MAGIC, 0x01, struct npu_ioc_device_stats)
+#define NPU_IOC_QUERY_TELEMETRY  _IOWR(NPU_IOC_MAGIC, 0x02, struct npu_ioc_telemetry)
+#define NPU_IOC_QUERY_CLIENTS    _IOWR(NPU_IOC_MAGIC, 0x03, struct npu_ioc_clients_query)
 
 #define NPU_IOC_BO_CREATE        _IOWR(NPU_IOC_MAGIC, 0x10, struct npu_ioc_bo_create)
 #define NPU_IOC_BO_DESTROY       _IOW(NPU_IOC_MAGIC,  0x11, struct npu_ioc_bo_destroy)
