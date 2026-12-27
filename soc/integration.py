@@ -1197,7 +1197,7 @@ def add_litenpu(
     vram_bytes: int | None = None,
     mem_is_device_local: bool = False,
     dma_phys_offset: int | None = None,
-    phys_addr_width: int = PHYS_ADDR_BITS,
+    phys_addr_width: int | None = None,
     w4_dsp_lanes: int | str = "auto",
     small_ram_style: str = "auto",
     m_axi = None,
@@ -1207,7 +1207,11 @@ def add_litenpu(
     resize_max_pixel_bytes: int = 1024,
     drain_lanes_override: int | None = None,
 ) -> LiteNPUCore:
-    """Attach a `LiteNPUCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance."""
+    """Attach a `LiteNPUCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance.
+
+    `phys_addr_width=None` infers the physical address width from a supplied
+    `m_axi.address_width` in AXI mode, or defaults to `PHYS_ADDR_BITS` (48) otherwise.
+    """
     csr_handler = getattr(soc, "csr", None)
     csr_dw = getattr(csr_handler, "data_width", None)
     if csr_dw is None:
@@ -1256,12 +1260,14 @@ def add_litenpu(
                 lanes_n, tile_n, pred_dw, drain_lanes_override
             )
 
+    eff_phys_width = PHYS_ADDR_BITS if phys_addr_width is None else int(phys_addr_width)
+
     if resolved_mode == "axi":
         if m_axi is None:
             eff_dw = 128 if dma_bus_width is None else int(dma_bus_width)
             m_axi = AXIInterface(
                 data_width    = eff_dw,
-                address_width = int(phys_addr_width),
+                address_width = eff_phys_width,
                 addressing    = "byte",
                 id_width      = int(axi_id_width),
                 version       = "axi4",
@@ -1270,6 +1276,8 @@ def add_litenpu(
         else:
             if not isinstance(m_axi, AXIInterface):
                 raise TypeError("LiteNPU mode='axi' requires an AXIInterface instance for m_axi.")
+            if phys_addr_width is None:
+                eff_phys_width = int(m_axi.address_width)
             eff_dw = int(m_axi.data_width)
         eff_simd_k       = min(simd_k, eff_dw // 8)
         eff_vram_bytes   = _infer_soc_vram_bytes(soc, resolved_mode, explicit_vram_bytes=vram_bytes)
@@ -1289,7 +1297,7 @@ def add_litenpu(
             features            = parsed_features,
             supported_dtypes    = supported_dtypes,
             onchip_arena_bytes  = onchip_arena_bytes,
-            phys_addr_width     = phys_addr_width,
+            phys_addr_width     = eff_phys_width,
             mem_is_device_local = bool(mem_is_device_local),
             vram_bytes          = eff_vram_bytes,
             dma_phys_offset     = eff_dma_phys_off,
@@ -1376,7 +1384,7 @@ def add_litenpu(
             features            = parsed_features,
             supported_dtypes    = supported_dtypes,
             onchip_arena_bytes  = onchip_arena_bytes,
-            phys_addr_width     = phys_addr_width,
+            phys_addr_width     = eff_phys_width,
             mem_is_device_local = bool(mem_is_device_local),
             vram_bytes          = eff_vram_bytes,
             dma_phys_offset     = eff_dma_phys_off,
@@ -1435,7 +1443,7 @@ def add_litenpu(
             features            = parsed_features,
             supported_dtypes    = supported_dtypes,
             onchip_arena_bytes  = onchip_arena_bytes,
-            phys_addr_width     = phys_addr_width,
+            phys_addr_width     = eff_phys_width,
             mem_is_device_local = bool(mem_is_device_local),
             vram_bytes          = eff_vram_bytes,
             dma_phys_offset     = eff_dma_phys_off,

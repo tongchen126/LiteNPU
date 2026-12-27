@@ -17,13 +17,14 @@ from litenpu.soc.integration import (
     LiteNPUCore,
     add_litenpu,
 )
-from litenpu.soc.pcie_bridge import MSIPulseRearmAdapter, VRAMDMABridge
+from litenpu.soc.pcie_bridge import MSIPulseRearmAdapter, VRAMDMAAXIBridge, VRAMDMABridge
 
 __all__ = [
     "LITENPU_PCIE_BOARD_GPIO_SLOT",
     "LITENPU_PCIE_CSR_PAGE_BYTES",
     "LiteNPUCore",
     "MSIPulseRearmAdapter",
+    "VRAMDMAAXIBridge",
     "VRAMDMABridge",
     "add_litenpu",
     "add_litenpu_jtag_cable",

@@ -11,6 +11,7 @@ from migen import *
 from litex.gen import *
 from litex.soc.interconnect import stream
 from litex.soc.interconnect.csr import *
+from litex.soc.interconnect.axi.axi_full import AXIInterface
 
 from litedram.common import LiteDRAMNativePort
 from litedram.frontend.dma import LiteDRAMDMAReader, LiteDRAMDMAWriter
@@ -469,6 +470,666 @@ class VRAMDMABridge(LiteXModule, AutoCSR):
         c2h_fsm.act("ABORT_DRAIN",
             If(~rd_has_pending,
                 NextValue(c2h_aborted, 0),
+                NextState("IDLE"),
+            ),
+        )
+
+
+# Standard-AXI4 PCIe <-> VRAM DMA Bridge (`VRAMDMAAXIBridge`) -------------------------------------
+
+class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
+    """High-bandwidth 128-bit standard AXI4 master VRAM DMA bridge for PCIe host DMA.
+
+    Implements the exact same CSR bank/register/field layout and byte offsets as `VRAMDMABridge`
+    (`h2c_base_lo`, `h2c_base_hi`, `h2c_length`, `h2c_ctrl`, `h2c_status`, `c2h_*`) while issuing
+    standard AXI4 `INCR` full-width bursts instead of LiteDRAM native commands:
+
+      - 128-bit (`16 B`) master data width by default, matching `LitePCIeDMA` stream width and the
+        driver's 16-byte alignment contract. Use an external `AXIUpConverter` for wider memories.
+      - 64-bit byte base + 32-bit length validation: beat alignment, non-zero length, `vram_bytes`
+        capacity and internal address-space bounds are checked before any AXI transaction; invalid
+        starts latch `status.err` while keeping `busy = 0` and no AXI channel activity.
+      - Every burst is `INCR`, full-width (`size = 4`), `<= 256` beats, and independently split on
+        4 KiB boundaries of the VRAM/AXI byte address (even when the host PCIe batch spans multiple
+        VRAM pages).
+      - H2C buffers host stream beats in a `fifo_depth` FIFO and issues AW/W concurrently (robust
+        against slaves accepting AW or W first); `done` asserts only after every W beat is accepted
+        and every B response has completed.
+      - C2H issues AR bursts with bounded outstanding beats, backpressures R through a `fifo_depth`
+        FIFO, streams `first`/`last`-framed data to the PCIe sink, and completes only after all R
+        beats are consumed/sent and no reads remain in flight.
+      - Abort stops new AW/AR/W bursts, safely terminates an already-committed write burst using
+        zero-strobe beats, and drains all in-flight B/R responses before clearing `busy`.
+      - Non-zero `RRESP`/`BRESP` latches `status.err`.
+    """
+
+    def __init__(
+        self,
+        m_axi           = None,
+        pcie_dma        = None,
+        *,
+        data_width: int = 128,
+        address_width: int | None = None,
+        id_width: int = 1,
+        pcie_source     = None,
+        pcie_sink       = None,
+        fifo_depth: int = 32,
+        vram_bytes: int = 0,
+    ):
+        if int(data_width) != 128:
+            raise ValueError(
+                f"VRAMDMAAXIBridge data_width ({data_width}) must be 128 (16-byte PCIe alignment contract)."
+            )
+        if m_axi is None:
+            addr_limit_bits = 48 if address_width is None else int(address_width)
+            if addr_limit_bits < 12 or addr_limit_bits > 64:
+                raise ValueError(f"VRAMDMAAXIBridge address_width ({addr_limit_bits}) must be in [12..64].")
+            m_axi = AXIInterface(
+                data_width    = int(data_width),
+                address_width = addr_limit_bits,
+                addressing    = "byte",
+                id_width      = int(id_width),
+                version       = "axi4",
+            )
+        else:
+            if not isinstance(m_axi, AXIInterface):
+                raise TypeError("VRAMDMAAXIBridge requires an AXIInterface instance for m_axi.")
+            if m_axi.version != "axi4":
+                raise ValueError(f"VRAMDMAAXIBridge requires an AXI4 interface (got {m_axi.version!r}).")
+            if m_axi.addressing != "byte":
+                raise ValueError(f"VRAMDMAAXIBridge requires byte addressing (got {m_axi.addressing!r}).")
+            if int(m_axi.data_width) != int(data_width):
+                raise ValueError(
+                    f"m_axi.data_width ({m_axi.data_width}) != VRAMDMAAXIBridge data_width ({data_width})."
+                )
+            if address_width is None:
+                addr_limit_bits = int(m_axi.address_width)
+            else:
+                addr_limit_bits = int(address_width)
+                if addr_limit_bits < 12 or addr_limit_bits > 64:
+                    raise ValueError(f"VRAMDMAAXIBridge address_width ({addr_limit_bits}) must be in [12..64].")
+                if int(m_axi.address_width) < addr_limit_bits:
+                    raise ValueError(
+                        f"m_axi.address_width ({m_axi.address_width}) < address_width ({addr_limit_bits})."
+                    )
+        if int(fifo_depth) <= 0:
+            raise ValueError(f"fifo_depth ({fifo_depth}) must be > 0.")
+        if int(vram_bytes) < 0:
+            raise ValueError(f"vram_bytes ({vram_bytes}) must be >= 0.")
+
+        dw            = int(m_axi.data_width)
+        phys_aw       = int(m_axi.address_width)
+        beat_bytes    = dw // 8
+        beat_shift    = log2_int(beat_bytes)
+        fifo_depth    = int(fifo_depth)
+        vram_bytes    = int(vram_bytes)
+
+        if pcie_dma is not None:
+            if hasattr(pcie_dma, "data_width") and int(pcie_dma.data_width) != dw:
+                raise ValueError(
+                    f"pcie_dma.data_width ({pcie_dma.data_width}) != AXI data_width ({dw})."
+                )
+            if pcie_source is None and hasattr(pcie_dma, "source"):
+                pcie_source = pcie_dma.source
+            if pcie_sink is None and hasattr(pcie_dma, "sink"):
+                pcie_sink = pcie_dma.sink
+
+        if pcie_source is not None and len(pcie_source.data) != dw:
+            raise ValueError(f"pcie_source data width ({len(pcie_source.data)}) != AXI data_width ({dw}).")
+        if pcie_sink is not None and len(pcie_sink.data) != dw:
+            raise ValueError(f"pcie_sink data width ({len(pcie_sink.data)}) != AXI data_width ({dw}).")
+
+        self.m_axi          = m_axi
+        self.data_width     = dw
+        self.beat_bytes     = beat_bytes
+        self.vram_bytes     = vram_bytes
+        self.address_width  = phys_aw
+        self.addr_limit_bits = addr_limit_bits
+
+        # Internal stream endpoints (`h2c_sink`: PCIe -> VRAM, `c2h_source`: VRAM -> PCIe).
+        self.h2c_sink   = stream.Endpoint(_dma_stream_layout(dw))
+        self.c2h_source = stream.Endpoint(_dma_stream_layout(dw))
+        self.pcie_source = pcie_source if pcie_source is not None else self.h2c_sink
+        self.pcie_sink   = pcie_sink   if pcie_sink   is not None else self.c2h_source
+
+        # H2C Control & Status CSRs (exact parity with `VRAMDMABridge`; 64-bit byte base + 32-bit length).
+        self.h2c_base_lo = CSRStorage(
+            32, reset=0,
+            description="Low 32 bits of 64-bit H2C destination VRAM physical byte base address.",
+        )
+        self.h2c_base_hi = CSRStorage(
+            32, reset=0,
+            description="High 32 bits of 64-bit H2C destination VRAM physical byte base address.",
+        )
+        self.h2c_length = CSRStorage(
+            32, reset=0,
+            description="H2C transfer length in bytes (must be non-zero and beat-aligned).",
+        )
+        self.h2c_ctrl = CSRStorage(fields=[
+            CSRField("start", offset=0, size=1, pulse=True, description="Pulse 1 to validate parameters and start H2C transfer."),
+            CSRField("abort", offset=1, size=1, pulse=True, description="Pulse 1 to abort active H2C transfer, drain accepted DRAM writes, and clear status."),
+        ])
+        self.h2c_status = CSRStatus(fields=[
+            CSRField("busy", offset=0, size=1, description="1 while H2C is transferring beats or draining the DRAM write FIFO."),
+            CSRField("done", offset=1, size=1, description="1 when the last H2C transfer completed and DRAM write FIFO fully drained."),
+            CSRField("err",  offset=2, size=1, description="1 if H2C `start` was rejected due to alignment, zero-length, or VRAM/address overflow."),
+        ])
+
+        # C2H Control & Status CSRs (exact parity with `VRAMDMABridge`).
+        self.c2h_base_lo = CSRStorage(
+            32, reset=0,
+            description="Low 32 bits of 64-bit C2H source VRAM physical byte base address.",
+        )
+        self.c2h_base_hi = CSRStorage(
+            32, reset=0,
+            description="High 32 bits of 64-bit C2H source VRAM physical byte base address.",
+        )
+        self.c2h_length = CSRStorage(
+            32, reset=0,
+            description="C2H transfer length in bytes (must be non-zero and beat-aligned).",
+        )
+        self.c2h_ctrl = CSRStorage(fields=[
+            CSRField("start", offset=0, size=1, pulse=True, description="Pulse 1 to validate parameters and start C2H transfer."),
+            CSRField("abort", offset=1, size=1, pulse=True, description="Pulse 1 to abort active C2H transfer, drain in-flight DRAM reads, and clear status."),
+        ])
+        self.c2h_status = CSRStatus(fields=[
+            CSRField("busy", offset=0, size=1, description="1 while C2H is issuing DRAM reads, forwarding payload beats, or draining aborted reads."),
+            CSRField("done", offset=1, size=1, description="1 when all C2H DRAM read commands and PCIe sink payload beats have completed."),
+            CSRField("err",  offset=2, size=1, description="1 if C2H `start` was rejected due to alignment, zero-length, or VRAM/address overflow."),
+        ])
+
+        # External PCIe stream wiring when `pcie_dma` or explicit endpoints were provided.
+        if pcie_source is not None:
+            self.comb += pcie_source.connect(self.h2c_sink)
+        if pcie_sink is not None:
+            self.comb += self.c2h_source.connect(pcie_sink)
+
+        # Constant AXI4 Master Tie-Offs ------------------------------------------------------------
+        self.comb += [
+            m_axi.aw.burst.eq(0b01),
+            m_axi.aw.size.eq(beat_shift),
+            m_axi.aw.lock.eq(0),
+            m_axi.aw.prot.eq(0),
+            m_axi.aw.cache.eq(0),
+            m_axi.aw.qos.eq(0),
+            m_axi.aw.region.eq(0),
+            m_axi.aw.id.eq(0),
+            m_axi.aw.dest.eq(0),
+            m_axi.aw.user.eq(0),
+            m_axi.aw.first.eq(0),
+            m_axi.aw.last.eq(0),
+
+            m_axi.w.id.eq(0),
+            m_axi.w.dest.eq(0),
+            m_axi.w.user.eq(0),
+            m_axi.w.first.eq(0),
+
+            m_axi.ar.burst.eq(0b01),
+            m_axi.ar.size.eq(beat_shift),
+            m_axi.ar.lock.eq(0),
+            m_axi.ar.prot.eq(0),
+            m_axi.ar.cache.eq(0),
+            m_axi.ar.qos.eq(0),
+            m_axi.ar.region.eq(0),
+            m_axi.ar.id.eq(0),
+            m_axi.ar.dest.eq(0),
+            m_axi.ar.user.eq(0),
+            m_axi.ar.first.eq(0),
+            m_axi.ar.last.eq(0),
+
+            m_axi.b.ready.eq(1),
+        ]
+
+        # 64-Bit Byte Address Validation Helpers ---------------------------------------------------
+        max_byte_bound = min(1 << addr_limit_bits, vram_bytes) if vram_bytes > 0 else (1 << addr_limit_bits)
+        calc_bits      = max(66, phys_aw + 3, bits_for(max_byte_bound) + 2)
+        limit_const    = Constant(max_byte_bound, calc_bits)
+        full_strb      = Constant((1 << beat_bytes) - 1, beat_bytes)
+        beats_4k_max   = 1 << (12 - beat_shift)
+
+        # H2C address/length checks.
+        h2c_base_bytes = Signal(64)
+        h2c_base_ext   = Signal(calc_bits)
+        h2c_end_ext    = Signal(calc_bits)
+        h2c_cnt_beats  = Signal(32 - beat_shift)
+        h2c_empty      = Signal()
+        h2c_unaligned  = Signal()
+        h2c_oob        = Signal()
+        h2c_invalid    = Signal()
+
+        self.comb += [
+            h2c_base_bytes.eq(Cat(self.h2c_base_lo.storage, self.h2c_base_hi.storage)),
+            h2c_base_ext.eq(h2c_base_bytes),
+            h2c_end_ext.eq(h2c_base_ext + self.h2c_length.storage),
+            h2c_cnt_beats.eq(self.h2c_length.storage[beat_shift:]),
+            h2c_empty.eq(self.h2c_length.storage == 0),
+            h2c_unaligned.eq(
+                (h2c_base_bytes[:beat_shift] != 0) | (self.h2c_length.storage[:beat_shift] != 0)
+            ),
+            h2c_oob.eq((h2c_base_ext >= limit_const) | (h2c_end_ext > limit_const)),
+            h2c_invalid.eq(h2c_empty | h2c_unaligned | h2c_oob),
+        ]
+
+        # C2H address/length checks.
+        c2h_base_bytes = Signal(64)
+        c2h_base_ext   = Signal(calc_bits)
+        c2h_end_ext    = Signal(calc_bits)
+        c2h_cnt_beats  = Signal(32 - beat_shift)
+        c2h_empty      = Signal()
+        c2h_unaligned  = Signal()
+        c2h_oob        = Signal()
+        c2h_invalid    = Signal()
+
+        self.comb += [
+            c2h_base_bytes.eq(Cat(self.c2h_base_lo.storage, self.c2h_base_hi.storage)),
+            c2h_base_ext.eq(c2h_base_bytes),
+            c2h_end_ext.eq(c2h_base_ext + self.c2h_length.storage),
+            c2h_cnt_beats.eq(self.c2h_length.storage[beat_shift:]),
+            c2h_empty.eq(self.c2h_length.storage == 0),
+            c2h_unaligned.eq(
+                (c2h_base_bytes[:beat_shift] != 0) | (self.c2h_length.storage[:beat_shift] != 0)
+            ),
+            c2h_oob.eq((c2h_base_ext >= limit_const) | (c2h_end_ext > limit_const)),
+            c2h_invalid.eq(c2h_empty | c2h_unaligned | c2h_oob),
+        ]
+
+        # H2C Datapath & Strict Write-Drain FSM ----------------------------------------------------
+        self.h2c_fifo = ResetInserter()(
+            stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=False)
+        )
+        h2c_fifo = self.h2c_fifo
+
+        h2c_done_reg      = Signal()
+        h2c_err_reg       = Signal()
+        h2c_aborting      = Signal()
+        h2c_cur_addr      = Signal(calc_bits)
+        h2c_rem_beats     = Signal(32 - beat_shift)
+        h2c_in_rem_beats  = Signal(32 - beat_shift)
+        h2c_aw_addr_reg   = Signal(phys_aw)
+        h2c_aw_len_reg    = Signal(8)
+        h2c_aw_pending    = Signal()
+        h2c_burst_w_beats = Signal(9)
+        h2c_w_buf_valid   = Signal()
+        h2c_w_buf_data    = Signal(dw, reset_less=True)
+        h2c_w_buf_strb    = Signal(beat_bytes, reset_less=True)
+        h2c_w_buf_last    = Signal(reset_less=True)
+        h2c_b_pending     = Signal(32)
+
+        h2c_beats_to_4k    = Signal(12)
+        h2c_burst_cap      = Signal(9)
+        h2c_burst_beats    = Signal(9)
+        h2c_abort_req      = Signal()
+        h2c_stream_en      = Signal()
+        h2c_in_fire        = Signal()
+        h2c_aw_fire        = Signal()
+        h2c_w_fire         = Signal()
+        h2c_b_fire         = Signal()
+        h2c_w_can_load     = Signal()
+        h2c_w_load_fifo    = Signal()
+        h2c_w_load_zero    = Signal()
+        h2c_burst_done     = Signal()
+        h2c_abort_drained  = Signal()
+        h2c_start_valid    = Signal()
+        h2c_err_clear      = Signal()
+        h2c_err_set        = Signal()
+
+        self.h2c_fsm = h2c_fsm = FSM(reset_state="IDLE")
+
+        self.comb += [
+            h2c_beats_to_4k.eq(Constant(beats_4k_max, 12) - h2c_cur_addr[beat_shift:12]),
+            h2c_burst_cap.eq(Mux(h2c_beats_to_4k > 256, Constant(256, 9), h2c_beats_to_4k[:9])),
+            h2c_burst_beats.eq(Mux(h2c_rem_beats > h2c_burst_cap, h2c_burst_cap, h2c_rem_beats[:9])),
+
+            h2c_abort_req.eq(h2c_aborting | self.h2c_ctrl.fields.abort),
+            h2c_start_valid.eq(
+                h2c_fsm.ongoing("IDLE") & self.h2c_ctrl.fields.start &
+                ~self.h2c_ctrl.fields.abort & ~h2c_invalid
+            ),
+
+            # H2C host stream -> input FIFO (only while active and below the transfer beat count).
+            h2c_stream_en.eq(
+                ~h2c_fsm.ongoing("IDLE") & ~h2c_fsm.ongoing("ABORT_DRAIN") &
+                ~h2c_aborting & ~self.h2c_ctrl.fields.abort &
+                (h2c_in_rem_beats != 0)
+            ),
+            h2c_fifo.sink.valid.eq(self.h2c_sink.valid & h2c_stream_en),
+            h2c_fifo.sink.data.eq(self.h2c_sink.data),
+            h2c_fifo.sink.first.eq(0),
+            h2c_fifo.sink.last.eq(0),
+            self.h2c_sink.ready.eq(h2c_fifo.sink.ready & h2c_stream_en),
+            h2c_in_fire.eq(self.h2c_sink.valid & self.h2c_sink.ready),
+            h2c_fifo.reset.eq(
+                h2c_fsm.ongoing("IDLE") | h2c_aborting | self.h2c_ctrl.fields.abort
+            ),
+
+            # AXI write address channel.
+            m_axi.aw.valid.eq(h2c_aw_pending),
+            m_axi.aw.addr.eq(h2c_aw_addr_reg),
+            m_axi.aw.len.eq(h2c_aw_len_reg),
+            h2c_aw_fire.eq(m_axi.aw.valid & m_axi.aw.ready),
+            h2c_b_fire.eq(m_axi.b.valid & m_axi.b.ready),
+
+            # AXI write data channel (stable 1-beat output buffer; zero-strobe abort termination).
+            h2c_w_fire.eq(m_axi.w.valid & m_axi.w.ready),
+            h2c_w_can_load.eq(~h2c_w_buf_valid | h2c_w_fire),
+            m_axi.w.valid.eq(h2c_w_buf_valid),
+            m_axi.w.data.eq(h2c_w_buf_data),
+            m_axi.w.strb.eq(h2c_w_buf_strb),
+            m_axi.w.last.eq(h2c_w_buf_last),
+            h2c_fifo.source.ready.eq(
+                h2c_fsm.ongoing("ISSUE") & h2c_w_can_load &
+                (h2c_burst_w_beats != 0) & ~h2c_abort_req
+            ),
+            h2c_w_load_fifo.eq(h2c_fifo.source.ready & h2c_fifo.source.valid),
+            h2c_w_load_zero.eq(
+                h2c_fsm.ongoing("ISSUE") & h2c_w_can_load &
+                (h2c_burst_w_beats != 0) & h2c_abort_req
+            ),
+
+            h2c_burst_done.eq(~h2c_aw_pending & (h2c_burst_w_beats == 0) & ~h2c_w_buf_valid),
+            h2c_abort_drained.eq(
+                ~h2c_aw_pending & (h2c_burst_w_beats == 0) & ~h2c_w_buf_valid &
+                (h2c_b_pending == 0)
+            ),
+
+            h2c_err_clear.eq(
+                (h2c_fsm.ongoing("IDLE") & (
+                    (self.h2c_ctrl.fields.start & ~h2c_invalid) | self.h2c_ctrl.fields.abort
+                )) |
+                (~h2c_fsm.ongoing("IDLE") & (self.h2c_ctrl.fields.abort | h2c_aborting))
+            ),
+            h2c_err_set.eq(
+                (h2c_fsm.ongoing("IDLE") & self.h2c_ctrl.fields.start &
+                 ~self.h2c_ctrl.fields.abort & h2c_invalid) |
+                (~h2c_fsm.ongoing("IDLE") & ~self.h2c_ctrl.fields.abort & ~h2c_aborting &
+                 h2c_b_fire & (m_axi.b.resp != 0))
+            ),
+
+            self.h2c_status.fields.busy.eq(~h2c_fsm.ongoing("IDLE")),
+            self.h2c_status.fields.done.eq(h2c_done_reg),
+            self.h2c_status.fields.err.eq(h2c_err_reg),
+        ]
+
+        self.sync += [
+            If(h2c_start_valid,
+                h2c_in_rem_beats.eq(h2c_cnt_beats),
+            ).Elif(h2c_in_fire,
+                h2c_in_rem_beats.eq(h2c_in_rem_beats - 1),
+            ),
+            If(h2c_aw_fire & (~h2c_b_fire | (h2c_b_pending == 0)),
+                h2c_b_pending.eq(h2c_b_pending + 1),
+            ).Elif(~h2c_aw_fire & h2c_b_fire & (h2c_b_pending != 0),
+                h2c_b_pending.eq(h2c_b_pending - 1),
+            ),
+            If(h2c_err_clear,
+                h2c_err_reg.eq(0),
+            ).Elif(h2c_err_set,
+                h2c_err_reg.eq(1),
+            ),
+        ]
+
+        h2c_fsm.act("IDLE",
+            NextValue(h2c_aborting, 0),
+            If(self.h2c_ctrl.fields.abort,
+                NextValue(h2c_done_reg, 0),
+                NextValue(h2c_aw_pending, 0),
+                NextValue(h2c_burst_w_beats, 0),
+                NextValue(h2c_w_buf_valid, 0),
+            ).Elif(self.h2c_ctrl.fields.start,
+                NextValue(h2c_done_reg, 0),
+                If(~h2c_invalid,
+                    NextValue(h2c_cur_addr, h2c_base_ext),
+                    NextValue(h2c_rem_beats, h2c_cnt_beats),
+                    NextValue(h2c_aw_pending, 0),
+                    NextValue(h2c_burst_w_beats, 0),
+                    NextValue(h2c_w_buf_valid, 0),
+                    NextState("PREP"),
+                ),
+            ),
+        )
+
+        h2c_fsm.act("PREP",
+            If(h2c_abort_req,
+                NextValue(h2c_aborting, 1),
+                NextState("ABORT_DRAIN"),
+            ).Else(
+                NextValue(h2c_aw_addr_reg, h2c_cur_addr[:phys_aw]),
+                NextValue(h2c_aw_len_reg, (h2c_burst_beats - 1)[:8]),
+                NextValue(h2c_aw_pending, 1),
+                NextValue(h2c_burst_w_beats, h2c_burst_beats),
+                NextValue(h2c_w_buf_valid, 0),
+                NextValue(h2c_cur_addr, h2c_cur_addr + (h2c_burst_beats << beat_shift)),
+                NextValue(h2c_rem_beats, h2c_rem_beats - h2c_burst_beats),
+                NextState("ISSUE"),
+            ),
+        )
+
+        h2c_fsm.act("ISSUE",
+            If(h2c_abort_req,
+                NextValue(h2c_aborting, 1),
+            ),
+            If(h2c_aw_fire,
+                NextValue(h2c_aw_pending, 0),
+            ),
+            If(h2c_w_load_fifo | h2c_w_load_zero,
+                NextValue(h2c_w_buf_valid, 1),
+                NextValue(h2c_w_buf_data, Mux(h2c_w_load_zero, 0, h2c_fifo.source.data)),
+                NextValue(h2c_w_buf_strb, Mux(h2c_w_load_zero, 0, full_strb)),
+                NextValue(h2c_w_buf_last, h2c_burst_w_beats == 1),
+                NextValue(h2c_burst_w_beats, h2c_burst_w_beats - 1),
+            ).Elif(h2c_w_fire,
+                NextValue(h2c_w_buf_valid, 0),
+            ),
+            If(h2c_burst_done,
+                If(h2c_abort_req,
+                    NextState("ABORT_DRAIN"),
+                ).Elif(h2c_rem_beats == 0,
+                    NextState("WAIT_B"),
+                ).Else(
+                    NextState("PREP"),
+                ),
+            ),
+        )
+
+        h2c_fsm.act("WAIT_B",
+            If(h2c_abort_req,
+                NextValue(h2c_aborting, 1),
+                NextValue(h2c_done_reg, 0),
+                NextState("ABORT_DRAIN"),
+            ).Elif(h2c_b_pending == 0,
+                NextValue(h2c_done_reg, 1),
+                NextState("IDLE"),
+            ),
+        )
+
+        h2c_fsm.act("ABORT_DRAIN",
+            If(h2c_abort_drained,
+                NextValue(h2c_aborting, 0),
+                NextValue(h2c_done_reg, 0),
+                NextState("IDLE"),
+            ),
+        )
+
+        # C2H Datapath & Bounded-Outstanding Read/Drain FSM ---------------------------------------
+        self.c2h_fifo = ResetInserter()(
+            stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=False)
+        )
+        c2h_fifo = self.c2h_fifo
+
+        c2h_done_reg       = Signal()
+        c2h_err_reg        = Signal()
+        c2h_aborting       = Signal()
+        c2h_cur_addr       = Signal(calc_bits)
+        c2h_ar_rem_beats   = Signal(32 - beat_shift)
+        c2h_out_rem_beats  = Signal(32 - beat_shift)
+        c2h_out_first      = Signal()
+        c2h_ar_addr_reg    = Signal(phys_aw)
+        c2h_ar_len_reg     = Signal(8)
+        c2h_ar_beats_reg   = Signal(9)
+        c2h_ar_pending     = Signal()
+        c2h_rd_inflight    = Signal(16)
+
+        c2h_beats_to_4k   = Signal(12)
+        c2h_burst_cap     = Signal(9)
+        c2h_burst_beats   = Signal(9)
+        c2h_abort_req     = Signal()
+        c2h_drain_now     = Signal()
+        c2h_r_normal      = Signal()
+        c2h_ar_fire       = Signal()
+        c2h_r_fire        = Signal()
+        c2h_out_fire      = Signal()
+        c2h_out_active    = Signal()
+        c2h_complete      = Signal()
+        c2h_start_valid   = Signal()
+        c2h_ar_add        = Signal(16)
+        c2h_r_sub         = Signal(16)
+        c2h_err_clear     = Signal()
+        c2h_err_set       = Signal()
+
+        self.c2h_fsm = c2h_fsm = FSM(reset_state="IDLE")
+
+        self.comb += [
+            c2h_beats_to_4k.eq(Constant(beats_4k_max, 12) - c2h_cur_addr[beat_shift:12]),
+            c2h_burst_cap.eq(Mux(c2h_beats_to_4k > 256, Constant(256, 9), c2h_beats_to_4k[:9])),
+            c2h_burst_beats.eq(Mux(c2h_ar_rem_beats > c2h_burst_cap, c2h_burst_cap, c2h_ar_rem_beats[:9])),
+
+            c2h_abort_req.eq(c2h_aborting | self.c2h_ctrl.fields.abort),
+            c2h_start_valid.eq(
+                c2h_fsm.ongoing("IDLE") & self.c2h_ctrl.fields.start &
+                ~self.c2h_ctrl.fields.abort & ~c2h_invalid
+            ),
+            c2h_drain_now.eq(
+                ~c2h_fsm.ongoing("IDLE") &
+                (c2h_fsm.ongoing("ABORT_DRAIN") | c2h_aborting | self.c2h_ctrl.fields.abort)
+            ),
+
+            # AXI read address channel.
+            m_axi.ar.valid.eq(c2h_ar_pending),
+            m_axi.ar.addr.eq(c2h_ar_addr_reg),
+            m_axi.ar.len.eq(c2h_ar_len_reg),
+            c2h_ar_fire.eq(m_axi.ar.valid & m_axi.ar.ready),
+
+            # AXI read data channel: FIFO sink normally, forced discard during abort/drain.
+            c2h_r_normal.eq(c2h_fsm.ongoing("RUN") & ~c2h_drain_now & (c2h_rd_inflight != 0)),
+            c2h_fifo.sink.valid.eq(m_axi.r.valid & c2h_r_normal),
+            c2h_fifo.sink.data.eq(m_axi.r.data),
+            c2h_fifo.sink.first.eq(0),
+            c2h_fifo.sink.last.eq(0),
+            m_axi.r.ready.eq(
+                Mux(c2h_drain_now, 1, c2h_fifo.sink.ready & (c2h_rd_inflight != 0))
+            ),
+            c2h_r_fire.eq(m_axi.r.valid & m_axi.r.ready),
+            c2h_fifo.reset.eq(c2h_fsm.ongoing("IDLE") | c2h_drain_now),
+
+            # Stream output to PCIe C2H sink with first/last framing.
+            c2h_out_active.eq(
+                c2h_fsm.ongoing("RUN") & ~c2h_drain_now & (c2h_out_rem_beats != 0)
+            ),
+            self.c2h_source.valid.eq(c2h_fifo.source.valid & c2h_out_active),
+            self.c2h_source.data.eq(c2h_fifo.source.data),
+            self.c2h_source.first.eq(c2h_out_first),
+            self.c2h_source.last.eq(c2h_out_rem_beats == 1),
+            c2h_fifo.source.ready.eq(self.c2h_source.ready & c2h_out_active),
+            c2h_out_fire.eq(self.c2h_source.valid & self.c2h_source.ready),
+
+            c2h_ar_add.eq(Mux(c2h_ar_fire, c2h_ar_beats_reg, 0)),
+            c2h_r_sub.eq(Mux(
+                c2h_r_fire & ((c2h_rd_inflight != 0) | c2h_ar_fire),
+                1, 0
+            )),
+
+            c2h_complete.eq(
+                c2h_fsm.ongoing("RUN") & ~c2h_abort_req &
+                ~c2h_ar_pending & (c2h_ar_rem_beats == 0) &
+                (c2h_rd_inflight == 0) & (c2h_out_rem_beats == 0) &
+                ~c2h_fifo.source.valid & (c2h_fifo.level == 0)
+            ),
+
+            c2h_err_clear.eq(
+                (c2h_fsm.ongoing("IDLE") & (
+                    (self.c2h_ctrl.fields.start & ~c2h_invalid) | self.c2h_ctrl.fields.abort
+                )) |
+                (~c2h_fsm.ongoing("IDLE") & (self.c2h_ctrl.fields.abort | c2h_aborting))
+            ),
+            c2h_err_set.eq(
+                (c2h_fsm.ongoing("IDLE") & self.c2h_ctrl.fields.start &
+                 ~self.c2h_ctrl.fields.abort & c2h_invalid) |
+                (c2h_r_normal & c2h_r_fire & (m_axi.r.resp != 0))
+            ),
+
+            self.c2h_status.fields.busy.eq(~c2h_fsm.ongoing("IDLE")),
+            self.c2h_status.fields.done.eq(c2h_done_reg),
+            self.c2h_status.fields.err.eq(c2h_err_reg),
+        ]
+
+        self.sync += [
+            If(c2h_start_valid,
+                c2h_rd_inflight.eq(0),
+            ).Else(
+                c2h_rd_inflight.eq(c2h_rd_inflight + c2h_ar_add - c2h_r_sub),
+            ),
+            If(c2h_err_clear,
+                c2h_err_reg.eq(0),
+            ).Elif(c2h_err_set,
+                c2h_err_reg.eq(1),
+            ),
+        ]
+
+        c2h_fsm.act("IDLE",
+            NextValue(c2h_aborting, 0),
+            If(self.c2h_ctrl.fields.abort,
+                NextValue(c2h_done_reg, 0),
+                NextValue(c2h_ar_pending, 0),
+                NextValue(c2h_out_first, 0),
+                NextValue(c2h_out_rem_beats, 0),
+            ).Elif(self.c2h_ctrl.fields.start,
+                NextValue(c2h_done_reg, 0),
+                If(~c2h_invalid,
+                    NextValue(c2h_cur_addr, c2h_base_ext),
+                    NextValue(c2h_ar_rem_beats, c2h_cnt_beats),
+                    NextValue(c2h_out_rem_beats, c2h_cnt_beats),
+                    NextValue(c2h_out_first, 1),
+                    NextValue(c2h_ar_pending, 0),
+                    NextState("RUN"),
+                ),
+            ),
+        )
+
+        c2h_fsm.act("RUN",
+            If(c2h_ar_fire,
+                NextValue(c2h_ar_pending, 0),
+            ),
+            If(c2h_out_fire,
+                NextValue(c2h_out_first, 0),
+                NextValue(c2h_out_rem_beats, c2h_out_rem_beats - 1),
+            ),
+            If(c2h_abort_req,
+                NextValue(c2h_aborting, 1),
+                NextValue(c2h_done_reg, 0),
+                NextState("ABORT_DRAIN"),
+            ).Elif(c2h_complete,
+                NextValue(c2h_done_reg, 1),
+                NextState("IDLE"),
+            ).Else(
+                If(~c2h_ar_pending & ~c2h_ar_fire &
+                   (c2h_ar_rem_beats != 0) & (c2h_rd_inflight == 0),
+                    NextValue(c2h_ar_addr_reg, c2h_cur_addr[:phys_aw]),
+                    NextValue(c2h_ar_len_reg, (c2h_burst_beats - 1)[:8]),
+                    NextValue(c2h_ar_beats_reg, c2h_burst_beats),
+                    NextValue(c2h_ar_pending, 1),
+                    NextValue(c2h_cur_addr, c2h_cur_addr + (c2h_burst_beats << beat_shift)),
+                    NextValue(c2h_ar_rem_beats, c2h_ar_rem_beats - c2h_burst_beats),
+                ),
+            ),
+        )
+
+        c2h_fsm.act("ABORT_DRAIN",
+            If(c2h_ar_fire,
+                NextValue(c2h_ar_pending, 0),
+            ),
+            If(~c2h_ar_pending & (c2h_rd_inflight == 0),
+                NextValue(c2h_aborting, 0),
+                NextValue(c2h_done_reg, 0),
                 NextState("IDLE"),
             ),
         )

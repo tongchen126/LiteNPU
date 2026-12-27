@@ -55,6 +55,7 @@ _NPU_PCI_C = _REPO_ROOT / "driver" / "kernel" / "bus" / "npu_pci.c"
 _PCIE_TARGETS = {
     "xc7k70t_litenpu_pcie.py": _REPO_ROOT / "targets" / "xc7k70t_litenpu_pcie.py",
     "rk_xcku5p_litenpu_pcie.py": _REPO_ROOT / "targets" / "rk_xcku5p_litenpu_pcie.py",
+    "rk_xcku5p_litenpu_mig_pcie.py": _REPO_ROOT / "targets" / "rk_xcku5p_litenpu_mig_pcie.py",
 }
 _README_MD = _REPO_ROOT / "README.md"
 _TARGETS_README_MD = _REPO_ROOT / "targets" / "README.md"
@@ -339,6 +340,296 @@ def _bootrom_requant_source_errors(main_text: str) -> list[str]:
     return errors
 
 
+_PP_TOKEN_RE = re.compile(
+    r"\s*(&&|\|\||defined|[A-Za-z_]\w*|0[xX][0-9a-fA-F]+|\d+|[!()])"
+)
+
+
+def _pp_eval(expr: str, macros: set[str]) -> bool:
+    """Evaluate a simple C preprocessor `#if` expression (`defined`, `!`, `&&`, `||`)."""
+    tokens: list[str] = []
+    pos = 0
+    while pos < len(expr):
+        m = _PP_TOKEN_RE.match(expr, pos)
+        if not m:
+            if expr[pos:].strip():
+                raise ValueError(f"unsupported preprocessor expression: {expr!r}")
+            break
+        tokens.append(m.group(1))
+        pos = m.end()
+    idx = 0
+
+    def peek() -> str | None:
+        return tokens[idx] if idx < len(tokens) else None
+
+    def take() -> str:
+        nonlocal idx
+        tok = peek()
+        if tok is None:
+            raise ValueError(f"unexpected end of preprocessor expression: {expr!r}")
+        idx += 1
+        return tok
+
+    def parse_or() -> bool:
+        val = parse_and()
+        while peek() == "||":
+            take()
+            rhs = parse_and()
+            val = val or rhs
+        return val
+
+    def parse_and() -> bool:
+        val = parse_unary()
+        while peek() == "&&":
+            take()
+            rhs = parse_unary()
+            val = val and rhs
+        return val
+
+    def parse_unary() -> bool:
+        tok = peek()
+        if tok == "!":
+            take()
+            return not parse_unary()
+        if tok == "(":
+            take()
+            val = parse_or()
+            if take() != ")":
+                raise ValueError(f"unbalanced preprocessor expression: {expr!r}")
+            return val
+        if tok == "defined":
+            take()
+            if peek() == "(":
+                take()
+                name = take()
+                if take() != ")":
+                    raise ValueError(f"malformed defined() expression: {expr!r}")
+            else:
+                name = take()
+            return name in macros
+        if tok is None:
+            raise ValueError(f"unexpected end of preprocessor expression: {expr!r}")
+        take()
+        if re.fullmatch(r"0[xX][0-9a-fA-F]+|\d+", tok):
+            return int(tok, 0) != 0
+        return tok in macros
+
+    result = parse_or()
+    if idx != len(tokens):
+        raise ValueError(f"trailing tokens in preprocessor expression: {expr!r}")
+    return bool(result)
+
+
+def _pp_active_lines(text: str, macros: set[str]) -> list[str]:
+    """Return the lines active under a synthetic macro set (comments stripped)."""
+    raw_lines = _strip_comments(text).splitlines()
+    logical: list[str] = []
+    buf = ""
+    for line in raw_lines:
+        stripped = line.rstrip()
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        logical.append(buf + line)
+        buf = ""
+    if buf:
+        logical.append(buf)
+
+    active: list[str] = []
+    # Stack entries: [parent_active, any_branch_taken, this_branch_active].
+    stack: list[list[bool]] = []
+    for line in logical:
+        s = line.strip()
+        if s.startswith("#"):
+            m = re.match(r"#\s*([A-Za-z]+)(.*)$", s)
+            if m and m.group(1) in ("if", "ifdef", "ifndef", "elif", "else", "endif"):
+                directive, rest = m.group(1), m.group(2).strip()
+                if directive in ("if", "ifdef", "ifndef"):
+                    parent = stack[-1][2] if stack else True
+                    if directive == "if":
+                        cond = _pp_eval(rest, macros)
+                    elif directive == "ifdef":
+                        cond = rest.split()[0] in macros
+                    else:
+                        cond = rest.split()[0] not in macros
+                    this_active = parent and cond
+                    stack.append([parent, this_active, this_active])
+                elif directive == "elif":
+                    if not stack:
+                        raise ValueError("unmatched #elif")
+                    entry = stack[-1]
+                    parent, any_taken = entry[0], entry[1]
+                    cond = _pp_eval(rest, macros)
+                    this_active = parent and (not any_taken) and cond
+                    entry[1] = any_taken or this_active
+                    entry[2] = this_active
+                elif directive == "else":
+                    if not stack:
+                        raise ValueError("unmatched #else")
+                    entry = stack[-1]
+                    parent, any_taken = entry[0], entry[1]
+                    this_active = parent and (not any_taken)
+                    entry[1] = True
+                    entry[2] = this_active
+                else:  # endif
+                    if not stack:
+                        raise ValueError("unmatched #endif")
+                    stack.pop()
+                continue
+        if stack and not stack[-1][2]:
+            continue
+        active.append(line)
+    if stack:
+        raise ValueError("unterminated preprocessor conditional")
+    return active
+
+
+def _bootrom_mem_ready_source_errors(main_text: str) -> list[str]:
+    """Validate guarded LiteDRAM include + generic mem_status ready path."""
+    errors: list[str] = []
+    cleaned = _strip_comments(main_text)
+
+    def active(macros: set[str]) -> str:
+        return "\n".join(_pp_active_lines(main_text, macros))
+
+    litedram = active({"CSR_SDRAM_BASE"})
+    generic = active({"CSR_MEM_STATUS_BASE"})
+    both = active({"CSR_SDRAM_BASE", "CSR_MEM_STATUS_BASE"})
+    neither = active(set())
+
+    boot_offs = {
+        name for name in _parse_defines(main_text)
+        if re.fullmatch(r"REG_[A-Z0-9_]+_OFF", name)
+    }
+    if boot_offs != set(_BOOTROM_REG_MAP):
+        errors.append(
+            "bootrom REG_*_OFF set mismatch: "
+            f"missing={sorted(set(_BOOTROM_REG_MAP) - boot_offs)} "
+            f"extra={sorted(boot_offs - set(_BOOTROM_REG_MAP))}"
+        )
+
+    csr_mem_tokens = set(re.findall(r"\bCSR_MEM_STATUS_[A-Za-z0-9_]+", cleaned))
+    if csr_mem_tokens != {"CSR_MEM_STATUS_BASE"}:
+        errors.append(f"unexpected CSR_MEM_STATUS_* tokens: {sorted(csr_mem_tokens)}")
+    mem_tokens = set(re.findall(r"\bmem_status_[A-Za-z0-9_]+", cleaned))
+    if mem_tokens != {"mem_status_ready_read"}:
+        errors.append(f"unexpected mem_status_* accessor tokens: {sorted(mem_tokens)}")
+
+    if cleaned.count("<liblitedram/sdram.h>") != 1:
+        errors.append(
+            "main.c must include <liblitedram/sdram.h> exactly once (guarded by CSR_SDRAM_BASE)"
+        )
+    csr_pos = cleaned.find("<generated/csr.h>")
+    sdram_pos = cleaned.find("<liblitedram/sdram.h>")
+    if csr_pos < 0 or (sdram_pos >= 0 and csr_pos > sdram_pos):
+        errors.append("<generated/csr.h> must be included before <liblitedram/sdram.h>")
+    mem_guard_pos = cleaned.find("CSR_MEM_STATUS_BASE")
+    if csr_pos < 0 or (mem_guard_pos >= 0 and csr_pos > mem_guard_pos):
+        errors.append("<generated/csr.h> must be included before CSR_MEM_STATUS_BASE use")
+
+    if "#include <liblitedram/sdram.h>" not in litedram:
+        errors.append("LiteDRAM build must include <liblitedram/sdram.h>")
+    if "sdram_init(" not in litedram:
+        errors.append("LiteDRAM build must call sdram_init()")
+    if "[PCIE-BOOT] SDRAM_INIT:" not in litedram:
+        errors.append("LiteDRAM build must print the existing SDRAM_INIT line")
+    if "mem_status_ready_read(" in litedram or "wait_mem_status_ready(" in litedram:
+        errors.append("LiteDRAM build must not reference mem_status ready helpers")
+    if "MEM_READY:" in litedram:
+        errors.append("LiteDRAM build must not print generic MEM_READY status")
+
+    if "#include <liblitedram/sdram.h>" in generic:
+        errors.append("generic memory-ready build must not include <liblitedram/sdram.h>")
+    if "sdram_init(" in generic:
+        errors.append("generic memory-ready build must not call sdram_init()")
+    if "mem_status_ready_read(" not in generic:
+        errors.append("generic memory-ready build must poll mem_status_ready_read()")
+    if "wait_mem_status_ready(" not in generic:
+        errors.append("generic memory-ready build must call wait_mem_status_ready()")
+    if (
+        "[PCIE-BOOT] MEM_READY: %s" not in generic
+        or '"PASS"' not in generic
+        or '"TIMEOUT"' not in generic
+    ):
+        errors.append("generic memory-ready path must print MEM_READY PASS/TIMEOUT")
+
+    if "sdram_init(" in both:
+        errors.append("generic memory-ready path must take precedence when both CSRs exist")
+    if "mem_status_ready_read(" not in both:
+        errors.append("generic memory-ready path must remain active when both CSRs exist")
+    if any(
+        tok in neither
+        for tok in (
+            "#include <liblitedram/sdram.h>",
+            "mem_status_ready_read(",
+            "sdram_init(",
+            "MEM_READY:",
+            "SDRAM_INIT:",
+        )
+    ):
+        errors.append("memory bring-up paths must be entirely guarded")
+
+    defs = _parse_defines(main_text)
+    timeout_raw = defs.get("MEM_READY_TIMEOUT_POLLS")
+    if timeout_raw is None:
+        errors.append("MEM_READY_TIMEOUT_POLLS #define missing")
+    else:
+        try:
+            timeout_val = _CObject(dict(defs)).get("MEM_READY_TIMEOUT_POLLS")
+        except Exception as exc:
+            errors.append(f"MEM_READY_TIMEOUT_POLLS cannot evaluate: {exc}")
+        else:
+            if timeout_val < 10_000_000:
+                errors.append(
+                    f"MEM_READY_TIMEOUT_POLLS={timeout_val} too small for cold memory calibration"
+                )
+    if "#define MEM_READY_TIMEOUT_POLLS" not in generic:
+        errors.append("generic memory-ready build must define MEM_READY_TIMEOUT_POLLS")
+
+    wait_fn = _extract_c_function(main_text, "wait_mem_status_ready")
+    if wait_fn is None:
+        errors.append("wait_mem_status_ready definition not found")
+    else:
+        if "mem_status_ready_read()" not in wait_fn:
+            errors.append("wait_mem_status_ready must poll mem_status_ready_read()")
+        if not re.search(r"for\s*\([^;]*;[^;]*timeout_polls\s*;", wait_fn):
+            errors.append("wait_mem_status_ready must use a bounded timeout loop")
+        if "return 0;" not in wait_fn or "return 1;" not in wait_fn:
+            errors.append("wait_mem_status_ready must return PASS/FAIL")
+
+    if not re.search(
+        r"sdr_ok\s*=\s*wait_mem_status_ready\s*\(\s*MEM_READY_TIMEOUT_POLLS\s*\)\s*;",
+        generic,
+    ):
+        errors.append("generic memory-ready path must assign ready result to sdr_ok")
+    if not re.search(
+        r"int\s+st_rc\s*=\s*-1\s*;\s*"
+        r"if\s*\(\s*sdr_ok\s*\)\s*\{\s*"
+        r"st_rc\s*=\s*verify_csrs_and_run_selftest\s*\(\s*\)\s*;\s*\}",
+        cleaned,
+    ):
+        errors.append("self-test must be gated on sdr_ok (skipped on memory-ready timeout)")
+    if not re.search(
+        r"final_magic\s*=\s*select_final_boot_magic\s*\(\s*sdr_ok\s*,\s*st_rc\s*\)\s*;",
+        cleaned,
+    ):
+        errors.append("main() must derive final magic from select_final_boot_magic()")
+
+    magic_fn = _extract_c_function(main_text, "select_final_boot_magic")
+    if magic_fn is None:
+        errors.append("select_final_boot_magic definition not found")
+    else:
+        if not re.search(
+            r"return\s*\(\s*!sdr_ok\s*\)\s*\?\s*PCIE_BOOT_MAGIC_DDR_ERR\s*:\s*"
+            r"PCIE_BOOT_MAGIC_ST_ERR\s*;",
+            magic_fn,
+        ):
+            errors.append(
+                "select_final_boot_magic() must map !sdr_ok to PCIE_BOOT_MAGIC_DDR_ERR"
+            )
+    return errors
+
+
 def _boot_magic_bar_errors(
     main_text: str,
     npu_pci_text: str,
@@ -433,6 +724,7 @@ def _boot_magic_bar_errors(
     expected_gpio = {
         "xc7k70t_litenpu_pcie.py": "switches",
         "rk_xcku5p_litenpu_pcie.py": "buttons",
+        "rk_xcku5p_litenpu_mig_pcie.py": "buttons",
     }
     for fname, text in target_texts.items():
         cleaned = _strip_comments(text)
@@ -1136,6 +1428,172 @@ def _run_requant_probe(main_text: str) -> tuple[int, str]:
     return run.returncode, run.stdout + run.stderr
 
 
+def _mem_ready_probe_source(main_text: str) -> str:
+    wait_fn = _extract_c_function(main_text, "wait_mem_status_ready")
+    magic_fn = _extract_c_function(main_text, "select_final_boot_magic")
+    if wait_fn is None or magic_fn is None:
+        raise AssertionError(
+            "could not extract wait_mem_status_ready/select_final_boot_magic from main.c"
+        )
+    return (
+        "#include <stdint.h>\n"
+        "#include <stdio.h>\n\n"
+        "#define PCIE_BOOT_MAGIC_READY 0x4C4E5052u\n"
+        "#define PCIE_BOOT_MAGIC_DDR_ERR 0x4C4E4544u\n"
+        "#define PCIE_BOOT_MAGIC_ST_ERR 0x4C4E4553u\n\n"
+        "static uint32_t g_reads;\n"
+        "static uint32_t g_ready_after;\n"
+        "static uint32_t stub_mem_status_ready_read(void)\n"
+        "{\n"
+        "    g_reads++;\n"
+        "    return (g_ready_after != 0u && g_reads >= g_ready_after) ? 1u : 0u;\n"
+        "}\n"
+        "#define mem_status_ready_read() stub_mem_status_ready_read()\n\n"
+        + wait_fn
+        + "\n\n"
+        + magic_fn
+        + "\n\n"
+        "int main(void)\n"
+        "{\n"
+        "    int failures = 0;\n"
+        "    int ok;\n"
+        "    g_reads = 0u;\n"
+        "    g_ready_after = 0u;\n"
+        "    ok = wait_mem_status_ready(4u);\n"
+        "    if (ok != 0 || g_reads != 4u) {\n"
+        "        printf(\"FAIL timeout ok=%d reads=%u\\n\", ok, (unsigned)g_reads);\n"
+        "        failures++;\n"
+        "    }\n"
+        "    if (select_final_boot_magic(ok, -1) != PCIE_BOOT_MAGIC_DDR_ERR) {\n"
+        "        printf(\"FAIL timeout_magic_rc_neg\\n\");\n"
+        "        failures++;\n"
+        "    }\n"
+        "    if (select_final_boot_magic(ok, 0) != PCIE_BOOT_MAGIC_DDR_ERR) {\n"
+        "        printf(\"FAIL timeout_magic_rc_zero\\n\");\n"
+        "        failures++;\n"
+        "    }\n"
+        "    g_reads = 0u;\n"
+        "    g_ready_after = 3u;\n"
+        "    ok = wait_mem_status_ready(10u);\n"
+        "    if (ok != 1 || g_reads != 3u) {\n"
+        "        printf(\"FAIL ready ok=%d reads=%u\\n\", ok, (unsigned)g_reads);\n"
+        "        failures++;\n"
+        "    }\n"
+        "    if (select_final_boot_magic(ok, 0) != PCIE_BOOT_MAGIC_READY) {\n"
+        "        printf(\"FAIL ready_magic\\n\");\n"
+        "        failures++;\n"
+        "    }\n"
+        "    if (select_final_boot_magic(ok, -1) != PCIE_BOOT_MAGIC_ST_ERR) {\n"
+        "        printf(\"FAIL st_err_magic\\n\");\n"
+        "        failures++;\n"
+        "    }\n"
+        "    printf(\"mem_ready_probe=%s\\n\", failures == 0 ? \"PASS\" : \"FAIL\");\n"
+        "    return failures == 0 ? 0 : 1;\n"
+        "}\n"
+    )
+
+
+def _run_mem_ready_probe(main_text: str) -> tuple[int, str]:
+    cc = _find_cc()
+    _WORK.mkdir(parents=True, exist_ok=True)
+    src = _WORK / "boot_rom_mem_ready_probe.c"
+    src.write_text(_mem_ready_probe_source(main_text), encoding="utf-8")
+    binary = _WORK / "boot_rom_mem_ready_probe"
+    cmd = [
+        *cc, "-std=c99", "-Wall", "-Wextra", "-Werror",
+        str(src), "-o", str(binary),
+    ]
+    proc = subprocess.run(
+        cmd, cwd=str(_REPO_ROOT), capture_output=True, text=True,
+        timeout=120, check=False,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(f"mem-ready probe compile failed:\n{proc.stdout}{proc.stderr}")
+    run = subprocess.run(
+        [str(binary)], cwd=str(_REPO_ROOT), capture_output=True, text=True,
+        timeout=120, check=False,
+    )
+    return run.returncode, run.stdout + run.stderr
+
+
+def _bootrom_host_syntax_errors(main_text: str) -> list[str]:
+    """Host syntax-only compile of main.c in LiteDRAM and generic memory-ready configs."""
+    cc = _find_cc()
+    work = Path(_WORK)
+    work.mkdir(parents=True, exist_ok=True)
+    errors: list[str] = []
+    configs = (
+        ("litedram", True, False),
+        ("mem_ready", False, True),
+    )
+    for tag, with_litedram, with_mem_status in configs:
+        root = (work / f"host_stub_{tag}").resolve()
+        (root / "generated").mkdir(parents=True, exist_ok=True)
+        (root / "libbase").mkdir(parents=True, exist_ok=True)
+        csr_lines = [
+            "#ifndef __GENERATED_CSR_H",
+            "#define __GENERATED_CSR_H",
+            "#include <stdint.h>",
+            "#define CSR_BASE 0xf0000000L",
+            "#define CSR_LITENPU_BASE (CSR_BASE + 0x2000L)",
+        ]
+        if with_litedram:
+            csr_lines.append("#define CSR_SDRAM_BASE (CSR_BASE + 0x4000L)")
+        if with_mem_status:
+            csr_lines.extend([
+                "#define CSR_MEM_STATUS_BASE (CSR_BASE + 0xB800L)",
+                "static inline uint32_t mem_status_ready_read(void) { return 1u; }",
+            ])
+        csr_lines.append("#endif")
+        (root / "generated" / "csr.h").write_text(
+            "\n".join(csr_lines) + "\n", encoding="utf-8",
+        )
+        (root / "generated" / "mem.h").write_text("/* host stub */\n", encoding="utf-8")
+        (root / "generated" / "soc.h").write_text(
+            "#define LITENPU_VRAM_BYTES_LO 0u\n"
+            "#define LITENPU_VRAM_BYTES_HI 0u\n",
+            encoding="utf-8",
+        )
+        (root / "irq.h").write_text("/* host stub */\n", encoding="utf-8")
+        (root / "libbase" / "uart.h").write_text("/* host stub */\n", encoding="utf-8")
+        (root / "system.h").write_text(
+            "#ifndef __SYSTEM_H\n"
+            "#define __SYSTEM_H\n"
+            "static inline void flush_cpu_dcache(void) {}\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        sdram_h = root / "liblitedram" / "sdram.h"
+        if with_litedram:
+            sdram_h.parent.mkdir(parents=True, exist_ok=True)
+            sdram_h.write_text(
+                "#ifndef __LIBLITEDRAM_SDRAM_H\n"
+                "#define __LIBLITEDRAM_SDRAM_H\n"
+                "static inline int sdram_init(void) { return 1; }\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+        elif sdram_h.exists():
+            sdram_h.unlink()
+        src = (work / f"boot_rom_syntax_{tag}.c").resolve()
+        src.write_text(main_text, encoding="utf-8")
+        cmd = [
+            *cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+            "-I", str(root),
+            "-I", str(_REPO_ROOT / "software" / "include"),
+            str(src),
+        ]
+        proc = subprocess.run(
+            cmd, cwd=str(_REPO_ROOT), capture_output=True, text=True,
+            timeout=120, check=False,
+        )
+        if proc.returncode != 0:
+            errors.append(
+                f"{tag} host syntax compile failed:\n{proc.stdout}{proc.stderr}"
+            )
+    return errors
+
+
 def _legacy_bootrom_requant_expected(
     acc: int,
     eff_bias: int,
@@ -1639,6 +2097,72 @@ class TestBootRomContractParity(unittest.TestCase):
             self.assertEqual(int(getattr(HWFeature, name)), expected)
             self.assertEqual(HWFeature.parse(name), HWFeature(expected))
             self.assertEqual(HWFeature.format_expr(expected), name)
+
+    def test_09_generic_mem_ready_source_guard_and_negative_mutations(self) -> None:
+        main_text = _MAIN_C.read_text(encoding="utf-8")
+        errors = _bootrom_mem_ready_source_errors(main_text)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+        # Mutation: unconditional liblitedram include must fail.
+        mut_uncond = main_text.replace(
+            "#ifdef CSR_SDRAM_BASE\n#include <liblitedram/sdram.h>\n#endif",
+            "#include <liblitedram/sdram.h>",
+            1,
+        )
+        self.assertNotEqual(mut_uncond, main_text)
+        self.assertNotEqual(_bootrom_mem_ready_source_errors(mut_uncond), [])
+
+        # Mutation: adding a new REG_*_OFF macro must fail.
+        mut_off = main_text.replace(
+            "#define POLL_LIMIT_CYCLES      20000000UL",
+            "#define POLL_LIMIT_CYCLES      20000000UL\n"
+            "#define REG_MEM_STATUS_OFF 0xB800u",
+            1,
+        )
+        self.assertNotEqual(mut_off, main_text)
+        self.assertNotEqual(
+            _bootrom_csr_offset_errors(
+                mut_off, _HW_REGS_H.read_text(encoding="utf-8")
+            ),
+            [],
+        )
+        self.assertNotEqual(_bootrom_mem_ready_source_errors(mut_off), [])
+
+        # Mutation: non-allowed mem_status accessor / CSR macro must fail.
+        mut_acc = main_text.replace(
+            "mem_status_ready_read()", "mem_status_status_read()", 1
+        )
+        self.assertNotEqual(mut_acc, main_text)
+        self.assertNotEqual(_bootrom_mem_ready_source_errors(mut_acc), [])
+        mut_macro = main_text.replace("CSR_MEM_STATUS_BASE", "CSR_MEMSTAT_BASE")
+        self.assertNotEqual(mut_macro, main_text)
+        self.assertNotEqual(_bootrom_mem_ready_source_errors(mut_macro), [])
+
+        # Mutation: timeout/failure must map to DDR_ERR, not ST_ERR.
+        mut_magic = main_text.replace(
+            "return (!sdr_ok) ? PCIE_BOOT_MAGIC_DDR_ERR : PCIE_BOOT_MAGIC_ST_ERR;",
+            "return PCIE_BOOT_MAGIC_ST_ERR;",
+            1,
+        )
+        self.assertNotEqual(mut_magic, main_text)
+        self.assertNotEqual(_bootrom_mem_ready_source_errors(mut_magic), [])
+
+        # Mutation: removing the sdr_ok gate around the self-test must fail.
+        mut_gate = main_text.replace(
+            "    if (sdr_ok) {\n        st_rc = verify_csrs_and_run_selftest();\n    }",
+            "    if (1) {\n        st_rc = verify_csrs_and_run_selftest();\n    }",
+            1,
+        )
+        self.assertNotEqual(mut_gate, main_text)
+        self.assertNotEqual(_bootrom_mem_ready_source_errors(mut_gate), [])
+
+    def test_10_generic_mem_ready_probe_and_host_syntax_compile(self) -> None:
+        main_text = _MAIN_C.read_text(encoding="utf-8")
+        rc, output = _run_mem_ready_probe(main_text)
+        self.assertEqual(rc, 0, output)
+        self.assertIn("mem_ready_probe=PASS", output)
+        syntax_errors = _bootrom_host_syntax_errors(main_text)
+        self.assertEqual(syntax_errors, [], "\n".join(syntax_errors))
 
 
 if __name__ == "__main__":

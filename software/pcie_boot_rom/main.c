@@ -4,12 +4,14 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Auto-Running Onboard Boot Micro-Core ROM (`pcie_boot_rom.bin`) for
- * `targets/xc7k70t_litenpu_pcie.py` (XC7K70T PCIe Gen2 x4 Accelerator) and
- * `targets/rk_xcku5p_litenpu_pcie.py` (RK-XCKU5P PCIe Gen3 x4 Accelerator); the DRAM technology is
- * whatever the target's `liblitedram` calibrates:
+ * Auto-Running Onboard Boot Micro-Core ROM (`pcie_boot_rom.bin`) for LiteNPU
+ * PCIe accelerator targets; external memory bring-up follows the generated CSR
+ * map (no board-specific compile flags):
  *   1. Initializes the board UART (`115200 8N1`) and prints boot banner;
- *   2. Runs `sdram_init()` (`liblitedram`) to calibrate the board's DDR interface;
+ *   2. Brings up external memory: when `CSR_MEM_STATUS_BASE` is present, polls
+ *      the generic `mem_status.ready` CSR with a bounded timeout; otherwise when
+ *      `CSR_SDRAM_BASE` is present, runs `sdram_init()` (`liblitedram`) to
+ *      calibrate the board's DDR interface;
  *   3. Verifies `LiteNPUCore` ABI v3, feature mask, `HW_TOPOLOGY` (`mem_is_device_local == 1`,
  *      `phys_addr_bits == 48`), and synthesized `vram_bytes`;
  *   4. Executes an onboard `CommandRing v2` 0-ULP self-test in DDR VRAM exercising 64-bit
@@ -29,8 +31,13 @@
 #include <generated/soc.h>
 #include <irq.h>
 #include <libbase/uart.h>
-#include <liblitedram/sdram.h>
 #include <system.h>
+
+/* `<liblitedram/sdram.h>` is only required for LiteDRAM targets exposing
+ * `CSR_SDRAM_BASE`; generic memory-ready targets do not include it. */
+#ifdef CSR_SDRAM_BASE
+#include <liblitedram/sdram.h>
+#endif
 
 #include "litenpu_abi.h"
 #include "litenpu_hal.h"
@@ -85,6 +92,10 @@
 
 #define POLL_LIMIT_CYCLES      20000000UL
 
+/* Generic memory-ready poll bound (generous cold memory-controller calibration budget;
+ * every iteration performs a volatile generated CSR read). */
+#define MEM_READY_TIMEOUT_POLLS 50000000UL
+
 /* System Monitor raw-code conversion: no board defaults. Every target with a System Monitor
  * (7-Series XADC: 12-bit, UltraScale(+) SYSMONE1/4: 10-bit) must export these into `generated/soc.h`
  * (copied from the upstream `xadc_hwmon_*` constants via the `soc/` System Monitor helper). */
@@ -128,6 +139,14 @@ static inline void set_boot_status_magic(uint32_t magic)
 #else
     (void)magic;
 #endif
+}
+
+static inline uint32_t select_final_boot_magic(int sdr_ok, int st_rc)
+{
+    if (sdr_ok && st_rc == 0) {
+        return PCIE_BOOT_MAGIC_READY;
+    }
+    return (!sdr_ok) ? PCIE_BOOT_MAGIC_DDR_ERR : PCIE_BOOT_MAGIC_ST_ERR;
 }
 
 static inline volatile uint8_t *vram_cpu_ptr(uint64_t vram_off)
@@ -334,6 +353,21 @@ static void print_pcie_phy_status(void)
         ltssm);
 #endif
 }
+
+#ifdef CSR_MEM_STATUS_BASE
+static int wait_mem_status_ready(uint32_t timeout_polls)
+{
+    /* Poll the generated ready bit with a bounded, deterministic timeout. The
+     * generated register-level accessor performs a volatile CSR read on every
+     * iteration, so the loop cannot be optimized away. */
+    for (uint32_t poll = 0u; poll < timeout_polls; ++poll) {
+        if ((mem_status_ready_read() & 1u) != 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
 
 static int verify_csrs_and_run_selftest(void)
 {
@@ -636,10 +670,20 @@ __attribute__((__used__)) int main(void)
     print_pcie_phy_status();
 
     int sdr_ok = 1;
+#ifdef CSR_MEM_STATUS_BASE
+    /* Generic memory-ready handshake takes precedence when exposed by the SoC:
+     * `mem_status.ready` asserts only after external memory initialization /
+     * calibration and its interconnect resets are released. On timeout leave
+     * `sdr_ok = 0` so the self-test is skipped and DDR_ERR magic is published. */
+    sdr_ok = wait_mem_status_ready(MEM_READY_TIMEOUT_POLLS);
+    printf("[PCIE-BOOT] MEM_READY: %s\n", sdr_ok ? "PASS" : "TIMEOUT");
+#else
 #ifdef CSR_SDRAM_BASE
+    /* LiteDRAM PHY pull-in calibration path (generated CSR map has CSR_SDRAM_BASE). */
     sdr_ok = sdram_init();
-#endif
     printf("[PCIE-BOOT] SDRAM_INIT: %s\n", sdr_ok ? "PASS" : "FAIL");
+#endif
+#endif
 
     int st_rc = -1;
     if (sdr_ok) {
@@ -652,13 +696,11 @@ __attribute__((__used__)) int main(void)
     print_xadc_telemetry();
     print_pcie_phy_status();
 
-    uint32_t final_magic = PCIE_BOOT_MAGIC_ST_ERR;
+    uint32_t final_magic = select_final_boot_magic(sdr_ok, st_rc);
     if (sdr_ok && st_rc == 0) {
-        final_magic = PCIE_BOOT_MAGIC_READY;
         printf("[PCIE-BOOT] SELFTEST: PASS (0-ULP, magic=0x%08" PRIx32 ") — READY FOR HOST PCIE\n",
             final_magic);
     } else {
-        final_magic = (!sdr_ok) ? PCIE_BOOT_MAGIC_DDR_ERR : PCIE_BOOT_MAGIC_ST_ERR;
         printf("[PCIE-BOOT] SELFTEST: FAIL (sdr_ok=%d rc=%d)\n", sdr_ok, st_rc);
     }
 #ifdef CSR_UART_BASE

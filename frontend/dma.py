@@ -519,15 +519,20 @@ class TensorDMAWishbone(LiteXModule):
         return stmts
 
 
-# AXI4 Full Master Backend (48-Bit, 4 KiB & 256-Beat Split, BVALID Drain) -------------------------
+# AXI4 Full Master Backend (48-Bit, 4 KiB & Burst Split, BVALID Drain) ----------------------------
+
+_TENSOR_DMA_AXI_DATA_WIDTHS = (32, 64, 128, 256)
+
 
 class TensorDMAAXI(LiteXModule):
     """High-bandwidth 2D strided 48-bit TensorDMA over an AXI4-Full master interface (`m_axi`).
 
     Guarantees strict AXI4 protocol compliance and `DMA_CMD_LAYOUT` parity with `TensorDMANative`:
-      - Supports `data_width` in `{32, 64, 128}` and `phys_addr_width` (default `48`-bit).
-      - Automatically splits every 2D row into `INCR` bursts satisfying BOTH `beats <= 256`
-        (`ax.len <= 255`) AND zero `4 KiB` (`0x1000`) physical byte boundary crossings.
+      - Supports `data_width` in `{32, 64, 128, 256}` (`beat_shift` = 2/3/4/5, `AxSIZE` =
+        `beat_shift`, full `WSTRB` width = `data_width // 8`) and `phys_addr_width` (default `48`-bit).
+      - Automatically splits every 2D row into `INCR` bursts satisfying BOTH the AXI4 burst limit
+        (`beats <= 256`, `ax.len <= 255`) AND zero `4 KiB` (`0x1000`) physical byte boundary crossings
+        (at 256-bit / 32-byte beats the 4 KiB boundary caps a burst at 128 beats, `ax.len <= 127`).
       - Tracks `b_pending` (`AW` handshakes vs `BVALID & BREADY` completions) so `wr_done` /
         `wr_drained` never asserts until all `W` beats AND all `B` responses have completed.
       - Tracks `rd_inflight_beats` (`+(ar.len + 1)` on `AR`, `-1` on `R`); on `soft_reset | abort`,
@@ -554,8 +559,8 @@ class TensorDMAAXI(LiteXModule):
             raise ValueError(f"TensorDMAAXI phys_addr_width ({addr_bits}) must be in [12..64].")
 
         if m_axi is None:
-            if int(data_width) not in (32, 64, 128):
-                raise ValueError(f"TensorDMAAXI data_width ({data_width}) must be 32, 64, or 128.")
+            if int(data_width) not in _TENSOR_DMA_AXI_DATA_WIDTHS:
+                raise ValueError(f"TensorDMAAXI data_width ({data_width}) must be 32, 64, 128, or 256.")
             m_axi = AXIInterface(
                 data_width    = int(data_width),
                 address_width = addr_bits,
@@ -568,8 +573,10 @@ class TensorDMAAXI(LiteXModule):
                 raise TypeError("TensorDMAAXI requires an AXIInterface instance for m_axi.")
             if m_axi.version != "axi4":
                 raise ValueError(f"TensorDMAAXI requires AXI4 interface (got {m_axi.version!r}).")
-            if m_axi.data_width not in (32, 64, 128):
-                raise ValueError(f"TensorDMAAXI m_axi.data_width ({m_axi.data_width}) must be 32, 64, or 128.")
+            if m_axi.data_width not in _TENSOR_DMA_AXI_DATA_WIDTHS:
+                raise ValueError(
+                    f"TensorDMAAXI m_axi.data_width ({m_axi.data_width}) must be 32, 64, 128, or 256."
+                )
             if phys_addr_width is None:
                 addr_bits = int(m_axi.address_width)
             elif m_axi.address_width < addr_bits:
@@ -579,8 +586,8 @@ class TensorDMAAXI(LiteXModule):
 
         if int(vram_bytes) < 0:
             raise ValueError(f"TensorDMAAXI vram_bytes ({vram_bytes}) must be >= 0.")
-        if int(dma_phys_offset) < 0:
-            raise ValueError(f"TensorDMAAXI dma_phys_offset ({dma_phys_offset}) must be >= 0.")
+        if int(dma_phys_offset) < 0 or int(dma_phys_offset) > 0xFFFFFFFF_FFFFFFFF:
+            raise ValueError(f"TensorDMAAXI dma_phys_offset ({dma_phys_offset}) must be in [0..2^64-1].")
 
         self.m_axi           = m_axi
         self.data_width      = dw = int(m_axi.data_width)

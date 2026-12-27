@@ -70,7 +70,7 @@ def add_litenpu(
     vram_bytes: int | None = None,
     mem_is_device_local: bool = False,
     dma_phys_offset: int | None = None,
-    phys_addr_width: int = PHYS_ADDR_BITS,      # 48
+    phys_addr_width: int | None = None,       # inferred from m_axi.address_width, else 48
     w4_dsp_lanes: int | str = "auto",
     small_ram_style: str = "auto",
     m_axi = None,
@@ -103,7 +103,7 @@ def add_litenpu(
 | `vram_bytes` | `int`/`None` | inferred | Physical DRAM capacity in bytes, exported as lo/hi constants. | `≥ 0`; `0` = unbounded |
 | `mem_is_device_local` | `bool` | `False` | `False`: engine memory is the host/CPU-visible RAM (apply `dma_phys_offset`). `True`: device-local memory (PCIe card DDR). | Affects `dma_phys_offset` inference and the `topology_info` bit 0 |
 | `dma_phys_offset` | `int`/`None` | inferred | `cpu_phys_addr = dma_addr + dma_phys_offset`. | `[0 .. 2^64-1]` |
-| `phys_addr_width` | `int` | `48` | Physical DMA byte-address width. | `[32..64]` |
+| `phys_addr_width` | `int`/`None` | `None` (infer from `m_axi.address_width`, else `48`) | Physical DMA byte-address width. | `[32..64]` (`HardwareConfig.validate()`); with a supplied `m_axi`, the default is `m_axi.address_width`, while an explicit override must not exceed `m_axi.address_width` (otherwise `TensorDMAAXI` raises `ValueError`) |
 | `w4_dsp_lanes` | `int`/`str` | `"auto"` | W4A8 high-half DSP lane mapping. | `"auto"` or `[0..lanes_n]` |
 | `small_ram_style` | `str` | `"auto"` | `ram_style` for small ≤2-port sync RAMs. | `auto`, `block`, `distributed` |
 | `m_axi` | `AXIInterface`/`None` | `None` | AXI4 master for DMA. | Must be an `AXIInterface`; supplying it forces `mode="axi"` |
@@ -118,7 +118,7 @@ def add_litenpu(
 
 | Condition | Resolved mode | DMA interface created |
 |---|---|---|
-| `m_axi is not None` | `axi` | Uses the given `AXIInterface`, or builds one (`data_width=dma_bus_width or 128`, `address_width=phys_addr_width`, `version="axi4"`) |
+| `m_axi is not None` | `axi` | Uses the given `AXIInterface` (with `phys_addr_width=None` inferring `m_axi.address_width` and `dma_bus_width` from `m_axi.data_width`), or builds one (`data_width=dma_bus_width or 128`, `address_width=phys_addr_width or 48`, `version="axi4"`) |
 | `hasattr(soc, "sdram")` | `native` | One `mode="read"` + one `mode="write"` port from `soc.sdram.crossbar` |
 | otherwise | `wishbone` | Two `wishbone.Interface` masters on `soc.bus` (`<name>_rd`, `<name>_wr`) |
 
@@ -129,8 +129,10 @@ Mode-specific effects worth knowing before choosing:
   `LiteDRAMNativePortCDC` bridges (`cmd_depth=16`, `wdata_depth=32`, `rdata_depth=32`) registered as
   submodules `<name>_rd_cdc` / `<name>_wr_cdc`, and a `_NativeWriteCDCDrainTracker` so `wr_done` waits
   for the write FIFO to drain into `cd_sys` (`integration.py:1277`).
-- **`axi`** sets `dma_bus_width` from `m_axi.data_width` and `phys_addr_width` from
-  `m_axi.address_width` when a pre-built interface is supplied. `vram_bytes` defaults to `0`
+- **`axi`** sets `dma_bus_width` from `m_axi.data_width` and, when `phys_addr_width` is left at
+  its `None` default, `phys_addr_width` from `m_axi.address_width` (`phys_addr_width` defaults to
+  `48` only when no `m_axi` is supplied; an explicit override is honored, bounded by the
+  `[32..64]` `HardwareConfig` range and `m_axi.address_width`). `vram_bytes` defaults to `0`
   (unbounded) in this mode.
 - **`wishbone`** uses `soc.bus.data_width` — typically 32 bits — which clamps `simd_k` to `4` and caps
   throughput far below the DRAM path. It refuses `clock_domain != "sys"` outright.
