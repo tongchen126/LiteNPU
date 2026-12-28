@@ -19,6 +19,7 @@
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/scatterlist.h>
 #include <linux/spinlock.h>
 #include <linux/srcu.h>
 #include <linux/types.h>
@@ -47,6 +48,47 @@
 struct npu_dev;
 struct npu_file;
 struct npu_bo;
+struct page;
+
+/*
+ * Shared user-page pinning, SG mapping, and partial-beat helpers (npu_mem.c).
+ * Reused by host-visible BO R/W (D1.4b-1), platform bounce R/W (D1.4b-2),
+ * PCIe DMA R/W (D1.4c), and shared-memory USERPTR import (D1.9).
+ */
+#define NPU_USER_PIN_MAX_PAGES  262144u /* 1 GiB at 4 KiB PAGE_SIZE */
+#define NPU_DMA_BEAT_BYTES      16u
+#define NPU_DMA_4K_BOUNDARY     4096u
+
+struct npu_pinned_user_buf {
+	struct device           *dev;
+	struct page            **pages;
+	unsigned int             nr_pages;
+	unsigned int             page_off;
+	u64                      size;
+	unsigned long            user_addr;
+	bool                     write_to_user;
+	bool                     sg_allocated;
+	bool                     dma_mapped;
+	enum dma_data_direction  dma_dir;
+	struct sg_table          sgt;
+};
+
+struct npu_dma_beat_split {
+	u64 head_off;
+	u32 head_len; /* 0..15 (non-zero only when bo_offset is not 16B-aligned) */
+	u64 mid_off;  /* 16B-aligned whenever mid_len > 0 */
+	u64 mid_len;  /* 16B-multiple */
+	u64 tail_off; /* 16B-aligned whenever tail_len > 0 */
+	u32 tail_len; /* 0..15 */
+};
+
+static inline u64 npu_dma_4k_chunk_len(u64 dma_addr, u64 avail_len)
+{
+	u64 to_4k = (u64)NPU_DMA_4K_BOUNDARY -
+		    (dma_addr & ((u64)NPU_DMA_4K_BOUNDARY - 1ULL));
+
+	return (avail_len < to_4k) ? avail_len : to_4k;
+}
 
 struct npu_bus_telemetry {
 	u64 h2c_bytes;
@@ -75,6 +117,15 @@ struct npu_transport_ops {
 
 	u32  bus_type;
 	void (*get_bus_telemetry)(struct npu_dev *nd, struct npu_bus_telemetry *out);
+
+	/* UAPI v4 optional BO transfer & USERPTR import hooks (NULL -> -EOPNOTSUPP) */
+	int  (*bo_write_from_user)(struct npu_dev *nd, struct npu_bo *bo,
+				   u64 bo_offset, const void __user *user_ptr, u64 size);
+	int  (*bo_read_to_user)(struct npu_dev *nd, struct npu_bo *bo,
+				u64 bo_offset, void __user *user_ptr, u64 size);
+	int  (*bo_import_userptr)(struct npu_dev *nd, struct npu_file *nf,
+				  const struct npu_ioc_bo_import_userptr *req,
+				  u32 *handle_out);
 };
 
 struct npu_core_hw {
@@ -216,6 +267,12 @@ struct npu_bo {
 	u64              pool_off;
 	dma_addr_t       dma_handle;
 	bool             is_dma_alloc;
+	u64                        align;
+	u32                        mem_kind;
+	u32                        dma_pin_count; /* protected by nd->obj_lock */
+	bool                       is_userptr;    /* protected by nd->obj_lock during teardown */
+	u32                        userptr_flags;
+	struct npu_pinned_user_buf userptr_pin;
 };
 
 struct npu_kmem_alloc {
@@ -327,12 +384,54 @@ void npu_bo_get(struct npu_bo *bo);
 void npu_bo_put(struct npu_bo *bo);
 struct npu_bo *npu_bo_lookup_get(struct npu_file *nf, u32 handle, int *err_out);
 
+bool npu_bo_has_inflight_fence_locked(struct npu_file *nf, const struct npu_bo *bo);
+int  npu_bo_dma_pin_try(struct npu_file *nf, struct npu_bo *bo);
+void npu_bo_dma_unpin(struct npu_bo *bo);
+
+int  npu_sgtable_check_dma_mask(const struct sg_table *sgt, u8 addr_bits);
+int  npu_user_pages_pin(struct device *dev, unsigned long user_addr, u64 size,
+			bool write_to_user, bool check_32bit_dma_mask,
+			struct npu_pinned_user_buf *out);
+void npu_user_pages_unpin(struct npu_pinned_user_buf *buf, bool mark_dirty);
+
+int  npu_dma_split_partial_beats(u64 bo_offset, u64 size,
+				 struct npu_dma_beat_split *out);
+int  npu_user_pages_copy_from_pinned(const struct npu_pinned_user_buf *buf,
+				     u64 buf_off, void *dst, size_t len);
+int  npu_user_pages_copy_to_pinned(struct npu_pinned_user_buf *buf,
+				   u64 buf_off, const void *src, size_t len);
+int  npu_user_pages_copy_partial_beat(struct npu_pinned_user_buf *buf,
+				      u64 buf_off, void *beat_buf, u32 beat_off,
+				      u32 len, bool to_user);
+
+int  npu_bo_host_write_from_user(struct npu_dev *nd, struct npu_bo *bo,
+				 u64 bo_offset, const void __user *user_ptr,
+				 u64 size);
+int  npu_bo_host_read_to_user(struct npu_dev *nd, struct npu_bo *bo,
+			      u64 bo_offset, void __user *user_ptr,
+			      u64 size);
+
+int  npu_bo_import_userptr_shared(struct npu_dev *nd, struct npu_file *nf,
+				  const struct npu_ioc_bo_import_userptr *req,
+				  u32 *handle_out);
+void npu_bo_unpin_userptr_safe(struct npu_dev *nd, struct npu_bo *bo);
+void npu_mem_unpin_all_userptr(struct npu_dev *nd);
+
 long npu_ioctl_bo_create(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_bo_destroy(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_bo_map(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_bo_sync(struct npu_file *nf, unsigned long arg);
 int  npu_bo_mmap(struct file *filp, struct vm_area_struct *vma);
 void npu_mem_release_file(struct npu_file *nf);
+
+/* UAPI v4 BO validation, metadata query, transfer & USERPTR dispatch (npu_ops.c) --------------- */
+
+long npu_ioctl_bo_create_v4(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_bo_sync_v4(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_bo_query(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_bo_write(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_bo_read(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_bo_import_userptr(struct npu_file *nf, unsigned long arg);
 
 /* Graph creation & validation (npu_graph.c) ---------------------------------------------------- */
 

@@ -289,6 +289,20 @@ int litenpu_exec_inspect_plan(
 
 #define EXEC_SYNC_DIR_MASK ((uint32_t)(LITENPU_SYNC_TO_DEV | LITENPU_SYNC_FROM_DEV))
 
+static bool exec_bo_is_onchip(const litenpu_bo_t *bo)
+{
+    return (bo != NULL) &&
+           ((bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) ||
+            (litenpu_bo_memory_kind(bo) == LITENPU_MEM_KIND_ONCHIP));
+}
+
+static bool exec_bo_skip_host_sync(const litenpu_bo_t *bo)
+{
+    return (bo == NULL) ||
+           exec_bo_is_onchip(bo) ||
+           (litenpu_bo_memory_kind(bo) == LITENPU_MEM_KIND_DEVICE_ONLY);
+}
+
 static int exec_sync_error(
     litenpu_range_sync_metrics_t *metrics_out,
     int                           rc)
@@ -514,7 +528,7 @@ static int exec_resolve_slot_host_range(
     if (bo == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+    if (exec_bo_skip_host_sync(bo)) {
         return LITENPU_ERR_UNSUPPORTED_OP;
     }
     if (bo->host_ptr == NULL) {
@@ -945,9 +959,8 @@ static int exec_fallback_slots_for_owner(
             continue;
         }
         bo = litenpu_rt_slot_bo_ex_checked(model, ws, i, overrides, ws_ok);
-        if (bo == NULL || bo->host_ptr == NULL ||
-            bo->size_bytes == 0ULL ||
-            bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        if (bo == NULL || bo->size_bytes == 0ULL ||
+            exec_bo_skip_host_sync(bo) || bo->host_ptr == NULL) {
             continue;
         }
         rc = exec_sync_plan_add_slot(plan, i, 0ULL, bo->size_bytes, add_dir,
@@ -1276,7 +1289,7 @@ static int exec_trk_resolve_access(
     }
     bo = litenpu_rt_slot_bo_ex_checked(model, ws, slot, overrides, ws_ok);
     out->bo = bo;
-    if (bo == NULL || bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+    if (bo == NULL || exec_bo_is_onchip(bo)) {
         return LITENPU_OK;
     }
     if (bo->is_subview != 0u && bo->parent != NULL) {
@@ -1770,8 +1783,8 @@ static int exec_fallback_input_to_dev(
             continue;
         }
         bo = litenpu_rt_slot_bo_ex_checked(model, ws, j, overrides, ws_ok);
-        if (bo == NULL || bo->host_ptr == NULL || bo->size_bytes == 0ULL ||
-            bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        if (bo == NULL || bo->size_bytes == 0ULL ||
+            exec_bo_skip_host_sync(bo) || bo->host_ptr == NULL) {
             continue;
         }
         if (bo->is_subview != 0u && bo->parent != NULL) {
@@ -1852,10 +1865,27 @@ static int exec_fallback_cpu_writes_to_dev(
             }
             bo = litenpu_rt_slot_bo_ex_checked(model, ws, slot, overrides,
                                                 ws_ok);
-            if (bo == NULL || bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP ||
+            if (bo == NULL || exec_bo_is_onchip(bo) ||
                 access->byte_len == 0u) {
                 rc = exec_sync_plan_add_slot(
                     plan, slot, (uint64_t)access->byte_offset,
+                    (uint64_t)access->byte_len,
+                    (uint32_t)LITENPU_SYNC_TO_DEV,
+                    ws_ok, acc, collect_metrics, rec);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+                continue;
+            }
+            if (litenpu_bo_is_device_only(bo)) {
+                uint64_t base_off = litenpu_rt_slot_override_offset(overrides,
+                                                                    slot);
+                uint64_t bo_off = (uint64_t)access->byte_offset;
+                if (bo_off < base_off) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                rc = exec_sync_plan_add_slot(
+                    plan, slot, bo_off - base_off,
                     (uint64_t)access->byte_len,
                     (uint32_t)LITENPU_SYNC_TO_DEV,
                     ws_ok, acc, collect_metrics, rec);
@@ -1941,6 +1971,8 @@ static uint64_t exec_sync_override_signature(
         h = exec_sync_sig_mix(h, (uint64_t)bo->is_subview);
         h = exec_sync_sig_mix(h, (uint64_t)bo->slot_index);
         h = exec_sync_sig_mix(h, (uint64_t)bo->partition);
+        h = exec_sync_sig_mix(h, (uint64_t)litenpu_bo_memory_kind(bo));
+        h = exec_sync_sig_mix(h, (uint64_t)litenpu_bo_alloc_flags(bo));
         h = exec_sync_sig_mix(h, overrides->slot_offsets[i]);
     }
     return h;
@@ -1991,7 +2023,7 @@ static bool exec_sync_cache_entry_live(
         }
         bo = exec_sync_slot_override_bo(model, ws, r->slot, overrides, ws_ok);
         if (bo == NULL || bo->in_use == 0u ||
-            bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP ||
+            exec_bo_skip_host_sync(bo) ||
             r->offset_bytes > bo->size_bytes ||
             r->size_bytes > (bo->size_bytes - r->offset_bytes)) {
             return false;
@@ -2269,7 +2301,7 @@ static bool exec_sync_pure_hw_precheck(
                 continue;
             }
             bo = litenpu_rt_workspace_slot_bo_checked(ws, slot);
-            if (bo == NULL || bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP ||
+            if (bo == NULL || exec_bo_is_onchip(bo) ||
                 access->byte_len == 0u ||
                 (uint64_t)access->byte_offset > bo->size_bytes ||
                 (uint64_t)access->byte_len >
@@ -2374,7 +2406,7 @@ static int exec_sync_pure_hw_run(
             }
             bo = litenpu_rt_slot_bo_ex_checked(model, ws, slot, overrides,
                                                ws_ok);
-            if (bo == NULL || bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+            if (bo == NULL) {
                 return LITENPU_ERR_INVALID_ARG;
             }
             if ((dir & (uint32_t)LITENPU_SYNC_TO_DEV) != 0u &&
@@ -2382,8 +2414,22 @@ static int exec_sync_pure_hw_run(
                  access->mode == (uint8_t)LP_ACCESS_RW) &&
                 ms->owner_class == (uint8_t)LP_BUF_OWNER_INPUT &&
                 !input_pre_synced) {
+                uint64_t base_off = litenpu_rt_slot_override_offset(overrides,
+                                                                     slot);
+                uint64_t bo_off = (uint64_t)access->byte_offset;
+                uint64_t bo_rel;
+
+                if (bo_off < base_off) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                bo_rel = bo_off - base_off;
+                if (bo_rel > bo->size_bytes ||
+                    (uint64_t)access->byte_len >
+                        (bo->size_bytes - bo_rel)) {
+                    return LITENPU_ERR_BOUNDS;
+                }
                 rc = exec_sync_plan_add_slot(
-                    plan, slot, (uint64_t)access->byte_offset,
+                    plan, slot, bo_rel,
                     (uint64_t)access->byte_len,
                     (uint32_t)LITENPU_SYNC_TO_DEV,
                     ws_ok, acc, collect_metrics, rec);
@@ -2770,8 +2816,7 @@ static int exec_sync_workspace_steps_impl(
                 }
                 bo = litenpu_rt_slot_bo_ex_checked(model, ws, slot,
                                                    slot_overrides, ws_ok);
-                if (bo == NULL ||
-                    bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+                if (bo == NULL || exec_bo_is_onchip(bo)) {
                     if ((dir & (uint32_t)LITENPU_SYNC_TO_DEV) != 0u &&
                         (access->mode == (uint8_t)LP_ACCESS_READ ||
                          access->mode == (uint8_t)LP_ACCESS_RW)) {
@@ -3766,9 +3811,15 @@ int litenpu_exec_run_sync_cached_view(
             for (k = 0u; k < nslots && k < EXEC_MAX_CPU_SLOTS; ++k) {
                 litenpu_bo_t *bo = litenpu_rt_slot_bo_ex_checked(
                     model, ws, k, slot_overrides, ws_ok);
-                const uint8_t *host_base = (bo != NULL)
-                    ? (const uint8_t *)bo->host_ptr
-                    : NULL;
+                if (bo != NULL &&
+                    (litenpu_bo_is_device_only(bo) ||
+                     litenpu_bo_memory_kind(bo) == LITENPU_MEM_KIND_IMPORTED_DMABUF)) {
+                    return LITENPU_ERR_UNSUPPORTED_OP;
+                }
+                const uint8_t *host_base =
+                    (bo != NULL && !exec_bo_skip_host_sync(bo))
+                        ? (const uint8_t *)bo->host_ptr
+                        : NULL;
                 if (host_base != NULL && slot_overrides != NULL) {
                     uint64_t off = litenpu_rt_slot_override_offset(
                         slot_overrides, k);

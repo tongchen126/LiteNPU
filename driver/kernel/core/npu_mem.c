@@ -9,12 +9,107 @@
  */
 
 #include <linux/errno.h>
+#include <linux/highmem.h>
+#include <linux/kernel.h>
 #include <linux/mm.h>
+#include <linux/overflow.h>
+#include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
 #include "npu_drv.h"
+
+#if defined(KSHIM_H) && !defined(KSHIM_HAS_USER_PAGES_API)
+/*
+ * Legacy host-shim compatibility for pre-D1.4b-1 test harnesses that compile
+ * `npu_mem.c` against `KSHIM_H` without defining the user-page pinning / SG /
+ * kmap symbols. Real Linux kernel builds never define `KSHIM_H`, and the
+ * D1.4b-1+ host tests define `KSHIM_HAS_USER_PAGES_API` with full mock
+ * implementations exercising the real code paths below.
+ */
+#ifndef FOLL_WRITE
+#define FOLL_WRITE (1u << 0)
+#endif
+#ifndef access_ok
+static inline bool access_ok(const void __user *addr, unsigned long size)
+{
+	return addr != NULL && size > 0UL;
+}
+#endif
+static inline int pin_user_pages_fast(unsigned long start, int nr_pages,
+				      unsigned int gup_flags, struct page **pages)
+{
+	(void)start;
+	(void)nr_pages;
+	(void)gup_flags;
+	(void)pages;
+	return -EOPNOTSUPP;
+}
+static inline void unpin_user_pages(struct page **pages, unsigned long npages)
+{
+	(void)pages;
+	(void)npages;
+}
+static inline void unpin_user_pages_dirty_lock(struct page **pages,
+					       unsigned long npages,
+					       bool make_dirty)
+{
+	(void)pages;
+	(void)npages;
+	(void)make_dirty;
+}
+__attribute__((weak)) int sg_alloc_table_from_pages(struct sg_table *sgt,
+						    struct page **pages,
+						    unsigned int n_pages,
+						    unsigned int offset,
+						    unsigned long size,
+						    gfp_t gfp_mask)
+{
+	(void)sgt;
+	(void)pages;
+	(void)n_pages;
+	(void)offset;
+	(void)size;
+	(void)gfp_mask;
+	return -EOPNOTSUPP;
+}
+__attribute__((weak)) void sg_free_table(struct sg_table *sgt)
+{
+	(void)sgt;
+}
+__attribute__((weak)) int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
+					  enum dma_data_direction dir,
+					  unsigned long attrs)
+{
+	(void)dev;
+	(void)sgt;
+	(void)dir;
+	(void)attrs;
+	return -EOPNOTSUPP;
+}
+__attribute__((weak)) void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
+					     enum dma_data_direction dir,
+					     unsigned long attrs)
+{
+	(void)dev;
+	(void)sgt;
+	(void)dir;
+	(void)attrs;
+}
+__attribute__((weak)) void *kmap_local_page(struct page *page)
+{
+	return page ? page->data : NULL;
+}
+__attribute__((weak)) void kunmap_local(const void *addr)
+{
+	(void)addr;
+}
+__attribute__((weak)) void flush_dcache_page(struct page *page)
+{
+	(void)page;
+}
+#endif /* KSHIM_H && !KSHIM_HAS_USER_PAGES_API */
 
 /* Coalescing 64B-Aligned Reserved Memory Pool -------------------------------------------------- */
 
@@ -310,7 +405,9 @@ static void npu_bo_release(struct kref *ref)
 	struct npu_dev *nd = bo->nd;
 	struct npu_file *nf = bo->owner;
 
-	if (nd->transport && nd->transport->bo_free)
+	if (bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR || bo->is_userptr)
+		npu_bo_unpin_userptr_safe(nd, bo);
+	else if (nd->transport && nd->transport->bo_free)
 		nd->transport->bo_free(nd, bo);
 
 	if (nf) {
@@ -374,6 +471,7 @@ long npu_ioctl_bo_create(struct npu_file *nf, unsigned long arg)
 	struct npu_dev *nd = nf->nd;
 	struct npu_ioc_bo_create ioc;
 	struct npu_bo *bo;
+	u32 access;
 	u64 min_align;
 	u64 eff_align;
 	u64 alloc_sz;
@@ -384,22 +482,29 @@ long npu_ioctl_bo_create(struct npu_file *nf, unsigned long arg)
 	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
 		return -EFAULT;
 
-	if (ioc.size == 0 || (ioc.flags & ~NPU_BO_FLAG_MASK) != 0)
+	if (ioc.size == 0ULL || (ioc.flags & ~NPU_BO_FLAG_MASK) != 0u ||
+	    ioc.reserved != 0u)
 		return -EINVAL;
+
+	/* UAPI v4: enforce strict mutual exclusion HOST_RW XOR DEVICE_ONLY. */
+	access = ioc.flags & NPU_BO_FLAG_ACCESS_MASK;
+	if (access != NPU_BO_FLAG_HOST_RW && access != NPU_BO_FLAG_DEVICE_ONLY)
+		return -EINVAL;
+
 	if (ioc.space_hint >= LITENPU_NUM_BINDABLE_SPACES)
 		return -EINVAL;
 
-	eff_align = (ioc.align == 0) ? LITENPU_ALIGN_BYTES : ioc.align;
+	eff_align = (ioc.align == 0ULL) ? (u64)LITENPU_ALIGN_BYTES : ioc.align;
 	if ((eff_align & (eff_align - 1ULL)) != 0ULL)
 		return -EINVAL;
 
 	if (ioc.flags & NPU_BO_FLAG_DEVICE_ONLY) {
-		min_align = LITENPU_ALIGN_BYTES;
+		min_align = (u64)LITENPU_ALIGN_BYTES;
 		eff_align = max_t(u64, eff_align, min_align);
-		alloc_sz  = ALIGN(ioc.size, LITENPU_ALIGN_BYTES);
+		alloc_sz  = ALIGN(ioc.size, (u64)LITENPU_ALIGN_BYTES);
 	} else {
 		/* Mappable BOs are isolated at PAGE_SIZE granularity so VMA mappings never overlap fds. */
-		min_align = PAGE_SIZE;
+		min_align = (u64)PAGE_SIZE;
 		eff_align = max_t(u64, eff_align, min_align);
 		alloc_sz  = PAGE_ALIGN(ioc.size);
 	}
@@ -417,6 +522,10 @@ long npu_ioctl_bo_create(struct npu_file *nf, unsigned long arg)
 	bo->space_hint = ioc.space_hint;
 	bo->size       = ioc.size;
 	bo->alloc_size = alloc_sz;
+	bo->align      = eff_align;
+	bo->mem_kind   = (ioc.flags & NPU_BO_FLAG_DEVICE_ONLY) ?
+			 NPU_BO_MEM_KIND_DEVICE_ONLY :
+			 NPU_BO_MEM_KIND_HOST_VISIBLE;
 	INIT_LIST_HEAD(&bo->file_node);
 
 	mutex_lock(&nd->obj_lock);
@@ -506,6 +615,10 @@ long npu_ioctl_bo_destroy(struct npu_file *nf, unsigned long arg)
 		mutex_unlock(&nd->obj_lock);
 		return -EPERM;
 	}
+	if (bo->dma_pin_count > 0u) {
+		mutex_unlock(&nd->obj_lock);
+		return -EBUSY;
+	}
 	idr_remove(&nd->bo_idr, bo->handle);
 	list_del_init(&bo->file_node);
 	mutex_unlock(&nd->obj_lock);
@@ -527,7 +640,10 @@ long npu_ioctl_bo_map(struct npu_file *nf, unsigned long arg)
 	if (!bo)
 		return err;
 
-	if (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) {
+	if ((bo->flags & NPU_BO_FLAG_DEVICE_ONLY) != 0u ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_DEVICE_ONLY ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR ||
+	    bo->is_userptr) {
 		npu_bo_put(bo);
 		return -EINVAL;
 	}
@@ -626,7 +742,10 @@ int npu_bo_mmap(struct file *filp, struct vm_area_struct *vma)
 	if (!bo)
 		return err;
 
-	if (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) {
+	if ((bo->flags & NPU_BO_FLAG_DEVICE_ONLY) != 0u ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_DEVICE_ONLY ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR ||
+	    bo->is_userptr) {
 		npu_bo_put(bo);
 		return -EINVAL;
 	}
@@ -668,4 +787,832 @@ void npu_mem_release_file(struct npu_file *nf)
 		npu_bo_put(bo);
 	}
 	(void)tmp;
+}
+
+/* BO In-Flight Pin / Fence Tracking Helpers ---------------------------------------------------- */
+
+bool npu_bo_has_inflight_fence_locked(struct npu_file *nf, const struct npu_bo *bo)
+{
+	struct npu_fence_entry *fe;
+	u32 i;
+
+	if (!nf || !bo)
+		return false;
+
+	list_for_each_entry(fe, &nf->fence_list, file_node) {
+		if (!fe->bo_refs)
+			continue;
+		for (i = 0u; i < fe->num_bo_refs; ++i) {
+			if (fe->bo_refs[i].bo == bo)
+				return true;
+		}
+	}
+	return false;
+}
+
+int npu_bo_dma_pin_try(struct npu_file *nf, struct npu_bo *bo)
+{
+	struct npu_dev *nd;
+
+	if (!nf || !bo || !bo->nd)
+		return -EINVAL;
+
+	nd = bo->nd;
+	mutex_lock(&nd->obj_lock);
+	if (bo->owner != nf) {
+		mutex_unlock(&nd->obj_lock);
+		return -EPERM;
+	}
+	if (bo->dma_pin_count > 0u ||
+	    npu_bo_has_inflight_fence_locked(nf, bo) ||
+	    bo->dma_pin_count == U32_MAX) {
+		mutex_unlock(&nd->obj_lock);
+		return -EBUSY;
+	}
+	bo->dma_pin_count++;
+	mutex_unlock(&nd->obj_lock);
+	return 0;
+}
+
+void npu_bo_dma_unpin(struct npu_bo *bo)
+{
+	struct npu_dev *nd;
+
+	if (!bo || !bo->nd)
+		return;
+
+	nd = bo->nd;
+	mutex_lock(&nd->obj_lock);
+	if (bo->dma_pin_count > 0u)
+		bo->dma_pin_count--;
+	mutex_unlock(&nd->obj_lock);
+}
+
+/* Shared User-Page Pin, SG Mapping & Partial-Beat Copy Helpers --------------------------------- */
+
+int npu_sgtable_check_dma_mask(const struct sg_table *sgt, u8 addr_bits)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+	u64 mask;
+
+	if (!sgt || !sgt->sgl || sgt->nents == 0u ||
+	    addr_bits == 0u || addr_bits > 64u)
+		return -EINVAL;
+
+	if (addr_bits == 64u) {
+		for_each_sgtable_dma_sg(sgt, sg, i) {
+			u64 daddr = (u64)sg_dma_address(sg);
+			u64 dlen  = (u64)sg_dma_len(sg);
+			u64 end;
+
+			if (dlen == 0ULL)
+				continue;
+			if (check_add_overflow(daddr, dlen - 1ULL, &end))
+				return -EOVERFLOW;
+		}
+		return 0;
+	}
+
+	mask = DMA_BIT_MASK(addr_bits);
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 daddr = (u64)sg_dma_address(sg);
+		u64 dlen  = (u64)sg_dma_len(sg);
+		u64 end;
+
+		if (dlen == 0ULL)
+			continue;
+		if (check_add_overflow(daddr, dlen - 1ULL, &end) || end > mask)
+			return -EOVERFLOW;
+	}
+	return 0;
+}
+
+static int npu_user_pages_pin_impl(struct device *dev, unsigned long user_addr,
+				   u64 size, bool write_to_user,
+				   bool check_32bit_dma_mask,
+				   enum dma_data_direction dma_dir,
+				   struct npu_pinned_user_buf *out)
+{
+	unsigned long u_size;
+	unsigned long u_end;
+	unsigned long start_aligned;
+	unsigned int page_off;
+	unsigned int nr_pages;
+	unsigned int pinned = 0u;
+	unsigned int gup_flags;
+	u64 span;
+	u64 nr_pages64;
+	struct page **pages = NULL;
+	int rc;
+
+	if (!out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+
+	if (!dev && check_32bit_dma_mask)
+		return -EINVAL;
+	if (user_addr == 0UL || size == 0ULL)
+		return -EINVAL;
+	if (size > (u64)ULONG_MAX)
+		return -EINVAL;
+
+	u_size = (unsigned long)size;
+	if (check_add_overflow(user_addr, u_size, &u_end))
+		return -EINVAL;
+	if (!access_ok((const void __user *)user_addr, u_size))
+		return -EFAULT;
+
+	page_off      = (unsigned int)(user_addr & ((unsigned long)PAGE_SIZE - 1UL));
+	start_aligned = user_addr & ~((unsigned long)PAGE_SIZE - 1UL);
+
+	if (check_add_overflow((u64)page_off, size, &span))
+		return -EINVAL;
+	if (check_add_overflow(span, (u64)PAGE_SIZE - 1ULL, &nr_pages64))
+		return -EINVAL;
+	nr_pages64 >>= PAGE_SHIFT;
+	if (nr_pages64 == 0ULL || nr_pages64 > (u64)NPU_USER_PIN_MAX_PAGES ||
+	    nr_pages64 > (u64)INT_MAX)
+		return -EINVAL;
+	nr_pages = (unsigned int)nr_pages64;
+
+	pages = kvmalloc_array(nr_pages, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
+
+	/*
+	 * Conditional FOLL_WRITE only when writing into user pages (e.g. BO_READ
+	 * or writable USERPTR); read-only inputs must NEVER pass FOLL_WRITE, and
+	 * FOLL_LONGTERM is intentionally omitted per ADR-0017 §5.
+	 */
+	gup_flags = write_to_user ? (unsigned int)FOLL_WRITE : 0u;
+	while (pinned < nr_pages) {
+		unsigned long cur_addr = start_aligned + ((unsigned long)pinned << PAGE_SHIFT);
+		int req = (int)(nr_pages - pinned);
+		int ret;
+
+		ret = pin_user_pages_fast(cur_addr, req, gup_flags, pages + pinned);
+		if (ret < 0) {
+			rc = ret;
+			goto err_unpin;
+		}
+		if (ret == 0) {
+			rc = -EFAULT;
+			goto err_unpin;
+		}
+		if (ret > req) {
+			pinned += (unsigned int)req;
+			rc = -EFAULT;
+			goto err_unpin;
+		}
+		pinned += (unsigned int)ret;
+	}
+
+	rc = sg_alloc_table_from_pages(&out->sgt, pages, nr_pages,
+				       page_off, u_size, GFP_KERNEL);
+	if (rc)
+		goto err_unpin;
+	out->sg_allocated = true;
+
+	if (dev) {
+		rc = dma_map_sgtable(dev, &out->sgt, dma_dir, 0);
+		if (rc)
+			goto err_free_sg;
+		out->dma_mapped = true;
+		out->dev        = dev;
+		out->dma_dir    = dma_dir;
+
+		if (out->sgt.nents == 0u) {
+			rc = -EIO;
+			goto err_unmap_dma;
+		}
+		if (check_32bit_dma_mask) {
+			rc = npu_sgtable_check_dma_mask(&out->sgt, 32u);
+			if (rc)
+				goto err_unmap_dma;
+		}
+	}
+
+	out->pages         = pages;
+	out->nr_pages      = nr_pages;
+	out->page_off      = page_off;
+	out->size          = size;
+	out->user_addr     = user_addr;
+	out->write_to_user = write_to_user;
+	return 0;
+
+err_unmap_dma:
+	dma_unmap_sgtable(dev, &out->sgt, dma_dir, 0);
+	out->dma_mapped = false;
+err_free_sg:
+	sg_free_table(&out->sgt);
+	out->sg_allocated = false;
+err_unpin:
+	if (pinned > 0u)
+		unpin_user_pages(pages, pinned);
+	kvfree(pages);
+	memset(out, 0, sizeof(*out));
+	return rc;
+}
+
+int npu_user_pages_pin(struct device *dev, unsigned long user_addr, u64 size,
+		       bool write_to_user, bool check_32bit_dma_mask,
+		       struct npu_pinned_user_buf *out)
+{
+	enum dma_data_direction dma_dir =
+		write_to_user ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
+
+	return npu_user_pages_pin_impl(dev, user_addr, size, write_to_user,
+				       check_32bit_dma_mask, dma_dir, out);
+}
+
+void npu_user_pages_unpin(struct npu_pinned_user_buf *buf, bool mark_dirty)
+{
+	if (!buf)
+		return;
+
+	if (buf->dma_mapped && buf->dev) {
+		dma_unmap_sgtable(buf->dev, &buf->sgt, buf->dma_dir, 0);
+		buf->dma_mapped = false;
+	}
+	if (buf->sg_allocated) {
+		sg_free_table(&buf->sgt);
+		buf->sg_allocated = false;
+	}
+	if (buf->pages) {
+		if (buf->nr_pages > 0u) {
+			unpin_user_pages_dirty_lock(buf->pages, buf->nr_pages,
+						    mark_dirty && buf->write_to_user);
+		}
+		kvfree(buf->pages);
+		buf->pages = NULL;
+	}
+	buf->nr_pages      = 0u;
+	buf->page_off      = 0u;
+	buf->size          = 0ULL;
+	buf->user_addr     = 0UL;
+	buf->dev           = NULL;
+	buf->write_to_user = false;
+}
+
+int npu_dma_split_partial_beats(u64 bo_offset, u64 size,
+				struct npu_dma_beat_split *out)
+{
+	u64 end;
+	u64 rem = size;
+	u64 cur = bo_offset;
+	u32 misalign;
+	u32 to_beat;
+
+	if (!out || size == 0ULL)
+		return -EINVAL;
+	if (check_add_overflow(bo_offset, size, &end))
+		return -EINVAL;
+
+	memset(out, 0, sizeof(*out));
+	misalign = (u32)(cur & ((u64)NPU_DMA_BEAT_BYTES - 1ULL));
+	if (misalign != 0u) {
+		to_beat = NPU_DMA_BEAT_BYTES - misalign;
+		out->head_off = cur;
+		out->head_len = (rem < (u64)to_beat) ? (u32)rem : to_beat;
+		cur += (u64)out->head_len;
+		rem -= (u64)out->head_len;
+	}
+
+	out->mid_off = cur;
+	out->mid_len = rem & ~((u64)NPU_DMA_BEAT_BYTES - 1ULL);
+	cur += out->mid_len;
+	rem -= out->mid_len;
+
+	if (rem > 0ULL) {
+		out->tail_off = cur;
+		out->tail_len = (u32)rem;
+	}
+	return 0;
+}
+
+static int npu_user_pages_copy_pinned_impl(const struct npu_pinned_user_buf *buf,
+					   u64 buf_off, void *kbuf,
+					   size_t len, bool to_user)
+{
+	u64 end;
+	u64 linear_off;
+	size_t copied = 0;
+
+	if (!buf || !buf->pages || buf->nr_pages == 0u)
+		return -EINVAL;
+	if (to_user && !buf->write_to_user)
+		return -EACCES;
+	if (check_add_overflow(buf_off, (u64)len, &end) || end > buf->size)
+		return -EINVAL;
+	if (len == 0)
+		return 0;
+	if (!kbuf)
+		return -EINVAL;
+	if (check_add_overflow((u64)buf->page_off, buf_off, &linear_off))
+		return -EINVAL;
+
+	while (copied < len) {
+		u64 pos = linear_off + (u64)copied;
+		u64 pg_idx64 = pos >> PAGE_SHIFT;
+		unsigned int pg_off = (unsigned int)(pos & ((u64)PAGE_SIZE - 1ULL));
+		size_t chunk = min_t(size_t, len - copied,
+				     (size_t)PAGE_SIZE - (size_t)pg_off);
+		struct page *pg;
+		u8 *kaddr;
+
+		if (pg_idx64 >= (u64)buf->nr_pages)
+			return -EFAULT;
+		pg = buf->pages[pg_idx64];
+		if (!pg)
+			return -EFAULT;
+
+		kaddr = (u8 *)kmap_local_page(pg);
+		if (!kaddr)
+			return -EFAULT;
+
+		if (to_user) {
+			memcpy(kaddr + pg_off, (const u8 *)kbuf + copied, chunk);
+			flush_dcache_page(pg);
+		} else {
+			memcpy((u8 *)kbuf + copied, kaddr + pg_off, chunk);
+		}
+		kunmap_local(kaddr);
+		copied += chunk;
+	}
+
+	return 0;
+}
+
+int npu_user_pages_copy_from_pinned(const struct npu_pinned_user_buf *buf,
+				    u64 buf_off, void *dst, size_t len)
+{
+	return npu_user_pages_copy_pinned_impl(buf, buf_off, dst, len, false);
+}
+
+int npu_user_pages_copy_to_pinned(struct npu_pinned_user_buf *buf,
+				  u64 buf_off, const void *src, size_t len)
+{
+	return npu_user_pages_copy_pinned_impl(buf, buf_off, (void *)src, len, true);
+}
+
+int npu_user_pages_copy_partial_beat(struct npu_pinned_user_buf *buf,
+				     u64 buf_off, void *beat_buf, u32 beat_off,
+				     u32 len, bool to_user)
+{
+	if (!beat_buf || len == 0u || len >= NPU_DMA_BEAT_BYTES)
+		return -EINVAL;
+	if (beat_off >= NPU_DMA_BEAT_BYTES ||
+	    len > (NPU_DMA_BEAT_BYTES - beat_off))
+		return -EINVAL;
+
+	return npu_user_pages_copy_pinned_impl(buf, buf_off,
+					       (u8 *)beat_buf + beat_off,
+					       (size_t)len, to_user);
+}
+
+/* Host-Visible BO User-Copy Helpers (BO_WRITE / BO_READ) --------------------------------------- */
+
+static int npu_bo_host_rw_validate(const struct npu_dev *nd,
+				   const struct npu_bo *bo,
+				   u64 bo_offset, const void __user *user_ptr,
+				   u64 size)
+{
+	u64 end;
+
+	if (!nd || !bo || !user_ptr || size == 0ULL)
+		return -EINVAL;
+	if ((bo->flags & NPU_BO_FLAG_DEVICE_ONLY) != 0u ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_DEVICE_ONLY ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_DMABUF ||
+	    !bo->kvaddr)
+		return -EOPNOTSUPP;
+	if (check_add_overflow(bo_offset, size, &end))
+		return -EINVAL;
+	if (end > bo->size || end > bo->alloc_size)
+		return -EINVAL;
+	if (bo_offset > (u64)(~(size_t)0) || size > (u64)(~(size_t)0) ||
+	    end > (u64)(~(size_t)0))
+		return -EINVAL;
+	if (!access_ok(user_ptr, (size_t)size))
+		return -EFAULT;
+	return 0;
+}
+
+int npu_bo_host_write_from_user(struct npu_dev *nd, struct npu_bo *bo,
+				u64 bo_offset, const void __user *user_ptr,
+				u64 size)
+{
+	size_t off;
+	size_t total;
+	size_t copied = 0;
+	int rc;
+
+	rc = npu_bo_host_rw_validate(nd, bo, bo_offset, user_ptr, size);
+	if (rc != 0)
+		return rc;
+
+	off   = (size_t)bo_offset;
+	total = (size_t)size;
+	while (copied < total) {
+		size_t chunk = min_t(size_t, total - copied, 1UL << 20);
+
+		if (copy_from_user((u8 *)bo->kvaddr + off + copied,
+				   (const u8 __user *)user_ptr + copied,
+				   chunk))
+			return -EFAULT;
+		copied += chunk;
+		if (copied < total)
+			cond_resched();
+	}
+
+	if ((!nd->dma_coherent || nd->mem_is_device_local != 0u) &&
+	    nd->transport && nd->transport->prep_for_device) {
+		rc = nd->transport->prep_for_device(nd, bo, bo_offset, size,
+						    LITENPU_SYNC_TO_DEV);
+		if (rc != 0)
+			return rc;
+	}
+	return 0;
+}
+
+int npu_bo_host_read_to_user(struct npu_dev *nd, struct npu_bo *bo,
+			     u64 bo_offset, void __user *user_ptr,
+			     u64 size)
+{
+	size_t off;
+	size_t total;
+	size_t copied = 0;
+	int rc;
+
+	rc = npu_bo_host_rw_validate(nd, bo, bo_offset, user_ptr, size);
+	if (rc != 0)
+		return rc;
+
+	if ((!nd->dma_coherent || nd->mem_is_device_local != 0u) &&
+	    nd->transport && nd->transport->finish_for_cpu) {
+		rc = nd->transport->finish_for_cpu(nd, bo, bo_offset, size,
+						   LITENPU_SYNC_FROM_DEV);
+		if (rc != 0)
+			return rc;
+	}
+
+	off   = (size_t)bo_offset;
+	total = (size_t)size;
+	while (copied < total) {
+		size_t chunk = min_t(size_t, total - copied, 1UL << 20);
+
+		if (copy_to_user((u8 __user *)user_ptr + copied,
+				 (const u8 *)bo->kvaddr + off + copied,
+				 chunk))
+			return -EFAULT;
+		copied += chunk;
+		if (copied < total)
+			cond_resched();
+	}
+	return 0;
+}
+
+/* Shared-Memory USERPTR Zero-Copy BO Import & Teardown (D1.9 / ADR-0017 §5) -------------------- */
+
+void npu_bo_unpin_userptr_safe(struct npu_dev *nd, struct npu_bo *bo)
+{
+	struct npu_pinned_user_buf detached;
+	bool had_pin = false;
+	bool mark_dirty = false;
+
+	if (!bo)
+		return;
+
+	if (nd)
+		mutex_lock(&nd->obj_lock);
+	if (bo->is_userptr) {
+		detached = bo->userptr_pin;
+		memset(&bo->userptr_pin, 0, sizeof(bo->userptr_pin));
+		mark_dirty = (bo->userptr_flags & NPU_BO_USERPTR_FLAG_WRITE) != 0u;
+		bo->is_userptr = false;
+		had_pin = true;
+	}
+	if (nd)
+		mutex_unlock(&nd->obj_lock);
+
+	if (had_pin)
+		npu_user_pages_unpin(&detached, mark_dirty);
+}
+
+void npu_mem_unpin_all_userptr(struct npu_dev *nd)
+{
+	if (!nd)
+		return;
+
+	for (;;) {
+		struct npu_file *nf;
+		struct npu_bo *bo;
+		struct npu_pinned_user_buf detached;
+		bool found = false;
+		bool mark_dirty = false;
+
+		mutex_lock(&nd->obj_lock);
+		list_for_each_entry(nf, &nd->file_list, file_node) {
+			list_for_each_entry(bo, &nf->bo_list, file_node) {
+				if (bo->is_userptr) {
+					detached = bo->userptr_pin;
+					memset(&bo->userptr_pin, 0,
+					       sizeof(bo->userptr_pin));
+					mark_dirty =
+						(bo->userptr_flags &
+						 NPU_BO_USERPTR_FLAG_WRITE) != 0u;
+					bo->is_userptr = false;
+					found = true;
+					break;
+				}
+			}
+			if (found)
+				break;
+		}
+		mutex_unlock(&nd->obj_lock);
+
+		if (!found)
+			break;
+		npu_user_pages_unpin(&detached, mark_dirty);
+	}
+}
+
+#if defined(KSHIM_H) && !defined(KSHIM_HAS_USERPTR_VMA_API)
+/*
+ * Legacy host-shim compatibility for pre-D1.9 tests compiling against `KSHIM_H`
+ * without `mm_struct` / `mmap_read_lock` / `find_vma` / `VM_PFNMAP` / `VM_IO`.
+ * Real Linux kernel builds never define `KSHIM_H`, and D1.9+ host tests define
+ * `KSHIM_HAS_USERPTR_VMA_API` exercising 100% of the real VMA check below.
+ */
+static int npu_userptr_check_vmas(unsigned long start, unsigned long end)
+{
+	(void)start;
+	(void)end;
+	return -EOPNOTSUPP;
+}
+#else
+static int npu_userptr_check_vmas(unsigned long start, unsigned long end)
+{
+	struct mm_struct *mm = current->mm;
+	unsigned long addr = start;
+
+	if (!mm || start == 0UL || end <= start)
+		return -EINVAL;
+
+	mmap_read_lock(mm);
+	while (addr < end) {
+		struct vm_area_struct *vma = find_vma(mm, addr);
+
+		if (!vma || vma->vm_start > addr || vma->vm_end <= addr) {
+			mmap_read_unlock(mm);
+			return -EFAULT;
+		}
+		if ((vma->vm_flags & (VM_PFNMAP | VM_IO)) != 0UL) {
+			mmap_read_unlock(mm);
+			return -EINVAL;
+		}
+		addr = (vma->vm_end < end) ? vma->vm_end : end;
+	}
+	mmap_read_unlock(mm);
+	return 0;
+}
+#endif
+
+static int npu_userptr_validate_sg_contiguous(struct npu_dev *nd,
+					      const struct sg_table *sgt,
+					      u64 expected_size,
+					      u64 *phys_addr_out,
+					      u64 *dev_addr_out)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+	bool have_first = false;
+	u64 base_dma = 0ULL;
+	u64 expected_next = 0ULL;
+	u64 total_len = 0ULL;
+	u64 dma_off;
+	u64 dev_addr;
+	u64 dev_end;
+	u8 addr_bits;
+
+	if (!nd || !sgt || !sgt->sgl || sgt->nents == 0u ||
+	    expected_size == 0ULL || !phys_addr_out || !dev_addr_out)
+		return -EINVAL;
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 seg_addr = (u64)sg_dma_address(sg);
+		u64 seg_len  = (u64)sg_dma_len(sg);
+		u64 seg_end;
+
+		if (seg_len == 0ULL)
+			continue;
+		if (check_add_overflow(seg_addr, seg_len, &seg_end))
+			return -EOVERFLOW;
+
+		if (!have_first) {
+			base_dma      = seg_addr;
+			expected_next = seg_end;
+			total_len     = seg_len;
+			have_first    = true;
+		} else {
+			/*
+			 * Deterministic IOMMU-less > 4 KiB fragmentation check:
+			 * if multi-page user memory is not physically/DMA
+			 * contiguous, reject with -EOPNOTSUPP so userspace
+			 * falls back to staging cleanly.
+			 */
+			if (seg_addr != expected_next)
+				return -EOPNOTSUPP;
+			if (check_add_overflow(total_len, seg_len, &total_len))
+				return -EOVERFLOW;
+			expected_next = seg_end;
+		}
+	}
+
+	if (!have_first || total_len != expected_size)
+		return -EIO;
+
+	if ((base_dma & ((u64)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)
+		return -EINVAL;
+
+	dma_off = (nd->transport && nd->transport->get_dma_phys_offset) ?
+		  nd->transport->get_dma_phys_offset(nd, 0u) :
+		  nd->dma_phys_offset;
+	if (base_dma < dma_off)
+		return -EOVERFLOW;
+
+	dev_addr = base_dma - dma_off;
+	if ((dev_addr & ((u64)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)
+		return -EINVAL;
+
+	if (check_add_overflow(dev_addr, expected_size - 1ULL, &dev_end))
+		return -EOVERFLOW;
+
+	addr_bits = nd->phys_addr_bits ? nd->phys_addr_bits : (u8)LITENPU_PHYS_ADDR_BITS;
+	if (addr_bits == 0u || addr_bits > 64u)
+		return -EINVAL;
+	if (addr_bits < 64u) {
+		u64 max_addr = DMA_BIT_MASK(addr_bits);
+
+		if (dev_end > max_addr)
+			return -EOVERFLOW;
+	}
+
+	*phys_addr_out = base_dma;
+	*dev_addr_out  = dev_addr;
+	return 0;
+}
+
+int npu_bo_import_userptr_shared(struct npu_dev *nd, struct npu_file *nf,
+				 const struct npu_ioc_bo_import_userptr *req,
+				 u32 *handle_out)
+{
+	struct npu_bo *bo;
+	unsigned long u_base;
+	unsigned long u_size;
+	unsigned long u_end;
+	u64 alloc_sz;
+	u64 quota;
+	u64 phys_addr = 0ULL;
+	u64 dev_addr = 0ULL;
+	bool allow_write;
+	enum dma_data_direction dma_dir;
+	int id;
+	int rc;
+
+	if (!nd || !nf || !req || !handle_out)
+		return -EINVAL;
+	*handle_out = 0u;
+
+	if (!nd->dev)
+		return -ENODEV;
+	/* Shared-memory platforms only; discrete VRAM strictly returns -EOPNOTSUPP. */
+	if (nd->mem_is_device_local != 0u)
+		return -EOPNOTSUPP;
+
+	if (req->reserved != 0u)
+		return -EINVAL;
+	if ((req->flags & ~NPU_BO_USERPTR_FLAG_MASK) != 0u)
+		return -EINVAL;
+	if (req->usage >= LITENPU_NUM_BASE_REG_SPACES)
+		return -EINVAL;
+	if (req->user_ptr == 0ULL || req->size == 0ULL)
+		return -EINVAL;
+	if ((req->user_ptr & ((u64)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)
+		return -EINVAL;
+	if (req->size > (u64)(~(size_t)0) || req->size > (u64)ULONG_MAX)
+		return -EINVAL;
+
+	u_base = (unsigned long)req->user_ptr;
+	u_size = (unsigned long)req->size;
+	if ((u64)u_base != req->user_ptr)
+		return -EINVAL;
+	if (check_add_overflow(u_base, u_size, &u_end))
+		return -EINVAL;
+
+	alloc_sz = ALIGN(req->size, (u64)LITENPU_ALIGN_BYTES);
+	if (alloc_sz < req->size)
+		return -EINVAL;
+
+	/* Explicitly reject VM_PFNMAP / VM_IO / unmapped VMAs before pinning. */
+	rc = npu_userptr_check_vmas(u_base, u_end);
+	if (rc != 0)
+		return rc;
+
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (!bo)
+		return -ENOMEM;
+
+	kref_init(&bo->refcount);
+	bo->nd         = nd;
+	bo->owner      = nf;
+	bo->flags      = req->flags;
+	bo->space_hint = req->usage;
+	bo->size       = req->size;
+	bo->alloc_size = alloc_sz;
+	bo->align      = (u64)LITENPU_ALIGN_BYTES;
+	bo->mem_kind   = NPU_BO_MEM_KIND_IMPORTED_USERPTR;
+	INIT_LIST_HEAD(&bo->file_node);
+
+	mutex_lock(&nd->obj_lock);
+	if (nf->closing) {
+		mutex_unlock(&nd->obj_lock);
+		kfree(bo);
+		return -EBADF;
+	}
+	quota = READ_ONCE(nd->per_fd_quota_bytes);
+	if (quota > 0ULL && (nf->mem_bytes + alloc_sz < nf->mem_bytes ||
+			     nf->mem_bytes + alloc_sz > quota)) {
+		mutex_unlock(&nd->obj_lock);
+		kfree(bo);
+		return -ENOSPC;
+	}
+	nf->mem_bytes += alloc_sz;
+	nf->bo_count  += 1ULL;
+	kref_get(&nf->refcount);
+	mutex_unlock(&nd->obj_lock);
+
+	/*
+	 * Conditional FOLL_WRITE only when NPU_BO_USERPTR_FLAG_WRITE is set;
+	 * read-only input imports never pass FOLL_WRITE (allows RO/COW pages),
+	 * and FOLL_LONGTERM is never passed (preserves CMA migration).
+	 */
+	allow_write = (req->flags & NPU_BO_USERPTR_FLAG_WRITE) != 0u;
+	dma_dir     = allow_write ? DMA_BIDIRECTIONAL : DMA_TO_DEVICE;
+	rc = npu_user_pages_pin_impl(nd->dev, u_base, req->size,
+				     allow_write, false, dma_dir,
+				     &bo->userptr_pin);
+	if (rc != 0)
+		goto err_rollback_quota;
+
+	rc = npu_userptr_validate_sg_contiguous(nd, &bo->userptr_pin.sgt,
+						req->size,
+						&phys_addr, &dev_addr);
+	if (rc != 0) {
+		npu_user_pages_unpin(&bo->userptr_pin, false);
+		goto err_rollback_quota;
+	}
+
+	bo->phys_addr     = phys_addr;
+	bo->dev_addr      = dev_addr;
+	bo->kvaddr        = NULL;
+	bo->is_dma_alloc  = false;
+	bo->is_userptr    = true;
+	bo->userptr_flags = req->flags;
+
+	mutex_lock(&nd->obj_lock);
+	if (nf->closing) {
+		bo->userptr_flags = 0u;
+		mutex_unlock(&nd->obj_lock);
+		npu_bo_put(bo);
+		return -EBADF;
+	}
+	id = idr_alloc(&nd->bo_idr, bo, 1, INT_MAX, GFP_KERNEL);
+	if (id < 0) {
+		bo->userptr_flags = 0u;
+		mutex_unlock(&nd->obj_lock);
+		npu_bo_put(bo);
+		return id;
+	}
+	bo->handle = (u32)id;
+	list_add_tail(&bo->file_node, &nf->bo_list);
+	mutex_unlock(&nd->obj_lock);
+
+	*handle_out = bo->handle;
+	return 0;
+
+err_rollback_quota:
+	mutex_lock(&nd->obj_lock);
+	if (nf->mem_bytes >= alloc_sz)
+		nf->mem_bytes -= alloc_sz;
+	else
+		nf->mem_bytes = 0ULL;
+	if (nf->bo_count > 0ULL)
+		nf->bo_count -= 1ULL;
+	mutex_unlock(&nd->obj_lock);
+	npu_file_put(nf);
+	kfree(bo);
+	return rc;
 }

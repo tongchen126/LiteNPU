@@ -32,7 +32,7 @@ extern "C" {
 #endif
 #endif
 
-#define LITENPU_DRV_VERSION           0x00040000u
+#define LITENPU_DRV_VERSION           0x00050000u
 #define LITENPU_MAX_CORES             8u
 #define LITENPU_TENSOR_MAX_DIMS       6u
 #define LITENPU_CONTEXT_DEFAULT_TIMEOUT_MS 5000u
@@ -105,6 +105,42 @@ extern "C" {
 #define LITENPU_BATCH_FLAG_DMA_COHERENT_IO (1u << 0)
 #define LITENPU_BATCH_FLAG_SPREAD          (1u << 1)
 #define LITENPU_BATCH_FLAG_GROUP_WAIT      (1u << 2)
+
+/* Public Buffer Object Flags & Capabilities (LITENPU_1.1 / ADR-0016) --------------------------- */
+
+/*
+ * Public BO allocation flags use an independent numeric namespace (bits 8..15)
+ * separate from kernel UAPI flags. `litenpu_bo_alloc_ex()` accepts `flags == 0`
+ * (host-visible) or `LITENPU_BO_FLAG_DEVICE_ONLY`; unknown or unsupported bits
+ * return `LITENPU_ERR_INVALID_ARG`.
+ */
+#ifndef LITENPU_BO_FLAG_DEVICE_ONLY
+#define LITENPU_BO_FLAG_DEVICE_ONLY          (1u << 8)
+#endif
+
+/*
+ * Public BO import flags use a disjoint numeric namespace (bits 16..23) separate
+ * from allocation flags and kernel UAPI flags. Passing `flags == 0` to
+ * `litenpu_bo_import_userptr()` requests device read-only access; setting
+ * `LITENPU_BO_IMPORT_FLAG_WRITE` explicitly requests device-writable pinning.
+ */
+#ifndef LITENPU_BO_IMPORT_FLAG_WRITE
+#define LITENPU_BO_IMPORT_FLAG_WRITE         (1u << 16)
+#endif
+
+#ifndef LITENPU_BO_ALLOC_CAPS_ABI_VERSION
+#define LITENPU_BO_ALLOC_CAPS_ABI_VERSION    1u
+#endif
+
+/* Capability bits reported in `litenpu_bo_alloc_caps_t.caps`. */
+#ifndef LITENPU_BO_CAP_HOST_VISIBLE
+#define LITENPU_BO_CAP_HOST_VISIBLE          (1u << 0)
+#define LITENPU_BO_CAP_DEVICE_ONLY           (1u << 1)
+#define LITENPU_BO_CAP_SUBVIEW               (1u << 2)
+#define LITENPU_BO_CAP_BO_RW                 (1u << 3)
+#define LITENPU_BO_CAP_IMPORT_USERPTR        (1u << 4)
+#define LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO (1u << 5)
+#endif
 
 /* Public Enumerations -------------------------------------------------------------------------- */
 
@@ -296,6 +332,42 @@ typedef struct {
     uint64_t total_stall_cycles;
     uint64_t per_core_completed[LITENPU_MAX_CORES];
 } litenpu_device_stats_t;
+
+/*
+ * Public Buffer Object allocation & import capability record (`litenpu_bo_alloc_caps()`).
+ * Fixed-size (64 bytes), 8-byte aligned, pointer-free layout identical on LP64 and RV32.
+ * All `reserved[]` words are zero-initialized by `litenpu_bo_alloc_caps()`.
+ */
+#ifndef LITENPU_BO_ALLOC_CAPS_T_DEFINED
+#define LITENPU_BO_ALLOC_CAPS_T_DEFINED
+typedef struct {
+    uint32_t abi_version;            /* `LITENPU_BO_ALLOC_CAPS_ABI_VERSION` (`1`) */
+    uint32_t struct_size;            /* `sizeof(litenpu_bo_alloc_caps_t)` (`64`) */
+    uint32_t caps;                   /* Bitmask of `LITENPU_BO_CAP_*` */
+    uint32_t supported_alloc_flags;  /* Supported `LITENPU_BO_FLAG_*` for `litenpu_bo_alloc_ex` */
+    uint32_t supported_import_flags; /* Supported `LITENPU_BO_IMPORT_FLAG_*` for `litenpu_bo_import_userptr` */
+    uint32_t min_align_bytes;        /* Minimum BO/subview alignment in bytes (e.g. `64`) */
+    uint32_t userptr_align_bytes;    /* Minimum alignment for `litenpu_bo_import_userptr` (`0` if unsupported) */
+    uint32_t mem_is_device_local;    /* `1` = discrete VRAM, `0` = shared host/SoC DRAM */
+    uint64_t max_alloc_bytes;        /* Max single-BO size in bytes (`0` = bounded by free memory) */
+    uint64_t reserved[3];            /* Reserved for future additive fields (zero-initialized) */
+} litenpu_bo_alloc_caps_t;
+#endif /* !LITENPU_BO_ALLOC_CAPS_T_DEFINED */
+
+#define LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(cond, ident) \
+    typedef char litenpu_bo_alloc_caps_static_assert_##ident[(cond) ? 1 : -1]
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(sizeof(litenpu_bo_alloc_caps_t) == 64u, size_64);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, abi_version) == 0u, off_abi_version);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, struct_size) == 4u, off_struct_size);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, caps) == 8u, off_caps);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, supported_alloc_flags) == 12u, off_alloc_flags);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, supported_import_flags) == 16u, off_import_flags);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, min_align_bytes) == 20u, off_min_align);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, userptr_align_bytes) == 24u, off_userptr_align);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, mem_is_device_local) == 28u, off_mem_local);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, max_alloc_bytes) == 32u, off_max_alloc);
+LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_(offsetof(litenpu_bo_alloc_caps_t, reserved) == 40u, off_reserved);
+#undef LITENPU_BO_ALLOC_CAPS_STATIC_ASSERT_
 
 /* Model & Session Configuration, Tensor Binding & Execution Stats ------------------------------ */
 
@@ -539,6 +611,76 @@ LITENPU_API int      litenpu_bo_sync_range(
     uint64_t          offset_bytes,
     uint64_t          size_bytes,
     uint32_t          dir);
+
+/* Extended Buffer Object Public APIs (`LITENPU_1.1` / ADR-0016) */
+
+/*
+ * Allocate a BO with explicit alignment (`0` -> default 64B) and public flags
+ * (`0` = host-visible, `LITENPU_BO_FLAG_DEVICE_ONLY` = device-resident with
+ * `litenpu_bo_host_ptr(bo) == NULL`). Unknown or unsupported flags return
+ * `LITENPU_ERR_INVALID_ARG`.
+ */
+LITENPU_API int      litenpu_bo_alloc_ex(
+    litenpu_device_t   *dev,
+    litenpu_bo_usage_t  usage,
+    uint64_t            size_bytes,
+    uint64_t            align_bytes,
+    uint32_t            flags,
+    litenpu_bo_t      **bo_out);
+
+/*
+ * Create a zero-copy 64-bit sub-buffer view `[offset_bytes, offset_bytes + size_bytes)`
+ * inside `parent` (64B-aligned `offset_bytes`). Reuses root BO `ref_count`/`pin_count`
+ * and existing `litenpu_bo_free()` `LITENPU_ERR_BUSY` lifecycle semantics.
+ */
+LITENPU_API int      litenpu_bo_subview(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *parent,
+    uint64_t          offset_bytes,
+    uint64_t          size_bytes,
+    litenpu_bo_t    **sub_bo_out);
+
+/*
+ * Copy `size_bytes` between caller host memory and `bo` at a 64-bit byte offset.
+ * Enforces non-NULL pointers, non-zero size, alignment, overflow, and bounds checks.
+ * On `DEVICE_ONLY` BOs, executes via kernel bounce/DMA (not zero-copy) and serializes
+ * with in-flight DMA/fences (wait or `LITENPU_ERR_BUSY` per backend contract).
+ */
+LITENPU_API int      litenpu_bo_write(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint64_t          dst_offset,
+    const void       *src_host,
+    uint64_t          size_bytes);
+LITENPU_API int      litenpu_bo_read(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint64_t          src_offset,
+    void             *dst_host,
+    uint64_t          size_bytes);
+
+/*
+ * Query device/backend BO allocation and import capabilities. Zeroes `*caps_out`,
+ * sets `abi_version`/`struct_size`, and populates capability bits and flag masks.
+ */
+LITENPU_API int      litenpu_bo_alloc_caps(
+    litenpu_device_t        *dev,
+    litenpu_bo_alloc_caps_t *caps_out);
+
+/*
+ * Import caller-owned host memory `[host_ptr, host_ptr + size_bytes)` as a zero-copy
+ * BO on shared-memory platforms (`mem_is_device_local == 0`). Rejects discrete VRAM
+ * (`LITENPU_ERR_UNSUPPORTED_OP`). Pass `flags == 0` for device read-only access or
+ * `LITENPU_BO_IMPORT_FLAG_WRITE` for device-writable access; unknown flags return
+ * `LITENPU_ERR_INVALID_ARG`.
+ */
+LITENPU_API int      litenpu_bo_import_userptr(
+    litenpu_device_t   *dev,
+    litenpu_bo_usage_t  usage,
+    void               *host_ptr,
+    uint64_t            size_bytes,
+    uint32_t            flags,
+    litenpu_bo_t      **bo_out);
 
 /* Immutable Model Public APIs ------------------------------------------------------------------ */
 

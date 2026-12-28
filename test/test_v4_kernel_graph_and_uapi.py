@@ -61,6 +61,9 @@ UAPI_SIZES = {
     "npu_ioc_bo_map": 24,
     "npu_ioc_bo_sync": 24,
     "npu_ioc_bo_dmabuf": 16,
+    "npu_ioc_bo_rw": 48,
+    "npu_ioc_bo_query": 64,
+    "npu_ioc_bo_import_userptr": 40,
     "npu_graph_reloc": 16,
     "npu_ioc_graph_create": 40,
     "npu_graph_reloc_v2": 24,
@@ -85,6 +88,10 @@ UAPI_IOCTLS = {
     "NPU_IOC_BO_SYNC": (_IOC_WRITE, 0x13, "npu_ioc_bo_sync"),
     "NPU_IOC_BO_IMPORT_DMABUF": (_IOC_READ | _IOC_WRITE, 0x14, "npu_ioc_bo_dmabuf"),
     "NPU_IOC_BO_EXPORT_DMABUF": (_IOC_READ | _IOC_WRITE, 0x15, "npu_ioc_bo_dmabuf"),
+    "NPU_IOC_BO_WRITE": (_IOC_WRITE, 0x16, "npu_ioc_bo_rw"),
+    "NPU_IOC_BO_READ": (_IOC_WRITE, 0x17, "npu_ioc_bo_rw"),
+    "NPU_IOC_BO_QUERY": (_IOC_READ | _IOC_WRITE, 0x18, "npu_ioc_bo_query"),
+    "NPU_IOC_BO_IMPORT_USERPTR": (_IOC_READ | _IOC_WRITE, 0x19, "npu_ioc_bo_import_userptr"),
     "NPU_IOC_GRAPH_CREATE": (_IOC_READ | _IOC_WRITE, 0x20, "npu_ioc_graph_create"),
     "NPU_IOC_GRAPH_DESTROY": (_IOC_WRITE, 0x21, "npu_ioc_graph_destroy"),
     "NPU_IOC_GRAPH_CREATE_V2": (_IOC_READ | _IOC_WRITE, 0x22, "npu_ioc_graph_create_v2"),
@@ -1995,9 +2002,15 @@ int npu_pool_init(struct npu_dev *nd) { (void)nd; return 0; }
 static int g_pool_destroy_calls;
 void npu_pool_destroy(struct npu_dev *nd) { (void)nd; g_pool_destroy_calls++; }
 long npu_ioctl_bo_create(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_bo_create_v4(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x410; }
 long npu_ioctl_bo_destroy(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_bo_map(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_bo_sync(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_bo_sync_v4(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x413; }
+long npu_ioctl_bo_write(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x416; }
+long npu_ioctl_bo_read(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x417; }
+long npu_ioctl_bo_query(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x418; }
+long npu_ioctl_bo_import_userptr(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x419; }
 int npu_bo_mmap(struct file *f, struct vm_area_struct *v) { (void)f; (void)v; return 0; }
 void npu_mem_release_file(struct npu_file *nf) { (void)nf; }
 long npu_ioctl_graph_create(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
@@ -2054,9 +2067,552 @@ int main(void)
 	idr_init(&nd->graph_idr);
 	idr_init(&nd->fence_idr);
 
+	{
+		struct npu_file fake_nf;
+		memset(&fake_nf, 0, sizeof(fake_nf));
+		fake_nf.nd = nd;
+		CHECK("dispatch_bo_create_v4", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_CREATE, 0UL) == 0x410);
+		CHECK("dispatch_bo_sync_v4", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_SYNC, 0UL) == 0x413);
+		CHECK("dispatch_dmabuf_import_eopnotsupp",
+		      npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_IMPORT_DMABUF, 0UL) == -EOPNOTSUPP);
+		CHECK("dispatch_dmabuf_export_eopnotsupp",
+		      npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_EXPORT_DMABUF, 0UL) == -EOPNOTSUPP);
+		CHECK("dispatch_bo_write", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_WRITE, 0UL) == 0x416);
+		CHECK("dispatch_bo_read", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_READ, 0UL) == 0x417);
+		CHECK("dispatch_bo_query", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_QUERY, 0UL) == 0x418);
+		CHECK("dispatch_bo_import_userptr",
+		      npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_IMPORT_USERPTR, 0UL) == 0x419);
+		CHECK("dispatch_unknown_enotty",
+		      npu_ioctl_dispatch(&fake_nf, _IO(NPU_IOC_MAGIC, 0x7F), 0UL) == -ENOTTY);
+	}
+
 	npu_dev_put(nd);
 	CHECK("dev_release_invoked_once",
 	      g_dev_release_calls == 1 && g_released_bus_priv == priv && g_put_device_calls == 1);
+
+	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
+	return g_fail ? 1 : 0;
+}
+'''
+
+UAPI_V4_BO_HARNESS_C = r'''/* Host harness: real npu_mem.c + npu_ops.c + npu_main.c UAPI v4 BO semantics under ASAN+UBSAN. */
+#include "npu_mem.c"
+#include "npu_ops.c"
+#include "npu_main.c"
+
+unsigned long jiffies;
+static int g_fail;
+#define CHECK(name, cond) do { \
+	if (cond) printf("PASS %s\n", name); \
+	else { printf("FAIL %s line %d\n", name, __LINE__); g_fail++; } } while (0)
+
+/* Kernel API & sibling-unit stubs needed by npu_mem.c / npu_ops.c / npu_main.c */
+struct class *class_create(const char *n) { (void)n; return NULL; }
+void class_destroy(struct class *c) { (void)c; }
+struct device *device_create(struct class *c, struct device *p, dev_t d, void *drv, const char *fmt, ...)
+{ (void)c; (void)p; (void)d; (void)drv; (void)fmt; return NULL; }
+void device_destroy(struct class *c, dev_t d) { (void)c; (void)d; }
+struct device *get_device(struct device *d) { return d; }
+void put_device(struct device *d) { (void)d; }
+int dev_info_k(struct device *d, const char *f, ...) { (void)d; (void)f; return 0; }
+int kstrtou64(const char *s, unsigned int b, u64 *r) { (void)s; (void)b; *r = 0; return 0; }
+struct cdev *cdev_alloc(void) { return NULL; }
+int cdev_add(struct cdev *c, dev_t d, unsigned n) { (void)c; (void)d; (void)n; return 0; }
+void cdev_del(struct cdev *c) { (void)c; }
+void kobject_put(struct kobject *k) { (void)k; }
+int alloc_chrdev_region(dev_t *d, unsigned f, unsigned c, const char *n) { (void)d; (void)f; (void)c; (void)n; return 0; }
+void unregister_chrdev_region(dev_t d, unsigned c) { (void)d; (void)c; }
+loff_t noop_llseek(struct file *f, loff_t o, int w) { (void)f; (void)o; (void)w; return 0; }
+long compat_ptr_ioctl(struct file *f, unsigned int c, unsigned long a) { (void)f; (void)c; (void)a; return 0; }
+int seq_printf(struct seq_file *m, const char *f, ...) { (void)m; (void)f; return 0; }
+struct dentry *debugfs_create_dir(const char *n, struct dentry *p) { (void)n; (void)p; return NULL; }
+void debugfs_remove_recursive(struct dentry *d) { (void)d; }
+struct dentry *debugfs_create_file(const char *n, unsigned short m, struct dentry *p, void *d, const struct file_operations *f)
+{ (void)n; (void)m; (void)p; (void)d; (void)f; return NULL; }
+int remap_pfn_range(struct vm_area_struct *v, unsigned long a, unsigned long p, unsigned long s, unsigned long prot)
+{ (void)v; (void)a; (void)p; (void)s; (void)prot; return 0; }
+
+long npu_ioctl_graph_create(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_graph_create_v2(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_graph_destroy(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+void npu_graph_release_file(struct npu_file *nf) { (void)nf; }
+int npu_queue_init(struct npu_dev *nd) { (void)nd; return 0; }
+void npu_queue_shutdown(struct npu_dev *nd) { (void)nd; }
+long npu_ioctl_query_device(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_query_hw_info(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_query_stats(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_query_telemetry(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_query_clients(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_submit(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_wait(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+__poll_t npu_queue_poll(struct file *f, struct poll_table_struct *w) { (void)f; (void)w; return 0; }
+void npu_queue_release_file(struct npu_file *nf) { (void)nf; }
+int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s) { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
+bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id, u32 offset, u32 val)
+{ (void)nd; (void)core_id; (void)offset; (void)val; return false; }
+
+static int g_prep_calls;
+static int g_finish_calls;
+static int g_write_hook_calls;
+static int g_read_hook_calls;
+static int g_userptr_hook_calls;
+static u64 g_last_rw_off;
+static u64 g_last_rw_size;
+static const void *g_last_rw_uptr;
+static u32 g_last_userptr_flags;
+static u32 g_last_userptr_usage;
+
+/* Canary values placed on internal BO fields to prove BO_QUERY never leaks them. */
+#define CANARY_PHYS 0xDEADCAFE11223344ULL
+#define CANARY_DEV  0xBEEFFEED55667788ULL
+#define CANARY_DMA  0xCAFEBABE99AABBCCULL
+
+static int v4_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
+{
+	(void)nd;
+	bo->phys_addr  = CANARY_PHYS;
+	bo->dev_addr   = CANARY_DEV;
+	bo->dma_handle = (dma_addr_t)CANARY_DMA;
+	bo->kvaddr     = (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) ? NULL : calloc(1, (size_t)bo->alloc_size);
+	bo->pool_off   = 0x12340000ULL;
+	return 0;
+}
+
+static void v4_bo_free(struct npu_dev *nd, struct npu_bo *bo)
+{
+	(void)nd;
+	free(bo->kvaddr);
+	bo->kvaddr = NULL;
+}
+
+static int v4_prep(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len, u32 dir)
+{
+	(void)nd; (void)bo; (void)off; (void)len; (void)dir;
+	g_prep_calls++;
+	return 0;
+}
+
+static int v4_finish(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len, u32 dir)
+{
+	(void)nd; (void)bo; (void)off; (void)len; (void)dir;
+	g_finish_calls++;
+	return 0;
+}
+
+static int v4_write_from_user(struct npu_dev *nd, struct npu_bo *bo,
+			      u64 bo_offset, const void __user *user_ptr, u64 size)
+{
+	(void)nd; (void)bo;
+	g_write_hook_calls++;
+	g_last_rw_off = bo_offset;
+	g_last_rw_size = size;
+	g_last_rw_uptr = user_ptr;
+	return 0;
+}
+
+static int v4_read_to_user(struct npu_dev *nd, struct npu_bo *bo,
+			   u64 bo_offset, void __user *user_ptr, u64 size)
+{
+	(void)nd; (void)bo;
+	g_read_hook_calls++;
+	g_last_rw_off = bo_offset;
+	g_last_rw_size = size;
+	g_last_rw_uptr = user_ptr;
+	return 0;
+}
+
+static int v4_import_userptr(struct npu_dev *nd, struct npu_file *nf,
+			     const struct npu_ioc_bo_import_userptr *req, u32 *handle_out)
+{
+	(void)nd; (void)nf;
+	g_userptr_hook_calls++;
+	g_last_userptr_flags = req->flags;
+	g_last_userptr_usage = req->usage;
+	*handle_out = 77u;
+	return 0;
+}
+
+static const struct npu_transport_ops g_tr_null_hooks = {
+	.name            = "mock-v4-null",
+	.bo_alloc        = v4_bo_alloc,
+	.bo_free         = v4_bo_free,
+	.prep_for_device = v4_prep,
+	.finish_for_cpu  = v4_finish,
+};
+
+static const struct npu_transport_ops g_tr_wired_hooks = {
+	.name               = "mock-v4-wired",
+	.bo_alloc           = v4_bo_alloc,
+	.bo_free            = v4_bo_free,
+	.prep_for_device    = v4_prep,
+	.finish_for_cpu     = v4_finish,
+	.bo_write_from_user = v4_write_from_user,
+	.bo_read_to_user    = v4_read_to_user,
+	.bo_import_userptr  = v4_import_userptr,
+};
+
+static struct npu_file *mk_file(struct npu_dev *nd)
+{
+	struct npu_file *nf = calloc(1, sizeof(*nf));
+	kref_init(&nf->refcount);
+	kref_get(&nd->refcount);
+	nf->nd = nd;
+	INIT_LIST_HEAD(&nf->file_node);
+	INIT_LIST_HEAD(&nf->bo_list);
+	INIT_LIST_HEAD(&nf->graph_list);
+	INIT_LIST_HEAD(&nf->fence_list);
+	return nf;
+}
+
+static bool query_contains_u64(const struct npu_ioc_bo_query *q, u64 needle)
+{
+	const u8 *raw = (const u8 *)q;
+	size_t i;
+	for (i = 0; i + sizeof(u64) <= sizeof(*q); i += 4) {
+		u64 v = 0;
+		memcpy(&v, raw + i, sizeof(v));
+		if (v == needle)
+			return true;
+	}
+	return false;
+}
+
+int main(void)
+{
+	struct device parent_dev;
+	struct npu_dev *nd;
+	struct npu_file *nf1, *nf2;
+	struct npu_ioc_bo_create c;
+	struct npu_ioc_bo_sync s;
+	struct npu_ioc_bo_map m;
+	struct npu_ioc_bo_query q;
+	struct npu_ioc_bo_rw rw;
+	struct npu_ioc_bo_import_userptr up;
+	struct npu_ioc_bo_dmabuf dmabuf;
+	u8 user_buf[256] __attribute__((aligned(64)));
+	u32 h_host = 0, h_host_align = 0, h_dev = 0, h_dev_align = 0, h_foreign = 0;
+
+	memset(&parent_dev, 0, sizeof(parent_dev));
+	memset(user_buf, 0x5A, sizeof(user_buf));
+	nd = npu_dev_alloc(&parent_dev);
+	mutex_init(&nd->obj_lock);
+	idr_init(&nd->bo_idr);
+	idr_init(&nd->graph_idr);
+	idr_init(&nd->fence_idr);
+	npu_pool_init(nd);
+	nd->core_inited = true;
+	nd->transport = &g_tr_null_hooks;
+	nd->mem_is_device_local = 0u;
+
+	nf1 = mk_file(nd);
+	nf2 = mk_file(nd);
+
+	/* --- BO_CREATE: strict HOST_RW XOR DEVICE_ONLY & unknown/reserved rejection --- */
+	memset(&c, 0, sizeof(c));
+	c.size = 1000u; c.flags = NPU_BO_FLAG_HOST_RW; c.space_hint = NPU_SPACE_INPUT;
+	CHECK("bo_create_host_rw_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == 0 && c.handle != 0u);
+	h_host = c.handle;
+
+	memset(&c, 0, sizeof(c));
+	c.size = 1000u; c.align = 65536u; c.flags = NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_RING_HINT;
+	c.space_hint = NPU_SPACE_ARENA;
+	CHECK("bo_create_host_rw_ring_align_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == 0 && c.handle != 0u);
+	h_host_align = c.handle;
+
+	memset(&c, 0, sizeof(c));
+	c.size = 128u; c.flags = NPU_BO_FLAG_DEVICE_ONLY; c.space_hint = NPU_SPACE_WEIGHTS;
+	CHECK("bo_create_device_only_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == 0 && c.handle != 0u);
+	h_dev = c.handle;
+
+	memset(&c, 0, sizeof(c));
+	c.size = 128u; c.align = 256u; c.flags = NPU_BO_FLAG_DEVICE_ONLY; c.space_hint = NPU_SPACE_OUTPUT;
+	CHECK("bo_create_device_only_align_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == 0 && c.handle != 0u);
+	h_dev_align = c.handle;
+
+	memset(&c, 0, sizeof(c));
+	c.size = 4096u; c.flags = NPU_BO_FLAG_HOST_RW; c.space_hint = NPU_SPACE_INPUT;
+	CHECK("bo_create_foreign_ok",
+	      npu_ioctl_dispatch(nf2, NPU_IOC_BO_CREATE, (unsigned long)&c) == 0 && c.handle != 0u);
+	h_foreign = c.handle;
+
+	memset(&c, 0, sizeof(c));
+	c.size = 4096u; c.flags = NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_DEVICE_ONLY;
+	CHECK("bo_create_reject_both_flags_einval",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == -EINVAL);
+
+	memset(&c, 0, sizeof(c));
+	c.size = 4096u; c.flags = NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_DEVICE_ONLY | NPU_BO_FLAG_RING_HINT;
+	CHECK("bo_create_reject_both_with_ring_einval",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == -EINVAL);
+
+	memset(&c, 0, sizeof(c));
+	c.size = 4096u; c.flags = 0u;
+	CHECK("bo_create_reject_zero_flags_einval",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == -EINVAL);
+
+	memset(&c, 0, sizeof(c));
+	c.size = 4096u; c.flags = NPU_BO_FLAG_RING_HINT;
+	CHECK("bo_create_reject_ring_without_access_einval",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == -EINVAL);
+
+	memset(&c, 0, sizeof(c));
+	c.size = 4096u; c.flags = NPU_BO_FLAG_HOST_RW | (1u << 3);
+	CHECK("bo_create_reject_unknown_flag_einval",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == -EINVAL);
+
+	memset(&c, 0, sizeof(c));
+	c.size = 4096u; c.flags = NPU_BO_FLAG_HOST_RW; c.reserved = 1u;
+	CHECK("bo_create_reject_reserved_nonzero_einval",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_CREATE, (unsigned long)&c) == -EINVAL);
+
+	/* --- BO_MAP: HOST_RW allowed, DEVICE_ONLY rejected --- */
+	memset(&m, 0, sizeof(m));
+	m.handle = h_host;
+	CHECK("bo_map_host_rw_ok", npu_ioctl_dispatch(nf1, NPU_IOC_BO_MAP, (unsigned long)&m) == 0);
+	memset(&m, 0, sizeof(m));
+	m.handle = h_dev;
+	CHECK("bo_map_device_only_einval",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_MAP, (unsigned long)&m) == -EINVAL);
+
+	/* --- BO_SYNC: HOST_RW works; DEVICE_ONLY returns explicit -EOPNOTSUPP --- */
+	memset(&s, 0, sizeof(s));
+	s.handle = h_host; s.dir = NPU_BO_SYNC_TO_DEVICE | NPU_BO_SYNC_FROM_DEVICE;
+	CHECK("bo_sync_host_rw_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_SYNC, (unsigned long)&s) == 0 &&
+	      g_prep_calls == 1 && g_finish_calls == 1);
+
+	memset(&s, 0, sizeof(s));
+	s.handle = h_dev; s.dir = NPU_BO_SYNC_TO_DEVICE;
+	CHECK("bo_sync_device_only_to_dev_eopnotsupp",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_SYNC, (unsigned long)&s) == -EOPNOTSUPP &&
+	      g_prep_calls == 1 && g_finish_calls == 1);
+
+	memset(&s, 0, sizeof(s));
+	s.handle = h_dev; s.dir = NPU_BO_SYNC_FROM_DEVICE; s.offset = 0; s.size = 64;
+	CHECK("bo_sync_device_only_from_dev_eopnotsupp",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_SYNC, (unsigned long)&s) == -EOPNOTSUPP &&
+	      g_prep_calls == 1 && g_finish_calls == 1);
+
+	memset(&s, 0, sizeof(s));
+	s.handle = h_host; s.dir = 0u;
+	CHECK("bo_sync_bad_dir_einval",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_SYNC, (unsigned long)&s) == -EINVAL);
+
+	memset(&s, 0, sizeof(s));
+	s.handle = 999u; s.dir = NPU_BO_SYNC_TO_DEVICE;
+	CHECK("bo_sync_unknown_handle_enoent",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_SYNC, (unsigned long)&s) == -ENOENT);
+
+	memset(&s, 0, sizeof(s));
+	s.handle = h_foreign; s.dir = NPU_BO_SYNC_TO_DEVICE;
+	CHECK("bo_sync_foreign_handle_eperm",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_SYNC, (unsigned long)&s) == -EPERM);
+
+	/* --- BO_QUERY (0x18): metadata, validation & zero kernel-internal leakage --- */
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = h_host;
+	CHECK("bo_query_host_rw_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == 0 &&
+	      q.abi_version == 4u && q.struct_size == 64u && q.bo_handle == h_host &&
+	      q.flags == NPU_BO_FLAG_HOST_RW && q.size == 1000u && q.alloc_size == PAGE_SIZE &&
+	      q.align == PAGE_SIZE && q.memory_kind == NPU_BO_MEM_KIND_HOST_VISIBLE &&
+	      q.usage == NPU_SPACE_INPUT && q.can_mmap == 1u && q.can_sync == 1u &&
+	      q.reserved[0] == 0u && q.reserved[1] == 0u);
+	CHECK("bo_query_no_internal_leak",
+	      !query_contains_u64(&q, CANARY_PHYS) &&
+	      !query_contains_u64(&q, CANARY_DEV) &&
+	      !query_contains_u64(&q, CANARY_DMA));
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = h_host_align;
+	CHECK("bo_query_host_custom_align_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == 0 &&
+	      q.align == 65536u && q.flags == (NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_RING_HINT) &&
+	      q.memory_kind == NPU_BO_MEM_KIND_HOST_VISIBLE && q.can_mmap == 1u && q.can_sync == 1u);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = h_dev;
+	CHECK("bo_query_device_only_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == 0 &&
+	      q.flags == NPU_BO_FLAG_DEVICE_ONLY && q.size == 128u && q.alloc_size == 128u &&
+	      q.align == 64u && q.memory_kind == NPU_BO_MEM_KIND_DEVICE_ONLY &&
+	      q.usage == NPU_SPACE_WEIGHTS && q.can_mmap == 0u && q.can_sync == 0u &&
+	      q.reserved[0] == 0u && q.reserved[1] == 0u);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = h_dev_align;
+	CHECK("bo_query_device_only_custom_align_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == 0 &&
+	      q.align == 256u && q.memory_kind == NPU_BO_MEM_KIND_DEVICE_ONLY &&
+	      q.can_mmap == 0u && q.can_sync == 0u);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = 3u; q.struct_size = sizeof(q); q.bo_handle = h_host;
+	CHECK("bo_query_reject_abi_v3",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == -EINVAL);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q) - 1u; q.bo_handle = h_host;
+	CHECK("bo_query_reject_bad_size",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == -EINVAL);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = h_host; q.flags = 1u;
+	CHECK("bo_query_reject_nonzero_flags",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == -EINVAL);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = h_host; q.reserved[0] = 1u;
+	CHECK("bo_query_reject_reserved0",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == -EINVAL);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = h_host; q.reserved[1] = 1u;
+	CHECK("bo_query_reject_reserved1",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == -EINVAL);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = 0u;
+	CHECK("bo_query_reject_zero_handle",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == -EINVAL);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = 555u;
+	CHECK("bo_query_unknown_handle_enoent",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == -ENOENT);
+
+	memset(&q, 0, sizeof(q));
+	q.abi_version = NPU_UAPI_ABI_VERSION; q.struct_size = sizeof(q); q.bo_handle = h_foreign;
+	CHECK("bo_query_foreign_handle_eperm",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_QUERY, (unsigned long)&q) == -EPERM);
+
+	/* --- BO_WRITE (0x16) / BO_READ (0x17): validation & hook delegation --- */
+	memset(&rw, 0, sizeof(rw));
+	rw.abi_version = NPU_UAPI_ABI_VERSION; rw.struct_size = sizeof(rw);
+	rw.bo_handle = h_dev; rw.bo_offset = 16u; rw.user_ptr = (u64)(uintptr_t)user_buf; rw.size = 64u;
+	CHECK("bo_write_null_hook_eopnotsupp",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_WRITE, (unsigned long)&rw) == -EOPNOTSUPP);
+	CHECK("bo_read_null_hook_eopnotsupp",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_READ, (unsigned long)&rw) == -EOPNOTSUPP);
+
+	nd->transport = &g_tr_wired_hooks;
+	CHECK("bo_write_wired_hook_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_WRITE, (unsigned long)&rw) == 0 &&
+	      g_write_hook_calls == 1 && g_last_rw_off == 16u &&
+	      g_last_rw_size == 64u && g_last_rw_uptr == user_buf);
+	rw.bo_offset = 32u; rw.size = 32u;
+	CHECK("bo_read_wired_hook_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_READ, (unsigned long)&rw) == 0 &&
+	      g_read_hook_calls == 1 && g_last_rw_off == 32u &&
+	      g_last_rw_size == 32u && g_last_rw_uptr == user_buf);
+
+	/* BO_WRITE / BO_READ negative matrix */
+	rw.abi_version = 3u;
+	CHECK("bo_rw_reject_abi_v3",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_WRITE, (unsigned long)&rw) == -EINVAL);
+	rw.abi_version = NPU_UAPI_ABI_VERSION; rw.struct_size = sizeof(rw) + 4u;
+	CHECK("bo_rw_reject_bad_size",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_READ, (unsigned long)&rw) == -EINVAL);
+	rw.struct_size = sizeof(rw); rw.flags = 1u;
+	CHECK("bo_rw_reject_nonzero_flags",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_WRITE, (unsigned long)&rw) == -EINVAL);
+	rw.flags = 0u; rw.reserved[0] = 1u;
+	CHECK("bo_rw_reject_reserved0",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_WRITE, (unsigned long)&rw) == -EINVAL);
+	rw.reserved[0] = 0u; rw.reserved[1] = 1u;
+	CHECK("bo_rw_reject_reserved1",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_READ, (unsigned long)&rw) == -EINVAL);
+	rw.reserved[1] = 0u; rw.user_ptr = 0ULL;
+	CHECK("bo_rw_reject_null_user_ptr",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_WRITE, (unsigned long)&rw) == -EINVAL);
+	rw.user_ptr = (u64)(uintptr_t)user_buf; rw.size = 0ULL;
+	CHECK("bo_rw_reject_zero_size",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_READ, (unsigned long)&rw) == -EINVAL);
+	rw.bo_offset = ~0ULL - 8ULL; rw.size = 64ULL;
+	CHECK("bo_rw_reject_bo_offset_overflow",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_WRITE, (unsigned long)&rw) == -EINVAL);
+	rw.bo_offset = 0ULL; rw.user_ptr = ~0ULL - 8ULL; rw.size = 64ULL;
+	CHECK("bo_rw_reject_user_ptr_overflow",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_READ, (unsigned long)&rw) == -EINVAL);
+	rw.user_ptr = (u64)(uintptr_t)user_buf; rw.bo_offset = 100ULL; rw.size = 64ULL;
+	CHECK("bo_rw_reject_oob_range",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_WRITE, (unsigned long)&rw) == -EINVAL);
+	rw.bo_offset = 0ULL; rw.size = 64ULL; rw.bo_handle = 888u;
+	CHECK("bo_rw_reject_unknown_handle_enoent",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_WRITE, (unsigned long)&rw) == -ENOENT);
+	rw.bo_handle = h_foreign;
+	CHECK("bo_rw_reject_foreign_handle_eperm",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_READ, (unsigned long)&rw) == -EPERM);
+
+	/* --- BO_IMPORT_USERPTR (0x19): validation, device_local reject & hook delegation --- */
+	nd->transport = &g_tr_null_hooks;
+	memset(&up, 0, sizeof(up));
+	up.abi_version = NPU_UAPI_ABI_VERSION; up.struct_size = sizeof(up);
+	up.user_ptr = (u64)(uintptr_t)user_buf; up.size = 128u; up.usage = NPU_SPACE_INPUT; up.flags = 0u;
+	CHECK("bo_userptr_null_hook_eopnotsupp",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EOPNOTSUPP);
+
+	nd->transport = &g_tr_wired_hooks;
+	nd->mem_is_device_local = 1u;
+	CHECK("bo_userptr_device_local_eopnotsupp",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EOPNOTSUPP &&
+	      g_userptr_hook_calls == 0);
+
+	nd->mem_is_device_local = 0u;
+	up.flags = NPU_BO_USERPTR_FLAG_WRITE; up.usage = NPU_SPACE_OUTPUT;
+	CHECK("bo_userptr_wired_hook_ok",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == 0 &&
+	      g_userptr_hook_calls == 1 && up.bo_handle == 77u && up.reserved == 0u &&
+	      g_last_userptr_flags == NPU_BO_USERPTR_FLAG_WRITE &&
+	      g_last_userptr_usage == NPU_SPACE_OUTPUT);
+
+	up.abi_version = 3u;
+	CHECK("bo_userptr_reject_abi_v3",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EINVAL);
+	up.abi_version = NPU_UAPI_ABI_VERSION; up.struct_size = sizeof(up) - 4u;
+	CHECK("bo_userptr_reject_bad_size",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EINVAL);
+	up.struct_size = sizeof(up); up.reserved = 1u;
+	CHECK("bo_userptr_reject_reserved",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EINVAL);
+	up.reserved = 0u; up.flags = (1u << 1);
+	CHECK("bo_userptr_reject_unknown_flags",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EINVAL);
+	up.flags = 0u; up.usage = LITENPU_NUM_BINDABLE_SPACES;
+	CHECK("bo_userptr_reject_bad_usage",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EINVAL);
+	up.usage = NPU_SPACE_INPUT; up.user_ptr = 0ULL;
+	CHECK("bo_userptr_reject_null_ptr",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EINVAL);
+	up.user_ptr = (u64)(uintptr_t)(user_buf + 32);
+	CHECK("bo_userptr_reject_unaligned_ptr",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EINVAL);
+	up.user_ptr = (u64)(uintptr_t)user_buf; up.size = 0ULL;
+	CHECK("bo_userptr_reject_zero_size",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EINVAL);
+	up.user_ptr = (~0ULL & ~63ULL); up.size = 128ULL;
+	CHECK("bo_userptr_reject_addr_overflow",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_USERPTR, (unsigned long)&up) == -EINVAL);
+
+	/* --- 0x14 / 0x15 dmabuf retained as -EOPNOTSUPP until Stage 2B --- */
+	memset(&dmabuf, 0, sizeof(dmabuf));
+	CHECK("dmabuf_import_eopnotsupp",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_IMPORT_DMABUF, (unsigned long)&dmabuf) == -EOPNOTSUPP);
+	CHECK("dmabuf_export_eopnotsupp",
+	      npu_ioctl_dispatch(nf1, NPU_IOC_BO_EXPORT_DMABUF, (unsigned long)&dmabuf) == -EOPNOTSUPP);
+	CHECK("unknown_ioctl_enotty",
+	      npu_ioctl_dispatch(nf1, _IO(NPU_IOC_MAGIC, 0x7E), 0UL) == -ENOTTY);
+
+	npu_mem_release_file(nf1);
+	npu_mem_release_file(nf2);
+	npu_file_put(nf1);
+	npu_file_put(nf2);
+	npu_dev_put(nd);
 
 	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
 	return g_fail ? 1 : 0;
@@ -2078,6 +2634,7 @@ int main(void)
 	SZ(npu_ioc_core_telemetry); SZ(npu_ioc_telemetry);
 	SZ(npu_ioc_client_telemetry); SZ(npu_ioc_clients_query);
 	SZ(npu_ioc_bo_destroy); SZ(npu_ioc_bo_map); SZ(npu_ioc_bo_sync); SZ(npu_ioc_bo_dmabuf);
+	SZ(npu_ioc_bo_rw); SZ(npu_ioc_bo_query); SZ(npu_ioc_bo_import_userptr);
 	SZ(npu_graph_reloc); SZ(npu_ioc_graph_create);
 	SZ(npu_graph_reloc_v2); SZ(npu_ioc_graph_create_v2); SZ(npu_ioc_graph_destroy);
 	SZ(npu_space_binding); SZ(npu_ioc_submit); SZ(npu_ioc_submit_batch); SZ(npu_ioc_wait);
@@ -2085,9 +2642,44 @@ int main(void)
 	IO(NPU_IOC_QUERY_TELEMETRY); IO(NPU_IOC_QUERY_CLIENTS);
 	IO(NPU_IOC_QUERY_HW_INFO);
 	IO(NPU_IOC_BO_DESTROY); IO(NPU_IOC_BO_MAP); IO(NPU_IOC_BO_SYNC);
-	IO(NPU_IOC_BO_IMPORT_DMABUF); IO(NPU_IOC_BO_EXPORT_DMABUF); IO(NPU_IOC_GRAPH_CREATE);
+	IO(NPU_IOC_BO_IMPORT_DMABUF); IO(NPU_IOC_BO_EXPORT_DMABUF);
+	IO(NPU_IOC_BO_WRITE); IO(NPU_IOC_BO_READ); IO(NPU_IOC_BO_QUERY);
+	IO(NPU_IOC_BO_IMPORT_USERPTR);
+	IO(NPU_IOC_GRAPH_CREATE);
 	IO(NPU_IOC_GRAPH_DESTROY); IO(NPU_IOC_GRAPH_CREATE_V2); IO(NPU_IOC_SUBMIT);
 	IO(NPU_IOC_SUBMIT_BATCH); IO(NPU_IOC_WAIT);
+	printf("offsetof bo_rw.abi_version %zu\n", offsetof(struct npu_ioc_bo_rw, abi_version));
+	printf("offsetof bo_rw.struct_size %zu\n", offsetof(struct npu_ioc_bo_rw, struct_size));
+	printf("offsetof bo_rw.bo_handle %zu\n", offsetof(struct npu_ioc_bo_rw, bo_handle));
+	printf("offsetof bo_rw.flags %zu\n", offsetof(struct npu_ioc_bo_rw, flags));
+	printf("offsetof bo_rw.bo_offset %zu\n", offsetof(struct npu_ioc_bo_rw, bo_offset));
+	printf("offsetof bo_rw.user_ptr %zu\n", offsetof(struct npu_ioc_bo_rw, user_ptr));
+	printf("offsetof bo_rw.size %zu\n", offsetof(struct npu_ioc_bo_rw, size));
+	printf("offsetof bo_rw.reserved %zu\n", offsetof(struct npu_ioc_bo_rw, reserved));
+	printf("offsetof bo_query.abi_version %zu\n", offsetof(struct npu_ioc_bo_query, abi_version));
+	printf("offsetof bo_query.struct_size %zu\n", offsetof(struct npu_ioc_bo_query, struct_size));
+	printf("offsetof bo_query.bo_handle %zu\n", offsetof(struct npu_ioc_bo_query, bo_handle));
+	printf("offsetof bo_query.flags %zu\n", offsetof(struct npu_ioc_bo_query, flags));
+	printf("offsetof bo_query.size %zu\n", offsetof(struct npu_ioc_bo_query, size));
+	printf("offsetof bo_query.alloc_size %zu\n", offsetof(struct npu_ioc_bo_query, alloc_size));
+	printf("offsetof bo_query.align %zu\n", offsetof(struct npu_ioc_bo_query, align));
+	printf("offsetof bo_query.memory_kind %zu\n", offsetof(struct npu_ioc_bo_query, memory_kind));
+	printf("offsetof bo_query.usage %zu\n", offsetof(struct npu_ioc_bo_query, usage));
+	printf("offsetof bo_query.can_mmap %zu\n", offsetof(struct npu_ioc_bo_query, can_mmap));
+	printf("offsetof bo_query.can_sync %zu\n", offsetof(struct npu_ioc_bo_query, can_sync));
+	printf("offsetof bo_query.reserved %zu\n", offsetof(struct npu_ioc_bo_query, reserved));
+	printf("offsetof bo_userptr.abi_version %zu\n", offsetof(struct npu_ioc_bo_import_userptr, abi_version));
+	printf("offsetof bo_userptr.struct_size %zu\n", offsetof(struct npu_ioc_bo_import_userptr, struct_size));
+	printf("offsetof bo_userptr.user_ptr %zu\n", offsetof(struct npu_ioc_bo_import_userptr, user_ptr));
+	printf("offsetof bo_userptr.size %zu\n", offsetof(struct npu_ioc_bo_import_userptr, size));
+	printf("offsetof bo_userptr.usage %zu\n", offsetof(struct npu_ioc_bo_import_userptr, usage));
+	printf("offsetof bo_userptr.flags %zu\n", offsetof(struct npu_ioc_bo_import_userptr, flags));
+	printf("offsetof bo_userptr.bo_handle %zu\n", offsetof(struct npu_ioc_bo_import_userptr, bo_handle));
+	printf("offsetof bo_userptr.reserved %zu\n", offsetof(struct npu_ioc_bo_import_userptr, reserved));
+	printf("bo_v4 consts ACCESS_MASK %u MEM_UNK %u MEM_HOST %u MEM_DEV %u MEM_UPTR %u MEM_DMA %u UP_W %u UP_MASK %u\n",
+	       NPU_BO_FLAG_ACCESS_MASK, NPU_BO_MEM_KIND_UNKNOWN, NPU_BO_MEM_KIND_HOST_VISIBLE,
+	       NPU_BO_MEM_KIND_DEVICE_ONLY, NPU_BO_MEM_KIND_IMPORTED_USERPTR,
+	       NPU_BO_MEM_KIND_IMPORTED_DMABUF, NPU_BO_USERPTR_FLAG_WRITE, NPU_BO_USERPTR_FLAG_MASK);
 	printf("offsetof telemetry.cores %zu\n", offsetof(struct npu_ioc_telemetry, cores));
 	printf("offsetof telemetry.bus_type %zu\n", offsetof(struct npu_ioc_telemetry, bus_type));
 	printf("offsetof telemetry.h2c_bytes %zu\n", offsetof(struct npu_ioc_telemetry, h2c_bytes));
@@ -3370,7 +3962,39 @@ class TestUapiAbi(KernelHostTestBase):
             "offsetof graph_v2.reserved1 52",
         ):
             self.assertIn(line, out)
-        self.assertIn("const ABI 3 MAXBATCH 1024 MAXREPEAT 4096 MAXDESCS 65536 RELOCS 4096 GROUP_FENCE 2", out)
+        for line in (
+            "offsetof bo_rw.abi_version 0",
+            "offsetof bo_rw.struct_size 4",
+            "offsetof bo_rw.bo_handle 8",
+            "offsetof bo_rw.flags 12",
+            "offsetof bo_rw.bo_offset 16",
+            "offsetof bo_rw.user_ptr 24",
+            "offsetof bo_rw.size 32",
+            "offsetof bo_rw.reserved 40",
+            "offsetof bo_query.abi_version 0",
+            "offsetof bo_query.struct_size 4",
+            "offsetof bo_query.bo_handle 8",
+            "offsetof bo_query.flags 12",
+            "offsetof bo_query.size 16",
+            "offsetof bo_query.alloc_size 24",
+            "offsetof bo_query.align 32",
+            "offsetof bo_query.memory_kind 40",
+            "offsetof bo_query.usage 44",
+            "offsetof bo_query.can_mmap 48",
+            "offsetof bo_query.can_sync 52",
+            "offsetof bo_query.reserved 56",
+            "offsetof bo_userptr.abi_version 0",
+            "offsetof bo_userptr.struct_size 4",
+            "offsetof bo_userptr.user_ptr 8",
+            "offsetof bo_userptr.size 16",
+            "offsetof bo_userptr.usage 24",
+            "offsetof bo_userptr.flags 28",
+            "offsetof bo_userptr.bo_handle 32",
+            "offsetof bo_userptr.reserved 36",
+            "bo_v4 consts ACCESS_MASK 3 MEM_UNK 0 MEM_HOST 1 MEM_DEV 2 MEM_UPTR 3 MEM_DMA 4 UP_W 1 UP_MASK 1",
+        ):
+            self.assertIn(line, out)
+        self.assertIn("const ABI 4 MAXBATCH 1024 MAXREPEAT 4096 MAXDESCS 65536 RELOCS 4096 GROUP_FENCE 2", out)
         self.assertIn("batch flags MASK 2 GROUP_FENCE 2 SPREAD_REMOVED 1", out)
         self.assertIn("reloc consts W32 32 W64 64 ABS 0 BASE_PLUS 1", out)
         for s in sizes.values():
@@ -3402,9 +4026,9 @@ class TestUapiAbi(KernelHostTestBase):
             "uapi_kernel", ["-D__KERNEL__", f"-I{self.work / 'uapi_shim'}"]))
 
     def test_uapi_layout_static_asserts_native_and_rv32(self) -> None:
-        """Fixed-width/8B-aligned UAPI v3 (v2 layout unchanged) snapshots compile on native and RV32."""
+        """Fixed-width/8B-aligned UAPI v4 (all v1..v4 cmds) snapshots compile on LP64 and RV32."""
         asserts = [
-            "NPU_UAPI_ABI_VERSION == 3u",
+            "NPU_UAPI_ABI_VERSION == 4u",
             "NPU_UAPI_MAX_CLIENTS == 1024u",
             "NPU_BUS_TYPE_UNKNOWN == 0u",
             "NPU_BUS_TYPE_PCI == 1u",
@@ -3416,9 +4040,41 @@ class TestUapiAbi(KernelHostTestBase):
             "NPU_HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC == (1u << 2)",
             "NPU_HW_INFO_FLAG_CONFIG_ID_VALID == (1u << 3)",
             "NPU_HW_INFO_FLAG_MASK == 0xFu",
+            "NPU_BO_FLAG_ACCESS_MASK == (NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_DEVICE_ONLY)",
+            "NPU_BO_MEM_KIND_UNKNOWN == 0u",
+            "NPU_BO_MEM_KIND_HOST_VISIBLE == 1u",
+            "NPU_BO_MEM_KIND_DEVICE_ONLY == 2u",
+            "NPU_BO_MEM_KIND_IMPORTED_USERPTR == 3u",
+            "NPU_BO_MEM_KIND_IMPORTED_DMABUF == 4u",
+            "NPU_BO_RW_FLAG_MASK == 0u",
+            "NPU_BO_QUERY_FLAG_MASK == 0u",
+            "NPU_BO_USERPTR_FLAG_WRITE == (1u << 0)",
+            "NPU_BO_USERPTR_FLAG_MASK == NPU_BO_USERPTR_FLAG_WRITE",
         ]
         for name, size in sorted(UAPI_SIZES.items()):
             asserts.append(f"sizeof(struct {name}) == {size}u")
+        for macro, (d, nr, struct) in sorted(UAPI_IOCTLS.items()):
+            exp = self._expected_ioctl(d, nr, struct)
+            asserts.append(f"(unsigned long)({macro}) == 0x{exp:08x}UL")
+        bo_rw_offsets = {
+            "abi_version": 0, "struct_size": 4, "bo_handle": 8, "flags": 12,
+            "bo_offset": 16, "user_ptr": 24, "size": 32, "reserved": 40,
+        }
+        for field, off in bo_rw_offsets.items():
+            asserts.append(f"offsetof(struct npu_ioc_bo_rw, {field}) == {off}u")
+        bo_query_offsets = {
+            "abi_version": 0, "struct_size": 4, "bo_handle": 8, "flags": 12,
+            "size": 16, "alloc_size": 24, "align": 32, "memory_kind": 40,
+            "usage": 44, "can_mmap": 48, "can_sync": 52, "reserved": 56,
+        }
+        for field, off in bo_query_offsets.items():
+            asserts.append(f"offsetof(struct npu_ioc_bo_query, {field}) == {off}u")
+        bo_userptr_offsets = {
+            "abi_version": 0, "struct_size": 4, "user_ptr": 8, "size": 16,
+            "usage": 24, "flags": 28, "bo_handle": 32, "reserved": 36,
+        }
+        for field, off in bo_userptr_offsets.items():
+            asserts.append(f"offsetof(struct npu_ioc_bo_import_userptr, {field}) == {off}u")
         hw_info_offsets = {
             "abi_version": 0, "struct_size": 4, "info_flags": 8,
             "num_cores": 12, "hw_abi_version": 16, "drv_version": 20,
@@ -3514,11 +4170,11 @@ class TestUapiAbi(KernelHostTestBase):
             "#endif\n", encoding="utf-8")
         (rv_inc / "sys" / "ioctl.h").write_text(
             "#ifndef _RV32_SYS_IOCTL_H\n#define _RV32_SYS_IOCTL_H\n"
-            "#define _IOC(d,t,n,s) (((d)<<30)|((s)<<16)|((t)<<8)|(n))\n"
-            "#define _IO(t,n) _IOC(0,(t),(n),0)\n"
-            "#define _IOR(t,n,s) _IOC(2,(t),(n),sizeof(s))\n"
-            "#define _IOW(t,n,s) _IOC(1,(t),(n),sizeof(s))\n"
-            "#define _IOWR(t,n,s) _IOC(3,(t),(n),sizeof(s))\n"
+            "#define _IOC(d,t,n,s) ((((unsigned long)(d))<<30)|(((unsigned long)(s))<<16)|(((unsigned long)(t))<<8)|((unsigned long)(n)))\n"
+            "#define _IO(t,n) _IOC(0u,(t),(n),0u)\n"
+            "#define _IOR(t,n,s) _IOC(2u,(t),(n),sizeof(s))\n"
+            "#define _IOW(t,n,s) _IOC(1u,(t),(n),sizeof(s))\n"
+            "#define _IOWR(t,n,s) _IOC(3u,(t),(n),sizeof(s))\n"
             "#endif\n", encoding="utf-8")
         rv_obj = self.work / "uapi_layout_snapshot_rv32.o"
         proc = _run([rv_cc, "-march=rv32im", "-mabi=ilp32", "-ffreestanding",
@@ -3674,8 +4330,84 @@ class TestKernelKmemAndDevLifecycle(KernelHostTestBase):
             self.assertIn(f"PASS {name}", out_kmem)
 
         out_rel = self._build_run("main_release_harness", MAIN_RELEASE_HARNESS_C)
-        for name in ("dev_alloc_ok", "dev_release_ordering", "dev_release_invoked_once"):
+        for name in (
+            "dev_alloc_ok", "dev_release_ordering", "dev_release_invoked_once",
+            "dispatch_bo_create_v4", "dispatch_bo_sync_v4",
+            "dispatch_dmabuf_import_eopnotsupp", "dispatch_dmabuf_export_eopnotsupp",
+            "dispatch_bo_write", "dispatch_bo_read", "dispatch_bo_query",
+            "dispatch_bo_import_userptr", "dispatch_unknown_enotty",
+        ):
             self.assertIn(f"PASS {name}", out_rel)
+
+    def test_uapi_v4_bo_dispatch_and_validation_asan(self) -> None:
+        out = self._build_run("uapi_v4_bo_harness", UAPI_V4_BO_HARNESS_C)
+        for name in (
+            "bo_create_host_rw_ok",
+            "bo_create_host_rw_ring_align_ok",
+            "bo_create_device_only_ok",
+            "bo_create_device_only_align_ok",
+            "bo_create_foreign_ok",
+            "bo_create_reject_both_flags_einval",
+            "bo_create_reject_both_with_ring_einval",
+            "bo_create_reject_zero_flags_einval",
+            "bo_create_reject_ring_without_access_einval",
+            "bo_create_reject_unknown_flag_einval",
+            "bo_create_reject_reserved_nonzero_einval",
+            "bo_map_host_rw_ok",
+            "bo_map_device_only_einval",
+            "bo_sync_host_rw_ok",
+            "bo_sync_device_only_to_dev_eopnotsupp",
+            "bo_sync_device_only_from_dev_eopnotsupp",
+            "bo_sync_bad_dir_einval",
+            "bo_sync_unknown_handle_enoent",
+            "bo_sync_foreign_handle_eperm",
+            "bo_query_host_rw_ok",
+            "bo_query_no_internal_leak",
+            "bo_query_host_custom_align_ok",
+            "bo_query_device_only_ok",
+            "bo_query_device_only_custom_align_ok",
+            "bo_query_reject_abi_v3",
+            "bo_query_reject_bad_size",
+            "bo_query_reject_nonzero_flags",
+            "bo_query_reject_reserved0",
+            "bo_query_reject_reserved1",
+            "bo_query_reject_zero_handle",
+            "bo_query_unknown_handle_enoent",
+            "bo_query_foreign_handle_eperm",
+            "bo_write_null_hook_eopnotsupp",
+            "bo_read_null_hook_eopnotsupp",
+            "bo_write_wired_hook_ok",
+            "bo_read_wired_hook_ok",
+            "bo_rw_reject_abi_v3",
+            "bo_rw_reject_bad_size",
+            "bo_rw_reject_nonzero_flags",
+            "bo_rw_reject_reserved0",
+            "bo_rw_reject_reserved1",
+            "bo_rw_reject_null_user_ptr",
+            "bo_rw_reject_zero_size",
+            "bo_rw_reject_bo_offset_overflow",
+            "bo_rw_reject_user_ptr_overflow",
+            "bo_rw_reject_oob_range",
+            "bo_rw_reject_unknown_handle_enoent",
+            "bo_rw_reject_foreign_handle_eperm",
+            "bo_userptr_null_hook_eopnotsupp",
+            "bo_userptr_device_local_eopnotsupp",
+            "bo_userptr_wired_hook_ok",
+            "bo_userptr_reject_abi_v3",
+            "bo_userptr_reject_bad_size",
+            "bo_userptr_reject_reserved",
+            "bo_userptr_reject_unknown_flags",
+            "bo_userptr_reject_bad_usage",
+            "bo_userptr_reject_null_ptr",
+            "bo_userptr_reject_unaligned_ptr",
+            "bo_userptr_reject_zero_size",
+            "bo_userptr_reject_addr_overflow",
+            "dmabuf_import_eopnotsupp",
+            "dmabuf_export_eopnotsupp",
+            "unknown_ioctl_enotty",
+        ):
+            with self.subTest(check=name):
+                self.assertIn(f"PASS {name}", out)
 
 
 # Every Xilinx PCI device ID the upstream LitePCIe PHYs can emit (`S7PCIEPHY` / `USPCIEPHY` /

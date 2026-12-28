@@ -18,15 +18,31 @@
 #include "litenpu_internal.h"
 #include "litenpu_linux.h"
 
+/*
+ * Weak fallback instantiation of the process-wide memory-extension registry for
+ * Linux library builds prior to D1.1b placing the strong definition in
+ * `driver/common/litenpu_bo.c` (shared across Linux, bare-metal, and kernel
+ * builds). Once `litenpu_bo.c` defines the strong symbols, the linker resolves
+ * all calls to `litenpu_bo.o` without multiple-definition conflicts.
+ */
+#if defined(__GNUC__) || defined(__clang__)
+#define LITENPU_LINUX_MEM_EXT_FALLBACK_ATTR __attribute__((weak))
+#else
+#define LITENPU_LINUX_MEM_EXT_FALLBACK_ATTR extern
+#endif
+
+LITENPU_DEFINE_BACKEND_MEM_EXT_REGISTRY_WITH_ATTR(LITENPU_LINUX_MEM_EXT_FALLBACK_ATTR)
+
 LITENPU_API int litenpu_linux_init(void)
 {
     static const struct {
         const char *scheme;
         const litenpu_backend_ops_t *(*ops_fn)(void);
+        const litenpu_backend_mem_ext_ops_t *(*mem_ext_fn)(void);
     } k_linux_backends[] = {
-        { "npu",        litenpu_backend_npu_dev_ops },
+        { "npu",        litenpu_backend_npu_dev_ops, NULL },
 #if defined(LITENPU_ENABLE_MOCK_BACKEND) && (LITENPU_ENABLE_MOCK_BACKEND)
-        { "mock",       litenpu_backend_mock_ops }
+        { "mock",       litenpu_backend_mock_ops,    NULL }
 #endif
     };
     size_t i;
@@ -42,6 +58,18 @@ LITENPU_API int litenpu_linux_init(void)
             int rc = litenpu_register_backend(k_linux_backends[i].scheme, ops);
             if (rc != LITENPU_OK && first_err == LITENPU_OK) {
                 first_err = rc;
+            }
+            if (k_linux_backends[i].mem_ext_fn != NULL) {
+                const litenpu_backend_mem_ext_ops_t *ext =
+                    k_linux_backends[i].mem_ext_fn();
+                if (ext != NULL) {
+                    int ext_rc = litenpu_backend_mem_ext_register_explicit(ops, ext);
+                    if (ext_rc != LITENPU_OK && first_err == LITENPU_OK) {
+                        first_err = ext_rc;
+                    }
+                }
+            } else {
+                (void)litenpu_backend_mem_ext_lookup(ops);
             }
         }
     }

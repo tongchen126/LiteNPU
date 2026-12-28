@@ -26,6 +26,238 @@
 #define LITENPU_DEFERRED_FLAG_KEEP_BASES (1u << 0)
 #define LITENPU_RESET_DRAIN_POLLS        64u
 
+#if defined(__GNUC__) || defined(__clang__)
+#define LITENPU_SCHED_MAYBE_UNUSED __attribute__((unused))
+#else
+#define LITENPU_SCHED_MAYBE_UNUSED
+#endif
+
+#define SCHED_FNV1A_64_OFFSET            14695981039346656037ULL
+#define SCHED_FNV1A_64_PRIME             1099511628211ULL
+
+#ifdef __KERNEL__
+#define SCHED_RING_REUSE_MAX_DEVS        16u
+#else
+#define SCHED_RING_REUSE_MAX_DEVS        LITENPU_DEFAULT_MAX_DEVICES
+#endif
+
+/*
+ * CommandRing v2 Descriptor Reuse / Prebake Cache Key & Instrumentation (D1.11 + L1.5).
+ *
+ * All 6 key fields are mandatory and verified before any descriptor reuse:
+ *   1. `graph_id`       (graph handle / identity / plan_generation)
+ *   2. `bindings_hash`  (bindings fingerprint: spaces, base_addrs, BO identity/offset/gen)
+ *   3. `flags`          (submit flags incl. KEEP_BASES/SINGLE_TILE + effective OP_SET_BASE mask)
+ *   4. `reset_epoch`    (monotonic per-core reset counter; invalidated on watchdog/soft reset)
+ *   5. `ring_order`     (log2 ring size; default unchanged)
+ *   6. `payload_hash`   (FNV-1a 64-bit hash of descriptor payload template + relocs)
+ *
+ * Safety invariants:
+ *   - NEVER overwrite or reuse an unconsumed ring slot (`hw_rptr` must have passed
+ *     `cached_end_wptr`, `hw_completed_seq` must have retired `cached_target_seq`, target
+ *     slots must be free, and cached slots must still be intact in `ring_host`).
+ *   - ALWAYS complete `sched_sync_ring_range_locked()` BEFORE writing `LITENPU_REG_CMDQ_WPTR`.
+ */
+typedef struct {
+    uint64_t graph_id;
+    uint64_t bindings_hash;
+    uint32_t flags;
+    uint32_t reset_epoch;
+    uint8_t  ring_order;
+    uint8_t  reserved[7];
+    uint64_t payload_hash;
+} sched_ring_reuse_key_t;
+
+typedef struct {
+    uint64_t ring_rebuilds;
+    uint64_t ring_desc_reused;
+    uint64_t ring_relocs_applied;
+    uint64_t ring_h2c_bytes;
+    uint64_t staging_reuse_hits;
+    uint64_t staging_bytes;
+} sched_ring_reuse_counters_t;
+
+typedef struct {
+    sched_ring_reuse_key_t        key;
+    const litenpu_hw_tile_desc_t *cached_ring_host;
+    litenpu_dev_addr_t            cached_ring_dev_addr;
+    uint32_t                      cached_start_wptr;
+    uint32_t                      cached_end_wptr;
+    uint32_t                      cached_emit_count;
+    uint32_t                      cached_target_seq;
+    uint8_t                       cached_post_base_valid_mask;
+    uint8_t                       valid;
+    uint8_t                       reserved[2];
+    litenpu_dev_addr_t            cached_post_base_addrs[LITENPU_NUM_BASE_REG_SPACES];
+} sched_ring_reuse_core_entry_t;
+
+typedef struct {
+    const litenpu_device_t       *dev;
+    uint8_t                       in_use;
+    uint8_t                       reserved[7];
+    sched_ring_reuse_counters_t   counters;
+    sched_ring_reuse_core_entry_t cores[LITENPU_MAX_CORES];
+} sched_ring_reuse_dev_slot_t;
+
+/* Per-device cache/counter table (bound strictly per device init/shutdown lifecycle). */
+static sched_ring_reuse_dev_slot_t g_sched_ring_reuse_devs[SCHED_RING_REUSE_MAX_DEVS];
+static uint32_t                    g_sched_ring_reuse_spin;
+
+static uint64_t sched_fnv1a_bytes(uint64_t h, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    size_t i;
+
+    for (i = 0u; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= SCHED_FNV1A_64_PRIME;
+    }
+    return h;
+}
+
+static uint64_t sched_fnv1a_u32(uint64_t h, uint32_t v)
+{
+    uint8_t b[4];
+
+    b[0] = (uint8_t)(v & 0xFFu);
+    b[1] = (uint8_t)((v >> 8) & 0xFFu);
+    b[2] = (uint8_t)((v >> 16) & 0xFFu);
+    b[3] = (uint8_t)((v >> 24) & 0xFFu);
+    return sched_fnv1a_bytes(h, b, sizeof(b));
+}
+
+static uint64_t sched_fnv1a_u64(uint64_t h, uint64_t v)
+{
+    h = sched_fnv1a_u32(h, (uint32_t)(v & 0xFFFFFFFFULL));
+    h = sched_fnv1a_u32(h, (uint32_t)(v >> 32));
+    return h;
+}
+
+static sched_ring_reuse_dev_slot_t *sched_ring_reuse_slot_get(
+    const litenpu_device_t *dev,
+    bool                    create,
+    bool                    reset_existing)
+{
+    uint32_t i;
+    int32_t free_idx = -1;
+    sched_ring_reuse_dev_slot_t *res = NULL;
+
+    if (dev == NULL) {
+        return NULL;
+    }
+
+    litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+    for (i = 0u; i < (uint32_t)SCHED_RING_REUSE_MAX_DEVS; ++i) {
+        if (g_sched_ring_reuse_devs[i].in_use != 0u &&
+            g_sched_ring_reuse_devs[i].dev == dev) {
+            if (reset_existing) {
+                litenpu_drv_memzero(&g_sched_ring_reuse_devs[i],
+                                    sizeof(g_sched_ring_reuse_devs[i]));
+                g_sched_ring_reuse_devs[i].dev    = dev;
+                g_sched_ring_reuse_devs[i].in_use = 1u;
+            }
+            res = &g_sched_ring_reuse_devs[i];
+            break;
+        }
+        if (free_idx < 0 && g_sched_ring_reuse_devs[i].in_use == 0u) {
+            free_idx = (int32_t)i;
+        }
+    }
+    if (res == NULL && create && free_idx >= 0) {
+        res = &g_sched_ring_reuse_devs[(uint32_t)free_idx];
+        litenpu_drv_memzero(res, sizeof(*res));
+        res->dev    = dev;
+        res->in_use = 1u;
+    }
+    litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
+    return res;
+}
+
+static void sched_ring_reuse_slot_release(const litenpu_device_t *dev)
+{
+    uint32_t i;
+
+    if (dev == NULL) {
+        return;
+    }
+
+    litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+    for (i = 0u; i < (uint32_t)SCHED_RING_REUSE_MAX_DEVS; ++i) {
+        if (g_sched_ring_reuse_devs[i].in_use != 0u &&
+            g_sched_ring_reuse_devs[i].dev == dev) {
+            litenpu_drv_memzero(&g_sched_ring_reuse_devs[i],
+                                sizeof(g_sched_ring_reuse_devs[i]));
+            break;
+        }
+    }
+    litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
+}
+
+static void sched_ring_reuse_invalidate_core_locked(
+    const litenpu_device_t *dev,
+    uint32_t                core_id)
+{
+    sched_ring_reuse_dev_slot_t *rslot;
+
+    if (dev == NULL || core_id >= (uint32_t)LITENPU_MAX_CORES) {
+        return;
+    }
+    rslot = sched_ring_reuse_slot_get(dev, false, false);
+    if (rslot != NULL) {
+        litenpu_drv_memzero(&rslot->cores[core_id], sizeof(rslot->cores[core_id]));
+    }
+}
+
+static LITENPU_SCHED_MAYBE_UNUSED bool sched_ring_reuse_get_counters(
+    const litenpu_device_t      *dev,
+    sched_ring_reuse_counters_t *out)
+{
+    sched_ring_reuse_dev_slot_t *rslot;
+
+    if (out == NULL) {
+        return false;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    if (dev == NULL) {
+        return false;
+    }
+    rslot = sched_ring_reuse_slot_get(dev, false, false);
+    if (rslot == NULL) {
+        return false;
+    }
+    *out = rslot->counters;
+    return true;
+}
+
+static LITENPU_SCHED_MAYBE_UNUSED void sched_ring_reuse_reset_counters(
+    const litenpu_device_t *dev)
+{
+    sched_ring_reuse_dev_slot_t *rslot = sched_ring_reuse_slot_get(dev, false, false);
+
+    if (rslot != NULL) {
+        litenpu_drv_memzero(&rslot->counters, sizeof(rslot->counters));
+    }
+}
+
+static LITENPU_SCHED_MAYBE_UNUSED bool sched_ring_reuse_get_cached_key(
+    const litenpu_device_t *dev,
+    uint32_t                core_id,
+    sched_ring_reuse_key_t *out)
+{
+    sched_ring_reuse_dev_slot_t *rslot;
+
+    if (out == NULL || core_id >= (uint32_t)LITENPU_MAX_CORES) {
+        return false;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    rslot = sched_ring_reuse_slot_get(dev, false, false);
+    if (rslot == NULL || rslot->cores[core_id].valid == 0u) {
+        return false;
+    }
+    *out = rslot->cores[core_id].key;
+    return true;
+}
+
 static inline uint8_t sched_space_bit(uint32_t space)
 {
     return (uint8_t)(1u << space);
@@ -140,6 +372,7 @@ static void sched_program_core_hw_locked(litenpu_device_t *dev, uint32_t core_id
     core->wd_last_rptr               = core->hw_rptr;
     core->wd_last_perf_cyc           = rd(bctx, core_id, LITENPU_REG_PERF_CYCLES);
     core->wd_last_progress_us        = dev->ops->now_us(bctx);
+    sched_ring_reuse_invalidate_core_locked(dev, core_id);
 }
 
 static inline void sched_update_inflight_locked(litenpu_core_state_t *core)
@@ -325,6 +558,231 @@ static int sched_sync_ring_range_locked(
     );
 }
 
+static uint8_t sched_ring_reuse_compute_set_base_mask(
+    const litenpu_core_state_t    *core,
+    const litenpu_binding_table_t *bindings,
+    uint32_t                       submit_flags)
+{
+    bool keep_bases = ((submit_flags & LITENPU_SUBMIT_FLAG_KEEP_BASES) != 0u);
+    uint8_t mask = 0u;
+    uint32_t s;
+
+    if ((bindings == NULL ||
+         (bindings->valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) == 0u) &&
+        (core->cached_base_valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) != 0u &&
+        (!keep_bases || core->cached_base_addrs[0] != 0ULL)) {
+        mask = (uint8_t)(mask | (1u << 7));
+    }
+
+    if (bindings != NULL) {
+        for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+            uint8_t bit = (uint8_t)(1u << s);
+            if ((bindings->valid_mask & bit) != 0u) {
+                if (!keep_bases ||
+                    (core->cached_base_valid_mask & bit) == 0u ||
+                    core->cached_base_addrs[s] != bindings->base_addrs[s]) {
+                    mask = (uint8_t)(mask | bit);
+                }
+            }
+        }
+    }
+    return mask;
+}
+
+static uint64_t sched_ring_reuse_hash_bindings(
+    const litenpu_core_state_t    *core,
+    const litenpu_binding_table_t *bindings,
+    bool                           has_relocs)
+{
+    uint64_t h = SCHED_FNV1A_64_OFFSET;
+    uint32_t s;
+
+    if (bindings != NULL) {
+        h = sched_fnv1a_u32(h, 1u);
+        h = sched_fnv1a_u32(h, (uint32_t)bindings->valid_mask);
+        h = sched_fnv1a_u32(h, bindings->onchip_generation);
+        for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+            uint8_t bit = (uint8_t)(1u << s);
+            if ((bindings->valid_mask & bit) != 0u) {
+                h = sched_fnv1a_u32(h, s);
+                h = sched_fnv1a_u64(h, bindings->base_addrs[s]);
+            } else if (has_relocs && (core->cached_base_valid_mask & bit) != 0u) {
+                h = sched_fnv1a_u32(h, 0x80u | s);
+                h = sched_fnv1a_u64(h, core->cached_base_addrs[s]);
+            }
+        }
+        for (s = 0u; s < LITENPU_NUM_BINDABLE_SPACES; ++s) {
+            const litenpu_bo_t *bo = bindings->bo_refs[s];
+            if (bo != NULL) {
+                h = sched_fnv1a_u32(h, 0x100u | s);
+                h = sched_fnv1a_u64(h, (uint64_t)(uintptr_t)bo);
+                h = sched_fnv1a_u64(h, bo->dev_addr);
+                h = sched_fnv1a_u64(h, bo->size_bytes);
+                h = sched_fnv1a_u32(h, bo->generation);
+                h = sched_fnv1a_u32(h, bo->owner_core);
+                h = sched_fnv1a_u32(h, ((uint32_t)bo->space_id) |
+                                       (((uint32_t)bo->is_subview) << 8));
+                h = sched_fnv1a_u64(h, (uint64_t)(uintptr_t)bo->parent);
+            }
+        }
+    } else {
+        h = sched_fnv1a_u32(h, 0u);
+        if (has_relocs) {
+            h = sched_fnv1a_u32(h, (uint32_t)core->cached_base_valid_mask);
+            for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+                if ((core->cached_base_valid_mask & (uint8_t)(1u << s)) != 0u) {
+                    h = sched_fnv1a_u32(h, 0x80u | s);
+                    h = sched_fnv1a_u64(h, core->cached_base_addrs[s]);
+                }
+            }
+        }
+    }
+    return h;
+}
+
+static uint64_t sched_ring_reuse_hash_payload(
+    const litenpu_hw_tile_desc_t *src_descs,
+    uint32_t                      num_descs,
+    const litenpu_cmd_graph_t    *graph)
+{
+    uint64_t h = SCHED_FNV1A_64_OFFSET;
+    uint32_t r;
+
+    h = sched_fnv1a_u32(h, num_descs);
+    if (src_descs != NULL && num_descs > 0u) {
+        h = sched_fnv1a_bytes(
+            h, src_descs, (size_t)num_descs * sizeof(litenpu_hw_tile_desc_t));
+    }
+    if (graph != NULL && graph->num_relocs > 0u && graph->relocs != NULL) {
+        h = sched_fnv1a_u32(h, graph->num_relocs);
+        for (r = 0u; r < graph->num_relocs; ++r) {
+            const litenpu_graph_reloc_t *rel = &graph->relocs[r];
+            h = sched_fnv1a_u32(h, rel->desc_index);
+            h = sched_fnv1a_u32(h, ((uint32_t)rel->space_id) |
+                                   (((uint32_t)rel->irq_fence) << 8));
+            h = sched_fnv1a_u64(h, rel->base_delta);
+        }
+    } else {
+        h = sched_fnv1a_u32(h, 0u);
+    }
+    return h;
+}
+
+static uint64_t sched_ring_reuse_compute_graph_id(
+    const litenpu_hw_tile_desc_t *src_descs,
+    uint32_t                      num_descs,
+    const litenpu_cmd_graph_t    *graph,
+    uint64_t                      plan_generation)
+{
+    uint64_t h = SCHED_FNV1A_64_OFFSET;
+
+    if (graph != NULL) {
+        h = sched_fnv1a_u32(h, 1u);
+        h = sched_fnv1a_u64(h, plan_generation);
+        h = sched_fnv1a_u64(h, (uint64_t)(uintptr_t)graph);
+        h = sched_fnv1a_u32(h, graph->kernel_graph_handle);
+        h = sched_fnv1a_u64(h, (uint64_t)(uintptr_t)graph->desc_bo);
+        h = sched_fnv1a_u32(h, (graph->desc_bo != NULL) ? graph->desc_bo->generation : 0u);
+        h = sched_fnv1a_u32(h, graph->num_descs);
+        h = sched_fnv1a_u32(h, graph->num_relocs);
+        h = sched_fnv1a_u32(h, graph->required_features);
+        h = sched_fnv1a_u32(h, graph->used_space_mask);
+    } else {
+        h = sched_fnv1a_u32(h, 2u);
+        h = sched_fnv1a_u64(h, plan_generation);
+        h = sched_fnv1a_u64(h, (uint64_t)(uintptr_t)src_descs);
+        h = sched_fnv1a_u32(h, num_descs);
+    }
+    return h;
+}
+
+static void sched_ring_reuse_build_key(
+    const litenpu_core_state_t    *core,
+    const litenpu_hw_tile_desc_t  *src_descs,
+    uint32_t                       num_descs,
+    const litenpu_cmd_graph_t     *graph,
+    const litenpu_binding_table_t *bindings,
+    uint32_t                       submit_flags,
+    uint64_t                       plan_generation,
+    sched_ring_reuse_key_t        *key_out)
+{
+    bool has_relocs = (graph != NULL && graph->num_relocs > 0u && graph->relocs != NULL);
+    uint8_t set_base_mask;
+
+    litenpu_drv_memzero(key_out, sizeof(*key_out));
+    set_base_mask = sched_ring_reuse_compute_set_base_mask(core, bindings, submit_flags);
+    key_out->graph_id      = sched_ring_reuse_compute_graph_id(
+        src_descs, num_descs, graph, plan_generation);
+    key_out->bindings_hash = sched_ring_reuse_hash_bindings(core, bindings, has_relocs);
+    key_out->flags         = (submit_flags & 0xFFFFu) |
+                             (((uint32_t)set_base_mask) << 16);
+    key_out->reset_epoch   = core->reset_epoch;
+    key_out->ring_order    = core->ring_order;
+    key_out->payload_hash  = sched_ring_reuse_hash_payload(src_descs, num_descs, graph);
+}
+
+static bool sched_ring_reuse_keys_equal(
+    const sched_ring_reuse_key_t *a,
+    const sched_ring_reuse_key_t *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    return (a->graph_id      == b->graph_id &&
+            a->bindings_hash == b->bindings_hash &&
+            a->flags         == b->flags &&
+            a->reset_epoch   == b->reset_epoch &&
+            a->ring_order    == b->ring_order &&
+            a->payload_hash  == b->payload_hash);
+}
+
+static bool sched_ring_reuse_can_reuse(
+    const litenpu_core_state_t          *core,
+    const sched_ring_reuse_core_entry_t *entry,
+    const sched_ring_reuse_key_t        *key,
+    uint32_t                             start_wptr)
+{
+    uint32_t advance_since_cache;
+    bool hw_rptr_passed;
+    bool fence_retired;
+
+    if (core == NULL || entry == NULL || key == NULL || entry->valid == 0u) {
+        return false;
+    }
+    if (!sched_ring_reuse_keys_equal(&entry->key, key)) {
+        return false;
+    }
+    if (entry->cached_emit_count == 0u ||
+        entry->cached_emit_count >= core->ring_size) {
+        return false;
+    }
+    if (entry->cached_ring_host != core->ring_host ||
+        entry->cached_ring_dev_addr != core->ring_dev_addr) {
+        return false;
+    }
+
+    /*
+     * CRITICAL SAFETY INVARIANT: never reuse or overwrite an unconsumed ring slot.
+     * Both hardware `rptr` and retired `completed_seq` must have passed the cached
+     * submission, target destination slots `[start_wptr, start_wptr + emit_count)`
+     * must be free, and the cached source slots must remain intact in `ring_host`.
+     */
+    hw_rptr_passed = (((int32_t)(core->hw_rptr - entry->cached_end_wptr)) >= 0);
+    fence_retired  = sched_seq_reached(core->hw_completed_seq, entry->cached_target_seq);
+    if (!hw_rptr_passed || !fence_retired) {
+        return false;
+    }
+    if (sched_core_ring_free_slots(core) < entry->cached_emit_count) {
+        return false;
+    }
+    advance_since_cache = start_wptr - entry->cached_start_wptr;
+    if (advance_since_cache < entry->cached_emit_count ||
+        advance_since_cache > core->ring_size) {
+        return false;
+    }
+    return true;
+}
+
 /*
  * Apply `>4GB` `graph->relocs` to a single descriptor copy without mutating `graph->descs`.
  * Note: `relocs` may be unsorted or sorted; scanning `num_relocs` (typically 0 or tiny) is O(1)
@@ -336,7 +794,8 @@ static int sched_prepare_payload_desc(
     uint32_t                       desc_idx,
     const litenpu_cmd_graph_t     *graph,
     const litenpu_binding_table_t *bindings,
-    litenpu_hw_tile_desc_t        *out_desc)
+    litenpu_hw_tile_desc_t        *out_desc,
+    uint32_t                      *relocs_applied_out)
 {
     litenpu_drv_memcpy(out_desc, &src_descs[desc_idx], sizeof(*out_desc));
 
@@ -382,6 +841,9 @@ static int sched_prepare_payload_desc(
                     relocated_base,
                     rel->irq_fence != 0u ? 1u : 0u
                 );
+                if (relocs_applied_out != NULL) {
+                    *relocs_applied_out += 1u;
+                }
             }
         }
     }
@@ -393,6 +855,11 @@ static int sched_prepare_payload_desc(
  * Emit `OP_SET_BASE` bindings + payload descriptors + trailing `IRQ_FENCE` barrier directly
  * into `core->ring_host`, sync memory, update `job_slot`, and ring the `REG_CMDQ_WPTR` doorbell.
  * Guarantees `REG_CMDQ_COMPLETED_SEQ` advances by EXACTLY 1 per job.
+ *
+ * When a previous identical submission's prebaked ring slice is still intact in `core->ring_host`,
+ * all 6 cache-key fields match, and every slot in the cached/target range is consumed, reuses the
+ * prebaked descriptors directly without re-running `OP_SET_BASE`/reloc emission, while ALWAYS
+ * completing `sched_sync_ring_range_locked()` BEFORE writing the hardware doorbell.
  */
 static int sched_emit_job_to_ring_locked(
     litenpu_device_t              *dev,
@@ -405,87 +872,138 @@ static int sched_emit_job_to_ring_locked(
     litenpu_sched_job_slot_t      *slot)
 {
     litenpu_core_state_t *core = &dev->cores[core_id];
+    sched_ring_reuse_dev_slot_t *rslot = sched_ring_reuse_slot_get(dev, true, false);
+    sched_ring_reuse_core_entry_t *centry =
+        (rslot != NULL && core_id < (uint32_t)LITENPU_MAX_CORES)
+            ? &rslot->cores[core_id]
+            : NULL;
+    sched_ring_reuse_key_t key;
+    uint64_t plan_gen = (graph != NULL && graph->desc_bo != NULL)
+        ? (uint64_t)graph->desc_bo->generation
+        : 0ULL;
     uint32_t start_wptr = core->sw_wptr;
     uint32_t cur_wptr   = start_wptr;
     bool need_nop_fence = sched_needs_trailing_nop_fence(src_descs, num_descs);
     bool keep_bases     = ((submit_flags & LITENPU_SUBMIT_FLAG_KEEP_BASES) != 0u);
-    uint32_t emit_count;
+    uint32_t emit_count = 0u;
+    uint32_t relocs_applied = 0u;
+    bool reused = false;
     uint32_t s;
     uint32_t i;
     int rc;
 
-    /* 1. Emit `OP_SET_BASE` descriptors for bound/changed `bindings` (with `IRQ_FENCE = 0`). */
-    if ((bindings == NULL ||
-         (bindings->valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) == 0u) &&
-        (core->cached_base_valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) != 0u &&
-        (!keep_bases || core->cached_base_addrs[0] != 0ULL)) {
-        litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
-        lp_reloc_binding_emit_set_base((uint32_t *)(void *)dst,
-                                       (uint8_t)LP_HWD_SPACE_RAW, 0ULL, 0u);
-        core->cached_base_addrs[0]  = 0ULL;
-        core->cached_base_valid_mask = (uint8_t)(core->cached_base_valid_mask |
-                                                 sched_space_bit(LP_HWD_SPACE_RAW));
-        cur_wptr += 1u;
-    }
+    sched_ring_reuse_build_key(
+        core, src_descs, num_descs, graph, bindings, submit_flags, plan_gen, &key);
 
-    if (bindings != NULL) {
-        for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
-            uint8_t bit = (uint8_t)(1u << s);
-            if ((bindings->valid_mask & bit) != 0u) {
-                if (!keep_bases ||
-                    (core->cached_base_valid_mask & bit) == 0u ||
-                    core->cached_base_addrs[s] != bindings->base_addrs[s]) {
-                    litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
-                    lp_reloc_binding_emit_set_base(
-                        (uint32_t *)(void *)dst, (uint8_t)s,
-                        bindings->base_addrs[s], 0u);
-                    core->cached_base_addrs[s]   = bindings->base_addrs[s];
-                    core->cached_base_valid_mask  = (uint8_t)(core->cached_base_valid_mask | bit);
-                    cur_wptr += 1u;
+    if (centry != NULL &&
+        sched_ring_reuse_can_reuse(core, centry, &key, start_wptr)) {
+        uint32_t src_base_slot = centry->cached_start_wptr & core->ring_mask;
+        uint32_t dst_base_slot = start_wptr & core->ring_mask;
+
+        emit_count = centry->cached_emit_count;
+        cur_wptr   = start_wptr + emit_count;
+
+        /* Copy forward into `[start_wptr, cur_wptr)` unless ring wrapped onto exact same slots. */
+        if (src_base_slot != dst_base_slot) {
+            for (i = 0u; i < emit_count; ++i) {
+                uint32_t src_slot = (centry->cached_start_wptr + i) & core->ring_mask;
+                uint32_t dst_slot = (start_wptr + i) & core->ring_mask;
+                litenpu_drv_memcpy(
+                    &core->ring_host[dst_slot],
+                    &core->ring_host[src_slot],
+                    sizeof(litenpu_hw_tile_desc_t)
+                );
+            }
+        }
+        reused = true;
+    } else {
+        /* 1. Emit `OP_SET_BASE` descriptors for bound/changed `bindings` (with `IRQ_FENCE = 0`). */
+        if ((bindings == NULL ||
+             (bindings->valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) == 0u) &&
+            (core->cached_base_valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) != 0u &&
+            (!keep_bases || core->cached_base_addrs[0] != 0ULL)) {
+            litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
+            lp_reloc_binding_emit_set_base((uint32_t *)(void *)dst,
+                                           (uint8_t)LP_HWD_SPACE_RAW, 0ULL, 0u);
+            core->cached_base_addrs[0]   = 0ULL;
+            core->cached_base_valid_mask = (uint8_t)(core->cached_base_valid_mask |
+                                                     sched_space_bit(LP_HWD_SPACE_RAW));
+            cur_wptr += 1u;
+        }
+
+        if (bindings != NULL) {
+            for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+                uint8_t bit = (uint8_t)(1u << s);
+                if ((bindings->valid_mask & bit) != 0u) {
+                    if (!keep_bases ||
+                        (core->cached_base_valid_mask & bit) == 0u ||
+                        core->cached_base_addrs[s] != bindings->base_addrs[s]) {
+                        litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
+                        lp_reloc_binding_emit_set_base(
+                            (uint32_t *)(void *)dst, (uint8_t)s,
+                            bindings->base_addrs[s], 0u);
+                        core->cached_base_addrs[s]   = bindings->base_addrs[s];
+                        core->cached_base_valid_mask = (uint8_t)(core->cached_base_valid_mask | bit);
+                        cur_wptr += 1u;
+                    }
                 }
             }
         }
-    }
 
-    /* 2. Emit payload descriptors (patching relocs on copy & enforcing single trailing fence). */
-    for (i = 0u; i < num_descs; ++i) {
-        litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
-        bool is_final_fence_carrier = (!need_nop_fence && (i == (num_descs - 1u)));
+        /* 2. Emit payload descriptors (patching relocs on copy & enforcing single trailing fence). */
+        for (i = 0u; i < num_descs; ++i) {
+            litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
+            bool is_final_fence_carrier = (!need_nop_fence && (i == (num_descs - 1u)));
 
-        rc = sched_prepare_payload_desc(core, src_descs, i, graph, bindings, dst);
-        if (rc != LITENPU_OK) {
-            /* Roll back base cache validity conservatively on mid-copy relocation failure. */
-            core->cached_base_valid_mask = 0u;
-            return rc;
+            rc = sched_prepare_payload_desc(
+                core, src_descs, i, graph, bindings, dst, &relocs_applied);
+            if (rc != LITENPU_OK) {
+                /* Roll back base cache validity & reuse cache conservatively on reloc failure. */
+                core->cached_base_valid_mask = 0u;
+                if (centry != NULL) {
+                    centry->valid = 0u;
+                }
+                return rc;
+            }
+
+            /* Re-evaluate if a relocation turned the final descriptor into `OP_SET_BASE`. */
+            if (i == (num_descs - 1u) &&
+                sched_desc_opcode(dst) == (uint8_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+                need_nop_fence         = true;
+                is_final_fence_carrier = false;
+            }
+
+            sched_desc_set_irq_fence(dst, is_final_fence_carrier);
+
+            sched_track_inline_set_base(core, dst);
+            cur_wptr += 1u;
         }
 
-        /* Re-evaluate if a relocation turned the final descriptor into `OP_SET_BASE`. */
-        if (i == (num_descs - 1u) &&
-            sched_desc_opcode(dst) == (uint8_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
-            need_nop_fence         = true;
-            is_final_fence_carrier = false;
+        /* 3. Append trailing `OP_NOP_FENCE` if `num_descs == 0` or final descriptor was `OP_SET_BASE`. */
+        if (need_nop_fence) {
+            litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
+            sched_desc_make_nop_fence(dst, true);
+            cur_wptr += 1u;
         }
 
-        sched_desc_set_irq_fence(dst, is_final_fence_carrier);
-
-        sched_track_inline_set_base(core, dst);
-        cur_wptr += 1u;
+        emit_count = cur_wptr - start_wptr;
     }
 
-    /* 3. Append trailing `OP_NOP_FENCE` if `num_descs == 0` or final descriptor was `OP_SET_BASE`. */
-    if (need_nop_fence) {
-        litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
-        sched_desc_make_nop_fence(dst, true);
-        cur_wptr += 1u;
-    }
-
-    emit_count = cur_wptr - start_wptr;
-
-    /* 4. Sync modified ring slice(s) to device before writing the `REG_CMDQ_WPTR` doorbell. */
+    /* 4. Sync modified/reused ring slice(s) to device strictly BEFORE writing `REG_CMDQ_WPTR`. */
     rc = sched_sync_ring_range_locked(dev, core, start_wptr, emit_count);
     if (rc != LITENPU_OK) {
         core->cached_base_valid_mask = 0u;
+        if (centry != NULL) {
+            centry->valid = 0u;
+        }
         return rc;
+    }
+
+    if (reused && centry != NULL) {
+        for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+            core->cached_base_addrs[s] = centry->cached_post_base_addrs[s];
+        }
+        core->cached_base_valid_mask = centry->cached_post_base_valid_mask;
     }
 
     core->sw_wptr          = cur_wptr;
@@ -498,6 +1016,37 @@ static int sched_emit_job_to_ring_locked(
 
     core->stats.submitted_descs += (uint64_t)emit_count;
     sched_update_inflight_locked(core);
+
+    if (rslot != NULL) {
+        uint64_t sync_bytes = (uint64_t)emit_count * (uint64_t)LP_HWD_BYTES;
+
+        rslot->counters.ring_h2c_bytes += sync_bytes;
+        rslot->counters.staging_bytes  += sync_bytes;
+        if (reused) {
+            rslot->counters.ring_desc_reused   += (uint64_t)emit_count;
+            rslot->counters.staging_reuse_hits += 1ULL;
+            centry->cached_start_wptr           = start_wptr;
+            centry->cached_end_wptr             = cur_wptr;
+            centry->cached_target_seq           = core->next_fence_seq;
+        } else {
+            rslot->counters.ring_rebuilds       += 1ULL;
+            rslot->counters.ring_relocs_applied += (uint64_t)relocs_applied;
+            if (centry != NULL) {
+                centry->key                         = key;
+                centry->cached_ring_host            = core->ring_host;
+                centry->cached_ring_dev_addr        = core->ring_dev_addr;
+                centry->cached_start_wptr           = start_wptr;
+                centry->cached_end_wptr             = cur_wptr;
+                centry->cached_emit_count           = emit_count;
+                centry->cached_target_seq           = core->next_fence_seq;
+                centry->cached_post_base_valid_mask = core->cached_base_valid_mask;
+                for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+                    centry->cached_post_base_addrs[s] = core->cached_base_addrs[s];
+                }
+                centry->valid = 1u;
+            }
+        }
+    }
 
     /* 5. Ring hardware `REG_CMDQ_WPTR` doorbell (step-by-1 when `SINGLE_TILE` debug flag is set). */
     if ((submit_flags & LITENPU_SUBMIT_FLAG_SINGLE_TILE) != 0u) {
@@ -552,6 +1101,7 @@ static int sched_stream_feed_locked(litenpu_device_t *dev, uint32_t core_id)
     uint32_t start_wptr;
     uint32_t cur_wptr;
     uint32_t emitted = 0u;
+    uint32_t chunk_relocs = 0u;
     litenpu_hw_tile_desc_t *last_dst = NULL;
     bool is_final_chunk;
     uint32_t s;
@@ -617,7 +1167,8 @@ static int sched_stream_feed_locked(litenpu_device_t *dev, uint32_t core_id)
                 idx,
                 core->stream_graph,
                 core->stream_has_bindings ? &core->stream_bindings : NULL,
-                dst
+                dst,
+                &chunk_relocs
             );
             if (rc != LITENPU_OK) {
                 core->cached_base_valid_mask = 0u;
@@ -658,7 +1209,10 @@ static int sched_stream_feed_locked(litenpu_device_t *dev, uint32_t core_id)
         (!core->stream_need_nop_fence || core->stream_nop_emitted);
 
     if (emitted > 0u) {
+        sched_ring_reuse_dev_slot_t *rslot = sched_ring_reuse_slot_get(dev, false, false);
+
         sched_desc_set_irq_fence(last_dst, true);
+        sched_ring_reuse_invalidate_core_locked(dev, core_id);
 
         rc = sched_sync_ring_range_locked(dev, core, start_wptr, emitted);
         if (rc != LITENPU_OK) {
@@ -670,6 +1224,13 @@ static int sched_stream_feed_locked(litenpu_device_t *dev, uint32_t core_id)
         core->next_fence_seq       += 1u;
         core->stats.submitted_descs += (uint64_t)emitted;
         sched_update_inflight_locked(core);
+        if (rslot != NULL) {
+            uint64_t sync_bytes = (uint64_t)emitted * (uint64_t)LP_HWD_BYTES;
+            rslot->counters.ring_rebuilds       += 1ULL;
+            rslot->counters.ring_relocs_applied += (uint64_t)chunk_relocs;
+            rslot->counters.ring_h2c_bytes      += sync_bytes;
+            rslot->counters.staging_bytes       += sync_bytes;
+        }
 
         if ((core->stream_submit_flags & LITENPU_SUBMIT_FLAG_SINGLE_TILE) != 0u) {
             uint32_t step;
@@ -724,7 +1285,8 @@ static int sched_start_streaming_locked(
             return LITENPU_ERR_NO_MEM;
         }
         for (i = 0u; i < num_descs; ++i) {
-            rc = sched_prepare_payload_desc(core, src_descs, i, graph, bindings, &owned[i]);
+            rc = sched_prepare_payload_desc(
+                core, src_descs, i, graph, bindings, &owned[i], NULL);
             if (rc != LITENPU_OK) {
                 dev->hooks.host_free(dev->hooks.user_ctx, owned);
                 return rc;
@@ -1194,6 +1756,8 @@ int litenpu_sched_init_device(litenpu_device_t *dev, const litenpu_device_cfg_t 
         return LITENPU_ERR_NULL_PTR;
     }
 
+    (void)sched_ring_reuse_slot_get(dev, true, true);
+
     for (c = 0u; c < dev->num_cores; ++c) {
         litenpu_core_state_t *core = &dev->cores[c];
         bool has_static_ring = (cfg != NULL && cfg->pools.cmdq_ring_host[c] != NULL);
@@ -1321,6 +1885,8 @@ void litenpu_sched_shutdown_device(litenpu_device_t *dev)
     if (dev == NULL || dev->ops == NULL) {
         return;
     }
+
+    sched_ring_reuse_slot_release(dev);
 
     for (c = 0u; c < dev->num_cores; ++c) {
         litenpu_core_state_t *core = &dev->cores[c];
@@ -1873,7 +2439,7 @@ static int sched_enqueue_deferred_locked(
             }
             for (i = 0u; i < num_descs; ++i) {
                 int rc = sched_prepare_payload_desc(
-                    core, src_descs, i, graph, bindings, &dyn_descs[i]
+                    core, src_descs, i, graph, bindings, &dyn_descs[i], NULL
                 );
                 if (rc != LITENPU_OK) {
                     dev->hooks.host_free(dev->hooks.user_ctx, dyn_descs);
@@ -1893,7 +2459,8 @@ static int sched_enqueue_deferred_locked(
                     i,
                     graph,
                     bindings,
-                    &dev->deferred_descs[desc_off + i]
+                    &dev->deferred_descs[desc_off + i],
+                    NULL
                 );
                 if (rc != LITENPU_OK) {
                     return rc;

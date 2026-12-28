@@ -402,7 +402,7 @@ def _abi_parity_expected_tables() -> dict[str, dict[str, int]]:
     public = {
         **errors,
         **features,
-        "LITENPU_DRV_VERSION": 0x00040000,
+        "LITENPU_DRV_VERSION": 0x00050000,
         "LITENPU_MAX_CORES": 8,
         "LITENPU_TENSOR_MAX_DIMS": 6,
         "LITENPU_CONTEXT_DEFAULT_TIMEOUT_MS": 5000,
@@ -416,6 +416,15 @@ def _abi_parity_expected_tables() -> dict[str, dict[str, int]]:
         "LITENPU_BATCH_FLAG_DMA_COHERENT_IO": 1 << 0,
         "LITENPU_BATCH_FLAG_SPREAD": 1 << 1,
         "LITENPU_BATCH_FLAG_GROUP_WAIT": 1 << 2,
+        "LITENPU_BO_FLAG_DEVICE_ONLY": 1 << 8,
+        "LITENPU_BO_IMPORT_FLAG_WRITE": 1 << 16,
+        "LITENPU_BO_ALLOC_CAPS_ABI_VERSION": 1,
+        "LITENPU_BO_CAP_HOST_VISIBLE": 1 << 0,
+        "LITENPU_BO_CAP_DEVICE_ONLY": 1 << 1,
+        "LITENPU_BO_CAP_SUBVIEW": 1 << 2,
+        "LITENPU_BO_CAP_BO_RW": 1 << 3,
+        "LITENPU_BO_CAP_IMPORT_USERPTR": 1 << 4,
+        "LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO": 1 << 5,
         "LITENPU_IO_LAYOUT_RAW": 0,
         "LITENPU_IO_LAYOUT_NCHW": 1,
         "LITENPU_IO_LAYOUT_NCL": 2,
@@ -831,7 +840,7 @@ class TestABICompat(unittest.TestCase):
             "            sess == NULL && dlg == NULL && view.ndim == 0u &&\n"
             "            ldiag.code == LITENPU_OK &&\n"
             "            ldiag.cause == LITENPU_LOAD_DIAG_CAUSE_NONE &&\n"
-            "            (int)LITENPU_DRV_VERSION == 0x00040000) ? 0 : 1;\n"
+            "            (int)LITENPU_DRV_VERSION == 0x00050000) ? 0 : 1;\n"
             "}\n"
         )
         if cc is not None:
@@ -878,7 +887,7 @@ class TestABICompat(unittest.TestCase):
         main_bin = self.work / "phase2_abi_fixture_main"
         main_c.write_text(
             "extern int litenpu_phase2_public_abi_ok(void);\n"
-            "int main(void) { return litenpu_phase2_public_abi_ok() == 0x00040000 ? 0 : 1; }\n",
+            "int main(void) { return litenpu_phase2_public_abi_ok() == 0x00050000 ? 0 : 1; }\n",
             encoding="utf-8",
         )
         link = subprocess.run(
@@ -2386,6 +2395,684 @@ int main(int argc, char **argv)
             proc.returncode, 0,
             f"RV32 hw_info header compile failed:\n{proc.stdout}\n{proc.stderr}",
         )
+
+    # 13. Public LITENPU_1.1 BO API exports (`nm -D`), map parity & runtime semantics -------------
+
+    def test_13_public_bo_v1_1_abi_exports_and_runtime_semantics(self) -> None:
+        cc = _find_tool("CC", "gcc", "cc", "clang")
+        nm_bin = shutil.which("nm")
+        if cc is None or nm_bin is None or shutil.which("make") is None:
+            self.skipTest("host C compiler / make / nm unavailable")
+        assert cc is not None
+        assert nm_bin is not None
+
+        # 1. Exact version-script map snapshot: 65 symbols in LITENPU_1.0, 6 in LITENPU_1.1.
+        map_text = (_REPO_ROOT / "driver" / "liblitenpu.map").read_text(encoding="utf-8")
+        m_v10 = re.search(
+            r"LITENPU_1\.0\s*\{\s*global:(.*?)local:", map_text, flags=re.S
+        )
+        m_v11 = re.search(
+            r"LITENPU_1\.1\s*\{\s*global:(.*?)\}\s*LITENPU_1\.0\s*;", map_text, flags=re.S
+        )
+        self.assertIsNotNone(m_v10, "LITENPU_1.0 block missing in driver/liblitenpu.map")
+        self.assertIsNotNone(m_v11, "LITENPU_1.1 block missing in driver/liblitenpu.map")
+        assert m_v10 is not None and m_v11 is not None
+        map_v10_syms = sorted(re.findall(r"\b(litenpu_[A-Za-z0-9_]+)\s*;", m_v10.group(1)))
+        map_v11_syms = sorted(re.findall(r"\b(litenpu_[A-Za-z0-9_]+)\s*;", m_v11.group(1)))
+        expected_v11_syms = sorted([
+            "litenpu_bo_alloc_ex",
+            "litenpu_bo_subview",
+            "litenpu_bo_write",
+            "litenpu_bo_read",
+            "litenpu_bo_alloc_caps",
+            "litenpu_bo_import_userptr",
+        ])
+        self.assertEqual(len(map_v10_syms), 65, f"LITENPU_1.0 map count changed: {map_v10_syms}")
+        self.assertEqual(map_v11_syms, expected_v11_syms)
+        self.assertEqual(set(map_v10_syms) & set(map_v11_syms), set())
+
+        # 2. Dynamic symbol export verification via `nm -D --defined-only` on fresh liblitenpu.so.
+        for mode in ("prod", "mock"):
+            with self.subTest(nm_mode=mode):
+                out = self._ensure_driver_build(mode)
+                self.assertIsNotNone(out)
+                assert out is not None
+                nm_so = subprocess.run(
+                    [nm_bin, "-D", "--defined-only", str(out / "liblitenpu.so")],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(nm_so.returncode, 0, nm_so.stderr)
+                so_v10: list[str] = []
+                so_v11: list[str] = []
+                for line in nm_so.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) < 3 or parts[1] != "T":
+                        continue
+                    sym = parts[2]
+                    if sym.endswith("@@LITENPU_1.0"):
+                        so_v10.append(sym[:-len("@@LITENPU_1.0")])
+                    elif sym.endswith("@@LITENPU_1.1"):
+                        so_v11.append(sym[:-len("@@LITENPU_1.1")])
+                self.assertEqual(sorted(so_v10), map_v10_syms,
+                                 f"{mode} liblitenpu.so @@LITENPU_1.0 mismatch")
+                self.assertEqual(sorted(so_v11), expected_v11_syms,
+                                 f"{mode} liblitenpu.so @@LITENPU_1.1 mismatch")
+
+        # 3. Public-only C99/C++17 function signature & layout probe + shared-lib runtime tests.
+        public_inc = [f"-I{get_driver_include_dir()}"]
+        out_mock = self._ensure_driver_build("mock")
+        self.assertIsNotNone(out_mock)
+        assert out_mock is not None
+        pub_probe_src = self.work / "bo_v1_1_public_runtime_probe.c"
+        pub_probe_bin = self.work / "bo_v1_1_public_runtime_probe"
+        pub_probe_src.write_text(
+            r'''#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "litenpu.h"
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__); return 1; } \
+} while (0)
+
+static int verify_public_signatures(void)
+{
+    int (*fn_alloc_ex)(litenpu_device_t *, litenpu_bo_usage_t, uint64_t, uint64_t,
+                       uint32_t, litenpu_bo_t **) = litenpu_bo_alloc_ex;
+    int (*fn_subview)(litenpu_device_t *, litenpu_bo_t *, uint64_t, uint64_t,
+                      litenpu_bo_t **) = litenpu_bo_subview;
+    int (*fn_write)(litenpu_device_t *, litenpu_bo_t *, uint64_t, const void *,
+                    uint64_t) = litenpu_bo_write;
+    int (*fn_read)(litenpu_device_t *, litenpu_bo_t *, uint64_t, void *,
+                   uint64_t) = litenpu_bo_read;
+    int (*fn_caps)(litenpu_device_t *, litenpu_bo_alloc_caps_t *) = litenpu_bo_alloc_caps;
+    int (*fn_uptr)(litenpu_device_t *, litenpu_bo_usage_t, void *, uint64_t,
+                   uint32_t, litenpu_bo_t **) = litenpu_bo_import_userptr;
+    CHECK(fn_alloc_ex != NULL && fn_subview != NULL && fn_write != NULL &&
+          fn_read != NULL && fn_caps != NULL && fn_uptr != NULL, "fn ptrs");
+    return 0;
+}
+
+static int test_mock_device_local(void)
+{
+    litenpu_device_t *dev = NULL;
+    litenpu_bo_alloc_caps_t caps;
+    litenpu_bo_t *bo_dev = NULL;
+    litenpu_bo_t *sub_dev = NULL;
+    litenpu_bo_t *bo_hv = NULL;
+    litenpu_bo_t *sub_hv = NULL;
+    litenpu_bo_t *bo_bad = NULL;
+    uint8_t src[512];
+    uint8_t dst[512];
+    uint8_t aligned_buf[256] __attribute__((aligned(64)));
+    size_t i;
+
+    CHECK(litenpu_open("mock://?mem_local=1", NULL, &dev) == LITENPU_OK && dev != NULL,
+          "open mock mem_local=1");
+
+    /* alloc_caps validation & values */
+    CHECK(litenpu_bo_alloc_caps(NULL, &caps) == LITENPU_ERR_NULL_PTR, "caps null dev");
+    CHECK(litenpu_bo_alloc_caps(dev, NULL) == LITENPU_ERR_NULL_PTR, "caps null out");
+    memset(&caps, 0xA5, sizeof(caps));
+    CHECK(litenpu_bo_alloc_caps(dev, &caps) == LITENPU_OK, "caps ok");
+    CHECK(caps.abi_version == LITENPU_BO_ALLOC_CAPS_ABI_VERSION, "caps abi");
+    CHECK(caps.struct_size == sizeof(litenpu_bo_alloc_caps_t), "caps size");
+    CHECK((caps.caps & (LITENPU_BO_CAP_HOST_VISIBLE | LITENPU_BO_CAP_DEVICE_ONLY |
+                        LITENPU_BO_CAP_SUBVIEW | LITENPU_BO_CAP_BO_RW)) ==
+          (LITENPU_BO_CAP_HOST_VISIBLE | LITENPU_BO_CAP_DEVICE_ONLY |
+           LITENPU_BO_CAP_SUBVIEW | LITENPU_BO_CAP_BO_RW), "caps bits local=1");
+    CHECK((caps.caps & LITENPU_BO_CAP_IMPORT_USERPTR) == 0u, "no userptr on local=1");
+    CHECK(caps.supported_alloc_flags == LITENPU_BO_FLAG_DEVICE_ONLY, "alloc flags");
+    CHECK(caps.supported_import_flags == 0u, "import flags local=1");
+    CHECK(caps.mem_is_device_local == 1u, "mem_is_device_local=1");
+    CHECK(caps.reserved[0] == 0ULL && caps.reserved[1] == 0ULL && caps.reserved[2] == 0ULL,
+          "caps reserved zero");
+
+    /* Unknown / mixed alloc_ex flags rejected */
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 256u, 64u, 1u, &bo_bad) ==
+          LITENPU_ERR_INVALID_ARG && bo_bad == NULL, "unknown flag bit0");
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 256u, 64u,
+                              LITENPU_BO_FLAG_DEVICE_ONLY | 1u, &bo_bad) ==
+          LITENPU_ERR_INVALID_ARG && bo_bad == NULL, "mixed flags");
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 256u, 64u,
+                              LITENPU_BO_IMPORT_FLAG_WRITE, &bo_bad) ==
+          LITENPU_ERR_INVALID_ARG && bo_bad == NULL, "import flag in alloc_ex");
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 0u, 64u, 0u, &bo_bad) ==
+          LITENPU_ERR_INVALID_ARG, "zero size");
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 256u, 48u, 0u, &bo_bad) ==
+          LITENPU_ERR_ALIGNMENT, "non-pow2 align");
+
+    /* DEVICE_ONLY BO allocation, NULL host_ptr, sync UNSUPPORTED_OP, subview & rw roundtrip */
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_SCRATCH, 512u, 64u,
+                              LITENPU_BO_FLAG_DEVICE_ONLY, &bo_dev) == LITENPU_OK &&
+          bo_dev != NULL, "alloc device_only");
+    CHECK(litenpu_bo_host_ptr(bo_dev) == NULL, "device_only host_ptr NULL");
+    CHECK(litenpu_bo_size(bo_dev) == 512u, "device_only size");
+    CHECK(litenpu_bo_sync(dev, bo_dev, LITENPU_SYNC_TO_DEV) == LITENPU_ERR_UNSUPPORTED_OP,
+          "device_only sync TO_DEV unsupported");
+    CHECK(litenpu_bo_sync(dev, bo_dev, LITENPU_SYNC_FROM_DEV) == LITENPU_ERR_UNSUPPORTED_OP,
+          "device_only sync FROM_DEV unsupported");
+    CHECK(litenpu_bo_sync_range(dev, bo_dev, 0u, 0u, LITENPU_SYNC_TO_DEV) ==
+          LITENPU_ERR_UNSUPPORTED_OP, "device_only sync_range zero-len unsupported");
+
+    for (i = 0u; i < sizeof(src); ++i) {
+        src[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+    }
+    /* Negative write/read checks */
+    CHECK(litenpu_bo_write(NULL, bo_dev, 0u, src, 64u) == LITENPU_ERR_NULL_PTR, "w null dev");
+    CHECK(litenpu_bo_write(dev, NULL, 0u, src, 64u) == LITENPU_ERR_NULL_PTR, "w null bo");
+    CHECK(litenpu_bo_write(dev, bo_dev, 0u, NULL, 64u) == LITENPU_ERR_NULL_PTR, "w null src");
+    CHECK(litenpu_bo_write(dev, bo_dev, 0u, src, 0u) == LITENPU_ERR_INVALID_ARG, "w size 0");
+    CHECK(litenpu_bo_write(dev, bo_dev, 512u, src, 1u) == LITENPU_ERR_BOUNDS, "w oob off");
+    CHECK(litenpu_bo_write(dev, bo_dev, 500u, src, 16u) == LITENPU_ERR_BOUNDS, "w oob span");
+    CHECK(litenpu_bo_write(dev, bo_dev, (~(uint64_t)0ULL) - 3ULL, src, 8u) ==
+          LITENPU_ERR_BOUNDS, "w u64 overflow");
+    CHECK(litenpu_bo_read(dev, bo_dev, 0u, NULL, 64u) == LITENPU_ERR_NULL_PTR, "r null dst");
+    CHECK(litenpu_bo_read(dev, bo_dev, 0u, dst, 0u) == LITENPU_ERR_INVALID_ARG, "r size 0");
+    CHECK(litenpu_bo_read(dev, bo_dev, (~(uint64_t)0ULL) - 3ULL, dst, 8u) ==
+          LITENPU_ERR_BOUNDS, "r u64 overflow");
+
+    /* Full + partial unaligned roundtrip on DEVICE_ONLY */
+    CHECK(litenpu_bo_write(dev, bo_dev, 0u, src, 512u) == LITENPU_OK, "dev write full");
+    memset(dst, 0, sizeof(dst));
+    CHECK(litenpu_bo_read(dev, bo_dev, 7u, dst, 37u) == LITENPU_OK, "dev read partial");
+    CHECK(memcmp(dst, src + 7u, 37u) == 0, "dev read partial match");
+
+    /* Subview of DEVICE_ONLY BO + free BUSY + subview offset folding */
+    CHECK(litenpu_bo_subview(dev, bo_dev, 32u, 64u, &sub_dev) == LITENPU_ERR_ALIGNMENT,
+          "subview bad align");
+    CHECK(litenpu_bo_subview(dev, bo_dev, 64u, 0u, &sub_dev) == LITENPU_ERR_INVALID_ARG,
+          "subview zero size");
+    CHECK(litenpu_bo_subview(dev, bo_dev, 448u, 128u, &sub_dev) == LITENPU_ERR_BOUNDS,
+          "subview oob");
+    CHECK(litenpu_bo_subview(dev, bo_dev, 128u, 192u, &sub_dev) == LITENPU_OK &&
+          sub_dev != NULL, "subview device_only ok");
+    CHECK(litenpu_bo_host_ptr(sub_dev) == NULL, "subview device_only host_ptr NULL");
+    CHECK(litenpu_bo_size(sub_dev) == 192u, "subview size");
+    CHECK(litenpu_bo_sync(dev, sub_dev, LITENPU_SYNC_FROM_DEV) == LITENPU_ERR_UNSUPPORTED_OP,
+          "subview device_only sync unsupported");
+    CHECK(litenpu_bo_free(dev, bo_dev) == LITENPU_ERR_BUSY, "root free BUSY while subview live");
+
+    for (i = 0u; i < 41u; ++i) {
+        src[i] = (uint8_t)(0xC0u ^ (uint8_t)i);
+    }
+    CHECK(litenpu_bo_write(dev, sub_dev, 11u, src, 41u) == LITENPU_OK, "subview dev write");
+    memset(dst, 0, sizeof(dst));
+    CHECK(litenpu_bo_read(dev, bo_dev, 128u + 11u, dst, 41u) == LITENPU_OK, "root read subview");
+    CHECK(memcmp(dst, src, 41u) == 0, "subview dev offset folding match");
+    CHECK(litenpu_bo_read(dev, sub_dev, 180u, dst, 16u) == LITENPU_ERR_BOUNDS,
+          "subview read oob");
+
+    CHECK(litenpu_bo_free(dev, sub_dev) == LITENPU_OK, "free sub_dev");
+    CHECK(litenpu_bo_free(dev, bo_dev) == LITENPU_OK, "free bo_dev");
+
+    /* HOST_VISIBLE BO roundtrip + subview on discrete VRAM (mem_local=1) */
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_INPUT, 384u, 0u, 0u, &bo_hv) == LITENPU_OK &&
+          bo_hv != NULL && litenpu_bo_host_ptr(bo_hv) != NULL, "alloc hv");
+    CHECK(litenpu_bo_subview(dev, bo_hv, 64u, 128u, &sub_hv) == LITENPU_OK &&
+          sub_hv != NULL && litenpu_bo_host_ptr(sub_hv) ==
+          ((uint8_t *)litenpu_bo_host_ptr(bo_hv) + 64u), "subview hv");
+    CHECK(litenpu_bo_write(dev, sub_hv, 5u, src, 33u) == LITENPU_OK, "hv subview write");
+    memset(dst, 0, sizeof(dst));
+    CHECK(litenpu_bo_read(dev, bo_hv, 64u + 5u, dst, 33u) == LITENPU_OK, "hv root read");
+    CHECK(memcmp(dst, src, 33u) == 0, "hv subview roundtrip match");
+    CHECK(litenpu_bo_free(dev, bo_hv) == LITENPU_ERR_BUSY, "hv root free BUSY");
+    CHECK(litenpu_bo_free(dev, sub_hv) == LITENPU_OK, "hv sub free");
+    CHECK(litenpu_bo_free(dev, bo_hv) == LITENPU_OK, "hv root free");
+
+    /* USERPTR rejected on discrete VRAM (mem_local=1) */
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, aligned_buf, 128u, 0u, &bo_bad) ==
+          LITENPU_ERR_UNSUPPORTED_OP && bo_bad == NULL, "userptr rejected on local=1");
+
+    litenpu_close(dev);
+    return 0;
+}
+
+static int test_mock_shared_userptr(void)
+{
+    litenpu_device_t *dev = NULL;
+    litenpu_bo_alloc_caps_t caps;
+    litenpu_bo_t *bo_ro = NULL;
+    litenpu_bo_t *bo_rw = NULL;
+    litenpu_bo_t *sub_rw = NULL;
+    litenpu_bo_t *bo_bad = NULL;
+    uint8_t user_buf[256] __attribute__((aligned(64)));
+    uint8_t check_buf[256];
+    size_t i;
+
+    CHECK(litenpu_open("mock://?mem_local=0", NULL, &dev) == LITENPU_OK && dev != NULL,
+          "open mock mem_local=0");
+    CHECK(litenpu_bo_alloc_caps(dev, &caps) == LITENPU_OK, "caps local=0");
+    CHECK((caps.caps & LITENPU_BO_CAP_IMPORT_USERPTR) != 0u, "userptr cap local=0");
+    CHECK(caps.supported_import_flags == LITENPU_BO_IMPORT_FLAG_WRITE, "import flags local=0");
+    CHECK(caps.userptr_align_bytes == 64u, "userptr align");
+    CHECK(caps.mem_is_device_local == 0u, "mem_is_device_local=0");
+
+    /* Negative import_userptr args */
+    CHECK(litenpu_bo_import_userptr(NULL, LITENPU_BO_INPUT, user_buf, 128u, 0u, &bo_bad) ==
+          LITENPU_ERR_NULL_PTR, "uptr null dev");
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, NULL, 128u, 0u, &bo_bad) ==
+          LITENPU_ERR_NULL_PTR, "uptr null ptr");
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, user_buf, 128u, 0u, NULL) ==
+          LITENPU_ERR_NULL_PTR, "uptr null out");
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, user_buf, 0u, 0u, &bo_bad) ==
+          LITENPU_ERR_INVALID_ARG, "uptr size 0");
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, user_buf + 8u, 128u, 0u, &bo_bad) ==
+          LITENPU_ERR_ALIGNMENT, "uptr bad align");
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, user_buf, 128u, 1u, &bo_bad) ==
+          LITENPU_ERR_INVALID_ARG, "uptr bad flag bit0");
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, user_buf, 128u,
+                                    LITENPU_BO_FLAG_DEVICE_ONLY, &bo_bad) ==
+          LITENPU_ERR_INVALID_ARG, "uptr alloc flag rejected");
+
+    /* Read-only USERPTR import */
+    for (i = 0u; i < sizeof(user_buf); ++i) {
+        user_buf[i] = (uint8_t)(i ^ 0x5Au);
+    }
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, user_buf, 256u, 0u, &bo_ro) ==
+          LITENPU_OK && bo_ro != NULL, "uptr ro import");
+    CHECK(litenpu_bo_host_ptr(bo_ro) == user_buf, "uptr ro host_ptr");
+    CHECK(litenpu_bo_size(bo_ro) == 256u, "uptr ro size");
+    memset(check_buf, 0, sizeof(check_buf));
+    CHECK(litenpu_bo_read(dev, bo_ro, 13u, check_buf, 40u) == LITENPU_OK, "uptr ro read");
+    CHECK(memcmp(check_buf, user_buf + 13u, 40u) == 0, "uptr ro read match");
+    CHECK(litenpu_bo_write(dev, bo_ro, 0u, check_buf, 16u) == LITENPU_ERR_UNSUPPORTED_OP,
+          "uptr ro write rejected");
+    CHECK(litenpu_bo_free(dev, bo_ro) == LITENPU_OK, "uptr ro free");
+
+    /* Read-write USERPTR import + subview + free BUSY */
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_OUTPUT, user_buf, 256u,
+                                    LITENPU_BO_IMPORT_FLAG_WRITE, &bo_rw) ==
+          LITENPU_OK && bo_rw != NULL, "uptr rw import");
+    CHECK(litenpu_bo_subview(dev, bo_rw, 64u, 128u, &sub_rw) == LITENPU_OK &&
+          sub_rw != NULL, "uptr rw subview");
+    CHECK(litenpu_bo_free(dev, bo_rw) == LITENPU_ERR_BUSY, "uptr rw root BUSY");
+    for (i = 0u; i < 24u; ++i) {
+        check_buf[i] = (uint8_t)(0xA0u + i);
+    }
+    CHECK(litenpu_bo_write(dev, sub_rw, 3u, check_buf, 24u) == LITENPU_OK, "uptr rw sub write");
+    CHECK(memcmp(user_buf + 64u + 3u, check_buf, 24u) == 0, "uptr rw zero-copy match");
+    CHECK(litenpu_bo_free(dev, sub_rw) == LITENPU_OK, "uptr rw sub free");
+    CHECK(litenpu_bo_free(dev, bo_rw) == LITENPU_OK, "uptr rw root free");
+
+    litenpu_close(dev);
+    return 0;
+}
+
+int main(void)
+{
+    if (verify_public_signatures() != 0) return 1;
+    if (test_mock_device_local() != 0) return 2;
+    if (test_mock_shared_userptr() != 0) return 3;
+    printf("PASS BO_V1_1_PUBLIC_RUNTIME\n");
+    return 0;
+}
+''',
+            encoding="utf-8",
+        )
+        comp = subprocess.run(
+            [
+                cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                *public_inc, str(pub_probe_src),
+                f"-L{out_mock}", f"-Wl,-rpath,{out_mock}", "-llitenpu",
+                "-pthread", "-lm", "-o", str(pub_probe_bin),
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(
+            comp.returncode, 0,
+            f"BO v1.1 public shared-lib probe compile failed:\n{comp.stdout}\n{comp.stderr}",
+        )
+        run = subprocess.run(
+            [str(pub_probe_bin)], cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(
+            run.returncode, 0,
+            f"BO v1.1 public shared-lib probe failed:\n{run.stdout}\n{run.stderr}",
+        )
+        self.assertIn("PASS BO_V1_1_PUBLIC_RUNTIME", run.stdout)
+
+        # 4. Internal legacy-fallback & custom mem_ext dispatch/teardown/getter probe.
+        int_probe_src = self.work / "bo_v1_1_internal_dispatch_probe.c"
+        int_probe_bin = self.work / "bo_v1_1_internal_dispatch_probe"
+        int_probe_src.write_text(
+            r'''#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "litenpu_internal.h"
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { fprintf(stderr, "FAIL: %s (line %d)\n", (msg), __LINE__); return 1; } \
+} while (0)
+
+typedef struct {
+    uint32_t alloc64_calls;
+    uint32_t free64_calls;
+    uint32_t sync64_calls;
+    uint32_t alloc_ex_calls;
+    uint32_t free_ex_calls;
+    uint32_t write_calls;
+    uint32_t read_calls;
+    litenpu_mem_kind_t last_free_ex_kind;
+    void *last_free_ex_handle;
+    litenpu_dev_addr_t last_free64_dev_addr;
+    int bad_caps_mode;
+    int bad_devonly_host_ptr;
+    uint8_t dev_store[1024];
+    uint8_t host_store[1024];
+} fake_bctx_t;
+
+static uint32_t fake_num_cores(void *bctx) { (void)bctx; return 1u; }
+static int fake_topo(void *bctx, uint32_t core_id, litenpu_core_caps_t *out)
+{
+    (void)bctx;
+    memset(out, 0, sizeof(*out));
+    out->core_id = core_id;
+    out->abi_version = (uint8_t)LITENPU_HW_ABI_VERSION;
+    out->simd_k = 8u; out->lanes_n = 8u; out->dma_bytes = 16u;
+    out->tile_m = 16u; out->tile_n = 16u; out->tile_k = 16u;
+    out->num_engines = 1u;
+    out->feature_mask = LITENPU_FEAT_FULL;
+    out->dtype_mask = 0xFFu;
+    out->mem_is_device_local = 1u;
+    out->phys_addr_bits = 48u;
+    out->cmdq_fifo_depth = 32u;
+    out->max_ring_order = 10u;
+    out->onchip_kb = 64u;
+    out->onchip_bytes = 65536ULL;
+    out->vram_bytes = 16ULL * 1024ULL * 1024ULL;
+    return LITENPU_OK;
+}
+static uint32_t fake_reg_r(void *bctx, uint32_t c, uint32_t off)
+{
+    (void)bctx; (void)c;
+    if (off == LITENPU_REG_CMDQ_STATUS) return LITENPU_CMDQ_STATUS_IDLE;
+    return 0u;
+}
+static void fake_reg_w(void *bctx, uint32_t c, uint32_t off, uint32_t val)
+{ (void)bctx; (void)c; (void)off; (void)val; }
+static int fake_alloc64(void *bctx, uint64_t sz, uint64_t align,
+                        litenpu_dev_addr_t *da, void **hp)
+{
+    fake_bctx_t *f = (fake_bctx_t *)bctx;
+    (void)align;
+    f->alloc64_calls++;
+    *da = 0x100000ULL + (uint64_t)f->alloc64_calls * 0x10000ULL;
+    *hp = calloc(1u, (size_t)sz);
+    return (*hp != NULL) ? LITENPU_OK : LITENPU_ERR_NO_MEM;
+}
+static void fake_free64(void *bctx, litenpu_dev_addr_t da, void *hp, uint64_t sz)
+{
+    fake_bctx_t *f = (fake_bctx_t *)bctx;
+    (void)sz;
+    f->free64_calls++;
+    f->last_free64_dev_addr = da;
+    free(hp);
+}
+static int fake_sync64(void *bctx, litenpu_dev_addr_t da, void *hp, uint64_t sz, uint32_t dir)
+{
+    fake_bctx_t *f = (fake_bctx_t *)bctx;
+    (void)da; (void)hp; (void)sz; (void)dir;
+    f->sync64_calls++;
+    return LITENPU_OK;
+}
+static uint64_t fake_now_us(void *bctx) { (void)bctx; return 1000ULL; }
+
+static int fake_ext_caps(void *bctx, litenpu_bo_alloc_caps_t *out)
+{
+    fake_bctx_t *f = (fake_bctx_t *)bctx;
+    litenpu_bo_alloc_caps_init_legacy(out, 1u, 16ULL * 1024ULL * 1024ULL);
+    out->caps |= LITENPU_BO_CAP_DEVICE_ONLY | LITENPU_BO_CAP_BO_RW;
+    out->supported_alloc_flags = LITENPU_BO_FLAG_DEVICE_ONLY;
+    if (f->bad_caps_mode == 1) out->abi_version = 99u;
+    if (f->bad_caps_mode == 2) out->struct_size = 32u;
+    return LITENPU_OK;
+}
+static int fake_ext_alloc(void *bctx, uint64_t sz, uint64_t align, uint32_t usage,
+                          uint32_t flags, litenpu_mem_kind_t *kind_out,
+                          litenpu_dev_addr_t *da, void **hp, void **hdl)
+{
+    fake_bctx_t *f = (fake_bctx_t *)bctx;
+    (void)align; (void)usage;
+    f->alloc_ex_calls++;
+    if ((flags & LITENPU_BO_FLAG_DEVICE_ONLY) != 0u) {
+        *kind_out = LITENPU_MEM_KIND_DEVICE_ONLY;
+        *da = 0x200000ULL;
+        *hp = f->bad_devonly_host_ptr ? (void *)f->host_store : NULL;
+        *hdl = (void *)(uintptr_t)(0x100u + f->alloc_ex_calls);
+        return LITENPU_OK;
+    }
+    *kind_out = LITENPU_MEM_KIND_HOST_VISIBLE;
+    *da = 0x300000ULL + (uint64_t)f->alloc_ex_calls * 0x10000ULL;
+    *hp = calloc(1u, (size_t)sz);
+    *hdl = *hp;
+    return (*hp != NULL) ? LITENPU_OK : LITENPU_ERR_NO_MEM;
+}
+static void fake_ext_free(void *bctx, void *hdl, litenpu_mem_kind_t kind)
+{
+    fake_bctx_t *f = (fake_bctx_t *)bctx;
+    f->free_ex_calls++;
+    f->last_free_ex_kind = kind;
+    f->last_free_ex_handle = hdl;
+    if (kind == LITENPU_MEM_KIND_HOST_VISIBLE && hdl != NULL) {
+        free(hdl);
+    }
+}
+static int fake_ext_write(void *bctx, void *hdl, uint64_t off, const void *src, uint64_t sz)
+{
+    fake_bctx_t *f = (fake_bctx_t *)bctx;
+    (void)hdl;
+    f->write_calls++;
+    if (off + sz > sizeof(f->dev_store)) return LITENPU_ERR_BOUNDS;
+    memcpy(f->dev_store + off, src, (size_t)sz);
+    return LITENPU_OK;
+}
+static int fake_ext_read(void *bctx, void *hdl, uint64_t off, void *dst, uint64_t sz)
+{
+    fake_bctx_t *f = (fake_bctx_t *)bctx;
+    (void)hdl;
+    f->read_calls++;
+    if (off + sz > sizeof(f->dev_store)) return LITENPU_ERR_BOUNDS;
+    memcpy(dst, f->dev_store + off, (size_t)sz);
+    return LITENPU_OK;
+}
+
+int main(void)
+{
+    static const litenpu_backend_ops_t legacy_ops = {
+        "fake_legacy", NULL, NULL, fake_num_cores, fake_topo,
+        fake_reg_r, fake_reg_w, fake_alloc64, fake_free64,
+        fake_sync64, NULL, fake_now_us
+    };
+    static const litenpu_backend_ops_t ext_ops = {
+        "fake_ext", NULL, NULL, fake_num_cores, fake_topo,
+        fake_reg_r, fake_reg_w, fake_alloc64, fake_free64,
+        fake_sync64, NULL, fake_now_us
+    };
+    static const litenpu_backend_mem_ext_ops_t fake_mem_ext = {
+        LITENPU_BACKEND_MEM_EXT_ABI_VERSION,
+        LITENPU_BACKEND_MEM_EXT_STRUCT_SIZE,
+        LITENPU_BO_CAP_HOST_VISIBLE | LITENPU_BO_CAP_DEVICE_ONLY |
+            LITENPU_BO_CAP_SUBVIEW | LITENPU_BO_CAP_BO_RW,
+        0u,
+        fake_ext_caps, fake_ext_alloc, fake_ext_free,
+        fake_ext_write, fake_ext_read, NULL, NULL, NULL
+    };
+    fake_bctx_t fb;
+    litenpu_device_t *dev = NULL;
+    litenpu_bo_alloc_caps_t caps;
+    litenpu_bo_t *bo = NULL, *sub = NULL, *oc = NULL, *imp_ext = NULL, *bad = NULL;
+    uint8_t aligned_user_buf[256] __attribute__((aligned(64)));
+    uint8_t pat[64], out[64];
+    uint32_t a_before, f_before;
+    size_t i;
+
+    memset(aligned_user_buf, 0, sizeof(aligned_user_buf));
+    for (i = 0u; i < sizeof(pat); ++i) pat[i] = (uint8_t)(0x33u + i);
+
+    /* Part 1: Legacy backend without mem_ext */
+    memset(&fb, 0, sizeof(fb));
+    CHECK(litenpu_open_with_backend(&legacy_ops, &fb, false, NULL, &dev) == LITENPU_OK,
+          "open legacy backend");
+    CHECK(litenpu_bo_alloc_caps(dev, &caps) == LITENPU_OK, "legacy alloc_caps");
+    CHECK(caps.caps == (LITENPU_BO_CAP_HOST_VISIBLE | LITENPU_BO_CAP_SUBVIEW),
+          "legacy caps bits");
+    CHECK(caps.supported_alloc_flags == 0u && caps.supported_import_flags == 0u,
+          "legacy flags zero");
+
+    a_before = fb.alloc64_calls;
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 256u, 64u,
+                              LITENPU_BO_FLAG_DEVICE_ONLY, &bad) == LITENPU_ERR_UNSUPPORTED_OP,
+          "legacy device_only unsupported");
+    CHECK(fb.alloc64_calls == a_before && bad == NULL, "no fallback to host_visible");
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, aligned_user_buf + 8u, 128u, 0u,
+                                    &bad) == LITENPU_ERR_ALIGNMENT,
+          "legacy import_userptr unaligned rejected");
+    CHECK(litenpu_bo_import_userptr(dev, LITENPU_BO_INPUT, aligned_user_buf, 128u, 0u,
+                                    &bad) == LITENPU_ERR_UNSUPPORTED_OP,
+          "legacy import_userptr unsupported");
+
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 256u, 64u, 0u, &bo) == LITENPU_OK &&
+          bo != NULL, "legacy alloc_ex flags=0");
+    CHECK(litenpu_bo_memory_kind(bo) == LITENPU_MEM_KIND_HOST_VISIBLE, "legacy kind");
+    CHECK(litenpu_bo_alloc_flags(bo) == 0u, "legacy alloc_flags");
+    CHECK(!litenpu_bo_is_device_only(bo) && !litenpu_bo_is_imported(bo), "legacy predicates");
+    CHECK(litenpu_bo_mem_handle(bo) == NULL, "legacy mem_handle NULL");
+
+    /* Pin -> bo_write/bo_read BUSY; unpin -> roundtrip + subview */
+    CHECK(litenpu_bo_pin(dev, bo) == LITENPU_OK, "pin bo");
+    CHECK(litenpu_bo_write(dev, bo, 0u, pat, 16u) == LITENPU_ERR_BUSY, "pinned write BUSY");
+    CHECK(litenpu_bo_read(dev, bo, 0u, out, 16u) == LITENPU_ERR_BUSY, "pinned read BUSY");
+    CHECK(litenpu_bo_unpin(dev, bo) == LITENPU_OK, "unpin bo");
+
+    CHECK(litenpu_bo_subview(dev, bo, 64u, 128u, &sub) == LITENPU_OK, "legacy subview");
+    CHECK(litenpu_bo_write(dev, sub, 5u, pat, 32u) == LITENPU_OK, "legacy sub write");
+    memset(out, 0, sizeof(out));
+    CHECK(litenpu_bo_read(dev, bo, 64u + 5u, out, 32u) == LITENPU_OK, "legacy root read");
+    CHECK(memcmp(out, pat, 32u) == 0, "legacy subview match");
+    CHECK(litenpu_bo_free(dev, bo) == LITENPU_ERR_BUSY, "legacy root BUSY");
+    f_before = fb.free64_calls;
+    CHECK(litenpu_bo_free(dev, sub) == LITENPU_OK, "legacy sub free");
+    CHECK(litenpu_bo_free(dev, bo) == LITENPU_OK, "legacy root free");
+    CHECK(fb.free64_calls == f_before + 1u, "legacy mem_free64 called once");
+
+    /* ONCHIP + import_external getters */
+    CHECK(litenpu_onchip_alloc(dev, 0u, 128u, &oc) == LITENPU_OK, "onchip alloc");
+    CHECK(litenpu_bo_memory_kind(oc) == LITENPU_MEM_KIND_ONCHIP, "onchip kind");
+    CHECK(litenpu_bo_write(dev, oc, 0u, pat, 16u) == LITENPU_ERR_UNSUPPORTED_OP,
+          "onchip write unsupported");
+    CHECK(litenpu_bo_free(dev, oc) == LITENPU_OK, "onchip free");
+
+    CHECK(litenpu_bo_import_external(dev, LITENPU_BO_RAW, 0x400000ULL, fb.host_store,
+                                     128u, &imp_ext) == LITENPU_OK, "import_external");
+    CHECK(litenpu_bo_is_imported(imp_ext) && !litenpu_bo_is_device_only(imp_ext),
+          "import_external getters");
+    f_before = fb.free64_calls;
+    CHECK(litenpu_bo_free(dev, imp_ext) == LITENPU_OK && fb.free64_calls == f_before,
+          "import_external metadata-only free");
+    litenpu_close(dev);
+    dev = NULL;
+
+    /* Part 2: Explicit mem_ext registration, mem_free_ex dispatch & bad-backend guards */
+    memset(&fb, 0, sizeof(fb));
+    CHECK(litenpu_backend_mem_ext_register_explicit(&ext_ops, &fake_mem_ext) == LITENPU_OK,
+          "register explicit mem_ext");
+    CHECK(litenpu_open_with_backend(&ext_ops, &fb, false, NULL, &dev) == LITENPU_OK,
+          "open ext backend");
+
+    /* Bad get_alloc_caps abi_version / struct_size rejected with BAD_ABI */
+    fb.bad_caps_mode = 1;
+    CHECK(litenpu_bo_alloc_caps(dev, &caps) == LITENPU_ERR_BAD_ABI && caps.abi_version == 0u,
+          "bad caps abi_version");
+    fb.bad_caps_mode = 2;
+    CHECK(litenpu_bo_alloc_caps(dev, &caps) == LITENPU_ERR_BAD_ABI && caps.struct_size == 0u,
+          "bad caps struct_size");
+    fb.bad_caps_mode = 0;
+
+    /* Buggy backend returning non-NULL host_ptr for DEVICE_ONLY rejected + cleaned up */
+    fb.bad_devonly_host_ptr = 1;
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 128u, 64u,
+                              LITENPU_BO_FLAG_DEVICE_ONLY, &bad) == LITENPU_ERR_BACKEND &&
+          bad == NULL && fb.free_ex_calls == 1u, "buggy devonly host_ptr rejected");
+    fb.bad_devonly_host_ptr = 0;
+
+    /* Valid DEVICE_ONLY alloc -> getters -> write/read -> free uses mem_free_ex NOT mem_free64 */
+    f_before = fb.free64_calls;
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 256u, 64u,
+                              LITENPU_BO_FLAG_DEVICE_ONLY, &bo) == LITENPU_OK && bo != NULL,
+          "ext devonly alloc");
+    CHECK(litenpu_bo_memory_kind(bo) == LITENPU_MEM_KIND_DEVICE_ONLY, "devonly kind");
+    CHECK(litenpu_bo_alloc_flags(bo) == LITENPU_BO_FLAG_DEVICE_ONLY, "devonly flags");
+    CHECK(litenpu_bo_is_device_only(bo) && !litenpu_bo_is_imported(bo), "devonly predicates");
+    CHECK(litenpu_bo_mem_handle(bo) != NULL, "devonly handle non-NULL");
+    CHECK(litenpu_bo_subview(dev, bo, 64u, 128u, &sub) == LITENPU_OK, "ext devonly subview");
+    CHECK(litenpu_bo_is_device_only(sub) &&
+          litenpu_bo_alloc_flags(sub) == LITENPU_BO_FLAG_DEVICE_ONLY &&
+          litenpu_bo_mem_handle(sub) == litenpu_bo_mem_handle(bo), "subview getters");
+    CHECK(litenpu_bo_write(dev, sub, 8u, pat, 24u) == LITENPU_OK && fb.write_calls == 1u,
+          "ext devonly write");
+    memset(out, 0, sizeof(out));
+    CHECK(litenpu_bo_read(dev, sub, 8u, out, 24u) == LITENPU_OK && fb.read_calls == 1u &&
+          memcmp(out, pat, 24u) == 0, "ext devonly read");
+    CHECK(litenpu_bo_free(dev, sub) == LITENPU_OK, "ext sub free");
+    CHECK(litenpu_bo_free(dev, bo) == LITENPU_OK, "ext devonly free");
+    CHECK(fb.free64_calls == f_before, "mem_free64 NEVER called for devonly");
+    CHECK(fb.free_ex_calls == 2u && fb.last_free_ex_kind == LITENPU_MEM_KIND_DEVICE_ONLY,
+          "mem_free_ex called for devonly");
+
+    /* Leaked DEVICE_ONLY BO cleaned up via mem_free_ex on litenpu_close() */
+    CHECK(litenpu_bo_alloc_ex(dev, LITENPU_BO_RAW, 128u, 64u,
+                              LITENPU_BO_FLAG_DEVICE_ONLY, &bo) == LITENPU_OK,
+          "alloc leak devonly");
+    {
+        void *leaked_hdl = litenpu_bo_mem_handle(bo);
+        litenpu_dev_addr_t leaked_da = litenpu_bo_dev_addr(bo);
+        litenpu_close(dev);
+        CHECK(fb.last_free64_dev_addr != leaked_da,
+              "close never calls mem_free64 for devonly");
+        CHECK(fb.free_ex_calls == 3u &&
+              fb.last_free_ex_kind == LITENPU_MEM_KIND_DEVICE_ONLY &&
+              fb.last_free_ex_handle == leaked_hdl,
+              "close calls mem_free_ex for leaked devonly");
+    }
+    CHECK(litenpu_backend_mem_ext_unregister_explicit(&ext_ops) == LITENPU_OK,
+          "unregister explicit mem_ext");
+
+    printf("PASS BO_V1_1_INTERNAL_DISPATCH\n");
+    return 0;
+}
+''',
+            encoding="utf-8",
+        )
+        comp_int = subprocess.run(
+            [
+                cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                f"-I{get_driver_include_dir()}",
+                f"-I{get_driver_internal_include_dir()}",
+                f"-I{_REPO_ROOT / 'driver' / 'common'}",
+                str(int_probe_src), str(out_mock / "liblitenpu.a"),
+                "-pthread", "-lm", "-o", str(int_probe_bin),
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(
+            comp_int.returncode, 0,
+            f"BO v1.1 internal dispatch probe compile failed:\n{comp_int.stdout}\n{comp_int.stderr}",
+        )
+        run_int = subprocess.run(
+            [str(int_probe_bin)], cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(
+            run_int.returncode, 0,
+            f"BO v1.1 internal dispatch probe failed:\n{run_int.stdout}\n{run_int.stderr}",
+        )
+        self.assertIn("PASS BO_V1_1_INTERNAL_DISPATCH", run_int.stdout)
 
 
 if __name__ == "__main__":

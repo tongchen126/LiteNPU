@@ -68,3 +68,13 @@ LITENPU_1.0 {
     local:
         *;
 };
+
+LITENPU_1.1 {
+    global:
+        litenpu_bo_alloc_ex;
+        litenpu_bo_subview;
+        litenpu_bo_write;
+        litenpu_bo_read;
+        litenpu_bo_alloc_caps;
+        litenpu_bo_import_userptr;
+} LITENPU_1.0;

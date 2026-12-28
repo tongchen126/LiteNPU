@@ -15,7 +15,8 @@ compilation, no `litenpu.targets` import) and its LiteX output directory is chec
   3. `LITENPU_JTAG_CABLE` (`csr.csv` `litenpu_jtag_cable` + `soc.h`), except explicit exemptions.
   4. PCIe targets: BAR0 CSR bank/register offsets match the shared `litenpu_pcie_csr_map()` and
      the `NPU_PCI_*` offsets pinned in `driver/kernel/bus/npu_pci.c`.
-  5. PCIe targets: the PCIe IP device ID of the generated gateware is matched by `npu_pci_ids[]`.
+  5. PCIe targets: the PCIe IP device ID of the generated gateware is matched by `npu_pci_ids[]`,
+     and `LitePCIeDMA` writer/reader descriptor `table_depth` is `>= NPU_PCI_DMA_MAX_CHUNKS` (256).
 
 Adding a board target (`targets/<board>_litenpu_*.py`) automatically puts it under this contract.
 """
@@ -230,6 +231,72 @@ def _parse_gateware_pcie_device_id(gateware_dir: Path) -> int:
     if len(found) != 1:
         raise AssertionError(f"Expected exactly one PCIe device ID in {gateware_dir}/*.tcl, found {sorted(found)}")
     return found.pop()
+
+
+def _parse_verilog_int(literal: str) -> int:
+    """Parse a Verilog integer literal such as `9'h100`, `9'd256`, `9'b100000000`, or `256`."""
+    cleaned = literal.strip().replace("_", "")
+    m = re.fullmatch(r"(?:\d+)?'([dDhHbBoO])([0-9A-Fa-f]+)", cleaned)
+    if m:
+        base = {"d": 10, "h": 16, "b": 2, "o": 8}[m.group(1).lower()]
+        return int(m.group(2), base)
+    return int(cleaned, 0)
+
+
+def _parse_gateware_pcie_dma_table_depths(gateware_dir: Path) -> dict[str, int]:
+    """Extract LitePCIeDMA writer/reader descriptor table FIFO depths from generated gateware Verilog.
+
+    Verifies both the SyncFIFO full comparison (`level != <depth>`) and the backing `storage` RAM
+    declaration (`reg [...] <mem>[0:<depth-1>];`) agree for each direction.
+    """
+    writable_re = re.compile(
+        r"\bassign\s+(\w+)_dma_(writer|reader)_table_(\w+)_syncfifo_writable\s*=\s*"
+        r"\(\1_dma_\2_table_\3_level\s*!=\s*([0-9]+'[dDhHbBoO][0-9A-Fa-f_]+|\d+)\)\s*;"
+    )
+    wrport_re = re.compile(
+        r"\b(\w+)\[\w+_dma_(writer|reader)_table_\w+_wrport_adr\]\s*<="
+    )
+    fifo_depths: dict[str, set[int]] = {"writer": set(), "reader": set()}
+    mem_depths:  dict[str, set[int]] = {"writer": set(), "reader": set()}
+
+    for vlog in sorted(gateware_dir.glob("*.v")):
+        text = vlog.read_text(encoding="utf-8")
+        for m in writable_re.finditer(text):
+            direction = m.group(2)
+            fifo_depths[direction].add(_parse_verilog_int(m.group(4)))
+        for m in wrport_re.finditer(text):
+            mem_name, direction = m.group(1), m.group(2)
+            m_mem = re.search(
+                rf"\breg\s+\[\d+:\d+\]\s+{re.escape(mem_name)}\s*\[0:(\d+)\]\s*;",
+                text,
+            )
+            if m_mem is None:
+                raise AssertionError(
+                    f"DMA {direction} table memory `{mem_name}` declaration not found in {vlog.name}"
+                )
+            mem_depths[direction].add(int(m_mem.group(1), 10) + 1)
+
+    depths: dict[str, int] = {}
+    for direction in ("writer", "reader"):
+        if len(fifo_depths[direction]) != 1:
+            raise AssertionError(
+                f"Expected exactly one LitePCIeDMA {direction} table SyncFIFO depth in "
+                f"{gateware_dir}/*.v, found {sorted(fifo_depths[direction])}"
+            )
+        if len(mem_depths[direction]) != 1:
+            raise AssertionError(
+                f"Expected exactly one LitePCIeDMA {direction} table memory depth in "
+                f"{gateware_dir}/*.v, found {sorted(mem_depths[direction])}"
+            )
+        fifo_depth = next(iter(fifo_depths[direction]))
+        mem_depth  = next(iter(mem_depths[direction]))
+        if fifo_depth != mem_depth:
+            raise AssertionError(
+                f"LitePCIeDMA {direction} SyncFIFO depth ({fifo_depth}) != memory depth ({mem_depth}) "
+                f"in {gateware_dir}"
+            )
+        depths[direction] = fifo_depth
+    return depths
 
 
 # Tests --------------------------------------------------------------------------------------------
@@ -457,7 +524,7 @@ class TestTargetsContract(unittest.TestCase):
                     int(csr.consts["litenpu_pcie_bar0_bytes"], 0), defines["NPU_PCI_BAR0_MAP_SIZE"],
                 )
 
-    # 5. PCIe device ID vs kernel driver -----------------------------------------------------------
+    # 5. PCIe device ID & DMA table_depth vs kernel driver -----------------------------------------
 
     def test_05_pcie_device_id_matched_by_driver(self) -> None:
         driver_ids = _parse_driver_pci_ids(_NPU_PCI_C, _parse_c_int_defines(_NPU_PCI_C))
@@ -470,6 +537,34 @@ class TestTargetsContract(unittest.TestCase):
                     f"{target.stem}: PCIe IP device ID 0x{dev_id:04X} is not in `npu_pci_ids[]` "
                     f"({sorted(f'0x{i:04X}' for i in driver_ids)}) of {_NPU_PCI_C.name}",
                 )
+
+    def test_05b_pcie_dma_table_depth_matches_driver(self) -> None:
+        defines = _parse_c_int_defines(_NPU_PCI_C)
+        self.assertIn("NPU_PCI_DMA_MAX_CHUNKS", defines, f"NPU_PCI_DMA_MAX_CHUNKS not found in {_NPU_PCI_C}")
+        max_chunks = defines["NPU_PCI_DMA_MAX_CHUNKS"]
+        self.assertEqual(
+            max_chunks, 256,
+            f"Expected NPU_PCI_DMA_MAX_CHUNKS == 256 in {_NPU_PCI_C.name}, got {max_chunks}",
+        )
+        pcie_targets = [t for t in _TARGETS if _is_pcie(t)]
+        self.assertGreaterEqual(
+            len(pcie_targets), 3,
+            f"Expected at least 3 targets/*_pcie.py targets, found {[t.name for t in pcie_targets]}",
+        )
+        for target, out in self._targets(pcie_only=True):
+            with self.subTest(target=target.stem):
+                depths = _parse_gateware_pcie_dma_table_depths(out / "gateware")
+                for direction in ("writer", "reader"):
+                    depth = depths[direction]
+                    self.assertGreaterEqual(
+                        depth, max_chunks,
+                        f"{target.stem}: LitePCIeDMA {direction} table_depth={depth} < "
+                        f"NPU_PCI_DMA_MAX_CHUNKS={max_chunks} in {_NPU_PCI_C.name}",
+                    )
+                    self.assertGreaterEqual(
+                        depth, 256,
+                        f"{target.stem}: LitePCIeDMA {direction} table_depth={depth} < 256",
+                    )
 
     # Helper API (no elaboration) ------------------------------------------------------------------
 

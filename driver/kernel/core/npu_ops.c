@@ -15,6 +15,7 @@
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 
 #include "npu_drv.h"
 
@@ -322,4 +323,305 @@ void npu_init_backend_ops(struct npu_dev *nd)
 	nd->backend_ops.mem_sync64        = npu_bops_mem_sync64;
 	nd->backend_ops.wait_irq          = npu_bops_wait_irq;
 	nd->backend_ops.now_us            = npu_bops_now_us;
+}
+
+/* UAPI v4 BO Validation, Metadata Query, Transfer & USERPTR Dispatch --------------------------- */
+
+long npu_ioctl_bo_create_v4(struct npu_file *nf, unsigned long arg)
+{
+	if (!nf || !nf->nd)
+		return -ENODEV;
+	return npu_ioctl_bo_create(nf, arg);
+}
+
+long npu_ioctl_bo_sync_v4(struct npu_file *nf, unsigned long arg)
+{
+	struct npu_dev *nd = nf ? nf->nd : NULL;
+	struct npu_ioc_bo_sync ioc;
+	struct npu_bo *bo;
+	u64 sync_len;
+	int err = 0;
+	int rc = 0;
+
+	if (!nd)
+		return -ENODEV;
+	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
+		return -EFAULT;
+
+	if (ioc.dir == 0u ||
+	    (ioc.dir & ~(NPU_BO_SYNC_TO_DEVICE | NPU_BO_SYNC_FROM_DEVICE)) != 0u)
+		return -EINVAL;
+
+	bo = npu_bo_lookup_get(nf, ioc.handle, &err);
+	if (!bo)
+		return err;
+
+	/* UAPI v4: BO_SYNC on DEVICE_ONLY BOs returns explicit -EOPNOTSUPP. */
+	if ((bo->flags & NPU_BO_FLAG_DEVICE_ONLY) != 0u ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_DEVICE_ONLY) {
+		npu_bo_put(bo);
+		return -EOPNOTSUPP;
+	}
+
+	if (ioc.offset > bo->size) {
+		npu_bo_put(bo);
+		return -EINVAL;
+	}
+
+	sync_len = (ioc.size == 0ULL) ? (bo->size - ioc.offset) : ioc.size;
+	if (sync_len > (bo->size - ioc.offset)) {
+		npu_bo_put(bo);
+		return -EINVAL;
+	}
+
+	if (sync_len > 0ULL && nd->transport) {
+		if ((ioc.dir & NPU_BO_SYNC_TO_DEVICE) && nd->transport->prep_for_device) {
+			rc = nd->transport->prep_for_device(nd, bo, ioc.offset, sync_len,
+							    LITENPU_SYNC_TO_DEV);
+		}
+		if (!rc && (ioc.dir & NPU_BO_SYNC_FROM_DEVICE) &&
+		    nd->transport->finish_for_cpu) {
+			rc = nd->transport->finish_for_cpu(nd, bo, ioc.offset, sync_len,
+							   LITENPU_SYNC_FROM_DEV);
+		}
+	}
+
+	npu_bo_put(bo);
+	return rc;
+}
+
+long npu_ioctl_bo_query(struct npu_file *nf, unsigned long arg)
+{
+	struct npu_dev *nd = nf ? nf->nd : NULL;
+	struct npu_ioc_bo_query ioc;
+	struct npu_ioc_bo_query out;
+	struct npu_bo *bo;
+	u32 mem_kind;
+	u64 align;
+	int err = 0;
+
+	if (!nd)
+		return -ENODEV;
+	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
+		return -EFAULT;
+
+	if (ioc.abi_version != NPU_UAPI_ABI_VERSION ||
+	    ioc.struct_size != (u32)sizeof(ioc))
+		return -EINVAL;
+	if ((ioc.flags & ~NPU_BO_QUERY_FLAG_MASK) != 0u)
+		return -EINVAL;
+	if (ioc.reserved[0] != 0u || ioc.reserved[1] != 0u)
+		return -EINVAL;
+
+	bo = npu_bo_lookup_get(nf, ioc.bo_handle, &err);
+	if (!bo)
+		return err;
+
+	mem_kind = bo->mem_kind;
+	if (mem_kind == NPU_BO_MEM_KIND_UNKNOWN) {
+		mem_kind = (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) ?
+			   NPU_BO_MEM_KIND_DEVICE_ONLY :
+			   NPU_BO_MEM_KIND_HOST_VISIBLE;
+	}
+	align = bo->align;
+	if (align == 0ULL) {
+		align = (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) ?
+			(u64)LITENPU_ALIGN_BYTES : (u64)PAGE_SIZE;
+	}
+
+	memset(&out, 0, sizeof(out));
+	out.abi_version = NPU_UAPI_ABI_VERSION;
+	out.struct_size = (u32)sizeof(out);
+	out.bo_handle   = bo->handle;
+	out.flags       = bo->flags;
+	out.size        = bo->size;
+	out.alloc_size  = bo->alloc_size;
+	out.align       = align;
+	out.memory_kind = mem_kind;
+	out.usage       = bo->space_hint;
+	out.can_mmap    = (mem_kind == NPU_BO_MEM_KIND_HOST_VISIBLE &&
+			   (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) == 0u) ? 1u : 0u;
+	out.can_sync    = ((mem_kind == NPU_BO_MEM_KIND_HOST_VISIBLE ||
+			    mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR) &&
+			   (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) == 0u) ? 1u : 0u;
+
+	npu_bo_put(bo);
+
+	if (copy_to_user((void __user *)arg, &out, sizeof(out)))
+		return -EFAULT;
+	return 0;
+}
+
+static bool npu_bo_can_use_host_rw(const struct npu_bo *bo)
+{
+	if (!bo || !bo->kvaddr)
+		return false;
+	if ((bo->flags & NPU_BO_FLAG_DEVICE_ONLY) != 0u)
+		return false;
+	if (bo->mem_kind == NPU_BO_MEM_KIND_DEVICE_ONLY ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_DMABUF)
+		return false;
+	return true;
+}
+
+static long npu_ops_bo_rw(struct npu_file *nf, unsigned long arg, bool is_write)
+{
+	struct npu_dev *nd = nf ? nf->nd : NULL;
+	struct npu_ioc_bo_rw ioc;
+	struct npu_bo *bo;
+	u64 bo_end;
+	uintptr_t u_base;
+	uintptr_t u_end;
+	size_t u_size;
+	int err = 0;
+	int rc;
+
+	if (!nd)
+		return -ENODEV;
+	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
+		return -EFAULT;
+
+	if (ioc.abi_version != NPU_UAPI_ABI_VERSION ||
+	    ioc.struct_size != (u32)sizeof(ioc))
+		return -EINVAL;
+	if ((ioc.flags & ~NPU_BO_RW_FLAG_MASK) != 0u)
+		return -EINVAL;
+	if (ioc.reserved[0] != 0u || ioc.reserved[1] != 0u)
+		return -EINVAL;
+	if (ioc.user_ptr == 0ULL || ioc.size == 0ULL)
+		return -EINVAL;
+	if (ioc.size > (u64)(~(size_t)0))
+		return -EINVAL;
+	u_base = (uintptr_t)ioc.user_ptr;
+	u_size = (size_t)ioc.size;
+	if ((u64)u_base != ioc.user_ptr)
+		return -EINVAL;
+	if (check_add_overflow(ioc.bo_offset, ioc.size, &bo_end) ||
+	    check_add_overflow(u_base, u_size, &u_end))
+		return -EINVAL;
+
+	bo = npu_bo_lookup_get(nf, ioc.bo_handle, &err);
+	if (!bo)
+		return err;
+
+	if (ioc.bo_offset > bo->size || ioc.size > (bo->size - ioc.bo_offset)) {
+		npu_bo_put(bo);
+		return -EINVAL;
+	}
+
+	rc = npu_bo_dma_pin_try(nf, bo);
+	if (rc != 0) {
+		npu_bo_put(bo);
+		return rc;
+	}
+
+	if (is_write) {
+		if (nd->transport && nd->transport->bo_write_from_user) {
+			rc = nd->transport->bo_write_from_user(
+				nd, bo, ioc.bo_offset,
+				(const void __user *)u_base, ioc.size);
+		} else if (npu_bo_can_use_host_rw(bo)) {
+			rc = npu_bo_host_write_from_user(
+				nd, bo, ioc.bo_offset,
+				(const void __user *)u_base, ioc.size);
+		} else {
+			rc = -EOPNOTSUPP;
+		}
+	} else {
+		if (nd->transport && nd->transport->bo_read_to_user) {
+			rc = nd->transport->bo_read_to_user(
+				nd, bo, ioc.bo_offset,
+				(void __user *)u_base, ioc.size);
+		} else if (npu_bo_can_use_host_rw(bo)) {
+			rc = npu_bo_host_read_to_user(
+				nd, bo, ioc.bo_offset,
+				(void __user *)u_base, ioc.size);
+		} else {
+			rc = -EOPNOTSUPP;
+		}
+	}
+
+	npu_bo_dma_unpin(bo);
+	npu_bo_put(bo);
+	return rc;
+}
+
+long npu_ioctl_bo_write(struct npu_file *nf, unsigned long arg)
+{
+	return npu_ops_bo_rw(nf, arg, true);
+}
+
+long npu_ioctl_bo_read(struct npu_file *nf, unsigned long arg)
+{
+	return npu_ops_bo_rw(nf, arg, false);
+}
+
+long npu_ioctl_bo_import_userptr(struct npu_file *nf, unsigned long arg)
+{
+	struct npu_dev *nd = nf ? nf->nd : NULL;
+	struct npu_ioc_bo_import_userptr ioc;
+	uintptr_t u_base;
+	uintptr_t u_end;
+	size_t u_size;
+	u32 handle = 0u;
+	int rc;
+
+	if (!nd)
+		return -ENODEV;
+	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
+		return -EFAULT;
+
+	if (ioc.abi_version != NPU_UAPI_ABI_VERSION ||
+	    ioc.struct_size != (u32)sizeof(ioc))
+		return -EINVAL;
+	if (ioc.reserved != 0u)
+		return -EINVAL;
+	if ((ioc.flags & ~NPU_BO_USERPTR_FLAG_MASK) != 0u)
+		return -EINVAL;
+	if (ioc.usage >= LITENPU_NUM_BASE_REG_SPACES)
+		return -EINVAL;
+	if (ioc.user_ptr == 0ULL || ioc.size == 0ULL)
+		return -EINVAL;
+	if ((ioc.user_ptr & ((u64)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)
+		return -EINVAL;
+	if (ioc.size > (u64)(~(size_t)0))
+		return -EINVAL;
+	u_base = (uintptr_t)ioc.user_ptr;
+	u_size = (size_t)ioc.size;
+	if ((u64)u_base != ioc.user_ptr)
+		return -EINVAL;
+	if (check_add_overflow(u_base, u_size, &u_end))
+		return -EINVAL;
+
+	/* ADR-0017 §5: USERPTR import is supported on shared-memory platforms only. */
+	if (nd->mem_is_device_local != 0u)
+		return -EOPNOTSUPP;
+	if (!nd->transport || !nd->transport->bo_import_userptr)
+		return -EOPNOTSUPP;
+
+	rc = nd->transport->bo_import_userptr(nd, nf, &ioc, &handle);
+	if (rc != 0)
+		return rc;
+
+	ioc.bo_handle = handle;
+	ioc.reserved  = 0u;
+	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc))) {
+		struct npu_bo *bo;
+
+		mutex_lock(&nd->obj_lock);
+		bo = idr_find(&nd->bo_idr, handle);
+		if (bo && bo->owner == nf) {
+			bo->userptr_flags = 0u;
+			list_del_init(&bo->file_node);
+			idr_remove(&nd->bo_idr, handle);
+		} else {
+			bo = NULL;
+		}
+		mutex_unlock(&nd->obj_lock);
+		if (bo)
+			npu_bo_put(bo);
+		return -EFAULT;
+	}
+	return 0;
 }

@@ -378,16 +378,24 @@ static long npu_ioctl_dispatch(struct npu_file *nf, unsigned int cmd, unsigned l
 	case NPU_IOC_QUERY_CLIENTS:
 		return npu_ioctl_query_clients(nf, arg);
 	case NPU_IOC_BO_CREATE:
-		return npu_ioctl_bo_create(nf, arg);
+		return npu_ioctl_bo_create_v4(nf, arg);
 	case NPU_IOC_BO_DESTROY:
 		return npu_ioctl_bo_destroy(nf, arg);
 	case NPU_IOC_BO_MAP:
 		return npu_ioctl_bo_map(nf, arg);
 	case NPU_IOC_BO_SYNC:
-		return npu_ioctl_bo_sync(nf, arg);
+		return npu_ioctl_bo_sync_v4(nf, arg);
 	case NPU_IOC_BO_IMPORT_DMABUF:
 	case NPU_IOC_BO_EXPORT_DMABUF:
 		return -EOPNOTSUPP;
+	case NPU_IOC_BO_WRITE:
+		return npu_ioctl_bo_write(nf, arg);
+	case NPU_IOC_BO_READ:
+		return npu_ioctl_bo_read(nf, arg);
+	case NPU_IOC_BO_QUERY:
+		return npu_ioctl_bo_query(nf, arg);
+	case NPU_IOC_BO_IMPORT_USERPTR:
+		return npu_ioctl_bo_import_userptr(nf, arg);
 	case NPU_IOC_GRAPH_CREATE:
 		return npu_ioctl_graph_create(nf, arg);
 	case NPU_IOC_GRAPH_CREATE_V2:

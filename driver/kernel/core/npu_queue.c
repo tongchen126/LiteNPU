@@ -19,6 +19,412 @@
 
 #include "npu_drv.h"
 
+#if defined(__GNUC__) || defined(__clang__)
+#define NPU_QUEUE_MAYBE_UNUSED __attribute__((unused))
+#else
+#define NPU_QUEUE_MAYBE_UNUSED
+#endif
+
+/*
+ * Kernel-level CommandRing Descriptor Reuse Key Validator & Host Staging
+ * Instrumentation (Stage 1 WP D1.11 + L1.5; internal/debug counters only, zero
+ * public UAPI layout changes, zero access to private userspace scheduler state).
+ */
+#define NPU_QUEUE_FNV1A_64_OFFSET 14695981039346656037ULL
+#define NPU_QUEUE_FNV1A_64_PRIME  1099511628211ULL
+
+struct npu_queue_ring_reuse_key {
+	u64 graph_id;      /* 1. graph handle + identity + plan_generation */
+	u64 bindings_hash; /* 2. (bo_handle, offset, dev_addr, size, bind_flags) fingerprint */
+	u32 flags;         /* 3. submit flags (KEEP_BASES / SINGLE_TILE) */
+	u32 reset_epoch;   /* 4. monotonic per-core reset counter (watchdog/soft_reset/abort) */
+	u8  ring_order;    /* 5. ring_order (default unchanged) */
+	u8  reserved[7];
+	u64 payload_hash;  /* 6. FNV-1a 64-bit hash of descriptor payload template + relocs */
+};
+
+struct npu_queue_ring_reuse_stats {
+	u64 ring_rebuilds;
+	u64 ring_desc_reused;
+	u64 ring_relocs_applied;
+	u64 ring_h2c_bytes;
+	u64 staging_reuse_hits;
+	u64 staging_bytes;
+};
+
+struct npu_queue_ring_reuse_core_state {
+	struct npu_queue_ring_reuse_key key;
+	u64  last_job_id;
+	u32  reset_epoch;
+	u8   ring_order;
+	bool valid;
+	bool inflight;
+};
+
+struct npu_queue_ring_reuse_dev_slot {
+	const struct npu_dev                  *nd;
+	bool                                   in_use;
+	struct npu_queue_ring_reuse_stats      stats;
+	const struct npu_bo                   *last_staging_bo;
+	u64                                    last_staging_off;
+	u64                                    last_staging_len;
+	struct npu_queue_ring_reuse_core_state cores[LITENPU_MAX_CORES];
+};
+
+static struct npu_queue_ring_reuse_dev_slot npu_queue_reuse_devs[NPU_MAX_DEVICES];
+#ifdef DEFINE_SPINLOCK
+static DEFINE_SPINLOCK(npu_queue_reuse_tbl_lock);
+#else
+static spinlock_t npu_queue_reuse_tbl_lock;
+#endif
+
+static u64 npu_queue_fnv1a_bytes(u64 h, const void *data, size_t len)
+{
+	const u8 *p = (const u8 *)data;
+	size_t i;
+
+	for (i = 0u; i < len; ++i) {
+		h ^= (u64)p[i];
+		h *= NPU_QUEUE_FNV1A_64_PRIME;
+	}
+	return h;
+}
+
+static u64 npu_queue_fnv1a_u32(u64 h, u32 v)
+{
+	u8 b[4];
+
+	b[0] = (u8)(v & 0xFFu);
+	b[1] = (u8)((v >> 8) & 0xFFu);
+	b[2] = (u8)((v >> 16) & 0xFFu);
+	b[3] = (u8)((v >> 24) & 0xFFu);
+	return npu_queue_fnv1a_bytes(h, b, sizeof(b));
+}
+
+static u64 npu_queue_fnv1a_u64(u64 h, u64 v)
+{
+	h = npu_queue_fnv1a_u32(h, (u32)(v & 0xFFFFFFFFULL));
+	h = npu_queue_fnv1a_u32(h, (u32)(v >> 32));
+	return h;
+}
+
+static void npu_queue_reuse_init_cores(struct npu_queue_ring_reuse_dev_slot *slot)
+{
+	u32 c;
+
+	for (c = 0u; c < (u32)LITENPU_MAX_CORES; ++c)
+		slot->cores[c].ring_order = (u8)LITENPU_CMDQ_DEFAULT_RING_ORDER;
+}
+
+static struct npu_queue_ring_reuse_dev_slot *
+npu_queue_reuse_slot_locked(const struct npu_dev *nd, bool create, bool reset_existing)
+{
+	u32 i;
+	int free_idx = -1;
+
+	if (!nd)
+		return NULL;
+	for (i = 0u; i < (u32)NPU_MAX_DEVICES; ++i) {
+		if (npu_queue_reuse_devs[i].in_use &&
+		    npu_queue_reuse_devs[i].nd == nd) {
+			if (reset_existing) {
+				memset(&npu_queue_reuse_devs[i], 0,
+				       sizeof(npu_queue_reuse_devs[i]));
+				npu_queue_reuse_devs[i].nd     = nd;
+				npu_queue_reuse_devs[i].in_use = true;
+				npu_queue_reuse_init_cores(&npu_queue_reuse_devs[i]);
+			}
+			return &npu_queue_reuse_devs[i];
+		}
+		if (free_idx < 0 && !npu_queue_reuse_devs[i].in_use)
+			free_idx = (int)i;
+	}
+	if (create && free_idx >= 0) {
+		struct npu_queue_ring_reuse_dev_slot *slot =
+			&npu_queue_reuse_devs[free_idx];
+
+		memset(slot, 0, sizeof(*slot));
+		slot->nd     = nd;
+		slot->in_use = true;
+		npu_queue_reuse_init_cores(slot);
+		return slot;
+	}
+	return NULL;
+}
+
+static void npu_queue_reuse_reset_device(const struct npu_dev *nd, bool release)
+{
+	unsigned long flags;
+	u32 i;
+
+	if (!nd)
+		return;
+	spin_lock_irqsave(&npu_queue_reuse_tbl_lock, flags);
+	if (release) {
+		for (i = 0u; i < (u32)NPU_MAX_DEVICES; ++i) {
+			if (npu_queue_reuse_devs[i].in_use &&
+			    npu_queue_reuse_devs[i].nd == nd) {
+				memset(&npu_queue_reuse_devs[i], 0,
+				       sizeof(npu_queue_reuse_devs[i]));
+				break;
+			}
+		}
+	} else {
+		(void)npu_queue_reuse_slot_locked(nd, true, true);
+	}
+	spin_unlock_irqrestore(&npu_queue_reuse_tbl_lock, flags);
+}
+
+static void npu_queue_ring_reuse_note_core_reset(const struct npu_dev *nd, u32 core_id)
+{
+	struct npu_queue_ring_reuse_dev_slot *slot;
+	unsigned long flags;
+
+	if (!nd || core_id >= (u32)LITENPU_MAX_CORES)
+		return;
+	spin_lock_irqsave(&npu_queue_reuse_tbl_lock, flags);
+	slot = npu_queue_reuse_slot_locked(nd, false, false);
+	if (slot) {
+		struct npu_queue_ring_reuse_core_state *cs = &slot->cores[core_id];
+
+		cs->reset_epoch += 1u;
+		cs->valid        = false;
+		cs->inflight     = false;
+		cs->last_job_id  = 0ULL;
+		memset(&cs->key, 0, sizeof(cs->key));
+	}
+	spin_unlock_irqrestore(&npu_queue_reuse_tbl_lock, flags);
+}
+
+static void npu_queue_ring_reuse_note_fence_retired(const struct npu_dev *nd,
+						    u32 core_id, u64 job_id)
+{
+	struct npu_queue_ring_reuse_dev_slot *slot;
+	unsigned long flags;
+
+	if (!nd || core_id >= (u32)LITENPU_MAX_CORES)
+		return;
+	spin_lock_irqsave(&npu_queue_reuse_tbl_lock, flags);
+	slot = npu_queue_reuse_slot_locked(nd, false, false);
+	if (slot) {
+		struct npu_queue_ring_reuse_core_state *cs = &slot->cores[core_id];
+
+		if (cs->inflight && (job_id == 0ULL || cs->last_job_id == job_id))
+			cs->inflight = false;
+	}
+	spin_unlock_irqrestore(&npu_queue_reuse_tbl_lock, flags);
+}
+
+static void npu_queue_ring_reuse_note_staging_sync(const struct npu_dev *nd,
+						   const struct npu_bo *bo,
+						   u64 offset, u64 len)
+{
+	struct npu_queue_ring_reuse_dev_slot *slot;
+	unsigned long flags;
+
+	if (!nd || len == 0ULL)
+		return;
+	spin_lock_irqsave(&npu_queue_reuse_tbl_lock, flags);
+	slot = npu_queue_reuse_slot_locked(nd, true, false);
+	if (slot) {
+		slot->stats.staging_bytes += len;
+		if (bo != NULL && slot->last_staging_bo == bo &&
+		    slot->last_staging_off == offset &&
+		    slot->last_staging_len == len)
+			slot->stats.staging_reuse_hits += 1ULL;
+		slot->last_staging_bo  = bo;
+		slot->last_staging_off = offset;
+		slot->last_staging_len = len;
+	}
+	spin_unlock_irqrestore(&npu_queue_reuse_tbl_lock, flags);
+}
+
+static void npu_queue_ring_reuse_build_key(
+	const struct npu_graph *g,
+	const struct npu_fence_bo_ref *refs,
+	u32 num_refs,
+	const litenpu_binding_table_t *bt,
+	u32 submit_flags,
+	u32 reset_epoch,
+	u8 ring_order,
+	u64 plan_generation,
+	struct npu_queue_ring_reuse_key *out)
+{
+	u64 gh = NPU_QUEUE_FNV1A_64_OFFSET;
+	u64 bh = NPU_QUEUE_FNV1A_64_OFFSET;
+	u64 ph = NPU_QUEUE_FNV1A_64_OFFSET;
+	u32 i;
+
+	memset(out, 0, sizeof(*out));
+	gh = npu_queue_fnv1a_u64(gh, plan_generation);
+	if (g) {
+		gh = npu_queue_fnv1a_u32(gh, g->handle);
+		gh = npu_queue_fnv1a_u64(gh, (u64)(uintptr_t)g);
+		gh = npu_queue_fnv1a_u32(gh, g->num_descs);
+		gh = npu_queue_fnv1a_u32(gh, g->num_relocs);
+		gh = npu_queue_fnv1a_u32(gh, g->required_features);
+		gh = npu_queue_fnv1a_u32(gh, g->used_space_mask);
+
+		ph = npu_queue_fnv1a_u32(ph, g->num_descs);
+		if (g->descs && g->num_descs > 0u) {
+			ph = npu_queue_fnv1a_bytes(
+				ph, g->descs,
+				(size_t)g->num_descs * sizeof(litenpu_hw_tile_desc_t));
+		}
+		ph = npu_queue_fnv1a_u32(ph, g->num_relocs);
+		if (g->relocs && g->num_relocs > 0u) {
+			for (i = 0u; i < g->num_relocs; ++i) {
+				ph = npu_queue_fnv1a_u32(ph, g->relocs[i].desc_index);
+				ph = npu_queue_fnv1a_u32(
+					ph, ((u32)g->relocs[i].space_id) |
+					    (((u32)g->relocs[i].irq_fence) << 8));
+				ph = npu_queue_fnv1a_u64(ph, g->relocs[i].base_delta);
+			}
+		}
+	}
+
+	bh = npu_queue_fnv1a_u32(bh, num_refs);
+	if (refs && num_refs > 0u) {
+		for (i = 0u; i < num_refs; ++i) {
+			const struct npu_bo *bo = refs[i].bo;
+
+			bh = npu_queue_fnv1a_u32(bh, bo ? bo->handle : 0u);
+			bh = npu_queue_fnv1a_u64(bh, bo ? bo->dev_addr : 0ULL);
+			bh = npu_queue_fnv1a_u64(bh, bo ? bo->size : 0ULL);
+			bh = npu_queue_fnv1a_u64(bh, refs[i].offset);
+			bh = npu_queue_fnv1a_u64(bh, refs[i].len);
+			bh = npu_queue_fnv1a_u32(bh, refs[i].bind_flags);
+		}
+	}
+	if (bt) {
+		bh = npu_queue_fnv1a_u32(bh, (u32)bt->valid_mask);
+		for (i = 0u; i < (u32)LITENPU_NUM_BASE_REG_SPACES; ++i) {
+			if ((bt->valid_mask & (u8)(1u << i)) != 0u) {
+				bh = npu_queue_fnv1a_u32(bh, i);
+				bh = npu_queue_fnv1a_u64(bh, bt->base_addrs[i]);
+			}
+		}
+	}
+
+	out->graph_id      = gh;
+	out->bindings_hash = bh;
+	out->flags         = submit_flags;
+	out->reset_epoch   = reset_epoch;
+	out->ring_order    = ring_order;
+	out->payload_hash  = ph;
+}
+
+static bool npu_queue_ring_reuse_keys_equal(
+	const struct npu_queue_ring_reuse_key *a,
+	const struct npu_queue_ring_reuse_key *b)
+{
+	if (!a || !b)
+		return false;
+	return (a->graph_id      == b->graph_id &&
+		a->bindings_hash == b->bindings_hash &&
+		a->flags         == b->flags &&
+		a->reset_epoch   == b->reset_epoch &&
+		a->ring_order    == b->ring_order &&
+		a->payload_hash  == b->payload_hash);
+}
+
+static NPU_QUEUE_MAYBE_UNUSED bool npu_queue_ring_reuse_can_reuse(
+	const struct npu_queue_ring_reuse_core_state *cs,
+	const struct npu_queue_ring_reuse_key *key)
+{
+	if (!cs || !key || !cs->valid || cs->inflight)
+		return false;
+	return npu_queue_ring_reuse_keys_equal(&cs->key, key);
+}
+
+static void npu_queue_ring_reuse_note_submit(
+	const struct npu_dev *nd,
+	const struct npu_graph *g,
+	const struct npu_fence_bo_ref *refs,
+	u32 num_refs,
+	const litenpu_binding_table_t *bt,
+	u32 submit_flags,
+	const litenpu_fence_t *hwf)
+{
+	struct npu_queue_ring_reuse_dev_slot *slot;
+	struct npu_queue_ring_reuse_core_state *cs;
+	struct npu_queue_ring_reuse_key key;
+	unsigned long flags;
+	u64 ring_bytes;
+	u32 eff_epoch;
+
+	if (!nd || !g || !hwf || hwf->core_id >= (u32)LITENPU_MAX_CORES)
+		return;
+
+	spin_lock_irqsave(&npu_queue_reuse_tbl_lock, flags);
+	slot = npu_queue_reuse_slot_locked(nd, true, false);
+	if (!slot) {
+		spin_unlock_irqrestore(&npu_queue_reuse_tbl_lock, flags);
+		return;
+	}
+	cs = &slot->cores[hwf->core_id];
+	if (hwf->reset_epoch > cs->reset_epoch) {
+		cs->reset_epoch = hwf->reset_epoch;
+		cs->valid       = false;
+		cs->inflight    = false;
+	}
+	eff_epoch = cs->reset_epoch;
+	npu_queue_ring_reuse_build_key(
+		g, refs, num_refs, bt, submit_flags,
+		eff_epoch, cs->ring_order, 0ULL, &key);
+
+	ring_bytes = (u64)g->num_descs * (u64)LP_HWD_BYTES;
+	slot->stats.ring_h2c_bytes += ring_bytes;
+
+	if (npu_queue_ring_reuse_can_reuse(cs, &key)) {
+		slot->stats.ring_desc_reused   += (u64)g->num_descs;
+		slot->stats.staging_reuse_hits += 1ULL;
+		cs->last_job_id                 = hwf->job_id;
+		cs->inflight                    = true;
+	} else {
+		slot->stats.ring_rebuilds       += 1ULL;
+		slot->stats.ring_relocs_applied += (u64)g->num_relocs;
+		cs->key                          = key;
+		cs->last_job_id                  = hwf->job_id;
+		cs->valid                        = true;
+		cs->inflight                     = true;
+	}
+	spin_unlock_irqrestore(&npu_queue_reuse_tbl_lock, flags);
+}
+
+static NPU_QUEUE_MAYBE_UNUSED void npu_queue_get_ring_reuse_stats(
+	const struct npu_dev *nd, struct npu_queue_ring_reuse_stats *out)
+{
+	struct npu_queue_ring_reuse_dev_slot *slot;
+	unsigned long flags;
+
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	if (!nd)
+		return;
+	spin_lock_irqsave(&npu_queue_reuse_tbl_lock, flags);
+	slot = npu_queue_reuse_slot_locked(nd, false, false);
+	if (slot)
+		*out = slot->stats;
+	spin_unlock_irqrestore(&npu_queue_reuse_tbl_lock, flags);
+}
+
+static NPU_QUEUE_MAYBE_UNUSED void npu_queue_reset_ring_reuse_stats(
+	const struct npu_dev *nd)
+{
+	struct npu_queue_ring_reuse_dev_slot *slot;
+	unsigned long flags;
+
+	if (!nd)
+		return;
+	spin_lock_irqsave(&npu_queue_reuse_tbl_lock, flags);
+	slot = npu_queue_reuse_slot_locked(nd, false, false);
+	if (slot)
+		memset(&slot->stats, 0, sizeof(slot->stats));
+	spin_unlock_irqrestore(&npu_queue_reuse_tbl_lock, flags);
+}
+
 /*
  * Standalone host harnesses that compile only `npu_queue.c` do not link
  * `npu_telemetry.c`; keep the reference weak and skip the call when unresolved.
@@ -277,6 +683,8 @@ bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
 		 */
 		nd->transport->reg_write32(nd, core_id, offset, val);
 		spin_unlock_irqrestore(&nd->irq_lock, flags);
+		if (is_abort || is_soft_reset)
+			npu_queue_ring_reuse_note_core_reset(nd, core_id);
 		return true;
 	}
 	if (is_wptr) {
@@ -298,6 +706,8 @@ bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
 		npu_sample_core_cycles_after_append_locked(nd, core_id);
 	}
 	spin_unlock_irqrestore(&nd->irq_lock, flags);
+	if (is_abort || is_soft_reset)
+		npu_queue_ring_reuse_note_core_reset(nd, core_id);
 	return true;
 }
 
@@ -496,11 +906,13 @@ int npu_queue_init(struct npu_dev *nd)
 		}
 	}
 
+	npu_queue_reuse_reset_device(nd, false);
 	return 0;
 }
 
 void npu_queue_shutdown(struct npu_dev *nd)
 {
+	npu_queue_reuse_reset_device(nd, true);
 	if (nd->ldev) {
 		litenpu_close(nd->ldev);
 		nd->ldev = NULL;
@@ -702,6 +1114,8 @@ static void npu_fence_drain_hw(struct npu_dev *nd, struct npu_fence_entry *fe)
 						 allow_credit);
 		}
 		item->done = true;
+		npu_queue_ring_reuse_note_fence_retired(
+			nd, item->fence.core_id, item->fence.job_id);
 	}
 	mutex_unlock(&fe->lock);
 }
@@ -833,6 +1247,9 @@ static int npu_sync_prep_refs(struct npu_dev *nd,
 					ranges[j].len, LITENPU_SYNC_TO_DEV);
 				if (err)
 					return err;
+				npu_queue_ring_reuse_note_staging_sync(
+					nd, ranges[j].bo, ranges[j].offset,
+					ranges[j].len);
 				if (one_flush)
 					return 0;
 			}
@@ -846,6 +1263,8 @@ static int npu_sync_prep_refs(struct npu_dev *nd,
 			ranges[j].len, LITENPU_SYNC_TO_DEV);
 		if (err)
 			return err;
+		npu_queue_ring_reuse_note_staging_sync(
+			nd, ranges[j].bo, ranges[j].offset, ranges[j].len);
 		if (one_flush)
 			return 0;
 	}
@@ -863,8 +1282,13 @@ static void npu_flush_finish_ranges(struct npu_dev *nd,
 			nd, ranges[j].bo, ranges[j].offset,
 			ranges[j].len, LITENPU_SYNC_FROM_DEV);
 
-		if (rc != 0 && *first_err == 0)
+		if (rc == 0) {
+			npu_queue_ring_reuse_note_staging_sync(
+				nd, ranges[j].bo, ranges[j].offset,
+				ranges[j].len);
+		} else if (*first_err == 0) {
 			*first_err = rc;
+		}
 		if (one_flush)
 			return;
 	}
@@ -922,8 +1346,10 @@ static void npu_check_progress_watchdog(struct npu_dev *nd, u32 core_id)
 		return;
 
 	if (litenpu_sched_watchdog_poll(ldev, core_id, &reset) == LITENPU_OK &&
-	    reset)
+	    reset) {
+		npu_queue_ring_reuse_note_core_reset(nd, core_id);
 		npu_wake_waiters(nd);
+	}
 }
 
 static bool npu_poll_fence_entry(struct npu_dev *nd, struct npu_fence_entry *fe,
@@ -981,6 +1407,8 @@ static bool npu_poll_fence_entry(struct npu_dev *nd, struct npu_fence_entry *fe,
 				item->done   = true;
 				item->status = (prc == LITENPU_POLL_DONE) ?
 					       0 : npu_errno_from_litenpu(prc);
+				npu_queue_ring_reuse_note_fence_retired(
+					nd, cid, item->fence.job_id);
 				if (fe->owner) {
 					if (item->status == 0)
 						atomic64_inc(&fe->owner->completed_jobs);
@@ -1377,6 +1805,8 @@ static int npu_submit_graph_repeat(struct npu_dev *nd,
 				   struct npu_file *nf,
 				   struct npu_graph *g,
 				   const litenpu_binding_table_t *bt,
+				   const struct npu_fence_bo_ref *refs,
+				   u32 num_refs,
 				   const struct npu_ioc_submit *sub,
 				   u32 repeat,
 				   struct npu_hw_fence_item *items)
@@ -1418,9 +1848,14 @@ static int npu_submit_graph_repeat(struct npu_dev *nd,
 								 cur_hw, false);
 				}
 				items[k].done = true;
+				npu_queue_ring_reuse_note_fence_retired(
+					nd, prev_cid, items[k].fence.job_id);
 			}
 			return npu_errno_from_litenpu(rc);
 		}
+
+		npu_queue_ring_reuse_note_submit(
+			nd, g, refs, num_refs, bt, sub->flags, &hwf);
 
 		cid = hwf.core_id;
 		items[r].fence              = hwf;
@@ -1508,7 +1943,8 @@ long npu_ioctl_submit(struct npu_file *nf, unsigned long arg)
 		return rc;
 	}
 
-	rc = npu_submit_graph_repeat(nd, nf, g, &bt, &ioc, repeat, fe->hw_fences);
+	rc = npu_submit_graph_repeat(nd, nf, g, &bt, fe->bo_refs, num_refs,
+				     &ioc, repeat, fe->hw_fences);
 	npu_graph_put(g);
 	g = NULL;
 	if (rc) {
@@ -1712,18 +2148,28 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 			goto err_unwind;
 
 		/* Phase 2: submit every prepared item into the shared group fence. */
-		for (i = 0u; i < ioc.num_submits; ++i) {
-			struct npu_graph *g = group_graphs[i];
-			u32 repeat = npu_submit_effective_repeat(&subs[i]);
+		{
+			u32 bo_cursor = 0u;
 
-			group_graphs[i] = NULL;
-			rc = npu_submit_graph_repeat(nd, nf, g, &group_bts[i], &subs[i],
-						     repeat, &group_fe->hw_fences[hf_pos]);
-			npu_graph_put(g);
-			if (rc)
-				goto err_unwind;
-			hf_pos += repeat;
-			group_fe->num_hw_fences = hf_pos;
+			for (i = 0u; i < ioc.num_submits; ++i) {
+				struct npu_graph *g = group_graphs[i];
+				u32 repeat = npu_submit_effective_repeat(&subs[i]);
+				const struct npu_fence_bo_ref *refs_slice =
+					(subs[i].num_bindings > 0u) ?
+					&group_fe->bo_refs[bo_cursor] : NULL;
+
+				group_graphs[i] = NULL;
+				rc = npu_submit_graph_repeat(
+					nd, nf, g, &group_bts[i], refs_slice,
+					subs[i].num_bindings, &subs[i],
+					repeat, &group_fe->hw_fences[hf_pos]);
+				npu_graph_put(g);
+				if (rc)
+					goto err_unwind;
+				bo_cursor += subs[i].num_bindings;
+				hf_pos += repeat;
+				group_fe->num_hw_fences = hf_pos;
+			}
 		}
 
 		rc = npu_register_fence_entry(nf, group_fe);
@@ -1770,8 +2216,8 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 				goto err_unwind;
 			}
 
-			rc = npu_submit_graph_repeat(nd, nf, g, &bt, &subs[i], repeat,
-						     fe->hw_fences);
+			rc = npu_submit_graph_repeat(nd, nf, g, &bt, fe->bo_refs, num_refs,
+						     &subs[i], repeat, fe->hw_fences);
 			npu_graph_put(g);
 			if (rc) {
 				npu_fence_put(fe);
@@ -2097,8 +2543,11 @@ void npu_queue_release_file(struct npu_file *nf)
 				touched_core_mask |= (1u << cid);
 				/* Sample before poll may retire/restart the HW activation. */
 				npu_sample_core_cycles(nd, cid, NULL, NULL);
-				if (litenpu_poll(ldev, item->fence) != LITENPU_POLL_PENDING)
+				if (litenpu_poll(ldev, item->fence) != LITENPU_POLL_PENDING) {
 					item->done = true;
+					npu_queue_ring_reuse_note_fence_retired(
+						nd, cid, item->fence.job_id);
+				}
 			}
 		}
 
@@ -2134,8 +2583,13 @@ void npu_queue_release_file(struct npu_file *nf)
 			npu_queue_sync_telemetry(nd, c, cur_hw, false);
 		}
 
-		if (dirty_core_mask != 0u)
+		if (dirty_core_mask != 0u) {
+			for (c = 0u; c < num_cores && c < LITENPU_MAX_CORES; ++c) {
+				if ((dirty_core_mask & (1u << c)) != 0u)
+					npu_queue_ring_reuse_note_core_reset(nd, c);
+			}
 			npu_wake_waiters(nd);
+		}
 	}
 	if (live)
 		npu_dev_exit(nd, idx);

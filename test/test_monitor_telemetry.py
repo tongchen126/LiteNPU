@@ -1426,9 +1426,15 @@ struct dentry *debugfs_create_file(const char *n, unsigned short m, struct dentr
 int npu_pool_init(struct npu_dev *nd) { (void)nd; return 0; }
 void npu_pool_destroy(struct npu_dev *nd) { (void)nd; }
 long npu_ioctl_bo_create(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_bo_create_v4(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x410; }
 long npu_ioctl_bo_destroy(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_bo_map(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_bo_sync(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_bo_sync_v4(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x413; }
+long npu_ioctl_bo_write(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x416; }
+long npu_ioctl_bo_read(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x417; }
+long npu_ioctl_bo_query(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x418; }
+long npu_ioctl_bo_import_userptr(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x419; }
 int npu_bo_mmap(struct file *f, struct vm_area_struct *v) { (void)f; (void)v; return 0; }
 static int g_release_order_ok;
 void npu_mem_release_file(struct npu_file *nf)

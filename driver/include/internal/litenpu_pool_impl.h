@@ -319,4 +319,70 @@ int litenpu_pool_usage(
     return LITENPU_OK;
 }
 
+/*
+ * Single strong definition of the process/module-wide backend memory-extension
+ * registry (`litenpu_backend_mem_ext_*`, ADR-0016 §2). Compiled once into
+ * `litenpu_pool.o` for all non-kernel Linux and bare-metal links (keeping
+ * `litenpu_bo.o` free of mutable globals) and once into `litenpu_bo.o` for the
+ * kernel shared-subset build (`LITENPU_CFG_KERNEL_BUILD != 0`), overriding the
+ * weak fallback in `driver/backends/linux_backends_init.c`.
+ *
+ * Written as explicit function definitions (mirroring
+ * `LITENPU_DEFINE_BACKEND_MEM_EXT_REGISTRY()`) so static call-chain ownership
+ * audits resolve `litenpu_backend_mem_ext_lookup()` without macro expansion.
+ */
+#if LITENPU_BACKEND_MEM_EXT_USE_SECTION
+static const litenpu_backend_mem_ext_registration_t
+    g_litenpu_backend_mem_ext_sentinel
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_MEM_EXT_SECTION) = { NULL, NULL };
+extern const litenpu_backend_mem_ext_registration_t
+    __start_litenpu_reg_backend_mem_ext[];
+extern const litenpu_backend_mem_ext_registration_t
+    __stop_litenpu_reg_backend_mem_ext[];
+#endif
+
+static litenpu_backend_mem_ext_table_t g_litenpu_backend_mem_ext_explicit_table;
+
+int litenpu_backend_mem_ext_register_explicit(
+    const litenpu_backend_ops_t         *ops,
+    const litenpu_backend_mem_ext_ops_t *ext)
+{
+    return litenpu_backend_mem_ext_table_register(
+        &g_litenpu_backend_mem_ext_explicit_table, ops, ext);
+}
+
+int litenpu_backend_mem_ext_unregister_explicit(
+    const litenpu_backend_ops_t *ops)
+{
+    return litenpu_backend_mem_ext_table_unregister(
+        &g_litenpu_backend_mem_ext_explicit_table, ops);
+}
+
+const litenpu_backend_mem_ext_ops_t *litenpu_backend_mem_ext_lookup(
+    const litenpu_backend_ops_t *ops)
+{
+    const litenpu_backend_mem_ext_ops_t *found = NULL;
+
+    if (ops == NULL) {
+        return NULL;
+    }
+    if (litenpu_backend_mem_ext_table_find(
+            &g_litenpu_backend_mem_ext_explicit_table, ops, &found)) {
+        return found;
+    }
+#if LITENPU_BACKEND_MEM_EXT_USE_SECTION
+    {
+        const litenpu_backend_mem_ext_registration_t *entry;
+        for (entry = __start_litenpu_reg_backend_mem_ext;
+             entry < __stop_litenpu_reg_backend_mem_ext;
+             ++entry) {
+            if (entry->ops == ops) {
+                return litenpu_backend_mem_ext_validate(entry->ext);
+            }
+        }
+    }
+#endif
+    return NULL;
+}
+
 #endif /* LITENPU_DRV_POOL_IMPL_H */

@@ -640,6 +640,74 @@ class TestCommonABI(unittest.TestCase):
                              f"strict C99 plan-contract probe failed:\n{proc.stdout}\n{proc.stderr}")
             self.assertTrue(os.path.exists(obj))
 
+    def test_bo_v1_1_public_and_internal_header_parity(self):
+        """Verify LITENPU_1.1 BO macros/caps/driver version match across public & internal headers."""
+        from litenpu.driver import get_driver_include_dir, get_driver_internal_include_dir
+
+        gcc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("riscv64-unknown-elf-gcc")
+        if gcc is None:
+            self.skipTest("No C compiler available.")
+
+        drv_inc = get_driver_include_dir()
+        int_inc = get_driver_internal_include_dir()
+        base_tmp = common.get_build_dir("verify", "test_common_abi_bo_v1_1")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+
+        pub_checks = (
+            '#include <stddef.h>\n'
+            '#include "litenpu.h"\n'
+            '_Static_assert(LITENPU_DRV_VERSION == 0x00050000u, "drv version 0x00050000");\n'
+            '_Static_assert(LITENPU_BO_FLAG_DEVICE_ONLY == (1u << 8), "flag device only");\n'
+            '_Static_assert(LITENPU_BO_IMPORT_FLAG_WRITE == (1u << 16), "import flag write");\n'
+            '_Static_assert(LITENPU_BO_ALLOC_CAPS_ABI_VERSION == 1u, "caps abi version");\n'
+            '_Static_assert(LITENPU_BO_CAP_HOST_VISIBLE == (1u << 0), "cap host visible");\n'
+            '_Static_assert(LITENPU_BO_CAP_DEVICE_ONLY == (1u << 1), "cap device only");\n'
+            '_Static_assert(LITENPU_BO_CAP_SUBVIEW == (1u << 2), "cap subview");\n'
+            '_Static_assert(LITENPU_BO_CAP_BO_RW == (1u << 3), "cap bo rw");\n'
+            '_Static_assert(LITENPU_BO_CAP_IMPORT_USERPTR == (1u << 4), "cap import userptr");\n'
+            '_Static_assert(LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO == (1u << 5), "cap direct io");\n'
+            '_Static_assert(sizeof(litenpu_bo_alloc_caps_t) == 64u, "caps size 64");\n'
+            'int bo_v1_1_pub_ok(void) { return 0; }\n'
+        )
+        int_checks = (
+            '#include <stddef.h>\n'
+            '#include "litenpu_driver.h"\n'
+            '_Static_assert(LITENPU_DRV_VERSION == 0x00050000u, "internal drv version 0x00050000");\n'
+            '_Static_assert(LITENPU_BO_FLAG_DEVICE_ONLY == (1u << 8), "internal flag device only");\n'
+            '_Static_assert(LITENPU_BO_IMPORT_FLAG_WRITE == (1u << 16), "internal import flag write");\n'
+            '_Static_assert(sizeof(litenpu_bo_alloc_caps_t) == 64u, "internal caps size 64");\n'
+            '#if defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 8)\n'
+            '_Static_assert(sizeof(struct litenpu_bo) == 104u, "lp64 litenpu_bo 104B");\n'
+            '#elif defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 4)\n'
+            '_Static_assert(sizeof(struct litenpu_bo) == 88u, "ilp32 litenpu_bo 88B");\n'
+            '#endif\n'
+            'int bo_v1_1_int_ok(const litenpu_bo_t *bo)\n'
+            '{\n'
+            '    return (int)litenpu_bo_memory_kind(bo) + (int)litenpu_bo_alloc_flags(bo) +\n'
+            '           (litenpu_bo_is_device_only(bo) ? 1 : 0) +\n'
+            '           (litenpu_bo_is_imported(bo) ? 1 : 0) +\n'
+            '           (litenpu_bo_mem_handle(bo) != NULL ? 1 : 0);\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
+            for tag, body, inc_flags in (
+                ("pub", pub_checks, [f"-I{drv_inc}"]),
+                ("int", int_checks, [f"-I{int_inc}"]),
+            ):
+                src = os.path.join(tmp, f"bo_v1_1_{tag}.c")
+                obj = os.path.join(tmp, f"bo_v1_1_{tag}.o")
+                with open(src, "w", encoding="utf-8") as fh:
+                    fh.write(body)
+                proc = subprocess.run(
+                    [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                     *inc_flags, "-c", src, "-o", obj],
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+                self.assertEqual(
+                    proc.returncode, 0,
+                    f"BO v1.1 header parity ({tag}) failed:\n{proc.stdout}\n{proc.stderr}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

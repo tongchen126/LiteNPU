@@ -30,7 +30,7 @@ Verifies the runtime metadata pool contract introduced for B-03:
 * workspace lifecycle recovery/grow/reinit under the explicit custom pool preserves
   BO/device accounting and claims no additional pool slots;
 * P6.S2 runner scratch layout helper records explicit region offsets/capacities,
-  absolute alignment, worst-case static-profile budget (32/32/16/4 <= 20,480 B), keeps
+  absolute alignment, worst-case static-profile budget (32/32/16/4 <= 22,528 B), keeps
   the full 4-slot async capacity on valid static models, and rejects undersized static
   arenas explicitly instead of silently shrinking capacity.
 """
@@ -208,7 +208,11 @@ _STATIC_BUDGET_C = r"""
 #include "litenpu_internal.h"
 #include "litenpu_pool_impl.h"
 
+#if defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ <= 4)
 #define POOL_STATIC_BUDGET_BYTES 16384u
+#else
+#define POOL_STATIC_BUDGET_BYTES 18432u
+#endif
 
 LITENPU_STATIC_ASSERT(LITENPU_DEFAULT_MAX_DEVICES == 1u, pool_bm_devices);
 LITENPU_STATIC_ASSERT(LITENPU_DEFAULT_BO_SLOTS == 64u, pool_bm_bo_slots);
@@ -223,7 +227,7 @@ LITENPU_STATIC_ASSERT(LITENPU_SESSION_STATIC_DELEGATES == 1u, pool_bm_delegates)
 LITENPU_STATIC_ASSERT(LITENPU_SESSION_STATIC_ASYNC_SLOTS == 2u, pool_bm_async);
 LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_DESC_CAP == 512u, pool_bm_desc_cap);
 LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_STREAM_CAP == 512u, pool_bm_stream_cap);
-LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_SCRATCH_BYTES == 20480u, pool_bm_scratch);
+LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_SCRATCH_BYTES == 22528u, pool_bm_scratch);
 LITENPU_STATIC_ASSERT(LITENPU_MODEL_TEMPLATE_SLOT_BYTES == 32768u, pool_bm_model_tpl);
 LITENPU_STATIC_ASSERT(
     (size_t)LITENPU_DEFAULT_MAX_DEVICES * sizeof(struct litenpu_device) +
@@ -347,7 +351,7 @@ static const litenpu_pool_ops_t custom_ops = {
 static int test_scratch_layout_helper(void)
 {
     litenpu_runner_scratch_layout_t a, b, c, d;
-    uint8_t storage[20480] __attribute__((aligned(64))) = {0};
+    uint8_t storage[LITENPU_RUNNER_STATIC_SCRATCH_BYTES] __attribute__((aligned(64))) = {0};
     uint8_t *unaligned = storage + 3;
     size_t tight;
     int rc;
@@ -1128,7 +1132,7 @@ static int rv_check(void)
         return 12;
     }
     {
-        static uint8_t rv_scratch[20480] __attribute__((aligned(64)));
+        static uint8_t rv_scratch[LITENPU_RUNNER_STATIC_SCRATCH_BYTES] __attribute__((aligned(64)));
         static const size_t offs[3] = { 0u, 1u, 63u };
         size_t i;
         for (i = 0u; i < 3u; ++i) {

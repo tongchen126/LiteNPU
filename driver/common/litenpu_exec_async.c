@@ -35,6 +35,41 @@ static size_t sess_align_up_size(size_t val, size_t align)
     return (val + (align - 1u)) & ~(align - 1u);
 }
 
+static bool sess_async_mem_kind_is_device_resident(litenpu_mem_kind_t kind)
+{
+    return (kind == LITENPU_MEM_KIND_DEVICE_ONLY) ||
+           (kind == LITENPU_MEM_KIND_IMPORTED_DMABUF);
+}
+
+static bool sess_async_views_have_device_resident(
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    const litenpu_tensor_view_t *outputs,
+    uint32_t                     num_out)
+{
+    uint32_t i;
+
+    if (inputs != NULL) {
+        for (i = 0u; i < num_in; ++i) {
+            if (inputs[i].bo != NULL &&
+                sess_async_mem_kind_is_device_resident(
+                    litenpu_bo_memory_kind(inputs[i].bo))) {
+                return true;
+            }
+        }
+    }
+    if (outputs != NULL) {
+        for (i = 0u; i < num_out; ++i) {
+            if (outputs[i].bo != NULL &&
+                sess_async_mem_kind_is_device_resident(
+                    litenpu_bo_memory_kind(outputs[i].bo))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static sess_batch_runtime_t *sess_batch_runtime_get(litenpu_exec_core_t *core)
 {
     litenpu_exec_async_state_t *st;
@@ -660,6 +695,15 @@ int sess_run_async_locked(
 
     if (!litenpu_runner_is_pure_hw_single_seg(runner) ||
         litenpu_runner_forces_cpu(runner)) {
+        if (sess_async_views_have_device_resident(inputs, num_in,
+                                                  outputs, num_out)) {
+            litenpu_exec_async_clear_slot(core, slot);
+            litenpu_exec_error_session_set(
+                core,
+                "DEVICE_ONLY BO unsupported on CPU fallback or non-pure-HW async model",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
         slot->is_sync_fallback = true;
         slot->saved_rc = sess_run_locked(
             core, inputs, num_in, outputs, num_out,
@@ -790,6 +834,22 @@ int sess_run_async_locked(
     }
     if (br != NULL) {
         br->stage_active = 0u;
+    }
+
+    if (num_in == 1u && num_out == 1u &&
+        run_ins[0].bo_opt != NULL && run_outs[0].bo_opt != NULL &&
+        (sess_async_mem_kind_is_device_resident(
+             litenpu_bo_memory_kind(run_ins[0].bo_opt)) ||
+         sess_async_mem_kind_is_device_resident(
+             litenpu_bo_memory_kind(run_outs[0].bo_opt))) &&
+        runner_bo_ranges_overlap(run_ins[0].bo_opt, (uint64_t)run_ins[0].byte_size,
+                                 run_outs[0].bo_opt, (uint64_t)run_outs[0].byte_size)) {
+        litenpu_exec_async_clear_slot(core, slot);
+        litenpu_exec_error_session_set(
+            core,
+            "Overlapping DEVICE_ONLY input/output BOs require host staging (unsupported)",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
 
     if (batch_mode) {

@@ -51,6 +51,19 @@
 #error "NPU UAPI supports fewer cores than the public monitor API"
 #endif
 
+LITENPU_STATIC_ASSERT(NPU_UAPI_ABI_VERSION == 4u, npu_dev_uapi_abi_v4);
+LITENPU_STATIC_ASSERT(LITENPU_BO_FLAG_DEVICE_ONLY != NPU_BO_FLAG_DEVICE_ONLY,
+                      npu_dev_pub_uapi_device_only_disjoint);
+LITENPU_STATIC_ASSERT(LITENPU_BO_IMPORT_FLAG_WRITE != NPU_BO_USERPTR_FLAG_WRITE,
+                      npu_dev_pub_uapi_userptr_write_disjoint);
+LITENPU_STATIC_ASSERT(sizeof(struct npu_ioc_bo_rw) == 48u, npu_dev_bo_rw_size_48);
+LITENPU_STATIC_ASSERT(sizeof(struct npu_ioc_bo_query) == 64u, npu_dev_bo_query_size_64);
+LITENPU_STATIC_ASSERT(sizeof(struct npu_ioc_bo_import_userptr) == 40u,
+                      npu_dev_bo_import_userptr_size_40);
+
+static const litenpu_backend_ops_t         g_npu_dev_ops;
+static const litenpu_backend_mem_ext_ops_t g_npu_dev_mem_ext_ops;
+
 #ifndef NPU_DEV_SYS_CLASS_DIR
 #define NPU_DEV_SYS_CLASS_DIR      "/sys/class/npu"
 #endif
@@ -60,13 +73,17 @@
 #define NPU_DEV_TOKEN_OFFSET_MASK  ((1ULL << NPU_DEV_TOKEN_OFFSET_BITS) - 1ULL)
 
 typedef struct {
-    uint32_t handle;
-    void    *host_ptr;
-    size_t   mmap_len;
-    uint64_t bo_size;
-    bool     in_use;
-    uint32_t hash_next; /* active hash chain link (index + 1, 0 = end) */
-    uint32_t free_next; /* free slot list link (index + 1, 0 = end) */
+    uint32_t           handle;
+    uint32_t           mem_id;      /* Non-zero monotonic opaque ID for mem_ext `mem_handle` */
+    void              *host_ptr;
+    size_t             mmap_len;
+    uint64_t           bo_size;
+    litenpu_mem_kind_t memory_kind;
+    uint32_t           uapi_flags;
+    bool               in_use;
+    uint32_t           hash_next;   /* active handle hash chain link (index + 1, 0 = end) */
+    uint32_t           mem_id_next; /* active mem_id hash chain link (index + 1, 0 = end) */
+    uint32_t           free_next;   /* free slot list link (index + 1, 0 = end) */
 } npu_dev_bo_rec_t;
 
 typedef struct {
@@ -92,7 +109,9 @@ typedef struct {
     uint32_t                   bos_active;
     uint32_t                   bos_free_head;
     uint32_t                  *bo_buckets;
+    uint32_t                  *mem_id_buckets;
     uint32_t                   bo_bucket_cap;
+    uint32_t                   next_mem_id;
     uint64_t                   bo_lookup_calls;
     uint64_t                   bo_lookup_probes;
     void                      *batch_scratch;
@@ -118,10 +137,14 @@ static int npu_dev_errno_to_litenpu(int err)
         return LITENPU_ERR_HAL_TIMEOUT;
     case EPROTO:
         return LITENPU_ERR_BAD_ABI;
+    case ENOTTY:
+    case ENOSYS:
     case EOPNOTSUPP:
         return LITENPU_ERR_UNSUPPORTED_OP;
     case ENOENT:
         return LITENPU_ERR_JOB_NOT_FOUND;
+    case EOVERFLOW:
+        return LITENPU_ERR_BOUNDS;
     case EPERM:
     case EACCES:
     case EINVAL:
@@ -131,6 +154,78 @@ static int npu_dev_errno_to_litenpu(int err)
     default:
         return LITENPU_ERR_IO;
     }
+}
+
+static int npu_dev_bo_errno_to_litenpu(int err)
+{
+    if (err == ENOENT) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
+    return npu_dev_errno_to_litenpu(err);
+}
+
+/*
+ * Single explicit public-to-UAPI BO allocation flag mapper (ADR-0016 §1 / ADR-0017 §3).
+ * Public BO flags (`LITENPU_BO_FLAG_*`, bits 8..15) occupy an independent numeric
+ * namespace from UAPI flags (`NPU_BO_FLAG_*`, bits 0..2). Never pass public flags
+ * verbatim and never map `DEVICE_ONLY` to `HOST_RW`.
+ */
+static int npu_dev_map_bo_flags(uint32_t pub_flags, uint32_t *uapi_flags_out)
+{
+    if (uapi_flags_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *uapi_flags_out = 0u;
+
+    if ((pub_flags & ~((uint32_t)LITENPU_BO_ALLOC_FLAGS_KNOWN_MASK)) != 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (pub_flags == 0u) {
+        *uapi_flags_out = (uint32_t)NPU_BO_FLAG_HOST_RW;
+        return LITENPU_OK;
+    }
+    if (pub_flags == (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY) {
+        *uapi_flags_out = (uint32_t)NPU_BO_FLAG_DEVICE_ONLY;
+        return LITENPU_OK;
+    }
+    return LITENPU_ERR_INVALID_ARG;
+}
+
+static int npu_dev_map_import_flags(uint32_t pub_flags, uint32_t *uapi_flags_out)
+{
+    if (uapi_flags_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *uapi_flags_out = 0u;
+
+    if ((pub_flags & ~((uint32_t)LITENPU_BO_IMPORT_FLAGS_KNOWN_MASK)) != 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (pub_flags == 0u) {
+        *uapi_flags_out = 0u;
+        return LITENPU_OK;
+    }
+    if (pub_flags == (uint32_t)LITENPU_BO_IMPORT_FLAG_WRITE) {
+        *uapi_flags_out = (uint32_t)NPU_BO_USERPTR_FLAG_WRITE;
+        return LITENPU_OK;
+    }
+    return LITENPU_ERR_INVALID_ARG;
+}
+
+static int npu_dev_map_usage_to_space_hint(uint32_t usage, uint32_t *space_hint_out)
+{
+    if (space_hint_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (usage < (uint32_t)LITENPU_NUM_BASE_REG_SPACES) {
+        *space_hint_out = usage;
+        return LITENPU_OK;
+    }
+    if (usage == (uint32_t)LITENPU_BO_CMDQ_RING) {
+        *space_hint_out = 0u;
+        return LITENPU_OK;
+    }
+    return LITENPU_ERR_INVALID_ARG;
 }
 
 static uint64_t npu_dev_encode_token(uint32_t handle, uint64_t offset)
@@ -1535,6 +1630,10 @@ static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_ou
         return rc;
     }
 
+#if !LITENPU_BACKEND_MEM_EXT_USE_SECTION
+    (void)litenpu_backend_mem_ext_register_explicit(
+        &g_npu_dev_ops, &g_npu_dev_mem_ext_ops);
+#endif
     *bctx_out = ctx;
     return LITENPU_OK;
 }
@@ -1551,7 +1650,9 @@ static void npu_dev_close(void *bctx)
         for (i = 0u; i < ctx->bos_cap; ++i) {
             if (ctx->bos[i].in_use) {
                 struct npu_ioc_bo_destroy d;
-                if (ctx->bos[i].host_ptr != NULL && ctx->bos[i].mmap_len > 0u) {
+                if (ctx->bos[i].memory_kind == LITENPU_MEM_KIND_HOST_VISIBLE &&
+                    ctx->bos[i].host_ptr != NULL &&
+                    ctx->bos[i].mmap_len > 0u) {
                     (void)munmap(ctx->bos[i].host_ptr, ctx->bos[i].mmap_len);
                 }
                 memset(&d, 0, sizeof(d));
@@ -1566,8 +1667,12 @@ static void npu_dev_close(void *bctx)
     if (ctx->bo_buckets != NULL) {
         free(ctx->bo_buckets);
         ctx->bo_buckets = NULL;
-        ctx->bo_bucket_cap = 0u;
     }
+    if (ctx->mem_id_buckets != NULL) {
+        free(ctx->mem_id_buckets);
+        ctx->mem_id_buckets = NULL;
+    }
+    ctx->bo_bucket_cap = 0u;
     if (ctx->batch_scratch != NULL) {
         free(ctx->batch_scratch);
         ctx->batch_scratch = NULL;
@@ -1674,8 +1779,11 @@ static int npu_dev_bo_rehash_locked(npu_dev_ctx_t *ctx, uint32_t need_active)
     uint32_t new_cap;
     uint32_t i;
     uint32_t *nb;
+    uint32_t *nmb;
 
     if (ctx->bo_bucket_cap != 0u &&
+        ctx->bo_buckets != NULL &&
+        ctx->mem_id_buckets != NULL &&
         ((uint64_t)need_active * 2ULL) <= (uint64_t)ctx->bo_bucket_cap) {
         return LITENPU_OK;
     }
@@ -1690,23 +1798,37 @@ static int npu_dev_bo_rehash_locked(npu_dev_ctx_t *ctx, uint32_t need_active)
     if (nb == NULL) {
         return LITENPU_ERR_NO_MEM;
     }
-    if (ctx->bos != NULL && ctx->bo_buckets != NULL) {
+    nmb = (uint32_t *)calloc((size_t)new_cap, sizeof(*nmb));
+    if (nmb == NULL) {
+        free(nb);
+        return LITENPU_ERR_NO_MEM;
+    }
+    if (ctx->bos != NULL) {
         for (i = 0u; i < ctx->bos_high; ++i) {
             npu_dev_bo_rec_t *rec = &ctx->bos[i];
             uint32_t b;
+            uint32_t mb;
             if (!rec->in_use) {
                 continue;
             }
             b = npu_dev_bo_hash(rec->handle) & (new_cap - 1u);
             rec->hash_next = nb[b];
             nb[b] = i + 1u;
+
+            mb = npu_dev_bo_hash(rec->mem_id) & (new_cap - 1u);
+            rec->mem_id_next = nmb[mb];
+            nmb[mb] = i + 1u;
         }
     }
     if (ctx->bo_buckets != NULL) {
         free(ctx->bo_buckets);
     }
-    ctx->bo_buckets = nb;
-    ctx->bo_bucket_cap = new_cap;
+    if (ctx->mem_id_buckets != NULL) {
+        free(ctx->mem_id_buckets);
+    }
+    ctx->bo_buckets     = nb;
+    ctx->mem_id_buckets = nmb;
+    ctx->bo_bucket_cap  = new_cap;
     return LITENPU_OK;
 }
 
@@ -1736,15 +1858,64 @@ static bool npu_dev_bo_find_locked(npu_dev_ctx_t *ctx, uint32_t handle,
     return false;
 }
 
-static int npu_dev_track_bo(
+static bool npu_dev_bo_find_by_mem_id_locked(
     npu_dev_ctx_t *ctx,
-    uint32_t       handle,
-    void          *host_ptr,
-    size_t         mmap_len,
-    uint64_t       bo_size)
+    uint32_t       mem_id,
+    uint32_t      *idx_out)
+{
+    uint32_t slot;
+    uint32_t mb;
+
+    if (mem_id == 0u || ctx->mem_id_buckets == NULL ||
+        ctx->bo_bucket_cap == 0u || ctx->bos == NULL) {
+        return false;
+    }
+    mb = npu_dev_bo_hash(mem_id) & (ctx->bo_bucket_cap - 1u);
+    slot = ctx->mem_id_buckets[mb];
+    while (slot != 0u) {
+        uint32_t idx = slot - 1u;
+        npu_dev_bo_rec_t *rec = &ctx->bos[idx];
+        if (rec->in_use && rec->mem_id == mem_id) {
+            if (idx_out != NULL) {
+                *idx_out = idx;
+            }
+            return true;
+        }
+        slot = rec->mem_id_next;
+    }
+    return false;
+}
+
+static uint32_t npu_dev_alloc_mem_id_locked(npu_dev_ctx_t *ctx)
+{
+    uint32_t cand = ctx->next_mem_id;
+
+    for (;;) {
+        cand += 1u;
+        if (cand == 0u) {
+            cand = 1u;
+        }
+        if (!npu_dev_bo_find_by_mem_id_locked(ctx, cand, NULL)) {
+            ctx->next_mem_id = cand;
+            return cand;
+        }
+    }
+}
+
+static int npu_dev_track_bo_ex(
+    npu_dev_ctx_t      *ctx,
+    uint32_t            handle,
+    void               *host_ptr,
+    size_t              mmap_len,
+    uint64_t            bo_size,
+    litenpu_mem_kind_t  memory_kind,
+    uint32_t            uapi_flags,
+    uint32_t           *mem_id_out)
 {
     uint32_t idx;
     uint32_t b;
+    uint32_t mb;
+    uint32_t mem_id;
     npu_dev_bo_rec_t *rec;
     int rc;
 
@@ -1777,66 +1948,124 @@ static int npu_dev_track_bo(
         ctx->bos_high += 1u;
     }
 
+    mem_id = npu_dev_alloc_mem_id_locked(ctx);
+
     rec = &ctx->bos[idx];
-    rec->handle   = handle;
-    rec->host_ptr = host_ptr;
-    rec->mmap_len = mmap_len;
-    rec->bo_size  = bo_size;
-    rec->in_use   = true;
-    rec->free_next = 0u;
+    rec->handle      = handle;
+    rec->mem_id      = mem_id;
+    rec->host_ptr    = host_ptr;
+    rec->mmap_len    = mmap_len;
+    rec->bo_size     = bo_size;
+    rec->memory_kind = memory_kind;
+    rec->uapi_flags  = uapi_flags;
+    rec->in_use      = true;
+    rec->free_next   = 0u;
+
     b = npu_dev_bo_hash(handle) & (ctx->bo_bucket_cap - 1u);
     rec->hash_next = ctx->bo_buckets[b];
     ctx->bo_buckets[b] = idx + 1u;
+
+    mb = npu_dev_bo_hash(mem_id) & (ctx->bo_bucket_cap - 1u);
+    rec->mem_id_next = ctx->mem_id_buckets[mb];
+    ctx->mem_id_buckets[mb] = idx + 1u;
+
     ctx->bos_active += 1u;
+    if (mem_id_out != NULL) {
+        *mem_id_out = mem_id;
+    }
     return LITENPU_OK;
 }
 
-static bool npu_dev_untrack_bo_locked(npu_dev_ctx_t *ctx, uint32_t handle,
-                                      npu_dev_bo_rec_t *rec_out)
+static void npu_dev_unlink_bo_slot_locked(
+    npu_dev_ctx_t    *ctx,
+    uint32_t          idx,
+    npu_dev_bo_rec_t *rec_out)
 {
-    uint32_t b;
+    npu_dev_bo_rec_t *rec = &ctx->bos[idx];
+    uint32_t target_slot = idx + 1u;
+    uint32_t mask = ctx->bo_bucket_cap - 1u;
+    uint32_t b = npu_dev_bo_hash(rec->handle) & mask;
+    uint32_t mb = npu_dev_bo_hash(rec->mem_id) & mask;
     uint32_t prev = 0u;
-    uint32_t slot;
+    uint32_t slot = ctx->bo_buckets[b];
 
-    if (ctx->bo_buckets == NULL || ctx->bo_bucket_cap == 0u || ctx->bos == NULL) {
-        return false;
-    }
-    b = npu_dev_bo_hash(handle) & (ctx->bo_bucket_cap - 1u);
-    slot = ctx->bo_buckets[b];
     while (slot != 0u) {
-        uint32_t idx = slot - 1u;
-        npu_dev_bo_rec_t *rec = &ctx->bos[idx];
-        ctx->bo_lookup_probes++;
-        if (rec->in_use && rec->handle == handle) {
+        if (slot == target_slot) {
             if (prev == 0u) {
                 ctx->bo_buckets[b] = rec->hash_next;
             } else {
                 ctx->bos[prev - 1u].hash_next = rec->hash_next;
             }
-            if (rec_out != NULL) {
-                *rec_out = *rec;
-            }
-            rec->in_use    = false;
-            rec->handle    = 0u;
-            rec->host_ptr  = NULL;
-            rec->mmap_len  = 0u;
-            rec->bo_size   = 0ULL;
-            rec->hash_next = 0u;
-            rec->free_next = ctx->bos_free_head;
-            ctx->bos_free_head = idx + 1u;
-            ctx->bos_active -= 1u;
-            return true;
+            break;
         }
         prev = slot;
-        slot = rec->hash_next;
+        slot = ctx->bos[slot - 1u].hash_next;
     }
-    return false;
+
+    prev = 0u;
+    slot = ctx->mem_id_buckets[mb];
+    while (slot != 0u) {
+        if (slot == target_slot) {
+            if (prev == 0u) {
+                ctx->mem_id_buckets[mb] = rec->mem_id_next;
+            } else {
+                ctx->bos[prev - 1u].mem_id_next = rec->mem_id_next;
+            }
+            break;
+        }
+        prev = slot;
+        slot = ctx->bos[slot - 1u].mem_id_next;
+    }
+
+    if (rec_out != NULL) {
+        *rec_out = *rec;
+    }
+    rec->in_use      = false;
+    rec->handle      = 0u;
+    rec->mem_id      = 0u;
+    rec->host_ptr    = NULL;
+    rec->mmap_len    = 0u;
+    rec->bo_size     = 0ULL;
+    rec->memory_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
+    rec->uapi_flags  = 0u;
+    rec->hash_next   = 0u;
+    rec->mem_id_next = 0u;
+    rec->free_next   = ctx->bos_free_head;
+    ctx->bos_free_head = target_slot;
+    ctx->bos_active -= 1u;
 }
 
-static bool npu_dev_lookup_bo_size_locked(
-    npu_dev_ctx_t *ctx,
-    uint32_t       handle,
-    uint64_t      *size_out)
+static bool npu_dev_untrack_bo_locked(npu_dev_ctx_t *ctx, uint32_t handle,
+                                      npu_dev_bo_rec_t *rec_out)
+{
+    uint32_t idx = 0u;
+
+    if (!npu_dev_bo_find_locked(ctx, handle, &idx)) {
+        return false;
+    }
+    npu_dev_unlink_bo_slot_locked(ctx, idx, rec_out);
+    return true;
+}
+
+static bool npu_dev_untrack_bo_by_mem_id_locked(
+    npu_dev_ctx_t    *ctx,
+    uint32_t          mem_id,
+    npu_dev_bo_rec_t *rec_out)
+{
+    uint32_t idx = 0u;
+
+    if (!npu_dev_bo_find_by_mem_id_locked(ctx, mem_id, &idx)) {
+        return false;
+    }
+    npu_dev_unlink_bo_slot_locked(ctx, idx, rec_out);
+    return true;
+}
+
+static bool npu_dev_lookup_bo_info_locked(
+    npu_dev_ctx_t      *ctx,
+    uint32_t            handle,
+    uint64_t           *size_out,
+    litenpu_mem_kind_t *kind_out)
 {
     uint32_t idx;
 
@@ -1847,7 +2076,167 @@ static bool npu_dev_lookup_bo_size_locked(
     if (size_out != NULL) {
         *size_out = ctx->bos[idx].bo_size;
     }
+    if (kind_out != NULL) {
+        *kind_out = ctx->bos[idx].memory_kind;
+    }
     return true;
+}
+
+static bool npu_dev_lookup_bo_size_locked(
+    npu_dev_ctx_t *ctx,
+    uint32_t       handle,
+    uint64_t      *size_out)
+{
+    return npu_dev_lookup_bo_info_locked(ctx, handle, size_out, NULL);
+}
+
+static int npu_dev_bo_query_ioc(
+    npu_dev_ctx_t           *ctx,
+    uint32_t                 bo_handle,
+    struct npu_ioc_bo_query *out)
+{
+    struct npu_ioc_bo_query q;
+
+    if (ctx == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    memset(out, 0, sizeof(*out));
+    if (bo_handle == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    memset(&q, 0, sizeof(q));
+    q.abi_version = NPU_UAPI_ABI_VERSION;
+    q.struct_size = (uint32_t)sizeof(q);
+    q.bo_handle   = bo_handle;
+    q.flags       = 0u;
+    q.reserved[0] = 0u;
+    q.reserved[1] = 0u;
+    if (ioctl(ctx->fd, NPU_IOC_BO_QUERY, &q) != 0) {
+        return npu_dev_bo_errno_to_litenpu(errno);
+    }
+    if (q.abi_version != NPU_UAPI_ABI_VERSION ||
+        q.struct_size != (uint32_t)sizeof(q) ||
+        q.bo_handle != bo_handle ||
+        q.reserved[0] != 0u ||
+        q.reserved[1] != 0u) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+    *out = q;
+    return LITENPU_OK;
+}
+
+static int npu_dev_alloc_bo_internal(
+    npu_dev_ctx_t      *ctx,
+    uint64_t            size,
+    uint64_t            align,
+    uint32_t            usage,
+    uint32_t            pub_flags,
+    litenpu_mem_kind_t *kind_out,
+    litenpu_dev_addr_t *dev_addr_out,
+    void              **host_ptr_out,
+    void              **mem_handle_out)
+{
+    struct npu_ioc_bo_create create_ioc;
+    struct npu_ioc_bo_map map_ioc;
+    struct npu_ioc_bo_destroy destroy_ioc;
+    uint32_t uapi_flags = 0u;
+    uint32_t space_hint = 0u;
+    uint32_t mem_id = 0u;
+    litenpu_mem_kind_t kind;
+    void *mapped = NULL;
+    size_t mmap_len = 0u;
+    int rc;
+
+    if (size == 0ULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (size > NPU_DEV_TOKEN_OFFSET_MASK) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (align != 0ULL && (align & (align - 1ULL)) != 0ULL) {
+        return LITENPU_ERR_ALIGNMENT;
+    }
+
+    rc = npu_dev_map_usage_to_space_hint(usage, &space_hint);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    rc = npu_dev_map_bo_flags(pub_flags, &uapi_flags);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    kind = (uapi_flags == (uint32_t)NPU_BO_FLAG_DEVICE_ONLY)
+               ? LITENPU_MEM_KIND_DEVICE_ONLY
+               : LITENPU_MEM_KIND_HOST_VISIBLE;
+
+    memset(&create_ioc, 0, sizeof(create_ioc));
+    create_ioc.size       = size;
+    create_ioc.align      = align;
+    create_ioc.flags      = uapi_flags;
+    create_ioc.space_hint = space_hint;
+    if (ioctl(ctx->fd, NPU_IOC_BO_CREATE, &create_ioc) != 0) {
+        return npu_dev_bo_errno_to_litenpu(errno);
+    }
+    if (create_ioc.handle == 0u) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+
+    /*
+     * ADR-0016 §3 / ADR-0017 §3: `DEVICE_ONLY` BOs MUST NEVER call `NPU_IOC_BO_MAP`
+     * or `mmap()`; `host_ptr_out` stays `NULL` as a normal resident-BO state.
+     */
+    if (kind == LITENPU_MEM_KIND_HOST_VISIBLE) {
+        memset(&map_ioc, 0, sizeof(map_ioc));
+        map_ioc.handle = create_ioc.handle;
+        if (ioctl(ctx->fd, NPU_IOC_BO_MAP, &map_ioc) != 0) {
+            rc = npu_dev_bo_errno_to_litenpu(errno);
+            memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+            destroy_ioc.handle = create_ioc.handle;
+            (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+            return rc;
+        }
+        if (map_ioc.size > (uint64_t)(~(size_t)0u)) {
+            memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+            destroy_ioc.handle = create_ioc.handle;
+            (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+            return LITENPU_ERR_NO_MEM;
+        }
+        mapped = mmap(NULL, (size_t)map_ioc.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                      ctx->fd, (off_t)map_ioc.mmap_offset);
+        if (mapped == MAP_FAILED) {
+            rc = npu_dev_bo_errno_to_litenpu(errno);
+            memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+            destroy_ioc.handle = create_ioc.handle;
+            (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+            return rc;
+        }
+        mmap_len = (size_t)map_ioc.size;
+    }
+
+    pthread_mutex_lock(&ctx->lock);
+    rc = npu_dev_track_bo_ex(
+        ctx, create_ioc.handle, mapped, mmap_len, size, kind, uapi_flags, &mem_id);
+    pthread_mutex_unlock(&ctx->lock);
+    if (rc != LITENPU_OK) {
+        if (mapped != NULL && mmap_len > 0u) {
+            (void)munmap(mapped, mmap_len);
+        }
+        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+        destroy_ioc.handle = create_ioc.handle;
+        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+        return rc;
+    }
+
+    if (kind_out != NULL) {
+        *kind_out = kind;
+    }
+    *dev_addr_out = npu_dev_encode_token(create_ioc.handle, 0ULL);
+    *host_ptr_out = mapped;
+    if (mem_handle_out != NULL) {
+        *mem_handle_out = (void *)(uintptr_t)mem_id;
+    }
+    return LITENPU_OK;
 }
 
 static int npu_dev_mem_alloc64(
@@ -1858,11 +2247,6 @@ static int npu_dev_mem_alloc64(
     void              **host_ptr_out)
 {
     npu_dev_ctx_t *ctx = (npu_dev_ctx_t *)bctx;
-    struct npu_ioc_bo_create create_ioc;
-    struct npu_ioc_bo_map map_ioc;
-    struct npu_ioc_bo_destroy destroy_ioc;
-    void *mapped;
-    int rc;
 
     if (ctx == NULL || dev_addr_out == NULL || host_ptr_out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -1870,59 +2254,8 @@ static int npu_dev_mem_alloc64(
     *dev_addr_out = LITENPU_DEV_ADDR_INVALID;
     *host_ptr_out = NULL;
 
-    if (size > NPU_DEV_TOKEN_OFFSET_MASK) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    memset(&create_ioc, 0, sizeof(create_ioc));
-    create_ioc.size  = size;
-    create_ioc.align = align;
-    create_ioc.flags = NPU_BO_FLAG_HOST_RW;
-    if (ioctl(ctx->fd, NPU_IOC_BO_CREATE, &create_ioc) != 0) {
-        return npu_dev_errno_to_litenpu(errno);
-    }
-
-    memset(&map_ioc, 0, sizeof(map_ioc));
-    map_ioc.handle = create_ioc.handle;
-    if (ioctl(ctx->fd, NPU_IOC_BO_MAP, &map_ioc) != 0) {
-        rc = npu_dev_errno_to_litenpu(errno);
-        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
-        destroy_ioc.handle = create_ioc.handle;
-        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
-        return rc;
-    }
-
-    if (map_ioc.size > (uint64_t)(~(size_t)0u)) {
-        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
-        destroy_ioc.handle = create_ioc.handle;
-        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
-        return LITENPU_ERR_NO_MEM;
-    }
-
-    mapped = mmap(NULL, (size_t)map_ioc.size, PROT_READ | PROT_WRITE, MAP_SHARED,
-                  ctx->fd, (off_t)map_ioc.mmap_offset);
-    if (mapped == MAP_FAILED) {
-        rc = npu_dev_errno_to_litenpu(errno);
-        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
-        destroy_ioc.handle = create_ioc.handle;
-        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
-        return rc;
-    }
-
-    pthread_mutex_lock(&ctx->lock);
-    rc = npu_dev_track_bo(ctx, create_ioc.handle, mapped, (size_t)map_ioc.size, size);
-    pthread_mutex_unlock(&ctx->lock);
-    if (rc != LITENPU_OK) {
-        (void)munmap(mapped, (size_t)map_ioc.size);
-        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
-        destroy_ioc.handle = create_ioc.handle;
-        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
-        return rc;
-    }
-
-    *dev_addr_out = npu_dev_encode_token(create_ioc.handle, 0ULL);
-    *host_ptr_out = mapped;
-    return LITENPU_OK;
+    return npu_dev_alloc_bo_internal(
+        ctx, size, align, 0u, 0u, NULL, dev_addr_out, host_ptr_out, NULL);
 }
 
 static void npu_dev_mem_free64(
@@ -1936,22 +2269,28 @@ static void npu_dev_mem_free64(
     struct npu_ioc_bo_destroy d;
     void *unmap_ptr = host_ptr;
     size_t unmap_len = (size_t)size;
+    bool tracked = false;
+    npu_dev_bo_rec_t rec;
 
     (void)size;
     if (ctx == NULL || handle == 0u) {
         return;
     }
 
+    memset(&rec, 0, sizeof(rec));
     pthread_mutex_lock(&ctx->lock);
-    {
-        npu_dev_bo_rec_t rec;
-        memset(&rec, 0, sizeof(rec));
-        if (npu_dev_untrack_bo_locked(ctx, handle, &rec)) {
+    tracked = npu_dev_untrack_bo_locked(ctx, handle, &rec);
+    pthread_mutex_unlock(&ctx->lock);
+
+    if (tracked) {
+        if (rec.memory_kind == LITENPU_MEM_KIND_HOST_VISIBLE) {
             unmap_ptr = rec.host_ptr;
             unmap_len = rec.mmap_len;
+        } else {
+            unmap_ptr = NULL;
+            unmap_len = 0u;
         }
     }
-    pthread_mutex_unlock(&ctx->lock);
 
     if (unmap_ptr != NULL && unmap_len > 0u) {
         (void)munmap(unmap_ptr, unmap_len);
@@ -1972,6 +2311,7 @@ static int npu_dev_mem_sync64(
     struct npu_ioc_bo_sync ioc;
     uint32_t handle;
     uint64_t bo_size = 0ULL;
+    litenpu_mem_kind_t bo_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
     uint64_t off;
     bool known_bo;
 
@@ -1985,10 +2325,14 @@ static int npu_dev_mem_sync64(
     }
     off = npu_dev_token_offset(dev_addr);
     pthread_mutex_lock(&ctx->lock);
-    known_bo = npu_dev_lookup_bo_size_locked(ctx, handle, &bo_size);
+    known_bo = npu_dev_lookup_bo_info_locked(ctx, handle, &bo_size, &bo_kind);
     pthread_mutex_unlock(&ctx->lock);
     if (!known_bo) {
         return LITENPU_ERR_INVALID_ARG;
+    }
+    /* ADR-0016 §3 / ADR-0017 §3: syncing a DEVICE_ONLY BO is unsupported (never a no-op). */
+    if (bo_kind == LITENPU_MEM_KIND_DEVICE_ONLY) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
     if (!lp_reloc_binding_range_fits(off, size, bo_size)) {
         return LITENPU_ERR_BOUNDS;
@@ -2020,6 +2364,345 @@ static int npu_dev_mem_sync64(
     if (ioctl(ctx->fd, NPU_IOC_BO_SYNC, &ioc) != 0) {
         return npu_dev_errno_to_litenpu(errno);
     }
+    return LITENPU_OK;
+}
+
+/* Versioned Backend Memory Extension (`litenpu_backend_mem_ext_ops_t`, ADR-0016/0017) ---------- */
+
+static int npu_dev_get_alloc_caps(
+    void                    *backend_ctx,
+    litenpu_bo_alloc_caps_t *caps_out)
+{
+    npu_dev_ctx_t *ctx = (npu_dev_ctx_t *)backend_ctx;
+    uint32_t is_local;
+    uint64_t max_alloc;
+    uint32_t caps_bits;
+    uint32_t import_flags;
+    uint32_t userptr_align;
+
+    if (ctx == NULL || caps_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+
+    pthread_mutex_lock(&ctx->lock);
+    is_local  = (ctx->dev_info.mem_is_device_local != 0u) ? 1u : 0u;
+    max_alloc = (ctx->hw_info_valid && ctx->hw_info.vram_bytes != 0ULL)
+        ? ctx->hw_info.vram_bytes : ctx->dev_info.mem_total_bytes;
+    pthread_mutex_unlock(&ctx->lock);
+
+    /*
+     * Advertise `LITENPU_BO_CAP_IMPORT_USERPTR` ONLY on shared-memory platforms
+     * (`mem_is_device_local == 0`). Discrete PCIe VRAM (`mem_is_device_local == 1`)
+     * keeps `IMPORT_USERPTR` clear with `supported_import_flags = 0` and
+     * `userptr_align_bytes = 0`.
+     */
+    caps_bits = (uint32_t)(LITENPU_BO_CAP_HOST_VISIBLE |
+                           LITENPU_BO_CAP_DEVICE_ONLY |
+                           LITENPU_BO_CAP_SUBVIEW |
+                           LITENPU_BO_CAP_BO_RW |
+                           LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO);
+    if (is_local == 0u) {
+        caps_bits    |= (uint32_t)LITENPU_BO_CAP_IMPORT_USERPTR;
+        import_flags  = (uint32_t)LITENPU_BO_IMPORT_FLAG_WRITE;
+        userptr_align = (uint32_t)LITENPU_ALIGN_BYTES;
+    } else {
+        import_flags  = 0u;
+        userptr_align = 0u;
+    }
+
+    memset(caps_out, 0, sizeof(*caps_out));
+    caps_out->abi_version            = (uint32_t)LITENPU_BO_ALLOC_CAPS_ABI_VERSION;
+    caps_out->struct_size            = (uint32_t)sizeof(litenpu_bo_alloc_caps_t);
+    caps_out->caps                   = caps_bits;
+    caps_out->supported_alloc_flags  = (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY;
+    caps_out->supported_import_flags = import_flags;
+    caps_out->min_align_bytes        = (uint32_t)LITENPU_ALIGN_BYTES;
+    caps_out->userptr_align_bytes    = userptr_align;
+    caps_out->mem_is_device_local    = is_local;
+    caps_out->max_alloc_bytes        = max_alloc;
+    return LITENPU_OK;
+}
+
+static int npu_dev_mem_alloc_ex(
+    void               *backend_ctx,
+    uint64_t            size,
+    uint64_t            align,
+    uint32_t            usage,
+    uint32_t            flags,
+    litenpu_mem_kind_t *kind_out,
+    litenpu_dev_addr_t *dev_addr_out,
+    void              **host_ptr_out,
+    void              **mem_handle_out)
+{
+    npu_dev_ctx_t *ctx = (npu_dev_ctx_t *)backend_ctx;
+
+    if (ctx == NULL || kind_out == NULL || dev_addr_out == NULL ||
+        host_ptr_out == NULL || mem_handle_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *kind_out       = LITENPU_MEM_KIND_HOST_VISIBLE;
+    *dev_addr_out   = LITENPU_DEV_ADDR_INVALID;
+    *host_ptr_out   = NULL;
+    *mem_handle_out = NULL;
+
+    return npu_dev_alloc_bo_internal(
+        ctx, size, align, usage, flags, kind_out, dev_addr_out, host_ptr_out, mem_handle_out);
+}
+
+static void npu_dev_mem_free_ex(
+    void               *backend_ctx,
+    void               *mem_handle,
+    litenpu_mem_kind_t  kind)
+{
+    npu_dev_ctx_t *ctx = (npu_dev_ctx_t *)backend_ctx;
+    uintptr_t raw_id;
+    npu_dev_bo_rec_t rec;
+    struct npu_ioc_bo_destroy d;
+    bool found;
+
+    (void)kind;
+    if (ctx == NULL || mem_handle == NULL) {
+        return;
+    }
+    raw_id = (uintptr_t)mem_handle;
+    if (raw_id == 0u || raw_id > (uintptr_t)UINT32_MAX) {
+        return;
+    }
+
+    memset(&rec, 0, sizeof(rec));
+    pthread_mutex_lock(&ctx->lock);
+    found = npu_dev_untrack_bo_by_mem_id_locked(ctx, (uint32_t)raw_id, &rec);
+    pthread_mutex_unlock(&ctx->lock);
+    if (!found) {
+        return;
+    }
+
+    if (rec.memory_kind == LITENPU_MEM_KIND_HOST_VISIBLE &&
+        rec.host_ptr != NULL &&
+        rec.mmap_len > 0u) {
+        (void)munmap(rec.host_ptr, rec.mmap_len);
+    }
+    memset(&d, 0, sizeof(d));
+    d.handle = rec.handle;
+    (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &d);
+}
+
+static int npu_dev_mem_rw_common(
+    npu_dev_ctx_t *ctx,
+    void          *mem_handle,
+    uint64_t       bo_offset,
+    uint64_t       host_addr,
+    uint64_t       size_bytes,
+    bool           is_write)
+{
+    uintptr_t raw_id;
+    uintptr_t u_base;
+    size_t u_size;
+    uint32_t idx = 0u;
+    uint32_t bo_handle = 0u;
+    uint64_t bo_size = 0ULL;
+    bool found;
+    struct npu_ioc_bo_rw rw_ioc;
+    unsigned long req;
+
+    if (ctx == NULL || mem_handle == NULL || host_addr == 0ULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (size_bytes == 0ULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (size_bytes > (uint64_t)(~(size_t)0u)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    u_base = (uintptr_t)host_addr;
+    u_size = (size_t)size_bytes;
+    if ((uint64_t)u_base != host_addr || (u_base + u_size) < u_base) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (bo_offset > (UINT64_MAX - size_bytes)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+
+    raw_id = (uintptr_t)mem_handle;
+    if (raw_id == 0u || raw_id > (uintptr_t)UINT32_MAX) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
+
+    pthread_mutex_lock(&ctx->lock);
+    found = npu_dev_bo_find_by_mem_id_locked(ctx, (uint32_t)raw_id, &idx);
+    if (found) {
+        bo_handle = ctx->bos[idx].handle;
+        bo_size   = ctx->bos[idx].bo_size;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    if (!found) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
+    if (bo_offset > bo_size || size_bytes > (bo_size - bo_offset)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+
+    memset(&rw_ioc, 0, sizeof(rw_ioc));
+    rw_ioc.abi_version = NPU_UAPI_ABI_VERSION;
+    rw_ioc.struct_size = (uint32_t)sizeof(rw_ioc);
+    rw_ioc.bo_handle   = bo_handle;
+    rw_ioc.flags       = 0u;
+    rw_ioc.bo_offset   = bo_offset;
+    rw_ioc.user_ptr    = host_addr;
+    rw_ioc.size        = size_bytes;
+    rw_ioc.reserved[0] = 0u;
+    rw_ioc.reserved[1] = 0u;
+
+    req = is_write ? (unsigned long)NPU_IOC_BO_WRITE : (unsigned long)NPU_IOC_BO_READ;
+    if (ioctl(ctx->fd, req, &rw_ioc) != 0) {
+        return npu_dev_bo_errno_to_litenpu(errno);
+    }
+    return LITENPU_OK;
+}
+
+static int npu_dev_mem_write(
+    void       *backend_ctx,
+    void       *mem_handle,
+    uint64_t    dst_offset,
+    const void *src_host,
+    uint64_t    size_bytes)
+{
+    return npu_dev_mem_rw_common(
+        (npu_dev_ctx_t *)backend_ctx,
+        mem_handle,
+        dst_offset,
+        (uint64_t)(uintptr_t)src_host,
+        size_bytes,
+        true);
+}
+
+static int npu_dev_mem_read(
+    void     *backend_ctx,
+    void     *mem_handle,
+    uint64_t  src_offset,
+    void     *dst_host,
+    uint64_t  size_bytes)
+{
+    return npu_dev_mem_rw_common(
+        (npu_dev_ctx_t *)backend_ctx,
+        mem_handle,
+        src_offset,
+        (uint64_t)(uintptr_t)dst_host,
+        size_bytes,
+        false);
+}
+
+static int npu_dev_mem_import_userptr(
+    void               *backend_ctx,
+    uint32_t            usage,
+    void               *host_ptr,
+    uint64_t            size_bytes,
+    uint32_t            flags,
+    litenpu_dev_addr_t *dev_addr_out,
+    void              **mem_handle_out)
+{
+    npu_dev_ctx_t *ctx = (npu_dev_ctx_t *)backend_ctx;
+    struct npu_ioc_bo_import_userptr imp_ioc;
+    struct npu_ioc_bo_query q_ioc;
+    struct npu_ioc_bo_destroy destroy_ioc;
+    uint32_t uapi_flags = 0u;
+    uint32_t space_hint = 0u;
+    uint32_t mem_id = 0u;
+    uint8_t is_local;
+    uintptr_t u_base;
+    size_t u_size;
+    int rc;
+
+    if (ctx == NULL || host_ptr == NULL || dev_addr_out == NULL || mem_handle_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *dev_addr_out   = LITENPU_DEV_ADDR_INVALID;
+    *mem_handle_out = NULL;
+
+    rc = npu_dev_map_import_flags(flags, &uapi_flags);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    rc = npu_dev_map_usage_to_space_hint(usage, &space_hint);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    if (size_bytes == 0ULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (size_bytes > NPU_DEV_TOKEN_OFFSET_MASK || size_bytes > (uint64_t)(~(size_t)0u)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    u_base = (uintptr_t)host_ptr;
+    u_size = (size_t)size_bytes;
+    if ((u_base & ((uintptr_t)LITENPU_ALIGN_BYTES - 1u)) != 0u) {
+        return LITENPU_ERR_ALIGNMENT;
+    }
+    if ((u_base + u_size) < u_base) {
+        return LITENPU_ERR_BOUNDS;
+    }
+
+    pthread_mutex_lock(&ctx->lock);
+    is_local = ctx->dev_info.mem_is_device_local;
+    pthread_mutex_unlock(&ctx->lock);
+    if (is_local != 0u) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    memset(&imp_ioc, 0, sizeof(imp_ioc));
+    imp_ioc.abi_version = NPU_UAPI_ABI_VERSION;
+    imp_ioc.struct_size = (uint32_t)sizeof(imp_ioc);
+    imp_ioc.user_ptr    = (uint64_t)u_base;
+    imp_ioc.size        = size_bytes;
+    imp_ioc.usage       = space_hint;
+    imp_ioc.flags       = uapi_flags;
+    imp_ioc.bo_handle   = 0u;
+    imp_ioc.reserved    = 0u;
+    if (ioctl(ctx->fd, NPU_IOC_BO_IMPORT_USERPTR, &imp_ioc) != 0) {
+        return npu_dev_bo_errno_to_litenpu(errno);
+    }
+    if (imp_ioc.bo_handle == 0u || imp_ioc.reserved != 0u) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+
+    memset(&q_ioc, 0, sizeof(q_ioc));
+    rc = npu_dev_bo_query_ioc(ctx, imp_ioc.bo_handle, &q_ioc);
+    if (rc != LITENPU_OK) {
+        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+        destroy_ioc.handle = imp_ioc.bo_handle;
+        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+        return rc;
+    }
+    if (q_ioc.size < size_bytes ||
+        q_ioc.size > NPU_DEV_TOKEN_OFFSET_MASK ||
+        q_ioc.memory_kind != NPU_BO_MEM_KIND_IMPORTED_USERPTR ||
+        q_ioc.can_mmap != 0u) {
+        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+        destroy_ioc.handle = imp_ioc.bo_handle;
+        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+        return LITENPU_ERR_BAD_ABI;
+    }
+
+    pthread_mutex_lock(&ctx->lock);
+    rc = npu_dev_track_bo_ex(
+        ctx,
+        imp_ioc.bo_handle,
+        NULL,
+        0u,
+        q_ioc.size,
+        LITENPU_MEM_KIND_IMPORTED_USERPTR,
+        q_ioc.flags,
+        &mem_id);
+    pthread_mutex_unlock(&ctx->lock);
+    if (rc != LITENPU_OK) {
+        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+        destroy_ioc.handle = imp_ioc.bo_handle;
+        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+        return rc;
+    }
+
+    *dev_addr_out   = npu_dev_encode_token(imp_ioc.bo_handle, 0ULL);
+    *mem_handle_out = (void *)(uintptr_t)mem_id;
     return LITENPU_OK;
 }
 
@@ -2672,9 +3355,40 @@ static const litenpu_kernel_backend_ops_t g_npu_dev_kernel_ops = {
     npu_dev_wait_fence_ext
 };
 
+static const litenpu_backend_mem_ext_ops_t g_npu_dev_mem_ext_ops = {
+    (uint32_t)LITENPU_BACKEND_MEM_EXT_ABI_VERSION,
+    (uint32_t)LITENPU_BACKEND_MEM_EXT_STRUCT_SIZE,
+    (uint32_t)(LITENPU_BO_CAP_HOST_VISIBLE |
+               LITENPU_BO_CAP_DEVICE_ONLY |
+               LITENPU_BO_CAP_SUBVIEW |
+               LITENPU_BO_CAP_BO_RW |
+               LITENPU_BO_CAP_IMPORT_USERPTR |
+               LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO),
+    0u,
+    npu_dev_get_alloc_caps,
+    npu_dev_mem_alloc_ex,
+    npu_dev_mem_free_ex,
+    npu_dev_mem_write,
+    npu_dev_mem_read,
+    npu_dev_mem_import_userptr,
+    NULL,
+    NULL
+};
+
+const litenpu_backend_mem_ext_ops_t *litenpu_backend_npu_dev_mem_ext_ops(void);
+
 const litenpu_backend_ops_t *litenpu_backend_npu_dev_ops(void)
 {
+#if !LITENPU_BACKEND_MEM_EXT_USE_SECTION
+    (void)litenpu_backend_mem_ext_register_explicit(
+        &g_npu_dev_ops, &g_npu_dev_mem_ext_ops);
+#endif
     return &g_npu_dev_ops;
+}
+
+const litenpu_backend_mem_ext_ops_t *litenpu_backend_npu_dev_mem_ext_ops(void)
+{
+    return &g_npu_dev_mem_ext_ops;
 }
 
 const litenpu_kernel_backend_ops_t *litenpu_npu_dev_match_kernel_ops(
@@ -2682,6 +3396,11 @@ const litenpu_kernel_backend_ops_t *litenpu_npu_dev_match_kernel_ops(
 {
     return (ops == &g_npu_dev_ops) ? &g_npu_dev_kernel_ops : NULL;
 }
+
+LITENPU_REGISTER_BACKEND_MEM_EXT(
+    g_litenpu_npu_dev_mem_ext_registration,
+    &g_npu_dev_ops,
+    &g_npu_dev_mem_ext_ops);
 
 static const litenpu_backend_registration_t g_litenpu_npu_dev_backend_registration
     LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_REG_SECTION) = {

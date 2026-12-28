@@ -12,6 +12,7 @@
 
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
+#include <linux/highmem.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/mm.h>
@@ -20,12 +21,92 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/of_reserved_mem.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/uaccess.h>
 #include <linux/version.h>
 
 #include "npu_drv.h"
+
+/*
+ * Bounded per-window size for synchronous kernel-bounce BO_WRITE / BO_READ
+ * transfers (1 MiB -> <= 257 pinned user pages on 4 KiB PAGE_SIZE).
+ */
+#define NPU_PLAT_BOUNCE_CHUNK_BYTES (1UL << 20)
+
+#if defined(KSHIM_H) && !defined(KSHIM_HAS_PLAT_PFN_API)
+/*
+ * Legacy host-shim compatibility for pre-D1.4b-2 harnesses that compile
+ * `npu_platform.c` against unmodified `KSHIM_H`. Real Linux kernel builds
+ * never define `KSHIM_H`, and D1.4b-2+ tests define `KSHIM_HAS_PLAT_PFN_API`
+ * with full mock implementations of `access_ok()`, `pfn_valid()`, and
+ * `pfn_to_page()`.
+ */
+static inline bool npu_plat_access_ok(const void __user *addr, size_t size)
+{
+	return addr != NULL && size > 0;
+}
+
+static inline int npu_plat_pfn_valid(unsigned long pfn)
+{
+	(void)pfn;
+	return 0;
+}
+
+static inline struct page *npu_plat_pfn_to_page(unsigned long pfn)
+{
+	(void)pfn;
+	return NULL;
+}
+#else
+static inline bool npu_plat_access_ok(const void __user *addr, size_t size)
+{
+	return access_ok(addr, size);
+}
+
+static inline int npu_plat_pfn_valid(unsigned long pfn)
+{
+	return pfn_valid(pfn);
+}
+
+static inline struct page *npu_plat_pfn_to_page(unsigned long pfn)
+{
+	return pfn_to_page(pfn);
+}
+#endif
+
+#if defined(KSHIM_H) && !defined(KSHIM_HAS_USERPTR_VMA_API)
+/*
+ * Legacy host-shim weak fallbacks so pre-D1.9 tests compiling `npu_platform.c`
+ * without `dma_sync_sg_for_*` definitions link cleanly. Real Linux kernel
+ * builds never define `KSHIM_H`, and D1.9+ harnesses define
+ * `KSHIM_HAS_USERPTR_VMA_API` with full SG sync implementations.
+ */
+__attribute__((weak)) void dma_sync_sg_for_device(struct device *dev,
+						  struct scatterlist *sg,
+						  int nents,
+						  enum dma_data_direction dir)
+{
+	(void)dev;
+	(void)sg;
+	(void)nents;
+	(void)dir;
+}
+
+__attribute__((weak)) void dma_sync_sg_for_cpu(struct device *dev,
+					       struct scatterlist *sg,
+					       int nents,
+					       enum dma_data_direction dir)
+{
+	(void)dev;
+	(void)sg;
+	(void)nents;
+	(void)dir;
+}
+#endif
 
 /* Register Accessors --------------------------------------------------------------------------- */
 
@@ -67,6 +148,10 @@ static int npu_plat_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
 
 static void npu_plat_bo_free(struct npu_dev *nd, struct npu_bo *bo)
 {
+	if (bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR || bo->is_userptr) {
+		npu_bo_unpin_userptr_safe(nd, bo);
+		return;
+	}
 	if (nd->has_reserved_pool) {
 		npu_pool_free_region(nd, bo->pool_off);
 		return;
@@ -82,6 +167,9 @@ static int npu_plat_bo_mmap(struct npu_dev *nd, struct npu_bo *bo,
 			    struct vm_area_struct *vma)
 {
 	unsigned long map_len = vma->vm_end - vma->vm_start;
+
+	if (bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR || bo->is_userptr)
+		return -EINVAL;
 
 	if (!nd->has_reserved_pool) {
 		unsigned long saved_pgoff = vma->vm_pgoff;
@@ -146,6 +234,16 @@ static int npu_plat_prep_for_device(struct npu_dev *nd, struct npu_bo *bo,
 		npu_riscv_dcache_flush();
 	return 0;
 #else
+	if (bo && (bo->is_userptr ||
+		   bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR)) {
+		if (!nd->dma_coherent && len > 0ULL && bo->is_userptr &&
+		    bo->userptr_pin.dma_mapped && bo->userptr_pin.dev) {
+			dma_sync_sgtable_for_device(bo->userptr_pin.dev,
+						    &bo->userptr_pin.sgt,
+						    DMA_TO_DEVICE);
+		}
+		return 0;
+	}
 	/* `dma_alloc_coherent()` buffers never need (and must not get) streaming syncs. */
 	if (nd->has_reserved_pool && !nd->dma_coherent && bo && len > 0ULL) {
 		dma_addr_t daddr = (dma_addr_t)(bo->dev_addr + off);
@@ -168,6 +266,20 @@ static int npu_plat_finish_for_cpu(struct npu_dev *nd, struct npu_bo *bo,
 		npu_riscv_dcache_flush();
 	return 0;
 #else
+	if (bo && (bo->is_userptr ||
+		   bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR)) {
+		if (!nd->dma_coherent && len > 0ULL && bo->is_userptr &&
+		    bo->userptr_pin.dma_mapped && bo->userptr_pin.dev) {
+			enum dma_data_direction sync_dir =
+				(bo->userptr_pin.dma_dir == DMA_TO_DEVICE) ?
+				DMA_TO_DEVICE : DMA_FROM_DEVICE;
+
+			dma_sync_sgtable_for_cpu(bo->userptr_pin.dev,
+						 &bo->userptr_pin.sgt,
+						 sync_dir);
+		}
+		return 0;
+	}
 	if (nd->has_reserved_pool && !nd->dma_coherent && bo && len > 0ULL) {
 		dma_addr_t daddr = (dma_addr_t)(bo->dev_addr + off);
 
@@ -175,6 +287,328 @@ static int npu_plat_finish_for_cpu(struct npu_dev *nd, struct npu_bo *bo,
 	}
 	return 0;
 #endif
+}
+
+/*
+ * Synchronous Kernel-Bounce BO_WRITE / BO_READ Transfers ---------------------------------------
+ *
+ * NOTE (ADR-0017 §4): Platform BO_WRITE / BO_READ is an explicit synchronous
+ * kernel-bounce copy (NOT zero-copy). It serves both HOST_VISIBLE and
+ * DEVICE_ONLY platform BOs:
+ *   - When `bo->kvaddr` is present, HOST_VISIBLE BOs reuse the core
+ *     `npu_bo_host_{write_from_user,read_to_user}()` helpers and DEVICE_ONLY
+ *     BOs copy in bounded `NPU_PLAT_BOUNCE_CHUNK_BYTES` chunks via
+ *     `copy_from_user()` / `copy_to_user()`.
+ *   - When a platform DEVICE_ONLY BO has physical backing pages without a
+ *     permanent `kvaddr`, transfer bounces page-by-page via bounded
+ *     `npu_user_pages_pin()` + `kmap_local_page()` + `npu_user_pages_copy_*()`.
+ *   - Non-coherent cache maintenance is strictly enforced: `prep_for_device`
+ *     (TO_DEV) after writes and `finish_for_cpu` (FROM_DEV) before reads,
+ *     preserving existing `has_reserved_pool` / `dma-coherent` semantics.
+ */
+
+static int npu_plat_sync_for_device(struct npu_dev *nd, struct npu_bo *bo,
+				    u64 bo_offset, u64 size)
+{
+	if (!nd->dma_coherent || nd->mem_is_device_local != 0u) {
+		if (nd->transport && nd->transport->prep_for_device) {
+			return nd->transport->prep_for_device(
+				nd, bo, bo_offset, size, LITENPU_SYNC_TO_DEV);
+		}
+		return npu_plat_prep_for_device(nd, bo, bo_offset, size,
+						LITENPU_SYNC_TO_DEV);
+	}
+	return 0;
+}
+
+static int npu_plat_sync_for_cpu(struct npu_dev *nd, struct npu_bo *bo,
+				 u64 bo_offset, u64 size)
+{
+	if (!nd->dma_coherent || nd->mem_is_device_local != 0u) {
+		if (nd->transport && nd->transport->finish_for_cpu) {
+			return nd->transport->finish_for_cpu(
+				nd, bo, bo_offset, size, LITENPU_SYNC_FROM_DEV);
+		}
+		return npu_plat_finish_for_cpu(nd, bo, bo_offset, size,
+					       LITENPU_SYNC_FROM_DEV);
+	}
+	return 0;
+}
+
+static int npu_plat_bo_rw_validate(const struct npu_dev *nd,
+				   const struct npu_bo *bo,
+				   u64 bo_offset, const void __user *user_ptr,
+				   u64 size)
+{
+	u32 access;
+	u64 end;
+	unsigned long u_base;
+	unsigned long u_end;
+
+	if (!nd || !bo || !user_ptr || size == 0ULL)
+		return -EINVAL;
+
+	if (bo->mem_kind != NPU_BO_MEM_KIND_HOST_VISIBLE &&
+	    bo->mem_kind != NPU_BO_MEM_KIND_DEVICE_ONLY)
+		return -EOPNOTSUPP;
+
+	access = bo->flags & NPU_BO_FLAG_ACCESS_MASK;
+	if (access != NPU_BO_FLAG_HOST_RW && access != NPU_BO_FLAG_DEVICE_ONLY)
+		return -EINVAL;
+	if (bo->mem_kind == NPU_BO_MEM_KIND_HOST_VISIBLE &&
+	    access != NPU_BO_FLAG_HOST_RW)
+		return -EINVAL;
+	if (bo->mem_kind == NPU_BO_MEM_KIND_DEVICE_ONLY &&
+	    access != NPU_BO_FLAG_DEVICE_ONLY)
+		return -EINVAL;
+
+	if (check_add_overflow(bo_offset, size, &end))
+		return -EINVAL;
+	if (end > bo->size || end > bo->alloc_size)
+		return -EINVAL;
+	if (bo_offset > (u64)(~(size_t)0) || size > (u64)(~(size_t)0) ||
+	    end > (u64)(~(size_t)0))
+		return -EINVAL;
+
+	u_base = (unsigned long)(__force uintptr_t)user_ptr;
+	if (check_add_overflow(u_base, (unsigned long)size, &u_end))
+		return -EINVAL;
+
+	if (!bo->kvaddr) {
+		u64 phys_start;
+		u64 phys_end;
+		u64 first_pfn64;
+		u64 last_pfn64;
+		unsigned long pfn;
+		unsigned long last_pfn;
+
+		/*
+		 * Only DEVICE_ONLY BOs may bounce through physical backing pages
+		 * when no permanent kvaddr exists.
+		 */
+		if (bo->mem_kind != NPU_BO_MEM_KIND_DEVICE_ONLY ||
+		    bo->phys_addr == 0ULL)
+			return -EOPNOTSUPP;
+		if (check_add_overflow(bo->phys_addr, bo_offset, &phys_start) ||
+		    check_add_overflow(phys_start, size, &phys_end))
+			return -EINVAL;
+		first_pfn64 = phys_start >> PAGE_SHIFT;
+		last_pfn64  = (phys_end - 1ULL) >> PAGE_SHIFT;
+		if (last_pfn64 > (u64)ULONG_MAX)
+			return -EINVAL;
+
+		/*
+		 * Pre-validate all backing PFNs before copying any bytes so
+		 * invalid/unbacked physical ranges never cause partial corruption.
+		 */
+		last_pfn = (unsigned long)last_pfn64;
+		for (pfn = (unsigned long)first_pfn64; ; ++pfn) {
+			if (!npu_plat_pfn_valid(pfn))
+				return -EOPNOTSUPP;
+			if (pfn == last_pfn)
+				break;
+		}
+	}
+
+	if (!npu_plat_access_ok(user_ptr, (size_t)size))
+		return -EFAULT;
+
+	return 0;
+}
+
+static int npu_plat_bo_write_kvaddr(struct npu_dev *nd, struct npu_bo *bo,
+				    u64 bo_offset, const void __user *user_ptr,
+				    u64 size)
+{
+	size_t off = (size_t)bo_offset;
+	size_t total = (size_t)size;
+	size_t copied = 0;
+
+	while (copied < total) {
+		size_t chunk = min_t(size_t, total - copied,
+				     (size_t)NPU_PLAT_BOUNCE_CHUNK_BYTES);
+
+		if (copy_from_user((u8 *)bo->kvaddr + off + copied,
+				   (const u8 __user *)user_ptr + copied,
+				   chunk))
+			return -EFAULT;
+		copied += chunk;
+		if (copied < total)
+			cond_resched();
+	}
+
+	return npu_plat_sync_for_device(nd, bo, bo_offset, size);
+}
+
+static int npu_plat_bo_read_kvaddr(struct npu_dev *nd, struct npu_bo *bo,
+				   u64 bo_offset, void __user *user_ptr,
+				   u64 size)
+{
+	size_t off = (size_t)bo_offset;
+	size_t total = (size_t)size;
+	size_t copied = 0;
+	int rc;
+
+	rc = npu_plat_sync_for_cpu(nd, bo, bo_offset, size);
+	if (rc != 0)
+		return rc;
+
+	while (copied < total) {
+		size_t chunk = min_t(size_t, total - copied,
+				     (size_t)NPU_PLAT_BOUNCE_CHUNK_BYTES);
+
+		if (copy_to_user((u8 __user *)user_ptr + copied,
+				 (const u8 *)bo->kvaddr + off + copied,
+				 chunk))
+			return -EFAULT;
+		copied += chunk;
+		if (copied < total)
+			cond_resched();
+	}
+
+	return 0;
+}
+
+/*
+ * Bounded synchronous kernel-bounce path for platform DEVICE_ONLY BOs whose
+ * backing pages do not have a permanent `kvaddr`. Pins user pages in bounded
+ * `NPU_PLAT_BOUNCE_CHUNK_BYTES` windows via `npu_user_pages_pin()` and maps
+ * one BO backing page at a time via `kmap_local_page()` (strict LIFO nesting
+ * depth <= 2 with `npu_user_pages_copy_*()`).
+ */
+static int npu_plat_bo_rw_pages(struct npu_dev *nd, struct npu_bo *bo,
+				u64 bo_offset, unsigned long user_addr,
+				u64 size, bool is_write)
+{
+	size_t total = (size_t)size;
+	size_t done = 0;
+	bool cpu_synced = false;
+	int rc = 0;
+
+	while (done < total) {
+		struct npu_pinned_user_buf pbuf;
+		size_t win_len = min_t(size_t, total - done,
+				       (size_t)NPU_PLAT_BOUNCE_CHUNK_BYTES);
+		size_t win_copied = 0;
+		unsigned long u_cur = user_addr + (unsigned long)done;
+
+		rc = npu_user_pages_pin(NULL, u_cur, (u64)win_len,
+					!is_write, false, &pbuf);
+		if (rc != 0)
+			return rc;
+
+		if (!is_write && !cpu_synced) {
+			rc = npu_plat_sync_for_cpu(nd, bo, bo_offset, size);
+			if (rc != 0) {
+				npu_user_pages_unpin(&pbuf, false);
+				return rc;
+			}
+			cpu_synced = true;
+		}
+
+		while (win_copied < win_len) {
+			u64 phys_pos = bo->phys_addr + bo_offset +
+				       (u64)done + (u64)win_copied;
+			unsigned long pfn = (unsigned long)(phys_pos >> PAGE_SHIFT);
+			unsigned int pg_off = (unsigned int)(phys_pos &
+							     ((u64)PAGE_SIZE - 1ULL));
+			size_t chunk = min_t(size_t, win_len - win_copied,
+					     (size_t)PAGE_SIZE - (size_t)pg_off);
+			struct page *bo_pg = npu_plat_pfn_to_page(pfn);
+			u8 *bo_kaddr;
+
+			if (!bo_pg) {
+				rc = -EFAULT;
+				break;
+			}
+			bo_kaddr = (u8 *)kmap_local_page(bo_pg);
+			if (!bo_kaddr) {
+				rc = -EFAULT;
+				break;
+			}
+
+			if (is_write) {
+				rc = npu_user_pages_copy_from_pinned(
+					&pbuf, (u64)win_copied,
+					bo_kaddr + pg_off, chunk);
+				if (rc == 0)
+					flush_dcache_page(bo_pg);
+			} else {
+				rc = npu_user_pages_copy_to_pinned(
+					&pbuf, (u64)win_copied,
+					bo_kaddr + pg_off, chunk);
+			}
+			kunmap_local(bo_kaddr);
+			if (rc != 0)
+				break;
+			win_copied += chunk;
+		}
+
+		npu_user_pages_unpin(&pbuf, !is_write && win_copied > 0);
+		if (rc != 0)
+			return rc;
+
+		done += win_len;
+		if (done < total)
+			cond_resched();
+	}
+
+	if (is_write)
+		return npu_plat_sync_for_device(nd, bo, bo_offset, size);
+	return 0;
+}
+
+static int npu_plat_bo_write_from_user(struct npu_dev *nd, struct npu_bo *bo,
+				       u64 bo_offset,
+				       const void __user *user_ptr, u64 size)
+{
+	int rc;
+
+	rc = npu_plat_bo_rw_validate(nd, bo, bo_offset, user_ptr, size);
+	if (rc != 0)
+		return rc;
+
+	if (bo->kvaddr) {
+		if (bo->mem_kind == NPU_BO_MEM_KIND_HOST_VISIBLE)
+			return npu_bo_host_write_from_user(nd, bo, bo_offset,
+							   user_ptr, size);
+		return npu_plat_bo_write_kvaddr(nd, bo, bo_offset,
+						user_ptr, size);
+	}
+
+	return npu_plat_bo_rw_pages(nd, bo, bo_offset,
+				    (unsigned long)(__force uintptr_t)user_ptr,
+				    size, true);
+}
+
+static int npu_plat_bo_read_to_user(struct npu_dev *nd, struct npu_bo *bo,
+				    u64 bo_offset, void __user *user_ptr,
+				    u64 size)
+{
+	int rc;
+
+	rc = npu_plat_bo_rw_validate(nd, bo, bo_offset, user_ptr, size);
+	if (rc != 0)
+		return rc;
+
+	if (bo->kvaddr) {
+		if (bo->mem_kind == NPU_BO_MEM_KIND_HOST_VISIBLE)
+			return npu_bo_host_read_to_user(nd, bo, bo_offset,
+							user_ptr, size);
+		return npu_plat_bo_read_kvaddr(nd, bo, bo_offset,
+					       user_ptr, size);
+	}
+
+	return npu_plat_bo_rw_pages(nd, bo, bo_offset,
+				    (unsigned long)(__force uintptr_t)user_ptr,
+				    size, false);
+}
+
+static int npu_plat_bo_import_userptr(struct npu_dev *nd, struct npu_file *nf,
+				      const struct npu_ioc_bo_import_userptr *req,
+				      u32 *handle_out)
+{
+	return npu_bo_import_userptr_shared(nd, nf, req, handle_out);
 }
 
 static u64 npu_plat_get_dma_phys_offset(struct npu_dev *nd, u32 core_id)
@@ -204,6 +638,9 @@ static const struct npu_transport_ops npu_plat_transport_ops = {
 	.get_dma_phys_offset = npu_plat_get_dma_phys_offset,
 	.bus_type            = NPU_BUS_TYPE_PLATFORM,
 	.get_bus_telemetry   = npu_plat_get_bus_telemetry,
+	.bo_write_from_user  = npu_plat_bo_write_from_user,
+	.bo_read_to_user     = npu_plat_bo_read_to_user,
+	.bo_import_userptr   = npu_plat_bo_import_userptr,
 };
 
 /* Device-Tree Helpers -------------------------------------------------------------------------- */
@@ -426,6 +863,9 @@ static int npu_plat_remove(struct platform_device *pdev)
 
 	/* Fail new/in-flight user entry points with -ENODEV before the HW goes away. */
 	npu_core_unregister(nd);
+
+	/* Unmap & unpin any live IMPORTED_USERPTR BOs before detaching platform device. */
+	npu_mem_unpin_all_userptr(nd);
 
 	for (i = 0u; i < nd->num_cores; ++i) {
 		if (nd->cores[i].irq_requested) {

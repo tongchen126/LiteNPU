@@ -23,7 +23,7 @@ extern "C" {
 #endif
 
 #ifndef LITENPU_DRV_VERSION
-#define LITENPU_DRV_VERSION 0x00040000u
+#define LITENPU_DRV_VERSION 0x00050000u
 #endif
 
 LITENPU_API const char *litenpu_strerror(int err_code);

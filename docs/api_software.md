@@ -133,8 +133,8 @@ repo-relative. Overridable variables: `OUT_DIR`, `CC`, `CXX`, `AR`, `EXTRA_CFLAG
 
 | Artefact | Notes |
 |---|---|
-| `liblitenpu.so` | Linked with `-Wl,--version-script=driver/liblitenpu.map`, so **only** the documented public symbols are exported (55 entries, including the 11 Phase 5 `litenpu_context_*`/`litenpu_model_create_context` APIs and the 5 public load/admission diagnostic helpers `litenpu_load_diag_init`/`litenpu_load_diag_cause_name`/`litenpu_model_load_buffer_ex`/`litenpu_model_create_context_ex`/`litenpu_model_get_load_diag`; `driver/liblitenpu.map`); everything else stays hidden (`-fvisibility=hidden`, `driver/Makefile:54`). |
-| `liblitenpu.a` | Same objects, no version script: internal entry points (`litenpu_runner_*`, `litenpu_get_core_caps`, `litenpu_bo_subview`, `litenpu_onchip_alloc`, `litenpu_bm_model_run_batch`, …) are linkable when the caller also includes `driver/include/internal/`. This is what bare-metal firmware uses. |
+| `liblitenpu.so` | Linked with `-Wl,--version-script=driver/liblitenpu.map`, so **only** the documented public symbols are exported: `LITENPU_1.0` retains all 65 baseline symbols untouched (including the Phase 5 `litenpu_context_*`/`litenpu_model_create_context*` APIs, the public `litenpu_load_diag_*`/`litenpu_model_*` diagnostic/shared-weights helpers, `litenpu_get_hw_info`, and `litenpu_monitor_*`), and `LITENPU_1.1` adds the 6 Stage 1 BO API symbols (`litenpu_bo_alloc_ex`, `litenpu_bo_subview`, `litenpu_bo_write`, `litenpu_bo_read`, `litenpu_bo_alloc_caps`, `litenpu_bo_import_userptr`; `driver/liblitenpu.map`); everything else stays hidden (`-fvisibility=hidden`, `driver/Makefile:54`). |
+| `liblitenpu.a` | Same objects, no version script: internal entry points (`litenpu_runner_*`, `litenpu_get_core_caps`, `litenpu_onchip_alloc`, `litenpu_bm_model_run_batch`, …) are linkable when the caller also includes `driver/include/internal/`. This is what bare-metal firmware uses. |
 | `litenpu_diag` | Links against the shared library with `-Wl,-rpath,'$ORIGIN:$ORIGIN/../lib'` (`driver/Makefile:123-124`). |
 | `liblitenpu_ort.so` | Linked with `-Wl,-z,nodelete` and `-Wl,-rpath,'$ORIGIN'` because ONNX Runtime keeps pointers into the plugin (`driver/Makefile:129-132`). |
 | `liblitenpu_et.a` | C++17 static archive for ExecuTorch (`driver/Makefile:134-138`). |
@@ -186,11 +186,27 @@ ExecuTorch's runtime archive plus its runner are produced by `adapters/executorc
 
 | Macro | Value | Meaning |
 |---|---|---|
-| `LITENPU_DRV_VERSION` | `0x00040000` | Library driver version (`litenpu.h:35`) |
+| `LITENPU_DRV_VERSION` | `0x00050000u` | Library driver version (`litenpu.h:35`, bumped for `LITENPU_1.1` BO ABI) |
 | `LITENPU_MAX_CORES` | `8` | Max TileEngine cores per device |
 | `LITENPU_TENSOR_MAX_DIMS` | `6` | Max tensor view rank |
 | `LITENPU_CORE_ANY` | `0xFFFFFFFF` | "any core" for `preferred_core` |
 | `LITENPU_POLL_DONE` / `_PENDING` | `1` / `0` | `litenpu_session_poll()` results |
+
+Public BO flags and capability bits (`LITENPU_1.1` / ADR-0016, independent numeric namespace from kernel UAPI `NPU_BO_FLAG_*`):
+
+| Macro | Value | Meaning |
+|---|---|---|
+| `LITENPU_BO_FLAG_DEVICE_ONLY` | `1u << 8` | Allocate a device-resident BO (`litenpu_bo_alloc_ex()`; `litenpu_bo_host_ptr() == NULL`, no `BO_MAP`/`mmap`) |
+| `LITENPU_BO_IMPORT_FLAG_WRITE` | `1u << 16` | Request device-writable pinning in `litenpu_bo_import_userptr()` (`flags == 0` is device read-only) |
+| `LITENPU_BO_ALLOC_CAPS_ABI_VERSION` | `1u` | ABI version written to `litenpu_bo_alloc_caps_t.abi_version` |
+| `LITENPU_BO_CAP_HOST_VISIBLE` | `1u << 0` | Host-visible BO allocation supported |
+| `LITENPU_BO_CAP_DEVICE_ONLY` | `1u << 1` | Device-resident (`LITENPU_BO_FLAG_DEVICE_ONLY`) BO allocation supported |
+| `LITENPU_BO_CAP_SUBVIEW` | `1u << 2` | Zero-copy `litenpu_bo_subview()` slicing supported |
+| `LITENPU_BO_CAP_BO_RW` | `1u << 3` | Explicit `litenpu_bo_write()` / `litenpu_bo_read()` supported |
+| `LITENPU_BO_CAP_IMPORT_USERPTR` | `1u << 4` | Shared-memory `litenpu_bo_import_userptr()` supported |
+| `LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO` | `1u << 5` | Native contiguous RAW `DEVICE_ONLY` direct-IO path supported |
+
+`LITENPU_BO_FLAG_HOST_CACHED`, `NO_ZERO`, `bo_zero_range`, `bo_copy`, `retain/release`, and public dmabuf APIs are intentionally not defined in Stage 1.
 
 Capability bits and presets (`litenpu.h:44-53`, mirrored in `software/include/litenpu_abi.h`):
 
@@ -333,17 +349,19 @@ the default helper and must not populate `_reserved_*` slots directly.
 | `backend_cfg` | — | `NULL` | Backend-specific configuration (e.g. `litenpu_baremetal_cfg_t`). |
 | `_reserved_pools`, `_reserved_hooks` | — | zeroed | Zero-malloc static pool / platform hook injection. |
 
-**`litenpu_device_info_t`** (`litenpu.h:265-285`): `abi_version` (hardware `CAPS0[31:24]`, currently `3`),
-`drv_version` (`0x00040000`), `num_cores`, `tile_m/n/k`, `simd_k`, `lanes_n`, `dma_bytes`,
+**`litenpu_device_info_t`** (`litenpu.h`): `abi_version` (hardware `CAPS0[31:24]`, currently `3`),
+`drv_version` (`0x00050000u`), `num_cores`, `tile_m/n/k`, `simd_k`, `lanes_n`, `dma_bytes`,
 `feature_mask` (intersection across cores), `feature_mask_any` (union), `dtype_mask`,
 `mem_is_device_local` (1 = discrete VRAM), `address_bits`, `mem_total_bytes`, `mem_free_bytes`,
 `onchip_total_bytes`, `name[32]`.
 For register-level backends, `mem_free_bytes` is the device total minus live BO allocations and
 non-static ring buffers (`driver/common/litenpu_bo.c:806-871`).
 
-**`litenpu_device_stats_t`** (`litenpu.h:287-298`): `num_cores`, `watchdog_resets`,
+**`litenpu_device_stats_t`** (`litenpu.h`): `num_cores`, `watchdog_resets`,
 `submitted_jobs`, `completed_jobs`, `failed_jobs`, `active_jobs`, `peak_qdepth`,
 `total_hw_cycles`, `total_stall_cycles`, `per_core_completed[8]`.
+
+**`litenpu_bo_alloc_caps_t`** (`litenpu.h`; 64 bytes, 8-byte aligned, pointer-free, identical on LP64 and RV32): `abi_version` (`LITENPU_BO_ALLOC_CAPS_ABI_VERSION = 1`), `struct_size` (`64`), `caps` (`LITENPU_BO_CAP_*` bitmask), `supported_alloc_flags` (`LITENPU_BO_FLAG_*` bitmask), `supported_import_flags` (`LITENPU_BO_IMPORT_FLAG_*` bitmask), `min_align_bytes` (minimum BO/subview alignment, e.g. `64`), `userptr_align_bytes` (minimum alignment for `litenpu_bo_import_userptr()`, `0` if unsupported), `mem_is_device_local` (`1` = discrete VRAM, `0` = shared host/SoC DRAM), `max_alloc_bytes` (`0` = bounded only by free memory), and `reserved[3]` (zero-initialized).
 
 **`litenpu_hw_info_t`** (`litenpu_hw_info.h`; included by `litenpu.h` and `litenpu_monitor.h`;
 176 bytes, pointer-free, 8-byte aligned, C99/C++17/RV32 fixed layout): `abi_version`
@@ -550,6 +568,7 @@ uint32_t litenpu_get_num_cores(const litenpu_device_t *dev);
 #### 3.4.3 Buffer objects
 
 ```c
+/* LITENPU_1.0 */
 int      litenpu_bo_alloc(litenpu_device_t *dev, litenpu_bo_usage_t usage,
                           uint64_t size_bytes, litenpu_bo_t **bo_out);
 int      litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo);
@@ -559,10 +578,52 @@ int      litenpu_bo_sync(litenpu_device_t *dev, litenpu_bo_t *bo, uint32_t dir);
 int      litenpu_bo_sync_range(litenpu_device_t *dev, litenpu_bo_t *bo,
                                uint64_t offset_bytes, uint64_t size_bytes,
                                uint32_t dir);
+
+/* LITENPU_1.1 (ADR-0016 additive BO ABI) */
+int      litenpu_bo_alloc_ex(litenpu_device_t *dev, litenpu_bo_usage_t usage,
+                             uint64_t size_bytes, uint64_t align_bytes,
+                             uint32_t flags, litenpu_bo_t **bo_out);
+int      litenpu_bo_subview(litenpu_device_t *dev, litenpu_bo_t *parent,
+                            uint64_t offset_bytes, uint64_t size_bytes,
+                            litenpu_bo_t **sub_bo_out);
+int      litenpu_bo_write(litenpu_device_t *dev, litenpu_bo_t *bo,
+                          uint64_t dst_offset, const void *src_host,
+                          uint64_t size_bytes);
+int      litenpu_bo_read(litenpu_device_t *dev, litenpu_bo_t *bo,
+                         uint64_t src_offset, void *dst_host,
+                         uint64_t size_bytes);
+int      litenpu_bo_alloc_caps(litenpu_device_t *dev,
+                               litenpu_bo_alloc_caps_t *caps_out);
+int      litenpu_bo_import_userptr(litenpu_device_t *dev, litenpu_bo_usage_t usage,
+                                   void *host_ptr, uint64_t size_bytes,
+                                   uint32_t flags, litenpu_bo_t **bo_out);
 ```
 
 * Allocation is 64-byte aligned and padded with `LITENPU_PAD64`; `size_bytes == 0` and an invalid
   usage are rejected with `LITENPU_ERR_INVALID_ARG` (`driver/common/litenpu_bo.c:1262-1302`).
+* `litenpu_bo_alloc_ex()` accepts `align_bytes == 0` (default 64B) or a power-of-two alignment and
+  `flags == 0` (host-visible) or `LITENPU_BO_FLAG_DEVICE_ONLY` (`1u << 8`); unknown or unsupported
+  bits return `LITENPU_ERR_INVALID_ARG`. `DEVICE_ONLY` BOs never map host memory
+  (`litenpu_bo_host_ptr() == NULL`) and reject `litenpu_bo_sync()`/`litenpu_bo_sync_range()` with
+  `LITENPU_ERR_UNSUPPORTED_OP`.
+* `litenpu_bo_subview()` is promoted from the internal BO API to `LITENPU_1.1` with the same
+  signature (`offset_bytes` must be 64B-aligned and `[offset_bytes, offset_bytes + size_bytes)`
+  within `parent`). It reuses root BO `ref_count`/`pin_count` and `litenpu_bo_free()`
+  `LITENPU_ERR_BUSY` semantics (no separate `retain/release` refcount is added).
+* `litenpu_bo_write()` / `litenpu_bo_read()` perform explicit host-memory <-> BO data transfers
+  with non-NULL pointer, non-zero size, alignment, overflow (`offset + size <= bo_size`), and
+  bounds checks. On `DEVICE_ONLY` BOs they transfer via kernel bounce/DMA (explicitly not
+  zero-copy) and serialize with in-flight DMA/fences (wait or `LITENPU_ERR_BUSY` per contract).
+* `litenpu_bo_alloc_caps()` zeroes `*caps_out`, sets `abi_version`/`struct_size`, and reports
+  device/backend BO capability bits (`LITENPU_BO_CAP_*`), supported allocation/import flags,
+  alignment requirements, and memory-locality metadata.
+* `litenpu_bo_import_userptr()` imports caller-owned host memory on shared-memory platforms
+  (`mem_is_device_local == 0`) and rejects discrete VRAM (`LITENPU_ERR_UNSUPPORTED_OP`). Pass
+  `flags == 0` for device read-only access or `LITENPU_BO_IMPORT_FLAG_WRITE` for device-writable
+  pinning; adapters and applications must use this public API rather than calling kernel UAPI
+  directly. (All six `LITENPU_1.1` BO APIs—including `litenpu_bo_import_userptr()`—are
+  implemented in `driver/common/litenpu_bo.c` and exported under the `LITENPU_1.1` symbol
+  version node in `driver/liblitenpu.map`.)
 * `litenpu_bo_host_ptr()` returns the host mapping (`NULL` for on-chip/device-only BOs);
   `litenpu_bo_size()` returns the *requested* size, not the padded size (`litenpu_bo.c:2132-2140`).
 * `dir` must be a non-zero combination of `LITENPU_SYNC_TO_DEV` (`1<<0`) and `LITENPU_SYNC_FROM_DEV`
@@ -2248,9 +2309,9 @@ platform bring-up can be reasoned about. Full definitions: `driver/kernel/includ
 
 | Group | Requests |
 |---|---|
-| Device | `NPU_IOC_QUERY_DEVICE` (`abi_version = NPU_UAPI_ABI_VERSION = 3`), `NPU_IOC_QUERY_STATS`, `NPU_IOC_QUERY_HW_INFO` (176-byte pointer-free `npu_ioc_hw_info`, IN/OUT `abi_version = 3`, `struct_size = sizeof(struct npu_ioc_hw_info)`; new in P0) |
+| Device | `NPU_IOC_QUERY_DEVICE` (`abi_version = NPU_UAPI_ABI_VERSION = 4`), `NPU_IOC_QUERY_STATS`, `NPU_IOC_QUERY_HW_INFO` (176-byte pointer-free `npu_ioc_hw_info`, IN/OUT `abi_version = 4`, `struct_size = sizeof(struct npu_ioc_hw_info)`; new in P0) |
 | Telemetry | `NPU_IOC_QUERY_TELEMETRY`, `NPU_IOC_QUERY_CLIENTS` (raw per-core busy/stall cycles are cumulative monotonic values; pure reads with respect to attribution, P1) |
-| BOs | `NPU_IOC_BO_CREATE`, `_DESTROY`, `_MAP`, `_SYNC`, `_IMPORT_DMABUF`, `_EXPORT_DMABUF` |
+| BOs | `NPU_IOC_BO_CREATE`, `_DESTROY`, `_MAP`, `_SYNC`, `_IMPORT_DMABUF`, `_EXPORT_DMABUF`, `_WRITE`, `_READ`, `_QUERY`, `_IMPORT_USERPTR` (v4 additive BO transfer, metadata query, and shared-memory USERPTR import) |
 | Graphs | `NPU_IOC_GRAPH_CREATE` (v1: immutable 64-byte TILE-only descriptors, zero relocs; rejects relocs/OP_SET_BASE/OP_NOP_FENCE/unknown), `NPU_IOC_GRAPH_CREATE_V2` (address-free TILE/OP_SET_BASE/OP_NOP_FENCE templates + 24B `npu_graph_reloc_v2` structural relocs; validates `abi_version`/`struct_size`), `_GRAPH_DESTROY` |
 | Execution | `NPU_IOC_SUBMIT`, `_SUBMIT_BATCH`, `_WAIT` |
 
@@ -2275,7 +2336,7 @@ best-effort. See §3.4.2 and §3.8 for full semantics and the monitor JSON schem
 (P2 additive per-device `npu_hz`/`npu_hz_estimated`/`npu_hz_source` with top-level mirror) in
 `demo/app_common/monitor/README.md`.
 
-Fixed limits: `NPU_UAPI_ABI_VERSION` = 3, 8 cores, 8 space bindings, 65536 descriptors, 4096
+Fixed limits: `NPU_UAPI_ABI_VERSION` = 4, 8 cores, 8 space bindings, 65536 descriptors, 4096
 relocations, 1024 submits/batch, 4096 repeats. Bindable spaces are 1..6 (`WEIGHTS`, `ARENA`, `INPUT`,
 `OUTPUT`, `AUX_KV`, `LUT`); graph-create v2 relocs support width32 `ABS_BASE`/`BASE_PLUS_OFFSET`
 fields (`in_base`/`weight_base`/`epi_base`/`out_base`/`in2_base`/`in2_stride`) and width64

@@ -16,6 +16,7 @@
 #include <linux/types.h>
 #include <linux/ioctl.h>
 #else
+#include <stddef.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
 #endif
@@ -24,9 +25,10 @@
 
 #define NPU_IOC_MAGIC           'N'
 /*
- * UAPI ABI version 3 (batch flag semantics; v2 graph layout unchanged):
- *   - Existing v1/v2 structures and ioctls retain their v2 layout/semantics;
- *     only `NPU_UAPI_ABI_VERSION` and batch flag semantics change in v3.
+ * UAPI ABI version 4 (ADR-0017 single cutover; v1/v2/v3 command numbers & layouts preserved):
+ *   - All existing v1/v2/v3 ioctl command numbers (`0x00..0x04`, `0x10..0x15`,
+ *     `0x20..0x22`, `0x30..0x32`) and structure layouts are preserved verbatim;
+ *     `NPU_UAPI_ABI_VERSION` advances atomically from 3 to 4.
  *   - `NPU_IOC_GRAPH_CREATE` (v1) remains deterministic: zero-reloc TILE-only
  *     graphs only; non-zero `num_relocs`, `OP_SET_BASE`, `OP_NOP_FENCE`, and
  *     unknown opcodes are rejected (`-EINVAL`).
@@ -34,20 +36,28 @@
  *     `OP_NOP_FENCE` templates plus `npu_graph_reloc_v2` structural relocation
  *     records. Templates must be address-free; no raw physical/base address is
  *     accepted from user space. Its `abi_version` field validates against
- *     `NPU_UAPI_ABI_VERSION` (3); the v2 struct layout is unchanged.
- *   - Batch flags: bit 0 (former `NPU_BATCH_SPREAD` in v2) is removed in v3
- *     and reserved-rejected with `-EOPNOTSUPP`; only `NPU_BATCH_GROUP_FENCE`
+ *     `NPU_UAPI_ABI_VERSION` (4); the v2 struct layout is unchanged.
+ *   - Batch flags: bit 0 (former `NPU_BATCH_SPREAD` in v2) remains removed and
+ *     reserved-rejected with `-EOPNOTSUPP`; only `NPU_BATCH_GROUP_FENCE`
  *     (bit 1) remains supported (`NPU_BATCH_FLAG_MASK`). Unknown bits are
  *     rejected with `-EINVAL`.
- *   - Additive v3 telemetry ioctls (`NPU_IOC_QUERY_TELEMETRY`, `NPU_IOC_QUERY_CLIENTS`)
- *     expose raw device/per-core/per-client counters via fixed-size, 8-byte aligned
- *     structs only; existing ioctl numbers and struct layouts are unchanged.
- *   - Additive read-only hardware info ioctl (`NPU_IOC_QUERY_HW_INFO`) exposes a
- *     fixed-size 176-byte pointer-free `npu_ioc_hw_info` record (ABI version 3
- *     header fields) with hardware clocks/config id/flags; legacy kernels without
- *     it return `-ENOTTY` and userspace falls back to flags=0/clocks=0.
+ *   - Telemetry & hardware info ioctls (`NPU_IOC_QUERY_TELEMETRY`,
+ *     `NPU_IOC_QUERY_CLIENTS`, `NPU_IOC_QUERY_HW_INFO`) retain their fixed-size,
+ *     8-byte aligned pointer-free layouts (`npu_ioc_hw_info` 176B) with
+ *     `abi_version` validated against `NPU_UAPI_ABI_VERSION` (4).
+ *   - `NPU_IOC_BO_CREATE` (`0x10`) enforces strict mutual exclusion
+ *     `NPU_BO_FLAG_HOST_RW` XOR `NPU_BO_FLAG_DEVICE_ONLY`, rejecting both-set,
+ *     neither-set, unknown flag bits, and non-zero `reserved` with `-EINVAL`.
+ *   - `NPU_IOC_BO_SYNC` (`0x13`) returns explicit `-EOPNOTSUPP` on `DEVICE_ONLY`
+ *     BOs (no longer a silent no-op).
+ *   - `0x14 NPU_IOC_BO_IMPORT_DMABUF` and `0x15 NPU_IOC_BO_EXPORT_DMABUF` retain
+ *     `struct npu_ioc_bo_dmabuf` and continue returning `-EOPNOTSUPP` until Stage 2B.
+ *   - Additive fixed-size, 8-byte aligned, self-describing v4 BO ioctls
+ *     (`0x16 NPU_IOC_BO_WRITE`, `0x17 NPU_IOC_BO_READ`, `0x18 NPU_IOC_BO_QUERY`,
+ *     `0x19 NPU_IOC_BO_IMPORT_USERPTR`) validate `abi_version`, `struct_size`,
+ *     and zero reserved fields with identical LP64 and RV32 ILP32 layouts.
  */
-#define NPU_UAPI_ABI_VERSION    3u
+#define NPU_UAPI_ABI_VERSION    4u
 #define NPU_UAPI_MAX_CORES      NPU_CONTRACT_MAX_CORES
 #define NPU_UAPI_MAX_CLIENTS    1024u
 #define NPU_UAPI_MAX_BINDINGS   8u
@@ -76,11 +86,29 @@
 #define NPU_HW_INFO_FLAG_CONFIG_ID_VALID       (1u << 3)
 #define NPU_HW_INFO_FLAG_MASK                  0x0Fu
 
-/* BO creation flags */
-#define NPU_BO_FLAG_HOST_RW     (1u << 0)
-#define NPU_BO_FLAG_DEVICE_ONLY (1u << 1)
-#define NPU_BO_FLAG_RING_HINT   (1u << 2)
-#define NPU_BO_FLAG_MASK        (NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_DEVICE_ONLY | NPU_BO_FLAG_RING_HINT)
+/* BO creation flags (`NPU_IOC_BO_CREATE`: strict `HOST_RW` XOR `DEVICE_ONLY`) */
+#define NPU_BO_FLAG_HOST_RW      (1u << 0)
+#define NPU_BO_FLAG_DEVICE_ONLY  (1u << 1)
+#define NPU_BO_FLAG_RING_HINT    (1u << 2)
+#define NPU_BO_FLAG_ACCESS_MASK  (NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_DEVICE_ONLY)
+#define NPU_BO_FLAG_MASK         (NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_DEVICE_ONLY | NPU_BO_FLAG_RING_HINT)
+
+/* Logical BO memory-kind classification reported by `npu_ioc_bo_query.memory_kind` */
+#define NPU_BO_MEM_KIND_UNKNOWN          0u
+#define NPU_BO_MEM_KIND_HOST_VISIBLE     1u
+#define NPU_BO_MEM_KIND_DEVICE_ONLY      2u
+#define NPU_BO_MEM_KIND_IMPORTED_USERPTR 3u
+#define NPU_BO_MEM_KIND_IMPORTED_DMABUF  4u
+
+/* BO read/write transfer flags (`NPU_IOC_BO_WRITE` / `NPU_IOC_BO_READ`) */
+#define NPU_BO_RW_FLAG_MASK              0u
+
+/* BO metadata query input flags (`NPU_IOC_BO_QUERY`) */
+#define NPU_BO_QUERY_FLAG_MASK           0u
+
+/* BO USERPTR import flags (`NPU_IOC_BO_IMPORT_USERPTR`; 0 = device read-only) */
+#define NPU_BO_USERPTR_FLAG_WRITE        (1u << 0)
+#define NPU_BO_USERPTR_FLAG_MASK         (NPU_BO_USERPTR_FLAG_WRITE)
 
 /* BO cache/DMA sync directions */
 #define NPU_BO_SYNC_TO_DEVICE   (1u << 0)
@@ -142,7 +170,7 @@ struct npu_ioc_device_info {
 /*
  * Hardware information record (176 bytes, 8-byte aligned, pointer-free).
  * Same field order/layout as the public `litenpu_hw_info_t`; `abi_version` is
- * the UAPI ABI version (`NPU_UAPI_ABI_VERSION = 3`) validated on input/output,
+ * the UAPI ABI version (`NPU_UAPI_ABI_VERSION = 4`) validated on input/output,
  * `struct_size` must equal `sizeof(struct npu_ioc_hw_info)`.
  */
 struct npu_ioc_hw_info {
@@ -289,6 +317,61 @@ struct npu_ioc_bo_dmabuf {
 	uint32_t reserved;
 };
 
+/*
+ * Explicit host <-> BO data transfer (`NPU_IOC_BO_WRITE` / `NPU_IOC_BO_READ`).
+ * Fixed-size (48 bytes), 8-byte aligned, identical on LP64 and RV32 ILP32.
+ * Both `abi_version` (`NPU_UAPI_ABI_VERSION`) and `struct_size` are validated;
+ * `flags` and `reserved[]` must be 0.
+ */
+struct npu_ioc_bo_rw {
+	uint32_t abi_version; /* IN: must be NPU_UAPI_ABI_VERSION */
+	uint32_t struct_size; /* IN: must be sizeof(struct npu_ioc_bo_rw) */
+	uint32_t bo_handle;   /* IN: fd-owned BO handle */
+	uint32_t flags;       /* IN: must be 0 (NPU_BO_RW_FLAG_MASK) */
+	uint64_t bo_offset;   /* IN: byte offset within BO */
+	uint64_t user_ptr;    /* IN: user-space virtual address (cast to uint64_t) */
+	uint64_t size;        /* IN: transfer byte count (> 0) */
+	uint32_t reserved[2]; /* IN: must be 0 */
+};
+
+/*
+ * Single-BO metadata query (`NPU_IOC_BO_QUERY`).
+ * Fixed-size (64 bytes), 8-byte aligned, identical on LP64 and RV32 ILP32.
+ * Exposes logical BO metadata only; never leaks physical addresses, kernel
+ * pointers, CSRs, core IDs, or foreign/global handles.
+ */
+struct npu_ioc_bo_query {
+	uint32_t abi_version; /* IN/OUT: must be NPU_UAPI_ABI_VERSION */
+	uint32_t struct_size; /* IN/OUT: must be sizeof(struct npu_ioc_bo_query) */
+	uint32_t bo_handle;   /* IN/OUT: fd-owned BO handle */
+	uint32_t flags;       /* IN: must be 0 (query flags); OUT: BO flags (NPU_BO_FLAG_*) */
+	uint64_t size;        /* OUT: logical requested BO byte size */
+	uint64_t alloc_size;  /* OUT: backing aligned allocation size in bytes */
+	uint64_t align;       /* OUT: effective backing alignment in bytes */
+	uint32_t memory_kind; /* OUT: NPU_BO_MEM_KIND_* */
+	uint32_t usage;       /* OUT: logical space/usage hint (NPU_SPACE_* / 0) */
+	uint32_t can_mmap;    /* OUT: 1 if BO_MAP/mmap() is permitted, 0 otherwise */
+	uint32_t can_sync;    /* OUT: 1 if BO_SYNC is permitted, 0 otherwise */
+	uint32_t reserved[2]; /* IN: must be 0; OUT: 0 */
+};
+
+/*
+ * User-pointer zero-copy BO import (`NPU_IOC_BO_IMPORT_USERPTR`).
+ * Fixed-size (40 bytes), 8-byte aligned, identical on LP64 and RV32 ILP32.
+ * Supported on shared-memory platforms only (`mem_is_device_local == 0`);
+ * discrete VRAM returns `-EOPNOTSUPP`.
+ */
+struct npu_ioc_bo_import_userptr {
+	uint32_t abi_version; /* IN: must be NPU_UAPI_ABI_VERSION */
+	uint32_t struct_size; /* IN: must be sizeof(struct npu_ioc_bo_import_userptr) */
+	uint64_t user_ptr;    /* IN: 64B-aligned user-space virtual address */
+	uint64_t size;        /* IN: byte length (> 0) */
+	uint32_t usage;       /* IN: logical space/usage hint (0..6) */
+	uint32_t flags;       /* IN: NPU_BO_USERPTR_FLAG_* (0 = device read-only) */
+	uint32_t bo_handle;   /* OUT: per-device BO handle owned by this fd */
+	uint32_t reserved;    /* IN: must be 0; OUT: 0 */
+};
+
 /* Immutable Graph & Job Submission Structures -------------------------------------------------- */
 
 struct npu_graph_reloc {
@@ -391,12 +474,16 @@ struct npu_ioc_wait {
 #define NPU_IOC_QUERY_CLIENTS    _IOWR(NPU_IOC_MAGIC, 0x03, struct npu_ioc_clients_query)
 #define NPU_IOC_QUERY_HW_INFO    _IOWR(NPU_IOC_MAGIC, 0x04, struct npu_ioc_hw_info)
 
-#define NPU_IOC_BO_CREATE        _IOWR(NPU_IOC_MAGIC, 0x10, struct npu_ioc_bo_create)
-#define NPU_IOC_BO_DESTROY       _IOW(NPU_IOC_MAGIC,  0x11, struct npu_ioc_bo_destroy)
-#define NPU_IOC_BO_MAP           _IOWR(NPU_IOC_MAGIC, 0x12, struct npu_ioc_bo_map)
-#define NPU_IOC_BO_SYNC          _IOW(NPU_IOC_MAGIC,  0x13, struct npu_ioc_bo_sync)
-#define NPU_IOC_BO_IMPORT_DMABUF _IOWR(NPU_IOC_MAGIC, 0x14, struct npu_ioc_bo_dmabuf)
-#define NPU_IOC_BO_EXPORT_DMABUF _IOWR(NPU_IOC_MAGIC, 0x15, struct npu_ioc_bo_dmabuf)
+#define NPU_IOC_BO_CREATE         _IOWR(NPU_IOC_MAGIC, 0x10, struct npu_ioc_bo_create)
+#define NPU_IOC_BO_DESTROY        _IOW(NPU_IOC_MAGIC,  0x11, struct npu_ioc_bo_destroy)
+#define NPU_IOC_BO_MAP            _IOWR(NPU_IOC_MAGIC, 0x12, struct npu_ioc_bo_map)
+#define NPU_IOC_BO_SYNC           _IOW(NPU_IOC_MAGIC,  0x13, struct npu_ioc_bo_sync)
+#define NPU_IOC_BO_IMPORT_DMABUF  _IOWR(NPU_IOC_MAGIC, 0x14, struct npu_ioc_bo_dmabuf)
+#define NPU_IOC_BO_EXPORT_DMABUF  _IOWR(NPU_IOC_MAGIC, 0x15, struct npu_ioc_bo_dmabuf)
+#define NPU_IOC_BO_WRITE          _IOW(NPU_IOC_MAGIC,  0x16, struct npu_ioc_bo_rw)
+#define NPU_IOC_BO_READ           _IOW(NPU_IOC_MAGIC,  0x17, struct npu_ioc_bo_rw)
+#define NPU_IOC_BO_QUERY          _IOWR(NPU_IOC_MAGIC, 0x18, struct npu_ioc_bo_query)
+#define NPU_IOC_BO_IMPORT_USERPTR _IOWR(NPU_IOC_MAGIC, 0x19, struct npu_ioc_bo_import_userptr)
 
 #define NPU_IOC_GRAPH_CREATE     _IOWR(NPU_IOC_MAGIC, 0x20, struct npu_ioc_graph_create)
 #define NPU_IOC_GRAPH_DESTROY    _IOW(NPU_IOC_MAGIC,  0x21, struct npu_ioc_graph_destroy)
@@ -405,5 +492,85 @@ struct npu_ioc_wait {
 #define NPU_IOC_SUBMIT           _IOWR(NPU_IOC_MAGIC, 0x30, struct npu_ioc_submit)
 #define NPU_IOC_SUBMIT_BATCH     _IOWR(NPU_IOC_MAGIC, 0x31, struct npu_ioc_submit_batch)
 #define NPU_IOC_WAIT             _IOWR(NPU_IOC_MAGIC, 0x32, struct npu_ioc_wait)
+
+/* Compile-Time Layout Checks (LP64 & RV32 ILP32 Parity, C99/C11/C++/Kernel Compatible) --------- */
+
+#ifdef offsetof
+#define NPU_UAPI_OFFSETOF_(type, member) offsetof(type, member)
+#elif defined(__GNUC__) || defined(__clang__)
+#define NPU_UAPI_OFFSETOF_(type, member) __builtin_offsetof(type, member)
+#else
+#define NPU_UAPI_OFFSETOF_(type, member) ((unsigned long)&(((type *)0)->member))
+#endif
+
+#if defined(__cplusplus) && __cplusplus >= 201103L
+#define NPU_UAPI_STATIC_ASSERT_(cond, ident) static_assert((cond), #ident)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define NPU_UAPI_STATIC_ASSERT_(cond, ident) _Static_assert((cond), #ident)
+#else
+#define NPU_UAPI_STATIC_ASSERT_(cond, ident) \
+	typedef char npu_uapi_static_assert_##ident[(cond) ? 1 : -1]
+#endif
+
+/* Preserved v1/v2/v3 structure sizes (exact LP64/RV32 parity) */
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_device_info) == 120u, size_device_info);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_hw_info) == 176u, size_hw_info);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_device_stats) == 120u, size_device_stats);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_core_telemetry) == 56u, size_core_telemetry);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_telemetry) == 552u, size_telemetry);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_client_telemetry) == 168u, size_client_telemetry);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_clients_query) == 24u, size_clients_query);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_bo_create) == 32u, size_bo_create);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_bo_destroy) == 8u, size_bo_destroy);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_bo_map) == 24u, size_bo_map);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_bo_sync) == 24u, size_bo_sync);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_bo_dmabuf) == 16u, size_bo_dmabuf);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_graph_reloc) == 16u, size_graph_reloc);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_graph_create) == 40u, size_graph_create);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_graph_reloc_v2) == 24u, size_graph_reloc_v2);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_graph_create_v2) == 56u, size_graph_create_v2);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_graph_destroy) == 8u, size_graph_destroy);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_space_binding) == 24u, size_space_binding);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_submit) == 32u, size_submit);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_submit_batch) == 32u, size_submit_batch);
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_wait) == 32u, size_wait);
+
+/* UAPI v4 structure sizes & field offsets (zero implicit padding on LP64 and RV32 ILP32) */
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_bo_rw) == 48u, size_bo_rw);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_rw, abi_version) == 0u, off_bo_rw_abi);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_rw, struct_size) == 4u, off_bo_rw_sz);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_rw, bo_handle) == 8u, off_bo_rw_handle);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_rw, flags) == 12u, off_bo_rw_flags);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_rw, bo_offset) == 16u, off_bo_rw_offset);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_rw, user_ptr) == 24u, off_bo_rw_uptr);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_rw, size) == 32u, off_bo_rw_size);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_rw, reserved) == 40u, off_bo_rw_rsvd);
+
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_bo_query) == 64u, size_bo_query);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, abi_version) == 0u, off_bo_q_abi);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, struct_size) == 4u, off_bo_q_sz);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, bo_handle) == 8u, off_bo_q_handle);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, flags) == 12u, off_bo_q_flags);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, size) == 16u, off_bo_q_size);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, alloc_size) == 24u, off_bo_q_alloc);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, align) == 32u, off_bo_q_align);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, memory_kind) == 40u, off_bo_q_mkind);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, usage) == 44u, off_bo_q_usage);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, can_mmap) == 48u, off_bo_q_mmap);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, can_sync) == 52u, off_bo_q_sync);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_query, reserved) == 56u, off_bo_q_rsvd);
+
+NPU_UAPI_STATIC_ASSERT_(sizeof(struct npu_ioc_bo_import_userptr) == 40u, size_bo_import_userptr);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_import_userptr, abi_version) == 0u, off_bo_up_abi);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_import_userptr, struct_size) == 4u, off_bo_up_sz);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_import_userptr, user_ptr) == 8u, off_bo_up_uptr);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_import_userptr, size) == 16u, off_bo_up_size);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_import_userptr, usage) == 24u, off_bo_up_usage);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_import_userptr, flags) == 28u, off_bo_up_flags);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_import_userptr, bo_handle) == 32u, off_bo_up_handle);
+NPU_UAPI_STATIC_ASSERT_(NPU_UAPI_OFFSETOF_(struct npu_ioc_bo_import_userptr, reserved) == 36u, off_bo_up_rsvd);
+
+#undef NPU_UAPI_STATIC_ASSERT_
+#undef NPU_UAPI_OFFSETOF_
 
 #endif /* _UAPI_LITENPU_H */

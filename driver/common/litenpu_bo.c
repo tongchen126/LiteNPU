@@ -30,6 +30,36 @@ void (*litenpu_test_bo_epoch_snapshot_hook)(const litenpu_device_t *dev, uint32_
 
 static bool bo_bitmap_active_for_pool(const litenpu_device_t *dev);
 
+static void bo_release_backend_backing_locked(
+    litenpu_device_t   *dev,
+    const litenpu_bo_t *bo)
+{
+    litenpu_mem_kind_t kind;
+
+    if (dev == NULL || bo == NULL || bo->is_subview != 0u ||
+        bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        return;
+    }
+
+    kind = litenpu_bo_memory_kind(bo);
+    if (bo->mem_ext_owned != 0u ||
+        kind == LITENPU_MEM_KIND_DEVICE_ONLY ||
+        kind == LITENPU_MEM_KIND_IMPORTED_USERPTR ||
+        kind == LITENPU_MEM_KIND_IMPORTED_DMABUF) {
+        const litenpu_backend_mem_ext_ops_t *ext =
+            litenpu_backend_mem_ext_lookup(dev->ops);
+        if (ext != NULL && ext->mem_free_ex != NULL) {
+            ext->mem_free_ex(dev->bctx, bo->mem_handle, kind);
+        }
+        return;
+    }
+
+    if (bo->is_imported == 0u &&
+        dev->ops != NULL && dev->ops->mem_free64 != NULL) {
+        dev->ops->mem_free64(dev->bctx, bo->dev_addr, bo->host_ptr, bo->alloc_bytes);
+    }
+}
+
 #if LITENPU_CFG_USE_LINK_TIME_REGISTRY
 /*
  * Sentinel entries keep the custom registry sections non-empty whenever
@@ -718,16 +748,16 @@ void litenpu_close(litenpu_device_t *dev)
         litenpu_sched_shutdown_device(dev);
     }
 
-    /* Release any remaining user-allocated root non-ONCHIP, non-imported BOs to prevent leaks. */
-    if (dev->ops != NULL && dev->ops->mem_free64 != NULL) {
+    /* Release any remaining user-allocated/imported root non-ONCHIP BOs to prevent leaks. */
+    if (dev->ops != NULL) {
         if (dev->bo_chunks != NULL) {
             litenpu_bo_chunk_t *chunk = dev->bo_chunks;
             while (chunk != NULL) {
                 for (i = 0u; i < chunk->cap; ++i) {
                     litenpu_bo_t *bo = &chunk->slots[i];
-                    if (bo->in_use != 0u && bo->is_subview == 0u && bo->is_imported == 0u &&
+                    if (bo->in_use != 0u && bo->is_subview == 0u &&
                         bo->space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
-                        dev->ops->mem_free64(dev->bctx, bo->dev_addr, bo->host_ptr, bo->alloc_bytes);
+                        bo_release_backend_backing_locked(dev, bo);
                     }
                     bo->in_use = 0u;
                 }
@@ -736,9 +766,9 @@ void litenpu_close(litenpu_device_t *dev)
         } else if (dev->bo_slots != NULL) {
             for (i = 0u; i < dev->bo_slot_cap; ++i) {
                 litenpu_bo_t *bo = &dev->bo_slots[i];
-                if (bo->in_use != 0u && bo->is_subview == 0u && bo->is_imported == 0u &&
+                if (bo->in_use != 0u && bo->is_subview == 0u &&
                     bo->space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
-                    dev->ops->mem_free64(dev->bctx, bo->dev_addr, bo->host_ptr, bo->alloc_bytes);
+                    bo_release_backend_backing_locked(dev, bo);
                 }
                 bo->in_use = 0u;
             }
@@ -1255,6 +1285,10 @@ static int onchip_alloc_locked(
     bo->onchip_state       = (uint8_t)LITENPU_ONCHIP_STATE_ACTIVE;
     bo->onchip_owner_id    = owner_id;
     bo->onchip_owner_epoch = owner_epoch;
+    bo->mem_handle         = NULL;
+    bo->alloc_flags        = 0u;
+    bo->memory_kind        = (uint8_t)LITENPU_MEM_KIND_ONCHIP;
+    bo->mem_ext_owned      = 0u;
 
     core->onchip_bump_off = aligned_off + alloc_bytes;
     (void)litenpu_dev_bo_epoch_bump(dev);
@@ -1268,7 +1302,8 @@ int litenpu_bo_alloc(
     uint64_t               size_bytes,
     litenpu_bo_t         **bo_out)
 {
-    return litenpu_bo_alloc_aligned(dev, partition, size_bytes, (uint64_t)LITENPU_ALIGN_BYTES, bo_out);
+    return litenpu_bo_alloc_ex(
+        dev, partition, size_bytes, (uint64_t)LITENPU_ALIGN_BYTES, 0u, bo_out);
 }
 
 int litenpu_bo_alloc_aligned(
@@ -1278,11 +1313,28 @@ int litenpu_bo_alloc_aligned(
     uint64_t               align_bytes,
     litenpu_bo_t         **bo_out)
 {
+    return litenpu_bo_alloc_ex(
+        dev, partition, size_bytes, align_bytes, 0u, bo_out);
+}
+
+int litenpu_bo_alloc_ex(
+    litenpu_device_t      *dev,
+    litenpu_bo_partition_t partition,
+    uint64_t               size_bytes,
+    uint64_t               align_bytes,
+    uint32_t               flags,
+    litenpu_bo_t         **bo_out)
+{
     uint8_t space_id = 0u;
     uint64_t eff_align;
     uint64_t alloc_bytes;
+    litenpu_mem_kind_t requested_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
+    litenpu_mem_kind_t actual_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
     litenpu_dev_addr_t dev_addr = LITENPU_DEV_ADDR_INVALID;
     void *host_ptr = NULL;
+    void *mem_handle = NULL;
+    const litenpu_backend_mem_ext_ops_t *ext = NULL;
+    bool use_mem_ext = false;
     litenpu_bo_t *bo;
     int rc;
 
@@ -1291,6 +1343,10 @@ int litenpu_bo_alloc_aligned(
     }
     *bo_out = NULL;
 
+    rc = litenpu_bo_alloc_flags_to_mem_kind(flags, &requested_kind);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
     if (size_bytes == 0ULL || !partition_to_space_id(partition, &space_id)) {
         return LITENPU_ERR_INVALID_ARG;
     }
@@ -1305,6 +1361,9 @@ int litenpu_bo_alloc_aligned(
         : align_bytes;
 
     if (partition == LITENPU_BO_ONCHIP) {
+        if (flags != 0u) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
         litenpu_dev_lock(dev);
         rc = onchip_alloc_locked(dev, 0u, size_bytes, eff_align,
                                  (uint8_t)LITENPU_ONCHIP_OWNER_MANUAL,
@@ -1318,6 +1377,19 @@ int litenpu_bo_alloc_aligned(
         return LITENPU_ERR_NO_MEM;
     }
 
+    ext = litenpu_backend_mem_ext_lookup(dev->ops);
+    if (requested_kind == LITENPU_MEM_KIND_DEVICE_ONLY) {
+        if (ext == NULL ||
+            ext->mem_alloc_ex == NULL ||
+            ext->mem_free_ex == NULL ||
+            ((ext->caps & (uint32_t)LITENPU_BO_CAP_DEVICE_ONLY) == 0u)) {
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        use_mem_ext = true;
+    } else if (ext != NULL && ext->mem_alloc_ex != NULL && ext->mem_free_ex != NULL) {
+        use_mem_ext = true;
+    }
+
     litenpu_dev_lock(dev);
     bo = alloc_bo_slot_locked(dev);
     if (bo == NULL) {
@@ -1325,7 +1397,31 @@ int litenpu_bo_alloc_aligned(
         return LITENPU_ERR_POOL_EXHAUSTED;
     }
 
-    rc = dev->ops->mem_alloc64(dev->bctx, alloc_bytes, eff_align, &dev_addr, &host_ptr);
+    if (use_mem_ext) {
+        rc = ext->mem_alloc_ex(
+            dev->bctx,
+            alloc_bytes,
+            eff_align,
+            (uint32_t)partition,
+            flags,
+            &actual_kind,
+            &dev_addr,
+            &host_ptr,
+            &mem_handle);
+        if (rc == LITENPU_OK) {
+            bool kind_bad = (actual_kind != requested_kind) ||
+                            (dev_addr == LITENPU_DEV_ADDR_INVALID) ||
+                            (requested_kind == LITENPU_MEM_KIND_DEVICE_ONLY && host_ptr != NULL);
+            if (kind_bad) {
+                ext->mem_free_ex(dev->bctx, mem_handle, actual_kind);
+                rc = LITENPU_ERR_BACKEND;
+            }
+        }
+    } else {
+        actual_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
+        rc = dev->ops->mem_alloc64(dev->bctx, alloc_bytes, eff_align, &dev_addr, &host_ptr);
+    }
+
     if (rc != LITENPU_OK) {
         bo->in_use    = 0u;
         bo->owner_dev = NULL;
@@ -1336,18 +1432,23 @@ int litenpu_bo_alloc_aligned(
         return rc;
     }
 
-    bo->dev_addr    = dev_addr;
-    bo->size_bytes  = size_bytes;
-    bo->alloc_bytes = alloc_bytes;
-    bo->sub_offset  = 0ULL;
-    bo->host_ptr    = host_ptr;
-    bo->parent      = NULL;
-    bo->ref_count   = 1u;
-    bo->pin_count   = 0u;
-    bo->owner_core  = 0u;
-    bo->partition   = (uint8_t)partition;
-    bo->space_id    = space_id;
-    bo->is_subview  = 0u;
+    bo->dev_addr      = dev_addr;
+    bo->size_bytes    = size_bytes;
+    bo->alloc_bytes   = alloc_bytes;
+    bo->sub_offset    = 0ULL;
+    bo->host_ptr      = (requested_kind == LITENPU_MEM_KIND_DEVICE_ONLY) ? NULL : host_ptr;
+    bo->parent        = NULL;
+    bo->ref_count     = 1u;
+    bo->pin_count     = 0u;
+    bo->owner_core    = 0u;
+    bo->partition     = (uint8_t)partition;
+    bo->space_id      = space_id;
+    bo->is_subview    = 0u;
+    bo->is_imported   = 0u;
+    bo->mem_handle    = use_mem_ext ? mem_handle : NULL;
+    bo->alloc_flags   = flags;
+    bo->memory_kind   = (uint8_t)actual_kind;
+    bo->mem_ext_owned = use_mem_ext ? 1u : 0u;
     if (space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
         dev->bo_used_bytes += alloc_bytes;
     }
@@ -1355,6 +1456,77 @@ int litenpu_bo_alloc_aligned(
 
     *bo_out = bo;
     litenpu_dev_unlock(dev);
+    return LITENPU_OK;
+}
+
+int litenpu_bo_alloc_caps(
+    litenpu_device_t        *dev,
+    litenpu_bo_alloc_caps_t *caps_out)
+{
+    const litenpu_backend_mem_ext_ops_t *ext;
+    litenpu_device_info_t dinfo;
+    uint32_t mem_is_local = 0u;
+    uint64_t max_alloc = 0ULL;
+    int rc;
+
+    if (dev == NULL || caps_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(caps_out, sizeof(*caps_out));
+
+    ext = litenpu_backend_mem_ext_lookup(dev->ops);
+    if (ext != NULL && ext->get_alloc_caps != NULL) {
+        rc = ext->get_alloc_caps(dev->bctx, caps_out);
+        if (rc != LITENPU_OK) {
+            litenpu_drv_memzero(caps_out, sizeof(*caps_out));
+            return rc;
+        }
+        if (caps_out->abi_version != (uint32_t)LITENPU_BO_ALLOC_CAPS_ABI_VERSION ||
+            caps_out->struct_size != (uint32_t)sizeof(litenpu_bo_alloc_caps_t)) {
+            litenpu_drv_memzero(caps_out, sizeof(*caps_out));
+            return LITENPU_ERR_BAD_ABI;
+        }
+        caps_out->reserved[0] = 0ULL;
+        caps_out->reserved[1] = 0ULL;
+        caps_out->reserved[2] = 0ULL;
+        return LITENPU_OK;
+    }
+
+    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
+    if (litenpu_get_device_info(dev, &dinfo) == LITENPU_OK) {
+        mem_is_local = (dinfo.mem_is_device_local != 0u) ? 1u : 0u;
+        max_alloc    = dinfo.mem_total_bytes;
+    } else {
+        litenpu_dev_lock(dev);
+        if (dev->num_cores > 0u) {
+            mem_is_local = (dev->cores[0].caps.mem_is_device_local != 0u) ? 1u : 0u;
+            max_alloc    = dev->cores[0].caps.vram_bytes;
+        }
+        litenpu_dev_unlock(dev);
+    }
+
+    litenpu_bo_alloc_caps_init_legacy(caps_out, mem_is_local, max_alloc);
+    if (ext != NULL) {
+        if ((ext->caps & (uint32_t)LITENPU_BO_CAP_DEVICE_ONLY) != 0u &&
+            ext->mem_alloc_ex != NULL && ext->mem_free_ex != NULL) {
+            caps_out->caps |= (uint32_t)LITENPU_BO_CAP_DEVICE_ONLY;
+            caps_out->supported_alloc_flags |= (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY;
+            if ((ext->caps & (uint32_t)LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO) != 0u) {
+                caps_out->caps |= (uint32_t)LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO;
+            }
+        }
+        if ((ext->caps & (uint32_t)LITENPU_BO_CAP_BO_RW) != 0u &&
+            ext->mem_write != NULL && ext->mem_read != NULL) {
+            caps_out->caps |= (uint32_t)LITENPU_BO_CAP_BO_RW;
+        }
+        if (mem_is_local == 0u &&
+            (ext->caps & (uint32_t)LITENPU_BO_CAP_IMPORT_USERPTR) != 0u &&
+            ext->mem_import_userptr != NULL && ext->mem_free_ex != NULL) {
+            caps_out->caps |= (uint32_t)LITENPU_BO_CAP_IMPORT_USERPTR;
+            caps_out->supported_import_flags |= (uint32_t)LITENPU_BO_IMPORT_FLAG_WRITE;
+            caps_out->userptr_align_bytes = (uint32_t)LITENPU_ALIGN_BYTES;
+        }
+    }
     return LITENPU_OK;
 }
 
@@ -1382,11 +1554,17 @@ int litenpu_bo_subview(
     }
 
     litenpu_dev_lock(dev);
-    if (parent->in_use == 0u) {
+    if (parent->in_use == 0u ||
+        (parent->owner_dev != NULL && parent->owner_dev != dev)) {
         litenpu_dev_unlock(dev);
         return LITENPU_ERR_INVALID_ARG;
     }
     if (offset_bytes > parent->size_bytes || size_bytes > (parent->size_bytes - offset_bytes)) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (parent->sub_offset > ((~(uint64_t)0ULL) - offset_bytes) ||
+        parent->dev_addr > ((~(uint64_t)0ULL) - offset_bytes)) {
         litenpu_dev_unlock(dev);
         return LITENPU_ERR_BOUNDS;
     }
@@ -1396,6 +1574,10 @@ int litenpu_bo_subview(
         litenpu_dev_unlock(dev);
         return LITENPU_ERR_INVALID_ARG;
     }
+    if (root->ref_count == 0xFFFFFFFFu) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_POOL_EXHAUSTED;
+    }
 
     sub = alloc_bo_slot_locked(dev);
     if (sub == NULL) {
@@ -1403,7 +1585,8 @@ int litenpu_bo_subview(
         return LITENPU_ERR_POOL_EXHAUSTED;
     }
 
-    if (parent->host_ptr != NULL) {
+    if (parent->host_ptr != NULL &&
+        litenpu_bo_memory_kind(root) != LITENPU_MEM_KIND_DEVICE_ONLY) {
         if (sizeof(size_t) >= 8u || offset_bytes <= (uint64_t)(~(size_t)0u)) {
             sub_host = (void *)((uint8_t *)parent->host_ptr + (size_t)offset_bytes);
         } else {
@@ -1413,22 +1596,27 @@ int litenpu_bo_subview(
 
     root->ref_count += 1u;
 
-    sub->dev_addr    = parent->dev_addr + offset_bytes;
-    sub->size_bytes  = size_bytes;
-    sub->alloc_bytes = size_bytes;
-    sub->sub_offset  = parent->sub_offset + offset_bytes;
-    sub->host_ptr    = sub_host;
-    sub->parent      = root;
-    sub->ref_count   = 1u;
-    sub->pin_count   = 0u;
-    sub->owner_core  = parent->owner_core;
-    sub->partition   = parent->partition;
-    sub->space_id    = parent->space_id;
-    sub->is_subview  = 1u;
+    sub->dev_addr           = parent->dev_addr + offset_bytes;
+    sub->size_bytes         = size_bytes;
+    sub->alloc_bytes        = size_bytes;
+    sub->sub_offset         = parent->sub_offset + offset_bytes;
+    sub->host_ptr           = sub_host;
+    sub->parent             = root;
+    sub->ref_count          = 1u;
+    sub->pin_count          = 0u;
+    sub->owner_core         = parent->owner_core;
+    sub->partition          = parent->partition;
+    sub->space_id           = parent->space_id;
+    sub->is_subview         = 1u;
+    sub->is_imported        = 0u;
     sub->onchip_owner       = parent->onchip_owner;
     sub->onchip_state       = parent->onchip_state;
     sub->onchip_owner_id    = parent->onchip_owner_id;
     sub->onchip_owner_epoch = parent->onchip_owner_epoch;
+    sub->mem_handle         = NULL;
+    sub->alloc_flags        = root->alloc_flags;
+    sub->memory_kind        = (uint8_t)litenpu_bo_memory_kind(root);
+    sub->mem_ext_owned      = 0u;
     (void)litenpu_dev_bo_epoch_bump(dev);
 
     *sub_bo_out = sub;
@@ -1469,19 +1657,126 @@ int litenpu_bo_import_external(
         return LITENPU_ERR_POOL_EXHAUSTED;
     }
 
-    bo->dev_addr    = dev_addr;
-    bo->size_bytes  = size_bytes;
-    bo->alloc_bytes = size_bytes;
-    bo->sub_offset  = 0ULL;
-    bo->host_ptr    = host_ptr;
-    bo->parent      = NULL;
-    bo->ref_count   = 1u;
-    bo->pin_count   = 0u;
-    bo->owner_core  = 0u;
-    bo->partition   = (uint8_t)partition;
-    bo->space_id    = space_id;
-    bo->is_subview  = 0u;
-    bo->is_imported = 1u;
+    bo->dev_addr      = dev_addr;
+    bo->size_bytes    = size_bytes;
+    bo->alloc_bytes   = size_bytes;
+    bo->sub_offset    = 0ULL;
+    bo->host_ptr      = host_ptr;
+    bo->parent        = NULL;
+    bo->ref_count     = 1u;
+    bo->pin_count     = 0u;
+    bo->owner_core    = 0u;
+    bo->partition     = (uint8_t)partition;
+    bo->space_id      = space_id;
+    bo->is_subview    = 0u;
+    bo->is_imported   = 1u;
+    bo->mem_handle    = NULL;
+    bo->alloc_flags   = 0u;
+    bo->memory_kind   = (uint8_t)LITENPU_MEM_KIND_HOST_VISIBLE;
+    bo->mem_ext_owned = 0u;
+    (void)litenpu_dev_bo_epoch_bump(dev);
+
+    *bo_out = bo;
+    litenpu_dev_unlock(dev);
+    return LITENPU_OK;
+}
+
+int litenpu_bo_import_userptr(
+    litenpu_device_t      *dev,
+    litenpu_bo_partition_t partition,
+    void                  *host_ptr,
+    uint64_t               size_bytes,
+    uint32_t               flags,
+    litenpu_bo_t         **bo_out)
+{
+    uint8_t space_id = 0u;
+    const litenpu_backend_mem_ext_ops_t *ext;
+    litenpu_dev_addr_t dev_addr = LITENPU_DEV_ADDR_INVALID;
+    void *mem_handle = NULL;
+    litenpu_bo_t *bo;
+    int rc;
+
+    if (dev == NULL || host_ptr == NULL || bo_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *bo_out = NULL;
+
+    if ((flags & ~((uint32_t)LITENPU_BO_IMPORT_FLAGS_KNOWN_MASK)) != 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (size_bytes == 0ULL ||
+        partition == LITENPU_BO_ONCHIP ||
+        !partition_to_space_id(partition, &space_id)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (sizeof(size_t) < 8u && size_bytes > (uint64_t)(~(size_t)0u)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if ((((uintptr_t)host_ptr) & ((uintptr_t)LITENPU_ALIGN_BYTES - 1u)) != 0u) {
+        return LITENPU_ERR_ALIGNMENT;
+    }
+    if (((uintptr_t)host_ptr + (size_t)size_bytes) < (uintptr_t)host_ptr) {
+        return LITENPU_ERR_BOUNDS;
+    }
+
+    ext = litenpu_backend_mem_ext_lookup(dev->ops);
+    if (ext == NULL ||
+        ext->mem_import_userptr == NULL ||
+        ext->mem_free_ex == NULL ||
+        ((ext->caps & (uint32_t)LITENPU_BO_CAP_IMPORT_USERPTR) == 0u)) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    litenpu_dev_lock(dev);
+    if (dev->num_cores > 0u && dev->cores[0].caps.mem_is_device_local != 0u) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    bo = alloc_bo_slot_locked(dev);
+    if (bo == NULL) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_POOL_EXHAUSTED;
+    }
+
+    rc = ext->mem_import_userptr(
+        dev->bctx,
+        (uint32_t)partition,
+        host_ptr,
+        size_bytes,
+        flags,
+        &dev_addr,
+        &mem_handle);
+    if (rc == LITENPU_OK && dev_addr == LITENPU_DEV_ADDR_INVALID) {
+        ext->mem_free_ex(dev->bctx, mem_handle, LITENPU_MEM_KIND_IMPORTED_USERPTR);
+        rc = LITENPU_ERR_BACKEND;
+    }
+    if (rc != LITENPU_OK) {
+        bo->in_use    = 0u;
+        bo->owner_dev = NULL;
+        litenpu_bo_mark_freed_locked(dev, bo);
+        (void)litenpu_dev_bo_epoch_bump(dev);
+        litenpu_dev_unlock(dev);
+        return rc;
+    }
+
+    bo->dev_addr      = dev_addr;
+    bo->size_bytes    = size_bytes;
+    bo->alloc_bytes   = size_bytes;
+    bo->sub_offset    = 0ULL;
+    bo->host_ptr      = host_ptr;
+    bo->parent        = NULL;
+    bo->ref_count     = 1u;
+    bo->pin_count     = 0u;
+    bo->owner_core    = 0u;
+    bo->partition     = (uint8_t)partition;
+    bo->space_id      = space_id;
+    bo->is_subview    = 0u;
+    bo->is_imported   = 1u;
+    bo->mem_handle    = mem_handle;
+    bo->alloc_flags   = flags;
+    bo->memory_kind   = (uint8_t)LITENPU_MEM_KIND_IMPORTED_USERPTR;
+    bo->mem_ext_owned = 1u;
     (void)litenpu_dev_bo_epoch_bump(dev);
 
     *bo_out = bo;
@@ -1606,7 +1901,8 @@ int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)
     }
 
     litenpu_dev_lock(dev);
-    if (bo->in_use == 0u) {
+    if (bo->in_use == 0u ||
+        (bo->owner_dev != NULL && bo->owner_dev != dev)) {
         litenpu_dev_unlock(dev);
         return LITENPU_ERR_INVALID_ARG;
     }
@@ -1651,9 +1947,7 @@ int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)
         dev->bo_used_bytes >= saved_alloc_bytes) {
         dev->bo_used_bytes -= saved_alloc_bytes;
     }
-    if (saved_space != (uint8_t)LITENPU_SPACE_ONCHIP && bo->is_imported == 0u) {
-        dev->ops->mem_free64(dev->bctx, bo->dev_addr, bo->host_ptr, bo->alloc_bytes);
-    }
+    bo_release_backend_backing_locked(dev, bo);
 
     saved_idx = bo->slot_index;
     {
@@ -1728,9 +2022,15 @@ static int bo_sync_range_impl(
     }
 
     litenpu_dev_lock(dev);
-    if (bo->in_use == 0u || bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+    if (bo->in_use == 0u ||
+        (bo->owner_dev != NULL && bo->owner_dev != dev) ||
+        bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
         litenpu_dev_unlock(dev);
         return LITENPU_ERR_INVALID_ARG;
+    }
+    if (litenpu_bo_memory_kind(bo) == LITENPU_MEM_KIND_DEVICE_ONLY) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
     eff_size = use_full_size ? bo->size_bytes : size_bytes;
     if (offset_bytes > bo->size_bytes || eff_size > (bo->size_bytes - offset_bytes)) {
@@ -1772,6 +2072,165 @@ int litenpu_bo_sync_range(
     uint32_t          dir)
 {
     return bo_sync_range_impl(dev, bo, offset_bytes, size_bytes, false, dir);
+}
+
+static int bo_rw_impl(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint64_t          offset_bytes,
+    const void       *src_host,
+    void             *dst_host,
+    uint64_t          size_bytes,
+    bool              is_write)
+{
+    const litenpu_bo_t *root;
+    litenpu_mem_kind_t kind;
+    void *root_handle;
+    uint8_t mem_ext_owned;
+    void *bo_host_ptr;
+    litenpu_dev_addr_t bo_dev_addr;
+    uint64_t root_offset;
+    const litenpu_backend_ops_t *ops;
+    const litenpu_backend_mem_ext_ops_t *ext;
+    void *bctx;
+
+    if (dev == NULL || bo == NULL || (is_write ? (src_host == NULL) : (dst_host == NULL))) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (size_bytes == 0ULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    litenpu_dev_lock(dev);
+    if (bo->in_use == 0u || (bo->owner_dev != NULL && bo->owner_dev != dev)) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    root = (bo->is_subview != 0u && bo->parent != NULL) ? bo->parent : bo;
+    if (root->in_use == 0u) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    kind = litenpu_bo_memory_kind(root);
+    if (bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP || kind == LITENPU_MEM_KIND_ONCHIP) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (offset_bytes > bo->size_bytes || size_bytes > (bo->size_bytes - offset_bytes)) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (bo->sub_offset > ((~(uint64_t)0ULL) - offset_bytes) ||
+        bo->dev_addr > ((~(uint64_t)0ULL) - offset_bytes)) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_BOUNDS;
+    }
+    root_offset = bo->sub_offset + offset_bytes;
+    if (root_offset > root->size_bytes || size_bytes > (root->size_bytes - root_offset)) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (bo->pin_count > 0u || root->pin_count > 0u) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_BUSY;
+    }
+    if (is_write &&
+        kind == LITENPU_MEM_KIND_IMPORTED_USERPTR &&
+        ((root->alloc_flags & (uint32_t)LITENPU_BO_IMPORT_FLAG_WRITE) == 0u)) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    root_handle   = root->mem_handle;
+    mem_ext_owned = root->mem_ext_owned;
+    bo_host_ptr   = bo->host_ptr;
+    bo_dev_addr   = bo->dev_addr;
+    ops           = dev->ops;
+    bctx          = dev->bctx;
+    litenpu_dev_unlock(dev);
+
+    ext = litenpu_backend_mem_ext_lookup(ops);
+    if (kind == LITENPU_MEM_KIND_DEVICE_ONLY) {
+        if (ext == NULL || mem_ext_owned == 0u) {
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (is_write) {
+            if (ext->mem_write == NULL) {
+                return LITENPU_ERR_UNSUPPORTED_OP;
+            }
+            return ext->mem_write(bctx, root_handle, root_offset, src_host, size_bytes);
+        }
+        if (ext->mem_read == NULL) {
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        return ext->mem_read(bctx, root_handle, root_offset, dst_host, size_bytes);
+    }
+
+    if (kind == LITENPU_MEM_KIND_HOST_VISIBLE ||
+        kind == LITENPU_MEM_KIND_IMPORTED_USERPTR) {
+        if (bo_host_ptr != NULL) {
+            uint8_t *bo_byte_ptr;
+            int rc;
+
+            if (sizeof(size_t) < 8u &&
+                (offset_bytes > (uint64_t)(~(size_t)0u) ||
+                 size_bytes > (uint64_t)(~(size_t)0u))) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            bo_byte_ptr = (uint8_t *)bo_host_ptr + (size_t)offset_bytes;
+            if (is_write) {
+                litenpu_drv_memcpy(bo_byte_ptr, src_host, (size_t)size_bytes);
+                if (ops != NULL && ops->mem_sync64 != NULL) {
+                    return ops->mem_sync64(
+                        bctx, bo_dev_addr + offset_bytes, bo_byte_ptr,
+                        size_bytes, LITENPU_SYNC_TO_DEV);
+                }
+                return LITENPU_OK;
+            }
+            if (ops != NULL && ops->mem_sync64 != NULL) {
+                rc = ops->mem_sync64(
+                    bctx, bo_dev_addr + offset_bytes, bo_byte_ptr,
+                    size_bytes, LITENPU_SYNC_FROM_DEV);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+            }
+            litenpu_drv_memcpy(dst_host, bo_byte_ptr, (size_t)size_bytes);
+            return LITENPU_OK;
+        }
+
+        if (ext != NULL && mem_ext_owned != 0u) {
+            if (is_write && ext->mem_write != NULL) {
+                return ext->mem_write(bctx, root_handle, root_offset, src_host, size_bytes);
+            }
+            if (!is_write && ext->mem_read != NULL) {
+                return ext->mem_read(bctx, root_handle, root_offset, dst_host, size_bytes);
+            }
+        }
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    return LITENPU_ERR_UNSUPPORTED_OP;
+}
+
+int litenpu_bo_write(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint64_t          dst_offset,
+    const void       *src_host,
+    uint64_t          size_bytes)
+{
+    return bo_rw_impl(dev, bo, dst_offset, src_host, NULL, size_bytes, true);
+}
+
+int litenpu_bo_read(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint64_t          src_offset,
+    void             *dst_host,
+    uint64_t          size_bytes)
+{
+    return bo_rw_impl(dev, bo, src_offset, NULL, dst_host, size_bytes, false);
 }
 
 /* On-Chip Block RAM Scratchpad (`AddrSpaceID = 7`) Bump Allocator ------------------------------ */

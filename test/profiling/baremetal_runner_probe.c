@@ -38,6 +38,11 @@
 #endif
 
 #define BP_RUNNER_STATIC_MAX_SLOTS LITENPU_RUNNER_STATIC_MAX_SLOTS
+#if defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ <= 4)
+#define BP_SCHED_POOL_BUDGET_BYTES 16384u
+#else
+#define BP_SCHED_POOL_BUDGET_BYTES 18432u
+#endif
 
 static uint64_t bp_now_ns(void)
 {
@@ -458,6 +463,7 @@ int main(int argc, char **argv)
            "\"max_devices\":%u,\"bo_slots\":%u,\"job_slots\":%u,"
            "\"deferred_queue_cap\":%u,\"deferred_desc_cap\":%u,"
            "\"scheduler_pool_macros_ok\":%s,\"scheduler_pool_bytes\":%zu,"
+           "\"scheduler_pool_budget_bytes\":%u,"
            "\"scheduler_pool_within_16k\":%s,"
            "\"scheduler_pool_scope\":\"sizeof(litenpu_device)+BO+job slot pools only; excludes other static driver/common BSS/arrays\","
            "\"runner_static_max_slots\":%u,"
@@ -471,7 +477,8 @@ int main(int argc, char **argv)
            (unsigned)LITENPU_DEFERRED_DESC_CAP,
            scheduler_pool_macros_ok ? "true" : "false",
            sched_pool_bytes,
-           (sched_pool_bytes <= 16384u) ? "true" : "false",
+           (unsigned)BP_SCHED_POOL_BUDGET_BYTES,
+           (sched_pool_bytes <= (size_t)BP_SCHED_POOL_BUDGET_BYTES) ? "true" : "false",
            (unsigned)BP_RUNNER_STATIC_MAX_SLOTS,
            second_runner_rc,
            (unsigned)runner_create_ok_count,

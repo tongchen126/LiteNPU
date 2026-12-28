@@ -37,6 +37,73 @@ static size_t sess_align_up_size(size_t val, size_t align)
     return (val + (align - 1u)) & ~(align - 1u);
 }
 
+/* Explicit BO memory_kind classification helpers (ADR-0016 §3 / D1.6a). */
+static bool sess_mem_kind_has_host_access(litenpu_mem_kind_t kind)
+{
+    switch (kind) {
+    case LITENPU_MEM_KIND_HOST_VISIBLE:
+    case LITENPU_MEM_KIND_IMPORTED_USERPTR:
+        return true;
+    case LITENPU_MEM_KIND_ONCHIP:
+    case LITENPU_MEM_KIND_DEVICE_ONLY:
+    case LITENPU_MEM_KIND_IMPORTED_DMABUF:
+    case LITENPU_MEM_KIND_MODEL_OWNED:
+    default:
+        return false;
+    }
+}
+
+static bool sess_mem_kind_is_device_resident(litenpu_mem_kind_t kind)
+{
+    return (kind == LITENPU_MEM_KIND_DEVICE_ONLY) ||
+           (kind == LITENPU_MEM_KIND_IMPORTED_DMABUF);
+}
+
+static int sess_check_device_resident_plan(
+    litenpu_exec_core_t     *core,
+    const litenpu_runner_t  *runner,
+    const litenpu_io_info_t *info,
+    bool                     is_output)
+{
+    uint32_t cpu_layers = 0u;
+
+    if (info != NULL &&
+        info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT binding requires host-visible BO (DEVICE_ONLY unsupported)",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (runner == NULL) {
+        litenpu_exec_error_session_set(
+            core,
+            "DEVICE_ONLY BO requires initialized runner",
+            LITENPU_ERR_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    (void)litenpu_runner_get_pkg_summary(runner, NULL, NULL, &cpu_layers, NULL);
+    if (litenpu_runner_forces_cpu(runner) || cpu_layers > 0u) {
+        litenpu_exec_error_session_set(
+            core,
+            is_output
+                ? "DEVICE_ONLY output BO unsupported on CPU fallback or FORCE_CPU model"
+                : "DEVICE_ONLY input BO unsupported on CPU fallback or FORCE_CPU model",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (!litenpu_runner_is_pure_hw_single_seg(runner)) {
+        litenpu_exec_error_session_set(
+            core,
+            is_output
+                ? "DEVICE_ONLY output BO requires pure-HW single-segment plan (host staging/layout unsupported)"
+                : "DEVICE_ONLY input BO requires pure-HW single-segment plan (host staging/layout unsupported)",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    return LITENPU_OK;
+}
+
 /* Cross-helper forward declarations within the IO owner. */
 static size_t sess_dyn_io_res_offset(size_t io_count, size_t desc_bytes);
 static void sess_release_io_res_list(
@@ -930,15 +997,24 @@ void *sess_view_host_ptr(const litenpu_tensor_view_t *view)
     if (view == NULL) {
         return NULL;
     }
-    if (view->data != NULL) {
-        return view->data;
-    }
-    if (view->bo != NULL && litenpu_bo_host_ptr(view->bo) != NULL) {
-        if (sizeof(size_t) >= 8u || view->bo_offset <= (uint64_t)(~(size_t)0u)) {
-            return (void *)((uint8_t *)litenpu_bo_host_ptr(view->bo) + (size_t)view->bo_offset);
+    if (view->bo != NULL) {
+        litenpu_mem_kind_t kind = litenpu_bo_memory_kind(view->bo);
+        void *bo_host;
+
+        if (!sess_mem_kind_has_host_access(kind)) {
+            return NULL;
         }
+        if (view->data != NULL) {
+            return view->data;
+        }
+        bo_host = litenpu_bo_host_ptr(view->bo);
+        if (bo_host != NULL &&
+            (sizeof(size_t) >= 8u || view->bo_offset <= (uint64_t)(~(size_t)0u))) {
+            return (void *)((uint8_t *)bo_host + (size_t)view->bo_offset);
+        }
+        return NULL;
     }
-    return NULL;
+    return view->data;
 }
 
 
@@ -1234,6 +1310,14 @@ static int sess_prepare_input_binding(
                                    LITENPU_ERR_BAD_ABI);
                     return LITENPU_ERR_BAD_ABI;
                 }
+                if (in_view->bo != NULL &&
+                    sess_mem_kind_is_device_resident(litenpu_bo_memory_kind(in_view->bo))) {
+                    litenpu_exec_error_session_set(
+                        core,
+                        "DEVICE_ONLY BO does not support host prepack or prepacked storage staging",
+                        LITENPU_ERR_UNSUPPORTED_OP);
+                    return LITENPU_ERR_UNSUPPORTED_OP;
+                }
                 if (host_p == NULL) {
                     litenpu_exec_error_session_set(core, "Native prepacked storage BO has no host pointer",
                                    LITENPU_ERR_NULL_PTR);
@@ -1281,6 +1365,14 @@ static int sess_prepare_input_binding(
                 /* Stage the prepack directly into runner workspace: runner
                  * applies the approved layout primitive on the validated view
                  * descriptor with no intermediate staging write/copy. */
+                if (in_view->bo != NULL &&
+                    sess_mem_kind_is_device_resident(litenpu_bo_memory_kind(in_view->bo))) {
+                    litenpu_exec_error_session_set(
+                        core,
+                        "DEVICE_ONLY BO does not support host input prepack",
+                        LITENPU_ERR_UNSUPPORTED_OP);
+                    return LITENPU_ERR_UNSUPPORTED_OP;
+                }
                 if (host_p == NULL) {
                     litenpu_exec_error_session_set(core, "Staged/quantized/prepack tensor view requires host data pointer",
                                    LITENPU_ERR_NULL_PTR);
@@ -1321,17 +1413,39 @@ static int sess_prepare_input_binding(
     }
     if (in_view->bo != NULL && io_res->is_contiguous && !io_res->needs_quant &&
         io_res->layout_xform == (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE) {
+        litenpu_mem_kind_t        bo_kind = litenpu_bo_memory_kind(in_view->bo);
+        bool                      is_dev_res = sess_mem_kind_is_device_resident(bo_kind);
         litenpu_liveness_result_t lv;
+        litenpu_bo_t             *eff_bo;
+
+        if (is_dev_res) {
+            rc = sess_check_device_resident_plan(core, runner, info, false);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        }
         if (!sess_eval_direct_liveness(core, 0u, io_idx, in_view, info, io_res,
-                                       false, true, &lv)) {
+                                       false, !is_dev_res, &lv)) {
             int lrc = litenpu_liveness_reason_rc(lv.reason_code);
+            if (is_dev_res &&
+                (lrc == LITENPU_OK || lrc == LITENPU_ERR_BAD_PLAN)) {
+                lrc = LITENPU_ERR_UNSUPPORTED_OP;
+            }
             litenpu_exec_error_session_set(core, lv.reason != NULL ? lv.reason
                                                    : "Direct input BO rejected by liveness",
                            lrc != LITENPU_OK ? lrc : LITENPU_ERR_UNSUPPORTED_OP);
             return (lrc != LITENPU_OK) ? lrc : LITENPU_ERR_UNSUPPORTED_OP;
         }
+        if (is_dev_res &&
+            (litenpu_runner_num_inputs(runner) != 1u || io_idx != 0u)) {
+            litenpu_exec_error_session_set(
+                core,
+                "DEVICE_ONLY input BO requires host staging on multi-input model (unsupported)",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
         if (in_view->bo_offset == 0ULL) {
-            run_in_out->bo_opt = in_view->bo;
+            eff_bo = in_view->bo;
         } else {
             rc = litenpu_bo_subview(
                 dev,
@@ -1345,11 +1459,30 @@ static int sess_prepare_input_binding(
                 return rc;
             }
             io_res->subview_bo->reserved = (uint8_t)LITENPU_BO_TAG_SESSION_SUBVIEW;
-            run_in_out->bo_opt = io_res->subview_bo;
+            eff_bo = io_res->subview_bo;
         }
+        if (is_dev_res &&
+            !runner_direct_io_eligible(runner, false, false, io_idx, info,
+                                       eff_bo, NULL, NULL)) {
+            litenpu_exec_error_session_set(
+                core,
+                "DEVICE_ONLY input BO requires host staging (direct-IO path unavailable)",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        run_in_out->bo_opt    = eff_bo;
         run_in_out->data      = host_p;
         run_in_out->byte_size = info->byte_size;
         return LITENPU_OK;
+    }
+
+    if (in_view->bo != NULL &&
+        !sess_mem_kind_has_host_access(litenpu_bo_memory_kind(in_view->bo))) {
+        litenpu_exec_error_session_set(
+            core,
+            "DEVICE_ONLY input BO does not support host staging, quantization, or layout transform",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
 
     if (in_view->bo == NULL &&
@@ -1465,6 +1598,14 @@ static int sess_unpack_output_view(
     int rc;
     if (is_contig && !needs_quant && layout_xform == (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE) {
         return LITENPU_OK;
+    }
+    if (out_view != NULL && out_view->bo != NULL &&
+        !sess_mem_kind_has_host_access(litenpu_bo_memory_kind(out_view->bo))) {
+        litenpu_exec_error_session_set(
+            core,
+            "DEVICE_ONLY output BO does not support host unpack, dequantization, or layout transform",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
     if (needs_quant) {
         const litenpu_io_info_t *info;
@@ -1769,6 +1910,8 @@ static int sess_analyze_view(
     int64_t expected_stride;
     uint8_t layout_xform;
     uint32_t d;
+    litenpu_mem_kind_t bo_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
+    bool bo_is_device_resident = false;
 
     if (view == NULL || info == NULL) {
         *err_msg_out = "NULL tensor view or IO info";
@@ -1795,13 +1938,40 @@ static int sess_analyze_view(
     }
     *layout_xform_out = (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE;
     if (view->bo != NULL) {
-        if (view->bo->in_use == 0u || view->bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
-            *err_msg_out = "Tensor view BO is invalid or ONCHIP";
+        bo_kind = litenpu_bo_memory_kind(view->bo);
+        bo_is_device_resident = sess_mem_kind_is_device_resident(bo_kind);
+        if (view->bo->in_use == 0u ||
+            bo_kind == LITENPU_MEM_KIND_ONCHIP ||
+            bo_kind == LITENPU_MEM_KIND_MODEL_OWNED) {
+            *err_msg_out = "Tensor view BO is invalid, ONCHIP, or MODEL_OWNED";
             return LITENPU_ERR_INVALID_ARG;
         }
         if ((view->bo_offset & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL) {
             *err_msg_out = "Tensor view bo_offset must be 64-byte aligned";
             return LITENPU_ERR_ALIGNMENT;
+        }
+        if (bo_is_device_resident && view->data != NULL) {
+            *err_msg_out = "DEVICE_ONLY BO tensor view must not set host data pointer";
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (bo_is_device_resident && bo_kind != LITENPU_MEM_KIND_DEVICE_ONLY) {
+            *err_msg_out = "IMPORTED_DMABUF tensor view is not supported in this stage";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (bo_is_device_resident &&
+            (view->bo->dev_addr == LITENPU_DEV_ADDR_INVALID ||
+             (view->bo->dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)) {
+            *err_msg_out = "DEVICE_ONLY BO dev_addr must be valid and 64-byte aligned";
+            return LITENPU_ERR_ALIGNMENT;
+        }
+        if (bo_is_device_resident && view->bo->host_ptr != NULL) {
+            *err_msg_out = "DEVICE_ONLY BO must not expose a host pointer";
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (bo_is_device_resident &&
+            info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            *err_msg_out = "STATE_INOUT binding requires host-visible BO (DEVICE_ONLY unsupported)";
+            return LITENPU_ERR_UNSUPPORTED_OP;
         }
     } else if (view->data == NULL) {
         *err_msg_out = "Tensor view data pointer is NULL";
@@ -1862,6 +2032,10 @@ static int sess_analyze_view(
                 if (view->bo_offset > bo_sz || (uint64_t)info->byte_size > (bo_sz - view->bo_offset)) {
                     *err_msg_out = "Tensor view bo_offset + byte_size exceeds BO size";
                     return LITENPU_ERR_BOUNDS;
+                }
+                if (bo_is_device_resident) {
+                    *err_msg_out = "DEVICE_ONLY BO does not support packed INT4/UINT4 views";
+                    return LITENPU_ERR_UNSUPPORTED_OP;
                 }
             }
             *is_contig_out    = true;
@@ -1924,6 +2098,10 @@ static int sess_analyze_view(
                 (uint64_t)native_storage > (bo_sz - view->bo_offset)) {
                 *err_msg_out = "Native prepacked tensor view bo_offset + storage_bytes exceeds BO size";
                 return LITENPU_ERR_BOUNDS;
+            }
+            if (bo_is_device_resident) {
+                *err_msg_out = "DEVICE_ONLY BO does not support host prepack or prepacked storage staging";
+                return LITENPU_ERR_UNSUPPORTED_OP;
             }
             if (sess_view_host_ptr(view) == NULL) {
                 *err_msg_out = "Native prepacked tensor view requires host data pointer";
@@ -2023,9 +2201,30 @@ static int sess_analyze_view(
             return LITENPU_ERR_BOUNDS;
         }
     }
-    if ((!contig || *needs_quant_out || layout_xform != (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE ||
-         litenpu_io_requires_prepack(info)) &&
-        sess_view_host_ptr(view) == NULL) {
+    if (bo_is_device_resident) {
+        if (*needs_quant_out) {
+            *err_msg_out = "DEVICE_ONLY BO does not support host quantization/dequantization";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (layout_xform != (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE) {
+            *err_msg_out = "DEVICE_ONLY BO does not support host layout transform";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (!contig) {
+            *err_msg_out = "DEVICE_ONLY BO does not support strided host staging/pack/unpack";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (litenpu_io_requires_prepack(info)) {
+            *err_msg_out = "DEVICE_ONLY BO does not support host input prepack";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (view->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW) {
+            *err_msg_out = "DEVICE_ONLY BO requires native contiguous RAW view layout";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+    } else if ((!contig || *needs_quant_out || layout_xform != (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE ||
+                litenpu_io_requires_prepack(info)) &&
+               sess_view_host_ptr(view) == NULL) {
         *err_msg_out = "Staged/quantized/prepack tensor view requires host data pointer";
         return LITENPU_ERR_NULL_PTR;
     }
@@ -2305,36 +2504,46 @@ static int sess_acquire_io_spec(
         want_native = (sess_view_native_prepack_check(view, info, NULL) > 0);
     }
 
-    rc = litenpu_exec_shape_cache_try_lookup(
-        core, is_output, io_idx, view, info, want_native,
-        &e, &snap, &cache_hit, &err_msg);
-    if (rc != LITENPU_OK) {
-        litenpu_exec_error_session_set(core, err_msg, rc);
-        return rc;
-    }
-    if (cache_hit) {
-        is_contig        = snap.is_contiguous;
-        needs_quant      = snap.needs_quant;
-        layout_xform     = snap.layout_xform;
-        elem_count       = snap.elem_count;
-        elem_bytes       = snap.elem_bytes;
-        view_span_bytes  = snap.view_span_bytes;
-        cached_hit       = true;
-    }
+    {
+        bool use_shape_cache =
+            (view == NULL || view->bo == NULL ||
+             sess_mem_kind_has_host_access(litenpu_bo_memory_kind(view->bo)));
 
-    if (!cached_hit) {
-        rc = sess_analyze_view(
-            view, info, false, &is_contig, &needs_quant, &layout_xform, &elem_count, &elem_bytes,
-            &view_span_bytes, &err_msg
-        );
-        if (rc != LITENPU_OK) {
-            litenpu_exec_error_session_set(core, err_msg, rc);
-            return rc;
+        if (use_shape_cache) {
+            rc = litenpu_exec_shape_cache_try_lookup(
+                core, is_output, io_idx, view, info, want_native,
+                &e, &snap, &cache_hit, &err_msg);
+            if (rc != LITENPU_OK) {
+                litenpu_exec_error_session_set(core, err_msg, rc);
+                return rc;
+            }
+            if (cache_hit) {
+                is_contig        = snap.is_contiguous;
+                needs_quant      = snap.needs_quant;
+                layout_xform     = snap.layout_xform;
+                elem_count       = snap.elem_count;
+                elem_bytes       = snap.elem_bytes;
+                view_span_bytes  = snap.view_span_bytes;
+                cached_hit       = true;
+            }
         }
-        e = litenpu_exec_shape_cache_store(
-            core, is_output, io_idx, view, info, want_native,
-            layout_xform, is_contig, needs_quant, elem_count, elem_bytes,
-            view_span_bytes);
+
+        if (!cached_hit) {
+            rc = sess_analyze_view(
+                view, info, false, &is_contig, &needs_quant, &layout_xform, &elem_count, &elem_bytes,
+                &view_span_bytes, &err_msg
+            );
+            if (rc != LITENPU_OK) {
+                litenpu_exec_error_session_set(core, err_msg, rc);
+                return rc;
+            }
+            if (use_shape_cache) {
+                e = litenpu_exec_shape_cache_store(
+                    core, is_output, io_idx, view, info, want_native,
+                    layout_xform, is_contig, needs_quant, elem_count, elem_bytes,
+                    view_span_bytes);
+            }
+        }
     }
 
     res_out->is_contiguous  = is_contig;
@@ -2779,17 +2988,39 @@ static int sess_prepare_output_binding(
     host_p = sess_view_host_ptr(out_view);
     if (out_view->bo != NULL && io_res->is_contiguous && !io_res->needs_quant &&
         io_res->layout_xform == (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE) {
+        litenpu_mem_kind_t        bo_kind = litenpu_bo_memory_kind(out_view->bo);
+        bool                      is_dev_res = sess_mem_kind_is_device_resident(bo_kind);
         litenpu_liveness_result_t lv;
+        litenpu_bo_t             *eff_bo;
+
+        if (is_dev_res) {
+            rc = sess_check_device_resident_plan(core, runner, info, true);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        }
         if (!sess_eval_direct_liveness(core, 1u, io_idx, out_view, info, io_res,
-                                       false, true, &lv)) {
+                                       false, !is_dev_res, &lv)) {
             int lrc = litenpu_liveness_reason_rc(lv.reason_code);
+            if (is_dev_res &&
+                (lrc == LITENPU_OK || lrc == LITENPU_ERR_BAD_PLAN)) {
+                lrc = LITENPU_ERR_UNSUPPORTED_OP;
+            }
             litenpu_exec_error_session_set(core, lv.reason != NULL ? lv.reason
                                                    : "Direct output BO rejected by liveness",
                            lrc != LITENPU_OK ? lrc : LITENPU_ERR_UNSUPPORTED_OP);
             return (lrc != LITENPU_OK) ? lrc : LITENPU_ERR_UNSUPPORTED_OP;
         }
+        if (is_dev_res &&
+            (litenpu_runner_num_outputs(runner) != 1u || io_idx != 0u)) {
+            litenpu_exec_error_session_set(
+                core,
+                "DEVICE_ONLY output BO requires host staging on multi-output model (unsupported)",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
         if (out_view->bo_offset == 0ULL) {
-            run_out_out->bo_opt = out_view->bo;
+            eff_bo = out_view->bo;
         } else {
             rc = litenpu_bo_subview(
                 dev,
@@ -2803,11 +3034,30 @@ static int sess_prepare_output_binding(
                 return rc;
             }
             io_res->subview_bo->reserved = (uint8_t)LITENPU_BO_TAG_SESSION_SUBVIEW;
-            run_out_out->bo_opt = io_res->subview_bo;
+            eff_bo = io_res->subview_bo;
         }
+        if (is_dev_res &&
+            !runner_direct_io_eligible(runner, true, false, io_idx, info,
+                                       eff_bo, NULL, NULL)) {
+            litenpu_exec_error_session_set(
+                core,
+                "DEVICE_ONLY output BO requires host staging (direct-IO path unavailable)",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        run_out_out->bo_opt    = eff_bo;
         run_out_out->data      = host_p;
         run_out_out->byte_size = info->byte_size;
         return LITENPU_OK;
+    }
+
+    if (out_view->bo != NULL &&
+        !sess_mem_kind_has_host_access(litenpu_bo_memory_kind(out_view->bo))) {
+        litenpu_exec_error_session_set(
+            core,
+            "DEVICE_ONLY output BO does not support host staging, dequantization, or layout transform",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
 
     if (out_view->bo == NULL &&
@@ -2870,7 +3120,8 @@ int sess_run_locked(
     sess_io_res_t *out_res = out_res_static;
     size_t static_bump_off = 0u;
     uint32_t i;
-    uint32_t j;
+    uint32_t prepared_in = 0u;
+    uint32_t prepared_out = 0u;
     const litenpu_model_t *model;
     litenpu_device_t *dev;
     litenpu_exec_io_state_t *io;
@@ -2923,10 +3174,8 @@ int sess_run_locked(
         rc = sess_prepare_input_binding(
             core, dev, io, runner, i, &inputs[i], false, &static_bump_off, &run_ins[i],
             &in_res[i], allow_fuse ? &prepack_bindings[i] : NULL, allow_fuse);
+        prepared_in = i + 1u;
         if (rc != LITENPU_OK) {
-            for (j = i + 1u; j < num_in; ++j) {
-                litenpu_drv_memzero(&in_res[j], sizeof(in_res[j]));
-            }
             goto done;
         }
     }
@@ -2934,12 +3183,24 @@ int sess_run_locked(
     for (i = 0u; i < num_out; ++i) {
         rc = sess_prepare_output_binding(
             core, dev, io, runner, i, &outputs[i], false, false, &static_bump_off, &run_outs[i], &out_res[i]);
+        prepared_out = i + 1u;
         if (rc != LITENPU_OK) {
-            for (j = i + 1u; j < num_out; ++j) {
-                litenpu_drv_memzero(&out_res[j], sizeof(out_res[j]));
-            }
             goto done;
         }
+    }
+
+    if (num_in == 1u && num_out == 1u &&
+        run_ins[0].bo_opt != NULL && run_outs[0].bo_opt != NULL &&
+        (sess_mem_kind_is_device_resident(litenpu_bo_memory_kind(run_ins[0].bo_opt)) ||
+         sess_mem_kind_is_device_resident(litenpu_bo_memory_kind(run_outs[0].bo_opt))) &&
+        runner_bo_ranges_overlap(run_ins[0].bo_opt, (uint64_t)run_ins[0].byte_size,
+                                 run_outs[0].bo_opt, (uint64_t)run_outs[0].byte_size)) {
+        rc = LITENPU_ERR_UNSUPPORTED_OP;
+        litenpu_exec_error_session_set(
+            core,
+            "Overlapping DEVICE_ONLY input/output BOs require host staging (unsupported)",
+            rc);
+        goto done;
     }
 
     rc = ltr_runner_run_multi_flags_ex(
@@ -2966,8 +3227,8 @@ int sess_run_locked(
     litenpu_exec_error_session_clear(core);
 
 done:
-    sess_release_io_res_list(dev, in_res, num_in);
-    sess_release_io_res_list(dev, out_res, num_out);
+    sess_release_io_res_list(dev, in_res, prepared_in);
+    sess_release_io_res_list(dev, out_res, prepared_out);
     return rc;
 }
 

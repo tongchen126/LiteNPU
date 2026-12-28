@@ -183,6 +183,11 @@ struct litenpu_bo {
     uint8_t            onchip_owner;       /* `litenpu_onchip_owner_t` */
     uint8_t            onchip_state;       /* `litenpu_onchip_bo_state_t` */
     struct litenpu_device *owner_dev; /* Owning device pointer for O(1) scheduler ownership checks */
+    void              *mem_handle;    /* Backend `mem_ext` opaque handle (NULL for legacy/ONCHIP/subview) */
+    uint32_t           alloc_flags;   /* Public `LITENPU_BO_FLAG_*` or `LITENPU_BO_IMPORT_FLAG_*` */
+    uint8_t            memory_kind;   /* Explicit `litenpu_mem_kind_t` classification (ADR-0016 §3) */
+    uint8_t            mem_ext_owned; /* `1` if root backing uses `mem_ext` (`mem_free_ex`) */
+    uint8_t            mem_ext_pad[2];/* Explicit zero padding for 8-byte alignment */
 };
 
 #ifndef LITENPU_BO_T_DEFINED
@@ -299,6 +304,14 @@ LITENPU_API int  litenpu_bo_alloc(
     uint64_t               size_bytes,
     litenpu_bo_t         **bo_out);
 
+LITENPU_API int  litenpu_bo_alloc_ex(
+    litenpu_device_t      *dev,
+    litenpu_bo_partition_t partition,
+    uint64_t               size_bytes,
+    uint64_t               align_bytes,
+    uint32_t               flags,
+    litenpu_bo_t         **bo_out);
+
 int  litenpu_bo_alloc_aligned(
     litenpu_device_t      *dev,
     litenpu_bo_partition_t partition,
@@ -310,12 +323,38 @@ int  litenpu_bo_alloc_aligned(
  * Create a 64-bit zero-copy sub-buffer view `[offset_bytes, offset_bytes + size_bytes)` inside `parent`.
  * Supports `offset_bytes > 4 GiB` (`uint64_t`) and enforces `LITENPU_ALIGN_BYTES` (`64B`) offset alignment.
  */
-int  litenpu_bo_subview(
+LITENPU_API int  litenpu_bo_subview(
     litenpu_device_t *dev,
     litenpu_bo_t     *parent,
     uint64_t          offset_bytes,
     uint64_t          size_bytes,
     litenpu_bo_t    **sub_bo_out);
+
+LITENPU_API int  litenpu_bo_write(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint64_t          dst_offset,
+    const void       *src_host,
+    uint64_t          size_bytes);
+
+LITENPU_API int  litenpu_bo_read(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint64_t          src_offset,
+    void             *dst_host,
+    uint64_t          size_bytes);
+
+LITENPU_API int  litenpu_bo_alloc_caps(
+    litenpu_device_t        *dev,
+    litenpu_bo_alloc_caps_t *caps_out);
+
+LITENPU_API int  litenpu_bo_import_userptr(
+    litenpu_device_t      *dev,
+    litenpu_bo_partition_t partition,
+    void                  *host_ptr,
+    uint64_t               size_bytes,
+    uint32_t               flags,
+    litenpu_bo_t         **bo_out);
 
 /*
  * Wrap an externally allocated zero-copy DMA buffer (`dev_addr`, optional `host_ptr`) as a root BO.
@@ -367,6 +406,65 @@ static inline litenpu_dev_addr_t litenpu_bo_dev_addr(const litenpu_bo_t *bo)
 }
 
 LITENPU_API uint64_t litenpu_bo_size(const litenpu_bo_t *bo);
+
+/* Narrow Internal BO Memory-Kind / Flag Getters (ADR-0016 §3) ---------------------------------- */
+
+static inline const litenpu_bo_t *litenpu_bo_root_const(const litenpu_bo_t *bo)
+{
+    if (bo == NULL) {
+        return NULL;
+    }
+    return (bo->is_subview != 0u && bo->parent != NULL) ? bo->parent : bo;
+}
+
+static inline litenpu_mem_kind_t litenpu_bo_memory_kind(const litenpu_bo_t *bo)
+{
+    const litenpu_bo_t *root = litenpu_bo_root_const(bo);
+    uint8_t raw;
+
+    if (root == NULL) {
+        return LITENPU_MEM_KIND_HOST_VISIBLE;
+    }
+    if (root->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        return LITENPU_MEM_KIND_ONCHIP;
+    }
+    raw = root->memory_kind;
+    return litenpu_mem_kind_is_valid((litenpu_mem_kind_t)raw)
+               ? (litenpu_mem_kind_t)raw
+               : LITENPU_MEM_KIND_HOST_VISIBLE;
+}
+
+static inline uint32_t litenpu_bo_alloc_flags(const litenpu_bo_t *bo)
+{
+    const litenpu_bo_t *root = litenpu_bo_root_const(bo);
+    return (root != NULL) ? root->alloc_flags : 0u;
+}
+
+static inline bool litenpu_bo_is_device_only(const litenpu_bo_t *bo)
+{
+    return (bo != NULL) &&
+           (litenpu_bo_memory_kind(bo) == LITENPU_MEM_KIND_DEVICE_ONLY);
+}
+
+static inline bool litenpu_bo_is_imported(const litenpu_bo_t *bo)
+{
+    const litenpu_bo_t *root = litenpu_bo_root_const(bo);
+    litenpu_mem_kind_t kind;
+
+    if (root == NULL) {
+        return false;
+    }
+    kind = litenpu_bo_memory_kind(root);
+    return (root->is_imported != 0u) ||
+           (kind == LITENPU_MEM_KIND_IMPORTED_USERPTR) ||
+           (kind == LITENPU_MEM_KIND_IMPORTED_DMABUF);
+}
+
+static inline void *litenpu_bo_mem_handle(const litenpu_bo_t *bo)
+{
+    const litenpu_bo_t *root = litenpu_bo_root_const(bo);
+    return (root != NULL) ? root->mem_handle : NULL;
+}
 
 /* On-Chip Block RAM Scratchpad (`AddrSpaceID = 7`) Bump Allocator ------------------------------ */
 

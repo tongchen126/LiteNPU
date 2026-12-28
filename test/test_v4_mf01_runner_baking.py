@@ -1514,6 +1514,11 @@ class TestV4Mf01RunnerBaking(unittest.TestCase):
         self.assertTrue(static_profile.get("static_slots_enforced"), static_profile)
         self.assertTrue(static_profile.get("scheduler_pool_macros_ok"), static_profile)
         self.assertTrue(static_profile.get("scheduler_pool_within_16k"), static_profile)
+        self.assertLessEqual(
+            int(static_profile.get("scheduler_pool_bytes", 1 << 30)),
+            int(static_profile.get("scheduler_pool_budget_bytes", 18432)),
+            static_profile,
+        )
 
         model = probe.get("model") or {}
         self.assertEqual(int(model.get("num_layers", -1)), plan["total_layers"])
@@ -1625,7 +1630,7 @@ class TestV4Mf01RunnerBaking(unittest.TestCase):
         note = str(shared.get("static_pool_limits_note") or "")
         for token in ("4 runner slots", "4 contexts", "2 model slots", "4 session slots",
                       "16384 B plan-cache slot", "32768 B shared-template slot",
-                      "20480 B runner scratch", "655360 B total static pool budget"):
+                      "22528 B runner scratch", "655360 B total static pool budget"):
             self.assertIn(token, note)
         self.assertEqual(
             audit["baremetal_backend_static"].get("timer_source"),

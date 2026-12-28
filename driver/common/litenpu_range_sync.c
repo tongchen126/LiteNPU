@@ -21,6 +21,19 @@ static bool range_dir_valid(uint32_t dir)
     return (dir != 0u) && ((dir & ~LITENPU_RANGE_SYNC_DIR_MASK) == 0u);
 }
 
+static bool range_mem_kind_is_onchip(
+    const litenpu_bo_t *bo,
+    litenpu_mem_kind_t  kind)
+{
+    return (bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) ||
+           (kind == LITENPU_MEM_KIND_ONCHIP);
+}
+
+static bool range_mem_kind_is_device_only(litenpu_mem_kind_t kind)
+{
+    return (kind == LITENPU_MEM_KIND_DEVICE_ONLY);
+}
+
 static int range_bounds_check(
     const litenpu_bo_t *bo,
     uint64_t            offset_bytes,
@@ -90,6 +103,7 @@ static int plan_add_resolved_range(
     uint32_t                   dir,
     bool                       model_owned)
 {
+    litenpu_mem_kind_t bo_kind;
     int rc;
 
     if (bo->in_use == 0u) {
@@ -103,12 +117,20 @@ static int plan_add_resolved_range(
         plan->skipped_zero += 1ULL;
         return LITENPU_OK;
     }
-    if (model_owned) {
+    bo_kind = litenpu_bo_memory_kind(bo);
+    if (model_owned || bo_kind == LITENPU_MEM_KIND_MODEL_OWNED) {
         plan->skipped_immutable += 1ULL;
         return LITENPU_OK;
     }
-    if (bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+    if (range_mem_kind_is_onchip(bo, bo_kind)) {
         plan->skipped_onchip += 1ULL;
+        return LITENPU_OK;
+    }
+    if (range_mem_kind_is_device_only(bo_kind)) {
+        /* Explicit `DEVICE_ONLY` BOs (root or subview) have no host cache/staging
+         * backing; skip host BO_SYNC cleanly instead of calling `bo_sync_range`
+         * (`UNSUPPORTED_OP`). Exact range tracking for `HOST_VISIBLE` and
+         * `IMPORTED_*` BOs is preserved below. */
         return LITENPU_OK;
     }
     if (plan->count >= LITENPU_RANGE_SYNC_MAX_RANGES) {
@@ -263,6 +285,7 @@ int litenpu_range_sync_plan_add_resolved_prevalidated(
     uint64_t                   size_bytes,
     uint32_t                   dir)
 {
+    litenpu_mem_kind_t bo_kind;
     int rc;
 
     if (plan == NULL || plan->dev == NULL || plan->model == NULL) {
@@ -274,8 +297,9 @@ int litenpu_range_sync_plan_add_resolved_prevalidated(
     if (bo == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    bo_kind = litenpu_bo_memory_kind(bo);
     if (bo->in_use == 0u ||
-        bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        range_mem_kind_is_onchip(bo, bo_kind)) {
         return LITENPU_ERR_INVALID_ARG;
     }
     if (size_bytes == 0ULL) {
@@ -284,6 +308,9 @@ int litenpu_range_sync_plan_add_resolved_prevalidated(
     rc = range_bounds_check(bo, offset_bytes, size_bytes);
     if (rc != LITENPU_OK) {
         return rc;
+    }
+    if (range_mem_kind_is_device_only(bo_kind)) {
+        return LITENPU_OK;
     }
     if (plan->count >= LITENPU_RANGE_SYNC_MAX_RANGES) {
         return LITENPU_ERR_POOL_EXHAUSTED;
@@ -417,7 +444,7 @@ static int plan_prevalidate_ranges(const litenpu_range_sync_plan_t *plan)
         if (r->bo->in_use == 0u) {
             return LITENPU_ERR_INVALID_ARG;
         }
-        if (r->bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        if (range_mem_kind_is_onchip(r->bo, litenpu_bo_memory_kind(r->bo))) {
             return LITENPU_ERR_INVALID_ARG;
         }
         rc = range_bounds_check(r->bo, r->offset_bytes, r->size_bytes);
@@ -487,7 +514,12 @@ int litenpu_range_sync_plan_execute(
         for (i = 0u; i < plan->count; ++i) {
             const litenpu_range_sync_range_t *r = &plan->ranges[i];
             uint32_t run_end = i + 1u;
-            uint32_t dir_cap = (r->dir == LITENPU_SYNC_TO_DEV)
+            uint32_t dir_cap;
+
+            if (range_mem_kind_is_device_only(litenpu_bo_memory_kind(r->bo))) {
+                continue;
+            }
+            dir_cap = (r->dir == LITENPU_SYNC_TO_DEV)
                 ? (uint32_t)LITENPU_SYNC_CAP_TO_FULL_CACHE
                 : ((r->dir == LITENPU_SYNC_FROM_DEV)
                     ? (uint32_t)LITENPU_SYNC_CAP_FROM_FULL_CACHE : 0u);
@@ -506,14 +538,15 @@ int litenpu_range_sync_plan_execute(
 
                 /*
                  * Whole-cache fallback: one maintenance call covers every range in this run.
-                 * Pick the first range in the run with a host pointer as the carrier so a
-                 * leading NULL-host range (for example a device-local imported BO) cannot
-                 * cause the backend to skip cache maintenance for following host-backed
-                 * ranges. If every range is NULL-host there is no host cache state to
-                 * maintain; still issue the single call so fences/ordering are preserved.
+                 * Pick the first non-DEVICE_ONLY range in the run with a host pointer as the
+                 * carrier so a leading NULL-host range (for example a device-local imported
+                 * BO) cannot cause the backend to skip cache maintenance for following
+                 * host-backed ranges. Explicit DEVICE_ONLY ranges are never synced.
                  */
                 for (k = i; k < run_end; ++k) {
-                    if (plan->ranges[k].bo->host_ptr != NULL) {
+                    if (!range_mem_kind_is_device_only(
+                            litenpu_bo_memory_kind(plan->ranges[k].bo)) &&
+                        plan->ranges[k].bo->host_ptr != NULL) {
                         carrier = k;
                         break;
                     }
@@ -530,7 +563,10 @@ int litenpu_range_sync_plan_execute(
                     return plan_execute_finish(metrics_out, &metrics, rc);
                 }
                 while (i < run_end) {
-                    metrics.bytes_synced += plan->ranges[i].size_bytes;
+                    if (!range_mem_kind_is_device_only(
+                            litenpu_bo_memory_kind(plan->ranges[i].bo))) {
+                        metrics.bytes_synced += plan->ranges[i].size_bytes;
+                    }
                     i += 1u;
                 }
                 i -= 1u;

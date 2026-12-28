@@ -288,7 +288,7 @@ int main(void)
     const void *bt_arr[1];
     uint32_t calls_before;
 
-    assert(NPU_UAPI_ABI_VERSION == 3u);
+    assert(NPU_UAPI_ABI_VERSION == 4u);
     assert(NPU_BATCH_FLAG_MASK == NPU_BATCH_GROUP_FENCE);
     assert((NPU_BATCH_FLAG_MASK & NPU_BATCH_SPREAD_REMOVED) == 0u);
     assert(ops != NULL && kops != NULL);

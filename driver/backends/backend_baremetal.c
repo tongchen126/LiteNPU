@@ -169,6 +169,7 @@ static uint8_t g_bm_default_arena[LITENPU_BM_DEFAULT_ARENA_BYTES] __attribute__(
 typedef struct {
     uintptr_t offset;
     size_t    size;
+    size_t    logical_size;
     uint8_t   used;
 } litenpu_bm_block_t;
 
@@ -188,6 +189,11 @@ typedef struct {
 
 static litenpu_bm_ctx_t g_bm_ctx;
 static volatile uint32_t g_bm_irq_events = 0u;
+
+#if !LITENPU_BACKEND_MEM_EXT_USE_SECTION
+static const litenpu_backend_ops_t         g_bm_backend_ops;
+static const litenpu_backend_mem_ext_ops_t g_bm_mem_ext_ops;
+#endif
 
 void litenpu_bm_notify_irq(uint32_t core_mask)
 {
@@ -387,11 +393,15 @@ static int bm_open(const char *uri, const void *backend_cfg, void **bctx_out)
 #endif
     }
 
-    ctx->num_blocks        = 1u;
-    ctx->blocks[0].offset  = 0u;
-    ctx->blocks[0].size    = ctx->arena_bytes;
-    ctx->blocks[0].used    = 0u;
+    ctx->num_blocks             = 1u;
+    ctx->blocks[0].offset       = 0u;
+    ctx->blocks[0].size         = ctx->arena_bytes;
+    ctx->blocks[0].logical_size = 0u;
+    ctx->blocks[0].used         = 0u;
 
+#if !LITENPU_BACKEND_MEM_EXT_USE_SECTION
+    (void)litenpu_backend_mem_ext_register_explicit(&g_bm_backend_ops, &g_bm_mem_ext_ops);
+#endif
     *bctx_out = ctx;
     return LITENPU_OK;
 }
@@ -485,9 +495,10 @@ static int bm_insert_block(litenpu_bm_ctx_t *ctx, uint32_t idx, uintptr_t off, s
     for (k = ctx->num_blocks; k > idx; --k) {
         ctx->blocks[k] = ctx->blocks[k - 1u];
     }
-    ctx->blocks[idx].offset = off;
-    ctx->blocks[idx].size   = sz;
-    ctx->blocks[idx].used   = used;
+    ctx->blocks[idx].offset       = off;
+    ctx->blocks[idx].size         = sz;
+    ctx->blocks[idx].logical_size = 0u;
+    ctx->blocks[idx].used         = used;
     ctx->num_blocks += 1u;
     return LITENPU_OK;
 }
@@ -549,7 +560,8 @@ static int bm_mem_alloc64(
             }
             ctx->blocks[i].size = req_size;
         }
-        ctx->blocks[i].used = 1u;
+        ctx->blocks[i].used         = 1u;
+        ctx->blocks[i].logical_size = (size_t)size;
         *host_ptr_out = (void *)((uintptr_t)ctx->arena_base + ctx->blocks[i].offset);
         *dev_addr_out = (uint64_t)(uintptr_t)(*host_ptr_out) - ctx->dma_phys_offset;
         return LITENPU_OK;
@@ -577,7 +589,8 @@ static void bm_mem_free64(void *bctx, litenpu_dev_addr_t dev_addr, void *host_pt
 
     for (i = 0u; i < ctx->num_blocks; ++i) {
         if (ctx->blocks[i].offset == off && ctx->blocks[i].used != 0u) {
-            ctx->blocks[i].used = 0u;
+            ctx->blocks[i].used         = 0u;
+            ctx->blocks[i].logical_size = 0u;
             if (i + 1u < ctx->num_blocks && ctx->blocks[i + 1u].used == 0u) {
                 uint32_t k;
                 ctx->blocks[i].size += ctx->blocks[i + 1u].size;
@@ -869,6 +882,262 @@ static int bm_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_out,
 #endif
 }
 
+/* Versioned Backend Memory Extension (`litenpu_backend_mem_ext_ops_t`, ADR-0016) --------------- */
+
+static void bm_memzero(void *dst, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        d[i] = 0u;
+    }
+}
+
+static void bm_memmove(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    size_t i;
+    if (d == s || n == 0u) {
+        return;
+    }
+    if (d < s || d >= (s + n)) {
+        for (i = 0u; i < n; ++i) {
+            d[i] = s[i];
+        }
+    } else {
+        for (i = n; i > 0u; --i) {
+            d[i - 1u] = s[i - 1u];
+        }
+    }
+}
+
+static const litenpu_bm_block_t *bm_find_used_block(
+    const litenpu_bm_ctx_t *ctx,
+    const void             *mem_handle)
+{
+    uintptr_t addr;
+    uintptr_t base;
+    uintptr_t off;
+    uint32_t i;
+
+    if (ctx == NULL || ctx->in_use == 0u || mem_handle == NULL || ctx->arena_base == NULL) {
+        return NULL;
+    }
+    addr = (uintptr_t)mem_handle;
+    base = (uintptr_t)ctx->arena_base;
+    if (addr < base || (addr - base) >= ctx->arena_bytes) {
+        return NULL;
+    }
+    off = addr - base;
+    for (i = 0u; i < ctx->num_blocks; ++i) {
+        if (ctx->blocks[i].offset == off && ctx->blocks[i].used != 0u) {
+            return &ctx->blocks[i];
+        }
+    }
+    return NULL;
+}
+
+static int bm_get_alloc_caps(void *backend_ctx, litenpu_bo_alloc_caps_t *caps_out)
+{
+    const litenpu_bm_ctx_t *ctx = (const litenpu_bm_ctx_t *)backend_ctx;
+
+    if (ctx == NULL || caps_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (ctx->in_use == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    bm_memzero(caps_out, sizeof(*caps_out));
+    caps_out->abi_version            = (uint32_t)LITENPU_BO_ALLOC_CAPS_ABI_VERSION;
+    caps_out->struct_size            = (uint32_t)sizeof(litenpu_bo_alloc_caps_t);
+    caps_out->caps                   = (uint32_t)(LITENPU_BO_CAP_HOST_VISIBLE |
+                                                  LITENPU_BO_CAP_SUBVIEW |
+                                                  LITENPU_BO_CAP_BO_RW);
+    caps_out->supported_alloc_flags  = 0u;
+    caps_out->supported_import_flags = 0u;
+    caps_out->min_align_bytes        = (uint32_t)LITENPU_ALIGN_BYTES;
+    caps_out->userptr_align_bytes    = 0u;
+    caps_out->mem_is_device_local    = 0u;
+    caps_out->max_alloc_bytes        = (uint64_t)ctx->arena_bytes;
+    return LITENPU_OK;
+}
+
+static int bm_mem_alloc_ex(
+    void               *backend_ctx,
+    uint64_t            size,
+    uint64_t            align,
+    uint32_t            usage,
+    uint32_t            flags,
+    litenpu_mem_kind_t *kind_out,
+    litenpu_dev_addr_t *dev_addr_out,
+    void              **host_ptr_out,
+    void              **mem_handle_out)
+{
+    litenpu_bm_ctx_t *ctx = (litenpu_bm_ctx_t *)backend_ctx;
+    litenpu_mem_kind_t kind = LITENPU_MEM_KIND_HOST_VISIBLE;
+    litenpu_dev_addr_t dev_addr = LITENPU_DEV_ADDR_INVALID;
+    void *host_ptr = NULL;
+    int rc;
+
+    (void)usage;
+    if (ctx == NULL || kind_out == NULL || dev_addr_out == NULL ||
+        host_ptr_out == NULL || mem_handle_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *kind_out       = LITENPU_MEM_KIND_HOST_VISIBLE;
+    *dev_addr_out   = LITENPU_DEV_ADDR_INVALID;
+    *host_ptr_out   = NULL;
+    *mem_handle_out = NULL;
+
+    if (ctx->in_use == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    rc = litenpu_bo_alloc_flags_to_mem_kind(flags, &kind);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    if (kind == LITENPU_MEM_KIND_DEVICE_ONLY) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (size == 0ULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (align != 0ULL && (align & (align - 1ULL)) != 0ULL) {
+        return LITENPU_ERR_ALIGNMENT;
+    }
+
+    rc = bm_mem_alloc64(backend_ctx, size, align, &dev_addr, &host_ptr);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    bm_memzero(host_ptr, (size_t)size);
+    *kind_out       = LITENPU_MEM_KIND_HOST_VISIBLE;
+    *dev_addr_out   = dev_addr;
+    *host_ptr_out   = host_ptr;
+    *mem_handle_out = host_ptr;
+    return LITENPU_OK;
+}
+
+static void bm_mem_free_ex(
+    void               *backend_ctx,
+    void               *mem_handle,
+    litenpu_mem_kind_t  kind)
+{
+    litenpu_bm_ctx_t *ctx = (litenpu_bm_ctx_t *)backend_ctx;
+    const litenpu_bm_block_t *blk;
+
+    if (ctx == NULL || mem_handle == NULL) {
+        return;
+    }
+    if (kind != LITENPU_MEM_KIND_HOST_VISIBLE) {
+        return;
+    }
+    blk = bm_find_used_block(ctx, mem_handle);
+    if (blk == NULL) {
+        return;
+    }
+    bm_mem_free64(
+        backend_ctx,
+        (uint64_t)(uintptr_t)mem_handle - ctx->dma_phys_offset,
+        mem_handle,
+        (uint64_t)blk->size);
+}
+
+static int bm_mem_write(
+    void       *backend_ctx,
+    void       *mem_handle,
+    uint64_t    dst_offset,
+    const void *src_host,
+    uint64_t    size_bytes)
+{
+    litenpu_bm_ctx_t *ctx = (litenpu_bm_ctx_t *)backend_ctx;
+    const litenpu_bm_block_t *blk;
+    uint64_t bo_sz;
+    uint8_t *dst;
+    litenpu_dev_addr_t dev_addr;
+
+    if (ctx == NULL || mem_handle == NULL || src_host == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (size_bytes == 0ULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    blk = bm_find_used_block(ctx, mem_handle);
+    if (blk == NULL) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
+    bo_sz = (blk->logical_size != 0u) ? (uint64_t)blk->logical_size : (uint64_t)blk->size;
+    if (size_bytes > bo_sz || dst_offset > (bo_sz - size_bytes)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    dst = (uint8_t *)mem_handle + (size_t)dst_offset;
+    bm_memmove(dst, src_host, (size_t)size_bytes);
+    dev_addr = (uint64_t)(uintptr_t)dst - ctx->dma_phys_offset;
+    return bm_mem_sync64(backend_ctx, dev_addr, dst, size_bytes, LITENPU_SYNC_TO_DEV);
+}
+
+static int bm_mem_read(
+    void     *backend_ctx,
+    void     *mem_handle,
+    uint64_t  src_offset,
+    void     *dst_host,
+    uint64_t  size_bytes)
+{
+    litenpu_bm_ctx_t *ctx = (litenpu_bm_ctx_t *)backend_ctx;
+    const litenpu_bm_block_t *blk;
+    uint64_t bo_sz;
+    uint8_t *src;
+    litenpu_dev_addr_t dev_addr;
+    int rc;
+
+    if (ctx == NULL || mem_handle == NULL || dst_host == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (size_bytes == 0ULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    blk = bm_find_used_block(ctx, mem_handle);
+    if (blk == NULL) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
+    bo_sz = (blk->logical_size != 0u) ? (uint64_t)blk->logical_size : (uint64_t)blk->size;
+    if (size_bytes > bo_sz || src_offset > (bo_sz - size_bytes)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    src = (uint8_t *)mem_handle + (size_t)src_offset;
+    dev_addr = (uint64_t)(uintptr_t)src - ctx->dma_phys_offset;
+    rc = bm_mem_sync64(backend_ctx, dev_addr, src, size_bytes, LITENPU_SYNC_FROM_DEV);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    bm_memmove(dst_host, src, (size_t)size_bytes);
+    return LITENPU_OK;
+}
+
+static int bm_mem_import_userptr(
+    void               *backend_ctx,
+    uint32_t            usage,
+    void               *host_ptr,
+    uint64_t            size_bytes,
+    uint32_t            flags,
+    litenpu_dev_addr_t *dev_addr_out,
+    void              **mem_handle_out)
+{
+    (void)backend_ctx;
+    (void)usage;
+    (void)host_ptr;
+    (void)size_bytes;
+    (void)flags;
+    if (dev_addr_out != NULL) {
+        *dev_addr_out = LITENPU_DEV_ADDR_INVALID;
+    }
+    if (mem_handle_out != NULL) {
+        *mem_handle_out = NULL;
+    }
+    return LITENPU_ERR_UNSUPPORTED_OP;
+}
+
 static const litenpu_backend_ops_t g_bm_backend_ops = {
     "baremetal",
     bm_open,
@@ -884,10 +1153,42 @@ static const litenpu_backend_ops_t g_bm_backend_ops = {
     bm_now_us
 };
 
+static const litenpu_backend_mem_ext_ops_t g_bm_mem_ext_ops = {
+    (uint32_t)LITENPU_BACKEND_MEM_EXT_ABI_VERSION,
+    (uint32_t)LITENPU_BACKEND_MEM_EXT_STRUCT_SIZE,
+    (uint32_t)(LITENPU_BO_CAP_HOST_VISIBLE |
+               LITENPU_BO_CAP_SUBVIEW |
+               LITENPU_BO_CAP_BO_RW),
+    0u,
+    bm_get_alloc_caps,
+    bm_mem_alloc_ex,
+    bm_mem_free_ex,
+    bm_mem_write,
+    bm_mem_read,
+    bm_mem_import_userptr,
+    NULL,
+    NULL
+};
+
+const litenpu_backend_mem_ext_ops_t *litenpu_backend_baremetal_mem_ext_ops(void);
+
 const litenpu_backend_ops_t *litenpu_backend_baremetal_ops(void)
 {
+#if !LITENPU_BACKEND_MEM_EXT_USE_SECTION
+    (void)litenpu_backend_mem_ext_register_explicit(&g_bm_backend_ops, &g_bm_mem_ext_ops);
+#endif
     return &g_bm_backend_ops;
 }
+
+const litenpu_backend_mem_ext_ops_t *litenpu_backend_baremetal_mem_ext_ops(void)
+{
+    return &g_bm_mem_ext_ops;
+}
+
+LITENPU_REGISTER_BACKEND_MEM_EXT(
+    g_litenpu_baremetal_mem_ext_registration,
+    &g_bm_backend_ops,
+    &g_bm_mem_ext_ops);
 
 static const litenpu_backend_sync_caps_registration_t g_litenpu_baremetal_sync_caps_registration
     LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_SYNC_CAPS_SECTION) = {

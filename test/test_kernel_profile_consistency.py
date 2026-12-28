@@ -2719,6 +2719,9 @@ static int ku_case_graph_reloc_binding(void)
     ioc_v2.abi_version = 2u;
     KU_CHECK("reloc_v2_reject_prev_v2_abi",
              ku_graph_create_v2_raw(nf, &ioc_v2, &ioc_v2) == -EINVAL);
+    ioc_v2.abi_version = 3u;
+    KU_CHECK("reloc_v2_reject_prev_v3_abi",
+             ku_graph_create_v2_raw(nf, &ioc_v2, &ioc_v2) == -EINVAL);
     ioc_v2.abi_version = NPU_UAPI_ABI_VERSION;
     ioc_v2.struct_size = 55u;
     KU_CHECK("reloc_v2_reject_bad_size",
@@ -2998,6 +3001,9 @@ static int ku_case_cycle_accounting_monotonic(void)
     hi.abi_version = 2u;
     KU_CHECK("mono_hw_info_reject_bad_abi",
              (int)npu_ioctl_query_hw_info(nf, (unsigned long)&hi) == -EINVAL);
+    hi.abi_version = 3u;
+    KU_CHECK("mono_hw_info_reject_prev_v3_abi",
+             (int)npu_ioctl_query_hw_info(nf, (unsigned long)&hi) == -EINVAL);
     hi.abi_version = NPU_UAPI_ABI_VERSION;
     hi.struct_size = (u32)sizeof(hi) - 1u;
     KU_CHECK("mono_hw_info_reject_bad_size",
@@ -3115,6 +3121,190 @@ static int ku_case_cycle_accounting_monotonic(void)
     return 0;
 }
 
+/* Case 7: UAPI v4 BO_CREATE XOR, BO_SYNC -EOPNOTSUPP, BO_QUERY, BO_RW & USERPTR ---------------- */
+
+static int ku_case_uapi_v4_bo_ops(void)
+{
+    struct npu_dev *nd = NULL;
+    struct npu_file *nf = NULL;
+    struct npu_file *nf2 = NULL;
+    struct npu_ioc_bo_create c;
+    struct npu_ioc_bo_sync s;
+    struct npu_ioc_bo_query q;
+    struct npu_ioc_bo_rw rw;
+    struct npu_ioc_bo_import_userptr up;
+    u8 buf[256] __attribute__((aligned(64)));
+    u32 h_host = 0u;
+    u32 h_dev = 0u;
+    u32 h_foreign = 0u;
+    int rc;
+
+    memset(buf, 0x3C, sizeof(buf));
+    KU_CHECK("v4_abi_is_4", NPU_UAPI_ABI_VERSION == 4u);
+    rc = ku_setup(&nd, &nf, KU_NUM_CORES_ONE);
+    KU_CHECK("v4_bo_setup_ok", rc == 0 && nd != NULL && nf != NULL);
+    nf2 = ku_new_file(nd);
+    KU_CHECK("v4_bo_second_file_ok", nf2 != NULL);
+
+    /* BO_CREATE strict mutual exclusion HOST_RW XOR DEVICE_ONLY */
+    memset(&c, 0, sizeof(c));
+    c.size = 2048u;
+    c.flags = NPU_BO_FLAG_HOST_RW;
+    c.space_hint = NPU_SPACE_INPUT;
+    KU_CHECK("v4_bo_create_host_rw_ok",
+             npu_ioctl_bo_create_v4(nf, (unsigned long)&c) == 0 && c.handle != 0u);
+    h_host = c.handle;
+
+    memset(&c, 0, sizeof(c));
+    c.size = 192u;
+    c.align = 128u;
+    c.flags = NPU_BO_FLAG_DEVICE_ONLY;
+    c.space_hint = NPU_SPACE_WEIGHTS;
+    KU_CHECK("v4_bo_create_device_only_ok",
+             npu_ioctl_bo_create_v4(nf, (unsigned long)&c) == 0 && c.handle != 0u);
+    h_dev = c.handle;
+
+    memset(&c, 0, sizeof(c));
+    c.size = 4096u;
+    c.flags = NPU_BO_FLAG_HOST_RW;
+    c.space_hint = NPU_SPACE_ARENA;
+    KU_CHECK("v4_bo_create_foreign_ok",
+             npu_ioctl_bo_create_v4(nf2, (unsigned long)&c) == 0 && c.handle != 0u);
+    h_foreign = c.handle;
+
+    memset(&c, 0, sizeof(c));
+    c.size = 4096u;
+    c.flags = NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_DEVICE_ONLY;
+    KU_CHECK("v4_bo_create_reject_both_flags",
+             npu_ioctl_bo_create_v4(nf, (unsigned long)&c) == -EINVAL);
+
+    c.flags = 0u;
+    KU_CHECK("v4_bo_create_reject_no_access_flag",
+             npu_ioctl_bo_create_v4(nf, (unsigned long)&c) == -EINVAL);
+
+    c.flags = NPU_BO_FLAG_HOST_RW | (1u << 4);
+    KU_CHECK("v4_bo_create_reject_unknown_flag",
+             npu_ioctl_bo_create_v4(nf, (unsigned long)&c) == -EINVAL);
+
+    c.flags = NPU_BO_FLAG_HOST_RW;
+    c.reserved = 1u;
+    KU_CHECK("v4_bo_create_reject_reserved",
+             npu_ioctl_bo_create_v4(nf, (unsigned long)&c) == -EINVAL);
+
+    /* BO_SYNC on DEVICE_ONLY returns explicit -EOPNOTSUPP */
+    memset(&s, 0, sizeof(s));
+    s.handle = h_host;
+    s.dir = NPU_BO_SYNC_TO_DEVICE;
+    KU_CHECK("v4_bo_sync_host_rw_ok",
+             npu_ioctl_bo_sync_v4(nf, (unsigned long)&s) == 0);
+
+    memset(&s, 0, sizeof(s));
+    s.handle = h_dev;
+    s.dir = NPU_BO_SYNC_TO_DEVICE;
+    KU_CHECK("v4_bo_sync_device_only_eopnotsupp",
+             npu_ioctl_bo_sync_v4(nf, (unsigned long)&s) == -EOPNOTSUPP);
+
+    /* BO_QUERY metadata & negative checks */
+    memset(&q, 0, sizeof(q));
+    q.abi_version = NPU_UAPI_ABI_VERSION;
+    q.struct_size = (u32)sizeof(q);
+    q.bo_handle = h_host;
+    KU_CHECK("v4_bo_query_host_rw_ok",
+             npu_ioctl_bo_query(nf, (unsigned long)&q) == 0 &&
+             q.abi_version == 4u && q.struct_size == 64u &&
+             q.bo_handle == h_host && q.flags == NPU_BO_FLAG_HOST_RW &&
+             q.size == 2048u && q.alloc_size == PAGE_SIZE &&
+             q.align == PAGE_SIZE && q.memory_kind == NPU_BO_MEM_KIND_HOST_VISIBLE &&
+             q.usage == NPU_SPACE_INPUT && q.can_mmap == 1u && q.can_sync == 1u &&
+             q.reserved[0] == 0u && q.reserved[1] == 0u);
+
+    memset(&q, 0, sizeof(q));
+    q.abi_version = NPU_UAPI_ABI_VERSION;
+    q.struct_size = (u32)sizeof(q);
+    q.bo_handle = h_dev;
+    KU_CHECK("v4_bo_query_device_only_ok",
+             npu_ioctl_bo_query(nf, (unsigned long)&q) == 0 &&
+             q.flags == NPU_BO_FLAG_DEVICE_ONLY && q.size == 192u &&
+             q.alloc_size == 192u && q.align == 128u &&
+             q.memory_kind == NPU_BO_MEM_KIND_DEVICE_ONLY &&
+             q.usage == NPU_SPACE_WEIGHTS && q.can_mmap == 0u && q.can_sync == 0u);
+
+    memset(&q, 0, sizeof(q));
+    q.abi_version = 3u;
+    q.struct_size = (u32)sizeof(q);
+    q.bo_handle = h_host;
+    KU_CHECK("v4_bo_query_reject_abi_v3",
+             npu_ioctl_bo_query(nf, (unsigned long)&q) == -EINVAL);
+
+    q.abi_version = NPU_UAPI_ABI_VERSION;
+    q.reserved[0] = 1u;
+    KU_CHECK("v4_bo_query_reject_reserved",
+             npu_ioctl_bo_query(nf, (unsigned long)&q) == -EINVAL);
+
+    q.reserved[0] = 0u;
+    q.flags = 1u;
+    KU_CHECK("v4_bo_query_reject_nonzero_flags",
+             npu_ioctl_bo_query(nf, (unsigned long)&q) == -EINVAL);
+
+    q.flags = 0u;
+    q.bo_handle = 999u;
+    KU_CHECK("v4_bo_query_unknown_enoent",
+             npu_ioctl_bo_query(nf, (unsigned long)&q) == -ENOENT);
+
+    q.bo_handle = h_foreign;
+    KU_CHECK("v4_bo_query_foreign_eperm",
+             npu_ioctl_bo_query(nf, (unsigned long)&q) == -EPERM);
+
+    /* BO_WRITE / BO_READ: validation + -EOPNOTSUPP when transport hooks are NULL */
+    memset(&rw, 0, sizeof(rw));
+    rw.abi_version = NPU_UAPI_ABI_VERSION;
+    rw.struct_size = (u32)sizeof(rw);
+    rw.bo_handle = h_dev;
+    rw.bo_offset = 0u;
+    rw.user_ptr = (u64)(uintptr_t)buf;
+    rw.size = 64u;
+    KU_CHECK("v4_bo_write_null_hook_eopnotsupp",
+             npu_ioctl_bo_write(nf, (unsigned long)&rw) == -EOPNOTSUPP);
+    KU_CHECK("v4_bo_read_null_hook_eopnotsupp",
+             npu_ioctl_bo_read(nf, (unsigned long)&rw) == -EOPNOTSUPP);
+
+    rw.reserved[1] = 1u;
+    KU_CHECK("v4_bo_rw_reject_reserved",
+             npu_ioctl_bo_write(nf, (unsigned long)&rw) == -EINVAL);
+    rw.reserved[1] = 0u;
+    rw.size = 0u;
+    KU_CHECK("v4_bo_rw_reject_zero_size",
+             npu_ioctl_bo_read(nf, (unsigned long)&rw) == -EINVAL);
+    rw.bo_offset = ~0ULL - 16ULL;
+    rw.size = 64u;
+    KU_CHECK("v4_bo_rw_reject_overflow",
+             npu_ioctl_bo_write(nf, (unsigned long)&rw) == -EINVAL);
+
+    /* BO_IMPORT_USERPTR: validation + -EOPNOTSUPP when hook NULL or device-local */
+    memset(&up, 0, sizeof(up));
+    up.abi_version = NPU_UAPI_ABI_VERSION;
+    up.struct_size = (u32)sizeof(up);
+    up.user_ptr = (u64)(uintptr_t)buf;
+    up.size = 128u;
+    up.usage = NPU_SPACE_INPUT;
+    up.flags = 0u;
+    KU_CHECK("v4_bo_userptr_null_hook_eopnotsupp",
+             npu_ioctl_bo_import_userptr(nf, (unsigned long)&up) == -EOPNOTSUPP);
+    up.reserved = 1u;
+    KU_CHECK("v4_bo_userptr_reject_reserved",
+             npu_ioctl_bo_import_userptr(nf, (unsigned long)&up) == -EINVAL);
+    up.reserved = 0u;
+    up.user_ptr = (u64)(uintptr_t)(buf + 16);
+    KU_CHECK("v4_bo_userptr_reject_unaligned",
+             npu_ioctl_bo_import_userptr(nf, (unsigned long)&up) == -EINVAL);
+
+    ku_release_file_full(nf2);
+    ku_release_file_full(nf);
+    ku_teardown(nd);
+    KU_CHECK("v4_bo_shutdown_frees_allocations", ku_all_allocs_freed());
+    return 0;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -3126,7 +3316,8 @@ static const ku_case_t g_ku_cases[] = {
     { "group_timeout_release",   ku_case_group_timeout_release },
     { "graph_reloc_binding",     ku_case_graph_reloc_binding },
     { "cycle_accounting",        ku_case_cycle_accounting },
-    { "cycle_accounting_monotonic", ku_case_cycle_accounting_monotonic }
+    { "cycle_accounting_monotonic", ku_case_cycle_accounting_monotonic },
+    { "uapi_v4_bo_ops",          ku_case_uapi_v4_bo_ops }
 };
 
 int main(int argc, char **argv)
@@ -3422,6 +3613,7 @@ class TestKernelProfileConsistency(unittest.TestCase):
              "reloc_v1_reject_op_set_base", "reloc_v1_reject_nop_fence",
              "reloc_v1_reject_relocs", "reloc_v2_reject_relocs_ptr_nonzero_zero_relocs",
              "reloc_v2_reject_bad_abi", "reloc_v2_reject_prev_v2_abi",
+             "reloc_v2_reject_prev_v3_abi",
              "reloc_v2_reject_bad_size",
              "reloc_v2_shutdown_frees_allocations"),
         )
@@ -3447,7 +3639,8 @@ class TestKernelProfileConsistency(unittest.TestCase):
             ("mono_partial_info_rejected", "mono_mismatch_info_rejected",
              "mono_setup_ok", "mono_info_flags", "mono_baseline_start_zero",
              "mono_hw_info_query_ok", "mono_hw_info_fields",
-             "mono_hw_info_reject_bad_abi", "mono_hw_info_reject_bad_size",
+             "mono_hw_info_reject_bad_abi", "mono_hw_info_reject_prev_v3_abi",
+             "mono_hw_info_reject_bad_size",
              "mono_batch_submit_ok", "mono_batch_first_activation",
              "mono_batch_group_wait_ok", "mono_batch_group_hw_sum",
              "mono_batch_group_stall_sum", "mono_batch_all_consumed",
@@ -3458,6 +3651,25 @@ class TestKernelProfileConsistency(unittest.TestCase):
              "mono_soft_reset_preserves_total",
              "mono_query_stats_after_soft_reset",
              "mono_shutdown_frees_allocations"),
+        )
+
+    def test_11_kernel_uapi_v4_bo_ops(self) -> None:
+        self._run_uapi_case(
+            "uapi_v4_bo_ops",
+            ("v4_abi_is_4", "v4_bo_setup_ok", "v4_bo_second_file_ok",
+             "v4_bo_create_host_rw_ok", "v4_bo_create_device_only_ok",
+             "v4_bo_create_foreign_ok", "v4_bo_create_reject_both_flags",
+             "v4_bo_create_reject_no_access_flag", "v4_bo_create_reject_unknown_flag",
+             "v4_bo_create_reject_reserved", "v4_bo_sync_host_rw_ok",
+             "v4_bo_sync_device_only_eopnotsupp", "v4_bo_query_host_rw_ok",
+             "v4_bo_query_device_only_ok", "v4_bo_query_reject_abi_v3",
+             "v4_bo_query_reject_reserved", "v4_bo_query_reject_nonzero_flags",
+             "v4_bo_query_unknown_enoent", "v4_bo_query_foreign_eperm",
+             "v4_bo_write_null_hook_eopnotsupp", "v4_bo_read_null_hook_eopnotsupp",
+             "v4_bo_rw_reject_reserved", "v4_bo_rw_reject_zero_size",
+             "v4_bo_rw_reject_overflow", "v4_bo_userptr_null_hook_eopnotsupp",
+             "v4_bo_userptr_reject_reserved", "v4_bo_userptr_reject_unaligned",
+             "v4_bo_shutdown_frees_allocations"),
         )
 
 

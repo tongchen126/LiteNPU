@@ -26,7 +26,7 @@
 #endif
 
 /* Public macro constants */
-LITENPU_P2_STATIC_ASSERT(LITENPU_DRV_VERSION == 0x00040000u, "driver version");
+LITENPU_P2_STATIC_ASSERT(LITENPU_DRV_VERSION == 0x00050000u, "driver version");
 LITENPU_P2_STATIC_ASSERT(LITENPU_MAX_CORES == 8u, "max cores");
 LITENPU_P2_STATIC_ASSERT(LITENPU_TENSOR_MAX_DIMS == 6u, "tensor max dims");
 
@@ -56,6 +56,17 @@ LITENPU_P2_STATIC_ASSERT(LITENPU_SYNC_FROM_DEV == (1u << 1), "sync from dev");
 LITENPU_P2_STATIC_ASSERT(LITENPU_BATCH_FLAG_DMA_COHERENT_IO == (1u << 0), "batch coherent io");
 LITENPU_P2_STATIC_ASSERT(LITENPU_BATCH_FLAG_SPREAD == (1u << 1), "batch spread");
 LITENPU_P2_STATIC_ASSERT(LITENPU_BATCH_FLAG_GROUP_WAIT == (1u << 2), "batch group wait");
+
+/* LITENPU_1.1 public BO flags & capability constants (ADR-0016) */
+LITENPU_P2_STATIC_ASSERT(LITENPU_BO_FLAG_DEVICE_ONLY == (1u << 8), "bo flag device only");
+LITENPU_P2_STATIC_ASSERT(LITENPU_BO_IMPORT_FLAG_WRITE == (1u << 16), "bo import flag write");
+LITENPU_P2_STATIC_ASSERT(LITENPU_BO_ALLOC_CAPS_ABI_VERSION == 1u, "bo alloc caps abi version");
+LITENPU_P2_STATIC_ASSERT(LITENPU_BO_CAP_HOST_VISIBLE == (1u << 0), "bo cap host visible");
+LITENPU_P2_STATIC_ASSERT(LITENPU_BO_CAP_DEVICE_ONLY == (1u << 1), "bo cap device only");
+LITENPU_P2_STATIC_ASSERT(LITENPU_BO_CAP_SUBVIEW == (1u << 2), "bo cap subview");
+LITENPU_P2_STATIC_ASSERT(LITENPU_BO_CAP_BO_RW == (1u << 3), "bo cap bo rw");
+LITENPU_P2_STATIC_ASSERT(LITENPU_BO_CAP_IMPORT_USERPTR == (1u << 4), "bo cap import userptr");
+LITENPU_P2_STATIC_ASSERT(LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO == (1u << 5), "bo cap device only direct io");
 
 LITENPU_P2_STATIC_ASSERT((int)LITENPU_DTYPE_INT8 == 0x01, "dtype int8");
 LITENPU_P2_STATIC_ASSERT((int)LITENPU_DTYPE_UINT8 == 0x02, "dtype uint8");
@@ -123,6 +134,18 @@ LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_device_stats_t, failed_jobs) == 24u, "
 LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_device_stats_t, active_jobs) == 32u, "dstats active_jobs");
 LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_device_stats_t, total_hw_cycles) == 40u, "dstats total_hw_cycles");
 LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_device_stats_t, per_core_completed) == 56u, "dstats per_core_completed");
+
+LITENPU_P2_STATIC_ASSERT(sizeof(litenpu_bo_alloc_caps_t) == 64u, "bo alloc caps size");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, abi_version) == 0u, "bcaps abi_version");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, struct_size) == 4u, "bcaps struct_size");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, caps) == 8u, "bcaps caps");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, supported_alloc_flags) == 12u, "bcaps alloc_flags");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, supported_import_flags) == 16u, "bcaps import_flags");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, min_align_bytes) == 20u, "bcaps min_align");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, userptr_align_bytes) == 24u, "bcaps userptr_align");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, mem_is_device_local) == 28u, "bcaps mem_local");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, max_alloc_bytes) == 32u, "bcaps max_alloc");
+LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_bo_alloc_caps_t, reserved) == 40u, "bcaps reserved");
 
 LITENPU_P2_STATIC_ASSERT(sizeof(litenpu_model_cfg_t) == 16u, "model cfg size");
 LITENPU_P2_STATIC_ASSERT(offsetof(litenpu_model_cfg_t, fallback_policy) == 0u, "mcfg fallback_policy");
