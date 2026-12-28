@@ -78,6 +78,9 @@ def add_litenpu(
     axi_id_width: int = 1,
     norm_max_row_bytes: int = 4096,
     resize_max_pixel_bytes: int = 1024,
+    drain_lanes_override: int | None = None,
+    sys_clk_hz: int = 0,
+    npu_clk_hz: int = 0,
 ) -> LiteNPUCore
 ```
 
@@ -98,7 +101,8 @@ def add_litenpu(
 | `supported_dtypes` | `tuple[DType, ...]`/`None` | derived | Explicit dtype override; `None` derives from `features`. | Derivation: INT8 always, `+UINT8` with `POINTWISE`, `+INT4/UINT4` with `LOWBIT` |
 | `onchip_arena_kb` | `int` | `0` | On-chip Block-RAM activation scratchpad in KiB. | `≥ 0`; `0` disables; size must be 64B-aligned and ≤ `0xFFFF` KiB |
 | `clock_domain` | `str` | `"sys"` | Clock domain the engine + DMA run in. | Non-`sys` requires AXI or NativePort, never Wishbone |
-| `npu_clk_freq` | `int`/`float`/`None` | `soc.sys_clk_freq` | Engine clock **reported** to tools (constant `<NAME>_NPU_CLK_FREQ`). | Clock generation stays the target's job |
+| `npu_clk_freq` | `int`/`float`/`None` | `soc.sys_clk_freq` | Engine clock **reported** to tools (constant `<NAME>_NPU_CLK_FREQ` and info CSRs `0xE0`/`0xE4`/`0xE8`). | When `clock_domain == "sys"`, must be omitted or equal `round(soc.sys_clk_freq)`; async domain requires positive span `[1..0xFFFFFFFF]`; Clock generation stays the target's job |
+| `sys_clk_hz` / `npu_clk_hz` | `int` | `0`/`0` | Optional info-CSR clock overrides (`LiteNPUCore` direct construction defaults to unknown clocks -> `INFO.CLOCKS_VALID=0`, clock CSRs `0`). | `add_litenpu()` derives `sys_clk_hz=round(soc.sys_clk_freq)`; an explicit non-zero `sys_clk_hz` must match it; `npu_clk_hz` is an alias for `npu_clk_freq` (conflicts raise `ValueError`) |
 | `with_irq` | `bool` | `False` | Connect `core.irq` to `soc.irq` (only if `soc.irq.enabled`). | W1C `irq_status`/`irq_enable` CSRs always exist |
 | `vram_bytes` | `int`/`None` | inferred | Physical DRAM capacity in bytes, exported as lo/hi constants. | `≥ 0`; `0` = unbounded |
 | `mem_is_device_local` | `bool` | `False` | `False`: engine memory is the host/CPU-visible RAM (apply `dma_phys_offset`). `True`: device-local memory (PCIe card DDR). | Affects `dma_phys_offset` inference and the `topology_info` bit 0 |
@@ -141,14 +145,18 @@ Mode-specific effects worth knowing before choosing:
 
 ### 2.3 What you get back
 
-`LiteNPUCore` (`integration.py:976`) is a `LiteXModule` with `AutoCSR`; its two CSR sub-banks are laid
-out as `engine` (offsets `0x00..0xB4`) and `cmdq` (`0xB8..0xD8`).
+`LiteNPUCore` (`soc/integration.py::LiteNPUCore`) is a `LiteXModule` with `AutoCSR`; its three CSR sub-banks are laid
+out as `engine` (offsets `0x00..0xB4`), `cmdq` (`0xB8..0xD8`) and `info` (`0xDC..0xF8`, bank size
+`0xFC` bytes). The legacy `engine`+`cmdq` map `0x00..0xD8` is unchanged byte-for-byte.
 
 | Attribute | Type | Purpose |
 |---|---|---|
 | `cfg` | `HardwareConfig` | Resolved (post-clamp/validation) configuration |
 | `clock_domain` | `str` | Effective engine clock domain |
 | `engine` | `TileEngine` or `_EngineCDCBridge` | CSR bank + status/IRQ; the bridge mirrors all CSRs into `cd_npu` when asynchronous |
+| `cmdq` | `CommandRingCSR` | `CommandRing v2` ring/doorbell/trace CSR bank (`0xB8..0xD8`) |
+| `info` | `EngineInfoCSR` | Read-only HWD info, clocks, config CRC32 & monotonic lifetime busy/stall CSRs (`0xDC..0xF8`) |
+| `sys_clk_hz` / `npu_clk_hz` | `int` | Reported clocks latched into `info` (`0` when directly constructed without clocks) |
 | `npu_engine` | `TileEngine` | The datapath instance itself (renamed into `cd_npu` when asynchronous) |
 | `dma` | `TensorDMA` | Memory-side DMA engine; expose `.m_axi` for AXI, ports are already wired otherwise |
 | `m_axi` | `AXIInterface`/`None` | Master to wire to pads/interconnect (AXI mode only) |
@@ -399,12 +407,18 @@ default for asynchronous NPU clocks (`--no-cdc-xdc` disables them).
 
 ### 5.1 Bank layout
 
-One `LiteNPUCore` contributes exactly two 32-bit CSR banks:
+One `LiteNPUCore` contributes three 32-bit CSR banks (the legacy two-bank subset `0x00..0xD8` is
+preserved exactly; the third read-only bank extends it to `0xF8`):
 
 | Bank | CSR prefix | Offsets | Contents |
 |---|---|---|---|
 | `engine` | `<name>_engine_*` | `0x00 .. 0xB4` | Capabilities, single-tile config, telemetry, `BASE_REG[0..7]`, watchdog, W1C IRQ, topology |
 | `cmdq` | `<name>_cmdq_*` | `0xB8 .. 0xD8` | `CommandRing v2` ring base/order, `wptr` doorbell, `rptr`, fence sequence, error index |
+| `info` | `<name>_info_*` | `0xDC .. 0xF8` | HWD info flags, configured clocks, CRC32 config fingerprint, 64-bit monotonic lifetime busy/stall counters |
+
+The 32-bit register bank footprint is `LITENPU_REG_BANK_BYTES = 0xFC`; the per-core bank stride
+remains `0x800` bytes (`litenpu_pcie_csr_map()` pins core 0 at `0x2000`, cores 1..7 from `0x8000` in
+`0x800` steps).
 
 The engine bank is declared once in `core/csr_defs.py:62` (`attach_engine_csrs`) and used by both the
 synchronous `TileEngine` and the asynchronous `_EngineCDCBridge`, so names, resets and offsets are
@@ -466,6 +480,62 @@ identical in both cases (`core/csr_defs.py:204` attaches the queue ports).
 `clamp_max` (reset `0x7F`), `[24]` `reuse_epi`, `[25]` `sp_cache_reset`, `[26]` `tile_blocked_in`,
 `[27]` `reuse_lut`, `[28..31]` 5th bits of `sw`/`sh`/`kw`/`kh`.
 
+### 5.2b Info & monotonic telemetry bank (`0xDC .. 0xF8`)
+
+The read-only `<name>_info_*` bank is declared once in `core/csr_defs.py` (`attach_info_csrs()` /
+`EngineInfoCSR`) and placed after `CommandRingCSR` so all old offsets `0x00..0xD8` stay untouched.
+
+| Offset | Register | R/W | Content |
+|---:|---|---|---|
+| `0xDC` | `hw_info` | ro | HWD info flags (see below) |
+| `0xE0` | `npu_clk_hz` | ro | Configured NPU/TileEngine clock in Hz (`0` = unknown) |
+| `0xE4` | `sys_clk_hz` | ro | Configured SoC/system clock in Hz (`0` = unknown) |
+| `0xE8` | `hw_config_id` | ro | Deterministic 32-bit CRC32 hardware configuration fingerprint (`0` is a legal CRC value; check `CONFIG_ID_VALID`) |
+| `0xEC`/`0xF0` | `total_busy_cycles_lo` / `_hi` | ro | 64-bit monotonic cumulative NPU busy cycles |
+| `0xF4`/`0xF8` | `total_stall_cycles_lo` / `_hi` | ro | 64-bit monotonic cumulative NPU stall cycles |
+
+`hw_info` (`0xDC`) bitfields:
+
+| Bits | Field | Meaning |
+|---:|---|---|
+| `0` | `CLOCKS_VALID` | `1` when both `sys_clk_hz` and `npu_clk_hz` are valid (`> 0`); direct `LiteNPUCore` construction defaults clocks to `0` -> `0` |
+| `1` | `MONOTONIC_TELEMETRY` | Always `1` for this RTL (monotonic lifetime counters present) |
+| `2` | `CLOCK_DOMAIN_ASYNC` | `1` when the TileEngine/DMA run in an asynchronous `clock_domain != "sys"` |
+| `3` | `CONFIG_ID_VALID` | `1` when `hw_config_id` is a computed CRC32 (software must use this bit rather than testing `hw_config_id != 0`) |
+| `15:8` | `INFO_ABI_VERSION` | `1` |
+
+`hw_config_id` is a deterministic CRC32 computed by `compute_hw_config_id()` over the canonical 23
+`HardwareConfig` fields (`serialize_hw_config_manifest()`) plus `sys_clk_hz`, `npu_clk_hz`, and the
+async-domain flag; no timestamps, paths, or environment data enter the CRC. `add_litenpu()` derives
+`sys_clk_hz = round(soc.sys_clk_freq)`, requires synchronous mode (`clock_domain == "sys"`) to omit
+`npu_clk_freq` or pass the same frequency, requires asynchronous mode to pass a positive
+`npu_clk_freq`, validates `0 < eff <= 0xFFFFFFFF`, writes both clock CSRs + `hw_config_id`, and keeps
+`<NAME>_NPU_CLK_FREQ` equal to the effective NPU clock.
+
+Monotonic counter semantics:
+- `total_busy_cycles` increments on exactly the cycles the old per-execution `perf_cycles` counter
+  increments (whole `CommandRing v2` activation `batch_cycles` when the ring runs, otherwise the
+  direct single-tile busy cycles); `total_stall_cycles` mirrors the old `perf_stall_cycles`
+  increment condition (`perf_cycle_inc & any_stall`). The two paths are mutually exclusive across
+  `use_cmdq_perf` transitions (no double count or missed cycle). Each 64-bit counter is split into
+  32-bit low + carry into high to avoid a 64-bit adder timing path.
+- **Old per-execution counters preserved:** `perf_cycles` (`0x38`) and `perf_stall_cycles` (`0x3C`)
+  keep their previous behavior — reset/restarted per activation (`start`, `soft_reset`, and the
+  `CommandRing` activation boundary/`cmdq.ctrl.abort`). In async mode, stale final values from the
+  previous activation are not exposed at a new activation start: `sys_cmdq_cyc/stl` are read as `0`
+  until a CDC snapshot with `sys_perf_wptr == cmdq.wptr` arrives, and the direct single-tile count is
+  read as `0` while `tile_pending_sys | tile_inflight_sys`.
+- **Lifetime counters reset ONLY on hardware/clock-domain reset:** `total_busy_cycles_*` and
+  `total_stall_cycles_*` are NOT cleared by `engine.ctrl.soft_reset`, `cmdq.ctrl.abort`, tile abort,
+  `start_req`, or the reset/abort drain fence; they continue monotonically across all activations and
+  recoveries. Software must sample 32-bit lo/hi carefully (or use a snapshot) around a rare lo wrap.
+- In asynchronous `cd_npu` mode the snapshot toggle-handshake carries `snap_wptr_hold` ->
+  `sys_perf_wptr` and `snap_total_{busy,stall}_{lo,hi}_hold` -> `sys_total_{busy,stall}_{lo,hi}` on
+  the same NPU latch edge and sys capture edge, alongside the existing `rptr`/`completed_seq`/status
+  fields (torn-free, no per-cycle handshake storm; slow perf/total refreshes are tick-qualified every
+  1024 NPU cycles while the snapshot channel is idle, while fast pointer/status/wptr/error changes
+  trigger immediately).
+
 ### 5.3 Command queue bank (`0xB8 .. 0xD8`)
 
 | Offset | Register | R/W | Content |
@@ -520,6 +590,10 @@ Notes:
   activation (and clear on `cmdq.ctrl.abort`/`soft_reset`), so software must accumulate
   across activations. The Linux kernel driver samples around doorbell/reset writes and
   wait/poll boundaries to maintain cumulative per-core totals across deferred batches.
+- For cumulative totals that survive `soft_reset`/`abort`/activation boundaries, use the info bank's
+  monotonic `total_busy_cycles_lo/hi` (`0xEC`/`0xF0`) and `total_stall_cycles_lo/hi` (`0xF4`/`0xF8`)
+  CSRs instead of accumulating per-activation `perf_*` deltas in software; check
+  `info.hw_info.MONOTONIC_TELEMETRY` (`0xDC` bit 1) before relying on them.
 
 ### 5.5 `CommandRing v2` flow
 
@@ -791,11 +865,16 @@ Pass `clock_domain="npu"` (or any name) plus `npu_clk_freq=...` and let `add_lit
 bridge:
 
 - The engine + DMA are renamed into that domain; `LiteNPUCore.engine` becomes `_EngineCDCBridge`
-  (`integration.py:151`) with a byte-identical CSR map at `0x00..0xD8`.
+  (`soc/integration.py::_EngineCDCBridge`) with a byte-identical CSR map at `0x00..0xF8` (`engine` `0x00..0xB4`,
+  `cmdq` `0xB8..0xD8`, `info` `0xDC..0xF8`; the legacy `0x00..0xD8` region is unchanged).
 - `wptr`, ring base/order, `BASE_REG`, timeout and tile config are forwarded tear-free in one
   handshake (hold registers + toggle synchroniser) and may be updated **while** descriptors execute.
 - `rptr`, `completed_seq`, `err_idx`, queue status and telemetry come back the same way, with
   `fence_done`/`err_halt` pulsed on the exact `cd_sys` edge that updates the status counters.
+- New snapshot fields `snap_wptr_hold` -> `sys_perf_wptr` and the 64-bit total counters
+  (`snap_total_busy_lo/hi_hold`, `snap_total_stall_lo/hi_hold` -> `sys_total_busy_lo/hi`,
+  `sys_total_stall_lo/hi`) use the same no-retiming holds and sys capture edge so the async core
+  exposes identical offsets and monotonic lifetime telemetry.
 - `soft_reset`/`abort` wait for in-flight NativePort reads (and write-FIFO drain) before releasing
   `busy`, so you cannot observe a half-drained ring.
 - The target must generate the clock and a CDC-safe reset, and add false-path constraints between

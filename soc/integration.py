@@ -27,9 +27,11 @@ from litenpu.common import (
 )
 from litenpu.core.csr_defs import (
     DevReadbackCSRStorage,
+    EngineInfoCSR,
     attach_cmdq_engine_ports,
     attach_engine_csrs,
     build_w1c_irq_logic,
+    coerce_clk_hz,
     drive_readonly_cap_csrs,
     pack_engine_flags_expr,
     pack_engine_quant_expr,
@@ -269,6 +271,11 @@ class _EngineCDCBridge(LiteXModule):
         snap_sts_hold     = Signal(6,  reset=0b000010)  # `idle = 1`
         snap_cyc_hold     = Signal(32, reset=0)
         snap_stl_hold     = Signal(32, reset=0)
+        snap_wptr_hold    = Signal(32, reset=0)
+        snap_total_busy_lo_hold  = Signal(32, reset=0)
+        snap_total_busy_hi_hold  = Signal(32, reset=0)
+        snap_total_stall_lo_hold = Signal(32, reset=0)
+        snap_total_stall_hi_hold = Signal(32, reset=0)
 
         opb_dirty_npu     = Signal(7,  reset=0)
         opb_space_hold    = Signal(3,  reset_less=True)
@@ -289,6 +296,8 @@ class _EngineCDCBridge(LiteXModule):
             npu_wd_reg, npu_bidx_reg, npu_bdat_reg,
             snap_rptr_hold, snap_seq_hold, snap_eidx_hold, snap_ecnt_hold,
             snap_sts_hold, snap_cyc_hold, snap_stl_hold,
+            snap_wptr_hold, snap_total_busy_lo_hold, snap_total_busy_hi_hold,
+            snap_total_stall_lo_hold, snap_total_stall_hi_hold,
             opb_space_hold, opb_lo_hold, opb_hi_hold,
         ):
             s.attr.add("no_retiming")
@@ -331,6 +340,15 @@ class _EngineCDCBridge(LiteXModule):
         sys_cmdq_terr         = Signal(    reset=0)
         sys_cmdq_cyc          = Signal(32, reset=0)
         sys_cmdq_stl          = Signal(32, reset=0)
+        sys_perf_wptr         = Signal(32, reset=0)
+        sys_total_busy_lo     = Signal(32, reset=0)
+        sys_total_busy_hi     = Signal(32, reset=0)
+        sys_total_stall_lo    = Signal(32, reset=0)
+        sys_total_stall_hi    = Signal(32, reset=0)
+        self.sys_total_busy_lo  = sys_total_busy_lo
+        self.sys_total_busy_hi  = sys_total_busy_hi
+        self.sys_total_stall_lo = sys_total_stall_lo
+        self.sys_total_stall_hi = sys_total_stall_hi
 
         tile_inflight_sys     = Signal()
         tile_req_tog_sys      = Signal()
@@ -455,6 +473,16 @@ class _EngineCDCBridge(LiteXModule):
         opb_sel_lo       = Signal(32)
         opb_sel_hi       = Signal(32)
         opb_pend_mask    = Signal(7)
+        npu_perf_snap_tick_cnt = Signal(10, reset=0)
+        npu_perf_snap_tick     = Signal()
+        npu_slow_dirty_pending = Signal(reset=0)
+        npu_fast_dirty         = Signal()
+        npu_perf_slow_changed  = Signal()
+        npu_snap_chan_idle     = Signal()
+        npu_snap_capture       = Signal()
+        npu_snap_cyc_src       = Signal(32)
+        npu_snap_stl_src       = Signal(32)
+        npu_snap_perf_clear    = Signal()
 
         self.comb += [
             opb_pend_mask.eq(opb_dirty_npu),
@@ -499,18 +527,53 @@ class _EngineCDCBridge(LiteXModule):
             snap_dirty_npu.eq(
                 ~opb_has_pend_npu & ~opb_arm_npu & (opb_req_tog_npu == opb_ack_tog_npu) &
                 (
-                    (npu_engine.cmdq_rptr_o != snap_rptr_hold) |
-                    (npu_engine.cmdq_completed_seq_o != snap_seq_hold) |
-                    (npu_err_cnt != snap_ecnt_hold) |
-                    (npu_live_sts != snap_sts_hold) |
-                    (
-                        ~npu_engine.cmdq_busy_o & ~npu_engine.status.fields.busy &
-                        (
-                            (npu_engine.perf_cycles.status != snap_cyc_hold) |
-                            (npu_engine.perf_stall_cycles.status != snap_stl_hold)
-                        )
-                    )
+                    npu_fast_dirty |
+                    (npu_snap_chan_idle & npu_slow_dirty_pending)
                 )
+            ),
+            npu_fast_dirty.eq(
+                (npu_engine.cmdq_rptr_o != snap_rptr_hold) |
+                (npu_engine.cmdq_completed_seq_o != snap_seq_hold) |
+                (npu_err_cnt != snap_ecnt_hold) |
+                (npu_live_sts != snap_sts_hold) |
+                (npu_wptr_reg != snap_wptr_hold)
+            ),
+            npu_perf_snap_tick.eq(npu_perf_snap_tick_cnt == ((1 << 10) - 1)),
+            npu_perf_slow_changed.eq(
+                (npu_engine.perf_cycles.status != snap_cyc_hold) |
+                (npu_engine.perf_stall_cycles.status != snap_stl_hold) |
+                (npu_engine.total_busy_cycles_lo != snap_total_busy_lo_hold) |
+                (npu_engine.total_busy_cycles_hi != snap_total_busy_hi_hold) |
+                (npu_engine.total_stall_cycles_lo != snap_total_stall_lo_hold) |
+                (npu_engine.total_stall_cycles_hi != snap_total_stall_hi_hold)
+            ),
+            npu_snap_chan_idle.eq(
+                (snap_req_tog_npu == snap_ack_tog_npu) & ~snap_arm_npu
+            ),
+            npu_snap_capture.eq(
+                (rst_state_npu == 0) &
+                (rst_req_tog_npu == rst_ack_tog_npu) &
+                npu_snap_chan_idle & snap_dirty_npu
+            ),
+            npu_snap_cyc_src.eq(
+                Mux(
+                    npu_engine.cmd_ring.active,
+                    npu_engine.cmd_ring.batch_cycles,
+                    npu_engine.perf_cycles.status,
+                )
+            ),
+            npu_snap_stl_src.eq(
+                Mux(
+                    npu_engine.cmd_ring.active,
+                    npu_engine.cmd_ring.batch_stall_cycles,
+                    npu_engine.perf_stall_cycles.status,
+                )
+            ),
+            # Clear per-activation perf only for a new activation starting from idle (stale old
+            # final must not be published under a new wptr); appends while the same CommandRing
+            # batch is busy capture live `batch_cycles` progress immediately.
+            npu_snap_perf_clear.eq(
+                (npu_wptr_reg != snap_wptr_hold) & ~npu_engine.cmd_ring.active
             ),
         ]
 
@@ -520,6 +583,12 @@ class _EngineCDCBridge(LiteXModule):
             cmdq_abrt_npu_buf.eq(0),
             tile_start_npu_d1.eq(0),
             npu_bwe_pulse.eq(0),
+            npu_perf_snap_tick_cnt.eq(npu_perf_snap_tick_cnt + 1),
+            If(npu_snap_capture,
+                npu_slow_dirty_pending.eq(0),
+            ).Elif(npu_perf_snap_tick & npu_perf_slow_changed,
+                npu_slow_dirty_pending.eq(1),
+            ),
 
             If(rst_state_npu == 1,
                 tile_running_npu.eq(0),
@@ -535,6 +604,9 @@ class _EngineCDCBridge(LiteXModule):
                 snap_eidx_hold.eq(0),
                 snap_ecnt_hold.eq(0),
                 snap_sts_hold.eq(0b000010),
+                snap_wptr_hold.eq(0),
+                snap_cyc_hold.eq(0),
+                snap_stl_hold.eq(0),
                 rst_state_npu.eq(2),
             ).Elif(rst_state_npu == 2,
                 tile_running_npu.eq(0),
@@ -641,8 +713,20 @@ class _EngineCDCBridge(LiteXModule):
                     snap_eidx_hold.eq(npu_engine.cmdq_err_idx_o),
                     snap_ecnt_hold.eq(Mux(npu_err_settled & ~npu_cmdq_err_prev, npu_err_cnt + 1, npu_err_cnt)),
                     snap_sts_hold.eq(npu_live_sts),
-                    snap_cyc_hold.eq(npu_engine.perf_cycles.status),
-                    snap_stl_hold.eq(npu_engine.perf_stall_cycles.status),
+                    snap_wptr_hold.eq(npu_wptr_reg),
+                    # A new `wptr` activation must never publish the previous activation's final
+                    # per-activation counts under the new wptr; appends during an active batch
+                    # keep live `batch_cycles` progress instead of being zeroed.
+                    snap_cyc_hold.eq(
+                        Mux(npu_snap_perf_clear, Constant(0, 32), npu_snap_cyc_src)
+                    ),
+                    snap_stl_hold.eq(
+                        Mux(npu_snap_perf_clear, Constant(0, 32), npu_snap_stl_src)
+                    ),
+                    snap_total_busy_lo_hold.eq(npu_engine.total_busy_cycles_lo),
+                    snap_total_busy_hi_hold.eq(npu_engine.total_busy_cycles_hi),
+                    snap_total_stall_lo_hold.eq(npu_engine.total_stall_cycles_lo),
+                    snap_total_stall_hi_hold.eq(npu_engine.total_stall_cycles_hi),
                     snap_arm_npu.eq(1),
                 ),
             ),
@@ -676,6 +760,10 @@ class _EngineCDCBridge(LiteXModule):
         sel_bidx_sys        = Signal(4)
         sel_bval_sys        = Signal(32)
         sel_bclr_mask_sys   = Signal(16)
+        sys_cmdq_cyc_vis    = Signal(32)
+        sys_cmdq_stl_vis    = Signal(32)
+        tile_cyc_vis        = Signal(32)
+        tile_stl_vis        = Signal(32)
 
         bidx_chain = sel_bidx_sys.eq(0)
         for k_i in reversed(range(16)):
@@ -741,8 +829,20 @@ class _EngineCDCBridge(LiteXModule):
             self.status.fields.dma_err.eq(tile_derr_sys),
             self.status.fields.cfg_err.eq(tile_cerr_sys),
             self.status.fields.dma_timeout.eq(tile_terr_sys),
-            self.perf_cycles.status.eq(Mux(use_cmdq_perf_sys, sys_cmdq_cyc, tile_cyc_sys)),
-            self.perf_stall_cycles.status.eq(Mux(use_cmdq_perf_sys, sys_cmdq_stl, tile_stl_sys)),
+            sys_cmdq_cyc_vis.eq(
+                Mux(sys_perf_wptr == self.cmdq_wptr_i, sys_cmdq_cyc, Constant(0, 32))
+            ),
+            sys_cmdq_stl_vis.eq(
+                Mux(sys_perf_wptr == self.cmdq_wptr_i, sys_cmdq_stl, Constant(0, 32))
+            ),
+            tile_cyc_vis.eq(
+                Mux(tile_pend_sys | tile_inflight_sys, Constant(0, 32), tile_cyc_sys)
+            ),
+            tile_stl_vis.eq(
+                Mux(tile_pend_sys | tile_inflight_sys, Constant(0, 32), tile_stl_sys)
+            ),
+            self.perf_cycles.status.eq(Mux(use_cmdq_perf_sys, sys_cmdq_cyc_vis, tile_cyc_vis)),
+            self.perf_stall_cycles.status.eq(Mux(use_cmdq_perf_sys, sys_cmdq_stl_vis, tile_stl_vis)),
 
             self.cmdq_busy_o.eq(eff_cmdq_busy_sys),
             self.cmdq_idle_o.eq(~eff_cmdq_busy_sys & ~(sys_cmdq_err & ~rst_trig_sys)),
@@ -844,9 +944,12 @@ class _EngineCDCBridge(LiteXModule):
                     tile_terr_sys.eq(0),
                     tile_cyc_sys.eq(0),
                     tile_stl_sys.eq(0),
-                    sys_cmdq_cyc.eq(0),
-                    sys_cmdq_stl.eq(0),
                 ),
+                # Reset/abort clears the sys-side per-activation cmdq perf & wptr generation so
+                # reusing the same wptr before a wptr=0 snapshot cannot expose pre-abort cycles.
+                sys_cmdq_cyc.eq(0),
+                sys_cmdq_stl.eq(0),
+                sys_perf_wptr.eq(0),
                 fwd_arm_sys.eq(0),
                 fwd_sent_wptr.eq(0),
                 sys_rptr.eq(0),
@@ -936,6 +1039,11 @@ class _EngineCDCBridge(LiteXModule):
                     sys_cmdq_terr.eq(snap_sts_hold[5]),
                     sys_cmdq_cyc.eq(snap_cyc_hold),
                     sys_cmdq_stl.eq(snap_stl_hold),
+                    sys_perf_wptr.eq(snap_wptr_hold),
+                    sys_total_busy_lo.eq(snap_total_busy_lo_hold),
+                    sys_total_busy_hi.eq(snap_total_busy_hi_hold),
+                    sys_total_stall_lo.eq(snap_total_stall_lo_hold),
+                    sys_total_stall_hi.eq(snap_total_stall_hi_hold),
                     snap_ack_tog_sys.eq(snap_req_tog_sys),
                 ),
             ),
@@ -981,11 +1089,11 @@ class _NativeWriteCDCDrainTracker(LiteXModule):
 class LiteNPUCore(LiteXModule):
     """Unified platform-neutral LiteNPU accelerator IP pairing `TileEngine` (U4) with `TensorDMA` (U5).
 
-    Exposes strictly two clean CSR sub-banks (`self.engine` at `0x00..0xB4` and `self.cmdq` at
-    `0xB8..0xD8`) with zero bare-metal `SchedulerCSR` scratchpad registers and zero per-tile
-    `EventManager` interrupt storm wiring. Top-level `self.irq` strictly equals
-    `((engine.irq_status & engine.irq_enable) != 0)`, directly compatible with PCIe `LitePCIeMSI`,
-    VexRiscv CSR IRQs, and Linux `generic-uio`.
+    Exposes three CSR sub-banks (`self.engine` at `0x00..0xB4`, `self.cmdq` at `0xB8..0xD8`, and
+    `self.info` at `0xDC..0xF8`, bank size `0xFC`) with zero bare-metal `SchedulerCSR` scratchpad
+    registers and zero per-tile `EventManager` interrupt storm wiring. Top-level `self.irq` strictly
+    equals `((engine.irq_status & engine.irq_enable) != 0)`, directly compatible with PCIe
+    `LitePCIeMSI`, VexRiscv CSR IRQs, and Linux `generic-uio`.
     """
 
     def __init__(
@@ -1009,7 +1117,11 @@ class LiteNPUCore(LiteXModule):
         dma_bus_width: int | None      = None,
         axi_id_width: int              = 1,
         drain_lanes_override: int | None = None,
+        sys_clk_hz: int                = 0,
+        npu_clk_hz: int                = 0,
     ):
+        self.sys_clk_hz = coerce_clk_hz(sys_clk_hz, "sys_clk_hz")
+        self.npu_clk_hz = coerce_clk_hz(npu_clk_hz, "npu_clk_hz")
         (void_irq := with_irq)  # Kept for call-site compatibility; W1C `irq_status/irq_enable` is always present.
         del void_irq
         norm_mode = None if mode is None else str(mode).strip().lower()
@@ -1121,12 +1233,32 @@ class LiteNPUCore(LiteXModule):
         self.m_axi = self.dma.m_axi
         self.irq   = Signal()
         self.cmdq  = CommandRingCSR(self.engine, onchip_kb=cfg.onchip_arena_kb)
+        self.info  = EngineInfoCSR(
+            cfg          = cfg,
+            sys_clk_hz   = self.sys_clk_hz,
+            npu_clk_hz   = self.npu_clk_hz,
+            async_cdc    = (clock_domain != "sys"),
+        )
+        if clock_domain == "sys":
+            total_busy_lo  = self.engine.total_busy_cycles_lo
+            total_busy_hi  = self.engine.total_busy_cycles_hi
+            total_stall_lo = self.engine.total_stall_cycles_lo
+            total_stall_hi = self.engine.total_stall_cycles_hi
+        else:
+            total_busy_lo  = self.engine.sys_total_busy_lo
+            total_busy_hi  = self.engine.sys_total_busy_hi
+            total_stall_lo = self.engine.sys_total_stall_lo
+            total_stall_hi = self.engine.sys_total_stall_hi
 
         # # #
 
         self.comb += [
             self.dma.connect_engine(self.npu_engine),
             self.irq.eq(self.engine.irq),
+            self.info.total_busy_cycles_lo.status.eq(total_busy_lo),
+            self.info.total_busy_cycles_hi.status.eq(total_busy_hi),
+            self.info.total_stall_cycles_lo.status.eq(total_stall_lo),
+            self.info.total_stall_cycles_hi.status.eq(total_stall_hi),
         ]
 
 
@@ -1178,6 +1310,63 @@ def _infer_soc_dma_phys_offset(
     return 0
 
 
+def _round_clk_hz_arg(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a numeric frequency in Hz, got {value!r}.")
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"{name} must be finite, got {value!r}.")
+    return int(round(float(value)))
+
+
+def _resolve_add_litenpu_clocks(
+    soc,
+    clock_domain: str,
+    npu_clk_freq,
+    sys_clk_hz,
+    npu_clk_hz,
+) -> tuple[int, int, bool]:
+    """Resolve/validate `sys_clk_hz`, effective `npu_clk_hz`, and async-domain flag for `add_litenpu`."""
+    sys_hz = _round_clk_hz_arg(getattr(soc, "sys_clk_freq", 100_000_000), "soc.sys_clk_freq")
+    if sys_clk_hz not in (None, 0):
+        explicit_sys = _round_clk_hz_arg(sys_clk_hz, "sys_clk_hz")
+        if explicit_sys != sys_hz:
+            raise ValueError(
+                f"add_litenpu sys_clk_hz ({explicit_sys}) must match soc.sys_clk_freq ({sys_hz})."
+            )
+    candidates = []
+    if npu_clk_freq is not None:
+        candidates.append(_round_clk_hz_arg(npu_clk_freq, "npu_clk_freq"))
+    if npu_clk_hz not in (None, 0):
+        candidates.append(_round_clk_hz_arg(npu_clk_hz, "npu_clk_hz"))
+    if candidates:
+        if len(set(candidates)) > 1:
+            raise ValueError(
+                f"Conflicting npu_clk_freq ({candidates[0]}) and npu_clk_hz ({candidates[1]})."
+            )
+        requested_npu = candidates[0]
+    else:
+        requested_npu = None
+    if sys_hz <= 0 or sys_hz > 0xFFFFFFFF:
+        raise ValueError(f"sys_clk_hz ({sys_hz}) must be in [1..0xFFFFFFFF].")
+    if clock_domain == "sys":
+        if requested_npu is not None and requested_npu != sys_hz:
+            raise ValueError(
+                f"npu_clk_freq/npu_clk_hz ({requested_npu}) must equal sys_clk_hz ({sys_hz}) "
+                "when clock_domain='sys' (omit it or pass the same frequency)."
+            )
+        eff_npu_hz = sys_hz
+    else:
+        if requested_npu is None or requested_npu <= 0:
+            raise ValueError(
+                f"clock_domain={clock_domain!r} requires a positive npu_clk_freq/npu_clk_hz."
+            )
+        eff_npu_hz = requested_npu
+    if eff_npu_hz <= 0 or eff_npu_hz > 0xFFFFFFFF:
+        raise ValueError(f"npu_clk_hz ({eff_npu_hz}) must be in [1..0xFFFFFFFF].")
+    return sys_hz, eff_npu_hz, (clock_domain != "sys")
+
+
 def add_litenpu(
     soc,
     name: str = "litenpu",
@@ -1206,11 +1395,15 @@ def add_litenpu(
     norm_max_row_bytes: int = 4096,
     resize_max_pixel_bytes: int = 1024,
     drain_lanes_override: int | None = None,
+    sys_clk_hz: int = 0,
+    npu_clk_hz: int = 0,
 ) -> LiteNPUCore:
     """Attach a `LiteNPUCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance.
 
     `phys_addr_width=None` infers the physical address width from a supplied
     `m_axi.address_width` in AXI mode, or defaults to `PHYS_ADDR_BITS` (48) otherwise.
+    `sys_clk_hz`/`npu_clk_hz` report clocks to the info CSRs (derived from `soc.sys_clk_freq` and
+    `npu_clk_freq`; an explicit non-zero `sys_clk_hz` must match `soc.sys_clk_freq`).
     """
     csr_handler = getattr(soc, "csr", None)
     csr_dw = getattr(csr_handler, "data_width", None)
@@ -1221,6 +1414,10 @@ def add_litenpu(
             f"LiteNPU requires 32-bit atomic CSR writes (soc.csr.data_width == 32, got {csr_dw!r}) "
             "so `cmdq.wptr` doorbell updates and 32-bit CSR registers are never torn by 8-bit CSR subwords."
         )
+
+    sys_hz, eff_npu_hz, _async_cdc = _resolve_add_litenpu_clocks(
+        soc, clock_domain, npu_clk_freq, sys_clk_hz, npu_clk_hz
+    )
 
     if mode == "auto":
         if m_axi is not None:
@@ -1316,6 +1513,8 @@ def add_litenpu(
             clock_domain         = clock_domain,
             axi_id_width         = axi_id_width,
             drain_lanes_override = drain_lanes_override,
+            sys_clk_hz           = sys_hz,
+            npu_clk_hz           = eff_npu_hz,
         )
         soc.add_module(name=name, module=core)
         soc.add_constant(f"{name.upper()}_DMA_AXI")
@@ -1403,6 +1602,8 @@ def add_litenpu(
             with_irq             = with_irq,
             clock_domain         = clock_domain,
             drain_lanes_override = drain_lanes_override,
+            sys_clk_hz           = sys_hz,
+            npu_clk_hz           = eff_npu_hz,
         )
         soc.add_module(name=name, module=core)
         if rd_cdc is not None and wr_cdc is not None:
@@ -1460,6 +1661,8 @@ def add_litenpu(
             fifo_depth           = fifo_depth,
             with_irq             = with_irq,
             drain_lanes_override = drain_lanes_override,
+            sys_clk_hz           = sys_hz,
+            npu_clk_hz           = eff_npu_hz,
         )
         soc.bus.add_master(name=f"{name}_rd", master=wb_rd)
         soc.bus.add_master(name=f"{name}_wr", master=wb_wr)
@@ -1468,9 +1671,6 @@ def add_litenpu(
 
     if with_irq and soc.irq.enabled:
         soc.irq.add(name, use_loc_if_exists=True)
-
-    sys_hz     = int(round(float(getattr(soc, "sys_clk_freq", 100_000_000))))
-    eff_npu_hz = int(round(float(npu_clk_freq))) if npu_clk_freq is not None else sys_hz
 
     prefix = name.upper()
     soc.add_constant(f"{prefix}_HW_ABI_VERSION",      cfg.abi_version)
@@ -1490,6 +1690,8 @@ def add_litenpu(
     soc.add_constant(f"{prefix}_PW_CHUNK_BYTES",         cfg.pw_chunk_bytes)
     soc.add_constant(f"{prefix}_NORM_MAX_ROW_BYTES",     cfg.norm_max_row_bytes)
     soc.add_constant(f"{prefix}_RESIZE_MAX_PIXEL_BYTES", cfg.resize_max_pixel_bytes)
+    soc.add_constant(f"{prefix}_W4_DSP_LANES",           cfg.w4_dsp_lanes)
+    soc.add_constant(f"{prefix}_SMALL_RAM_STYLE",        cfg.small_ram_style)
     soc.add_constant(f"{prefix}_ONCHIP_ARENA_BYTES",  cfg.onchip_arena_bytes)
     soc.add_constant(f"{prefix}_ONCHIP_ARENA_KB",     cfg.onchip_arena_kb)
     soc.add_constant(f"{prefix}_PHYS_ADDR_BITS",      cfg.phys_addr_width)

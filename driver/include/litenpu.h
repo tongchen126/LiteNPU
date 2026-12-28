@@ -16,6 +16,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "litenpu_hw_info.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -516,6 +518,7 @@ LITENPU_API int         litenpu_open_uri(
     litenpu_device_t          **dev_out);
 LITENPU_API void        litenpu_close(litenpu_device_t *dev);
 LITENPU_API int         litenpu_get_device_info(litenpu_device_t *dev, litenpu_device_info_t *info_out);
+LITENPU_API int         litenpu_get_hw_info(litenpu_device_t *dev, litenpu_hw_info_t *out);
 LITENPU_API int         litenpu_get_device_stats(litenpu_device_t *dev, litenpu_device_stats_t *stats_out);
 LITENPU_API uint32_t    litenpu_get_num_cores(const litenpu_device_t *dev);
 

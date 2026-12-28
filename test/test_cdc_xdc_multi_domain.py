@@ -34,8 +34,9 @@ _install_target_cdc_xdc = _CDC["_install_target_cdc_xdc"]
 _cdc_clock_domain = _CDC["_cdc_clock_domain"]
 _CdcClockConfig = _CDC["_CdcClockConfig"]
 
-# SHA-256 of the legacy sys/npu-only constraint output captured before multi-domain support.
-_LEGACY_GOLDEN_SHA256 = "fbf254bff062665691421613a5805c87a9fc390e43cfa94d9c4b2f9bd8f03876"
+# SHA-256 of the legacy sys/npu-only constraint output (including the monotonic lifetime telemetry
+# snapshot registers `snap_wptr_hold`/`sys_perf_wptr` and `snap_total_*_hold`/`sys_total_*`).
+_LEGACY_GOLDEN_SHA256 = "fe00363dcd5cfe4d960a6483e6c3e3cfe90d963c4870d48c3f9b4f9776711c50"
 
 _WORK_ROOT = get_build_dir("test_cdc_xdc_multi_domain")
 
@@ -70,13 +71,17 @@ def _make_core_regs(prefix: str):
     snap_src = [
         ("snap_rptr_hold", 32), ("snap_seq_hold", 32), ("snap_eidx_hold", 32),
         ("snap_ecnt_hold", 16), ("snap_sts_hold", 6), ("snap_cyc_hold", 32),
-        ("snap_stl_hold", 32),
+        ("snap_stl_hold", 32), ("snap_wptr_hold", 32),
+        ("snap_total_busy_lo_hold", 32), ("snap_total_busy_hi_hold", 32),
+        ("snap_total_stall_lo_hold", 32), ("snap_total_stall_hi_hold", 32),
     ]
     snap_dst = [
         ("sys_rptr", 32), ("sys_completed_seq", 32), ("sys_err_idx", 32),
         ("sys_err_cnt", 16), ("sys_cmdq_busy_snap", 1), ("sys_cmdq_err", 1),
         ("sys_cmdq_derr", 1), ("sys_cmdq_cerr", 1), ("sys_cmdq_terr", 1),
-        ("sys_cmdq_cyc", 32), ("sys_cmdq_stl", 32),
+        ("sys_cmdq_cyc", 32), ("sys_cmdq_stl", 32), ("sys_perf_wptr", 32),
+        ("sys_total_busy_lo", 32), ("sys_total_busy_hi", 32),
+        ("sys_total_stall_lo", 32), ("sys_total_stall_hi", 32),
     ]
     for name, width in snap_src:
         regs.append((f"{prefix}engine_{name}", width, "npu"))
@@ -387,6 +392,25 @@ class TestLegacyRegression(_CdcTestBase):
             any(line.startswith("set_max_delay 8.000 -datapath_only")
                 and "*storage_10_reg*" in line for line in outlines)
         )
+        # Extended snapshot bus constraints include the new monotonic telemetry/wptr registers.
+        self.assertTrue(any(
+            line.startswith("set_max_delay 8.000 -datapath_only")
+            and "engine_snap_wptr_hold_reg" in line
+            and "engine_sys_perf_wptr_reg" in line
+            for line in outlines
+        ))
+        for hold_name, sys_name in (
+            ("snap_total_busy_lo_hold",  "sys_total_busy_lo"),
+            ("snap_total_busy_hi_hold",  "sys_total_busy_hi"),
+            ("snap_total_stall_lo_hold", "sys_total_stall_lo"),
+            ("snap_total_stall_hi_hold", "sys_total_stall_hi"),
+        ):
+            self.assertTrue(any(
+                line.startswith("set_max_delay 8.000 -datapath_only")
+                and f"engine_{hold_name}_reg" in line
+                and f"engine_{sys_name}_reg" in line
+                for line in outlines
+            ), hold_name)
 
     def test_legacy_strict_rejections(self) -> None:
         # Unknown port base remains rejected in legacy mode.

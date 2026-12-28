@@ -5,7 +5,7 @@
  * Copyright (c) 2026 LiteNPU Contributors
  *
  * Raw kernel telemetry snapshot (`NPU_IOC_QUERY_TELEMETRY`), per-open-file client
- * listing (`NPU_IOC_QUERY_CLIENTS`), and sampled per-core busy-cycle attribution.
+ * listing (`NPU_IOC_QUERY_CLIENTS`), and hot-path per-core busy-cycle attribution.
  */
 
 #include <linux/errno.h>
@@ -18,87 +18,80 @@
 #include "npu_drv.h"
 
 /*
- * Sampled per-core busy-cycle attribution.
+ * Hot-path per-core busy-cycle attribution watermark.
  *
- * `npu_kernel_sample_core_cycles()` folds each core's monotonic hardware cycle
- * counter into its cumulative total under `nd->irq_lock`; the per-core delta
- * since the previous telemetry/clients query is then attributed under
- * `nd->obj_lock` to the owning open file of the oldest pending in-flight client
- * job (lowest `job_id`) on that core. If several clients have pending jobs on
- * the same core, the oldest one receives the sampled delta; if no client has a
- * pending job on that core, the delta is discarded. The first query establishes
- * the baseline and attributes zero cycles. A negative/backward delta resets the
- * baseline and attributes zero cycles. Sampling always happens before taking
- * `obj_lock`, so `irq_lock` and `obj_lock` are never nested.
+ * `npu_sample_core_cycles()` folds each core's counters into its cumulative
+ * software-lifetime total under `nd->irq_lock`. With `INFO_HW_INFO` monotonic
+ * telemetry the returned value is the monotonic accumulated lifetime total over
+ * the hardware `TOTAL_BUSY_CYCLES` counters; legacy bitstreams accumulate the
+ * 32-bit per-activation `PERF_CYCLES` deltas instead. Either way the value passed
+ * here is cumulative and non-decreasing across activations/resets.
  *
- * Pending fence items are read as a lock-free snapshot using `READ_ONCE()`;
- * this is best-effort telemetry, not a job-accounting synchronization point.
+ * Fence wait/poll, drain, and closing-file release advance the core's cursor
+ * (`nd->telemetry_attr_hw_cycles[core_id]`) under `nd->obj_lock` when the sampled
+ * cumulative total is strictly greater than the previous cursor. The delta since
+ * the previous cursor is credited to the open file owning the oldest pending
+ * (not-done, lowest `job_id`) HW fence item on that core, unless `allow_credit` is
+ * false or no non-closing owner exists. With no owner, or when discarding, the
+ * cursor still advances so old cycles can never be credited to a future client.
+ * A non-increasing (equal or stale/out-of-order) sample leaves the cursor unchanged
+ * and credits no cycles, so a stale sample can never rewind the watermark and
+ * cause later deltas to be double-credited.
+ *
+ * Sampling happens before taking `obj_lock`, so `irq_lock` and `obj_lock` are never
+ * nested. Query ioctls are pure reads and never call this helper or mutate cursors
+ * or client counters.
  */
-static void npu_telemetry_update_attribution(struct npu_dev *nd)
+void npu_telemetry_sync_core(struct npu_dev *nd, u32 core_id, u64 cur_total_hw,
+			     bool allow_credit)
 {
-	u64 cur_hw[NPU_UAPI_MAX_CORES];
-	u32 ncores;
-	u32 c;
+	struct npu_file *fp;
+	struct npu_file *owner = NULL;
+	struct npu_fence_entry *fe;
+	u64 best_job_id = 0ULL;
+	u64 prev;
+	u64 delta;
+	u32 i;
 
-	if (!nd)
+	if (!nd || core_id >= LITENPU_MAX_CORES || core_id >= nd->num_cores)
 		return;
 
-	memset(cur_hw, 0, sizeof(cur_hw));
-	ncores = nd->num_cores;
-	if (ncores > NPU_UAPI_MAX_CORES)
-		ncores = NPU_UAPI_MAX_CORES;
-
-	for (c = 0u; c < ncores; ++c)
-		npu_kernel_sample_core_cycles(nd, c, &cur_hw[c], NULL);
-
 	mutex_lock(&nd->obj_lock);
-	if (!nd->telemetry_attr_valid) {
-		for (c = 0u; c < LITENPU_MAX_CORES; ++c)
-			nd->telemetry_attr_hw_cycles[c] = (c < ncores) ? cur_hw[c] : 0ULL;
-		nd->telemetry_attr_valid = true;
+	prev = nd->telemetry_attr_hw_cycles[core_id];
+	if (cur_total_hw <= prev) {
+		/* Stale/equal sample: never rewind the watermark or credit cycles. */
 		mutex_unlock(&nd->obj_lock);
 		return;
 	}
+	nd->telemetry_attr_hw_cycles[core_id] = cur_total_hw;
+	if (!allow_credit) {
+		mutex_unlock(&nd->obj_lock);
+		return;
+	}
+	delta = cur_total_hw - prev;
 
-	for (c = 0u; c < ncores; ++c) {
-		u64 prev = nd->telemetry_attr_hw_cycles[c];
-		u64 cur  = cur_hw[c];
-		u64 delta = 0ULL;
-		struct npu_file *fp;
-		struct npu_file *owner = NULL;
-		struct npu_fence_entry *fe;
-		u64 best_job_id = 0ULL;
-		u32 i;
-
-		nd->telemetry_attr_hw_cycles[c] = cur;
-		if (cur >= prev)
-			delta = cur - prev;
-		if (delta == 0ULL)
+	list_for_each_entry(fp, &nd->file_list, file_node) {
+		if (READ_ONCE(fp->closing))
 			continue;
-
-		list_for_each_entry(fp, &nd->file_list, file_node) {
-			if (READ_ONCE(fp->closing))
+		list_for_each_entry(fe, &fp->fence_list, file_node) {
+			if (!fe->hw_fences)
 				continue;
-			list_for_each_entry(fe, &fp->fence_list, file_node) {
-				if (!fe->hw_fences)
-					continue;
-				for (i = 0u; i < fe->num_hw_fences; ++i) {
-					struct npu_hw_fence_item *item = &fe->hw_fences[i];
+			for (i = 0u; i < fe->num_hw_fences; ++i) {
+				struct npu_hw_fence_item *item = &fe->hw_fences[i];
 
-					if (READ_ONCE(item->done))
-						continue;
-					if (item->fence.core_id != c)
-						continue;
-					if (!owner || item->fence.job_id < best_job_id) {
-						owner = fp;
-						best_job_id = item->fence.job_id;
-					}
+				if (READ_ONCE(item->done))
+					continue;
+				if (item->fence.core_id != core_id)
+					continue;
+				if (!owner || item->fence.job_id < best_job_id) {
+					owner = fp;
+					best_job_id = item->fence.job_id;
 				}
 			}
 		}
-		if (owner)
-			atomic64_add((s64)delta, &owner->per_core_busy_cycles[c]);
 	}
+	if (owner)
+		atomic64_add((s64)delta, &owner->per_core_busy_cycles[core_id]);
 	mutex_unlock(&nd->obj_lock);
 }
 
@@ -127,8 +120,6 @@ long npu_ioctl_query_telemetry(struct npu_file *nf, unsigned long arg)
 	rc = litenpu_get_device_stats(nd->ldev, &st);
 	if (rc != LITENPU_OK)
 		return npu_errno_from_litenpu(rc);
-
-	npu_telemetry_update_attribution(nd);
 
 	memset(&ioc, 0, sizeof(ioc));
 	ioc.abi_version = NPU_UAPI_ABI_VERSION;
@@ -200,8 +191,6 @@ long npu_ioctl_query_clients(struct npu_file *nf, unsigned long arg)
 		return -EINVAL;
 	if (q.max_clients > 0u && q.clients_ptr == 0ULL)
 		return -EINVAL;
-
-	npu_telemetry_update_attribution(nd);
 
 	if (q.max_clients > 0u) {
 		recs = kvmalloc_array(q.max_clients, sizeof(*recs), GFP_KERNEL);

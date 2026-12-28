@@ -187,6 +187,10 @@ static int mock_ioctl(int fd, unsigned long req, ...)
         snprintf(info->name, sizeof(info->name), "mock-npu-w4");
         return 0;
     }
+    if (req == NPU_IOC_QUERY_HW_INFO) {
+        errno = ENOTTY;
+        return -1;
+    }
     if (req == NPU_IOC_BO_CREATE) {
         struct npu_ioc_bo_create *c = (struct npu_ioc_bo_create *)arg;
         c->handle = g_next_bo_handle++;

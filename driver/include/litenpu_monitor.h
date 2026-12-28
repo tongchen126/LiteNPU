@@ -17,6 +17,8 @@
 
 #include <stdint.h>
 
+#include "litenpu_hw_info.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -170,6 +172,13 @@ LITENPU_API void litenpu_monitor_close(litenpu_monitor_t *mon);
 
 /* Copy the device's cached static information. Null pointers return `LITENPU_ERR_NULL_PTR`. */
 LITENPU_API int litenpu_monitor_get_info(litenpu_monitor_t *mon, litenpu_monitor_info_t *info_out);
+
+/*
+ * Copy the cached hardware information captured when the monitor handle was opened.
+ * For legacy kernels without `NPU_IOC_QUERY_HW_INFO`, `info_flags` and clocks are 0.
+ * Null pointers return `LITENPU_ERR_NULL_PTR`.
+ */
+LITENPU_API int litenpu_monitor_get_hw_info(litenpu_monitor_t *mon, litenpu_hw_info_t *out);
 
 /*
  * Query a device telemetry snapshot. The snapshot is zeroed before filling.

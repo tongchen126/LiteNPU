@@ -889,7 +889,9 @@ static int diag_list_cards(bool enable_irqs)
         char bdf_buf[64];
         litenpu_device_t *dev = NULL;
         litenpu_device_info_t info;
+        litenpu_hw_info_t hw_info;
         litenpu_device_stats_t stats;
+        bool hw_clocks = false;
         int rc;
 
         diag_resolve_sysfs_bdf(cands[k].sys_name, bdf_buf, sizeof(bdf_buf));
@@ -908,10 +910,17 @@ static int diag_list_cards(bool enable_irqs)
             litenpu_close(dev);
             continue;
         }
+        memset(&hw_info, 0, sizeof(hw_info));
+        if (litenpu_get_hw_info(dev, &hw_info) == LITENPU_OK &&
+            (hw_info.info_flags & LITENPU_HW_INFO_FLAG_CLOCKS_VALID) != 0u &&
+            hw_info.npu_clk_hz > 0ULL &&
+            hw_info.sys_clk_hz > 0ULL) {
+            hw_clocks = true;
+        }
         (void)litenpu_get_device_stats(dev, &stats);
 
         printf("[DIAG] CARD dev=%s bdf=%s name=%s cores=%u tile=%ux%ux%u"
-               " feat=0x%08X mem_total=%" PRIu64 " mem_free=%" PRIu64 " completed=%" PRIu64 "\n",
+               " feat=0x%08X mem_total=%" PRIu64 " mem_free=%" PRIu64 " completed=%" PRIu64,
                cands[k].dev_path,
                bdf_buf,
                (info.name[0] != '\0') ? info.name : "litenpu",
@@ -923,6 +932,12 @@ static int diag_list_cards(bool enable_irqs)
                info.mem_total_bytes,
                info.mem_free_bytes,
                stats.completed_jobs);
+        if (hw_clocks) {
+            printf(" npu_clk_hz=%" PRIu64 " sys_clk_hz=%" PRIu64,
+                   hw_info.npu_clk_hz,
+                   hw_info.sys_clk_hz);
+        }
+        printf("\n");
         litenpu_close(dev);
     }
 
@@ -944,7 +959,9 @@ int main(int argc, char **argv)
     litenpu_device_cfg_t cfg;
     litenpu_device_t *dev = NULL;
     litenpu_device_info_t info;
+    litenpu_hw_info_t hw_info;
     litenpu_device_stats_t stats;
+    bool hw_clocks = false;
     uint32_t c;
 
     for (i = 1; i < argc; ++i) {
@@ -1035,13 +1052,27 @@ int main(int argc, char **argv)
         uint64_t int8_ops  = 2ULL * int8_macs;
         uint64_t w4a8_macs = ((info.feature_mask & LITENPU_FEAT_LOWBIT) != 0u) ? (2ULL * int8_macs) : 0ULL;
 
-        printf("[DIAG] DEVICE: uri=%s name=%s irq=%s cores=%u abi=v%u drv=0x%08X\n",
+        memset(&hw_info, 0, sizeof(hw_info));
+        if (litenpu_get_hw_info(dev, &hw_info) == LITENPU_OK &&
+            (hw_info.info_flags & LITENPU_HW_INFO_FLAG_CLOCKS_VALID) != 0u &&
+            hw_info.npu_clk_hz > 0ULL &&
+            hw_info.sys_clk_hz > 0ULL) {
+            hw_clocks = true;
+        }
+
+        printf("[DIAG] DEVICE: uri=%s name=%s irq=%s cores=%u abi=v%u drv=0x%08X",
                opened_uri,
                info.name[0] != '\0' ? info.name : "litenpu",
                enable_irqs ? "enabled" : "disabled",
                info.num_cores,
                info.abi_version,
                info.drv_version);
+        if (hw_clocks) {
+            printf(" npu_clk_hz=%" PRIu64 " sys_clk_hz=%" PRIu64,
+                   hw_info.npu_clk_hz,
+                   hw_info.sys_clk_hz);
+        }
+        printf("\n");
         printf("[DIAG] MEMORY: type=%s address_bits=%u mem_total_bytes=%" PRIu64
                " (%" PRIu64 " MiB) mem_free_bytes=%" PRIu64 "\n",
                (info.mem_is_device_local != 0u) ? "device-local-vram" : "shared-dram(zero-copy)",

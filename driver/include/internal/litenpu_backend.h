@@ -66,6 +66,10 @@ typedef struct {
     uint64_t           onchip_bytes;        /* `onchip_kb * 1024ULL` */
     uint64_t           vram_bytes;          /* `{VRAM_BYTES_HI, VRAM_BYTES_LO}` (`0xB0..0xB4`) */
     litenpu_dev_addr_t dma_phys_offset;     /* CPU phys -> DMA offset (e.g. `0x40000000ULL` on LiteDRAM NativePort) */
+    uint32_t           info_flags;          /* Decoded `INFO_HW_INFO` flags (0 = legacy/invalid) */
+    uint64_t           npu_clk_hz;          /* `INFO_NPU_CLK_HZ` (0 when invalid) */
+    uint64_t           sys_clk_hz;          /* `INFO_SYS_CLK_HZ` (0 when invalid) */
+    uint32_t           hw_config_id;        /* `INFO_HW_CONFIG_ID` (0 when invalid) */
 } litenpu_core_caps_t;
 
 static inline void litenpu_decode_core_caps_csrs(
@@ -107,6 +111,10 @@ static inline void litenpu_decode_core_caps_csrs(
     out->onchip_bytes        = (uint64_t)eff_kb * 1024ULL;
     out->vram_bytes          = (((uint64_t)vram_hi) << 32) | (uint64_t)vram_lo;
     out->dma_phys_offset     = dma_phys_offset;
+    out->info_flags          = 0u;
+    out->npu_clk_hz          = 0ULL;
+    out->sys_clk_hz          = 0ULL;
+    out->hw_config_id        = 0u;
 
     if (out->phys_addr_bits == 0u) {
         out->phys_addr_bits = (uint8_t)LITENPU_PHYS_ADDR_BITS;
@@ -117,6 +125,38 @@ static inline void litenpu_decode_core_caps_csrs(
     }
     if (out->max_ring_order == 0u) {
         out->max_ring_order = (uint8_t)LITENPU_CMDQ_MAX_RING_ORDER;
+    }
+}
+
+/*
+ * Decode the read-only hardware INFO CSR block (`0xDC..0xE8`) into per-core caps.
+ * ABI version != 1 (legacy bitstream / zero-initialized fake info) clears the info
+ * fields to zero instead of guessing clocks or a configuration id.
+ */
+static inline void litenpu_decode_hw_info_csrs(
+    uint32_t             info_hw_info,
+    uint32_t             npu_clk_hz,
+    uint32_t             sys_clk_hz,
+    uint32_t             hw_config_id,
+    litenpu_core_caps_t *out)
+{
+    uint32_t abi_version;
+
+    if (out == NULL) {
+        return;
+    }
+    abi_version = (info_hw_info >> LITENPU_INFO_ABI_VERSION_SHIFT) &
+                  LITENPU_INFO_ABI_VERSION_MASK;
+    if (abi_version == LITENPU_INFO_ABI_VERSION) {
+        out->info_flags   = info_hw_info & LITENPU_INFO_FLAGS_MASK;
+        out->npu_clk_hz   = (uint64_t)npu_clk_hz;
+        out->sys_clk_hz   = (uint64_t)sys_clk_hz;
+        out->hw_config_id = hw_config_id;
+    } else {
+        out->info_flags   = 0u;
+        out->npu_clk_hz   = 0ULL;
+        out->sys_clk_hz   = 0ULL;
+        out->hw_config_id = 0u;
     }
 }
 
@@ -207,7 +247,7 @@ typedef struct litenpu_backend_ops {
     uint32_t (*get_num_cores)(void *bctx);
     int      (*get_core_topology)(void *bctx, uint32_t core_id, litenpu_core_caps_t *out);
 
-    /* 32-bit CSR MMIO accessors (`reg_offset` in `0x00..0xD8` from `litenpu_hw_regs.h`). */
+    /* 32-bit CSR MMIO accessors (`reg_offset` in `0x00..0xF8` from `litenpu_hw_regs.h`). */
     uint32_t (*reg_read32)(void *bctx, uint32_t core_id, uint32_t reg_offset);
     void     (*reg_write32)(void *bctx, uint32_t core_id, uint32_t reg_offset, uint32_t val);
 

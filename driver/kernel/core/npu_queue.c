@@ -19,6 +19,25 @@
 
 #include "npu_drv.h"
 
+/*
+ * Standalone host harnesses that compile only `npu_queue.c` do not link
+ * `npu_telemetry.c`; keep the reference weak and skip the call when unresolved.
+ * The kernel module and combined harnesses resolve the strong definition.
+ */
+extern void npu_telemetry_sync_core(struct npu_dev *nd, u32 core_id,
+				    u64 cur_total_hw, bool allow_credit)
+	__attribute__((weak));
+
+static inline void npu_queue_sync_telemetry(struct npu_dev *nd, u32 core_id,
+					    u64 cur_total_hw, bool allow_credit)
+{
+	void (*sync_fn)(struct npu_dev *, u32, u64, bool) =
+		npu_telemetry_sync_core;
+
+	if (sync_fn)
+		sync_fn(nd, core_id, cur_total_hw, allow_credit);
+}
+
 int npu_errno_from_litenpu(int rc)
 {
 	switch (rc) {
@@ -62,11 +81,11 @@ int npu_errno_from_litenpu(int rc)
 /*
  * Fold the current HW cycle counters into the cumulative per-core totals.
  *
- * Hardware `PERF_CYCLES` / `PERF_STALL_CYCLES` expose the per-CommandRing-activation
- * `batch_cycles` / `batch_stall_cycles` registers: they count from 0 on each IDLE -> ACTIVE
+ * Legacy bitstreams (`INFO_HW_INFO` absent/zero) expose `PERF_CYCLES` /
+ * `PERF_STALL_CYCLES` as per-CommandRing-activation `batch_cycles` /
+ * `batch_stall_cycles` registers: they count from 0 on each IDLE -> ACTIVE
  * activation, stop at the final value when the ring returns to IDLE, and are cleared by
  * `CMDQ_CTRL_ABORT` / `CTRL_SOFT_RESET`. They are therefore *not* monotonic across activations.
- *
  * Within one activation the 32-bit counter may wrap; a modulo-2^32 delta between normal
  * poll-interval samples is exact. Activation starts and resets zero `last_perf_cyc` /
  * `last_stall_cyc` via `npu_core_cycles_guarded_reg_write()` (the kernel MMIO write path used
@@ -76,9 +95,38 @@ int npu_errno_from_litenpu(int rc)
  * (`cur`) is accumulated instead of wrapping the software delta by ~2^32. This heuristic
  * assumes a poll interval far below 2^31 cycles (~21 s at 100 MHz).
  *
+ * New bitstreams advertising `INFO_HW_INFO.ABI_VERSION == 1` and
+ * `INFO_MONOTONIC_TELEMETRY` expose 64-bit monotonic lifetime totals via
+ * `TOTAL_BUSY_CYCLES_{LO,HI}` / `TOTAL_STALL_CYCLES_{LO,HI}`. In that mode each sample reads
+ * the raw 64-bit counter with a hi-lo-hi retry (`litenpu_read_csr_u64_safe`, max 4 attempts),
+ * accumulates `raw - last` (or `raw` after a hardware hard reset where `raw < last`) into the
+ * software-lifetime totals, and never resets its baseline on doorbell/abort/soft-reset writes.
+ *
  * Caller holds `nd->irq_lock`; the CSR reads are inside the lock so a concurrent sample / reset
  * cannot interleave between read and delta update.
  */
+struct npu_csr_read_ctx {
+	struct npu_dev *nd;
+	u32             core_id;
+};
+
+static u32 npu_csr_read_cb(void *ctx, u32 offset)
+{
+	struct npu_csr_read_ctx *c = (struct npu_csr_read_ctx *)ctx;
+
+	return c->nd->transport->reg_read32(c->nd, c->core_id, offset);
+}
+
+static u64 npu_read_total_cycles64(struct npu_dev *nd, u32 core_id,
+				   u32 lo_off, u32 hi_off)
+{
+	struct npu_csr_read_ctx c;
+
+	c.nd = nd;
+	c.core_id = core_id;
+	return litenpu_read_csr_u64_safe(npu_csr_read_cb, &c, lo_off, hi_off);
+}
+
 static void npu_sample_core_cycles_locked(struct npu_dev *nd, u32 core_id,
 					  u64 *total_hw_out, u64 *total_stall_out)
 {
@@ -87,6 +135,34 @@ static void npu_sample_core_cycles_locked(struct npu_dev *nd, u32 core_id,
 	u32 cur_stall;
 	u32 delta_perf;
 	u32 delta_stall;
+
+	if (chw->monotonic_telemetry) {
+		u64 raw_hw;
+		u64 raw_stall;
+		u64 delta_hw;
+		u64 delta_stall;
+
+		raw_hw = npu_read_total_cycles64(
+			nd, core_id, LITENPU_REG_TOTAL_BUSY_CYCLES_LO,
+			LITENPU_REG_TOTAL_BUSY_CYCLES_HI);
+		raw_stall = npu_read_total_cycles64(
+			nd, core_id, LITENPU_REG_TOTAL_STALL_CYCLES_LO,
+			LITENPU_REG_TOTAL_STALL_CYCLES_HI);
+		delta_hw = (raw_hw < chw->last_total_hw_cycles) ?
+			   raw_hw : (raw_hw - chw->last_total_hw_cycles);
+		delta_stall = (raw_stall < chw->last_total_stall_cycles) ?
+			      raw_stall :
+			      (raw_stall - chw->last_total_stall_cycles);
+		chw->last_total_hw_cycles = raw_hw;
+		chw->last_total_stall_cycles = raw_stall;
+		chw->total_hw_cycles    += delta_hw;
+		chw->total_stall_cycles += delta_stall;
+		if (total_hw_out)
+			*total_hw_out = chw->total_hw_cycles;
+		if (total_stall_out)
+			*total_stall_out = chw->total_stall_cycles;
+		return;
+	}
 
 	cur_perf  = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_CYCLES);
 	cur_stall = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_STALL_CYCLES);
@@ -194,6 +270,15 @@ bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
 
 	chw = &nd->cores[core_id];
 	spin_lock_irqsave(&nd->irq_lock, flags);
+	if (chw->monotonic_telemetry) {
+		/*
+		 * Lifetime monotonic totals are independent of per-activation resets:
+		 * preserve the write path without sampling or resetting the baseline.
+		 */
+		nd->transport->reg_write32(nd, core_id, offset, val);
+		spin_unlock_irqrestore(&nd->irq_lock, flags);
+		return true;
+	}
 	if (is_wptr) {
 		cmdq_st = nd->transport->reg_read32(nd, core_id, LITENPU_REG_CMDQ_STATUS);
 		rptr = nd->transport->reg_read32(nd, core_id, LITENPU_REG_CMDQ_RPTR);
@@ -282,6 +367,9 @@ int npu_queue_init(struct npu_dev *nd)
 		nd->cores[c].total_hw_cycles   = 0ULL;
 		nd->cores[c].total_stall_cycles = 0ULL;
 	}
+	for (c = 0u; c < LITENPU_MAX_CORES; ++c)
+		nd->telemetry_attr_hw_cycles[c] = 0ULL;
+	nd->telemetry_attr_valid = false;
 
 	rc = litenpu_get_device_info(nd->ldev, &info);
 	if (rc != LITENPU_OK) {
@@ -321,6 +409,90 @@ int npu_queue_init(struct npu_dev *nd)
 			}
 			if (caps.onchip_bytes < nd->onchip_per_core_bytes)
 				nd->onchip_per_core_bytes = caps.onchip_bytes;
+		}
+	}
+
+	/*
+	 * Probe the read-only INFO CSR block per core. All-valid and mutually consistent
+	 * cores select monotonic lifetime telemetry; partial/inconsistent INFO data fails
+	 * closed; all-invalid INFO (legacy bitstream) keeps the legacy PERF_* heuristic.
+	 * Initialize the monotonic baseline from raw TOTAL_* at probe so stats start at 0.
+	 */
+	{
+		bool any_valid = false;
+		bool all_valid = true;
+		bool mismatch = false;
+		u32 ref_flags = 0u;
+		u32 ref_npu_clk = 0u;
+		u32 ref_sys_clk = 0u;
+		u32 ref_config_id = 0u;
+		bool monotonic;
+
+		for (c = 0u; c < nd->num_cores && c < LITENPU_MAX_CORES; ++c) {
+			u32 raw;
+			u32 flags;
+			u32 npu_clk;
+			u32 sys_clk;
+			u32 config_id;
+			bool valid;
+
+			if (!nd->transport || !nd->transport->reg_read32) {
+				all_valid = false;
+				continue;
+			}
+			raw = nd->transport->reg_read32(
+				nd, c, LITENPU_REG_INFO_HW_INFO);
+			valid = (((raw >> LITENPU_INFO_ABI_VERSION_SHIFT) &
+				  LITENPU_INFO_ABI_VERSION_MASK) ==
+				 LITENPU_INFO_ABI_VERSION);
+			if (!valid) {
+				all_valid = false;
+				continue;
+			}
+			flags = raw & LITENPU_INFO_FLAGS_MASK;
+			npu_clk = nd->transport->reg_read32(
+				nd, c, LITENPU_REG_INFO_NPU_CLK_HZ);
+			sys_clk = nd->transport->reg_read32(
+				nd, c, LITENPU_REG_INFO_SYS_CLK_HZ);
+			config_id = nd->transport->reg_read32(
+				nd, c, LITENPU_REG_INFO_HW_CONFIG_ID);
+			if (!any_valid) {
+				any_valid = true;
+				ref_flags = flags;
+				ref_npu_clk = npu_clk;
+				ref_sys_clk = sys_clk;
+				ref_config_id = config_id;
+			} else if (flags != ref_flags ||
+				   npu_clk != ref_npu_clk ||
+				   sys_clk != ref_sys_clk ||
+				   config_id != ref_config_id) {
+				mismatch = true;
+			}
+		}
+		if (any_valid && (!all_valid || mismatch)) {
+			litenpu_close(nd->ldev);
+			nd->ldev = NULL;
+			return npu_errno_from_litenpu(
+				LITENPU_ERR_HW_CAPS_MISMATCH);
+		}
+		monotonic = any_valid &&
+			    ((ref_flags & LITENPU_INFO_MONOTONIC_TELEMETRY) != 0u);
+		for (c = 0u; c < nd->num_cores && c < LITENPU_MAX_CORES; ++c) {
+			struct npu_core_hw *chw = &nd->cores[c];
+
+			chw->monotonic_telemetry = monotonic;
+			chw->last_perf_cyc = 0u;
+			chw->last_stall_cyc = 0u;
+			chw->total_hw_cycles = 0ULL;
+			chw->total_stall_cycles = 0ULL;
+			chw->last_total_hw_cycles = monotonic ?
+				npu_read_total_cycles64(
+					nd, c, LITENPU_REG_TOTAL_BUSY_CYCLES_LO,
+					LITENPU_REG_TOTAL_BUSY_CYCLES_HI) : 0ULL;
+			chw->last_total_stall_cycles = monotonic ?
+				npu_read_total_cycles64(
+					nd, c, LITENPU_REG_TOTAL_STALL_CYCLES_LO,
+					LITENPU_REG_TOTAL_STALL_CYCLES_HI) : 0ULL;
 		}
 	}
 
@@ -494,6 +666,19 @@ static bool npu_fence_unregister(struct npu_file *nf, struct npu_fence_entry *fe
 	return removed;
 }
 
+static bool npu_fence_owner_live(struct npu_dev *nd, struct npu_fence_entry *fe)
+{
+	struct npu_file *owner = READ_ONCE(fe->owner);
+	bool live;
+
+	if (!nd || !owner)
+		return false;
+	mutex_lock(&nd->obj_lock);
+	live = !READ_ONCE(owner->closing) && !list_empty(&fe->file_node);
+	mutex_unlock(&nd->obj_lock);
+	return live;
+}
+
 /* Wait for (and consume) every still-pending HW fence so no job can touch `fe`'s BOs afterwards. */
 static void npu_fence_drain_hw(struct npu_dev *nd, struct npu_fence_entry *fe)
 {
@@ -506,8 +691,16 @@ static void npu_fence_drain_hw(struct npu_dev *nd, struct npu_fence_entry *fe)
 		if (item->done)
 			continue;
 		(void)litenpu_wait(nd->ldev, item->fence, 5000u);
-		if (item->fence.core_id < nd->num_cores)
-			npu_sample_core_cycles(nd, item->fence.core_id, NULL, NULL);
+		if (item->fence.core_id < nd->num_cores) {
+			u64 cur_hw = 0ULL;
+			bool allow_credit;
+
+			npu_sample_core_cycles(nd, item->fence.core_id,
+					       &cur_hw, NULL);
+			allow_credit = npu_fence_owner_live(nd, fe);
+			npu_queue_sync_telemetry(nd, item->fence.core_id, cur_hw,
+						 allow_credit);
+		}
 		item->done = true;
 	}
 	mutex_unlock(&fe->lock);
@@ -778,8 +971,10 @@ static bool npu_poll_fence_entry(struct npu_dev *nd, struct npu_fence_entry *fe,
 			 * still pending) also keeps long activations incrementally accumulated
 			 * across 32-bit counter wrap.
 			 */
-			if (cid < nd->num_cores)
+			if (cid < nd->num_cores) {
 				npu_sample_core_cycles(nd, cid, &cur_hw, &cur_st);
+				npu_queue_sync_telemetry(nd, cid, cur_hw, true);
+			}
 			prc = litenpu_poll(nd->ldev, item->fence);
 
 			if (prc == LITENPU_POLL_DONE || prc < 0) {
@@ -885,6 +1080,62 @@ long npu_ioctl_query_device(struct npu_file *nf, unsigned long arg)
 	return 0;
 }
 
+long npu_ioctl_query_hw_info(struct npu_file *nf, unsigned long arg)
+{
+	struct npu_dev *nd = nf ? nf->nd : NULL;
+	struct npu_ioc_hw_info ioc;
+	litenpu_hw_info_t hi;
+	int rc;
+
+	if (!nd || !nd->ldev)
+		return -ENODEV;
+	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
+		return -EFAULT;
+	if (ioc.abi_version != NPU_UAPI_ABI_VERSION ||
+	    ioc.struct_size != (u32)sizeof(ioc))
+		return -EINVAL;
+
+	memset(&hi, 0, sizeof(hi));
+	rc = litenpu_get_hw_info(nd->ldev, &hi);
+	if (rc != LITENPU_OK)
+		return npu_errno_from_litenpu(rc);
+
+	memset(&ioc, 0, sizeof(ioc));
+	ioc.abi_version            = NPU_UAPI_ABI_VERSION;
+	ioc.struct_size            = (u32)sizeof(ioc);
+	ioc.info_flags             = hi.info_flags;
+	ioc.num_cores              = hi.num_cores;
+	ioc.hw_abi_version         = hi.hw_abi_version;
+	ioc.drv_version            = hi.drv_version ? hi.drv_version :
+				     LITENPU_DRV_VERSION;
+	ioc.tile_m                 = hi.tile_m;
+	ioc.tile_n                 = hi.tile_n;
+	ioc.tile_k                 = hi.tile_k;
+	ioc.simd_k                 = hi.simd_k;
+	ioc.lanes_n                = hi.lanes_n;
+	ioc.dma_bytes              = hi.dma_bytes;
+	ioc.feature_mask           = hi.feature_mask;
+	ioc.feature_mask_any       = hi.feature_mask_any;
+	ioc.dtype_mask             = hi.dtype_mask;
+	ioc.cmdq_fifo_depth        = hi.cmdq_fifo_depth;
+	ioc.max_ring_order         = hi.max_ring_order;
+	ioc.mem_is_device_local    = hi.mem_is_device_local;
+	ioc.phys_addr_bits         = hi.phys_addr_bits;
+	ioc.hw_config_id           = hi.hw_config_id;
+	ioc.sys_clk_hz             = hi.sys_clk_hz;
+	ioc.npu_clk_hz             = hi.npu_clk_hz;
+	ioc.vram_bytes             = hi.vram_bytes;
+	ioc.onchip_per_core_bytes  = hi.onchip_per_core_bytes;
+	ioc.onchip_total_bytes     = hi.onchip_total_bytes;
+	ioc.mem_total_bytes        = nd->pool_size ? nd->pool_size :
+				     hi.mem_total_bytes;
+
+	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc)))
+		return -EFAULT;
+
+	return 0;
+}
+
 long npu_ioctl_query_stats(struct npu_file *nf, unsigned long arg)
 {
 	struct npu_dev *nd = nf->nd;
@@ -892,6 +1143,7 @@ long npu_ioctl_query_stats(struct npu_file *nf, unsigned long arg)
 	litenpu_device_stats_t st;
 	u64 total_hw = 0ULL;
 	u64 total_st = 0ULL;
+	bool monotonic = (nd->num_cores > 0u);
 	u32 c;
 	int rc;
 
@@ -905,6 +1157,8 @@ long npu_ioctl_query_stats(struct npu_file *nf, unsigned long arg)
 		npu_sample_core_cycles(nd, c, &chw, &cst);
 		total_hw += chw;
 		total_st += cst;
+		if (c < LITENPU_MAX_CORES && !nd->cores[c].monotonic_telemetry)
+			monotonic = false;
 	}
 
 	memset(&ioc, 0, sizeof(ioc));
@@ -915,8 +1169,15 @@ long npu_ioctl_query_stats(struct npu_file *nf, unsigned long arg)
 	ioc.submitted_jobs     = st.submitted_jobs;
 	ioc.completed_jobs     = st.completed_jobs;
 	ioc.failed_jobs        = st.failed_jobs;
-	ioc.total_hw_cycles    = (total_hw > st.total_hw_cycles) ? total_hw : st.total_hw_cycles;
-	ioc.total_stall_cycles = (total_st > st.total_stall_cycles) ? total_st : st.total_stall_cycles;
+	if (monotonic) {
+		ioc.total_hw_cycles    = total_hw;
+		ioc.total_stall_cycles = total_st;
+	} else {
+		ioc.total_hw_cycles    = (total_hw > st.total_hw_cycles) ?
+					 total_hw : st.total_hw_cycles;
+		ioc.total_stall_cycles = (total_st > st.total_stall_cycles) ?
+					 total_st : st.total_stall_cycles;
+	}
 	for (c = 0u; c < NPU_UAPI_MAX_CORES && c < LITENPU_MAX_CORES; ++c)
 		ioc.per_core_completed[c] = st.per_core_completed[c];
 
@@ -1144,8 +1405,20 @@ static int npu_submit_graph_repeat(struct npu_dev *nd,
 		if (rc != LITENPU_OK) {
 			u32 k;
 
-			for (k = 0u; k < r; ++k)
+			for (k = 0u; k < r; ++k) {
+				u32 prev_cid = items[k].fence.core_id;
+
 				(void)litenpu_wait(nd->ldev, items[k].fence, 5000u);
+				if (prev_cid < nd->num_cores) {
+					u64 cur_hw = 0ULL;
+
+					npu_sample_core_cycles(nd, prev_cid,
+							       &cur_hw, NULL);
+					npu_queue_sync_telemetry(nd, prev_cid,
+								 cur_hw, false);
+				}
+				items[k].done = true;
+			}
 			return npu_errno_from_litenpu(rc);
 		}
 
@@ -1792,7 +2065,9 @@ void npu_queue_release_file(struct npu_file *nf)
 	litenpu_device_t *ldev = nd->ldev;
 	struct npu_fence_entry *fe;
 	u32 dirty_core_mask = 0u;
+	u32 touched_core_mask = 0u;
 	u32 num_cores = 0u;
+	u32 c;
 	bool live;
 	int idx = 0;
 
@@ -1803,6 +2078,8 @@ void npu_queue_release_file(struct npu_file *nf)
 	/* Note: `nf->closing` is already true, so no concurrent thread can mutate `nf->fence_list`. */
 	if (ldev) {
 		num_cores = litenpu_get_num_cores(ldev);
+		if (num_cores > LITENPU_MAX_CORES)
+			num_cores = LITENPU_MAX_CORES;
 		/*
 		 * Refresh completion first: a job that already finished still has a PENDING slot until
 		 * somebody polls it, and treating it as in-flight would reset the core (killing other
@@ -1813,9 +2090,13 @@ void npu_queue_release_file(struct npu_file *nf)
 
 			for (i = 0u; i < fe->num_hw_fences; ++i) {
 				struct npu_hw_fence_item *item = &fe->hw_fences[i];
+				u32 cid = item->fence.core_id;
 
-				if (item->done || item->fence.core_id >= num_cores)
+				if (item->done || cid >= num_cores)
 					continue;
+				touched_core_mask |= (1u << cid);
+				/* Sample before poll may retire/restart the HW activation. */
+				npu_sample_core_cycles(nd, cid, NULL, NULL);
 				if (litenpu_poll(ldev, item->fence) != LITENPU_POLL_PENDING)
 					item->done = true;
 			}
@@ -1837,6 +2118,20 @@ void npu_queue_release_file(struct npu_file *nf)
 			}
 
 			litenpu_sched_release_finish(ldev, dirty_core_mask);
+		}
+
+		/*
+		 * Advance/discard the closing file's cycle delta only on cores it touched so
+		 * untouched cores keep attributing other clients' in-flight cycles.
+		 */
+		touched_core_mask |= dirty_core_mask;
+		for (c = 0u; c < num_cores && c < LITENPU_MAX_CORES; ++c) {
+			u64 cur_hw = 0ULL;
+
+			if ((touched_core_mask & (1u << c)) == 0u)
+				continue;
+			npu_sample_core_cycles(nd, c, &cur_hw, NULL);
+			npu_queue_sync_telemetry(nd, c, cur_hw, false);
 		}
 
 		if (dirty_core_mask != 0u)

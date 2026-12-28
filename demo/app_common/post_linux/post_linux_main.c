@@ -1189,6 +1189,46 @@ static int run_post_kill9(
     return -1;
 }
 
+static const char *resolve_post_npu_hz(litenpu_device_t *dev, double *out_hz)
+{
+    const char *hz_env = getenv("LITENPU_NPU_HZ");
+
+    if (hz_env != NULL && hz_env[0] != '\0') {
+        char *end = NULL;
+        double parsed;
+        errno = 0;
+        parsed = strtod(hz_env, &end);
+        if (errno == 0 && end != hz_env && *end == '\0' &&
+            parsed > 0.0 && parsed < 1.0e13) {
+            *out_hz = parsed;
+            fprintf(stderr,
+                    "[POST-PERF] NPU clock %.0f Hz from explicit LITENPU_NPU_HZ override\n",
+                    parsed);
+            return "env-override";
+        }
+        fprintf(stderr,
+                "[POST-PERF] WARN: invalid LITENPU_NPU_HZ='%s'; trying litenpu_get_hw_info()\n",
+                hz_env);
+    }
+
+    if (dev != NULL) {
+        litenpu_hw_info_t hw_info;
+        memset(&hw_info, 0, sizeof(hw_info));
+        if (litenpu_get_hw_info(dev, &hw_info) == LITENPU_OK &&
+            (hw_info.info_flags & LITENPU_HW_INFO_FLAG_CLOCKS_VALID) != 0u &&
+            hw_info.npu_clk_hz > 0ULL) {
+            *out_hz = (double)hw_info.npu_clk_hz;
+            return "hw-info";
+        }
+    }
+
+    *out_hz = 100000000.0;
+    fprintf(stderr,
+            "[POST-PERF] WARN: NPU clock unavailable from litenpu_get_hw_info(); "
+            "assuming 100.0 MHz (set LITENPU_NPU_HZ to override)\n");
+    return "fallback-100MHz";
+}
+
 static int run_post_perf(
     litenpu_device_t            *dev,
     const litenpu_device_info_t *dinfo,
@@ -1212,8 +1252,8 @@ static int run_post_perf(
     uint32_t max_ulp         = 0u;
     uint32_t last_hw_layers  = 0u;
     uint32_t last_cpu_fb     = 0u;
-    double npu_hz            = 100000000.0;
-    const char *hz_env       = getenv("LITENPU_NPU_HZ");
+    double npu_hz;
+    const char *npu_hz_src;
     double gops_wall, gops_busy, gops_padded, busy_us, mac_util, duty_avg, parallel;
     double stall_pct, overhead_us_per_job, balance;
     uint32_t ncores;
@@ -1221,15 +1261,7 @@ static int run_post_perf(
     bool pass;
     int rc;
 
-    if (hz_env != NULL && hz_env[0] != '\0') {
-        char *end = NULL;
-        double parsed;
-        errno = 0;
-        parsed = strtod(hz_env, &end);
-        if (errno == 0 && end != hz_env && *end == '\0' && parsed > 0.0 && parsed < 1.0e13) {
-            npu_hz = parsed;
-        }
-    }
+    npu_hz_src = resolve_post_npu_hz(dev, &npu_hz);
 
     if (load_post_model(dev, ent, &pm) != 0) {
         return -1;
@@ -1384,10 +1416,12 @@ static int run_post_perf(
            ent->name, iters, batch, wall_us, tot_hw_cycles, last_hw_layers, last_cpu_fb, max_ulp);
     printf("[NPU-PERF] GOPS_wall=%.2f GOPS_busy=%.2f GOPS_padded=%.2f "
            "mac_util=%.1f%% duty_avg=%.1f%% parallel=%.2f stall_pct=%.1f%% "
-           "overhead_us_per_job=%.1f qdepth=%u balance=%.1f%% RESULT=%s VERDICT=%s\n",
+           "overhead_us_per_job=%.1f qdepth=%u balance=%.1f%% "
+           "npu_hz=%.0f npu_hz_src=%s RESULT=%s VERDICT=%s\n",
            gops_wall, gops_busy, gops_padded,
            mac_util, duty_avg, parallel, stall_pct,
            overhead_us_per_job, dstats_after.peak_qdepth, balance,
+           npu_hz, npu_hz_src,
            pass ? "PASS" : "FAIL",
            pass ? ((last_hw_layers > 0u && last_cpu_fb == 0u) ? "HW_PASS" : "PASS") : "FAIL");
     fflush(stdout);

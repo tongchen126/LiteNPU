@@ -50,6 +50,7 @@ _NPU_IOC_MAGIC = ord("N")
 # struct name -> expected sizeof
 UAPI_SIZES = {
     "npu_ioc_device_info": 120,
+    "npu_ioc_hw_info": 176,
     "npu_ioc_device_stats": 120,
     "npu_ioc_core_telemetry": 56,
     "npu_ioc_telemetry": 552,
@@ -77,6 +78,7 @@ UAPI_IOCTLS = {
     "NPU_IOC_QUERY_STATS": (_IOC_READ, 0x01, "npu_ioc_device_stats"),
     "NPU_IOC_QUERY_TELEMETRY": (_IOC_READ | _IOC_WRITE, 0x02, "npu_ioc_telemetry"),
     "NPU_IOC_QUERY_CLIENTS": (_IOC_READ | _IOC_WRITE, 0x03, "npu_ioc_clients_query"),
+    "NPU_IOC_QUERY_HW_INFO": (_IOC_READ | _IOC_WRITE, 0x04, "npu_ioc_hw_info"),
     "NPU_IOC_BO_CREATE": (_IOC_READ | _IOC_WRITE, 0x10, "npu_ioc_bo_create"),
     "NPU_IOC_BO_DESTROY": (_IOC_WRITE, 0x11, "npu_ioc_bo_destroy"),
     "NPU_IOC_BO_MAP": (_IOC_READ | _IOC_WRITE, 0x12, "npu_ioc_bo_map"),
@@ -1373,6 +1375,7 @@ int litenpu_open_with_backend(const litenpu_backend_ops_t *o, void *b, bool t, c
 { (void)o; (void)b; (void)t; (void)c; (void)d; return LITENPU_ERR_BACKEND; }
 void litenpu_close(litenpu_device_t *d) { (void)d; }
 int litenpu_get_device_info(litenpu_device_t *d, litenpu_device_info_t *i) { (void)d; (void)i; return LITENPU_ERR_BACKEND; }
+int litenpu_get_hw_info(litenpu_device_t *d, litenpu_hw_info_t *o) { (void)d; (void)o; return LITENPU_ERR_BACKEND; }
 int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s) { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
 int litenpu_sched_reset_core_locked(litenpu_device_t *d, uint32_t c, bool w, int32_t e, uint32_t f, bool h)
 { (void)d; (void)c; (void)w; (void)e; (void)f; (void)h; return 0; }
@@ -1808,6 +1811,7 @@ int litenpu_open_with_backend(const litenpu_backend_ops_t *o, void *b, bool t, c
 { (void)o; (void)b; (void)t; (void)c; (void)d; return LITENPU_ERR_BACKEND; }
 void litenpu_close(litenpu_device_t *d) { (void)d; }
 int litenpu_get_device_info(litenpu_device_t *d, litenpu_device_info_t *i) { (void)d; (void)i; return LITENPU_ERR_BACKEND; }
+int litenpu_get_hw_info(litenpu_device_t *d, litenpu_hw_info_t *o) { (void)d; (void)o; return LITENPU_ERR_BACKEND; }
 int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s) { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
 bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
 				       u32 offset, u32 val)
@@ -2003,6 +2007,7 @@ void npu_graph_release_file(struct npu_file *nf) { (void)nf; }
 int npu_queue_init(struct npu_dev *nd) { (void)nd; return 0; }
 void npu_queue_shutdown(struct npu_dev *nd) { (void)nd; }
 long npu_ioctl_query_device(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_query_hw_info(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_query_stats(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_query_telemetry(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_query_clients(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
@@ -2069,6 +2074,7 @@ UAPI_C = r'''
 int main(void)
 {
 	SZ(npu_ioc_device_info); SZ(npu_ioc_device_stats); SZ(npu_ioc_bo_create);
+	SZ(npu_ioc_hw_info);
 	SZ(npu_ioc_core_telemetry); SZ(npu_ioc_telemetry);
 	SZ(npu_ioc_client_telemetry); SZ(npu_ioc_clients_query);
 	SZ(npu_ioc_bo_destroy); SZ(npu_ioc_bo_map); SZ(npu_ioc_bo_sync); SZ(npu_ioc_bo_dmabuf);
@@ -2077,6 +2083,7 @@ int main(void)
 	SZ(npu_space_binding); SZ(npu_ioc_submit); SZ(npu_ioc_submit_batch); SZ(npu_ioc_wait);
 	IO(NPU_IOC_QUERY_DEVICE); IO(NPU_IOC_QUERY_STATS); IO(NPU_IOC_BO_CREATE);
 	IO(NPU_IOC_QUERY_TELEMETRY); IO(NPU_IOC_QUERY_CLIENTS);
+	IO(NPU_IOC_QUERY_HW_INFO);
 	IO(NPU_IOC_BO_DESTROY); IO(NPU_IOC_BO_MAP); IO(NPU_IOC_BO_SYNC);
 	IO(NPU_IOC_BO_IMPORT_DMABUF); IO(NPU_IOC_BO_EXPORT_DMABUF); IO(NPU_IOC_GRAPH_CREATE);
 	IO(NPU_IOC_GRAPH_DESTROY); IO(NPU_IOC_GRAPH_CREATE_V2); IO(NPU_IOC_SUBMIT);
@@ -2092,6 +2099,19 @@ int main(void)
 	printf("offsetof client.per_core_active_jobs %zu\n", offsetof(struct npu_ioc_client_telemetry, per_core_active_jobs));
 	printf("offsetof clients_query.clients_ptr %zu\n", offsetof(struct npu_ioc_clients_query, clients_ptr));
 	printf("offsetof clients_query.num_clients %zu\n", offsetof(struct npu_ioc_clients_query, num_clients));
+	printf("offsetof hw_info.info_flags %zu\n", offsetof(struct npu_ioc_hw_info, info_flags));
+	printf("offsetof hw_info.hw_config_id %zu\n", offsetof(struct npu_ioc_hw_info, hw_config_id));
+	printf("offsetof hw_info.sys_clk_hz %zu\n", offsetof(struct npu_ioc_hw_info, sys_clk_hz));
+	printf("offsetof hw_info.npu_clk_hz %zu\n", offsetof(struct npu_ioc_hw_info, npu_clk_hz));
+	printf("offsetof hw_info.vram_bytes %zu\n", offsetof(struct npu_ioc_hw_info, vram_bytes));
+	printf("offsetof hw_info.onchip_per_core_bytes %zu\n", offsetof(struct npu_ioc_hw_info, onchip_per_core_bytes));
+	printf("offsetof hw_info.onchip_total_bytes %zu\n", offsetof(struct npu_ioc_hw_info, onchip_total_bytes));
+	printf("offsetof hw_info.mem_total_bytes %zu\n", offsetof(struct npu_ioc_hw_info, mem_total_bytes));
+	printf("offsetof hw_info.reserved %zu\n", offsetof(struct npu_ioc_hw_info, reserved));
+	printf("hw_info flags CLOCKS_VALID %u MONOTONIC %u ASYNC %u CONFIG_ID %u MASK %u\n",
+	       NPU_HW_INFO_FLAG_CLOCKS_VALID, NPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY,
+	       NPU_HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC, NPU_HW_INFO_FLAG_CONFIG_ID_VALID,
+	       NPU_HW_INFO_FLAG_MASK);
 	printf("offsetof submit.fence_id %zu\n", offsetof(struct npu_ioc_submit, fence_id));
 	printf("offsetof batch.group_fence %zu\n", offsetof(struct npu_ioc_submit_batch, group_fence));
 	printf("offsetof wait.hw_cycles %zu\n", offsetof(struct npu_ioc_wait, hw_cycles));
@@ -3314,6 +3334,16 @@ class TestUapiAbi(KernelHostTestBase):
             "offsetof client.per_core_active_jobs 136",
             "offsetof clients_query.clients_ptr 0",
             "offsetof clients_query.num_clients 12",
+            "offsetof hw_info.info_flags 8",
+            "offsetof hw_info.hw_config_id 76",
+            "offsetof hw_info.sys_clk_hz 88",
+            "offsetof hw_info.npu_clk_hz 96",
+            "offsetof hw_info.vram_bytes 104",
+            "offsetof hw_info.onchip_per_core_bytes 112",
+            "offsetof hw_info.onchip_total_bytes 120",
+            "offsetof hw_info.mem_total_bytes 128",
+            "offsetof hw_info.reserved 136",
+            "hw_info flags CLOCKS_VALID 1 MONOTONIC 2 ASYNC 4 CONFIG_ID 8 MASK 15",
             "telemetry consts MAX_CLIENTS 1024 BUS_UNKNOWN 0 BUS_PCI 1 BUS_PLATFORM 2",
         ):
             self.assertIn(line, out)
@@ -3381,9 +3411,28 @@ class TestUapiAbi(KernelHostTestBase):
             "NPU_BUS_TYPE_PLATFORM == 2u",
             "NPU_BATCH_FLAG_MASK == NPU_BATCH_GROUP_FENCE",
             "(NPU_BATCH_FLAG_MASK & NPU_BATCH_SPREAD_REMOVED) == 0u",
+            "NPU_HW_INFO_FLAG_CLOCKS_VALID == (1u << 0)",
+            "NPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY == (1u << 1)",
+            "NPU_HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC == (1u << 2)",
+            "NPU_HW_INFO_FLAG_CONFIG_ID_VALID == (1u << 3)",
+            "NPU_HW_INFO_FLAG_MASK == 0xFu",
         ]
         for name, size in sorted(UAPI_SIZES.items()):
             asserts.append(f"sizeof(struct {name}) == {size}u")
+        hw_info_offsets = {
+            "abi_version": 0, "struct_size": 4, "info_flags": 8,
+            "num_cores": 12, "hw_abi_version": 16, "drv_version": 20,
+            "tile_m": 24, "tile_n": 28, "tile_k": 32, "simd_k": 36,
+            "lanes_n": 40, "dma_bytes": 44, "feature_mask": 48,
+            "feature_mask_any": 52, "dtype_mask": 56, "cmdq_fifo_depth": 60,
+            "max_ring_order": 64, "mem_is_device_local": 68,
+            "phys_addr_bits": 72, "hw_config_id": 76, "reserved0": 80,
+            "sys_clk_hz": 88, "npu_clk_hz": 96, "vram_bytes": 104,
+            "onchip_per_core_bytes": 112, "onchip_total_bytes": 120,
+            "mem_total_bytes": 128, "reserved": 136,
+        }
+        for field, off in hw_info_offsets.items():
+            asserts.append(f"offsetof(struct npu_ioc_hw_info, {field}) == {off}u")
         telemetry_offsets = {
             "abi_version": 0, "struct_size": 4, "timestamp_ns": 8,
             "num_cores": 16, "bus_type": 20, "mem_total_bytes": 24,

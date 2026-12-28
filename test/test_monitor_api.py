@@ -48,6 +48,7 @@ _MONITOR_SYMBOLS = (
     "litenpu_monitor_open",
     "litenpu_monitor_close",
     "litenpu_monitor_get_info",
+    "litenpu_monitor_get_hw_info",
     "litenpu_monitor_query",
     "litenpu_monitor_query_clients",
 )
@@ -59,6 +60,7 @@ _MONITOR_SIZES = {
     "litenpu_monitor_core_t": 56,
     "litenpu_monitor_snapshot_t": 544,
     "litenpu_monitor_client_t": 200,
+    "litenpu_hw_info_t": 176,
 }
 
 _MONITOR_OFFSETS = {
@@ -95,6 +97,18 @@ _MONITOR_OFFSETS = {
         "submitted_jobs": 48, "completed_jobs": 56, "failed_jobs": 64,
         "per_core_busy_cycles": 72, "per_core_active_jobs": 136,
         "reserved1": 168,
+    },
+    "litenpu_hw_info_t": {
+        "abi_version": 0, "struct_size": 4, "info_flags": 8,
+        "num_cores": 12, "hw_abi_version": 16, "drv_version": 20,
+        "tile_m": 24, "tile_n": 28, "tile_k": 32, "simd_k": 36,
+        "lanes_n": 40, "dma_bytes": 44, "feature_mask": 48,
+        "feature_mask_any": 52, "dtype_mask": 56, "cmdq_fifo_depth": 60,
+        "max_ring_order": 64, "mem_is_device_local": 68,
+        "phys_addr_bits": 72, "hw_config_id": 76, "reserved0": 80,
+        "sys_clk_hz": 88, "npu_clk_hz": 96, "vram_bytes": 104,
+        "onchip_per_core_bytes": 112, "onchip_total_bytes": 120,
+        "mem_total_bytes": 128, "reserved": 136,
     },
 }
 
@@ -139,6 +153,11 @@ def _header_assert_lines(*, include_via_public: bool) -> str:
         "(int)LITENPU_MONITOR_BUS_UNKNOWN == 0",
         "(int)LITENPU_MONITOR_BUS_PCI == 1",
         "(int)LITENPU_MONITOR_BUS_PLATFORM == 2",
+        "LITENPU_HW_INFO_ABI_VERSION == 1u",
+        "LITENPU_HW_INFO_FLAG_CLOCKS_VALID == (1u << 0)",
+        "LITENPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY == (1u << 1)",
+        "LITENPU_HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC == (1u << 2)",
+        "LITENPU_HW_INFO_FLAG_CONFIG_ID_VALID == (1u << 3)",
     ]
     if include_via_public:
         asserts.append("LITENPU_MONITOR_MAX_CORES == LITENPU_MAX_CORES")
@@ -158,12 +177,15 @@ def _header_assert_lines(*, include_via_public: bool) -> str:
         "    void (*close_fn)(litenpu_monitor_t *) = litenpu_monitor_close;\n"
         "    int (*info_fn)(litenpu_monitor_t *, litenpu_monitor_info_t *) =\n"
         "        litenpu_monitor_get_info;\n"
+        "    int (*hw_info_fn)(litenpu_monitor_t *, litenpu_hw_info_t *) =\n"
+        "        litenpu_monitor_get_hw_info;\n"
         "    int (*query_fn)(litenpu_monitor_t *, litenpu_monitor_snapshot_t *) =\n"
         "        litenpu_monitor_query;\n"
         "    int (*clients_fn)(litenpu_monitor_t *, litenpu_monitor_client_t *,\n"
         "                      uint32_t, uint32_t *) = litenpu_monitor_query_clients;\n"
         "    return (list_fn != NULL && open_fn != NULL && close_fn != NULL &&\n"
-        "            info_fn != NULL && query_fn != NULL && clients_fn != NULL) ? 0 : 1;\n"
+        "            info_fn != NULL && hw_info_fn != NULL && query_fn != NULL &&\n"
+        "            clients_fn != NULL) ? 0 : 1;\n"
         "}\n"
     )
     return "\n".join(lines) + "\n"
@@ -437,10 +459,14 @@ static int mock_fstat(int fd, struct stat *st)
     return 0;
 }
 
-/* Mock device / telemetry / clients state. */
+/* Mock device / telemetry / hw-info / clients state. */
 static struct npu_ioc_device_info g_dev_info;
 static int g_dev_info_force_errno;
 static unsigned long g_query_device_calls;
+
+static struct npu_ioc_hw_info g_hw_info;
+static int g_hw_info_force_errno;
+static unsigned long g_query_hw_info_calls;
 
 static struct npu_ioc_telemetry g_telem;
 static int g_telem_force_errno;
@@ -480,6 +506,23 @@ static int mock_ioctl(int fd, unsigned long req, ...)
             return -1;
         }
         *info = g_dev_info;
+        return 0;
+    }
+    if (req == NPU_IOC_QUERY_HW_INFO) {
+        struct npu_ioc_hw_info *hi = (struct npu_ioc_hw_info *)arg;
+        g_query_hw_info_calls++;
+        if (hi->abi_version != NPU_UAPI_ABI_VERSION ||
+            hi->struct_size != (uint32_t)sizeof(*hi)) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (g_hw_info_force_errno != 0) {
+            int e = g_hw_info_force_errno;
+            g_hw_info_force_errno = 0;
+            errno = e;
+            return -1;
+        }
+        *hi = g_hw_info;
         return 0;
     }
     if (req == NPU_IOC_QUERY_TELEMETRY) {
@@ -594,6 +637,36 @@ static void init_dev_info(void)
     g_dev_info.mem_free_bytes = 1073741824ULL;
     g_dev_info.onchip_total_bytes = 262144ULL;
     snprintf(g_dev_info.name, sizeof(g_dev_info.name), "%s", "mock-npu-mon");
+
+    memset(&g_hw_info, 0, sizeof(g_hw_info));
+    g_hw_info.abi_version = NPU_UAPI_ABI_VERSION;
+    g_hw_info.struct_size = (uint32_t)sizeof(g_hw_info);
+    g_hw_info.info_flags = NPU_HW_INFO_FLAG_CLOCKS_VALID |
+                           NPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY |
+                           NPU_HW_INFO_FLAG_CONFIG_ID_VALID;
+    g_hw_info.num_cores = 2u;
+    g_hw_info.hw_abi_version = 3u;
+    g_hw_info.drv_version = 0x00040000u;
+    g_hw_info.tile_m = 32u;
+    g_hw_info.tile_n = 32u;
+    g_hw_info.tile_k = 32u;
+    g_hw_info.simd_k = 16u;
+    g_hw_info.lanes_n = 16u;
+    g_hw_info.dma_bytes = 32u;
+    g_hw_info.feature_mask = 0xFu;
+    g_hw_info.feature_mask_any = 0xFu;
+    g_hw_info.dtype_mask = 0x66u;
+    g_hw_info.cmdq_fifo_depth = 48u;
+    g_hw_info.max_ring_order = 14u;
+    g_hw_info.mem_is_device_local = 1u;
+    g_hw_info.phys_addr_bits = 48u;
+    g_hw_info.hw_config_id = 0x5A5A1234u;
+    g_hw_info.sys_clk_hz = 100000000ULL;
+    g_hw_info.npu_clk_hz = 150000000ULL;
+    g_hw_info.vram_bytes = 2147483648ULL;
+    g_hw_info.onchip_per_core_bytes = 131072ULL;
+    g_hw_info.onchip_total_bytes = 262144ULL;
+    g_hw_info.mem_total_bytes = 2147483648ULL;
 }
 
 static void init_telem(uint32_t variant)
@@ -650,6 +723,8 @@ static void reset_mocks(void)
     g_npu_rdev_override = 0;
     g_dev_info_force_errno = 0;
     g_query_device_calls = 0UL;
+    g_hw_info_force_errno = 0;
+    g_query_hw_info_calls = 0UL;
     g_telem_force_errno = 0;
     g_telem_calls = 0UL;
     g_telem_in_abi = 0u;
@@ -914,6 +989,121 @@ static void test_open_and_info(void)
     litenpu_monitor_close(mon);
     mon = NULL;
     CHECK("open_error_paths_no_leak", g_live_blocks == 0UL);
+}
+
+static void test_hw_info(void)
+{
+    static const int unsupported[] = { ENOTTY, EOPNOTSUPP, ENOSYS };
+    litenpu_monitor_t *mon = NULL;
+    litenpu_hw_info_t hi;
+    int rc;
+    size_t i;
+
+    init_dev_info();
+    reset_mocks();
+    CHECK("hw_info_get_null_mon",
+          litenpu_monitor_get_hw_info(NULL, &hi) == LITENPU_ERR_NULL_PTR);
+    rc = litenpu_monitor_open("npu://0", &mon);
+    CHECK("hw_info_open_ok", rc == LITENPU_OK && mon != NULL);
+    CHECK("hw_info_open_ioctl_count",
+          g_query_device_calls == 1UL && g_query_hw_info_calls == 1UL);
+    CHECK("hw_info_get_null_out",
+          litenpu_monitor_get_hw_info(mon, NULL) == LITENPU_ERR_NULL_PTR);
+    memset(&hi, 0xAA, sizeof(hi));
+    rc = litenpu_monitor_get_hw_info(mon, &hi);
+    CHECK("hw_info_get_ok", rc == LITENPU_OK);
+    CHECK("hw_info_cached_fields",
+          hi.abi_version == LITENPU_HW_INFO_ABI_VERSION &&
+          hi.struct_size == (uint32_t)sizeof(hi) &&
+          hi.info_flags == (LITENPU_HW_INFO_FLAG_CLOCKS_VALID |
+                            LITENPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY |
+                            LITENPU_HW_INFO_FLAG_CONFIG_ID_VALID) &&
+          hi.num_cores == 2u && hi.hw_abi_version == 3u &&
+          hi.drv_version == 0x00040000u &&
+          hi.tile_m == 32u && hi.tile_n == 32u && hi.tile_k == 32u &&
+          hi.simd_k == 16u && hi.lanes_n == 16u && hi.dma_bytes == 32u &&
+          hi.feature_mask == 0xFu && hi.feature_mask_any == 0xFu &&
+          hi.dtype_mask == 0x66u && hi.cmdq_fifo_depth == 48u &&
+          hi.max_ring_order == 14u && hi.mem_is_device_local == 1u &&
+          hi.phys_addr_bits == 48u && hi.hw_config_id == 0x5A5A1234u &&
+          hi.sys_clk_hz == 100000000ULL &&
+          hi.npu_clk_hz == 150000000ULL &&
+          hi.vram_bytes == 2147483648ULL &&
+          hi.onchip_per_core_bytes == 131072ULL &&
+          hi.onchip_total_bytes == 262144ULL &&
+          hi.mem_total_bytes == 2147483648ULL);
+    litenpu_monitor_close(mon);
+    mon = NULL;
+    CHECK("hw_info_close_clean", g_live_blocks == 0UL);
+
+    for (i = 0u; i < sizeof(unsupported) / sizeof(unsupported[0]); ++i) {
+        init_dev_info();
+        reset_mocks();
+        g_hw_info_force_errno = unsupported[i];
+        mon = NULL;
+        rc = litenpu_monitor_open("npu://0", &mon);
+        CHECK("hw_info_fallback_open", rc == LITENPU_OK && mon != NULL);
+        memset(&hi, 0xAA, sizeof(hi));
+        rc = litenpu_monitor_get_hw_info(mon, &hi);
+        CHECK("hw_info_fallback_fields",
+              rc == LITENPU_OK &&
+              hi.abi_version == LITENPU_HW_INFO_ABI_VERSION &&
+              hi.struct_size == (uint32_t)sizeof(hi) &&
+              hi.info_flags == 0u &&
+              hi.sys_clk_hz == 0ULL && hi.npu_clk_hz == 0ULL &&
+              hi.hw_config_id == 0u &&
+              hi.num_cores == 2u && hi.tile_m == 32u &&
+              hi.cmdq_fifo_depth == 32u && hi.max_ring_order == 16u &&
+              hi.onchip_per_core_bytes == 131072ULL &&
+              hi.onchip_total_bytes == 262144ULL &&
+              hi.vram_bytes == 2147483648ULL &&
+              hi.mem_total_bytes == 2147483648ULL);
+        litenpu_monitor_close(mon);
+        mon = NULL;
+        CHECK("hw_info_fallback_close_clean", g_live_blocks == 0UL);
+    }
+
+    init_dev_info();
+    reset_mocks();
+    g_hw_info.abi_version = 99u;
+    rc = litenpu_monitor_open("npu://0", &mon);
+    CHECK("hw_info_bad_abi_open",
+          rc == LITENPU_ERR_BAD_ABI && mon == NULL &&
+          g_close_calls == 1UL && g_live_blocks == 0UL);
+
+    init_dev_info();
+    reset_mocks();
+    g_hw_info.struct_size = (uint32_t)sizeof(g_hw_info) - 4u;
+    rc = litenpu_monitor_open("npu://0", &mon);
+    CHECK("hw_info_bad_size_open",
+          rc == LITENPU_ERR_BAD_ABI && mon == NULL &&
+          g_close_calls == 1UL && g_live_blocks == 0UL);
+
+    init_dev_info();
+    reset_mocks();
+    g_hw_info_force_errno = EINVAL;
+    rc = litenpu_monitor_open("npu://0", &mon);
+    CHECK("hw_info_ioctl_einval_bad_abi",
+          rc == LITENPU_ERR_BAD_ABI && mon == NULL &&
+          g_close_calls == 1UL && g_live_blocks == 0UL);
+
+    init_dev_info();
+    reset_mocks();
+    g_hw_info_force_errno = EIO;
+    rc = litenpu_monitor_open("npu://0", &mon);
+    CHECK("hw_info_ioctl_eio",
+          rc == LITENPU_ERR_IO && mon == NULL &&
+          g_close_calls == 1UL && g_live_blocks == 0UL);
+
+    init_dev_info();
+    reset_mocks();
+    g_hw_info_force_errno = ENOMEM;
+    rc = litenpu_monitor_open("npu://0", &mon);
+    CHECK("hw_info_ioctl_enomem",
+          rc == LITENPU_ERR_NO_MEM && mon == NULL &&
+          g_close_calls == 1UL && g_live_blocks == 0UL);
+    init_dev_info();
+    reset_mocks();
 }
 
 static void test_query(void)
@@ -1389,6 +1579,7 @@ int main(void)
 
     test_list_devices_and_dir_edges();
     test_open_and_info();
+    test_hw_info();
     test_query();
     test_query_clients();
 

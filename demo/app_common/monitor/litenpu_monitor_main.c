@@ -29,7 +29,7 @@
 
 /* Constants ------------------------------------------------------------------------------------ */
 
-#define MON_APP_VERSION          "1.0.0"
+#define MON_APP_VERSION          "1.1.0"
 #define MON_HISTORY_LEN          120u
 #define MON_DEFAULT_INTERVAL_MS  500u
 #define MON_MIN_INTERVAL_MS      1u
@@ -42,6 +42,11 @@
 #define MON_MIN_TERM_COLS        56u
 #define MON_MIN_TERM_ROWS        18u
 #define MON_MAX_CORES            LITENPU_MONITOR_MAX_CORES
+#define MON_TEXT_BAR_WIDTH_MEMORY  48u
+#define MON_TEXT_BAR_WIDTH_OVERALL 60u
+#define MON_TEXT_BAR_WIDTH_TILE    36u
+#define MON_TEXT_BAR_MAX_WIDTH     60u
+#define MON_TEXT_BAR_BUF_SIZE      (MON_TEXT_BAR_MAX_WIDTH * 4u + 16u)
 
 /* Small Types & Enums -------------------------------------------------------------------------- */
 
@@ -63,7 +68,7 @@ typedef struct {
     uint32_t samples;
     double   npu_hz;
     bool     npu_hz_set;
-    bool     npu_hz_estimated;
+    const char *npu_hz_source;   /* NULL = auto per-device; "cli" or "env" override */
     mon_sort_t sort;
     uint32_t num_uris;
     char     uris[LITENPU_MONITOR_MAX_DEVICES][MON_URI_MAX];
@@ -88,6 +93,10 @@ typedef struct {
 typedef struct {
     litenpu_monitor_t     *handle;
     litenpu_monitor_info_t info;
+    litenpu_hw_info_t      hw_info;
+    double                 npu_hz;
+    bool                   npu_hz_estimated;
+    const char            *npu_hz_source;
     char                   uri[MON_URI_MAX];
     char                   error[MON_ERROR_MAX];
     bool                   telemetry_ok;
@@ -102,19 +111,25 @@ typedef struct {
     double                 h2c_rate;
     double                 c2h_rate;
     double                 total_rate;
+    bool                   pcie_capacity_valid;
+    double                 pcie_capacity_bytes_per_s;
     bool                   link_util_valid;
     double                 link_util_pct;
+    double                 h2c_link_util_pct;
+    double                 c2h_link_util_pct;
     bool                   util_valid;
     bool                   clock_warning;
     double                 core_util[MON_MAX_CORES];
     double                 overall_util;
+    double                 aggregate_util;
     double                 mem_used_pct;
     mon_proc_row_t        *procs;
     uint32_t               num_procs;
     litenpu_monitor_client_t *prev_clients;
     uint32_t               num_prev_clients;
     bool                   proc_baseline_reset;
-    double                 hist_pcie[MON_HISTORY_LEN];
+    double                 hist_h2c_rate[MON_HISTORY_LEN];
+    double                 hist_c2h_rate[MON_HISTORY_LEN];
     double                 hist_util[MON_HISTORY_LEN];
     double                 hist_mem[MON_HISTORY_LEN];
     uint32_t               hist_head;
@@ -131,8 +146,9 @@ typedef struct {
     bool          ascii;
     bool          no_color;
     uint32_t      interval_ms;
-    double        npu_hz;
-    bool          npu_hz_estimated;
+    bool          clk_override_valid;
+    double        clk_override_hz;
+    const char   *clk_override_source;
     uint32_t      sample_seq;
     uint32_t      self_pid;
 } mon_app_t;
@@ -480,9 +496,31 @@ static bool format_link_desc(const mon_device_t *d, char *out, size_t cap)
 
 /* History & Process Sorting -------------------------------------------------------------------- */
 
-static void push_history(mon_device_t *d, double pcie, double util, double mem)
+static void update_pcie_capacity(mon_device_t *d)
 {
-    d->hist_pcie[d->hist_head] = pcie;
+    uint32_t bus = effective_bus_type(d);
+    double cap;
+
+    d->pcie_capacity_valid = false;
+    d->pcie_capacity_bytes_per_s = 0.0;
+    if (bus != (uint32_t)LITENPU_MONITOR_BUS_PCI) {
+        return;
+    }
+    if (d->info.pci_link_speed_mts == 0u || d->info.pci_link_width == 0u) {
+        return;
+    }
+    cap = ((double)d->info.pci_link_speed_mts * 1.0e6 / 8.0) *
+          (double)d->info.pci_link_width;
+    if (isfinite(cap) && cap > 0.0) {
+        d->pcie_capacity_valid = true;
+        d->pcie_capacity_bytes_per_s = cap;
+    }
+}
+
+static void push_history(mon_device_t *d, double h2c_rate, double c2h_rate, double util, double mem)
+{
+    d->hist_h2c_rate[d->hist_head] = h2c_rate;
+    d->hist_c2h_rate[d->hist_head] = c2h_rate;
     d->hist_util[d->hist_head] = util;
     d->hist_mem[d->hist_head] = mem;
     d->hist_head = (d->hist_head + 1u) % MON_HISTORY_LEN;
@@ -599,9 +637,12 @@ static void reset_baselines(mon_device_t *d, bool clear_history)
     d->total_rate = 0.0;
     d->link_util_valid = false;
     d->link_util_pct = 0.0;
+    d->h2c_link_util_pct = 0.0;
+    d->c2h_link_util_pct = 0.0;
     d->util_valid = false;
     d->clock_warning = false;
     d->overall_util = 0.0;
+    d->aggregate_util = 0.0;
     for (uint32_t c = 0u; c < MON_MAX_CORES; ++c) {
         d->core_util[c] = 0.0;
     }
@@ -614,7 +655,8 @@ static void reset_baselines(mon_device_t *d, bool clear_history)
         }
     }
     if (clear_history) {
-        memset(d->hist_pcie, 0, sizeof(d->hist_pcie));
+        memset(d->hist_h2c_rate, 0, sizeof(d->hist_h2c_rate));
+        memset(d->hist_c2h_rate, 0, sizeof(d->hist_c2h_rate));
         memset(d->hist_util, 0, sizeof(d->hist_util));
         memset(d->hist_mem, 0, sizeof(d->hist_mem));
         d->hist_head = 0u;
@@ -679,10 +721,11 @@ static bool client_in_prev(const litenpu_monitor_client_t *prev, uint32_t count,
     return false;
 }
 
-static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon_sort_t sort)
+static void sample_device(mon_device_t *d, uint32_t self_pid, mon_sort_t sort)
 {
     litenpu_monitor_snapshot_t snap;
     int rc;
+    double npu_hz;
     uint32_t nc = 0u;
     uint64_t ts_ns;
     uint32_t client_total = 0u;
@@ -690,6 +733,7 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
     litenpu_monitor_client_t *clients = NULL;
     bool clients_ok = false;
 
+    npu_hz = d->npu_hz;
     memset(&snap, 0, sizeof(snap));
     rc = litenpu_monitor_query(d->handle, &snap);
     if (rc != LITENPU_OK) {
@@ -701,14 +745,17 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
         d->total_rate = 0.0;
         d->link_util_valid = false;
         d->link_util_pct = 0.0;
+        d->h2c_link_util_pct = 0.0;
+        d->c2h_link_util_pct = 0.0;
         d->util_valid = false;
         d->clock_warning = false;
         d->overall_util = 0.0;
+        d->aggregate_util = 0.0;
         for (uint32_t c = 0u; c < MON_MAX_CORES; ++c) {
             d->core_util[c] = 0.0;
         }
         clear_process_state(d);
-        push_history(d, 0.0, 0.0, d->have_snapshot ? d->mem_used_pct : 0.0);
+        push_history(d, 0.0, 0.0, 0.0, d->have_snapshot ? d->mem_used_pct : 0.0);
         return;
     }
 
@@ -717,6 +764,7 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
     d->snap = snap;
     d->have_snapshot = true;
     (void)litenpu_monitor_get_info(d->handle, &d->info);
+    update_pcie_capacity(d);
 
     nc = snap.num_cores;
     if (nc == 0u) {
@@ -785,7 +833,6 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
                 snap.submitted_jobs < d->prev_snap.submitted_jobs ||
                 snap.completed_jobs < d->prev_snap.completed_jobs ||
                 snap.failed_jobs < d->prev_snap.failed_jobs ||
-                snap.watchdog_resets != d->prev_snap.watchdog_resets ||
                 nc != d->prev_num_cores) {
                 reset = true;
             }
@@ -793,9 +840,7 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
         if (!reset) {
             for (uint32_t c = 0u; c < nc; ++c) {
                 if (snap.cores[c].busy_cycles < d->prev_snap.cores[c].busy_cycles ||
-                    snap.cores[c].completed_jobs < d->prev_snap.cores[c].completed_jobs ||
-                    snap.cores[c].watchdog_resets < d->prev_snap.cores[c].watchdog_resets ||
-                    snap.cores[c].reset_epoch != d->prev_snap.cores[c].reset_epoch) {
+                    snap.cores[c].completed_jobs < d->prev_snap.cores[c].completed_jobs) {
                     reset = true;
                     break;
                 }
@@ -805,12 +850,9 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
         d->mem_used_pct = (snap.mem_total_bytes > 0ULL)
             ? ((double)snap.mem_used_bytes / (double)snap.mem_total_bytes) * 100.0
             : 0.0;
-        if (!isfinite(d->mem_used_pct)) {
-            d->mem_used_pct = 0.0;
-        }
+        d->mem_used_pct = clamp_double(d->mem_used_pct, 0.0, 100.0);
 
         bool compute_deltas = !reset;
-        double cycles_per_pct = 0.0;
 
         if (reset) {
             d->rate_valid = false;
@@ -819,9 +861,12 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
             d->total_rate = 0.0;
             d->link_util_valid = false;
             d->link_util_pct = 0.0;
+            d->h2c_link_util_pct = 0.0;
+            d->c2h_link_util_pct = 0.0;
             d->util_valid = false;
             d->clock_warning = false;
             d->overall_util = 0.0;
+            d->aggregate_util = 0.0;
             for (uint32_t c = 0u; c < MON_MAX_CORES; ++c) {
                 d->core_util[c] = 0.0;
             }
@@ -833,34 +878,26 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
             d->total_rate = d->h2c_rate + d->c2h_rate;
             d->rate_valid = true;
 
-            {
-                uint32_t bus = effective_bus_type(d);
-                if (bus == (uint32_t)LITENPU_MONITOR_BUS_PCI &&
-                    d->info.pci_link_speed_mts > 0u && d->info.pci_link_width > 0u) {
-                    double cap = ((double)d->info.pci_link_speed_mts * 1.0e6 / 8.0) *
-                                 (double)d->info.pci_link_width;
-                    if (cap > 0.0 && isfinite(cap)) {
-                        double util = d->total_rate / cap * 100.0;
-                        if (!isfinite(util) || util < 0.0) {
-                            util = 0.0;
-                        }
-                        d->link_util_pct = util;
-                        d->link_util_valid = true;
-                    } else {
-                        d->link_util_valid = false;
-                        d->link_util_pct = 0.0;
-                    }
-                } else {
-                    d->link_util_valid = false;
-                    d->link_util_pct = 0.0;
-                }
+            if (d->pcie_capacity_valid && d->pcie_capacity_bytes_per_s > 0.0) {
+                double h2c_util = d->h2c_rate / d->pcie_capacity_bytes_per_s * 100.0;
+                double c2h_util = d->c2h_rate / d->pcie_capacity_bytes_per_s * 100.0;
+                d->h2c_link_util_pct = clamp_double(h2c_util, 0.0, 100.0);
+                d->c2h_link_util_pct = clamp_double(c2h_util, 0.0, 100.0);
+                d->link_util_pct = (d->h2c_link_util_pct >= d->c2h_link_util_pct)
+                    ? d->h2c_link_util_pct : d->c2h_link_util_pct;
+                d->link_util_valid = true;
+            } else {
+                d->link_util_valid = false;
+                d->link_util_pct = 0.0;
+                d->h2c_link_util_pct = 0.0;
+                d->c2h_link_util_pct = 0.0;
             }
 
             if (isfinite(npu_hz) && npu_hz > 0.0 && nc > 0u) {
                 double raw_sum = 0.0;
                 double clamped_sum = 0.0;
                 bool over = false;
-                cycles_per_pct = dt * npu_hz;
+                double cycles_per_pct = dt * npu_hz;
                 for (uint32_t c = 0u; c < nc; ++c) {
                     uint64_t db = snap.cores[c].busy_cycles - d->prev_snap.cores[c].busy_cycles;
                     double raw = ((double)db / cycles_per_pct) * 100.0;
@@ -877,17 +914,18 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
                 for (uint32_t c = nc; c < MON_MAX_CORES; ++c) {
                     d->core_util[c] = 0.0;
                 }
-                if (nc > 0u && (raw_sum / (double)nc) > 100.0) {
+                if ((raw_sum / (double)nc) > 100.0) {
                     over = true;
                 }
-                if (over) {
-                    d->clock_warning = true;
-                }
-                d->overall_util = clamped_sum / (double)nc;
+                d->clock_warning = over;
+                d->overall_util = clamp_double(clamped_sum / (double)nc, 0.0, 100.0);
+                d->aggregate_util = clamp_double(clamped_sum, 0.0, (double)nc * 100.0);
                 d->util_valid = true;
             } else {
                 d->util_valid = false;
+                d->clock_warning = false;
                 d->overall_util = 0.0;
+                d->aggregate_util = 0.0;
                 for (uint32_t c = 0u; c < MON_MAX_CORES; ++c) {
                     d->core_util[c] = 0.0;
                 }
@@ -946,9 +984,7 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
                     r->memory_pct = (snap.mem_total_bytes > 0ULL)
                         ? ((double)c->memory_bytes / (double)snap.mem_total_bytes) * 100.0
                         : 0.0;
-                    if (!isfinite(r->memory_pct)) {
-                        r->memory_pct = 0.0;
-                    }
+                    r->memory_pct = clamp_double(r->memory_pct, 0.0, 100.0);
                     r->bo_count = c->bo_count;
                     r->active_jobs = c->active_jobs;
                     r->submitted_jobs = c->submitted_jobs;
@@ -963,18 +999,12 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
                         uint64_t cur = c->per_core_busy_cycles[core];
                         r->per_core_busy_cycles[core] = cur;
                         double putil = 0.0;
-                        if (compute_deltas && !d->proc_baseline_reset &&
+                        if (compute_deltas && !d->proc_baseline_reset && have_prev &&
                             core < nc && npu_hz > 0.0 && isfinite(npu_hz) && dt > 0.0) {
-                            uint64_t delta;
-                            double raw;
-                            if (have_prev) {
-                                uint64_t pv = d->prev_clients[prev_idx]
-                                                  .per_core_busy_cycles[core];
-                                delta = (cur >= pv) ? (cur - pv) : (uint64_t)0;
-                            } else {
-                                delta = cur;
-                            }
-                            raw = ((double)delta / (dt * npu_hz)) * 100.0;
+                            uint64_t pv = d->prev_clients[prev_idx]
+                                              .per_core_busy_cycles[core];
+                            uint64_t delta = (cur >= pv) ? (cur - pv) : (uint64_t)0;
+                            double raw = ((double)delta / (dt * npu_hz)) * 100.0;
                             if (!isfinite(raw) || raw < 0.0) {
                                 raw = 0.0;
                             }
@@ -988,7 +1018,7 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
                             for (uint32_t core = 0u; core < nc; ++core) {
                                 sum += r->per_core_util_pct[core];
                             }
-                            r->util_pct = sum / (double)nc;
+                            r->util_pct = clamp_double(sum / (double)nc, 0.0, 100.0);
                         } else {
                             r->util_pct = 0.0;
                         }
@@ -1014,14 +1044,17 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
             d->prev_ts_ns = ts_ns;
             d->prev_num_cores = nc;
             d->prev_valid = true;
-            push_history(d, 0.0, 0.0, d->mem_used_pct);
+            push_history(d, 0.0, 0.0, 0.0, d->mem_used_pct);
         } else {
             d->prev_snap = snap;
             d->prev_ts_ns = ts_ns;
             d->prev_num_cores = nc;
             d->prev_valid = true;
-            push_history(d, d->rate_valid ? d->total_rate : 0.0,
-                         d->util_valid ? d->overall_util : 0.0, d->mem_used_pct);
+            push_history(d,
+                         d->rate_valid ? d->h2c_rate : 0.0,
+                         d->rate_valid ? d->c2h_rate : 0.0,
+                         d->util_valid ? d->overall_util : 0.0,
+                         d->mem_used_pct);
         }
     }
 
@@ -1032,9 +1065,71 @@ static void sample_device(mon_device_t *d, double npu_hz, uint32_t self_pid, mon
 static void sample_all(mon_app_t *app)
 {
     for (uint32_t i = 0u; i < app->num_devs; ++i) {
-        sample_device(&app->devs[i], app->npu_hz, app->self_pid, app->sort);
+        sample_device(&app->devs[i], app->self_pid, app->sort);
     }
     app->sample_seq += 1u;
+}
+
+static void resolve_device_clock(mon_device_t *d, const mon_app_t *app)
+{
+    if (app->clk_override_valid && app->clk_override_source != NULL) {
+        d->npu_hz = app->clk_override_hz;
+        d->npu_hz_estimated = false;
+        d->npu_hz_source = app->clk_override_source;
+        return;
+    }
+    if ((d->hw_info.info_flags & LITENPU_HW_INFO_FLAG_CLOCKS_VALID) != 0u &&
+        d->hw_info.npu_clk_hz > 0ULL) {
+        d->npu_hz = (double)d->hw_info.npu_clk_hz;
+        d->npu_hz_estimated = false;
+        d->npu_hz_source = "hw-info";
+        return;
+    }
+    d->npu_hz = MON_DEFAULT_NPU_HZ;
+    d->npu_hz_estimated = true;
+    d->npu_hz_source = "assumed";
+    {
+        char uri_s[MON_URI_MAX];
+        sanitize_copy(d->uri, uri_s, sizeof(uri_s));
+        fprintf(stderr,
+                "litenpu_monitor: warning: %s: NPU clock unavailable from hardware info; "
+                "assuming 100 MHz (assumed; pass --npu-hz <Hz> or set LITENPU_NPU_HZ)\n",
+                uri_s);
+    }
+}
+
+/* Top-level JSON compatibility summary: mirrors the first device when devices exist. */
+static void compute_app_clock_summary(const mon_app_t *app, double *hz_out,
+                                      bool *estimated_out, const char **source_out,
+                                      bool *mixed_out)
+{
+    *mixed_out = false;
+    if (app->num_devs > 0u && app->devs[0].npu_hz_source != NULL) {
+        const mon_device_t *d0 = &app->devs[0];
+        *hz_out = d0->npu_hz;
+        *estimated_out = d0->npu_hz_estimated;
+        *source_out = d0->npu_hz_source;
+        for (uint32_t i = 1u; i < app->num_devs; ++i) {
+            const mon_device_t *d = &app->devs[i];
+            if (d->npu_hz != d0->npu_hz ||
+                d->npu_hz_estimated != d0->npu_hz_estimated ||
+                d->npu_hz_source == NULL ||
+                strcmp(d->npu_hz_source, d0->npu_hz_source) != 0) {
+                *mixed_out = true;
+                break;
+            }
+        }
+        return;
+    }
+    if (app->clk_override_valid && app->clk_override_source != NULL) {
+        *hz_out = app->clk_override_hz;
+        *estimated_out = false;
+        *source_out = app->clk_override_source;
+        return;
+    }
+    *hz_out = MON_DEFAULT_NPU_HZ;
+    *estimated_out = true;
+    *source_out = "assumed";
 }
 
 /* Device Opening ------------------------------------------------------------------------------- */
@@ -1043,6 +1138,7 @@ static bool open_one_device(mon_app_t *app, const char *uri, bool warn_failure)
 {
     litenpu_monitor_t *handle = NULL;
     litenpu_monitor_info_t info;
+    litenpu_hw_info_t hw_info;
     int rc;
 
     if (uri == NULL || uri[0] == '\0') {
@@ -1079,16 +1175,24 @@ static bool open_one_device(mon_app_t *app, const char *uri, bool warn_failure)
         litenpu_monitor_close(handle);
         return false;
     }
+    memset(&hw_info, 0, sizeof(hw_info));
+    rc = litenpu_monitor_get_hw_info(handle, &hw_info);
+    if (rc != LITENPU_OK) {
+        memset(&hw_info, 0, sizeof(hw_info));
+    }
     {
         mon_device_t *d = &app->devs[app->num_devs];
         memset(d, 0, sizeof(*d));
         d->handle = handle;
         d->info = info;
+        d->hw_info = hw_info;
         if (info.uri[0] != '\0') {
             copy_str(d->uri, sizeof(d->uri), info.uri);
         } else {
             copy_str(d->uri, sizeof(d->uri), uri);
         }
+        update_pcie_capacity(d);
+        resolve_device_clock(d, app);
         app->num_devs += 1u;
     }
     return true;
@@ -1166,10 +1270,26 @@ static void json_print_double(FILE *f, double v)
     fprintf(f, "%.6f", v);
 }
 
+static void json_print_hz(FILE *f, double hz)
+{
+    if (isfinite(hz) && fabs(hz - floor(hz)) < 1.0e-9 && hz < 1.0e15) {
+        fprintf(f, "%.0f", hz);
+    } else {
+        json_print_double(f, hz);
+    }
+}
+
 static void emit_json(const mon_app_t *app, const mon_opts_t *opts, uint32_t samples_taken)
 {
     uint64_t top_ts = 0ULL;
+    double top_hz;
+    bool top_estimated;
+    const char *top_source;
+    bool top_mixed;
 
+    compute_app_clock_summary(app, &top_hz, &top_estimated, &top_source, &top_mixed);
+    (void)top_source;
+    (void)top_mixed;
     for (uint32_t i = 0u; i < app->num_devs; ++i) {
         if (app->devs[i].last_ts_ns > top_ts) {
             top_ts = app->devs[i].last_ts_ns;
@@ -1180,17 +1300,14 @@ static void emit_json(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
     }
 
     fputs("{\n", stdout);
-    fprintf(stdout, "  \"schema_version\": 1,\n");
+    fprintf(stdout, "  \"schema_version\": 2,\n");
     fprintf(stdout, "  \"interval_ms\": %" PRIu32 ",\n", opts->interval_ms);
     fprintf(stdout, "  \"samples\": %" PRIu32 ",\n", samples_taken);
     fputs("  \"npu_hz\": ", stdout);
-    if (isfinite(app->npu_hz) && fabs(app->npu_hz - floor(app->npu_hz)) < 1.0e-9 &&
-        app->npu_hz < 1.0e15) {
-        fprintf(stdout, "%.0f", app->npu_hz);
-    } else {
-        json_print_double(stdout, app->npu_hz);
-    }
-    fprintf(stdout, ",\n  \"timestamp_ns\": %" PRIu64 ",\n", top_ts);
+    json_print_hz(stdout, top_hz);
+    fprintf(stdout, ",\n  \"npu_hz_estimated\": %s,\n",
+            top_estimated ? "true" : "false");
+    fprintf(stdout, "  \"timestamp_ns\": %" PRIu64 ",\n", top_ts);
     fputs("  \"devices\": [", stdout);
 
     for (uint32_t di = 0u; di < app->num_devs; ++di) {
@@ -1213,6 +1330,12 @@ static void emit_json(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
         fputs(",\n      \"bus_type\": ", stdout);
         json_print_string(stdout, bus_type_str(eff_bus));
         fprintf(stdout, ",\n      \"dev_index\": %" PRIu32, info->dev_index);
+        fputs(",\n      \"npu_hz\": ", stdout);
+        json_print_hz(stdout, d->npu_hz);
+        fprintf(stdout, ",\n      \"npu_hz_estimated\": %s",
+                d->npu_hz_estimated ? "true" : "false");
+        fputs(",\n      \"npu_hz_source\": ", stdout);
+        json_print_string(stdout, (d->npu_hz_source != NULL) ? d->npu_hz_source : "assumed");
         fprintf(stdout, ",\n      \"num_cores\": %" PRIu32, info->num_cores);
         fprintf(stdout, ",\n      \"tile_m\": %" PRIu32, info->tile_m);
         fprintf(stdout, ",\n      \"tile_n\": %" PRIu32, info->tile_n);
@@ -1231,16 +1354,34 @@ static void emit_json(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
         fprintf(stdout, "      \"memory_free_bytes\": %" PRIu64 ",\n",
                 d->have_snapshot ? snap->mem_free_bytes : (uint64_t)0);
         fputs("      \"memory_used_pct\": ", stdout);
-        json_print_double(stdout, d->have_snapshot ? d->mem_used_pct : 0.0);
+        json_print_double(stdout, d->have_snapshot ? clamp_double(d->mem_used_pct, 0.0, 100.0) : 0.0);
         fputs(",\n      \"h2c_bytes_per_s\": ", stdout);
         json_print_double(stdout, d->rate_valid ? d->h2c_rate : 0.0);
         fputs(",\n      \"c2h_bytes_per_s\": ", stdout);
         json_print_double(stdout, d->rate_valid ? d->c2h_rate : 0.0);
         fputs(",\n      \"pcie_bytes_per_s\": ", stdout);
         json_print_double(stdout, d->rate_valid ? d->total_rate : 0.0);
+        fputs(",\n      \"pcie_link_capacity_bytes_per_s\": ", stdout);
+        if (d->pcie_capacity_valid) {
+            json_print_double(stdout, d->pcie_capacity_bytes_per_s);
+        } else {
+            fputs("null", stdout);
+        }
         fputs(",\n      \"pcie_link_util_pct\": ", stdout);
         if (d->rate_valid && d->link_util_valid) {
-            json_print_double(stdout, d->link_util_pct);
+            json_print_double(stdout, clamp_double(d->link_util_pct, 0.0, 100.0));
+        } else {
+            fputs("null", stdout);
+        }
+        fputs(",\n      \"h2c_link_util_pct\": ", stdout);
+        if (d->rate_valid && d->link_util_valid) {
+            json_print_double(stdout, clamp_double(d->h2c_link_util_pct, 0.0, 100.0));
+        } else {
+            fputs("null", stdout);
+        }
+        fputs(",\n      \"c2h_link_util_pct\": ", stdout);
+        if (d->rate_valid && d->link_util_valid) {
+            json_print_double(stdout, clamp_double(d->c2h_link_util_pct, 0.0, 100.0));
         } else {
             fputs("null", stdout);
         }
@@ -1251,7 +1392,12 @@ static void emit_json(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
         fprintf(stdout, "      \"utilization_valid\": %s,\n",
                 d->util_valid ? "true" : "false");
         fputs("      \"overall_util_pct\": ", stdout);
-        json_print_double(stdout, d->util_valid ? d->overall_util : 0.0);
+        json_print_double(stdout, d->util_valid ? clamp_double(d->overall_util, 0.0, 100.0) : 0.0);
+        fputs(",\n      \"aggregate_util_pct\": ", stdout);
+        json_print_double(stdout, d->util_valid
+            ? clamp_double(d->aggregate_util, 0.0, 100.0 * (double)((nc < MON_MAX_CORES)
+                                                                 ? nc : MON_MAX_CORES))
+            : 0.0);
         fprintf(stdout, ",\n      \"clock_warning\": %s,\n",
                 d->clock_warning ? "true" : "false");
 
@@ -1273,7 +1419,7 @@ static void emit_json(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
             }
             fputs("{\"index\": ", stdout);
             fprintf(stdout, "%" PRIu32 ", \"busy_pct\": ", c);
-            json_print_double(stdout, d->util_valid ? d->core_util[c] : 0.0);
+            json_print_double(stdout, d->util_valid ? clamp_double(d->core_util[c], 0.0, 100.0) : 0.0);
             fprintf(stdout, ", \"active_jobs\": %" PRIu32,
                     d->have_snapshot ? snap->cores[c].active_jobs : 0u);
             fprintf(stdout, ", \"in_flight_descs\": %" PRIu32,
@@ -1297,17 +1443,17 @@ static void emit_json(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
             fprintf(stdout, ", \"open_fds\": %" PRIu32, p->open_fds);
             fprintf(stdout, ", \"memory_bytes\": %" PRIu64, p->memory_bytes);
             fputs(", \"memory_pct\": ", stdout);
-            json_print_double(stdout, p->memory_pct);
+            json_print_double(stdout, clamp_double(p->memory_pct, 0.0, 100.0));
             fprintf(stdout, ", \"bo_count\": %" PRIu64, p->bo_count);
             fprintf(stdout, ", \"active_jobs\": %" PRIu32, p->active_jobs);
             fputs(", \"util_pct\": ", stdout);
-            json_print_double(stdout, p->util_pct);
+            json_print_double(stdout, clamp_double(p->util_pct, 0.0, 100.0));
             fputs(", \"per_core_util_pct\": [", stdout);
             for (uint32_t c = 0u; c < nc && c < MON_MAX_CORES; ++c) {
                 if (c > 0u) {
                     fputc(',', stdout);
                 }
-                json_print_double(stdout, p->per_core_util_pct[c]);
+                json_print_double(stdout, clamp_double(p->per_core_util_pct[c], 0.0, 100.0));
             }
             fputs("], \"submitted_jobs\": ", stdout);
             fprintf(stdout, "%" PRIu64 ", \"completed_jobs\": %" PRIu64
@@ -1383,14 +1529,27 @@ static void emit_text(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
 {
     bool ascii = opts->ascii;
     char hz_str[32];
+    double summary_hz;
+    bool summary_estimated;
+    const char *summary_source;
+    bool summary_mixed;
     FILE *out = stdout;
 
-    format_npu_hz(app->npu_hz, hz_str, sizeof(hz_str));
+    compute_app_clock_summary(app, &summary_hz, &summary_estimated, &summary_source,
+                              &summary_mixed);
+    format_npu_hz(summary_hz, hz_str, sizeof(hz_str));
     fprintf(out,
             "==============================================================================================\n");
-    fprintf(out, " LiteNPU Monitor %s  |  interval %" PRIu32 " ms  |  NPU clk %s%s  |  samples %" PRIu32 "\n",
-            MON_APP_VERSION, opts->interval_ms, hz_str,
-            app->npu_hz_estimated ? " (assumed !clk)" : "", samples_taken);
+    if (summary_mixed) {
+        fprintf(out, " LiteNPU Monitor %s  |  interval %" PRIu32 " ms  |  NPU clk per-device"
+                     "  |  samples %" PRIu32 "\n",
+                MON_APP_VERSION, opts->interval_ms, samples_taken);
+    } else {
+        fprintf(out, " LiteNPU Monitor %s  |  interval %" PRIu32 " ms  |  NPU clk %s (%s)"
+                     "  |  samples %" PRIu32 "\n",
+                MON_APP_VERSION, opts->interval_ms, hz_str,
+                (summary_source != NULL) ? summary_source : "assumed", samples_taken);
+    }
     fprintf(out,
             "==============================================================================================\n");
 
@@ -1410,7 +1569,7 @@ static void emit_text(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
         char safe_err[MON_ERROR_MAX];
         char slink[128];
         char s_used[32], s_free[32], s_total[32];
-        char bar[128];
+        char bar[MON_TEXT_BAR_BUF_SIZE];
         bool pci_has_link;
 
         if (nc > MON_MAX_CORES) {
@@ -1435,6 +1594,12 @@ static void emit_text(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
                      "   Device-local mem: %s\n",
                 info->num_cores, info->tile_m, info->tile_n, info->tile_k,
                 (info->mem_is_device_local != 0u) ? "yes" : "no");
+        {
+            char dev_hz[32];
+            format_npu_hz(d->npu_hz, dev_hz, sizeof(dev_hz));
+            fprintf(out, "  NPU clock: %s (%s)\n", dev_hz,
+                    (d->npu_hz_source != NULL) ? d->npu_hz_source : "assumed");
+        }
         if (safe_err[0] != '\0') {
             fprintf(out, "  Error: %s\n", safe_err);
         }
@@ -1443,48 +1608,77 @@ static void emit_text(const mon_app_t *app, const mon_opts_t *opts, uint32_t sam
             format_bytes(d->snap.mem_used_bytes, s_used, sizeof(s_used), false);
             format_bytes(d->snap.mem_free_bytes, s_free, sizeof(s_free), false);
             format_bytes(d->snap.mem_total_bytes, s_total, sizeof(s_total), false);
-            build_text_bar(bar, sizeof(bar), 20u, d->mem_used_pct, ascii);
+            build_text_bar(bar, sizeof(bar), MON_TEXT_BAR_WIDTH_MEMORY,
+                           d->mem_used_pct, ascii);
             fprintf(out, "  Memory: %s %5.1f%%  Used %s  Free %s  Total %s\n",
                     bar, clamp_double(d->mem_used_pct, 0.0, 100.0),
                     s_used, s_free, s_total);
         } else {
-            build_text_bar(bar, sizeof(bar), 20u, 0.0, ascii);
+            build_text_bar(bar, sizeof(bar), MON_TEXT_BAR_WIDTH_MEMORY, 0.0, ascii);
             fprintf(out, "  Memory: %s %5.1f%%  Used 0 B  Free 0 B  Total 0 B\n", bar, 0.0);
         }
 
         pci_has_link = format_link_desc(d, slink, sizeof(slink));
         sanitize_copy(slink, slink, sizeof(slink));
-        if (!pci_has_link) {
-            fprintf(out, "  PCIe: %s\n", slink);
-        } else if (d->rate_valid && d->link_util_valid) {
-            fprintf(out, "  PCIe: %s  Link util %.2f%%\n", slink,
-                    clamp_double(d->link_util_pct, 0.0, 100.0));
-        } else {
-            fprintf(out, "  PCIe: %s  Link util warming up\n", slink);
-        }
         {
+            char cap_s[32];
             char h2c_s[32], c2h_s[32], tot_s[32];
+            char h2c_pct[32], c2h_pct[32];
+
+            if (d->pcie_capacity_valid) {
+                format_rate(d->pcie_capacity_bytes_per_s, cap_s, sizeof(cap_s), false);
+            } else {
+                copy_str(cap_s, sizeof(cap_s), "N/A");
+            }
+            fprintf(out, "  PCIe: %s  Capacity %s per direction (raw line rate)",
+                    slink, cap_s);
+            if (!pci_has_link) {
+                fprintf(out, "  Link util N/A\n");
+            } else if (d->rate_valid && d->link_util_valid) {
+                fprintf(out, "  Link util %.2f%%\n",
+                        clamp_double(d->link_util_pct, 0.0, 100.0));
+            } else {
+                fprintf(out, "  Link util warming up\n");
+            }
             format_rate(d->rate_valid ? d->h2c_rate : 0.0, h2c_s, sizeof(h2c_s), false);
             format_rate(d->rate_valid ? d->c2h_rate : 0.0, c2h_s, sizeof(c2h_s), false);
             format_rate(d->rate_valid ? d->total_rate : 0.0, tot_s, sizeof(tot_s), false);
-            fprintf(out, "        H2C %s  C2H %s  Total %s%s\n",
-                    h2c_s, c2h_s, tot_s,
-                    d->rate_valid ? "" : "  (warming up; need at least 2 samples)");
+            if (d->rate_valid && d->link_util_valid) {
+                (void)snprintf(h2c_pct, sizeof(h2c_pct), "%.2f%%",
+                               clamp_double(d->h2c_link_util_pct, 0.0, 100.0));
+                (void)snprintf(c2h_pct, sizeof(c2h_pct), "%.2f%%",
+                               clamp_double(d->c2h_link_util_pct, 0.0, 100.0));
+                fprintf(out, "        H2C %s (%s)  C2H %s (%s)  Total %s\n",
+                        h2c_s, h2c_pct, c2h_s, c2h_pct, tot_s);
+            } else if (d->rate_valid) {
+                fprintf(out, "        H2C %s (N/A)  C2H %s (N/A)  Total %s\n",
+                        h2c_s, c2h_s, tot_s);
+            } else {
+                fprintf(out, "        H2C %s  C2H %s  Total %s"
+                             "  (warming up; need at least 2 samples)\n",
+                        h2c_s, c2h_s, tot_s);
+            }
         }
 
-        build_text_bar(bar, sizeof(bar), 16u,
-                       d->util_valid ? d->overall_util : 0.0, ascii);
-        fprintf(out, "  NPU Utilization: Overall %s %5.1f%%%s%s\n",
-                bar, d->util_valid ? d->overall_util : 0.0,
-                d->util_valid ? "" : "  (warming up; need at least 2 samples)",
-                d->clock_warning ? "  !clk" : "");
+        {
+            double avg = d->util_valid ? clamp_double(d->overall_util, 0.0, 100.0) : 0.0;
+            double agg = d->util_valid
+                ? clamp_double(d->aggregate_util, 0.0, 100.0 * (double)nc)
+                : 0.0;
+            build_text_bar(bar, sizeof(bar), MON_TEXT_BAR_WIDTH_OVERALL, avg, ascii);
+            fprintf(out, "  NPU Utilization: Overall(avg/core) %s %5.1f%%"
+                         "  Aggregate(sum) %5.1f%%%s%s\n",
+                    bar, avg, agg,
+                    d->util_valid ? "" : "  (warming up; need at least 2 samples)",
+                    d->clock_warning ? "  !clk" : "");
+        }
         for (uint32_t c = 0u; c < nc; ++c) {
             litenpu_monitor_core_t zero_core;
             const litenpu_monitor_core_t *core;
-            double cpct = d->util_valid ? d->core_util[c] : 0.0;
+            double cpct = d->util_valid ? clamp_double(d->core_util[c], 0.0, 100.0) : 0.0;
             memset(&zero_core, 0, sizeof(zero_core));
             core = (d->have_snapshot && c < d->snap.num_cores) ? &d->snap.cores[c] : &zero_core;
-            build_text_bar(bar, sizeof(bar), 12u, cpct, ascii);
+            build_text_bar(bar, sizeof(bar), MON_TEXT_BAR_WIDTH_TILE, cpct, ascii);
             fprintf(out,
                     "    Tile %" PRIu32 " %s %5.1f%%  active %" PRIu32 "  in-flight %" PRIu32
                     "  queued %" PRIu32 "  resets %" PRIu32 "  completed %" PRIu64 "\n",
@@ -1935,6 +2129,30 @@ static bool tui_serialize(const tui_screen_t *s, mon_buf_t *out, bool color, boo
 
 /* TUI Panels ----------------------------------------------------------------------------------- */
 
+static void format_usage_pair_compact(uint64_t used, uint64_t total, char *out, size_t cap)
+{
+    char su[32], st[32];
+    const char *uu;
+    const char *tu;
+
+    format_bytes(used, su, sizeof(su), true);
+    format_bytes(total, st, sizeof(st), true);
+    uu = su;
+    while (*uu != '\0' && ((*uu >= '0' && *uu <= '9') || *uu == '.')) {
+        ++uu;
+    }
+    tu = st;
+    while (*tu != '\0' && ((*tu >= '0' && *tu <= '9') || *tu == '.')) {
+        ++tu;
+    }
+    if (uu != su && tu != st && *uu != '\0' && strcmp(uu, tu) == 0) {
+        (void)snprintf(out, cap, "%.*s/%.*s%s",
+                       (int)(uu - su), su, (int)(tu - st), st, uu);
+    } else {
+        (void)snprintf(out, cap, "%s/%s", su, st);
+    }
+}
+
 static void tui_draw_memory_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint32_t h,
                                   uint32_t w, const mon_device_t *dev, bool ascii)
 {
@@ -1969,33 +2187,38 @@ static void tui_draw_memory_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint3
     freeb = dev->have_snapshot ? dev->snap.mem_free_bytes : (uint64_t)0;
 
     if (ch == 1u) {
-        char su[32], st[32], line[160], pctbuf[32];
-        uint32_t barw = (cw >= 30u) ? 12u : ((cw >= 20u) ? 8u : 4u);
+        char pair[64], line[160], pctbuf[32];
+        uint32_t tail_len;
+        uint32_t barw;
         uint32_t xoff;
-        format_bytes(used, su, sizeof(su), true);
-        format_bytes(total, st, sizeof(st), true);
+        format_usage_pair_compact(used, total, pair, sizeof(pair));
         format_pct_compact(dpct, pctbuf, sizeof(pctbuf));
+        (void)snprintf(line, sizeof(line), " %s %s", pctbuf, pair);
+        tail_len = (uint32_t)strlen(line);
+        barw = (cw > tail_len) ? (cw - tail_len) : 4u;
+        if (barw < 4u) {
+            barw = 4u;
+        }
+        if (barw > cw) {
+            barw = cw;
+        }
         xoff = tui_draw_bar(s, cy, cx, barw, dpct, ascii);
-        (void)snprintf(line, sizeof(line), " %s %s/%s", pctbuf, su, st);
         (void)screen_puts(s, cy, cx + xoff, cw - xoff, line, ST_DEFAULT);
     } else {
         char su[32], sf[32], st[32];
         char pbuf[64];
         char pctstr[32];
+        uint32_t pctlen;
         uint32_t barw;
         uint32_t xoff;
         format_pct_compact(dpct, pctstr, sizeof(pctstr));
-        barw = (uint32_t)((cw > (uint32_t)strlen(pctstr) + 3u)
-                          ? (cw - (uint32_t)strlen(pctstr) - 3u) : 4u);
-        if (barw > 24u) {
-            barw = 24u;
-        }
+        pctlen = (uint32_t)strlen(pctstr);
+        barw = (cw > pctlen + 1u) ? (cw - pctlen - 1u) : 4u;
         if (barw < 4u) {
             barw = 4u;
         }
-        if (barw + (uint32_t)strlen(pctstr) + 2u > cw) {
-            barw = (cw > (uint32_t)strlen(pctstr) + 2u)
-                ? (cw - (uint32_t)strlen(pctstr) - 2u) : 4u;
+        if (barw + 1u + pctlen > cw) {
+            barw = (cw > pctlen + 2u) ? (cw - pctlen - 1u) : 4u;
         }
         format_bytes(used, su, sizeof(su), false);
         format_bytes(freeb, sf, sizeof(sf), false);
@@ -2004,25 +2227,46 @@ static void tui_draw_memory_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint3
         (void)snprintf(pbuf, sizeof(pbuf), " %s", pctstr);
         (void)screen_puts(s, cy, cx + xoff, cw - xoff, pbuf, tui_util_style(dpct));
 
-
         if (ch == 2u) {
             char line[256];
-            if (cw >= 50u) {
-                (void)snprintf(line, sizeof(line), "Used %s  Free %s  Total %s", su, sf, st);
-            } else {
+            char compact[256];
+            (void)snprintf(line, sizeof(line), "Used %s  Free %s  Total %s", su, sf, st);
+            if (strlen(line) > (size_t)cw) {
                 char suc[32], sfc[32], stc[32];
                 format_bytes(used, suc, sizeof(suc), true);
                 format_bytes(freeb, sfc, sizeof(sfc), true);
                 format_bytes(total, stc, sizeof(stc), true);
-                (void)snprintf(line, sizeof(line), "Used %s/%s  Free %s", suc, stc, sfc);
+                (void)snprintf(compact, sizeof(compact), "Used %s/%s  Free %s",
+                               suc, stc, sfc);
+                (void)screen_puts(s, cy + 1u, cx, cw, compact, ST_DEFAULT);
+            } else {
+                uint32_t line_len = (uint32_t)strlen(line);
+                (void)screen_puts(s, cy + 1u, cx, cw, line, ST_DEFAULT);
+                if (cw >= line_len + 7u + 8u) {
+                    uint32_t used_x = line_len;
+                    (void)screen_puts(s, cy + 1u, cx + used_x, cw - used_x,
+                                      "  Hist ", ST_DIM);
+                    used_x += 7u;
+                    (void)tui_draw_sparkline(s, cy + 1u, cx + used_x, cw - used_x,
+                                             dev->hist_mem, dev->hist_head,
+                                             dev->hist_count, false, ascii, ST_CYAN);
+                }
             }
-            (void)screen_puts(s, cy + 1u, cx, cw, line, ST_DEFAULT);
         } else {
             char line1[256];
             char line2[256];
             (void)snprintf(line1, sizeof(line1), "Used %s  Free %s", su, sf);
+            if (strlen(line1) > (size_t)cw) {
+                char suc[32], sfc[32];
+                format_bytes(used, suc, sizeof(suc), true);
+                format_bytes(freeb, sfc, sizeof(sfc), true);
+                (void)snprintf(line1, sizeof(line1), "Used %s  Free %s", suc, sfc);
+            }
             (void)snprintf(line2, sizeof(line2), "Total %s%s", st,
                            (dev->info.mem_is_device_local != 0u) ? "  (device-local)" : "");
+            if (strlen(line2) > (size_t)cw) {
+                (void)snprintf(line2, sizeof(line2), "Total %s", st);
+            }
             (void)screen_puts(s, cy + 1u, cx, cw, line1, ST_DEFAULT);
             (void)screen_puts(s, cy + 2u, cx, cw, line2, ST_DEFAULT);
             if (ch >= 4u && cw > 7u) {
@@ -2035,58 +2279,195 @@ static void tui_draw_memory_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint3
     }
 }
 
-static void tui_draw_pcie_link_util_line(tui_screen_t *s, uint32_t y, uint32_t x, uint32_t maxw,
-                                         const mon_device_t *dev, bool has_link, bool ascii)
+static bool tui_pcie_cap_valid(const mon_device_t *dev)
 {
-    char tot[32];
-    char prefix[160];
-    size_t plen;
-    uint32_t curx;
-    uint32_t rem;
+    return dev->pcie_capacity_valid &&
+           isfinite(dev->pcie_capacity_bytes_per_s) &&
+           dev->pcie_capacity_bytes_per_s > 0.0;
+}
 
-    format_rate(dev->rate_valid ? dev->total_rate : 0.0, tot, sizeof(tot), false);
-    (void)snprintf(prefix, sizeof(prefix), "Total %s  Link ", tot);
-    plen = strlen(prefix);
-    (void)screen_puts(s, y, x, maxw, prefix, ST_DEFAULT);
-    if (plen >= (size_t)maxw) {
-        return;
-    }
-    curx = x + (uint32_t)plen;
-    rem = maxw - (uint32_t)plen;
-    if (!has_link) {
-        (void)screen_puts(s, y, curx, rem, "N/A", ST_DIM);
-        return;
-    }
-    if (!dev->rate_valid) {
-        (void)screen_puts(s, y, curx, rem, "warming up", ST_DIM);
-        return;
-    }
-    {
-        char pctbuf[32];
-        double raw = dev->link_util_pct;
-        double disp = clamp_double(raw, 0.0, 100.0);
-        size_t pctlen;
-        uint32_t barw;
+static bool tui_pcie_trend_ready(const mon_device_t *dev)
+{
+    return tui_pcie_cap_valid(dev) && dev->rate_valid && dev->link_util_valid;
+}
 
-        (void)snprintf(pctbuf, sizeof(pctbuf), "%.2f%%", disp);
-        pctlen = strlen(pctbuf);
-        if ((size_t)rem > pctlen + 6u && rem >= 10u) {
-            barw = rem - (uint32_t)pctlen - 1u;
-            if (barw > 10u) {
-                barw = 10u;
+static void tui_format_pcie_pct(const mon_device_t *dev, bool h2c, char *out, size_t cap)
+{
+    double pct;
+
+    if (!tui_pcie_cap_valid(dev)) {
+        copy_str(out, cap, "N/A");
+        return;
+    }
+    if (!dev->rate_valid || !dev->link_util_valid) {
+        copy_str(out, cap, "warming up");
+        return;
+    }
+    pct = h2c ? dev->h2c_link_util_pct : dev->c2h_link_util_pct;
+    if (!isfinite(pct)) {
+        pct = 0.0;
+    }
+    pct = clamp_double(pct, 0.0, 100.0);
+    (void)snprintf(out, cap, "%.2f%%", pct);
+}
+
+static void tui_build_pcie_dir_info(const mon_device_t *dev, bool h2c, bool compact,
+                                    char *out, size_t cap)
+{
+    char rate[32];
+    char pct[32];
+    const char *label = h2c ? "H2C" : "C2H";
+    double r = h2c ? dev->h2c_rate : dev->c2h_rate;
+
+    format_rate(dev->rate_valid ? r : 0.0, rate, sizeof(rate), compact);
+    tui_format_pcie_pct(dev, h2c, pct, sizeof(pct));
+    if (!tui_pcie_cap_valid(dev) || !dev->rate_valid || !dev->link_util_valid) {
+        (void)snprintf(out, cap, "%s %s  (%s)", label, rate, pct);
+    } else if (compact) {
+        (void)snprintf(out, cap, "%s %s (%s)", label, rate, pct);
+    } else {
+        (void)snprintf(out, cap, "%s %s  (%s of raw link)", label, rate, pct);
+    }
+}
+
+static void tui_build_pcie_cap_line(const mon_device_t *dev, const char *link, uint32_t cw,
+                                    char *out, size_t cap)
+{
+    char cap_s[32];
+    char link_base[128];
+    const char *maxp;
+    bool cap_valid = tui_pcie_cap_valid(dev);
+
+    if (out == NULL || cap == 0u) {
+        return;
+    }
+    if (cap_valid) {
+        format_rate(dev->pcie_capacity_bytes_per_s, cap_s, sizeof(cap_s), false);
+    } else {
+        copy_str(cap_s, sizeof(cap_s), "N/A");
+    }
+    copy_str(link_base, sizeof(link_base), link);
+    maxp = strstr(link_base, " (max");
+    if (maxp != NULL) {
+        link_base[(size_t)(maxp - link_base)] = '\0';
+    }
+    if (cap_valid) {
+        (void)snprintf(out, cap, "%s  Capacity %s per direction (raw line rate)",
+                       link, cap_s);
+        if (strlen(out) <= (size_t)cw) {
+            return;
+        }
+        (void)snprintf(out, cap, "%s  Cap %s/dir (raw line rate)", link, cap_s);
+        if (strlen(out) <= (size_t)cw) {
+            return;
+        }
+        (void)snprintf(out, cap, "%s  Cap %s/dir (raw)", link, cap_s);
+        if (strlen(out) <= (size_t)cw) {
+            return;
+        }
+        (void)snprintf(out, cap, "%s  Cap %s/dir (raw)", link_base, cap_s);
+        if (strlen(out) <= (size_t)cw) {
+            return;
+        }
+        (void)snprintf(out, cap, "Cap %s/dir (raw)", cap_s);
+    } else {
+        (void)snprintf(out, cap, "%s  Capacity N/A", link);
+        if (strlen(out) <= (size_t)cw) {
+            return;
+        }
+        (void)snprintf(out, cap, "%s  Cap N/A", link);
+        if (strlen(out) <= (size_t)cw) {
+            return;
+        }
+        (void)snprintf(out, cap, "%s  Cap N/A", link_base);
+        if (strlen(out) <= (size_t)cw) {
+            return;
+        }
+        (void)snprintf(out, cap, "Cap N/A");
+    }
+}
+
+static uint32_t tui_draw_trend(tui_screen_t *s, uint32_t y, uint32_t x, uint32_t width,
+                               const double *ring, uint32_t head, uint32_t count,
+                               double capacity, bool ascii, uint8_t style)
+{
+    static const char ascii_levels[8] = { '_', '.', ':', '-', '=', '+', '*', '#' };
+
+    if (width == 0u) {
+        return 0u;
+    }
+    if (!isfinite(capacity) || capacity <= 0.0) {
+        screen_fill(s, y, x, width, ' ', ST_DEFAULT);
+        return width;
+    }
+    for (uint32_t pos = 0u; pos < width; ++pos) {
+        uint32_t age = width - 1u - pos;
+        if (age >= count) {
+            screen_put(s, y, x + pos, ' ', ST_DEFAULT);
+            continue;
+        } else {
+            double v = hist_get_from_newest(ring, head, count, age);
+            double ratio;
+            int level;
+            if (!isfinite(v) || v < 0.0) {
+                v = 0.0;
             }
-            (void)tui_draw_bar(s, y, curx, barw, disp, ascii);
-            curx += barw;
-            if (rem > barw) {
-                screen_put(s, y, curx, ' ', ST_DEFAULT);
-                curx += 1u;
-                rem -= (barw + 1u);
+            ratio = clamp_double(v / capacity, 0.0, 1.0);
+            level = (int)(ratio * 7.0);
+            if (level < 0) {
+                level = 0;
+            }
+            if (level > 7) {
+                level = 7;
+            }
+            if (ascii) {
+                screen_put(s, y, x + pos, (uint32_t)(unsigned char)ascii_levels[level], style);
             } else {
-                rem = 0u;
+                screen_put(s, y, x + pos, (uint32_t)(0x2581 + level), style);
             }
         }
-        (void)screen_puts(s, y, curx, rem, pctbuf, tui_util_style(disp));
     }
+    return width;
+}
+
+static void tui_draw_pcie_inline_row(tui_screen_t *s, uint32_t y, uint32_t x, uint32_t cw,
+                                     const mon_device_t *dev, bool h2c, bool ascii)
+{
+    char info[256];
+    uint32_t n;
+
+    tui_build_pcie_dir_info(dev, h2c, false, info, sizeof(info));
+    if (strlen(info) + 4u > (size_t)cw) {
+        tui_build_pcie_dir_info(dev, h2c, true, info, sizeof(info));
+    }
+    n = (uint32_t)screen_puts(s, y, x, cw, info, ST_DEFAULT);
+    if (tui_pcie_trend_ready(dev) && n + 1u < cw && cw - n - 1u >= 4u) {
+        screen_put(s, y, x + n, ' ', ST_DEFAULT);
+        (void)tui_draw_trend(s, y, x + n + 1u, cw - n - 1u,
+                             h2c ? dev->hist_h2c_rate : dev->hist_c2h_rate,
+                             dev->hist_head, dev->hist_count,
+                             dev->pcie_capacity_bytes_per_s, ascii, ST_CYAN);
+    }
+}
+
+static void tui_draw_pcie_trend_full(tui_screen_t *s, uint32_t y, uint32_t x, uint32_t cw,
+                                     const mon_device_t *dev, bool h2c, bool ascii)
+{
+    if (!tui_pcie_trend_ready(dev)) {
+        char msg[128];
+        if (!tui_pcie_cap_valid(dev)) {
+            (void)snprintf(msg, sizeof(msg), "%s trend N/A (no link capacity)",
+                           h2c ? "H2C" : "C2H");
+        } else {
+            (void)snprintf(msg, sizeof(msg), "%s trend warming up", h2c ? "H2C" : "C2H");
+        }
+        (void)screen_puts(s, y, x, cw, msg, ST_DIM);
+        return;
+    }
+    (void)tui_draw_trend(s, y, x, cw,
+                         h2c ? dev->hist_h2c_rate : dev->hist_c2h_rate,
+                         dev->hist_head, dev->hist_count,
+                         dev->pcie_capacity_bytes_per_s, ascii, ST_CYAN);
 }
 
 static void tui_draw_pcie_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint32_t h,
@@ -2097,12 +2478,7 @@ static void tui_draw_pcie_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint32_
     uint32_t cy;
     uint32_t cx;
     char link[128];
-    char h2c[32];
-    char c2h[32];
-    char tot[32];
-    char h2cc[32];
-    char c2hc[32];
-    bool has_link;
+    char capline[512];
 
     if (h < 2u || w < 4u) {
         return;
@@ -2115,55 +2491,124 @@ static void tui_draw_pcie_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint32_
     }
     cy = y + 1u;
     cx = x + 1u;
-    has_link = format_link_desc(dev, link, sizeof(link));
-    format_rate(dev->rate_valid ? dev->h2c_rate : 0.0, h2c, sizeof(h2c), false);
-    format_rate(dev->rate_valid ? dev->c2h_rate : 0.0, c2h, sizeof(c2h), false);
-    format_rate(dev->rate_valid ? dev->total_rate : 0.0, tot, sizeof(tot), false);
-    format_rate(dev->rate_valid ? dev->h2c_rate : 0.0, h2cc, sizeof(h2cc), true);
-    format_rate(dev->rate_valid ? dev->c2h_rate : 0.0, c2hc, sizeof(c2hc), true);
+    (void)format_link_desc(dev, link, sizeof(link));
+    tui_build_pcie_cap_line(dev, link, cw, capline, sizeof(capline));
 
     if (ch == 1u) {
-        char line[512];
-        (void)snprintf(line, sizeof(line), "%s  H2C %s  C2H %s  Total %s",
-                       link, h2cc, c2hc, tot);
-        (void)screen_puts(s, cy, cx, cw, line, ST_DEFAULT);
-    } else if (ch == 2u) {
-        char line0[512];
-        char line0_compact[512];
-        (void)snprintf(line0, sizeof(line0), "%s  H2C %s  C2H %s", link, h2c, c2h);
-        (void)snprintf(line0_compact, sizeof(line0_compact), "%s  H2C %s  C2H %s",
+        char pcth[32], pctc[32], h2cc[32], c2hc[32];
+        char cands[4][512];
+        const char *pick = NULL;
+        tui_format_pcie_pct(dev, true, pcth, sizeof(pcth));
+        tui_format_pcie_pct(dev, false, pctc, sizeof(pctc));
+        format_rate(dev->rate_valid ? dev->h2c_rate : 0.0, h2cc, sizeof(h2cc), true);
+        format_rate(dev->rate_valid ? dev->c2h_rate : 0.0, c2hc, sizeof(c2hc), true);
+        (void)snprintf(cands[0], sizeof(cands[0]), "%s  H2C %s C2H %s",
+                       link, pcth, pctc);
+        (void)snprintf(cands[1], sizeof(cands[1]), "%s  H2C %s C2H %s",
                        link, h2cc, c2hc);
-        if (strlen(line0) <= (size_t)cw) {
-            (void)screen_puts(s, cy, cx, cw, line0, ST_DEFAULT);
-        } else if (strlen(line0_compact) <= (size_t)cw) {
-            (void)screen_puts(s, cy, cx, cw, line0_compact, ST_DEFAULT);
+        (void)snprintf(cands[2], sizeof(cands[2]), "H2C %s C2H %s", pcth, pctc);
+        (void)snprintf(cands[3], sizeof(cands[3]), "H2C %s C2H %s", h2cc, c2hc);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            if (strlen(cands[i]) <= (size_t)cw) {
+                pick = cands[i];
+                break;
+            }
+        }
+        if (pick == NULL) {
+            pick = cands[3];
+        }
+        (void)screen_puts(s, cy, cx, cw, pick, ST_DEFAULT);
+        return;
+    }
+
+    (void)screen_puts(s, cy, cx, cw, capline, ST_DEFAULT);
+    if (ch == 2u) {
+        char h2cf[32], c2hf[32], totf[32];
+        char h2cc[32], c2hc[32], totc[32];
+        char pcth[32], pctc[32];
+        char cands[7][512];
+        uint32_t ncands = 0u;
+        const char *pick = NULL;
+        format_rate(dev->rate_valid ? dev->h2c_rate : 0.0, h2cf, sizeof(h2cf), false);
+        format_rate(dev->rate_valid ? dev->c2h_rate : 0.0, c2hf, sizeof(c2hf), false);
+        format_rate(dev->rate_valid ? dev->total_rate : 0.0, totf, sizeof(totf), false);
+        format_rate(dev->rate_valid ? dev->h2c_rate : 0.0, h2cc, sizeof(h2cc), true);
+        format_rate(dev->rate_valid ? dev->c2h_rate : 0.0, c2hc, sizeof(c2hc), true);
+        format_rate(dev->rate_valid ? dev->total_rate : 0.0, totc, sizeof(totc), true);
+        tui_format_pcie_pct(dev, true, pcth, sizeof(pcth));
+        tui_format_pcie_pct(dev, false, pctc, sizeof(pctc));
+        (void)snprintf(cands[ncands++], sizeof(cands[0]),
+                       "H2C %s (%s)  C2H %s (%s)  Total %s",
+                       h2cf, pcth, c2hf, pctc, totf);
+        (void)snprintf(cands[ncands++], sizeof(cands[0]),
+                       "H2C %s (%s)  C2H %s (%s)  T %s",
+                       h2cc, pcth, c2hc, pctc, totc);
+        if (!dev->rate_valid) {
+            (void)snprintf(cands[ncands++], sizeof(cands[0]),
+                           "H2C %s  C2H %s  Total %s  (warming up)",
+                           h2cc, c2hc, totc);
+        }
+        (void)snprintf(cands[ncands++], sizeof(cands[0]),
+                       "H2C %s %s  C2H %s %s  T %s",
+                       h2cc, pcth, c2hc, pctc, totc);
+        (void)snprintf(cands[ncands++], sizeof(cands[0]),
+                       "H2C %s %s  C2H %s %s", h2cc, pcth, c2hc, pctc);
+        (void)snprintf(cands[ncands++], sizeof(cands[0]),
+                       "H2C %s  C2H %s", h2cc, c2hc);
+        for (uint32_t i = 0u; i < ncands; ++i) {
+            if (strlen(cands[i]) <= (size_t)cw) {
+                pick = cands[i];
+                break;
+            }
+        }
+        if (pick == NULL) {
+            pick = cands[ncands - 1u];
+        }
+        (void)screen_puts(s, cy + 1u, cx, cw, pick, ST_DEFAULT);
+        return;
+    }
+
+    if (ch == 3u) {
+        tui_draw_pcie_inline_row(s, cy + 1u, cx, cw, dev, true, ascii);
+        tui_draw_pcie_inline_row(s, cy + 2u, cx, cw, dev, false, ascii);
+        return;
+    }
+
+    if (ch == 4u) {
+        char totf[32], totc[32];
+        char line[256];
+        format_rate(dev->rate_valid ? dev->total_rate : 0.0, totf, sizeof(totf), false);
+        format_rate(dev->rate_valid ? dev->total_rate : 0.0, totc, sizeof(totc), true);
+        tui_draw_pcie_inline_row(s, cy + 1u, cx, cw, dev, true, ascii);
+        tui_draw_pcie_inline_row(s, cy + 2u, cx, cw, dev, false, ascii);
+        if (!dev->rate_valid) {
+            (void)snprintf(line, sizeof(line), "Total %s  (warming up)", totf);
+        } else if (!tui_pcie_cap_valid(dev)) {
+            (void)snprintf(line, sizeof(line), "Total %s  (link capacity N/A)", totf);
         } else {
-            char line1[256];
-            (void)snprintf(line1, sizeof(line1), "H2C %s  C2H %s  T %s",
-                           h2cc, c2hc, tot);
-            (void)screen_puts(s, cy, cx, cw, line1, ST_DEFAULT);
-            (void)screen_puts(s, cy + 1u, cx, cw, link, ST_DIM);
-            return;
+            (void)snprintf(line, sizeof(line), "Total %s  (H2C+C2H)", totf);
         }
-        tui_draw_pcie_link_util_line(s, cy + 1u, cx, cw, dev, has_link, ascii);
-    } else {
-        char line1[512];
-        char line1_compact[512];
-        (void)snprintf(line1, sizeof(line1), "H2C %s  C2H %s", h2c, c2h);
-        (void)snprintf(line1_compact, sizeof(line1_compact), "H2C %s  C2H %s", h2cc, c2hc);
-        (void)screen_puts(s, cy, cx, cw, link, ST_DEFAULT);
-        if (strlen(line1) <= (size_t)cw) {
-            (void)screen_puts(s, cy + 1u, cx, cw, line1, ST_DEFAULT);
-        } else {
-            (void)screen_puts(s, cy + 1u, cx, cw, line1_compact, ST_DEFAULT);
+        if (strlen(line) > (size_t)cw) {
+            (void)snprintf(line, sizeof(line), "Total %s", totc);
         }
-        tui_draw_pcie_link_util_line(s, cy + 2u, cx, cw, dev, has_link, ascii);
-        if (ch >= 4u && cw > 7u) {
-            (void)screen_puts(s, cy + 3u, cx, 5u, "Rate ", ST_DIM);
-            (void)tui_draw_sparkline(s, cy + 3u, cx + 5u, cw - 5u,
-                                     dev->hist_pcie, dev->hist_head, dev->hist_count,
-                                     true, ascii, ST_CYAN);
+        (void)screen_puts(s, cy + 3u, cx, cw, line, ST_DIM);
+        return;
+    }
+
+    {
+        char info[256];
+        tui_build_pcie_dir_info(dev, true, false, info, sizeof(info));
+        if (strlen(info) > (size_t)cw) {
+            tui_build_pcie_dir_info(dev, true, true, info, sizeof(info));
         }
+        (void)screen_puts(s, cy + 1u, cx, cw, info, ST_DEFAULT);
+        tui_draw_pcie_trend_full(s, cy + 2u, cx, cw, dev, true, ascii);
+        tui_build_pcie_dir_info(dev, false, false, info, sizeof(info));
+        if (strlen(info) > (size_t)cw) {
+            tui_build_pcie_dir_info(dev, false, true, info, sizeof(info));
+        }
+        (void)screen_puts(s, cy + 3u, cx, cw, info, ST_DEFAULT);
+        tui_draw_pcie_trend_full(s, cy + 4u, cx, cw, dev, false, ascii);
     }
 }
 
@@ -2172,16 +2617,19 @@ static void tui_draw_tile_cell(tui_screen_t *s, uint32_t y, uint32_t x, uint32_t
 {
     char prefix[32];
     char pctbuf[32];
+    char meta_full[96];
+    char meta_compact[96];
+    const char *meta = "";
+    size_t meta_len = 0u;
     uint32_t plen;
     uint32_t pctlen;
-    uint32_t rem;
+    uint32_t avail;
     uint32_t barw;
     uint32_t used;
     uint32_t curx;
     double pct;
     litenpu_monitor_core_t zero_core;
     const litenpu_monitor_core_t *core;
-    bool compact;
 
     if (width == 0u) {
         return;
@@ -2214,20 +2662,36 @@ static void tui_draw_tile_cell(tui_screen_t *s, uint32_t y, uint32_t x, uint32_t
         }
         pctlen = (uint32_t)strlen(pctbuf);
     }
-    rem = width - plen;
-    if (rem >= 38u) {
-        barw = 12u;
-    } else if (rem >= 28u) {
-        barw = 10u;
-    } else if (rem >= 20u) {
-        barw = 8u;
-    } else if (rem >= 15u) {
-        barw = 6u;
-    } else {
-        barw = 4u;
+    if (plen + 1u + pctlen + 4u > width) {
+        (void)screen_puts(s, y, x, width, prefix, ST_CYAN);
+        if (plen < width) {
+            (void)screen_puts(s, y, x + plen, width - plen, pctbuf, tui_util_style(pct));
+        }
+        return;
     }
-    while (barw > 4u && plen + barw + 1u + pctlen > width) {
-        barw -= 1u;
+    (void)snprintf(meta_full, sizeof(meta_full),
+                   "  act %" PRIu32 "  fl %" PRIu32 "/%" PRIu32 "  rst %" PRIu32,
+                   core->active_jobs, core->in_flight_descs, core->queued_descs,
+                   core->watchdog_resets);
+    (void)snprintf(meta_compact, sizeof(meta_compact),
+                   " a%" PRIu32 " f%" PRIu32 "/%" PRIu32 " r%" PRIu32,
+                   core->active_jobs, core->in_flight_descs, core->queued_descs,
+                   core->watchdog_resets);
+    avail = width - plen - 1u - pctlen;
+    if (avail >= (uint32_t)strlen(meta_full) + 36u) {
+        meta = meta_full;
+    } else if (avail >= (uint32_t)strlen(meta_compact) + 30u) {
+        meta = meta_compact;
+    } else {
+        meta = "";
+    }
+    meta_len = strlen(meta);
+    barw = avail - (uint32_t)meta_len;
+    if (barw > 48u) {
+        barw = 48u;
+    }
+    if (barw < 4u) {
+        barw = 4u;
     }
     if (plen + barw + 1u + pctlen > width) {
         (void)screen_puts(s, y, x, width, prefix, ST_CYAN);
@@ -2244,38 +2708,8 @@ static void tui_draw_tile_cell(tui_screen_t *s, uint32_t y, uint32_t x, uint32_t
     (void)screen_puts(s, y, curx, pctlen, pctbuf, tui_util_style(pct));
     curx += pctlen;
     used = curx - x;
-    compact = (rem < 26u);
-    {
-        char piece[64];
-        int n;
-        if (!compact) {
-            n = snprintf(piece, sizeof(piece), "  act %" PRIu32, core->active_jobs);
-        } else {
-            n = snprintf(piece, sizeof(piece), " a%" PRIu32, core->active_jobs);
-        }
-        if (n > 0 && used + (uint32_t)n <= width) {
-            (void)screen_puts(s, y, x + used, width - used, piece, ST_DEFAULT);
-            used += (uint32_t)n;
-        }
-        if (!compact) {
-            n = snprintf(piece, sizeof(piece), "  fl %" PRIu32 "/%" PRIu32,
-                         core->in_flight_descs, core->queued_descs);
-        } else {
-            n = snprintf(piece, sizeof(piece), " f%" PRIu32 "/%" PRIu32,
-                         core->in_flight_descs, core->queued_descs);
-        }
-        if (n > 0 && used + (uint32_t)n <= width) {
-            (void)screen_puts(s, y, x + used, width - used, piece, ST_DEFAULT);
-            used += (uint32_t)n;
-        }
-        if (!compact) {
-            n = snprintf(piece, sizeof(piece), "  rst %" PRIu32, core->watchdog_resets);
-        } else {
-            n = snprintf(piece, sizeof(piece), " r%" PRIu32, core->watchdog_resets);
-        }
-        if (n > 0 && used + (uint32_t)n <= width) {
-            (void)screen_puts(s, y, x + used, width - used, piece, ST_DEFAULT);
-        }
+    if (meta_len > 0u && used + (uint32_t)meta_len <= width) {
+        (void)screen_puts(s, y, curx, width - used, meta, ST_DEFAULT);
     }
 }
 
@@ -2292,10 +2726,8 @@ static void tui_draw_util_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint32_
     double pct;
     uint32_t barw;
     char pbuf[32];
-    uint32_t plen;
+    char aggbuf[32];
     uint32_t used;
-    uint32_t curx;
-    uint32_t rem;
 
     if (h < 2u || w < 4u) {
         return;
@@ -2324,55 +2756,107 @@ static void tui_draw_util_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint32_
     pct = clamp_double(pct, 0.0, 100.0);
     format_pct_compact(pct, pbuf, sizeof(pbuf));
     {
-        uint32_t pctlen = (uint32_t)strlen(pbuf);
-        if (cw >= 64u) {
-            barw = 16u;
-        } else if (cw >= 48u) {
-            barw = 12u;
-        } else if (cw >= 38u) {
-            barw = 10u;
-        } else if (cw >= 28u) {
-            barw = 6u;
+        double agg = dev->util_valid ? dev->aggregate_util : 0.0;
+        const char *prefix;
+        char status[32];
+        char sum_piece[64];
+        size_t prefix_len;
+        size_t pct_len;
+        size_t status_len;
+        size_t sum_len;
+        uint32_t sparkw = 0u;
+        uint32_t gap = 0u;
+        bool show_sum = false;
+        bool show_spark = false;
+        uint32_t n;
+        const uint32_t min_bar = 32u;
+        const uint32_t spark_target = 10u;
+
+        if (nc > 0u) {
+            agg = clamp_double(agg, 0.0, (double)nc * 100.0);
         } else {
-            barw = 4u;
+            agg = 0.0;
         }
-        while (barw > 4u && 8u + barw + 1u + pctlen > cw) {
-            barw -= 1u;
+        format_pct_compact(agg, aggbuf, sizeof(aggbuf));
+        if (dev->clock_warning) {
+            copy_str(status, sizeof(status), " !clk");
+        } else if (!dev->util_valid) {
+            copy_str(status, sizeof(status), " warming up");
+        } else {
+            status[0] = '\0';
         }
-        if (8u + barw + 1u + pctlen > cw) {
-            barw = 0u;
+        prefix = (cw >= 72u) ? "Overall avg " : "Overall ";
+        prefix_len = strlen(prefix);
+        pct_len = strlen(pbuf);
+        status_len = strlen(status);
+        (void)snprintf(sum_piece, sizeof(sum_piece), " sum %s", aggbuf);
+        sum_len = strlen(sum_piece);
+        barw = 0u;
+        if (cw > prefix_len + 1u + pct_len + status_len) {
+            uint32_t avail = cw - (uint32_t)(prefix_len + 1u + pct_len + status_len);
+            if (avail >= (uint32_t)sum_len + 2u + spark_target + min_bar) {
+                show_sum = true;
+                show_spark = true;
+                gap = 2u;
+                sparkw = spark_target;
+                barw = avail - (uint32_t)sum_len - gap - sparkw;
+            } else if (avail >= (uint32_t)sum_len + min_bar) {
+                show_sum = true;
+                barw = avail - (uint32_t)sum_len;
+            } else if (avail >= 2u + spark_target + min_bar) {
+                show_spark = true;
+                gap = 2u;
+                sparkw = spark_target;
+                barw = avail - gap - sparkw;
+            } else {
+                barw = avail;
+            }
+            if (barw > 64u) {
+                barw = 64u;
+            }
         }
-        plen = (uint32_t)screen_puts(s, cy, cx, cw, "Overall ", ST_CYAN);
-        curx = cx + plen;
-        if (barw >= 2u && plen + barw + 1u + pctlen <= cw) {
-            curx += tui_draw_bar(s, cy, curx, barw, pct, ascii);
-            screen_put(s, cy, curx, ' ', ST_DEFAULT);
-            curx += 1u;
+        used = 0u;
+        if (used < cw) {
+            n = (uint32_t)screen_puts(s, cy, cx + used, cw - used, prefix, ST_CYAN);
+            used += n;
         }
-        (void)screen_puts(s, cy, curx, (curx < cx + cw) ? (cx + cw - curx) : 0u, pbuf,
-                          dev->util_valid ? tui_util_style(pct) : ST_DIM);
-        used = (uint32_t)(curx - x) + pctlen;
+        if (barw >= 2u && used + barw + 1u + pct_len <= cw) {
+            used += tui_draw_bar(s, cy, cx + used, barw, pct, ascii);
+            if (used < cw) {
+                screen_put(s, cy, cx + used, ' ', ST_DEFAULT);
+                used += 1u;
+            }
+            if (used < cw) {
+                n = (uint32_t)screen_puts(s, cy, cx + used, cw - used, pbuf,
+                                          dev->util_valid ? tui_util_style(pct) : ST_DIM);
+                used += n;
+            }
+        } else if (used < cw) {
+            n = (uint32_t)screen_puts(s, cy, cx + used, cw - used, pbuf,
+                                      dev->util_valid ? tui_util_style(pct) : ST_DIM);
+            used += n;
+        }
+        if (status[0] != '\0' && used < cw) {
+            n = (uint32_t)screen_puts(s, cy, cx + used, cw - used, status,
+                                      dev->clock_warning ? ST_WARN : ST_DIM);
+            used += n;
+        }
+        if (show_sum && used < cw) {
+            n = (uint32_t)screen_puts(s, cy, cx + used, cw - used, sum_piece,
+                                      tui_util_style(pct));
+            used += n;
+        }
+        if (show_spark && gap + sparkw > 0u && used + gap + sparkw <= cw) {
+            screen_fill(s, cy, cx + used, gap, ' ', ST_DEFAULT);
+            used += gap;
+            (void)tui_draw_sparkline(s, cy, cx + used, sparkw,
+                                     dev->hist_util, dev->hist_head, dev->hist_count,
+                                     false, ascii, ST_CYAN);
+            used += sparkw;
+        }
     }
     if (used > cw) {
         used = cw;
-    }
-    rem = cw - used;
-    if (dev->clock_warning && rem >= 6u) {
-        (void)screen_puts(s, cy, cx + used, rem, " !clk", ST_WARN);
-        used += 5u;
-        rem = cw - used;
-    }
-    if (!dev->util_valid && rem >= 12u) {
-        (void)screen_puts(s, cy, cx + used, rem, " warming up", ST_DIM);
-        used += 11u;
-        rem = cw - used;
-    }
-    if (rem >= 10u) {
-        screen_put(s, cy, cx + used, ' ', ST_DEFAULT);
-        screen_put(s, cy, cx + used + 1u, ' ', ST_DEFAULT);
-        (void)tui_draw_sparkline(s, cy, cx + used + 2u, rem - 2u,
-                                 dev->hist_util, dev->hist_head, dev->hist_count,
-                                 false, ascii, ST_CYAN);
     }
 
     if (ch > 1u) {
@@ -2460,6 +2944,27 @@ static void tui_draw_process_panel(tui_screen_t *s, uint32_t y, uint32_t x, uint
     nc = dev->info.num_cores;
     if (nc > MON_MAX_CORES) {
         nc = MON_MAX_CORES;
+    }
+    if (ch == 1u) {
+        char line[256];
+        if (dev->num_procs == 0u) {
+            copy_str(line, sizeof(line), "No active NPU client processes");
+        } else {
+            const mon_proc_row_t *p = &dev->procs[0];
+            char ps[32];
+            char ms[32];
+            format_pct_compact(p->util_pct, ps, sizeof(ps));
+            format_bytes(p->memory_bytes, ms, sizeof(ms), true);
+            (void)snprintf(line, sizeof(line),
+                           "Procs %" PRIu32 "  top %s(%" PRIu32 ")  %s  %s",
+                           dev->num_procs, p->comm, p->pid, ps, ms);
+            if (strlen(line) > (size_t)cw) {
+                (void)snprintf(line, sizeof(line), "Procs %" PRIu32 "  top %s %s",
+                               dev->num_procs, p->comm, ps);
+            }
+        }
+        (void)screen_puts(s, cy, cx, cw, line, ST_DEFAULT);
+        return;
     }
 
     {
@@ -2619,8 +3124,11 @@ static void tui_draw_header(tui_screen_t *s, const mon_app_t *app, const mon_opt
     char title_full[64];
     char title_short[32];
     const char *title;
-    bool sel_clk_warn;
-    bool show_warn;
+    const mon_device_t *sel_dev = NULL;
+    bool sel_clk_warn = false;
+    bool sel_assumed;
+    double sel_hz = MON_DEFAULT_NPU_HZ;
+    const char *sel_src = "assumed";
     char tabs[LITENPU_MONITOR_MAX_DEVICES][MON_URI_MAX + 32u];
     size_t tab_len[LITENPU_MONITOR_MAX_DEVICES];
     size_t tabs_total = 0u;
@@ -2629,20 +3137,31 @@ static void tui_draw_header(tui_screen_t *s, const mon_app_t *app, const mon_opt
 
     (void)opts;
     screen_fill(s, 0u, 0u, s->cols, ' ', ST_DEFAULT);
-    format_npu_hz(app->npu_hz, hz, sizeof(hz));
-    sel_clk_warn = false;
     if (app->num_devs > 0u && app->selected < app->num_devs) {
-        sel_clk_warn = app->devs[app->selected].clock_warning;
+        sel_dev = &app->devs[app->selected];
+        sel_hz = sel_dev->npu_hz;
+        sel_assumed = sel_dev->npu_hz_estimated;
+        sel_src = (sel_dev->npu_hz_source != NULL) ? sel_dev->npu_hz_source : "assumed";
+        sel_clk_warn = sel_dev->clock_warning;
+    } else {
+        bool mixed = false;
+        compute_app_clock_summary(app, &sel_hz, &sel_assumed, &sel_src, &mixed);
+        (void)mixed;
     }
-    show_warn = app->npu_hz_estimated || sel_clk_warn;
+    format_npu_hz(sel_hz, hz, sizeof(hz));
 
-    (void)snprintf(right_full, sizeof(right_full), "NPU %s  int %" PRIu32 "ms  #%" PRIu32 "%s%s",
-                   hz, app->interval_ms, app->sample_seq,
-                   app->paused ? "  PAUSED" : "", show_warn ? "  !clk" : "");
-    (void)snprintf(right_medium, sizeof(right_medium), "NPU %s%s%s", hz,
-                   app->paused ? " PAUSED" : "", show_warn ? " !clk" : "");
-    (void)snprintf(right_short, sizeof(right_short), "%s%s",
-                   app->paused ? "PAUSED" : "", show_warn ? (app->paused ? " !clk" : "!clk") : "");
+    (void)snprintf(right_full, sizeof(right_full),
+                   "NPU %s (%s)  int %" PRIu32 "ms  #%" PRIu32 "%s%s",
+                   hz, sel_src, app->interval_ms, app->sample_seq,
+                   app->paused ? "  PAUSED" : "",
+                   sel_clk_warn ? "  !clk" : "");
+    (void)snprintf(right_medium, sizeof(right_medium), "NPU %s (%s)%s%s", hz, sel_src,
+                   app->paused ? " PAUSED" : "",
+                   sel_clk_warn ? " !clk" : "");
+    (void)snprintf(right_short, sizeof(right_short), "%s%s%s",
+                   app->paused ? "PAUSED" : "",
+                   sel_assumed ? (app->paused ? " assumed" : "assumed") : "",
+                   sel_clk_warn ? ((app->paused || sel_assumed) ? " !clk" : "!clk") : "");
 
     (void)snprintf(title_full, sizeof(title_full), "LiteNPU Monitor %s", MON_APP_VERSION);
     (void)snprintf(title_short, sizeof(title_short), "LiteNPU");
@@ -2873,10 +3392,8 @@ static bool tui_render(tui_screen_t *s, mon_buf_t *frame, const mon_app_t *app,
     bool banner = false;
     char banner_text[MON_ERROR_MAX + MON_URI_MAX + 64];
     uint8_t banner_style = ST_ERROR;
-    bool side;
     uint32_t mem_h = 0u;
     uint32_t pcie_h = 0u;
-    uint32_t top_h = 0u;
     uint32_t y;
 
     screen_clear(s);
@@ -2939,9 +3456,18 @@ static bool tui_render(tui_screen_t *s, mon_buf_t *frame, const mon_app_t *app,
 
     ncols = 1u;
     if (nc > 4u) {
-        ncols = (cols >= 72u) ? 2u : 3u;
+        if (cols >= 72u && body_h >= (3u + nc) + 15u) {
+            ncols = 1u;
+        } else if (cols >= 72u &&
+                   body_h >= (3u + ((nc + 1u) / 2u)) + 10u) {
+            ncols = 2u;
+        } else {
+            ncols = 3u;
+        }
     } else if (nc > 2u && cols < 68u && cols >= 52u) {
         ncols = 2u;
+    } else {
+        ncols = 1u;
     }
     if (ncols == 0u) {
         ncols = 1u;
@@ -2950,56 +3476,35 @@ static bool tui_render(tui_screen_t *s, mon_buf_t *frame, const mon_app_t *app,
     if (core_rows == 0u) {
         core_rows = 1u;
     }
-    util_h = 2u + 1u + core_rows;
-    side = (cols >= 76u);
-
-    if (side) {
-        if (body_h >= 6u + util_h + 4u) {
-            mem_h = 6u;
-            pcie_h = 6u;
-        } else if (body_h >= 5u + util_h + 4u) {
-            mem_h = 5u;
-            pcie_h = 5u;
-        } else if (body_h >= 4u + util_h + 4u) {
-            mem_h = 4u;
-            pcie_h = 4u;
-        } else {
-            mem_h = (body_h > util_h + 4u) ? (body_h - util_h - 4u) : 3u;
-            if (mem_h > 6u) {
-                mem_h = 6u;
-            }
-            if (mem_h < 3u) {
-                mem_h = 3u;
-            }
-            pcie_h = mem_h;
+    util_h = 3u + core_rows;
+    while (nc > ncols && ncols < 3u && body_h < util_h + 10u) {
+        ncols += 1u;
+        core_rows = (nc + ncols - 1u) / ncols;
+        if (core_rows == 0u) {
+            core_rows = 1u;
         }
-        top_h = (mem_h > pcie_h) ? mem_h : pcie_h;
+        util_h = 3u + core_rows;
+    }
+
+    if (body_h >= util_h + 4u + 7u + 4u) {
+        mem_h = 4u;
+        pcie_h = 7u;
+    } else if (body_h >= util_h + 3u + 5u + 4u) {
+        mem_h = 3u;
+        pcie_h = 5u;
+    } else if (body_h >= util_h + 3u + 4u + 4u) {
+        mem_h = 3u;
+        pcie_h = 4u;
     } else {
         mem_h = 3u;
-        if (body_h >= 3u + 5u + util_h + 4u) {
-            pcie_h = 5u;
-        } else {
-            pcie_h = 4u;
-        }
-        if (body_h < mem_h + pcie_h + util_h + 4u) {
-            pcie_h = 3u;
-        }
-        top_h = mem_h + pcie_h;
+        pcie_h = 3u;
     }
 
     y = body_start;
-    if (side) {
-        uint32_t left_w = cols / 2u;
-        uint32_t right_w = cols - left_w;
-        tui_draw_memory_panel(s, y, 0u, top_h, left_w, dev, opts->ascii);
-        tui_draw_pcie_panel(s, y, left_w, top_h, right_w, dev, opts->ascii);
-        y += top_h;
-    } else {
-        tui_draw_memory_panel(s, y, 0u, mem_h, cols, dev, opts->ascii);
-        y += mem_h;
-        tui_draw_pcie_panel(s, y, 0u, pcie_h, cols, dev, opts->ascii);
-        y += pcie_h;
-    }
+    tui_draw_memory_panel(s, y, 0u, mem_h, cols, dev, opts->ascii);
+    y += mem_h;
+    tui_draw_pcie_panel(s, y, 0u, pcie_h, cols, dev, opts->ascii);
+    y += pcie_h;
     tui_draw_util_panel(s, y, 0u, util_h, cols, dev, ncols, opts->ascii);
     y += util_h;
     if (y < body_end) {
@@ -3258,8 +3763,9 @@ static int run_tui(mon_opts_t *opts)
     app->ascii = opts->ascii;
     app->no_color = opts->no_color;
     app->interval_ms = opts->interval_ms;
-    app->npu_hz = opts->npu_hz;
-    app->npu_hz_estimated = opts->npu_hz_estimated;
+    app->clk_override_valid = (opts->npu_hz_source != NULL);
+    app->clk_override_hz = opts->npu_hz;
+    app->clk_override_source = opts->npu_hz_source;
     app->self_pid = (uint32_t)getpid();
     app->devs = (mon_device_t *)calloc(LITENPU_MONITOR_MAX_DEVICES, sizeof(*app->devs));
     if (app->devs == NULL) {
@@ -3495,8 +4001,12 @@ static void print_help(const char *prog)
         "Usage: %s [OPTIONS...]\n"
         "\n"
         "LiteNPU Monitor %s - nvtop-like NPU telemetry monitor (PCIe and RISC-V Linux).\n"
-        "Shows multiple NPUs, memory usage, realtime PCIe H2C/C2H bandwidth, overall and\n"
-        "per-tile utilization, and per-process memory / per-tile utilization.\n"
+        "Shows multiple NPUs, memory usage, realtime PCIe H2C/C2H bandwidth with raw\n"
+        "per-direction line-rate capacity, mean and aggregate (sum) per-tile utilization,\n"
+        "and per-process memory / per-tile utilization. The TUI stacks full-width\n"
+        "memory and PCIe panels (fixed-scale H2C/C2H link-capacity trend charts) with\n"
+        "responsive wide bars. Headless text uses wide 36/48/60 cell bars; JSON output\n"
+        "uses schema_version 2.\n"
         "\n"
         "Options:\n"
         "  --uri <URI>          Device URI to open; repeatable (up to 16). If omitted uses\n"
@@ -3504,11 +4014,32 @@ static void print_help(const char *prog)
         "                       (falls back to trying npu://0 when enumeration fails/empty).\n"
         "  --interval-ms <N>    Sampling/render period in ms (default 500, valid range\n"
         "                       1..60000; 100+ recommended for interactive use).\n"
-        "  --npu-hz <HZ>        NPU clock in Hz for cycle->time conversion (positive number).\n"
-        "                       Default: LITENPU_NPU_HZ env, else 100000000 (100 MHz) with a\n"
-        "                       one-time warning and !clk indicator.\n"
+        "  --npu-hz <HZ>        Explicit NPU clock override in Hz for cycle->time conversion\n"
+        "                       (positive number; applies to all devices). Auto-detection\n"
+        "                       priority: --npu-hz (cli) > valid LITENPU_NPU_HZ (env) >\n"
+        "                       per-device hardware info clock (litenpu_monitor_get_hw_info,\n"
+        "                       hw-info when LITENPU_HW_INFO_FLAG_CLOCKS_VALID and\n"
+        "                       npu_clk_hz > 0) > assumed 100000000 (100 MHz) fallback marked\n"
+        "                       (assumed) in text/TUI and npu_hz_estimated:true /\n"
+        "                       npu_hz_source:\"assumed\" in JSON. A missing-clock warning is\n"
+        "                       emitted only for devices with no explicit override or valid\n"
+        "                       hardware-info clock; invalid LITENPU_NPU_HZ warns and continues.\n"
+        "                       !clk / clock_warning is a non-sticky per-current-sample\n"
+        "                       diagnostic when raw utilization exceeds 100%%; it is not\n"
+        "                       triggered merely by an assumed clock.\n"
         "  --once               Non-interactive plain text snapshot (no ANSI), then exit.\n"
-        "  --json               Non-interactive JSON output (schema_version 1), then exit.\n"
+        "                       Reports per-device NPU clock/source, Overall(avg/core) mean\n"
+        "                       utilization and Aggregate(sum) of clamped per-tile utilization,\n"
+        "                       PCIe raw per-direction capacity, and H2C/C2H rates with link\n"
+        "                       percentages.\n"
+        "  --json               Non-interactive JSON output (schema_version 2), then exit.\n"
+        "                       Top-level npu_hz/npu_hz_estimated mirror the first device for\n"
+        "                       compatibility; per-device npu_hz, npu_hz_estimated and\n"
+        "                       npu_hz_source (cli|env|hw-info|assumed) are authoritative.\n"
+        "                       Includes overall_util_pct (mean per core),\n"
+        "                       aggregate_util_pct (sum of clamped cores),\n"
+        "                       pcie_link_capacity_bytes_per_s, pcie_link_util_pct (max),\n"
+        "                       h2c_link_util_pct, c2h_link_util_pct.\n"
         "  --samples <N>        Headless-only number of samples (default 1, N>=1). Waits\n"
         "                       --interval-ms between samples and prints only the final\n"
         "                       sample. Sample 1 has no previous sample (zero rates,\n"
@@ -3525,7 +4056,9 @@ static void print_help(const char *prog)
         "\n"
         "Environment:\n"
         "  LITENPU_DEVICE_URI   Default device URI when --uri is not given.\n"
-        "  LITENPU_NPU_HZ       Default NPU clock in Hz when --npu-hz is not given.\n"
+        "  LITENPU_NPU_HZ       Explicit global NPU clock override in Hz when --npu-hz is not\n"
+        "                       given (overrides hardware-info clocks; invalid values are\n"
+        "                       ignored with a warning and auto-detection continues).\n"
         "\n"
         "Non-TTY stdout with no --once/--json/--samples/--list defaults to one text snapshot.\n"
         "Exit codes: 0 success, 1 runtime failure (no device opened, telemetry unsupported\n"
@@ -3756,25 +4289,25 @@ int main(int argc, char **argv)
         return 0;
     }
 
-    if (!opts.npu_hz_set) {
+    if (opts.npu_hz_set) {
+        opts.npu_hz_source = "cli";
+    } else {
         const char *env = getenv("LITENPU_NPU_HZ");
-        double hz = 0.0;
         if (env != NULL && env[0] != '\0') {
+            double hz = 0.0;
             if (parse_double_positive(env, &hz)) {
                 opts.npu_hz = hz;
+                opts.npu_hz_source = "env";
             } else {
                 opts.npu_hz = MON_DEFAULT_NPU_HZ;
-                opts.npu_hz_estimated = true;
+                opts.npu_hz_source = NULL;
                 fprintf(stderr,
-                        "litenpu_monitor: warning: invalid LITENPU_NPU_HZ='%s'; assuming 100 MHz "
-                        "(!clk)\n", env);
+                        "litenpu_monitor: warning: invalid LITENPU_NPU_HZ='%s'; ignoring "
+                        "(trying hardware info, else assuming 100 MHz)\n", env);
             }
         } else {
             opts.npu_hz = MON_DEFAULT_NPU_HZ;
-            opts.npu_hz_estimated = true;
-            fprintf(stderr,
-                    "litenpu_monitor: warning: NPU clock not specified; assuming 100 MHz (!clk; "
-                    "pass --npu-hz <Hz> or set LITENPU_NPU_HZ)\n");
+            opts.npu_hz_source = NULL;
         }
     }
 
@@ -3817,8 +4350,9 @@ int main(int argc, char **argv)
             app->ascii = opts.ascii;
             app->no_color = opts.no_color;
             app->interval_ms = opts.interval_ms;
-            app->npu_hz = opts.npu_hz;
-            app->npu_hz_estimated = opts.npu_hz_estimated;
+            app->clk_override_valid = (opts.npu_hz_source != NULL);
+            app->clk_override_hz = opts.npu_hz;
+            app->clk_override_source = opts.npu_hz_source;
             app->self_pid = (uint32_t)getpid();
             app->devs = (mon_device_t *)calloc(LITENPU_MONITOR_MAX_DEVICES,
                                                sizeof(*app->devs));

@@ -190,7 +190,7 @@ Healthy probe markers:
 python3 demo/pcie_linux/run_onnx.py --default-mnist --uri npu://0
 ```
 
-If you invoke `post_linux` or `demo_pcie_linux` directly, export `LITENPU_NPU_HZ` from `csr.csv` (`LITENPU_NPU_CLK_FREQ`) so GOPS telemetry is scaled to your actual clock (`run_onnx.py` does this automatically).
+`post_linux` and `demo_pcie_linux` query the NPU clock automatically via `litenpu_get_hw_info()`. Set `LITENPU_NPU_HZ=<Hz>` only as an explicit override or legacy fallback when running against old binaries/hardware without valid hardware-info clocks (the apps warn and assume 100 MHz if no clock source is available). `run_onnx.py` uses the API clock and only injects `LITENPU_NPU_HZ` when falling back for legacy binaries/hardware.
 
 ## Building Gateware Directly
 
@@ -317,7 +317,7 @@ Execution-path options: `--strict-hw` rejects models requiring CPU fallback
 
 ### One-Command ONNX Runner (`demo/pcie_linux/run_onnx.py`)
 
-Compiles a quantized ONNX model against `csr.csv`, generates golden `"LNSM"` vectors with `GoldenTileEmulator`, sets `LITENPU_NPU_HZ`, and runs `demo_pcie_linux`:
+Compiles a quantized ONNX model against `csr.csv`/manifest hardware metadata, generates golden `"LNSM"` vectors with `GoldenTileEmulator`, resolves the runtime NPU clock via `litenpu_get_hw_info()` (with `LITENPU_NPU_HZ` as an optional override/legacy fallback), and runs `demo_pcie_linux`:
 
 ```sh
 # Built-in MNIST INT8 QDQ CNN on card 0
@@ -526,4 +526,4 @@ Expected output: `PASS ET_RUNNER pte=... delegated=1 ... max_abs_diff=0 ulp_mism
    Should fail immediately with `rc=-22 (Not found)` rather than opening card 0 or `mock://`.
 5. **VRAM leak check:**
    Read the card's `mem_total_bytes` and `mem_free_bytes` sysfs attributes and verify `mem_free_bytes` returns to its pre-run value when nothing else is using the card.
-6. **GOPS scaling:** When invoking runners directly, make sure `LITENPU_NPU_HZ` matches your target's build metadata.
+6. **GOPS scaling:** `litenpu_diag`, `post_linux`, and `demo_pcie_linux` read the NPU/system clocks via `litenpu_get_hw_info()`; set `LITENPU_NPU_HZ` only as an explicit override or legacy fallback.

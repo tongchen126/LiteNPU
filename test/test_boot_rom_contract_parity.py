@@ -297,18 +297,18 @@ def _bootrom_csr_offset_errors(main_text: str, hw_regs_text: str) -> list[str]:
         name for name in hw_defs
         if name.startswith("LITENPU_REG_") and name != "LITENPU_REG_BANK_BYTES"
     ]
-    expected_all = list(range(0x00, 0xDC, 4))
+    expected_all = list(range(0x00, 0xFC, 4))
     try:
         got_all = sorted(hw_obj.get(name) for name in reg_names)
     except Exception as exc:
         errors.append(f"hw_regs full register set evaluation failed: {exc}")
     else:
-        if len(got_all) != 55 or got_all != expected_all:
+        if len(got_all) != 63 or got_all != expected_all:
             errors.append(
-                f"hw_regs register offsets not contiguous 0x00..0xD8: count={len(got_all)}"
+                f"hw_regs register offsets not contiguous 0x00..0xF8: count={len(got_all)}"
             )
-    if "LITENPU_REG_BANK_BYTES" not in hw_defs or hw_obj.get("LITENPU_REG_BANK_BYTES") != 0xDC:
-        errors.append("LITENPU_REG_BANK_BYTES must be 0xDC")
+    if "LITENPU_REG_BANK_BYTES" not in hw_defs or hw_obj.get("LITENPU_REG_BANK_BYTES") != 0xFC:
+        errors.append("LITENPU_REG_BANK_BYTES must be 0xFC")
     if (
         "LITENPU_CORE_CSR_STRIDE_DEFAULT" not in hw_defs
         or hw_obj.get("LITENPU_CORE_CSR_STRIDE_DEFAULT") != 0x800
@@ -786,7 +786,9 @@ def _boot_magic_bar_errors(
             if token not in targets_readme_text:
                 errors.append(f"targets/README.md missing BAR0 offset {token}")
     if doc_api_text is not None:
-        for token in ("0x00..0xD8", "0x2000", "0x8000", "0x800"):
+        if "0x00..0xF8" not in doc_api_text:
+            errors.append("docs/api_fpga.md missing CSR map token 0x00..0xF8")
+        for token in ("0x2000", "0x8000", "0x800"):
             if token not in doc_api_text:
                 errors.append(f"docs/api_fpga.md missing CSR map token {token}")
     return errors
@@ -1216,7 +1218,7 @@ int main(void)
     check_eq("spatial_aux_cache_reset", LITENPU_SPATIAL_AUX_CACHE_RESET, 1u << 3);
     check_eq("norm_aux_causal", LITENPU_NORM_AUX_CAUSAL_ROW_INC, 1u << 0);
 
-    /* Boot-ROM CSR offsets used by software/pcie_boot_rom/main.c (all 0x00..0xD8 subset). */
+    /* Boot-ROM CSR offsets used by software/pcie_boot_rom/main.c (all 0x00..0xF8 subset). */
     check_eq("reg_caps0", LITENPU_REG_CAPS0, 0x00u);
     check_eq("reg_caps1", LITENPU_REG_CAPS1, 0x04u);
     check_eq("reg_dtype_mask", LITENPU_REG_DTYPE_MASK, 0x08u);
@@ -1241,8 +1243,23 @@ int main(void)
     check_eq("reg_cmdq_rptr", LITENPU_REG_CMDQ_RPTR, 0xD0u);
     check_eq("reg_cmdq_completed_seq", LITENPU_REG_CMDQ_COMPLETED_SEQ, 0xD4u);
     check_eq("reg_cmdq_err_idx", LITENPU_REG_CMDQ_ERR_IDX, 0xD8u);
-    check_eq("reg_bank_bytes", LITENPU_REG_BANK_BYTES, 0xDCu);
+    check_eq("reg_info_hw_info", LITENPU_REG_INFO_HW_INFO, 0xDCu);
+    check_eq("reg_info_npu_clk_hz", LITENPU_REG_INFO_NPU_CLK_HZ, 0xE0u);
+    check_eq("reg_info_sys_clk_hz", LITENPU_REG_INFO_SYS_CLK_HZ, 0xE4u);
+    check_eq("reg_info_hw_config_id", LITENPU_REG_INFO_HW_CONFIG_ID, 0xE8u);
+    check_eq("reg_total_busy_lo", LITENPU_REG_TOTAL_BUSY_CYCLES_LO, 0xECu);
+    check_eq("reg_total_busy_hi", LITENPU_REG_TOTAL_BUSY_CYCLES_HI, 0xF0u);
+    check_eq("reg_total_stall_lo", LITENPU_REG_TOTAL_STALL_CYCLES_LO, 0xF4u);
+    check_eq("reg_total_stall_hi", LITENPU_REG_TOTAL_STALL_CYCLES_HI, 0xF8u);
+    check_eq("reg_bank_bytes", LITENPU_REG_BANK_BYTES, 0xFCu);
     check_eq("core_csr_stride", LITENPU_CORE_CSR_STRIDE_DEFAULT, 0x800u);
+    check_eq("info_clocks_valid", LITENPU_INFO_CLOCKS_VALID, 1u);
+    check_eq("info_monotonic", LITENPU_INFO_MONOTONIC_TELEMETRY, 2u);
+    check_eq("info_clock_async", LITENPU_INFO_CLOCK_DOMAIN_ASYNC, 4u);
+    check_eq("info_config_id_valid", LITENPU_INFO_CONFIG_ID_VALID, 8u);
+    check_eq("info_abi_shift", LITENPU_INFO_ABI_VERSION_SHIFT, 8u);
+    check_eq("info_abi_mask", LITENPU_INFO_ABI_VERSION_MASK, 0xFFu);
+    check_eq("info_abi_version", LITENPU_INFO_ABI_VERSION, 1u);
 
     /* Shared ABI/HAL/status/CMDQ/IRQ/topology/feature decode parity. */
     check_eq("hal_ok", LITENPU_OK, 0u);

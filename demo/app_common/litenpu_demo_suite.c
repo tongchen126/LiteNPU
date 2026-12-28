@@ -337,7 +337,11 @@ static uint64_t demo_now_us(litenpu_device_t *dev)
     return 0ULL;
 }
 
-static uint64_t demo_resolve_npu_hz(void)
+static uint64_t demo_resolve_npu_hz(
+    litenpu_device_t   *dev,
+    litenpu_demo_log_fn log_fn,
+    void               *log_ctx,
+    const char        **source_out)
 {
 #ifdef LITENPU_DEMO_ALLOW_ENV_HZ
     const char *hz_env = getenv("LITENPU_NPU_HZ");
@@ -345,10 +349,43 @@ static uint64_t demo_resolve_npu_hz(void)
         char  *end = NULL;
         double parsed = strtod(hz_env, &end);
         if (end != hz_env && *end == '\0' && parsed >= 1000.0 && parsed < 1.0e13) {
+            if (source_out != NULL) {
+                *source_out = "env-override";
+            }
             return (uint64_t)parsed;
         }
+        if (log_fn != NULL) {
+            demo_strbuf_t sb;
+            sb_init(&sb);
+            sb_puts(&sb, "[DEMO] WARN: invalid LITENPU_NPU_HZ; trying litenpu_get_hw_info()");
+            demo_emit_log(log_fn, log_ctx, &sb);
+        }
     }
+#else
+    (void)log_ctx;
 #endif
+    if (dev != NULL) {
+        litenpu_hw_info_t hw_info;
+        demo_zero_bytes(&hw_info, sizeof(hw_info));
+        if (litenpu_get_hw_info(dev, &hw_info) == LITENPU_OK &&
+            (hw_info.info_flags & LITENPU_HW_INFO_FLAG_CLOCKS_VALID) != 0u &&
+            hw_info.npu_clk_hz > 0ULL) {
+            if (source_out != NULL) {
+                *source_out = "hw-info";
+            }
+            return hw_info.npu_clk_hz;
+        }
+    }
+    if (log_fn != NULL) {
+        demo_strbuf_t sb;
+        sb_init(&sb);
+        sb_puts(&sb, "[DEMO] WARN: NPU clock unavailable from litenpu_get_hw_info(); using build-time fallback hz=");
+        sb_put_u64(&sb, LITENPU_DEMO_NPU_HZ);
+        demo_emit_log(log_fn, log_ctx, &sb);
+    }
+    if (source_out != NULL) {
+        *source_out = "build-fallback";
+    }
     return LITENPU_DEMO_NPU_HZ;
 }
 
@@ -1541,6 +1578,8 @@ int litenpu_demo_run_all(
     litenpu_device_stats_t dstats;
     uint32_t num_cores;
     uint32_t c;
+    uint64_t npu_hz;
+    const char *npu_hz_src = "unknown";
     int rc;
     int first_err = LITENPU_OK;
     bool hw_ran = false;
@@ -1548,6 +1587,8 @@ int litenpu_demo_run_all(
     if (dev == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+
+    npu_hz = demo_resolve_npu_hz(dev, log_fn, log_ctx, &npu_hz_src);
 
     demo_zero_bytes(sum, sizeof(*sum));
     demo_zero_bytes(&caps, sizeof(caps));
@@ -1715,7 +1756,6 @@ int litenpu_demo_run_all(
     }
     if (sum->total_hw_cycles > 0ULL) {
         uint64_t st_x10    = demo_udivmod64(sum->total_stall_cycles * 1000ULL, sum->total_hw_cycles, NULL);
-        uint64_t npu_hz    = demo_resolve_npu_hz();
         uint64_t npu_mhz10 = demo_udivmod64(npu_hz, 100000ULL, NULL);
         sum->stall_pct_x10 = (st_x10 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)st_x10;
         if (npu_mhz10 > 0ULL && sum->total_logical_ops > 0ULL) {
@@ -1784,6 +1824,10 @@ int litenpu_demo_run_all(
         sb_put_fixed_x10(&sb, sum->duty_pct_x10);
         sb_puts(&sb, "% qdepth=");
         sb_put_u64(&sb, (uint64_t)sum->peak_qdepth);
+        sb_puts(&sb, " npu_hz=");
+        sb_put_u64(&sb, npu_hz);
+        sb_puts(&sb, " npu_hz_src=");
+        sb_puts(&sb, npu_hz_src);
         demo_emit_log(log_fn, log_ctx, &sb);
     }
 

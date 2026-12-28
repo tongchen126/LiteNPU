@@ -450,6 +450,11 @@ static int bm_get_core_topology(void *bctx, uint32_t core_id, litenpu_core_caps_
     if (core_id >= ctx->num_cores) {
         return LITENPU_ERR_INVALID_ARG;
     }
+    uint32_t info_hw;
+    uint32_t info_npu_clk;
+    uint32_t info_sys_clk;
+    uint32_t info_config_id;
+
     litenpu_decode_core_caps_csrs(
         core_id,
         bm_reg_read32(bctx, core_id, LITENPU_REG_CAPS0),
@@ -462,6 +467,12 @@ static int bm_get_core_topology(void *bctx, uint32_t core_id, litenpu_core_caps_
         bm_reg_read32(bctx, core_id, LITENPU_REG_VRAM_BYTES_HI),
         ctx->dma_phys_offset,
         out);
+    info_hw        = bm_reg_read32(bctx, core_id, LITENPU_REG_INFO_HW_INFO);
+    info_npu_clk   = bm_reg_read32(bctx, core_id, LITENPU_REG_INFO_NPU_CLK_HZ);
+    info_sys_clk   = bm_reg_read32(bctx, core_id, LITENPU_REG_INFO_SYS_CLK_HZ);
+    info_config_id = bm_reg_read32(bctx, core_id, LITENPU_REG_INFO_HW_CONFIG_ID);
+    litenpu_decode_hw_info_csrs(info_hw, info_npu_clk, info_sys_clk,
+                                info_config_id, out);
     return LITENPU_OK;
 }
 

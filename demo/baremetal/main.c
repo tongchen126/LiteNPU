@@ -673,6 +673,8 @@ int main(void)
     uint32_t                arena_bytes = 0u;
     uint32_t                n_in        = 0u;
     uint32_t                n_out       = 0u;
+    uint64_t                npu_clk_hz  = 0ULL;
+    const char             *npu_clk_src = "unknown";
     int                     rc;
     uint32_t                i;
 
@@ -779,6 +781,50 @@ int main(void)
         demo_uart_sync();
         for (;;) {
         }
+    }
+
+    /* Resolve NPU clock: public hw_info API first, build macro/sync clock fallback only. */
+    {
+        litenpu_hw_info_t hw_info;
+        uint32_t          k;
+        bool              resolved = false;
+
+        for (k = 0u; k < (uint32_t)sizeof(hw_info); ++k) {
+            ((uint8_t *)&hw_info)[k] = 0u;
+        }
+        if (litenpu_get_hw_info(dev, &hw_info) == LITENPU_OK &&
+            (hw_info.info_flags & LITENPU_HW_INFO_FLAG_CLOCKS_VALID) != 0u &&
+            hw_info.npu_clk_hz > 0ULL) {
+            npu_clk_hz  = hw_info.npu_clk_hz;
+            npu_clk_src = "hw-info";
+            resolved    = true;
+        }
+#ifdef LITENPU_NPU_CLK_FREQ
+        if (!resolved) {
+            npu_clk_hz  = (uint64_t)LITENPU_NPU_CLK_FREQ;
+            npu_clk_src = "build-macro";
+            resolved    = true;
+        }
+#endif
+        if (!resolved) {
+#ifdef CONFIG_CLOCK_FREQUENCY
+            npu_clk_hz = (uint64_t)CONFIG_CLOCK_FREQUENCY;
+#endif
+            if (npu_clk_hz == 0ULL) {
+                npu_clk_hz = 100000000ULL;
+            }
+            npu_clk_src = "sync-clock-fallback";
+            demo_uart_puts("[BAREMETAL-DEMO] WARN: NPU clock unavailable from litenpu_get_hw_info(); using sync clock fallback hz=");
+            demo_uart_put_u64(npu_clk_hz);
+            demo_uart_putc('\n');
+            demo_uart_sync();
+        }
+        demo_uart_puts("[BAREMETAL-DEMO] NPU clock hz=");
+        demo_uart_put_u64(npu_clk_hz);
+        demo_uart_puts(" source=");
+        demo_uart_puts(npu_clk_src);
+        demo_uart_putc('\n');
+        demo_uart_sync();
     }
 
     /* Phase 1: BIOS-Style Hardware POST (Compile-Time Gated by `DEMO_ENABLE_POST`) ------------- */
@@ -1433,7 +1479,6 @@ int main(void)
                 uint32_t               sw_crc;
                 uint32_t               rtl_crc;
                 uint32_t               rtl_lat;
-                uint64_t               npu_hz;
                 uint64_t               npu_mhz10;
                 uint64_t               g_busy;
                 uint64_t               duty_x10;
@@ -1588,18 +1633,13 @@ int main(void)
                 rtl_lat = npu_bridge_last_batch_lat_cycles_read();
 
                 (void)litenpu_get_device_stats(dev, &dstats);
-#ifdef LITENPU_NPU_CLK_FREQ
-                npu_hz = (uint64_t)LITENPU_NPU_CLK_FREQ;
-#else
-                npu_hz = (uint64_t)clock_hz;
-#endif
-                npu_mhz10 = (npu_hz > 0ULL) ? demo_udiv64(npu_hz, 100000ULL) : 0ULL;
+                npu_mhz10 = (npu_clk_hz > 0ULL) ? demo_udiv64(npu_clk_hz, 100000ULL) : 0ULL;
                 g_busy    = (batch_stats.hw_cycles > 0ULL && batch_stats.logical_ops > 0ULL && npu_mhz10 > 0ULL)
                     ? demo_udiv64(batch_stats.logical_ops * npu_mhz10, batch_stats.hw_cycles * 100ULL)
                     : 0ULL;
                 duty_x10  = 0ULL;
-                if (batch_stats.hw_cycles > 0ULL && batch_stats.elapsed_us > 0ULL && npu_hz > 0ULL) {
-                    uint64_t busy_us_x10 = demo_udiv64(batch_stats.hw_cycles * 10000000ULL, npu_hz);
+                if (batch_stats.hw_cycles > 0ULL && batch_stats.elapsed_us > 0ULL && npu_clk_hz > 0ULL) {
+                    uint64_t busy_us_x10 = demo_udiv64(batch_stats.hw_cycles * 10000000ULL, npu_clk_hz);
                     duty_x10 = demo_udiv64(busy_us_x10 * 100ULL, batch_stats.elapsed_us);
                 }
 

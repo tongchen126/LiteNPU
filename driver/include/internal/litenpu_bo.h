@@ -24,6 +24,83 @@
 extern "C" {
 #endif
 
+/* Hardware Information Record (Internal Mirror of Public `litenpu_hw_info.h`, 176B) ------------- */
+
+#ifndef LITENPU_HW_INFO_ABI_VERSION
+#define LITENPU_HW_INFO_ABI_VERSION           1u
+#endif
+#ifndef LITENPU_HW_INFO_FLAG_CLOCKS_VALID
+#define LITENPU_HW_INFO_FLAG_CLOCKS_VALID     (1u << 0)
+#define LITENPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY (1u << 1)
+#define LITENPU_HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC  (1u << 2)
+#define LITENPU_HW_INFO_FLAG_CONFIG_ID_VALID  (1u << 3)
+#define LITENPU_HW_INFO_FLAG_MASK             0x0Fu
+#endif
+#ifndef LITENPU_HW_INFO_T_DEFINED
+#define LITENPU_HW_INFO_T_DEFINED
+typedef struct {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t info_flags;
+    uint32_t num_cores;
+    uint32_t hw_abi_version;
+    uint32_t drv_version;
+    uint32_t tile_m;
+    uint32_t tile_n;
+    uint32_t tile_k;
+    uint32_t simd_k;
+    uint32_t lanes_n;
+    uint32_t dma_bytes;
+    uint32_t feature_mask;
+    uint32_t feature_mask_any;
+    uint32_t dtype_mask;
+    uint32_t cmdq_fifo_depth;
+    uint32_t max_ring_order;
+    uint32_t mem_is_device_local;
+    uint32_t phys_addr_bits;
+    uint32_t hw_config_id;
+    uint32_t reserved0[2];
+    uint64_t sys_clk_hz;
+    uint64_t npu_clk_hz;
+    uint64_t vram_bytes;
+    uint64_t onchip_per_core_bytes;
+    uint64_t onchip_total_bytes;
+    uint64_t mem_total_bytes;
+    uint64_t reserved[5];
+} litenpu_hw_info_t;
+#endif
+
+/* Public/internal mirror layout parity (must match `driver/include/litenpu_hw_info.h` exactly). */
+LITENPU_STATIC_ASSERT(sizeof(litenpu_hw_info_t) == 176u, hw_info_size_176);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, abi_version) == 0u, hw_info_off_abi_version);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, struct_size) == 4u, hw_info_off_struct_size);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, info_flags) == 8u, hw_info_off_info_flags);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, num_cores) == 12u, hw_info_off_num_cores);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, hw_abi_version) == 16u, hw_info_off_hw_abi_version);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, drv_version) == 20u, hw_info_off_drv_version);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, tile_m) == 24u, hw_info_off_tile_m);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, tile_n) == 28u, hw_info_off_tile_n);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, tile_k) == 32u, hw_info_off_tile_k);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, simd_k) == 36u, hw_info_off_simd_k);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, lanes_n) == 40u, hw_info_off_lanes_n);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, dma_bytes) == 44u, hw_info_off_dma_bytes);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, feature_mask) == 48u, hw_info_off_feature_mask);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, feature_mask_any) == 52u, hw_info_off_feature_mask_any);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, dtype_mask) == 56u, hw_info_off_dtype_mask);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, cmdq_fifo_depth) == 60u, hw_info_off_cmdq_fifo_depth);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, max_ring_order) == 64u, hw_info_off_max_ring_order);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, mem_is_device_local) == 68u, hw_info_off_mem_is_device_local);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, phys_addr_bits) == 72u, hw_info_off_phys_addr_bits);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, hw_config_id) == 76u, hw_info_off_hw_config_id);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, reserved0) == 80u, hw_info_off_reserved0);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, sys_clk_hz) == 88u, hw_info_off_sys_clk_hz);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, npu_clk_hz) == 96u, hw_info_off_npu_clk_hz);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, vram_bytes) == 104u, hw_info_off_vram_bytes);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, onchip_per_core_bytes) == 112u, hw_info_off_onchip_per_core_bytes);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, onchip_total_bytes) == 120u, hw_info_off_onchip_total_bytes);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, mem_total_bytes) == 128u, hw_info_off_mem_total_bytes);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_info_t, reserved) == 136u, hw_info_off_reserved);
+
 /* Opaque Device Handle & Alignment Helpers ----------------------------------------------------- */
 
 #ifndef LITENPU_DEVICE_T_DEFINED
@@ -210,6 +287,7 @@ int  litenpu_get_core_caps(
 int  litenpu_soft_reset_core(litenpu_device_t *dev, uint32_t core_id);
 
 LITENPU_API int  litenpu_get_device_info(litenpu_device_t *dev, litenpu_device_info_t *info_out);
+LITENPU_API int  litenpu_get_hw_info(litenpu_device_t *dev, litenpu_hw_info_t *out);
 LITENPU_API int  litenpu_get_device_stats(litenpu_device_t *dev, litenpu_device_stats_t *stats_out);
 int  litenpu_device_reset(litenpu_device_t *dev);
 

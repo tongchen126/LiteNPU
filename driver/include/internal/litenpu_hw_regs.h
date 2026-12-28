@@ -4,7 +4,7 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Single-source Freestanding C99 hardware CSR offsets (`0x00..0xD8`), bitfields,
+ * Single-source Freestanding C99 hardware CSR offsets (`0x00..0xF8`), bitfields,
  * `HWTileDesc` (`litenpu_hw_tile_desc_t`, 64B), `AddrSpaceID` (`0..7`), and
  * `CommandRing v2` pseudo-opcode helpers matching `common.py`, `core/csr_defs.py`,
  * and `soc/integration.py` 1:1.
@@ -107,7 +107,7 @@ extern "C" {
 #define LITENPU_ERR_PLAN_COUNT         (-28)
 #endif
 
-/* Single-Source TileEngine + CommandRing v2 CSR Byte Offsets (`0x00 .. 0xD8`) ------------------ */
+/* Single-Source TileEngine + CommandRing v2 CSR Byte Offsets (`0x00 .. 0xF8`) ------------------ */
 
 /* 1. Capability CSRs (Read-Only, `0x00..0x08`) */
 #define LITENPU_REG_CAPS0                   0x00u
@@ -185,7 +185,17 @@ extern "C" {
 #define LITENPU_REG_CMDQ_COMPLETED_SEQ      0xD4u
 #define LITENPU_REG_CMDQ_ERR_IDX            0xD8u
 
-#define LITENPU_REG_BANK_BYTES              0xDCu
+/* 10. Hardware Info & Monotonic Telemetry CSRs (`0xDC..0xF8`, Read-Only) */
+#define LITENPU_REG_INFO_HW_INFO            0xDCu
+#define LITENPU_REG_INFO_NPU_CLK_HZ         0xE0u
+#define LITENPU_REG_INFO_SYS_CLK_HZ         0xE4u
+#define LITENPU_REG_INFO_HW_CONFIG_ID       0xE8u
+#define LITENPU_REG_TOTAL_BUSY_CYCLES_LO    0xECu
+#define LITENPU_REG_TOTAL_BUSY_CYCLES_HI    0xF0u
+#define LITENPU_REG_TOTAL_STALL_CYCLES_LO   0xF4u
+#define LITENPU_REG_TOTAL_STALL_CYCLES_HI   0xF8u
+
+#define LITENPU_REG_BANK_BYTES              0xFCu
 #define LITENPU_CORE_CSR_STRIDE_DEFAULT     0x800u
 
 /* CSR Bitfields, Shifts & Masks ---------------------------------------------------------------- */
@@ -304,6 +314,47 @@ extern "C" {
 #define LITENPU_CMDQ_STATUS_ONCHIP_KB_SHIFT   16u
 #define LITENPU_CMDQ_STATUS_ONCHIP_KB_MASK    0xFFFFu
 #endif
+
+/* `INFO_HW_INFO` (`0xDC`) self-describing flags & ABI version bitfields */
+#ifndef LITENPU_INFO_CLOCKS_VALID
+#define LITENPU_INFO_CLOCKS_VALID             (1u << 0)
+#define LITENPU_INFO_MONOTONIC_TELEMETRY      (1u << 1)
+#define LITENPU_INFO_CLOCK_DOMAIN_ASYNC       (1u << 2)
+#define LITENPU_INFO_CONFIG_ID_VALID          (1u << 3)
+#define LITENPU_INFO_ABI_VERSION_SHIFT        8u
+#define LITENPU_INFO_ABI_VERSION_MASK         0xFFu
+#define LITENPU_INFO_ABI_VERSION              1u
+#define LITENPU_INFO_FLAGS_MASK               0x0Fu
+#endif
+
+/* Safe 64-bit CSR Read Helper (hi-lo-hi retry, up to 4 attempts) ------------------------------ */
+
+typedef uint32_t (*litenpu_csr_read32_fn)(void *ctx, uint32_t offset);
+
+static inline uint64_t litenpu_read_csr_u64_safe(
+    litenpu_csr_read32_fn read32,
+    void                 *ctx,
+    uint32_t              lo_offset,
+    uint32_t              hi_offset)
+{
+    uint32_t hi = 0u;
+    uint32_t lo = 0u;
+    uint32_t hi2 = 0u;
+    uint32_t attempt;
+
+    if (read32 == NULL) {
+        return 0ULL;
+    }
+    for (attempt = 0u; attempt < 4u; ++attempt) {
+        hi  = read32(ctx, hi_offset);
+        lo  = read32(ctx, lo_offset);
+        hi2 = read32(ctx, hi_offset);
+        if (hi == hi2) {
+            break;
+        }
+    }
+    return (((uint64_t)hi2) << 32) | (uint64_t)lo;
+}
 
 /* `HWTileDesc` Word 15 (`addr_space_cfg` / `0x5C`) 6x 3-bit `AddrSpaceID`, `IRQ_FENCE`, & `DescOpcode` */
 #ifndef LITENPU_W15_IN_SPACE_SHIFT

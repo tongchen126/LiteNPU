@@ -153,6 +153,20 @@ static int npu_bops_get_core_topology(void *bctx, uint32_t core_id,
 
 	litenpu_decode_core_caps_csrs(core_id, caps0, caps1, dt_mask, feat_mask,
 				      topo, cmdq_st, vram_lo, vram_hi, dma_off, out);
+	{
+		u32 info_hw, npu_clk, sys_clk, config_id;
+
+		info_hw   = nd->transport->reg_read32(nd, core_id,
+						      LITENPU_REG_INFO_HW_INFO);
+		npu_clk   = nd->transport->reg_read32(nd, core_id,
+						      LITENPU_REG_INFO_NPU_CLK_HZ);
+		sys_clk   = nd->transport->reg_read32(nd, core_id,
+						      LITENPU_REG_INFO_SYS_CLK_HZ);
+		config_id = nd->transport->reg_read32(nd, core_id,
+						      LITENPU_REG_INFO_HW_CONFIG_ID);
+		litenpu_decode_hw_info_csrs(info_hw, npu_clk, sys_clk,
+					    config_id, out);
+	}
 
 	if (out->vram_bytes == 0ULL && nd->pool_size > 0ULL)
 		out->vram_bytes = nd->pool_size;

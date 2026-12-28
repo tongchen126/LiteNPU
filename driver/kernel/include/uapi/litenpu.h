@@ -42,6 +42,10 @@
  *   - Additive v3 telemetry ioctls (`NPU_IOC_QUERY_TELEMETRY`, `NPU_IOC_QUERY_CLIENTS`)
  *     expose raw device/per-core/per-client counters via fixed-size, 8-byte aligned
  *     structs only; existing ioctl numbers and struct layouts are unchanged.
+ *   - Additive read-only hardware info ioctl (`NPU_IOC_QUERY_HW_INFO`) exposes a
+ *     fixed-size 176-byte pointer-free `npu_ioc_hw_info` record (ABI version 3
+ *     header fields) with hardware clocks/config id/flags; legacy kernels without
+ *     it return `-ENOTTY` and userspace falls back to flags=0/clocks=0.
  */
 #define NPU_UAPI_ABI_VERSION    3u
 #define NPU_UAPI_MAX_CORES      NPU_CONTRACT_MAX_CORES
@@ -64,6 +68,13 @@
 #define NPU_BUS_TYPE_UNKNOWN    0u
 #define NPU_BUS_TYPE_PCI        1u
 #define NPU_BUS_TYPE_PLATFORM   2u
+
+/* Hardware info flags reported by `npu_ioc_hw_info.info_flags` */
+#define NPU_HW_INFO_FLAG_CLOCKS_VALID          (1u << 0)
+#define NPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY   (1u << 1)
+#define NPU_HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC    (1u << 2)
+#define NPU_HW_INFO_FLAG_CONFIG_ID_VALID       (1u << 3)
+#define NPU_HW_INFO_FLAG_MASK                  0x0Fu
 
 /* BO creation flags */
 #define NPU_BO_FLAG_HOST_RW     (1u << 0)
@@ -128,6 +139,43 @@ struct npu_ioc_device_info {
 	char     name[32];            /* OUT: driver / transport name */
 };
 
+/*
+ * Hardware information record (176 bytes, 8-byte aligned, pointer-free).
+ * Same field order/layout as the public `litenpu_hw_info_t`; `abi_version` is
+ * the UAPI ABI version (`NPU_UAPI_ABI_VERSION = 3`) validated on input/output,
+ * `struct_size` must equal `sizeof(struct npu_ioc_hw_info)`.
+ */
+struct npu_ioc_hw_info {
+	uint32_t abi_version;            /* IN/OUT: NPU_UAPI_ABI_VERSION */
+	uint32_t struct_size;            /* IN/OUT: sizeof(struct npu_ioc_hw_info) */
+	uint32_t info_flags;             /* OUT: NPU_HW_INFO_FLAG_* (0 = legacy/unknown) */
+	uint32_t num_cores;              /* OUT: active NPU core count */
+	uint32_t hw_abi_version;         /* OUT: hardware CAPS0 ABI version */
+	uint32_t drv_version;            /* OUT: driver version */
+	uint32_t tile_m;                 /* OUT: Tile M */
+	uint32_t tile_n;                 /* OUT: Tile N */
+	uint32_t tile_k;                 /* OUT: Tile K */
+	uint32_t simd_k;                 /* OUT: SIMD K */
+	uint32_t lanes_n;                /* OUT: Lanes N */
+	uint32_t dma_bytes;              /* OUT: DMA bus width in bytes */
+	uint32_t feature_mask;           /* OUT: common intersection of core feature_masks */
+	uint32_t feature_mask_any;       /* OUT: union of core feature_masks */
+	uint32_t dtype_mask;             /* OUT: common intersection of core dtype_masks */
+	uint32_t cmdq_fifo_depth;        /* OUT: CommandRing FIFO depth */
+	uint32_t max_ring_order;         /* OUT: maximum log2(ring_size) */
+	uint32_t mem_is_device_local;    /* OUT: 1 = discrete VRAM, 0 = shared DRAM */
+	uint32_t phys_addr_bits;         /* OUT: physical DMA address bits */
+	uint32_t hw_config_id;           /* OUT: hardware configuration fingerprint */
+	uint32_t reserved0[2];           /* OUT: reserved (zero) */
+	uint64_t sys_clk_hz;             /* OUT: system clock Hz (0 if invalid) */
+	uint64_t npu_clk_hz;             /* OUT: NPU clock Hz (0 if invalid) */
+	uint64_t vram_bytes;             /* OUT: device memory capacity */
+	uint64_t onchip_per_core_bytes;  /* OUT: minimum per-core on-chip bytes */
+	uint64_t onchip_total_bytes;     /* OUT: total on-chip bytes across cores */
+	uint64_t mem_total_bytes;        /* OUT: total managed device memory */
+	uint64_t reserved[5];            /* OUT: reserved (zero) */
+};
+
 struct npu_ioc_device_stats {
 	uint32_t num_cores;
 	uint32_t watchdog_resets;
@@ -146,8 +194,8 @@ struct npu_ioc_device_stats {
  * pointer-free so x86_64 and RV32 user space share the exact same layout.
  */
 struct npu_ioc_core_telemetry {
-	uint64_t busy_cycles;      /* OUT: cumulative hardware busy cycles */
-	uint64_t stall_cycles;     /* OUT: cumulative hardware DMA stall cycles */
+	uint64_t busy_cycles;      /* OUT: cumulative monotonic hardware busy cycles */
+	uint64_t stall_cycles;     /* OUT: cumulative monotonic hardware DMA stall cycles */
 	uint64_t completed_jobs;   /* OUT: jobs completed on this core */
 	uint32_t active_jobs;      /* OUT: current active jobs on this core */
 	uint32_t in_flight_descs;  /* OUT: sw_wptr - hw_rptr descriptors in flight */
@@ -341,6 +389,7 @@ struct npu_ioc_wait {
 #define NPU_IOC_QUERY_STATS      _IOR(NPU_IOC_MAGIC, 0x01, struct npu_ioc_device_stats)
 #define NPU_IOC_QUERY_TELEMETRY  _IOWR(NPU_IOC_MAGIC, 0x02, struct npu_ioc_telemetry)
 #define NPU_IOC_QUERY_CLIENTS    _IOWR(NPU_IOC_MAGIC, 0x03, struct npu_ioc_clients_query)
+#define NPU_IOC_QUERY_HW_INFO    _IOWR(NPU_IOC_MAGIC, 0x04, struct npu_ioc_hw_info)
 
 #define NPU_IOC_BO_CREATE        _IOWR(NPU_IOC_MAGIC, 0x10, struct npu_ioc_bo_create)
 #define NPU_IOC_BO_DESTROY       _IOW(NPU_IOC_MAGIC,  0x11, struct npu_ioc_bo_destroy)

@@ -438,6 +438,10 @@ static int mock_ioctl(int fd, unsigned long req, ...)
         snprintf(info->name, sizeof(info->name), "mock-npu-mf23");
         return 0;
     }
+    if (req == NPU_IOC_QUERY_HW_INFO) {
+        errno = ENOTTY;
+        return -1;
+    }
     if (req == NPU_IOC_QUERY_STATS) {
         struct npu_ioc_device_stats *st = (struct npu_ioc_device_stats *)arg;
         g_mc.query_stats++;
@@ -1675,6 +1679,10 @@ static int mock_ioctl(int fd, unsigned long req, ...)
         snprintf(info->name, sizeof(info->name), "mock-npu-mf23-rt");
         return 0;
     }
+    if (req == NPU_IOC_QUERY_HW_INFO) {
+        errno = ENOTTY;
+        return -1;
+    }
     if (req == NPU_IOC_QUERY_STATS) {
         struct npu_ioc_device_stats *st = (struct npu_ioc_device_stats *)arg;
         g_rc.query_stats++;
@@ -2453,6 +2461,8 @@ int litenpu_open_with_backend(const litenpu_backend_ops_t *o, void *b, bool t,
 void litenpu_close(litenpu_device_t *d) { (void)d; }
 int litenpu_get_device_info(litenpu_device_t *d, litenpu_device_info_t *i)
 { (void)d; (void)i; return LITENPU_ERR_BACKEND; }
+int litenpu_get_hw_info(litenpu_device_t *d, litenpu_hw_info_t *o)
+{ (void)d; (void)o; return LITENPU_ERR_BACKEND; }
 int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s)
 { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
 int litenpu_sched_reset_core_locked(litenpu_device_t *d, uint32_t c, bool w,

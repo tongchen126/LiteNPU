@@ -7,6 +7,7 @@
 """Unit U7 Verification Suite: SoC Integration (`soc/`), Target Decoupling & Deployment Pipeline (`deploy/`, `bench/`)."""
 
 import ast
+import csv
 import dataclasses
 import importlib.util
 import json
@@ -32,6 +33,15 @@ from litenpu.common import (
 )
 from litenpu.compiler import compile_onnx_to_package
 from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.core.csr_defs import (
+    INFO_ABI_VERSION,
+    INFO_HW_INFO_ABI_VERSION_SHIFT,
+    INFO_HW_INFO_CLOCK_DOMAIN_ASYNC,
+    INFO_HW_INFO_CLOCKS_VALID,
+    INFO_HW_INFO_CONFIG_ID_VALID,
+    INFO_HW_INFO_MONOTONIC_TELEMETRY,
+    compute_hw_config_id,
+)
 from litenpu.soc import LiteNPUCore, add_litenpu
 from test.harness import OnnxQDQGraphBuilder
 
@@ -260,6 +270,14 @@ class TestSoCU7(unittest.TestCase):
         self.assertIn("CSR_LITENPU_CMDQ_WPTR_ADDR", csr_hdr)
         self.assertIn("CSR_LITENPU_CMDQ_RPTR_ADDR", csr_hdr)
         self.assertIn("CSR_LITENPU_CMDQ_COMPLETED_SEQ_ADDR", csr_hdr)
+        self.assertIn("CSR_LITENPU_INFO_HW_INFO_ADDR", csr_hdr)
+        self.assertIn("CSR_LITENPU_INFO_NPU_CLK_HZ_ADDR", csr_hdr)
+        self.assertIn("CSR_LITENPU_INFO_SYS_CLK_HZ_ADDR", csr_hdr)
+        self.assertIn("CSR_LITENPU_INFO_HW_CONFIG_ID_ADDR", csr_hdr)
+        self.assertIn("CSR_LITENPU_INFO_TOTAL_BUSY_CYCLES_LO_ADDR", csr_hdr)
+        self.assertIn("CSR_LITENPU_INFO_TOTAL_BUSY_CYCLES_HI_ADDR", csr_hdr)
+        self.assertIn("CSR_LITENPU_INFO_TOTAL_STALL_CYCLES_LO_ADDR", csr_hdr)
+        self.assertIn("CSR_LITENPU_INFO_TOTAL_STALL_CYCLES_HI_ADDR", csr_hdr)
         self.assertNotIn("CSR_LITENPU_EV_PENDING_ADDR", csr_hdr)
         self.assertNotIn("CSR_LITENPU_SCHED_PENDING_ADDR", csr_hdr)
         self.assertIn("litenpu_engine_caps0_read", csr_hdr)
@@ -296,10 +314,28 @@ class TestSoCU7(unittest.TestCase):
             yield
 
         def tb():
+            expected_info_word = (
+                INFO_HW_INFO_CLOCKS_VALID |
+                INFO_HW_INFO_MONOTONIC_TELEMETRY |
+                INFO_HW_INFO_CONFIG_ID_VALID |
+                (INFO_ABI_VERSION << INFO_HW_INFO_ABI_VERSION_SHIFT)
+            )
+            expected_cfg_id = compute_hw_config_id(
+                hw_cfg, sys_clk_hz=100_000_000, npu_clk_hz=100_000_000, async_cdc=False,
+            )
             self.assertEqual((yield from csr_rd(0x00)), hw_cfg.hw_caps_word0)
             self.assertEqual((yield from csr_rd(0x04)), hw_cfg.hw_caps_word1)
             self.assertEqual((yield from csr_rd(0x08)), hw_cfg.dtype_mask)
             self.assertEqual((yield from csr_rd(0x40)), hw_cfg.feature_mask)
+            # New info/telemetry CSR block (`0xDC..0xF8`): reset values, clocks & config ID.
+            self.assertEqual((yield from csr_rd(0xDC)), expected_info_word)
+            self.assertEqual((yield from csr_rd(0xE0)), 100_000_000)
+            self.assertEqual((yield from csr_rd(0xE4)), 100_000_000)
+            self.assertEqual((yield from csr_rd(0xE8)), expected_cfg_id)
+            self.assertEqual((yield from csr_rd(0xEC)), 0)
+            self.assertEqual((yield from csr_rd(0xF0)), 0)
+            self.assertEqual((yield from csr_rd(0xF4)), 0)
+            self.assertEqual((yield from csr_rd(0xF8)), 0)
 
             flags_val = (1 << 0) | (1 << 1) | (1 << 2) | (int(DType.INT8) << 8) | (int(DType.INT8) << 12)
             quant_val = (out_zp & 0xFF) | ((out_zp & 0xFF) << 8) | (127 << 16)
@@ -318,6 +354,8 @@ class TestSoCU7(unittest.TestCase):
             vram_hi_off    = 0xB4
 
             yield from csr_wr(irq_enable_off, 0x3)
+            total_busy_prev = 0
+            total_stall_prev = 0
             for nt in range(2):
                 for mt in range(2):
                     yield from csr_wr(0x18, ram_base + arn_off + layer.in_arena_off + (mt * 8) * 16)
@@ -336,6 +374,17 @@ class TestSoCU7(unittest.TestCase):
                     self.assertEqual(status & 0x2, 0x2)
                     self.assertEqual(status & 0xC, 0x0)
                     self.assertGreater((yield from csr_rd(0x38)), 0)
+                    # Lifetime total counters grow monotonically across single-tile activations.
+                    total_busy_lo  = (yield from csr_rd(0xEC))
+                    total_busy_hi  = (yield from csr_rd(0xF0))
+                    total_stall_lo = (yield from csr_rd(0xF4))
+                    total_stall_hi = (yield from csr_rd(0xF8))
+                    self.assertGreater(total_busy_lo, total_busy_prev)
+                    self.assertEqual(total_busy_hi, 0)
+                    self.assertGreaterEqual(total_stall_lo, total_stall_prev)
+                    self.assertEqual(total_stall_hi, 0)
+                    total_busy_prev  = total_busy_lo
+                    total_stall_prev = total_stall_lo
                     # Single-tile `done` never asserts `irq_status` (no single-tile interrupt storm).
                     self.assertEqual((yield from csr_rd(irq_status_off)), 0)
 
@@ -351,6 +400,18 @@ class TestSoCU7(unittest.TestCase):
             self.assertEqual((yield from csr_rd(topo_info_off)), hw_cfg.topology_info_word)
             self.assertEqual((yield from csr_rd(vram_lo_off)), 0x10000)
             self.assertEqual((yield from csr_rd(vram_hi_off)), 0)
+
+            # `soft_reset` clears old per-execution `perf_cycles`/`perf_stall_cycles` but must NOT
+            # reset the monotonic lifetime total busy/stall counters.
+            yield from csr_wr(0x0C, 1 << 1)
+            yield
+            yield
+            self.assertEqual((yield from csr_rd(0x38)), 0)
+            self.assertEqual((yield from csr_rd(0x3C)), 0)
+            self.assertGreaterEqual((yield from csr_rd(0xEC)), total_busy_prev)
+            self.assertEqual((yield from csr_rd(0xF0)), 0)
+            self.assertGreaterEqual((yield from csr_rd(0xF4)), total_stall_prev)
+            self.assertEqual((yield from csr_rd(0xF8)), 0)
 
         run_simulation(soc, tb())
 
@@ -600,6 +661,175 @@ class TestSoCU7(unittest.TestCase):
             csv_legacy = Path(tmp) / "legacy_csr.csv"
             csv_legacy.write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
             self.assertEqual(load_hw_config_from_dir(csv_legacy).dma_phys_offset, 0)
+
+    def test_03b_info_clock_config_id_and_clock_validation(self):
+        """Verify info CSR reset values, direct-default clocks, async config ID & clock validation."""
+        from litedram.common import LiteDRAMNativePort
+
+        class _MockCrossbar:
+            def get_port(self, mode="read", data_width=128, clock_domain="sys"):
+                return LiteDRAMNativePort(
+                    mode=mode, address_width=24, data_width=data_width, clock_domain=clock_domain,
+                )
+
+        class _MockSDRAM:
+            def __init__(self):
+                self.crossbar = _MockCrossbar()
+
+        def make_soc(cd_name: str | None = None):
+            s = SoCMini(_SimPlatform(), clk_freq=int(100e6), bus_data_width=32, csr_data_width=32)
+            s.cd_sys = ClockDomain("sys")
+            if cd_name is not None:
+                s.clock_domains.cd_npu = ClockDomain(cd_name)
+            s.sdram = _MockSDRAM()
+            return s
+
+        def csr_reset(csr) -> int:
+            rv = csr.status.reset
+            return int(getattr(rv, "value", rv))
+
+        cfg_sync = HardwareConfig(features="CORE_BASE")
+        wb_rd = wishbone.Interface(data_width=32, address_width=32, addressing="word")
+        wb_wr = wishbone.Interface(data_width=32, address_width=32, addressing="word")
+        direct = LiteNPUCore(cfg=cfg_sync, wb_rd=wb_rd, wb_wr=wb_wr)
+        # Direct construction defaults to unknown clocks (`0` -> CLOCKS_VALID = 0), while the
+        # deterministic config fingerprint and MONOTONIC_TELEMETRY flag remain valid.
+        self.assertEqual(
+            csr_reset(direct.info.hw_info),
+            INFO_HW_INFO_MONOTONIC_TELEMETRY |
+            INFO_HW_INFO_CONFIG_ID_VALID |
+            (INFO_ABI_VERSION << INFO_HW_INFO_ABI_VERSION_SHIFT),
+        )
+        self.assertEqual(csr_reset(direct.info.sys_clk_hz), 0)
+        self.assertEqual(csr_reset(direct.info.npu_clk_hz), 0)
+        self.assertEqual(
+            csr_reset(direct.info.hw_config_id),
+            compute_hw_config_id(cfg_sync, sys_clk_hz=0, npu_clk_hz=0, async_cdc=False),
+        )
+
+        soc_async = make_soc("npu")
+        core_async = add_litenpu(
+            soc_async,
+            mode="native",
+            features="CORE_BASE",
+            clock_domain="npu",
+            npu_clk_freq=133_333_333,
+        )
+        self.assertEqual(
+            csr_reset(core_async.info.hw_info),
+            INFO_HW_INFO_CLOCKS_VALID |
+            INFO_HW_INFO_MONOTONIC_TELEMETRY |
+            INFO_HW_INFO_CLOCK_DOMAIN_ASYNC |
+            INFO_HW_INFO_CONFIG_ID_VALID |
+            (INFO_ABI_VERSION << INFO_HW_INFO_ABI_VERSION_SHIFT),
+        )
+        self.assertEqual(csr_reset(core_async.info.sys_clk_hz), 100_000_000)
+        self.assertEqual(csr_reset(core_async.info.npu_clk_hz), 133_333_333)
+        self.assertEqual(
+            csr_reset(core_async.info.hw_config_id),
+            compute_hw_config_id(
+                core_async.cfg, sys_clk_hz=100_000_000, npu_clk_hz=133_333_333, async_cdc=True,
+            ),
+        )
+        self.assertEqual(soc_async.constants["LITENPU_NPU_CLK_FREQ"], 133_333_333)
+        self.assertEqual(csr_reset(core_async.info.total_busy_cycles_lo), 0)
+        self.assertEqual(csr_reset(core_async.info.total_stall_cycles_hi), 0)
+
+        def csr_roundtrip(soc, core, npu_hz: int) -> dict[str, str]:
+            soc.finalize()
+            tmp_root = get_build_dir("test_tmp")
+            tmp_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=str(tmp_root)) as tmp:
+                csv_path = Path(tmp) / "csr.csv"
+                csv_text = get_csr_csv(
+                    csr_regions = soc.csr.regions,
+                    constants   = soc.constants,
+                    mem_regions = soc.bus.regions,
+                )
+                csv_path.write_text(csv_text, encoding="utf-8")
+                consts: dict[str, str] = {}
+                for row in csv.reader(csv_text.splitlines()):
+                    if len(row) >= 3 and row[0] == "constant":
+                        consts[row[1].lower()] = row[2]
+                self.assertIn("litenpu_w4_dsp_lanes", consts)
+                self.assertIn("litenpu_small_ram_style", consts)
+                loaded = load_hw_config_from_dir(csv_path)
+                self.assertEqual(loaded, core.cfg)
+                from litenpu.deploy.transport import parse_soc_metadata
+                self.assertEqual(parse_soc_metadata(csv_path.parent)["hw_config"], core.cfg)
+                loaded_id = compute_hw_config_id(
+                    loaded, sys_clk_hz=100_000_000, npu_clk_hz=npu_hz, async_cdc=True,
+                )
+                self.assertEqual(
+                    loaded_id,
+                    compute_hw_config_id(
+                        core.cfg, sys_clk_hz=100_000_000, npu_clk_hz=npu_hz, async_cdc=True,
+                    ),
+                )
+                self.assertEqual(loaded_id, csr_reset(core.info.hw_config_id))
+                return consts
+
+        auto_consts = csr_roundtrip(soc_async, core_async, 133_333_333)
+        self.assertEqual(auto_consts["litenpu_w4_dsp_lanes"], "auto")
+        self.assertEqual(auto_consts["litenpu_small_ram_style"], "auto")
+
+        # MIG-target metadata configuration (`w4_dsp_lanes=16`, `small_ram_style="block"`,
+        # FULL, 32x32x32, async 200 MHz) must reproduce the silicon `hw_config_id`.
+        from litex.soc.interconnect.axi.axi_full import AXIInterface
+        soc_mig = make_soc("npu")
+        core_mig = add_litenpu(
+            soc_mig,
+            mode                = "axi",
+            m_axi               = AXIInterface(
+                data_width=256, address_width=48, addressing="byte",
+                id_width=1, version="axi4", clock_domain="npu",
+            ),
+            mem_is_device_local = True,
+            vram_bytes          = 2 * 1024**3,
+            phys_addr_width     = 48,
+            dma_phys_offset     = 0,
+            features            = "FULL",
+            tile_m=32, tile_n=32, tile_k=32, simd_k=16, lanes_n=16,
+            fifo_depth          = 64,
+            onchip_arena_kb     = 128,
+            clock_domain        = "npu",
+            npu_clk_freq        = 200_000_000,
+            w4_dsp_lanes        = 16,
+            small_ram_style     = "block",
+        )
+        mig_consts = csr_roundtrip(soc_mig, core_mig, 200_000_000)
+        self.assertEqual(mig_consts["litenpu_w4_dsp_lanes"], "16")
+        self.assertEqual(mig_consts["litenpu_small_ram_style"], "block")
+        self.assertEqual(soc_mig.constants["LITENPU_W4_DSP_LANES"], 16)
+        self.assertEqual(soc_mig.constants["LITENPU_SMALL_RAM_STYLE"], "block")
+        self.assertEqual(
+            compute_hw_config_id(
+                core_mig.cfg, sys_clk_hz=100_000_000, npu_clk_hz=200_000_000, async_cdc=True,
+            ),
+            0xA8404980,
+        )
+
+        # Clock/config validation: sync mismatch, async missing/non-positive/out-of-range, conflict.
+        with self.assertRaises(ValueError):
+            add_litenpu(make_soc(), mode="native", clock_domain="sys", npu_clk_freq=125e6)
+        with self.assertRaises(ValueError):
+            add_litenpu(make_soc(), mode="native", clock_domain="sys", sys_clk_hz=50e6)
+        with self.assertRaises(ValueError):
+            add_litenpu(make_soc("npu"), mode="native", clock_domain="npu")
+        with self.assertRaises(ValueError):
+            add_litenpu(make_soc("npu"), mode="native", clock_domain="npu", npu_clk_freq=0)
+        with self.assertRaises(ValueError):
+            add_litenpu(
+                make_soc("npu"), mode="native", clock_domain="npu", npu_clk_freq=0x1_0000_0000,
+            )
+        with self.assertRaises(ValueError):
+            add_litenpu(
+                make_soc("npu"),
+                mode="native",
+                clock_domain="npu",
+                npu_clk_freq=125e6,
+                npu_clk_hz=133_333_333,
+            )
 
 
 if __name__ == "__main__":

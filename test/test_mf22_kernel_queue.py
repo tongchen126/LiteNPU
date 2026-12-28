@@ -320,6 +320,8 @@ int litenpu_open_with_backend(const litenpu_backend_ops_t *o, void *b, bool t,
 void litenpu_close(litenpu_device_t *d) { (void)d; }
 int litenpu_get_device_info(litenpu_device_t *d, litenpu_device_info_t *i)
 { (void)d; (void)i; return LITENPU_ERR_BACKEND; }
+int litenpu_get_hw_info(litenpu_device_t *d, litenpu_hw_info_t *o)
+{ (void)d; (void)o; return LITENPU_ERR_BACKEND; }
 int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s)
 { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
 int litenpu_sched_reset_core_locked(litenpu_device_t *d, uint32_t c, bool w,
@@ -1327,6 +1329,9 @@ static u32 g_perf_stall;
 static int g_poll_reset_perf;
 static u32 g_poll_reset_perf_to;
 static u32 g_poll_reset_stall_to;
+static u64 g_total_busy;
+static u64 g_total_stall;
+static int g_reg_write_calls;
 int litenpu_poll(litenpu_device_t *d, litenpu_fence_t f)
 {
 	(void)d; (void)f;
@@ -1373,11 +1378,20 @@ static u32 reg_read(struct npu_dev *nd, u32 c, u32 o)
 		return g_perf_cycles;
 	if (o == LITENPU_REG_PERF_STALL_CYCLES)
 		return g_perf_stall;
+	if (o == LITENPU_REG_TOTAL_BUSY_CYCLES_LO)
+		return (u32)(g_total_busy & 0xFFFFFFFFULL);
+	if (o == LITENPU_REG_TOTAL_BUSY_CYCLES_HI)
+		return (u32)(g_total_busy >> 32);
+	if (o == LITENPU_REG_TOTAL_STALL_CYCLES_LO)
+		return (u32)(g_total_stall & 0xFFFFFFFFULL);
+	if (o == LITENPU_REG_TOTAL_STALL_CYCLES_HI)
+		return (u32)(g_total_stall >> 32);
 	return 0u;
 }
 static void reg_write(struct npu_dev *nd, u32 c, u32 o, u32 v)
 {
 	(void)nd; (void)c; (void)o; (void)v;
+	g_reg_write_calls++;
 }
 static const struct npu_transport_ops g_tr = {
 	.name            = "mf22-wait",
@@ -1413,6 +1427,8 @@ int litenpu_open_with_backend(const litenpu_backend_ops_t *o, void *b, bool t,
 void litenpu_close(litenpu_device_t *d) { (void)d; }
 int litenpu_get_device_info(litenpu_device_t *d, litenpu_device_info_t *i)
 { (void)d; (void)i; return LITENPU_ERR_BACKEND; }
+int litenpu_get_hw_info(litenpu_device_t *d, litenpu_hw_info_t *o)
+{ (void)d; (void)o; return LITENPU_ERR_BACKEND; }
 int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s)
 { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
 
@@ -1795,6 +1811,57 @@ int main(void)
 	CHECK("cycles_u32_wrap_stall", wioc.stall_cycles == ((u64)0xFFFFFFF0u + 0x20ULL));
 	CHECK("cycles_u32_wrap_polls", g_poll_calls == 2 && g_hook_calls == 1);
 
+	/*
+	 * 8. Monotonic lifetime telemetry: guarded WPTR/abort/soft-reset writes
+	 *    must not sample or reset the 64-bit TOTAL_* baseline; sampling uses
+	 *    raw total deltas with hi-lo-hi retry.
+	 */
+	nd->cores[0].monotonic_telemetry = true;
+	nd->cores[0].last_total_hw_cycles = 1000ULL;
+	nd->cores[0].last_total_stall_cycles = 100ULL;
+	nd->cores[0].total_hw_cycles = 0ULL;
+	nd->cores[0].total_stall_cycles = 0ULL;
+	g_total_busy = 1500ULL;
+	g_total_stall = 150ULL;
+	g_reg_write_calls = 0;
+	CHECK("cycles_mono_guarded_wptr_ok",
+	      npu_core_cycles_guarded_reg_write(nd, 0u, LITENPU_REG_CMDQ_WPTR, 1u) &&
+	      nd->cores[0].last_total_hw_cycles == 1000ULL &&
+	      nd->cores[0].last_total_stall_cycles == 100ULL &&
+	      nd->cores[0].total_hw_cycles == 0ULL &&
+	      nd->cores[0].total_stall_cycles == 0ULL &&
+	      g_reg_write_calls == 1);
+	CHECK("cycles_mono_guarded_abort_ok",
+	      npu_core_cycles_guarded_reg_write(nd, 0u, LITENPU_REG_CMDQ_CTRL,
+						LITENPU_CMDQ_CTRL_ABORT) &&
+	      nd->cores[0].last_total_hw_cycles == 1000ULL &&
+	      nd->cores[0].total_hw_cycles == 0ULL &&
+	      g_reg_write_calls == 2);
+	CHECK("cycles_mono_guarded_soft_reset_ok",
+	      npu_core_cycles_guarded_reg_write(nd, 0u, LITENPU_REG_CTRL,
+						LITENPU_CTRL_SOFT_RESET) &&
+	      nd->cores[0].last_total_hw_cycles == 1000ULL &&
+	      nd->cores[0].total_hw_cycles == 0ULL &&
+	      g_reg_write_calls == 3);
+	{
+		u64 mono_hw = 0ULL, mono_st = 0ULL;
+
+		npu_kernel_sample_core_cycles(nd, 0u, &mono_hw, &mono_st);
+		CHECK("cycles_mono_sample_delta",
+		      mono_hw == 500ULL && mono_st == 50ULL &&
+		      nd->cores[0].last_total_hw_cycles == 1500ULL);
+		g_total_busy = 2000ULL;
+		g_total_stall = 200ULL;
+		npu_kernel_sample_core_cycles(nd, 0u, &mono_hw, &mono_st);
+		CHECK("cycles_mono_sample_continues",
+		      mono_hw == 1000ULL && mono_st == 100ULL);
+		g_total_busy = 100ULL;
+		g_total_stall = 10ULL;
+		npu_kernel_sample_core_cycles(nd, 0u, &mono_hw, &mono_st);
+		CHECK("cycles_mono_hard_reset_raw_delta",
+		      mono_hw == 1100ULL && mono_st == 110ULL);
+	}
+
 	npu_queue_release_file(nf);
 	CHECK("wait_final_file_ref", nf->refcount.refcount == 1);
 	free(nd->ldev); free(nd); free(nf);
@@ -1906,6 +1973,12 @@ class TestMf22KernelQueue(_Mf22KernelBase):
             "cycles_u32_wrap_hw",
             "cycles_u32_wrap_stall",
             "cycles_u32_wrap_polls",
+            "cycles_mono_guarded_wptr_ok",
+            "cycles_mono_guarded_abort_ok",
+            "cycles_mono_guarded_soft_reset_ok",
+            "cycles_mono_sample_delta",
+            "cycles_mono_sample_continues",
+            "cycles_mono_hard_reset_raw_delta",
         ):
             self.assertIn(f"PASS {name}", out)
 

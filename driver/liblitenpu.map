@@ -7,6 +7,7 @@ LITENPU_1.0 {
         litenpu_open_uri;
         litenpu_close;
         litenpu_get_device_info;
+        litenpu_get_hw_info;
         litenpu_get_device_stats;
         litenpu_get_num_cores;
         litenpu_bo_alloc;
@@ -61,6 +62,7 @@ LITENPU_1.0 {
         litenpu_monitor_open;
         litenpu_monitor_close;
         litenpu_monitor_get_info;
+        litenpu_monitor_get_hw_info;
         litenpu_monitor_query;
         litenpu_monitor_query_clients;
     local:

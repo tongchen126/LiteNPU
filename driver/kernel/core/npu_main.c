@@ -369,6 +369,8 @@ static long npu_ioctl_dispatch(struct npu_file *nf, unsigned int cmd, unsigned l
 	switch (cmd) {
 	case NPU_IOC_QUERY_DEVICE:
 		return npu_ioctl_query_device(nf, arg);
+	case NPU_IOC_QUERY_HW_INFO:
+		return npu_ioctl_query_hw_info(nf, arg);
 	case NPU_IOC_QUERY_STATS:
 		return npu_ioctl_query_stats(nf, arg);
 	case NPU_IOC_QUERY_TELEMETRY:

@@ -41,7 +41,7 @@ The module supports PCI and device-tree platform attachment when the correspondi
 Typical applications use this sequence:
 
 1. Initialize Linux backend defaults and open a URI with `litenpu_open_uri()`.
-2. Optionally query hardware features and memory using `litenpu_get_device_info()`.
+2. Optionally query hardware features, memory, and clocks using `litenpu_get_device_info()` and `litenpu_get_hw_info()` (check `LITENPU_HW_INFO_FLAG_CLOCKS_VALID` before using `npu_clk_hz`/`sys_clk_hz`).
 3. Load a `.pkg.bin` with `litenpu_model_load_file()` or `litenpu_model_load_buffer()`.
 4. Inspect IO metadata, create a session, and bind one or more `litenpu_tensor_view_t` values.
 5. Call `litenpu_session_run()`, `litenpu_session_run_async()` + poll/wait, or `litenpu_session_run_batch()`.

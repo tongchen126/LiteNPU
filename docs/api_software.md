@@ -78,9 +78,9 @@ What is shared across the three modes:
   handle is the opaque `litenpu_context_t` execution context (ADR-0007 API shape implemented in
   Phase 5); `litenpu_session_t` remains stable sugar over one implicit context.
 * **Tensor binding / layout / quantisation boundary** — `litenpu_tensor_view_t`
-  (`driver/include/litenpu.h:344-356`, including `litenpu_tensor_view_init()`).
+  (`driver/include/litenpu.h:436-469`, including `litenpu_tensor_view_init()`).
 * **Status codes and capability bits** — `LITENPU_ERR_*` / `LITENPU_FEAT_*`
-  (`driver/include/litenpu.h:39-80`).
+  (`driver/include/litenpu.h:44-85`).
 * **Scheduling model** — current tree: immutable v6 model with validated runtime
   metadata and immutable shared model-owned BOs (weights/epilogue/constants for the canonical
   buffer slots), plus `litenpu_context_t` execution contexts (or session sugar) owning isolated
@@ -186,13 +186,13 @@ ExecuTorch's runtime archive plus its runner are produced by `adapters/executorc
 
 | Macro | Value | Meaning |
 |---|---|---|
-| `LITENPU_DRV_VERSION` | `0x00040000` | Library driver version (`litenpu.h:33`) |
+| `LITENPU_DRV_VERSION` | `0x00040000` | Library driver version (`litenpu.h:35`) |
 | `LITENPU_MAX_CORES` | `8` | Max TileEngine cores per device |
 | `LITENPU_TENSOR_MAX_DIMS` | `6` | Max tensor view rank |
 | `LITENPU_CORE_ANY` | `0xFFFFFFFF` | "any core" for `preferred_core` |
 | `LITENPU_POLL_DONE` / `_PENDING` | `1` / `0` | `litenpu_session_poll()` results |
 
-Capability bits and presets (`litenpu.h:39-48`, mirrored in `software/include/litenpu_abi.h`):
+Capability bits and presets (`litenpu.h:44-53`, mirrored in `software/include/litenpu_abi.h`):
 
 | Macro | Bits |
 |---|---|
@@ -210,20 +210,20 @@ Consolidated limits:
 
 | Limit | Value | Source |
 |---|---|---|
-| Cores per device | 8 | `litenpu.h:34` |
-| Tensor view rank | 1..6 | `litenpu.h:35` |
+| Cores per device | 8 | `litenpu.h:36` |
+| Tensor view rank | 1..6 | `litenpu.h:37` |
 | Package I/O records (`V6IoRecord` in LCP2 `CONSTANTS`) | 127 | `spec/plan_contract.json` (`limits.max_io`; `LP_MAX_IO` in `litenpu_plan_contract_gen.h`) |
 | Plan steps (`lp_step_t`) | 4096 | `spec/plan_contract.json` (`limits.max_steps`; `LP_MAX_STEPS`) |
 | Per-step templates (`HWTileDesc` bytes) | 65536 | `spec/plan_contract.json` (`limits.max_template_bytes`; `LP_MAX_TEMPLATE_BYTES`) |
 | Alignment: packages, arenas, BOs, `bo_offset`, ring entries | 64 bytes | `software/include/litenpu_abi.h:44-45` |
 | `CommandRing v2` order / default | 5..16 (`32 … 65536` descriptors), default 10 | `software/include/litenpu_abi.h:80-83` |
-| Fence wait timeout default | 5000 ms | `driver/common/litenpu_internal.h:82-83` |
+| Fence wait timeout default | 5000 ms | `driver/common/litenpu_internal.h:460-462` |
 | Hardware DMA timeout default | `0x00100000` cycles | `software/include/litenpu_abi.h:50-51` |
 | Async slot bookkeeping capacity per session | 8 with host allocator; 4 without; 2 in bare-metal profile. A context permits one active in-flight request; a session may hold multiple in-flight async requests across lazily grown runner arena slices up to its async-slot/runner-arena capacity (deterministic `LITENPU_ERR_BUSY` when exhausted; kernel graph-cache, ONCHIP, and mixed shared-root slices are supported up to achieved capacity; compatible width-32 windows, including demoted-ONCHIP batch4, share the single baked descriptor copy and one graph handle with per-item bindings, while only shifted/mixed shared-root windows use independent per-slot stream templates and graph handles per distinct window; ONCHIP workspaces demote to DDR ARENA fallback when admitted with fallback enabled; width-64 relocation, strict ONCHIP without fallback admission, and non-host-visible workspace roots stay depth-1/serial) | `driver/common/litenpu_exec_async.c`, `driver/common/litenpu_exec_core.c`, `driver/common/litenpu_runner.c`, `driver/common/litenpu_runner_async.c` |
 | Zero-malloc pools: models / sessions / delegates / contexts / runners | 4 / 4 / 4 / 4 / 4 (bare-metal profile defaults 2 models / 4 sessions / 1 delegate / 4 contexts / 4 runners) | `driver/common/litenpu_exec_core.c`, `driver/common/litenpu_exec_async.c`, `driver/common/litenpu_model.c`, `driver/common/litenpu_runner.c`, `driver/common/litenpu_runner_templates.c` |
 | Static I/O arrays without a host allocator | 16 per model/session/context | `driver/common/litenpu_exec_io.c`, `driver/common/litenpu_exec_async.c`, `driver/common/litenpu_exec_core.c` |
 
-Status codes (`litenpu.h:52-77`; strings from `litenpu_strerror()`, `driver/common/litenpu_bo.c:1230-1261`):
+Status codes (`litenpu.h:55-85`; strings from `litenpu_strerror()`, `driver/common/litenpu_bo.c:1489-1523`):
 
 | Code | Value | `litenpu_strerror()` |
 |---|---|---|
@@ -263,7 +263,7 @@ firmware or the production PCIe boot ROM is directly comparable with `litenpu_st
 
 ### 3.2 Enumerations
 
-**Data types** (`litenpu.h:97-107`; mirrored in `software/include/litenpu_abi.h`):
+**Data types** (`litenpu.h:111-124`; mirrored in `software/include/litenpu_abi.h`):
 
 | Name | Value | Bytes in tensor views |
 |---|---|---|
@@ -277,10 +277,10 @@ firmware or the production PCIe boot ROM is directly comparable with `litenpu_st
 | `LITENPU_DTYPE_BF16` | `0x08` | 2 |
 | `LITENPU_DTYPE_FP32` | `0x09` | 4 (boundary-only; quantised to `INT8`/`UINT8`) |
 
-**I/O direction** (`litenpu.h:110-119`): `LITENPU_IO_DIR_INPUT` (0), `LITENPU_IO_DIR_OUTPUT` (1),
+**I/O direction** (`litenpu.h:126-137`): `LITENPU_IO_DIR_INPUT` (0), `LITENPU_IO_DIR_OUTPUT` (1),
 `LITENPU_IO_DIR_STATE_INOUT` (2 — counted as both an input and an output).
 
-**Tensor view layouts** (`litenpu.h:133-147`):
+**Tensor view layouts** (`litenpu.h:149-163`):
 
 | Macro | Value | Semantics |
 |---|---|---|
@@ -290,7 +290,7 @@ firmware or the production PCIe boot ROM is directly comparable with `litenpu_st
 | `LITENPU_IO_LAYOUT_NHWC` | `3` | Explicitly NHWC/NLC — **suppresses** auto-transposition. Required for FP32 NHWC buffers whose shape is symmetric (e.g. `[1,4,4,4]`). |
 | `LITENPU_IO_LAYOUT_LOGICAL` | `4` | Always the model's ONNX logical layout; used by the ORT/ExecuTorch adapters for logical-shaped/FP32/strided framework tensors. |
 
-**Buffer object usage** (`litenpu.h:155-161`) — values are the logical address-space IDs
+**Buffer object usage** (`litenpu.h:171-177`) — values are the logical address-space IDs
 (`software/include/litenpu_abi.h`):
 
 | Name | Value | Address space |
@@ -302,10 +302,10 @@ firmware or the production PCIe boot ROM is directly comparable with `litenpu_st
 | `LITENPU_BO_OUTPUT` | 4 | `SPACE_OUTPUT` |
 
 The internal enum additionally exposes `AUX_KV=5`, `LUT=6`, `ONCHIP=7` (BRAM scratchpad) and
-`CMDQ_RING=8` (`driver/include/internal/litenpu_bo.h:50-62`); those values are not in the public
+`CMDQ_RING=8` (`driver/include/internal/litenpu_bo.h:120-130`); those values are not in the public
 header.
 
-**Fallback policy** (`litenpu.h:163-167`):
+**Fallback policy** (`litenpu.h:179-183`):
 
 | Name | Value | Behaviour |
 |---|---|---|
@@ -315,7 +315,7 @@ header.
 
 ### 3.3 Structures
 
-**`litenpu_device_cfg_t`** (`litenpu.h:238-248`; reserved pool/hook structs at `litenpu.h:206-235`) — device open configuration.
+**`litenpu_device_cfg_t`** (`litenpu.h:252-263`; reserved pool/hook structs at `litenpu.h:225-250`) — device open configuration.
 The public header keeps the layout tuning knobs as `_reserved_*` fields for ABI compatibility; the
 internal header names the concrete slots (`driver/include/internal/litenpu_bo.h`), and defaults come
 from `litenpu_device_cfg_init_default()` (`driver/common/litenpu_bo.c`). Callers must initialize via
@@ -333,19 +333,50 @@ the default helper and must not populate `_reserved_*` slots directly.
 | `backend_cfg` | — | `NULL` | Backend-specific configuration (e.g. `litenpu_baremetal_cfg_t`). |
 | `_reserved_pools`, `_reserved_hooks` | — | zeroed | Zero-malloc static pool / platform hook injection. |
 
-**`litenpu_device_info_t`** (`litenpu.h:252-270`): `abi_version` (hardware `CAPS0[31:24]`, currently `3`),
+**`litenpu_device_info_t`** (`litenpu.h:265-285`): `abi_version` (hardware `CAPS0[31:24]`, currently `3`),
 `drv_version` (`0x00040000`), `num_cores`, `tile_m/n/k`, `simd_k`, `lanes_n`, `dma_bytes`,
 `feature_mask` (intersection across cores), `feature_mask_any` (union), `dtype_mask`,
 `mem_is_device_local` (1 = discrete VRAM), `address_bits`, `mem_total_bytes`, `mem_free_bytes`,
 `onchip_total_bytes`, `name[32]`.
 For register-level backends, `mem_free_bytes` is the device total minus live BO allocations and
-non-static ring buffers (`driver/common/litenpu_bo.c:762-848`).
+non-static ring buffers (`driver/common/litenpu_bo.c:806-871`).
 
-**`litenpu_device_stats_t`** (`litenpu.h:272-283`): `num_cores`, `watchdog_resets`,
+**`litenpu_device_stats_t`** (`litenpu.h:287-298`): `num_cores`, `watchdog_resets`,
 `submitted_jobs`, `completed_jobs`, `failed_jobs`, `active_jobs`, `peak_qdepth`,
 `total_hw_cycles`, `total_stall_cycles`, `per_core_completed[8]`.
 
-**`litenpu_model_cfg_t`** (`litenpu.h:287-293`) — defaults from
+**`litenpu_hw_info_t`** (`litenpu_hw_info.h`; included by `litenpu.h` and `litenpu_monitor.h`;
+176 bytes, pointer-free, 8-byte aligned, C99/C++17/RV32 fixed layout): `abi_version`
+(`LITENPU_HW_INFO_ABI_VERSION = 1`), `struct_size` (`176`), `info_flags`
+(`LITENPU_HW_INFO_FLAG_CLOCKS_VALID` bit 0, `_MONOTONIC_TELEMETRY` bit 1,
+`_CLOCK_DOMAIN_ASYNC` bit 2, `_CONFIG_ID_VALID` bit 3), `num_cores`, `hw_abi_version`,
+`drv_version`, geometry (`tile_m/n/k`, `simd_k`, `lanes_n`, `dma_bytes`), aggregated feature/dtype
+masks (`feature_mask`, `feature_mask_any`, `dtype_mask`), `cmdq_fifo_depth`, `max_ring_order`,
+`mem_is_device_local`, `phys_addr_bits`, `hw_config_id`, `reserved0[2]`, `sys_clk_hz`,
+`npu_clk_hz`, `vram_bytes`, `onchip_per_core_bytes` (minimum across cores),
+`onchip_total_bytes`, `mem_total_bytes`, and `reserved[5]`. `litenpu_get_hw_info()` zeroes the
+caller struct, sets `abi_version`/`struct_size`, aggregates `litenpu_device_info_t` plus all core
+capability records (`litenpu_core_caps_t`), and copies `info_flags`/`sys_clk_hz`/`npu_clk_hz`/
+`hw_config_id` only when all cores report valid, mutually consistent `INFO_HW_INFO` ABI version 1
+data (partial/inconsistent per-core INFO fails closed with `LITENPU_ERR_HW_CAPS_MISMATCH`).
+`CLOCKS_VALID` gates the exported `sys_clk_hz`/`npu_clk_hz` and `CONFIG_ID_VALID` gates the
+exported `hw_config_id`; per-core caps keep raw INFO fields for consistency validation, while
+`litenpu_get_hw_info()` zeroes the output fields whose flag is clear, so a valid ABI record with
+`info_flags = 0` also reports zero clocks and `hw_config_id = 0`. On legacy bitstreams/fake info where all INFO
+fields are zero the call still succeeds with `info_flags = 0`, zero clocks and `hw_config_id = 0`
+(the library never guesses a 100 MHz clock); check `LITENPU_HW_INFO_FLAG_CLOCKS_VALID` before
+converting cycles to time.
+`litenpu_monitor_get_hw_info()` returns the `litenpu_hw_info_t` cached at `litenpu_monitor_open()`;
+when the kernel lacks `NPU_IOC_QUERY_HW_INFO` (`ENOTTY`/`EOPNOTSUPP`/`ENOSYS`), the handle is still
+opened and the cached record reports `info_flags = 0`, zero clocks/config id, with geometry/memory
+fields filled from the legacy `NPU_IOC_QUERY_DEVICE` record. Existing
+`litenpu_device_info_t` (112 bytes) and `litenpu_monitor_info_t` (168 bytes) layouts are unchanged.
+These P0 `litenpu_hw_info_t` APIs (`litenpu_get_hw_info()` and `litenpu_monitor_get_hw_info()`)
+are the runtime hardware-confirmed clock source used by the P2 consumer migration; callers check
+`LITENPU_HW_INFO_FLAG_CLOCKS_VALID` and `npu_clk_hz > 0`, and treat `LITENPU_NPU_HZ`/`--npu-hz`
+as explicit overrides or legacy fallbacks only.
+
+**`litenpu_model_cfg_t`** (`litenpu.h:310-316`) — defaults from
 `litenpu_model_cfg_init_default()` (`driver/common/litenpu_model.c`):
 
 | Field | Public name | Internal name | Default |
@@ -356,19 +387,19 @@ non-static ring buffers (`driver/common/litenpu_bo.c:762-848`).
 | hardware baking | `enable_hw_baking` | — | `true` (cache reusable `CommandRing` graphs) |
 | blob copy | `copy_pkg_blob` | — | `true` on Linux, `false` when no host allocator hook exists |
 
-**`litenpu_io_info_t`** (`litenpu.h:298-312`) — one entry per v6 `V6IoRecord`, decoded from the
+**`litenpu_io_info_t`** (`litenpu.h:318-332`) — one entry per v6 `V6IoRecord`, decoded from the
 LCP2 `CONSTANTS` `io_records` region: `direction`, `dtype`, `zp` (int8), `ndim`, `arena_offset`,
 `byte_size`, `row_stride_bytes`, `scale` (float), `shape[4]`, `name[25]` (NUL-terminated),
 `layout`, `prepack_kind` (`LITENPU_IO_PREPACK_*`; v6 `CH_PAD_NHWC`), `prepack_pad_value` (raw
 fill byte). Sizes are in bytes and `shape` holds at most 4 logical dimensions (channels-last
 order). No v5 trailer record exists.
 
-**`litenpu_model_info_t`** (`litenpu.h:314-321`): `num_layers` = v6 plan `step_count`,
+**`litenpu_model_info_t`** (`litenpu.h:334-341`): `num_layers` = v6 plan `step_count`,
 `required_features` = v6 package header `required_features`, `total_arena_bytes` =
 plan `total_arena_bytes`, `onchip_arena_bytes` = plan `total_onchip_bytes` requirement,
 `num_inputs`/`num_outputs` = v6 `V6IoRecord` input/output counts (`driver/common/litenpu_runtime.c:927-944,986-987`; `driver/common/litenpu_model.c`).
 
-**`litenpu_session_cfg_t`** (`litenpu.h:327-339`) — defaults
+**`litenpu_session_cfg_t`** (`litenpu.h:395-409`) — defaults
 (`driver/common/litenpu_session.c`):
 
 | Field | Default | Meaning |
@@ -390,7 +421,7 @@ plan `total_arena_bytes`, `onchip_arena_bytes` = plan `total_onchip_bytes` requi
 optional caller-owned storage for the context's workspace/staging/descriptor needs; when absent
 the runtime uses the device allocator hooks (or bounded static pools without one).
 
-**`litenpu_tensor_view_t`** (`litenpu.h:341-353`; initializer `litenpu_tensor_view_init()` at `litenpu.h:355-374`) — the binding type for every run:
+**`litenpu_tensor_view_t`** (`litenpu.h:436-448`; initializer `litenpu_tensor_view_init()` at `litenpu.h:450-469`) — the binding type for every run:
 
 | Field | Meaning |
 |---|---|
@@ -404,11 +435,11 @@ the runtime uses the device allocator hooks (or bounded static pools without one
 | `shape[6]`, `byte_strides[6]` | All-zero strides mean "dense C-contiguous"; negative strides are rejected. |
 | `scale`, `zero_point` | `scale > 0.0f` overrides the package binding scale/zp at the boundary; otherwise inherited (`driver/common/litenpu_exec_io.c`). |
 
-**`litenpu_async_handle_t`** (`litenpu.h:376-379`): `handle_id` plus reserved words; treat as opaque.
+**`litenpu_async_handle_t`** (`litenpu.h:471-474`): `handle_id` plus reserved words; treat as opaque.
 
-**`litenpu_batch_item_t`** (`litenpu.h:381-386`): `inputs`, `num_in`, `outputs`, `num_out`.
+**`litenpu_batch_item_t`** (`litenpu.h:476-481`): `inputs`, `num_in`, `outputs`, `num_out`.
 
-**`litenpu_run_stats_t`** (`litenpu.h:391-401`) — Phase 5 execution zeros `stats_out` on entry
+**`litenpu_run_stats_t`** (`litenpu.h:494-504`) — Phase 5 execution zeros `stats_out` on entry
 and populates it on successful sync/async/batch execution (implementation complete; independently
 verified PASS — `build/refactor/verify/P5/static/report.md`, `build/refactor/verify/P5/sim/report.md`):
 
@@ -448,21 +479,73 @@ int   litenpu_open_uri(const char *uri, const litenpu_device_cfg_t *cfg,
                        litenpu_device_t **dev_out);
 void  litenpu_close(litenpu_device_t *dev);
 int   litenpu_get_device_info(litenpu_device_t *dev, litenpu_device_info_t *info_out);
+int   litenpu_get_hw_info(litenpu_device_t *dev, litenpu_hw_info_t *out);
 int   litenpu_get_device_stats(litenpu_device_t *dev, litenpu_device_stats_t *stats);
 uint32_t litenpu_get_num_cores(const litenpu_device_t *dev);
 ```
 
 * `litenpu_open(NULL, …)` / `litenpu_open("", …)` is equivalent to `litenpu_open_uri("npu://", …)`
-  (`driver/common/litenpu_bo.c:314-321`).
+  (`driver/common/litenpu_bo.c:315-322`).
 * `litenpu_open_uri()` resolves the scheme (case-insensitive) and returns
   `LITENPU_ERR_INVALID_ARG` for an empty scheme, `LITENPU_ERR_NOT_FOUND` for an unknown scheme
-  (`driver/common/litenpu_bo.c:342-345`).
+  (`driver/common/litenpu_bo.c:332-355`).
 * Opening probes every core: hardware ABI must be `3`, and the geometry must satisfy
   `tile_k % simd_k == 0` and `tile_n % lanes_n == 0`, otherwise `LITENPU_ERR_HW_CAPS_MISMATCH`
-  (`driver/common/litenpu_bo.c:631-664`). A core with a different hardware ABI fails with
+  (`driver/common/litenpu_bo.c:658-688`). A core with a different hardware ABI fails with
   `LITENPU_ERR_BAD_ABI`.
 * `litenpu_close()` frees all still-live root BOs and shuts down per-core `CommandRing` state; leaked
-  user BOs cannot outlive the device handle (`driver/common/litenpu_bo.c:670-712`).
+  user BOs cannot outlive the device handle (`driver/common/litenpu_bo.c:705-760`).
+* `litenpu_get_hw_info()` returns the additive 176-byte `litenpu_hw_info_t` record described in
+  §3.3 (NULL output returns `LITENPU_ERR_NULL_PTR`; per-core INFO mismatch fails closed with
+  `LITENPU_ERR_HW_CAPS_MISMATCH`; legacy/zero INFO returns `info_flags=0` and zero clocks/config id).
+  `litenpu_monitor_get_info()` and `litenpu_monitor_get_hw_info()` return cached monitor records;
+  both return `LITENPU_ERR_NULL_PTR` on NULL handle/output (`driver/backends/backend_npu_dev.c`).
+* **Telemetry monotonicity & hot-path attribution (P0/P1):** New bitstreams expose read-only
+  `INFO_HW_INFO` (`0xDC`, ABI version 1 + flags), `INFO_NPU_CLK_HZ` (`0xE0`),
+  `INFO_SYS_CLK_HZ` (`0xE4`), `INFO_HW_CONFIG_ID` (`0xE8`), and 64-bit monotonic lifetime
+  `TOTAL_BUSY_CYCLES_{LO,HI}` (`0xEC`/`0xF0`) / `TOTAL_STALL_CYCLES_{LO,HI}` (`0xF4`/`0xF8`)
+  CSRs (`LITENPU_REG_BANK_BYTES = 0xFC`; old `0x00..0xD8` offsets unchanged). The kernel driver
+  validates INFO per core at probe (all valid + mutually consistent with `MONOTONIC_TELEMETRY`
+  set enables monotonic totals; valid INFO without that flag or all-invalid INFO keeps the
+  legacy `PERF_CYCLES`/`PERF_STALL_CYCLES` per-activation path; partial/inconsistent INFO fails
+  closed), samples raw 64-bit totals with hi-lo-hi retry (max 4 attempts), treats `raw < last`
+  as a hardware hard reset (`delta = raw`), accumulates lifetime totals without resetting its
+  baseline on doorbell/abort/soft-reset writes, and returns monotonic per-core/device totals
+  from `NPU_IOC_QUERY_STATS`/`NPU_IOC_QUERY_TELEMETRY` and wait-fence
+  `hw_cycles`/`stall_cycles`. Legacy bitstreams keep the old 32-bit signed-reset heuristic
+  unchanged.
+  P1 replaces query-time oldest-pending attribution with the kernel hot-path monotonic watermark
+  `npu_telemetry_sync_core()` called from fence wait/poll iterations, HW-fence drain (credits only
+  when the fence owner is still live; submit failure unwind suppresses credit), and
+  closing-file release. The
+  cumulative per-core busy sample is taken under `nd->irq_lock`; watermark/cursor updates and
+  client credits happen under `nd->obj_lock` after sampling, so the two locks are never nested.
+  Each increasing sample advances the core watermark (`nd->telemetry_attr_hw_cycles[core_id]`)
+  and credits the delta to the open non-closing file that owns the oldest pending (not-done,
+  lowest `job_id`) HW fence item on that core; with no owner or when credit is suppressed the
+  cursor still advances so cycles cannot be credited to a later client, while a non-increasing
+  (equal or stale/concurrent) sample leaves the watermark unchanged and credits no cycles (never
+  rewinds). Repeated submits/group fences share their
+  owner/items and each cumulative delta is credited at most once across repeated waits/polls
+  (no double-credit); closing-file release discards/advances only touched cores while untouched
+  cores keep other clients' attribution. `NPU_IOC_QUERY_TELEMETRY` and
+  `NPU_IOC_QUERY_CLIENTS` are pure reads with respect to attribution: they never call
+  `npu_telemetry_sync_core()` or mutate the watermark/cursor/client counters
+  (`QUERY_TELEMETRY` still folds core cumulative hardware counters under `irq_lock`).
+  Per-core client sums remain ≤ the core cumulative busy total. Attribution remains best-effort
+  under same-core concurrency: observed deltas go to the oldest pending fence owner, and
+  multi-client jobs that complete/drain without a wait/poll observation (or overlap on one core)
+  cannot be separated perfectly, so those deltas may be discarded or attributed at the
+  observation boundary. `litenpu_monitor_query()` and `litenpu_monitor_query_clients()` preserve
+  TGID/open-fd aggregation. P2a consumer migration queries the runtime NPU clock via
+  `litenpu_get_hw_info()` in `demo_linux`, `post_linux`, `litenpu_demo_suite`, bare-metal
+  `main.c`, `run_onnx.py`, and `litenpu_diag`, with `LITENPU_NPU_HZ` only an explicit
+  override/legacy fallback; demos/post use the resolved clock for timing telemetry while
+  `litenpu_diag` prints it only when `CLOCKS_VALID` is set (bare-metal falls back to its
+  build/sync clock and the demo suite to its build-time clock if hardware info is invalid).
+  P2b migrates the `litenpu_monitor` CLI to per-device hardware-info clocks via
+  `litenpu_monitor_get_hw_info()` (priority `--npu-hz` > valid `LITENPU_NPU_HZ` > `hw-info` >
+  assumed 100 MHz fallback, see §3.8).
 
 #### 3.4.3 Buffer objects
 
@@ -479,15 +562,15 @@ int      litenpu_bo_sync_range(litenpu_device_t *dev, litenpu_bo_t *bo,
 ```
 
 * Allocation is 64-byte aligned and padded with `LITENPU_PAD64`; `size_bytes == 0` and an invalid
-  usage are rejected with `LITENPU_ERR_INVALID_ARG` (`driver/common/litenpu_bo.c:1046-1074`).
+  usage are rejected with `LITENPU_ERR_INVALID_ARG` (`driver/common/litenpu_bo.c:1262-1302`).
 * `litenpu_bo_host_ptr()` returns the host mapping (`NULL` for on-chip/device-only BOs);
-  `litenpu_bo_size()` returns the *requested* size, not the padded size (`litenpu_bo.c:1479-1487`).
+  `litenpu_bo_size()` returns the *requested* size, not the padded size (`litenpu_bo.c:2132-2140`).
 * `dir` must be a non-zero combination of `LITENPU_SYNC_TO_DEV` (`1<<0`) and `LITENPU_SYNC_FROM_DEV`
   (`1<<1`); anything else is `LITENPU_ERR_INVALID_ARG`. Range sync with `size_bytes == 0` is a no-op
   returning `LITENPU_OK`, and an out-of-range request yields `LITENPU_ERR_BOUNDS`
-  (`litenpu_bo.c:1346-1396`).
+  (`litenpu_bo.c:1706-1772`).
 * Sync on an on-chip or freed BO returns `LITENPU_ERR_INVALID_ARG`
-  (`litenpu_bo.c:1367-1371`).
+  (`litenpu_bo.c:1727-1731`).
 * **BO pin/free lifecycle (internal runtime/scheduler API, Phase 5):** `litenpu_bo_pin()`,
   `litenpu_bo_unpin()`, and `litenpu_bo_pin_count()` in `driver/include/internal/litenpu_bo.h`
   track in-flight job/context references. `litenpu_bo_free()` returns `LITENPU_ERR_BUSY` while a
@@ -1121,12 +1204,83 @@ uint32_t litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
 
 The delegate loads v6 packages, validates the `ETLT` header/metadata, and executes through the production session/runner path: `litenpu_delegate_execute()` delegates to `litenpu_session_run()` (delegate `last_error` reflects the session). It therefore returns `-9 LITENPU_ERR_UNSUPPORTED_OP` only for genuinely unsupported features/capability gates (for example unsupported batch flags/plan features), not as a generic deferral. The delegate public API remains available as a device+model+session convenience wrapper, but the ORT and ExecuTorch runtime adapters do not use `litenpu_delegate_*` or `litenpu_session_*`: they hold an immutable shared `litenpu_model_t` and per-request/per-thread `litenpu_context_t` instances over public `litenpu.h` only (see §7.2 and §8.1). See [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md) for P1–P10 commit/verification history.
 
+### 3.8 Monitor API and `litenpu_monitor` CLI (P1; P2 auto clock)
+
+`driver/include/litenpu_monitor.h` (included by `litenpu.h` at the bottom, so public monitor
+declarations are visible through the single public header) exports seven `LITENPU_API` functions;
+`liblitenpu.so` owns Linux UAPI translation, device enumeration, sysfs/PCIe BDF/link enrichment,
+per-TGID client aggregation, sorting, and error mapping; callers own all returned arrays:
+
+```c
+int  litenpu_monitor_list_devices(litenpu_monitor_device_desc_t *devices_out,
+                                  uint32_t max_devices, uint32_t *count_out);
+int  litenpu_monitor_open(const char *uri, litenpu_monitor_t **mon_out);
+void litenpu_monitor_close(litenpu_monitor_t *mon);
+int  litenpu_monitor_get_info(litenpu_monitor_t *mon, litenpu_monitor_info_t *info_out);
+int  litenpu_monitor_get_hw_info(litenpu_monitor_t *mon, litenpu_hw_info_t *out);
+int  litenpu_monitor_query(litenpu_monitor_t *mon, litenpu_monitor_snapshot_t *snapshot_out);
+int  litenpu_monitor_query_clients(litenpu_monitor_t *mon,
+                                   litenpu_monitor_client_t *clients_out,
+                                   uint32_t max_clients, uint32_t *count_out);
+```
+
+* `litenpu_monitor_list_devices()` enumerates up to `LITENPU_MONITOR_MAX_DEVICES` (16) NPU class
+  devices ascending by `dev_index`; `litenpu_monitor_open()` accepts canonical monitor/openable
+  URIs (`npu://`, `npu://N`, BDF, or explicit device suffix), and succeeds even when the kernel
+  lacks telemetry ioctls (queries then return `LITENPU_ERR_UNSUPPORTED_OP`).
+* `litenpu_monitor_get_info()` returns the cached static `litenpu_monitor_info_t` (geometry,
+  memory, bus/BDF, per-lane `pci_link_speed_mts`/`pci_link_width` and max values, all `0` when
+  unknown); `litenpu_monitor_get_hw_info()` returns the `litenpu_hw_info_t` cached at open with
+  legacy fallback semantics described in §3.3/§3.4.2.
+* `litenpu_monitor_query()` fills a zeroed `litenpu_monitor_snapshot_t` (`timestamp_ns`,
+  `num_cores`, `bus_type`, memory totals/free/used, cumulative H2C/C2H bytes, job counters,
+  `watchdog_resets`, and up to `LITENPU_MONITOR_MAX_CORES` (8) `litenpu_monitor_core_t` entries
+  with cumulative `busy_cycles`/`stall_cycles`, `completed_jobs`, active/in-flight/queued
+  descriptors, `watchdog_resets`, and `reset_epoch`). The raw per-core busy/stall counters are
+  cumulative kernel sampled totals (monotonic `TOTAL_*` when `MONOTONIC_TELEMETRY` is advertised,
+  legacy `PERF_*` accumulation otherwise); client `per_core_busy_cycles` are cumulative credits
+  from the P1 hot-path watermark. Queries are pure reads with respect to attribution.
+* `litenpu_monitor_query_clients()` returns `litenpu_monitor_client_t` rows aggregated by TGID
+  across open fds (summed counters/memory/BO counts, `open_fds`, first non-empty `comm` or `"?"`,
+  sorted ascending by `pid`); closing fds are omitted. `per_core_busy_cycles[]` is the best-effort
+  kernel-attributed cumulative busy total per core; see §3.4.2/§9 for the attribution rules and
+  same-core multi-client limitation. `max_clients == 0` with `clients_out == NULL` is the
+  count-only query.
+* The single-source CLI `demo/app_common/monitor/litenpu_monitor_main.c` (version `1.1.0`, built as
+  `litenpu_monitor` by `demo/pcie_linux/Makefile` and `demo/riscv_linux/Makefile` into their
+  respective `OUT_DIR`) consumes only these public monitor APIs. It reports headless text,
+  interactive TUI, and JSON `schema_version: 2`: `overall_util_pct` is the mean of clamped per-core
+  utilization (0..100), `aggregate_util_pct` is the sum of clamped per-core utilization
+  (0..`N*100`), `pcie_link_capacity_bytes_per_s` is the raw per-direction line-rate capacity
+  `pci_link_speed_mts * 1e6 / 8 * pci_link_width`, `h2c_link_util_pct`/`c2h_link_util_pct` clamp
+  each directional percentage to 0..100, and legacy `pcie_link_util_pct = max(h2c, c2h)`.
+  `clock_warning` (`!clk`) is a non-sticky current-sample diagnostic when raw utilization exceeds
+  100%, separate from `npu_hz_estimated`/`(assumed)`/`npu_hz_source:"assumed"`, which mark the
+  100 MHz fallback used when a device has neither an explicit `--npu-hz`/valid `LITENPU_NPU_HZ`
+  override nor a valid hardware-info clock.
+  Baseline resets require a real cumulative counter decrease (or invalid timebase/core count);
+  `reset_epoch`/`watchdog_resets` changes alone do not reset utilization baselines.
+  **P2 clock resolution:** each device resolves its clock independently with priority
+  `--npu-hz` (`"cli"`) > valid `LITENPU_NPU_HZ` (`"env"`) > `litenpu_monitor_get_hw_info()`
+  (`"hw-info"`, requiring `LITENPU_HW_INFO_FLAG_CLOCKS_VALID` and `npu_clk_hz > 0`) >
+  assumed 100 MHz (`"assumed"`, `npu_hz_estimated: true`, per-device stderr warning at open).
+  `cli`/`env` overrides apply to all devices; without an override, mixed-clock multi-device
+  systems use each device's own `hw-info` clock, and missing/legacy/local/mock hardware-info
+  clocks fall back per device (cached `litenpu_monitor_get_hw_info()` errors are tolerated as an
+  all-zero record). Headless text prints a per-device clock/source line; the TUI header shows the
+  selected device's clock/source and `assumed`/`!clk` indicators.
+  JSON `schema_version: 2` stays unchanged and additive: each device object carries `npu_hz`,
+  `npu_hz_estimated`, and `npu_hz_source` (`"cli"|"env"|"hw-info"|"assumed"`), while top-level
+  `npu_hz`/`npu_hz_estimated` mirror the first device for compatibility and are not authoritative
+  for other devices. Full CLI, TUI, JSON schema, and limitation documentation:
+  [`demo/app_common/monitor/README.md`](../demo/app_common/monitor/README.md).
+
 ---
 
 ## 4. Device URIs and Backend Behaviour
 
 Scheme matching is case-insensitive and happens before backend open
-(`driver/common/litenpu_bo.c:138-195`).
+(`driver/common/litenpu_bo.c:195-229`).
 
 | Scheme | Backend file | Path/transport | DMA + inference | Notes |
 |---|---|---|---|---|
@@ -1145,9 +1299,9 @@ Only these canonical schemes are registered; the Phase 3B clean build removed th
 | `npu://` with explicit device-node URI suffix | explicit device node path |
 | `npu://0000:1f:00.0`, `npu://1f:00.0`, `npu://bdf=1f:00.0`, `npu://?bdf=0000:1f:00.0` | matched against the kernel NPU sysfs class device symlinks |
 
-Query/authority parsing: `driver/backends/backend_npu_dev.c:273-366`; `bdf` normalisation uses
+Query/authority parsing: `driver/backends/backend_npu_dev.c:420-520`; `bdf` normalisation uses
 `litenpu_linux_normalize_bdf()`. Multiple class entries for the same BDF resolve to the
-lexicographically smallest name (`:236-243`).
+lexicographically smallest name (`:350-381`).
 
 ### 4.2 Removed Linux bring-up schemes
 
@@ -1160,12 +1314,15 @@ over `litenpu_npu.ko` for both RISC-V Linux and PCIe-host deployments.
 `mock://` is a host test/benchmark-only opt-in backend: its sources are compiled only when
 `driver/Makefile` is invoked with `LITENPU_ENABLE_MOCK_BACKEND=1` (or tests compile
 `backend_mock.c`/`mock_tile_exec.c` directly). It is not part of the default production library.
-`mock://` or `mock://N` (`N` = 1..8 cores). Query knobs (`driver/backends/backend_mock.c:166-293`):
+`mock://` or `mock://N` (`N` = 1..8 cores). Query knobs (`driver/backends/backend_mock.c:172-315`):
 `cores`, `base` (device base address), `vram`, `onchip_kb`, `device_local`/`mem_local`, `features`,
-`dtypes`, `dma_phys_offset`, `phys_addr_bits`. Unknown keys or malformed values return
-`LITENPU_ERR_INVALID_ARG`, and the whole URI is rejected if it does not start with `mock:`.
+`dtypes`, `dma_phys_offset`, `phys_addr_bits`, `info_flags`, `npu_clk_hz`, `sys_clk_hz`,
+`hw_config_id`, `legacy_info` (`legacy_info=1` zeros the entire `0xDC..0xF8` INFO/telemetry CSR
+block and flag-gated mock caps/CSR values; `info_flags` gates mock clock/config/telemetry reads).
+Unknown keys or malformed values return `LITENPU_ERR_INVALID_ARG`, and the whole URI is rejected if
+it does not start with `mock:`.
 
-Defaults (`driver/common/litenpu_internal.h:379-403`): 1 core, base `0x1000_0000`, 4 GiB VRAM, 64 KiB
+Defaults (`driver/common/litenpu_internal.h:1025-1085`): 1 core, base `0x1000_0000`, 4 GiB VRAM, 64 KiB
 on-chip, `feature_mask = LITENPU_FEAT_FULL`, `tile = 16×16×16`, `simd_k = lanes_n = 8`, `dma_bytes = 16`,
 48 address bits.
 
@@ -2059,7 +2216,7 @@ string is only the retryable progressing/pending branch). Deferred cancellation 
 pins and retires the async handle with a non-success `LITENPU_ERR_BUSY` result;
 in-flight/ring-committed cancel returns `LITENPU_ERR_BUSY`. On the kernel backend watchdog/reset
 recovery is unavailable (`litenpu_soft_reset_core()`/`litenpu_device_reset()` return
-`LITENPU_ERR_UNSUPPORTED_OP`; `driver/common/litenpu_bo.c:745-764,854-875`), so a permanently
+`LITENPU_ERR_UNSUPPORTED_OP`; `driver/common/litenpu_bo.c:785-804,986-1009`), so a permanently
 stalled kernel fence can make destroy wait unboundedly without use-after-free (see §3.6).
 
 ### 8.6 Common failures and what they mean
@@ -2091,10 +2248,32 @@ platform bring-up can be reasoned about. Full definitions: `driver/kernel/includ
 
 | Group | Requests |
 |---|---|
-| Device | `NPU_IOC_QUERY_DEVICE` (`abi_version = NPU_UAPI_ABI_VERSION = 3`), `NPU_IOC_QUERY_STATS` |
+| Device | `NPU_IOC_QUERY_DEVICE` (`abi_version = NPU_UAPI_ABI_VERSION = 3`), `NPU_IOC_QUERY_STATS`, `NPU_IOC_QUERY_HW_INFO` (176-byte pointer-free `npu_ioc_hw_info`, IN/OUT `abi_version = 3`, `struct_size = sizeof(struct npu_ioc_hw_info)`; new in P0) |
+| Telemetry | `NPU_IOC_QUERY_TELEMETRY`, `NPU_IOC_QUERY_CLIENTS` (raw per-core busy/stall cycles are cumulative monotonic values; pure reads with respect to attribution, P1) |
 | BOs | `NPU_IOC_BO_CREATE`, `_DESTROY`, `_MAP`, `_SYNC`, `_IMPORT_DMABUF`, `_EXPORT_DMABUF` |
 | Graphs | `NPU_IOC_GRAPH_CREATE` (v1: immutable 64-byte TILE-only descriptors, zero relocs; rejects relocs/OP_SET_BASE/OP_NOP_FENCE/unknown), `NPU_IOC_GRAPH_CREATE_V2` (address-free TILE/OP_SET_BASE/OP_NOP_FENCE templates + 24B `npu_graph_reloc_v2` structural relocs; validates `abi_version`/`struct_size`), `_GRAPH_DESTROY` |
 | Execution | `NPU_IOC_SUBMIT`, `_SUBMIT_BATCH`, `_WAIT` |
+
+`NPU_IOC_QUERY_HW_INFO` returns the same field layout as public `litenpu_hw_info_t` (176 bytes,
+`struct_size == 176`) with `info_flags` carrying `NPU_HW_INFO_FLAG_{CLOCKS_VALID,
+MONOTONIC_TELEMETRY, CLOCK_DOMAIN_ASYNC, CONFIG_ID_VALID}`; kernel-side it is backed by
+`litenpu_get_hw_info()` over device_info/core caps plus `INFO_*` CSRs. Bad ABI/size returns
+`-EINVAL` (userspace maps bad UAPI ABI/size to `LITENPU_ERR_BAD_ABI`); legacy kernels without the
+ioctl return `-ENOTTY`/`-EOPNOTSUPP`/`-ENOSYS`, which userspace treats as fallback with
+`info_flags=0`, clocks=0, `hw_config_id=0` (never a guessed clock). Legacy bitstreams with all-zero
+INFO CSRs likewise return flags/clocks/config 0 while preserving geometry/memory fields; valid
+INFO ABI 1 records with a flag clear report the corresponding exported clock/config-id fields as
+zero, and the mock backend `?legacy_info=1` mode zeros the entire new INFO/telemetry CSR block
+(including `TOTAL_*` counters and flag-gated clocks/config-id).
+Kernel telemetry attribution is hot-path in P1: `npu_telemetry_sync_core()` advances a per-core
+monotonic watermark from fence wait/poll, drain, and closing release, crediting observed delta to
+the oldest pending non-closing HW-fence owner (group/repeat deltas credited once; closing release
+discards touched cores only; legacy and monotonic counters supported); `NPU_IOC_QUERY_TELEMETRY`
+and `NPU_IOC_QUERY_CLIENTS` are pure reads and do not advance attribution or mutate client
+counters. Same-core multi-client overlap and jobs completing without wait/poll observation remain
+best-effort. See §3.4.2 and §3.8 for full semantics and the monitor JSON schema v2 guide
+(P2 additive per-device `npu_hz`/`npu_hz_estimated`/`npu_hz_source` with top-level mirror) in
+`demo/app_common/monitor/README.md`.
 
 Fixed limits: `NPU_UAPI_ABI_VERSION` = 3, 8 cores, 8 space bindings, 65536 descriptors, 4096
 relocations, 1024 submits/batch, 4096 repeats. Bindable spaces are 1..6 (`WEIGHTS`, `ARENA`, `INPUT`,
@@ -2121,9 +2300,9 @@ update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`
    It previously documented `litenpu_get_core_caps()`, `litenpu_bo_dev_addr()` and a
    `litenpu_tensor_view_t.phys_addr` / `LITENPU_DEV_ADDR_INVALID` field. None of these exist in the
    public `driver/include/litenpu.h`: the public view exposes the same 8 bytes as the opaque
-   `_reserved_hw0` (`driver/include/litenpu.h:343`), and the named field plus
+   `_reserved_hw0` (`driver/include/litenpu.h:438`), and the named field plus
    `litenpu_bo_dev_addr()` are only in `driver/include/internal/`
-   (`litenpu_session.h:132,151`, `litenpu_bo.h:231-234`). The README now uses public
+   (`litenpu_session.h:173,209`, `litenpu_bo.h:282,364`). The README now uses public
    `litenpu_get_device_info()`/`litenpu_get_num_cores()`; internal `litenpu_get_core_caps()` is
    static-link only and not in `liblitenpu.so`/`driver/liblitenpu.map`. The demo itself includes only
    `litenpu.h` and never calls `litenpu_get_core_caps()` — only the internally-linked
@@ -2154,11 +2333,11 @@ update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`
    `litenpu_bo_sync(dev, in_bo, LITENPU_SYNC_FROM_DEV)` /
    `litenpu_bo_sync(dev, out_bo, LITENPU_SYNC_TO_DEV)`, matching
    `int litenpu_bo_sync(litenpu_device_t *dev, litenpu_bo_t *bo, uint32_t dir)`
-   (`driver/include/litenpu.h:428`, implementation `driver/common/litenpu_bo.c:1405`).
+   (`driver/include/litenpu.h:535`, implementation `driver/common/litenpu_bo.c:1759-1762`).
 
 Items that were checked and found **consistent** (no action needed): the `npu://` URI forms in
-`driver/README.md` and `demo/README.md` match `backend_npu_dev.c:273-366` exactly (including
+`driver/README.md` and `demo/README.md` match `backend_npu_dev.c:420-520` exactly (including
 `npu://npuN` and `bdf=` forms); `driver/README.md` matches the Makefile's
 `${LITENPU_BUILD_DIR:-build}/driver` default; and the `npu://`-only IRQ/MSI claim in
 `demo/pcie_linux/README.md` matches `backend_npu_dev.c` using the kernel ops table
-(`driver/backends/backend_npu_dev.c:1341`).
+(`driver/backends/backend_npu_dev.c:2667-2687`).

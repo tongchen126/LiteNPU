@@ -870,6 +870,11 @@ def _parse_generated_cdc_cells(
             need(prefix, "snap_sts_hold", 6),
             need(prefix, "snap_cyc_hold", 32),
             need(prefix, "snap_stl_hold", 32),
+            need(prefix, "snap_wptr_hold", 32),
+            need(prefix, "snap_total_busy_lo_hold", 32),
+            need(prefix, "snap_total_busy_hi_hold", 32),
+            need(prefix, "snap_total_stall_lo_hold", 32),
+            need(prefix, "snap_total_stall_hi_hold", 32),
         ]
         snap_dst = [
             need(prefix, "sys_rptr", 32),
@@ -883,6 +888,11 @@ def _parse_generated_cdc_cells(
             need(prefix, "sys_cmdq_terr", 1),
             need(prefix, "sys_cmdq_cyc", 32),
             need(prefix, "sys_cmdq_stl", 32),
+            need(prefix, "sys_perf_wptr", 32),
+            need(prefix, "sys_total_busy_lo", 32),
+            need(prefix, "sys_total_busy_hi", 32),
+            need(prefix, "sys_total_stall_lo", 32),
+            need(prefix, "sys_total_stall_hi", 32),
         ]
         if sum(widths[n] for n in snap_dst) != sum(widths[n] for n in snap_src) - 1:
             raise RuntimeError(f"LiteNPU CDC: snap hold bus width mismatch for {prefix} in {v_file}")

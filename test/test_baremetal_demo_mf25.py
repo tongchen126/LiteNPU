@@ -806,10 +806,35 @@ int litenpu_context_wait(
     return LITENPU_OK;
 }
 
+#ifndef FAKE_HW_INFO_FLAGS
+#define FAKE_HW_INFO_FLAGS LITENPU_HW_INFO_FLAG_CLOCKS_VALID
+#endif
+#ifndef FAKE_HW_INFO_NPU_CLK_HZ
+#define FAKE_HW_INFO_NPU_CLK_HZ 125000000ULL
+#endif
+#ifndef FAKE_HW_INFO_SYS_CLK_HZ
+#define FAKE_HW_INFO_SYS_CLK_HZ 100000000ULL
+#endif
+
 uint32_t litenpu_get_num_cores(const litenpu_device_t *dev)
 {
     (void)dev;
     return 1u;
+}
+
+int litenpu_get_hw_info(litenpu_device_t *dev, litenpu_hw_info_t *out)
+{
+    (void)dev;
+    if (out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    out->abi_version = LITENPU_HW_INFO_ABI_VERSION;
+    out->struct_size = (uint32_t)sizeof(*out);
+    out->info_flags = (uint32_t)(FAKE_HW_INFO_FLAGS);
+    out->npu_clk_hz = (uint64_t)(FAKE_HW_INFO_NPU_CLK_HZ);
+    out->sys_clk_hz = (uint64_t)(FAKE_HW_INFO_SYS_CLK_HZ);
+    return LITENPU_OK;
 }
 
 int litenpu_get_core_caps(

@@ -126,6 +126,8 @@ class CommandRing(LiteXModule):
         self.err_idx            = Signal(32)
         self.batch_cycles       = Signal(32)
         self.batch_stall_cycles = Signal(32)
+        self.perf_cycle_inc     = Signal()
+        self.perf_stall_inc     = Signal()
 
         # # #
 
@@ -784,6 +786,10 @@ class CommandRing(LiteXModule):
                     (ring_fsm.ongoing("WAIT_FENCE_DRAIN") & ~self.wr_done),
                 )
             ),
+            # Exact combinational increment pulses matching `batch_cyc_reg`/`batch_stall_reg`
+            # (exposed to the TileEngine monotonic lifetime telemetry counters).
+            self.perf_cycle_inc.eq(~clr_all & busy_reg & perf_active_reg & ~finish_pulse),
+            self.perf_stall_inc.eq(self.perf_cycle_inc & any_stall),
         ]
 
         self.sync += [

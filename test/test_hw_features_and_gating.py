@@ -549,6 +549,8 @@ class TestHWFeaturesAndGating(unittest.TestCase):
             "constant,litenpu_resize_max_pixel_bytes,512,,",
             "constant,litenpu_cmdq_depth,64,,",
             "constant,litenpu_max_ring_order,12,,",
+            "constant,litenpu_w4_dsp_lanes,4,,",
+            "constant,litenpu_small_ram_style,block,,",
         ]) + "\n", encoding="utf-8")
         csr_cfg = load_hw_config_from_dir(csr_dir)
         self.assertEqual(csr_cfg.features, HWFeature.FULL)
@@ -561,7 +563,41 @@ class TestHWFeaturesAndGating(unittest.TestCase):
         self.assertEqual(csr_cfg.resize_max_pixel_bytes, 512)
         self.assertEqual(csr_cfg.cmdq_fifo_depth, 64)
         self.assertEqual(csr_cfg.max_ring_order, 12)
+        self.assertEqual(csr_cfg.w4_dsp_lanes, 4)
+        self.assertEqual(csr_cfg.small_ram_style, "block")
         csr_cfg.validate()
+
+        # CSR-only default/auto metadata round-trip for the two string/int knob constants.
+        csr_auto_dir = self.work_dir / "csr_auto_fields"
+        csr_auto_dir.mkdir(parents=True, exist_ok=True)
+        (csr_auto_dir / "csr.csv").write_text(
+            "constant,litenpu_w4_dsp_lanes,auto,,\n"
+            "constant,litenpu_small_ram_style,auto,,\n",
+            encoding="utf-8",
+        )
+        csr_auto_cfg = load_hw_config_from_dir(csr_auto_dir)
+        self.assertEqual(csr_auto_cfg.w4_dsp_lanes, "auto")
+        self.assertEqual(csr_auto_cfg.small_ram_style, "auto")
+        csr_missing_dir = self.work_dir / "csr_missing_knobs"
+        csr_missing_dir.mkdir(parents=True, exist_ok=True)
+        (csr_missing_dir / "csr.csv").write_text(
+            "constant,litenpu_tile_m,8,,\n", encoding="utf-8",
+        )
+        csr_missing_cfg = load_hw_config_from_dir(csr_missing_dir)
+        self.assertEqual(csr_missing_cfg.w4_dsp_lanes, "auto")
+        self.assertEqual(csr_missing_cfg.small_ram_style, "auto")
+
+        # Malformed CSR-only knob constants raise instead of falling back to auto.
+        for name, line in (
+            ("csr_bad_w4", "constant,litenpu_w4_dsp_lanes,bogus,,"),
+            ("csr_bad_ram_style", "constant,litenpu_small_ram_style,weird,,"),
+        ):
+            with self.subTest(invalid=name):
+                d = self.work_dir / name
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "csr.csv").write_text(line + "\n", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_hw_config_from_dir(d)
 
         # Invalid/malformed values raise instead of silently falling back to defaults.
         for name, bad_cfg in (

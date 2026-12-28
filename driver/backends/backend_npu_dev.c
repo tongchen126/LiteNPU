@@ -84,6 +84,8 @@ typedef struct {
     pthread_mutex_t            batch_lock;
     bool                       batch_lock_init;
     struct npu_ioc_device_info dev_info;
+    struct npu_ioc_hw_info     hw_info;
+    bool                       hw_info_valid;
     npu_dev_bo_rec_t          *bos;
     uint32_t                   bos_cap;
     uint32_t                   bos_high;
@@ -145,6 +147,126 @@ static uint32_t npu_dev_token_handle(uint64_t token)
 static uint64_t npu_dev_token_offset(uint64_t token)
 {
     return token & NPU_DEV_TOKEN_OFFSET_MASK;
+}
+
+/* Hardware Info UAPI Query & Public Record Translation Helpers -------------------------------- */
+
+static int npu_monitor_errno_to_litenpu(int err);
+
+#define NPU_DEV_HW_INFO_OK       0
+#define NPU_DEV_HW_INFO_FALLBACK 1
+#define NPU_DEV_HW_INFO_BAD_ABI  2
+#define NPU_DEV_HW_INFO_ERRNO    3
+
+static int npu_dev_query_hw_info_ioc(
+    int                      fd,
+    struct npu_ioc_hw_info  *out,
+    int                     *errno_out)
+{
+    if (errno_out != NULL) {
+        *errno_out = 0;
+    }
+    if (out == NULL) {
+        return NPU_DEV_HW_INFO_ERRNO;
+    }
+    memset(out, 0, sizeof(*out));
+    out->abi_version = NPU_UAPI_ABI_VERSION;
+    out->struct_size = (uint32_t)sizeof(*out);
+    if (ioctl(fd, NPU_IOC_QUERY_HW_INFO, out) != 0) {
+        int err = errno;
+        if (errno_out != NULL) {
+            *errno_out = err;
+        }
+        if (err == ENOTTY || err == EOPNOTSUPP || err == ENOSYS) {
+            memset(out, 0, sizeof(*out));
+            return NPU_DEV_HW_INFO_FALLBACK;
+        }
+        return NPU_DEV_HW_INFO_ERRNO;
+    }
+    if (out->abi_version != NPU_UAPI_ABI_VERSION ||
+        out->struct_size != (uint32_t)sizeof(*out) ||
+        out->num_cores == 0u ||
+        out->num_cores > (uint32_t)LITENPU_MAX_CORES) {
+        return NPU_DEV_HW_INFO_BAD_ABI;
+    }
+    return NPU_DEV_HW_INFO_OK;
+}
+
+static void npu_dev_hw_info_from_uapi(
+    const struct npu_ioc_hw_info *src,
+    litenpu_hw_info_t            *dst)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->abi_version          = LITENPU_HW_INFO_ABI_VERSION;
+    dst->struct_size          = (uint32_t)sizeof(*dst);
+    dst->info_flags           = src->info_flags & (uint32_t)LITENPU_HW_INFO_FLAG_MASK;
+    dst->num_cores            = src->num_cores;
+    dst->hw_abi_version       = src->hw_abi_version;
+    dst->drv_version          = src->drv_version;
+    dst->tile_m               = src->tile_m;
+    dst->tile_n               = src->tile_n;
+    dst->tile_k               = src->tile_k;
+    dst->simd_k               = src->simd_k;
+    dst->lanes_n              = src->lanes_n;
+    dst->dma_bytes            = src->dma_bytes;
+    dst->feature_mask         = src->feature_mask;
+    dst->feature_mask_any     = src->feature_mask_any;
+    dst->dtype_mask           = src->dtype_mask;
+    dst->cmdq_fifo_depth      = src->cmdq_fifo_depth;
+    dst->max_ring_order       = src->max_ring_order;
+    dst->mem_is_device_local  = src->mem_is_device_local;
+    dst->phys_addr_bits       = src->phys_addr_bits;
+    dst->hw_config_id         = src->hw_config_id;
+    dst->sys_clk_hz           = src->sys_clk_hz;
+    dst->npu_clk_hz           = src->npu_clk_hz;
+    dst->vram_bytes           = src->vram_bytes;
+    dst->onchip_per_core_bytes = src->onchip_per_core_bytes;
+    dst->onchip_total_bytes   = src->onchip_total_bytes;
+    dst->mem_total_bytes      = src->mem_total_bytes;
+}
+
+static void npu_dev_hw_info_legacy(
+    const struct npu_ioc_device_info *di,
+    litenpu_hw_info_t                *dst)
+{
+    memset(dst, 0, sizeof(*dst));
+    dst->abi_version          = LITENPU_HW_INFO_ABI_VERSION;
+    dst->struct_size          = (uint32_t)sizeof(*dst);
+    dst->info_flags           = 0u;
+    dst->num_cores            = di->num_cores;
+    dst->hw_abi_version       = di->hw_abi_version;
+    dst->drv_version          = di->drv_version ? di->drv_version : LITENPU_DRV_VERSION;
+    dst->tile_m               = di->tile_m;
+    dst->tile_n               = di->tile_n;
+    dst->tile_k               = di->tile_k;
+    dst->simd_k               = di->simd_k;
+    dst->lanes_n              = di->lanes_n;
+    dst->dma_bytes            = di->dma_bytes;
+    dst->feature_mask         = di->feature_mask;
+    dst->feature_mask_any     = di->feature_mask_any;
+    dst->dtype_mask           = di->dtype_mask;
+    dst->cmdq_fifo_depth      = 32u;
+    dst->max_ring_order       = (uint32_t)LITENPU_CMDQ_MAX_RING_ORDER;
+    dst->mem_is_device_local  = (uint32_t)di->mem_is_device_local;
+    dst->phys_addr_bits       = di->phys_addr_bits ? (uint32_t)di->phys_addr_bits
+                                                   : (uint32_t)LITENPU_PHYS_ADDR_BITS;
+    dst->hw_config_id         = 0u;
+    dst->sys_clk_hz           = 0ULL;
+    dst->npu_clk_hz           = 0ULL;
+    dst->vram_bytes           = di->mem_total_bytes;
+    dst->onchip_per_core_bytes = (di->num_cores != 0u)
+        ? (di->onchip_total_bytes / (uint64_t)di->num_cores) : 0ULL;
+    dst->onchip_total_bytes   = di->onchip_total_bytes;
+    dst->mem_total_bytes      = di->mem_total_bytes;
+}
+
+static int npu_dev_map_hw_info_err(int err, bool monitor_err)
+{
+    if (err == EINVAL || err == EPROTO) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+    return monitor_err ? npu_monitor_errno_to_litenpu(err)
+                       : npu_dev_errno_to_litenpu(err);
 }
 
 /* URI Parser (`npu://`, `npu://0`, `npu://1`, `npu://0000:1f:00.0`, explicit device-node suffix) */
@@ -477,6 +599,7 @@ struct litenpu_monitor {
     int                         fd;
     struct npu_ioc_device_info  dev_info;
     litenpu_monitor_info_t      info;
+    litenpu_hw_info_t           hw_info;
 };
 
 static void npu_monitor_copy_str(char *dst, size_t cap, const char *src)
@@ -1062,13 +1185,36 @@ LITENPU_API int litenpu_monitor_open(const char *uri, litenpu_monitor_t **mon_ou
         return LITENPU_ERR_BAD_ABI;
     }
 
-    mon = (struct litenpu_monitor *)calloc(1u, sizeof(*mon));
-    if (mon == NULL) {
-        (void)close(fd);
-        return LITENPU_ERR_NO_MEM;
+    {
+        struct npu_ioc_hw_info hi_ioc;
+        litenpu_hw_info_t hi_pub;
+        int hi_errno = 0;
+        int hi_rc;
+
+        hi_rc = npu_dev_query_hw_info_ioc(fd, &hi_ioc, &hi_errno);
+        if (hi_rc == NPU_DEV_HW_INFO_BAD_ABI) {
+            (void)close(fd);
+            return LITENPU_ERR_BAD_ABI;
+        }
+        if (hi_rc == NPU_DEV_HW_INFO_ERRNO) {
+            (void)close(fd);
+            return npu_dev_map_hw_info_err(hi_errno, true);
+        }
+        if (hi_rc == NPU_DEV_HW_INFO_OK) {
+            npu_dev_hw_info_from_uapi(&hi_ioc, &hi_pub);
+        } else {
+            npu_dev_hw_info_legacy(&di, &hi_pub);
+        }
+
+        mon = (struct litenpu_monitor *)calloc(1u, sizeof(*mon));
+        if (mon == NULL) {
+            (void)close(fd);
+            return LITENPU_ERR_NO_MEM;
+        }
+        mon->fd = fd;
+        mon->dev_info = di;
+        mon->hw_info = hi_pub;
     }
-    mon->fd = fd;
-    mon->dev_info = di;
     npu_monitor_fill_info(uri, &di, fd, dev_path, &mon->info);
     *mon_out = mon;
     return LITENPU_OK;
@@ -1094,6 +1240,17 @@ LITENPU_API int litenpu_monitor_get_info(
         return LITENPU_ERR_NULL_PTR;
     }
     *info_out = mon->info;
+    return LITENPU_OK;
+}
+
+LITENPU_API int litenpu_monitor_get_hw_info(
+    litenpu_monitor_t *mon,
+    litenpu_hw_info_t *out)
+{
+    if (mon == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *out = mon->hw_info;
     return LITENPU_OK;
 }
 
@@ -1355,6 +1512,29 @@ static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_ou
         return LITENPU_ERR_BAD_ABI;
     }
 
+    {
+        int hi_errno = 0;
+        int hi_rc = npu_dev_query_hw_info_ioc(fd, &ctx->hw_info, &hi_errno);
+        if (hi_rc == NPU_DEV_HW_INFO_BAD_ABI) {
+            rc = LITENPU_ERR_BAD_ABI;
+        } else if (hi_rc == NPU_DEV_HW_INFO_ERRNO) {
+            rc = npu_dev_map_hw_info_err(hi_errno, false);
+        } else {
+            ctx->hw_info_valid = (hi_rc == NPU_DEV_HW_INFO_OK);
+            if (!ctx->hw_info_valid) {
+                memset(&ctx->hw_info, 0, sizeof(ctx->hw_info));
+            }
+            rc = LITENPU_OK;
+        }
+    }
+    if (rc != LITENPU_OK) {
+        pthread_mutex_destroy(&ctx->batch_lock);
+        pthread_mutex_destroy(&ctx->lock);
+        free(ctx);
+        close(fd);
+        return rc;
+    }
+
     *bctx_out = ctx;
     return LITENPU_OK;
 }
@@ -1438,6 +1618,9 @@ static int npu_dev_get_core_topology(void *bctx, uint32_t core_id, litenpu_core_
     per_core_oc = (ctx->dev_info.num_cores > 0u)
         ? (ctx->dev_info.onchip_total_bytes / (uint64_t)ctx->dev_info.num_cores)
         : 0ULL;
+    if (ctx->hw_info_valid && ctx->hw_info.onchip_per_core_bytes != 0ULL) {
+        per_core_oc = ctx->hw_info.onchip_per_core_bytes;
+    }
 
     out->core_id             = core_id;
     out->abi_version         = (ctx->dev_info.hw_abi_version <= 0xFFu)
@@ -1452,13 +1635,27 @@ static int npu_dev_get_core_topology(void *bctx, uint32_t core_id, litenpu_core_
     out->dtype_mask          = ctx->dev_info.dtype_mask;
     out->feature_mask        = ctx->dev_info.feature_mask;
     out->mem_is_device_local = ctx->dev_info.mem_is_device_local;
-    out->phys_addr_bits      = ctx->dev_info.phys_addr_bits ? ctx->dev_info.phys_addr_bits : (uint8_t)LITENPU_PHYS_ADDR_BITS;
-    out->cmdq_fifo_depth     = 32u;
-    out->max_ring_order      = (uint8_t)LITENPU_CMDQ_MAX_RING_ORDER;
-    out->onchip_bytes        = per_core_oc;
-    out->onchip_kb           = (uint32_t)(per_core_oc / 1024ULL);
-    out->vram_bytes          = ctx->dev_info.mem_total_bytes;
-    out->dma_phys_offset     = 0ULL;
+    if (ctx->hw_info_valid && ctx->hw_info.phys_addr_bits != 0u) {
+        out->phys_addr_bits = (uint8_t)ctx->hw_info.phys_addr_bits;
+    } else {
+        out->phys_addr_bits = ctx->dev_info.phys_addr_bits
+            ? ctx->dev_info.phys_addr_bits : (uint8_t)LITENPU_PHYS_ADDR_BITS;
+    }
+    out->cmdq_fifo_depth = (ctx->hw_info_valid && ctx->hw_info.cmdq_fifo_depth != 0u)
+        ? (uint8_t)ctx->hw_info.cmdq_fifo_depth : 32u;
+    out->max_ring_order  = (ctx->hw_info_valid && ctx->hw_info.max_ring_order != 0u)
+        ? (uint8_t)ctx->hw_info.max_ring_order : (uint8_t)LITENPU_CMDQ_MAX_RING_ORDER;
+    out->onchip_bytes    = per_core_oc;
+    out->onchip_kb       = (uint32_t)(per_core_oc / 1024ULL);
+    out->vram_bytes      = (ctx->hw_info_valid && ctx->hw_info.vram_bytes != 0ULL)
+        ? ctx->hw_info.vram_bytes : ctx->dev_info.mem_total_bytes;
+    out->dma_phys_offset = 0ULL;
+    if (ctx->hw_info_valid) {
+        out->info_flags   = ctx->hw_info.info_flags & (uint32_t)LITENPU_HW_INFO_FLAG_MASK;
+        out->npu_clk_hz   = ctx->hw_info.npu_clk_hz;
+        out->sys_clk_hz   = ctx->hw_info.sys_clk_hz;
+        out->hw_config_id = ctx->hw_info.hw_config_id;
+    }
     return LITENPU_OK;
 }
 

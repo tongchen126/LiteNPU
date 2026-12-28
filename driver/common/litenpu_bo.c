@@ -870,6 +870,122 @@ int litenpu_get_device_info(litenpu_device_t *dev, litenpu_device_info_t *info_o
     return LITENPU_OK;
 }
 
+int litenpu_get_hw_info(litenpu_device_t *dev, litenpu_hw_info_t *out)
+{
+    litenpu_device_info_t dinfo;
+    litenpu_core_caps_t caps;
+    uint32_t ncores;
+    uint32_t c;
+    uint32_t cmdq_min = 0xFFFFFFFFu;
+    uint32_t ring_min = 0xFFFFFFFFu;
+    uint32_t phys0 = 0u;
+    uint64_t onchip_min = 0ULL;
+    uint64_t vram0 = 0ULL;
+    bool any_info = false;
+    bool missing_info = false;
+    bool mismatch = false;
+    uint32_t ref_flags = 0u;
+    uint32_t ref_cfg = 0u;
+    uint64_t ref_npu_clk = 0ULL;
+    uint64_t ref_sys_clk = 0ULL;
+    int rc;
+
+    if (dev == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    out->abi_version = LITENPU_HW_INFO_ABI_VERSION;
+    out->struct_size = (uint32_t)sizeof(*out);
+
+    rc = litenpu_get_device_info(dev, &dinfo);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+
+    ncores = litenpu_get_num_cores(dev);
+    if (ncores == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    for (c = 0u; c < ncores; ++c) {
+        bool has_info;
+
+        rc = litenpu_get_core_caps(dev, c, &caps);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        if (c == 0u) {
+            cmdq_min   = caps.cmdq_fifo_depth;
+            ring_min   = caps.max_ring_order;
+            phys0      = caps.phys_addr_bits;
+            onchip_min = caps.onchip_bytes;
+            vram0      = caps.vram_bytes;
+        } else {
+            if (caps.cmdq_fifo_depth < cmdq_min) {
+                cmdq_min = caps.cmdq_fifo_depth;
+            }
+            if (caps.max_ring_order < ring_min) {
+                ring_min = caps.max_ring_order;
+            }
+            if (caps.onchip_bytes < onchip_min) {
+                onchip_min = caps.onchip_bytes;
+            }
+        }
+
+        has_info = (caps.info_flags != 0u) || (caps.npu_clk_hz != 0ULL) ||
+                   (caps.sys_clk_hz != 0ULL) || (caps.hw_config_id != 0u);
+        if (!has_info) {
+            missing_info = true;
+            continue;
+        }
+        if (!any_info) {
+            any_info     = true;
+            ref_flags    = caps.info_flags;
+            ref_npu_clk  = caps.npu_clk_hz;
+            ref_sys_clk  = caps.sys_clk_hz;
+            ref_cfg      = caps.hw_config_id;
+        } else if (caps.info_flags != ref_flags ||
+                   caps.npu_clk_hz != ref_npu_clk ||
+                   caps.sys_clk_hz != ref_sys_clk ||
+                   caps.hw_config_id != ref_cfg) {
+            mismatch = true;
+        }
+    }
+    if (any_info && (missing_info || mismatch)) {
+        return LITENPU_ERR_HW_CAPS_MISMATCH;
+    }
+    if (any_info) {
+        out->info_flags   = ref_flags & (uint32_t)LITENPU_HW_INFO_FLAG_MASK;
+        out->npu_clk_hz   = (out->info_flags & (uint32_t)LITENPU_HW_INFO_FLAG_CLOCKS_VALID)
+            ? ref_npu_clk : 0ULL;
+        out->sys_clk_hz   = (out->info_flags & (uint32_t)LITENPU_HW_INFO_FLAG_CLOCKS_VALID)
+            ? ref_sys_clk : 0ULL;
+        out->hw_config_id = (out->info_flags & (uint32_t)LITENPU_HW_INFO_FLAG_CONFIG_ID_VALID)
+            ? ref_cfg : 0u;
+    }
+
+    out->num_cores           = (dinfo.num_cores != 0u) ? dinfo.num_cores : ncores;
+    out->hw_abi_version      = dinfo.abi_version;
+    out->drv_version         = dinfo.drv_version;
+    out->tile_m              = dinfo.tile_m;
+    out->tile_n              = dinfo.tile_n;
+    out->tile_k              = dinfo.tile_k;
+    out->simd_k              = dinfo.simd_k;
+    out->lanes_n             = dinfo.lanes_n;
+    out->dma_bytes           = dinfo.dma_bytes;
+    out->feature_mask        = dinfo.feature_mask;
+    out->feature_mask_any    = dinfo.feature_mask_any;
+    out->dtype_mask          = dinfo.dtype_mask;
+    out->cmdq_fifo_depth     = (cmdq_min == 0xFFFFFFFFu) ? 0u : cmdq_min;
+    out->max_ring_order      = (ring_min == 0xFFFFFFFFu) ? 0u : ring_min;
+    out->mem_is_device_local = dinfo.mem_is_device_local;
+    out->phys_addr_bits      = (dinfo.phys_addr_bits != 0u) ? dinfo.phys_addr_bits : phys0;
+    out->vram_bytes          = vram0;
+    out->onchip_per_core_bytes = onchip_min;
+    out->onchip_total_bytes  = dinfo.onchip_total_bytes;
+    out->mem_total_bytes     = dinfo.mem_total_bytes;
+    return LITENPU_OK;
+}
+
 int litenpu_device_reset(litenpu_device_t *dev)
 {
     uint32_t c;

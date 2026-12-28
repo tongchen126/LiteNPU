@@ -494,7 +494,23 @@ def _abi_parity_expected_tables() -> dict[str, dict[str, int]]:
         "LITENPU_IRQ_ERR_HALT": 1 << 1,
         "LITENPU_IRQ_ALL_MASK": (1 << 0) | (1 << 1),
         "LITENPU_STATUS_ERR_MASK": (1 << 2) | (1 << 3) | (1 << 4),
-        "LITENPU_REG_BANK_BYTES": 0xDC,
+        "LITENPU_REG_INFO_HW_INFO": 0xDC,
+        "LITENPU_REG_INFO_NPU_CLK_HZ": 0xE0,
+        "LITENPU_REG_INFO_SYS_CLK_HZ": 0xE4,
+        "LITENPU_REG_INFO_HW_CONFIG_ID": 0xE8,
+        "LITENPU_REG_TOTAL_BUSY_CYCLES_LO": 0xEC,
+        "LITENPU_REG_TOTAL_BUSY_CYCLES_HI": 0xF0,
+        "LITENPU_REG_TOTAL_STALL_CYCLES_LO": 0xF4,
+        "LITENPU_REG_TOTAL_STALL_CYCLES_HI": 0xF8,
+        "LITENPU_INFO_CLOCKS_VALID": 1 << 0,
+        "LITENPU_INFO_MONOTONIC_TELEMETRY": 1 << 1,
+        "LITENPU_INFO_CLOCK_DOMAIN_ASYNC": 1 << 2,
+        "LITENPU_INFO_CONFIG_ID_VALID": 1 << 3,
+        "LITENPU_INFO_ABI_VERSION_SHIFT": 8,
+        "LITENPU_INFO_ABI_VERSION_MASK": 0xFF,
+        "LITENPU_INFO_ABI_VERSION": 1,
+        "LITENPU_INFO_FLAGS_MASK": 0xF,
+        "LITENPU_REG_BANK_BYTES": 0xFC,
         "LITENPU_CORE_CSR_STRIDE_DEFAULT": 0x800,
         "LITENPU_CAPS0_DMA_BYTES_SHIFT": 0,
         "LITENPU_CAPS0_LANES_N_SHIFT": 8,
@@ -1134,6 +1150,14 @@ class TestABICompat(unittest.TestCase):
             "typedef char p2_backend_size[(sizeof(litenpu_backend_ops_t) == "
             "(LITENPU_BACKEND_OPS_PTR_FIELDS * sizeof(void *))) ? 1 : -1];\n"
         )
+        hw_info_asserts = (
+            "typedef char p2_hw_info_size[(sizeof(litenpu_hw_info_t) == 176u) ? 1 : -1];\n"
+            "typedef char p2_hw_info_flags_off[(offsetof(litenpu_hw_info_t, info_flags) == 8u) ? 1 : -1];\n"
+            "typedef char p2_hw_info_cfg_off[(offsetof(litenpu_hw_info_t, hw_config_id) == 76u) ? 1 : -1];\n"
+            "typedef char p2_hw_info_sys_clk_off[(offsetof(litenpu_hw_info_t, sys_clk_hz) == 88u) ? 1 : -1];\n"
+            "typedef char p2_hw_info_mem_total_off[(offsetof(litenpu_hw_info_t, mem_total_bytes) == 128u) ? 1 : -1];\n"
+            "typedef char p2_hw_info_reserved_off[(offsetof(litenpu_hw_info_t, reserved) == 136u) ? 1 : -1];\n"
+        )
         combined_asserts = pkg_asserts + hwregs_asserts + public_asserts + profile_asserts + backend_asserts
         compositions: list[tuple[str, list[str], str]] = [
             ("pkg_then_abi", ["litenpu_package.h", "litenpu_abi.h"], pkg_asserts),
@@ -1154,6 +1178,8 @@ class TestABICompat(unittest.TestCase):
             ("profile_then_pub", ["litenpu_profile.h", "litenpu.h"], public_asserts + profile_asserts),
             ("pub_then_backend", ["litenpu.h", "litenpu_backend.h"], public_asserts + backend_asserts),
             ("backend_then_pub", ["litenpu_backend.h", "litenpu.h"], public_asserts + backend_asserts),
+            ("hw_info_then_bo", ["litenpu_hw_info.h", "litenpu_bo.h"], hw_info_asserts),
+            ("bo_then_hw_info", ["litenpu_bo.h", "litenpu_hw_info.h"], hw_info_asserts),
             (
                 "combined_public_internal",
                 ["litenpu.h", "litenpu_context.h", "litenpu_package.h",
@@ -2191,6 +2217,175 @@ int main(int argc, char **argv)
         )
         self.assertNotEqual(deleted["hal"], header_texts["hal"])
         self.assertNotEqual(_abi_hal_macro_parity_errors(deleted), [])
+
+    # 12. Public hardware info header/API ABI snapshot (C99/C++17/RV32 + exports) -----------------
+
+    def test_12_public_hw_info_header_apis_and_legacy_struct_sizes(self) -> None:
+        cc = _find_tool("CC", "gcc", "cc", "clang")
+        cxx = _find_tool("CXX", "g++", "c++", "clang++")
+        if cc is None and cxx is None:
+            self.skipTest("host C/C++ compiler unavailable")
+        public_inc = [f"-I{get_driver_include_dir()}"]
+        hw_offsets = {
+            "abi_version": 0, "struct_size": 4, "info_flags": 8,
+            "num_cores": 12, "hw_abi_version": 16, "drv_version": 20,
+            "tile_m": 24, "tile_n": 28, "tile_k": 32, "simd_k": 36,
+            "lanes_n": 40, "dma_bytes": 44, "feature_mask": 48,
+            "feature_mask_any": 52, "dtype_mask": 56, "cmdq_fifo_depth": 60,
+            "max_ring_order": 64, "mem_is_device_local": 68,
+            "phys_addr_bits": 72, "hw_config_id": 76, "reserved0": 80,
+            "sys_clk_hz": 88, "npu_clk_hz": 96, "vram_bytes": 104,
+            "onchip_per_core_bytes": 112, "onchip_total_bytes": 120,
+            "mem_total_bytes": 128, "reserved": 136,
+        }
+        hw_asserts = [
+            "LITENPU_HW_INFO_ABI_VERSION == 1u",
+            "LITENPU_HW_INFO_FLAG_CLOCKS_VALID == (1u << 0)",
+            "LITENPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY == (1u << 1)",
+            "LITENPU_HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC == (1u << 2)",
+            "LITENPU_HW_INFO_FLAG_CONFIG_ID_VALID == (1u << 3)",
+            "LITENPU_HW_INFO_FLAG_MASK == 0xFu",
+            "sizeof(litenpu_hw_info_t) == 176u",
+            "sizeof(litenpu_device_info_t) == 112u",
+            "sizeof(litenpu_monitor_info_t) == 168u",
+        ] + [
+            f"offsetof(litenpu_hw_info_t, {field}) == {off}u"
+            for field, off in sorted(hw_offsets.items())
+        ]
+        body = (
+            "#include <stddef.h>\n"
+            '#include "litenpu_hw_info.h"\n'
+            '#include "litenpu.h"\n'
+            '#include "litenpu_monitor.h"\n'
+            + _portable_assert_macro()
+            + "".join(f"P2_SA({cond}, hw_{i});\n" for i, cond in enumerate(hw_asserts))
+            + "int litenpu_hw_info_header_probe(void)\n"
+            + "{\n"
+            + "    int (*get_hw_fn)(litenpu_device_t *, litenpu_hw_info_t *) =\n"
+            + "        litenpu_get_hw_info;\n"
+            + "    int (*mon_fn)(litenpu_monitor_t *, litenpu_hw_info_t *) =\n"
+            + "        litenpu_monitor_get_hw_info;\n"
+            + "    litenpu_hw_info_t hi;\n"
+            + "    hi.abi_version = LITENPU_HW_INFO_ABI_VERSION;\n"
+            + "    return (get_hw_fn != NULL && mon_fn != NULL &&\n"
+            + "            hi.abi_version == 1u) ? 0 : 1;\n"
+            + "}\n"
+        )
+        compilers = []
+        if cc is not None:
+            compilers.append((cc, "c99", "c", ".c"))
+        if cxx is not None:
+            compilers.append((cxx, "c++17", "c++", ".cpp"))
+        for compiler, std, lang, ext in compilers:
+            for via in ("hw_info", "litenpu", "monitor"):
+                src = self.work / f"public_hw_info_{via}_{std.replace('+', 'p')}{ext}"
+                obj = src.with_suffix(".o")
+                if via == "monitor":
+                    mon_asserts = [
+                        cond for cond in hw_asserts
+                        if not cond.startswith("sizeof(litenpu_device_info_t)")
+                    ]
+                    text = (
+                        '#include <stddef.h>\n#include "litenpu_monitor.h"\n'
+                        + _portable_assert_macro()
+                        + "".join(f"P2_SA({cond}, mon_{i});\n" for i, cond in enumerate(mon_asserts))
+                        + "int litenpu_hw_info_monitor_probe(void)\n"
+                        + "{\n"
+                        + "    int (*mon_fn)(litenpu_monitor_t *, litenpu_hw_info_t *) =\n"
+                        + "        litenpu_monitor_get_hw_info;\n"
+                        + "    return (mon_fn != NULL && sizeof(litenpu_hw_info_t) == 176u) ? 0 : 1;\n"
+                        + "}\n"
+                    )
+                else:
+                    include_lines = (
+                        '#include "litenpu_hw_info.h"\n#include "litenpu.h"\n'
+                        if via == "hw_info" else '#include "litenpu.h"\n'
+                    )
+                    text = body.replace(
+                        '#include "litenpu_hw_info.h"\n#include "litenpu.h"\n#include "litenpu_monitor.h"\n',
+                        include_lines,
+                    )
+                src.write_text(text, encoding="utf-8")
+                proc = self._compile(compiler, std, lang, src, obj, public_inc)
+                self.assertEqual(
+                    proc.returncode, 0,
+                    f"hw_info header probe ({std}/{via}) failed:\n{proc.stdout}\n{proc.stderr}",
+                )
+
+        # Public export map + declarations.
+        map_text = (_REPO_ROOT / "driver" / "liblitenpu.map").read_text(encoding="utf-8")
+        public_text = (_REPO_ROOT / "driver" / "include" / "litenpu.h").read_text(encoding="utf-8")
+        monitor_text = (_REPO_ROOT / "driver" / "include" / "litenpu_monitor.h").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn('#include "litenpu_hw_info.h"', public_text)
+        self.assertIn('#include "litenpu_hw_info.h"', monitor_text)
+        for sym in ("litenpu_get_hw_info", "litenpu_monitor_get_hw_info"):
+            self.assertRegex(map_text, rf"(?m)^\s*{re.escape(sym)};\s*$")
+        self.assertRegex(public_text, r"LITENPU_API\s+int\s+litenpu_get_hw_info\s*\(")
+        self.assertRegex(
+            monitor_text,
+            r"LITENPU_API\s+int\s+litenpu_monitor_get_hw_info\s*\(",
+        )
+
+        # RV32 ILP32 compile check with freestanding headers.
+        rv_cc = shutil.which("riscv64-unknown-elf-gcc")
+        if rv_cc is None:
+            self.fail("riscv64-unknown-elf-gcc is required for RV32 hw_info check (no silent skip)")
+        rv_inc = self.work / "rv32_hw_info_inc"
+        rv_inc.mkdir(parents=True, exist_ok=True)
+        (rv_inc / "stdint.h").write_text(
+            "#ifndef _RV32_STDINT_H\n#define _RV32_STDINT_H\n"
+            "typedef __INT8_TYPE__ int8_t; typedef __UINT8_TYPE__ uint8_t;\n"
+            "typedef __INT16_TYPE__ int16_t; typedef __UINT16_TYPE__ uint16_t;\n"
+            "typedef __INT32_TYPE__ int32_t; typedef __UINT32_TYPE__ uint32_t;\n"
+            "typedef __INT64_TYPE__ int64_t; typedef __UINT64_TYPE__ uint64_t;\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (rv_inc / "stddef.h").write_text(
+            "#ifndef _RV32_STDDEF_H\n#define _RV32_STDDEF_H\n"
+            "typedef __SIZE_TYPE__ size_t;\n"
+            "#define NULL ((void *)0)\n"
+            "#define offsetof(t, m) __builtin_offsetof(t, m)\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        (rv_inc / "stdbool.h").write_text(
+            "#ifndef _RV32_STDBOOL_H\n#define _RV32_STDBOOL_H\n"
+            "#define bool _Bool\n#define true 1\n#define false 0\n"
+            "#endif\n",
+            encoding="utf-8",
+        )
+        rv_src = self.work / "public_hw_info_rv32.c"
+        rv_obj = self.work / "public_hw_info_rv32.o"
+        rv_src.write_text(
+            "#include <stddef.h>\n"
+            "#include <stdint.h>\n"
+            '#include "litenpu_hw_info.h"\n'
+            '#include "litenpu.h"\n'
+            + _portable_assert_macro()
+            + f"P2_SA(sizeof(litenpu_hw_info_t) == 176u, rv_size);\n"
+            + f"P2_SA(offsetof(litenpu_hw_info_t, sys_clk_hz) == 88u, rv_sys);\n"
+            + f"P2_SA(offsetof(litenpu_hw_info_t, npu_clk_hz) == 96u, rv_npu);\n"
+            + f"P2_SA(offsetof(litenpu_hw_info_t, onchip_per_core_bytes) == 112u, rv_oc);\n"
+            + "int litenpu_hw_info_rv32_probe(void) { return 0; }\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [
+                rv_cc, "-march=rv32im", "-mabi=ilp32", "-ffreestanding",
+                "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                f"-I{rv_inc}", f"-I{get_driver_include_dir()}",
+                "-c", str(rv_src), "-o", str(rv_obj),
+            ],
+            cwd=str(_REPO_ROOT), env=self.env, capture_output=True, text=True,
+            timeout=60, check=False,
+        )
+        self.assertEqual(
+            proc.returncode, 0,
+            f"RV32 hw_info header compile failed:\n{proc.stdout}\n{proc.stderr}",
+        )
 
 
 if __name__ == "__main__":

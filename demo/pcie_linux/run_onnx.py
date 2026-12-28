@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -61,6 +63,45 @@ from litenpu.demo.riscv_linux.prepare_model_bundle import (
 )
 
 DEFAULT_NPU_CLK_HZ = 125_000_000.0
+
+_HW_INFO_ABI_VERSION = 1
+_HW_INFO_SIZE = 176
+_HW_INFO_FLAG_CLOCKS_VALID = 1 << 0
+
+
+class LitenpuHwInfo(ctypes.Structure):
+    """`litenpu_hw_info_t` (176 bytes, frozen public ABI from `litenpu_hw_info.h`)."""
+
+    _fields_ = [
+        ("abi_version", ctypes.c_uint32),
+        ("struct_size", ctypes.c_uint32),
+        ("info_flags", ctypes.c_uint32),
+        ("num_cores", ctypes.c_uint32),
+        ("hw_abi_version", ctypes.c_uint32),
+        ("drv_version", ctypes.c_uint32),
+        ("tile_m", ctypes.c_uint32),
+        ("tile_n", ctypes.c_uint32),
+        ("tile_k", ctypes.c_uint32),
+        ("simd_k", ctypes.c_uint32),
+        ("lanes_n", ctypes.c_uint32),
+        ("dma_bytes", ctypes.c_uint32),
+        ("feature_mask", ctypes.c_uint32),
+        ("feature_mask_any", ctypes.c_uint32),
+        ("dtype_mask", ctypes.c_uint32),
+        ("cmdq_fifo_depth", ctypes.c_uint32),
+        ("max_ring_order", ctypes.c_uint32),
+        ("mem_is_device_local", ctypes.c_uint32),
+        ("phys_addr_bits", ctypes.c_uint32),
+        ("hw_config_id", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32 * 2),
+        ("sys_clk_hz", ctypes.c_uint64),
+        ("npu_clk_hz", ctypes.c_uint64),
+        ("vram_bytes", ctypes.c_uint64),
+        ("onchip_per_core_bytes", ctypes.c_uint64),
+        ("onchip_total_bytes", ctypes.c_uint64),
+        ("mem_total_bytes", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 5),
+    ]
 
 
 # Hardware Config & Clock Discovery ----------------------------------------------------------------
@@ -124,6 +165,101 @@ def _resolve_hw_and_freq(csr_arg: Path | None) -> tuple[HardwareConfig, float, s
 
     hw_cfg = HardwareConfig(features=HWFeature.CNN, onchip_arena_bytes=65536)
     return hw_cfg, DEFAULT_NPU_CLK_HZ, "fallback:CNN(onchip=64KiB,125MHz)"
+
+
+def _find_runtime_library(bin_dir: Path) -> Path | None:
+    candidates = (
+        bin_dir / "liblitenpu.so",
+        get_build_dir("demo_pcie_linux", "liblitenpu.so"),
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _query_runtime_hw_clocks(uri: str, bin_dir: Path) -> tuple[float | None, float | None, str]:
+    """Query `litenpu_get_hw_info()` via ctypes; return (npu_hz, sys_hz, status)."""
+    if ctypes.sizeof(LitenpuHwInfo) != _HW_INFO_SIZE:
+        return None, None, "ctypes hw_info size mismatch"
+    lib_path = _find_runtime_library(bin_dir)
+    if lib_path is None:
+        return None, None, "liblitenpu.so not found"
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+    except OSError as exc:
+        return None, None, f"lib load failed: {exc}"
+    try:
+        open_fn = lib.litenpu_open_uri
+        get_fn = lib.litenpu_get_hw_info
+        close_fn = lib.litenpu_close
+    except AttributeError:
+        return None, None, "legacy liblitenpu.so (no litenpu_get_hw_info)"
+
+    open_fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    open_fn.restype = ctypes.c_int
+    get_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(LitenpuHwInfo)]
+    get_fn.restype = ctypes.c_int
+    close_fn.argtypes = [ctypes.c_void_p]
+    close_fn.restype = None
+
+    dev = ctypes.c_void_p()
+    try:
+        rc = int(open_fn(uri.encode("utf-8"), None, ctypes.byref(dev)))
+    except Exception as exc:  # noqa: BLE001 - runtime probe must never break offline compile
+        return None, None, f"open exception: {exc}"
+    if rc != 0 or not dev.value:
+        if dev.value:
+            close_fn(dev)
+        return None, None, f"open failed rc={rc}"
+    try:
+        hw = LitenpuHwInfo()
+        rc = int(get_fn(dev, ctypes.byref(hw)))
+        if rc != 0:
+            return None, None, f"hw_info failed rc={rc}"
+        if hw.abi_version != _HW_INFO_ABI_VERSION or hw.struct_size != _HW_INFO_SIZE:
+            return None, None, "hw_info ABI mismatch"
+        if (hw.info_flags & _HW_INFO_FLAG_CLOCKS_VALID) == 0 or hw.npu_clk_hz == 0:
+            return None, None, "clocks_valid=0"
+        return float(hw.npu_clk_hz), float(hw.sys_clk_hz), "hw-info"
+    except Exception as exc:  # noqa: BLE001
+        return None, None, f"hw_info exception: {exc}"
+    finally:
+        try:
+            close_fn(dev)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _resolve_runtime_npu_hz(
+    uri: str,
+    bin_dir: Path,
+    offline_hz: float,
+    cfg_src: str,
+) -> tuple[float, str, bool]:
+    """Return (npu_hz, source, inject_legacy_env).
+
+    Priority: explicit valid `LITENPU_NPU_HZ` env override > runtime `litenpu_get_hw_info()`
+    clock > offline csr.csv fallback passed via legacy env for old binaries/hardware.
+    """
+    raw = os.environ.get("LITENPU_NPU_HZ")
+    if raw is not None and raw.strip() != "":
+        try:
+            env_hz = float(raw)
+        except ValueError:
+            env_hz = -1.0
+        if math.isfinite(env_hz) and env_hz > 0.0:
+            return env_hz, "env-override", False
+        print(
+            f"[run_onnx] WARN: invalid LITENPU_NPU_HZ='{raw}'; ignoring env override",
+            file=sys.stderr,
+        )
+
+    hw_npu_hz, _hw_sys_hz, hw_status = _query_runtime_hw_clocks(uri, bin_dir)
+    if hw_npu_hz is not None and hw_npu_hz > 0.0:
+        return hw_npu_hz, "hw-info", False
+
+    return offline_hz, f"legacy-env-fallback({cfg_src};{hw_status})", True
 
 
 # Model Compilation & Golden Sample Bundling -------------------------------------------------------
@@ -332,8 +468,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help=(
-            "LiteX csr.csv (or SoC build dir). Auto-detects build/demo_pcie_linux/csr.csv, "
-            "then build/pcie_prod_cnn_125m/csr.csv, else falls back to CNN(64KiB, 125MHz)."
+            "LiteX csr.csv (or SoC build dir) used for offline hardware-config compilation. "
+            "Auto-detects build/demo_pcie_linux/csr.csv, then build/pcie_prod_cnn_125m/csr.csv, "
+            "else falls back to CNN(64KiB). Runtime NPU clock is queried via "
+            "litenpu_get_hw_info(); LITENPU_NPU_HZ is only an optional override or legacy fallback."
         ),
     )
     parser.add_argument("--uri", default="npu://", help="LiteNPU device URI (default: npu://).")
@@ -384,7 +522,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    hw_cfg, npu_hz, cfg_src = _resolve_hw_and_freq(args.csr_csv)
+    hw_cfg, offline_npu_hz, cfg_src = _resolve_hw_and_freq(args.csr_csv)
+    npu_hz, npu_hz_src, inject_legacy_env = _resolve_runtime_npu_hz(
+        args.uri,
+        args.bin_dir,
+        offline_npu_hz,
+        cfg_src,
+    )
 
     golden_npz: Path | None = None
     if args.onnx is not None:
@@ -405,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"[run_onnx] cfg={cfg_src} tile={hw_cfg.tile_m}x{hw_cfg.tile_n}x{hw_cfg.tile_k} "
-        f"features={hw_cfg.features_expr} npu_hz={int(round(npu_hz))} "
+        f"features={hw_cfg.features_expr} npu_hz={int(round(npu_hz))} npu_hz_src={npu_hz_src} "
         f"model={info['model_name']} layers={info['num_layers']} pkg_bytes={info['pkg_bytes']} "
         f"samples={info['num_samples']} uri={args.uri}",
         flush=True,
@@ -444,7 +588,15 @@ def main(argv: list[str] | None = None) -> int:
         cmd.append("--cpu-only")
 
     env = os.environ.copy()
-    env["LITENPU_NPU_HZ"] = str(int(round(npu_hz)))
+    if inject_legacy_env:
+        # Old binaries/hardware without CLOCKS_VALID hw_info fall back to csr.csv clock.
+        env["LITENPU_NPU_HZ"] = str(int(round(npu_hz)))
+    elif npu_hz_src == "env-override":
+        # Normalize Python-valid floats (whitespace/underscores/exponents) to a plain
+        # integer decimal string for child C `strtod()` parsing.
+        env["LITENPU_NPU_HZ"] = str(int(round(npu_hz)))
+    else:
+        env.pop("LITENPU_NPU_HZ", None)
 
     proc = subprocess.run(cmd, env=env, check=False)
     return int(proc.returncode)

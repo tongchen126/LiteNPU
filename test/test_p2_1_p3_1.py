@@ -528,7 +528,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
             )
             for nt in range(2)
         ]
-        ring_blob = b"".join(d.pack() for d in descs)
+        ring_blob = b"".join(d.pack() for d in descs * 2)
         mem[ring_off : ring_off + len(ring_blob)] = ring_blob
 
         dram_gen = make_native_dram_sim_model(dut.sys_rd, dut.sys_wr, mem, rd_latency=2, stall_prob=0.05, seed=77)
@@ -536,6 +536,16 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         def sys_tb():
             core = dut.core
             self.assertEqual((yield core.cmdq.status.fields.onchip_kb), 4)
+            # Info CSR block: direct `LiteNPUCore` construction defaults to unknown clocks (`0`),
+            # while `MONOTONIC_TELEMETRY`, `CLOCK_DOMAIN_ASYNC`, `CONFIG_ID_VALID`, ABI=1 are set.
+            self.assertEqual(
+                (yield core.info.hw_info.status),
+                (1 << 1) | (1 << 2) | (1 << 3) | (1 << 8),
+            )
+            self.assertEqual((yield core.info.total_busy_cycles_lo.status), 0)
+            self.assertEqual((yield core.info.total_busy_cycles_hi.status), 0)
+            self.assertEqual((yield core.info.total_stall_cycles_lo.status), 0)
+            self.assertEqual((yield core.info.total_stall_cycles_hi.status), 0)
 
             # 1) 4-tile CommandRing v2 stream across `cd_sys (10) <-> cd_npu (7)`.
             yield core.cmdq.ring_base_lo.storage.eq(ring_off)
@@ -546,6 +556,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
             # Immediate launch guarantee in `cd_sys`: `busy == 1` and `idle == 0` on the very first `cd_sys` cycle!
             self.assertEqual((yield core.cmdq.status.fields.busy), 1)
             self.assertEqual((yield core.cmdq.status.fields.idle), 0)
+            self.assertEqual((yield core.engine.perf_cycles.status), 0)
 
             ticks = 0
             while not ((yield core.cmdq.status.fields.idle) and not (yield core.cmdq.status.fields.busy)):
@@ -556,9 +567,52 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
             self.assertEqual((yield core.cmdq.status.fields.err), 0)
             self.assertEqual((yield core.cmdq.rptr.status), 4)
-            self.assertGreater((yield core.engine.perf_cycles.status), 80)
+            perf1 = (yield core.engine.perf_cycles.status)
+            stall1 = (yield core.engine.perf_stall_cycles.status)
+            busy1 = (yield core.info.total_busy_cycles_lo.status)
+            stall_tot1 = (yield core.info.total_stall_cycles_lo.status)
+            self.assertGreater(perf1, 80)
+            self.assertGreater(busy1, 0)
+            self.assertGreaterEqual(busy1, perf1)
+            self.assertGreaterEqual(stall_tot1, stall1)
+            self.assertEqual((yield core.info.total_busy_cycles_hi.status), 0)
+            self.assertEqual((yield core.info.total_stall_cycles_hi.status), 0)
+            self.assertEqual(busy1, (yield core.engine.sys_total_busy_lo))
+            self.assertEqual(stall_tot1, (yield core.engine.sys_total_stall_lo))
 
-            # 2) Direct single-tile CSR error handshake (`k_len = 3` -> `cfg_err == 1`) across `cd_sys <-> cd_npu`.
+            # 2) Second activation (same ring duplicated at slots 4..7): the previous activation's
+            # final PERF_CYCLES must not be exposed at activation start (`sys_perf_wptr != wptr`),
+            # while monotonic lifetime totals continue from activation 1.
+            yield core.cmdq.wptr.storage.eq(8)
+            yield
+            self.assertEqual((yield core.cmdq.status.fields.busy), 1)
+            self.assertEqual((yield core.cmdq.status.fields.idle), 0)
+            self.assertEqual((yield core.engine.perf_cycles.status), 0)
+            self.assertEqual((yield core.engine.perf_stall_cycles.status), 0)
+            self.assertEqual((yield core.info.total_busy_cycles_lo.status), busy1)
+            self.assertEqual((yield core.info.total_stall_cycles_lo.status), stall_tot1)
+
+            ticks = 0
+            while not ((yield core.cmdq.status.fields.idle) and not (yield core.cmdq.status.fields.busy)):
+                yield
+                ticks += 1
+                if ticks > 1500:
+                    raise TimeoutError("Dual-clock cd_npu CommandRing activation 2 timed out!")
+
+            self.assertEqual((yield core.cmdq.status.fields.err), 0)
+            self.assertEqual((yield core.cmdq.rptr.status), 8)
+            perf2 = (yield core.engine.perf_cycles.status)
+            busy2 = (yield core.info.total_busy_cycles_lo.status)
+            stall_tot2 = (yield core.info.total_stall_cycles_lo.status)
+            self.assertGreater(perf2, 80)
+            self.assertGreater(busy2, busy1)
+            self.assertGreaterEqual(busy2, busy1 + perf2)
+            self.assertGreaterEqual(stall_tot2, stall_tot1)
+            self.assertEqual((yield core.info.total_busy_cycles_hi.status), 0)
+            self.assertEqual((yield core.info.total_stall_cycles_hi.status), 0)
+
+            # 3) Direct single-tile CSR path (`k_len = 3` -> `cfg_err == 1`) across `cd_sys <-> cd_npu`.
+            #    While pending/inflight, old command-ring final PERF_CYCLES is gated to 0.
             yield core.engine.k_len.storage.eq(3)
             yield
             yield core.engine.ctrl.fields.start.eq(1)
@@ -567,6 +621,8 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
             yield
             self.assertEqual((yield core.engine.status.fields.busy), 1)
             self.assertEqual((yield core.engine.status.fields.done), 0)
+            self.assertEqual((yield core.engine.perf_cycles.status), 0)
+            self.assertEqual((yield core.engine.perf_stall_cycles.status), 0)
 
             ticks = 0
             while not ((yield core.engine.status.fields.done) and not (yield core.engine.status.fields.busy)):
@@ -575,6 +631,56 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
                 if ticks > 200:
                     raise TimeoutError("Dual-clock cd_npu direct CSR error check timed out!")
             self.assertEqual((yield core.engine.status.fields.cfg_err), 1)
+            busy3 = (yield core.info.total_busy_cycles_lo.status)
+            stall_tot3 = (yield core.info.total_stall_cycles_lo.status)
+            self.assertGreaterEqual(busy3, busy2)
+            self.assertGreaterEqual(stall_tot3, stall_tot2)
+
+            # 4) `soft_reset` resets old per-activation PERF_CYCLES but NEVER resets new lifetime
+            #    totals; they continue monotonic across soft_reset reset-fence drains.
+            yield core.engine.ctrl.fields.soft_reset.eq(1)
+            yield
+            yield core.engine.ctrl.fields.soft_reset.eq(0)
+            yield
+            ticks = 0
+            while (yield core.engine.status.fields.busy):
+                yield
+                ticks += 1
+                if ticks > 200:
+                    raise TimeoutError("Dual-clock cd_npu soft_reset drain timed out!")
+            self.assertEqual((yield core.engine.perf_cycles.status), 0)
+            self.assertEqual((yield core.engine.perf_stall_cycles.status), 0)
+            busy4 = (yield core.info.total_busy_cycles_lo.status)
+            stall_tot4 = (yield core.info.total_stall_cycles_lo.status)
+            self.assertGreaterEqual(busy4, busy3)
+            self.assertGreaterEqual(stall_tot4, stall_tot3)
+            self.assertEqual((yield core.info.total_busy_cycles_hi.status), 0)
+            self.assertEqual((yield core.info.total_stall_cycles_hi.status), 0)
+
+            # 5) `cmdq.ctrl.abort` reset-fence also preserves monotonic lifetime totals.
+            yield core.cmdq.ctrl.fields.abort.eq(1)
+            yield
+            yield core.cmdq.ctrl.fields.abort.eq(0)
+            yield
+            ticks = 0
+            while (yield core.engine.status.fields.busy):
+                yield
+                ticks += 1
+                if ticks > 200:
+                    raise TimeoutError("Dual-clock cd_npu cmdq abort drain timed out!")
+            self.assertGreaterEqual((yield core.info.total_busy_cycles_lo.status), busy4)
+            self.assertGreaterEqual((yield core.info.total_stall_cycles_lo.status), stall_tot4)
+            self.assertEqual((yield core.info.total_busy_cycles_hi.status), 0)
+            self.assertEqual((yield core.info.total_stall_cycles_hi.status), 0)
+
+            # 6) Reusing the pre-abort `wptr` immediately after abort (before any wptr=0 snapshot)
+            #    must not expose pre-abort final PERF_CYCLES via a stale sys_perf_wptr match.
+            yield core.cmdq.wptr.storage.eq(0)
+            yield
+            yield core.cmdq.wptr.storage.eq(8)
+            yield
+            self.assertEqual((yield core.engine.perf_cycles.status), 0)
+            self.assertEqual((yield core.engine.perf_stall_cycles.status), 0)
 
         run_simulation(dut, {"sys": [sys_tb(), dram_gen]}, clocks={"sys": 10, "npu": 7})
 

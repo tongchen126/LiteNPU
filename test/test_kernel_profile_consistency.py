@@ -1164,6 +1164,12 @@ typedef struct {
     u32 cyc_script_idx;
     u32 cyc_script_perf[8];
     u32 cyc_script_stall[8];
+    u32 info_hw_info;
+    u32 npu_clk_hz;
+    u32 sys_clk_hz;
+    u32 hw_config_id;
+    u64 total_busy;
+    u64 total_stall;
 } ku_core_t;
 
 typedef struct {
@@ -1174,6 +1180,13 @@ typedef struct {
 } ku_alloc_t;
 
 static ku_core_t g_cores[LITENPU_MAX_CORES];
+/* Optional pre-probe CSR values copied into `g_cores` by `ku_reset_transport()` (monotonic tests). */
+static u32 g_init_info_hw_info[LITENPU_MAX_CORES];
+static u32 g_init_npu_clk_hz[LITENPU_MAX_CORES];
+static u32 g_init_sys_clk_hz[LITENPU_MAX_CORES];
+static u32 g_init_hw_config_id[LITENPU_MAX_CORES];
+static u64 g_init_total_busy[LITENPU_MAX_CORES];
+static u64 g_init_total_stall[LITENPU_MAX_CORES];
 static ku_alloc_t g_allocs[KU_MAX_ALLOCS];
 static int g_nallocs;
 static u64 g_next_dev_addr = 0x10000000ULL;
@@ -1230,7 +1243,17 @@ static int ku_count_unfreed_allocs(void)
 
 static void ku_reset_transport(void)
 {
+    u32 c;
+
     memset(g_cores, 0, sizeof(g_cores));
+    for (c = 0u; c < LITENPU_MAX_CORES; ++c) {
+        g_cores[c].info_hw_info = g_init_info_hw_info[c];
+        g_cores[c].npu_clk_hz = g_init_npu_clk_hz[c];
+        g_cores[c].sys_clk_hz = g_init_sys_clk_hz[c];
+        g_cores[c].hw_config_id = g_init_hw_config_id[c];
+        g_cores[c].total_busy = g_init_total_busy[c];
+        g_cores[c].total_stall = g_init_total_stall[c];
+    }
     memset(g_allocs, 0, sizeof(g_allocs));
     g_nallocs = 0;
     g_next_dev_addr = 0x10000000ULL;
@@ -1317,6 +1340,18 @@ static u32 ku_reg_read32(struct npu_dev *nd, u32 core_id, u32 offset)
     case LITENPU_REG_IRQ_ENABLE:         return kc->irq_enable;
     case LITENPU_REG_PERF_CYCLES:        return kc->perf;
     case LITENPU_REG_PERF_STALL_CYCLES:  return kc->stall;
+    case LITENPU_REG_INFO_HW_INFO:       return kc->info_hw_info;
+    case LITENPU_REG_INFO_NPU_CLK_HZ:    return kc->npu_clk_hz;
+    case LITENPU_REG_INFO_SYS_CLK_HZ:    return kc->sys_clk_hz;
+    case LITENPU_REG_INFO_HW_CONFIG_ID:  return kc->hw_config_id;
+    case LITENPU_REG_TOTAL_BUSY_CYCLES_LO:
+        return (u32)(kc->total_busy & 0xFFFFFFFFULL);
+    case LITENPU_REG_TOTAL_BUSY_CYCLES_HI:
+        return (u32)(kc->total_busy >> 32);
+    case LITENPU_REG_TOTAL_STALL_CYCLES_LO:
+        return (u32)(kc->total_stall & 0xFFFFFFFFULL);
+    case LITENPU_REG_TOTAL_STALL_CYCLES_HI:
+        return (u32)(kc->total_stall >> 32);
     default:                             return 0u;
     }
 }
@@ -1425,11 +1460,14 @@ static void ku_reg_write32(struct npu_dev *nd, u32 core_id, u32 offset, u32 val)
             /* Model a fresh activation: PERF_* reset to 0 then run to this job's count. */
             kc->perf  = (idx < n) ? kc->cyc_script_perf[idx] : 0u;
             kc->stall = (idx < n) ? kc->cyc_script_stall[idx] : 0u;
+            kc->total_busy  += (u64)kc->perf;
+            kc->total_stall += (u64)kc->stall;
             if (idx < n) {
                 kc->cyc_script_idx = idx + 1u;
             }
         } else {
             kc->perf += 1u;
+            kc->total_busy += 1u;
         }
         break;
     default:
@@ -1455,6 +1493,8 @@ static void ku_cyc_complete_held(u32 core_id)
     if (idx < n) {
         kc->perf  = kc->cyc_script_perf[idx];
         kc->stall = kc->cyc_script_stall[idx];
+        kc->total_busy  += (u64)kc->perf;
+        kc->total_stall += (u64)kc->stall;
         kc->cyc_script_idx = idx + 1u;
     } else {
         kc->perf = 0u;
@@ -2864,6 +2904,217 @@ static int ku_case_cycle_accounting(void)
     return 0;
 }
 
+/* Case 6: Monotonic INFO/TOTAL Telemetry + Hardware Info UAPI -------------------------------- */
+
+static int ku_case_cycle_accounting_monotonic(void)
+{
+    struct npu_dev *nd = NULL;
+    struct npu_file *nf = NULL;
+    litenpu_hw_tile_desc_t d;
+    litenpu_hw_tile_desc_t descs[20];
+    struct npu_space_binding bind;
+    struct npu_ioc_submit subs[4];
+    struct npu_ioc_submit_batch batch;
+    struct npu_ioc_wait wioc;
+    struct npu_ioc_device_stats dstats;
+    struct npu_ioc_hw_info hi;
+    ku_core_t *kc;
+    u32 g = 0u;
+    u32 bo = 0u;
+    u32 fence = 0u;
+    u32 i;
+    int rc;
+
+    memset(g_init_info_hw_info, 0, sizeof(g_init_info_hw_info));
+    memset(g_init_npu_clk_hz, 0, sizeof(g_init_npu_clk_hz));
+    memset(g_init_sys_clk_hz, 0, sizeof(g_init_sys_clk_hz));
+    memset(g_init_hw_config_id, 0, sizeof(g_init_hw_config_id));
+    memset(g_init_total_busy, 0, sizeof(g_init_total_busy));
+    memset(g_init_total_stall, 0, sizeof(g_init_total_stall));
+
+    /* Partial INFO (core0 valid, core1 missing) must fail closed. */
+    g_init_info_hw_info[0] = (1u << LITENPU_INFO_ABI_VERSION_SHIFT) |
+                             LITENPU_INFO_CLOCKS_VALID |
+                             LITENPU_INFO_MONOTONIC_TELEMETRY;
+    g_init_npu_clk_hz[0] = 100000000u;
+    g_init_sys_clk_hz[0] = 200000000u;
+    g_init_hw_config_id[0] = 0xCAFEBABEu;
+    rc = ku_setup(&nd, &nf, KU_NUM_CORES_TWO);
+    KU_CHECK("mono_partial_info_rejected", rc == -EINVAL);
+
+    /* All-valid but inconsistent per-core clocks/config must fail closed. */
+    g_init_info_hw_info[1] = g_init_info_hw_info[0];
+    g_init_npu_clk_hz[1] = 100000000u;
+    g_init_sys_clk_hz[1] = 200000000u;
+    g_init_hw_config_id[1] = 0xDEADBEEFu;
+    nd = NULL;
+    nf = NULL;
+    rc = ku_setup(&nd, &nf, KU_NUM_CORES_TWO);
+    KU_CHECK("mono_mismatch_info_rejected", rc == -EINVAL);
+
+    /* Valid single-core INFO + non-zero hardware totals at probe. */
+    memset(g_init_info_hw_info, 0, sizeof(g_init_info_hw_info));
+    memset(g_init_npu_clk_hz, 0, sizeof(g_init_npu_clk_hz));
+    memset(g_init_sys_clk_hz, 0, sizeof(g_init_sys_clk_hz));
+    memset(g_init_hw_config_id, 0, sizeof(g_init_hw_config_id));
+    g_init_info_hw_info[0] = (1u << LITENPU_INFO_ABI_VERSION_SHIFT) |
+                             LITENPU_INFO_CLOCKS_VALID |
+                             LITENPU_INFO_MONOTONIC_TELEMETRY |
+                             LITENPU_INFO_CONFIG_ID_VALID;
+    g_init_npu_clk_hz[0] = 100000000u;
+    g_init_sys_clk_hz[0] = 200000000u;
+    g_init_hw_config_id[0] = 0xCAFEBABEu;
+    g_init_total_busy[0] = 5000ULL;
+    g_init_total_stall[0] = 500ULL;
+    nd = NULL;
+    nf = NULL;
+    rc = ku_setup(&nd, &nf, KU_NUM_CORES_ONE);
+    KU_CHECK("mono_setup_ok", rc == 0 && nd != NULL && nf != NULL);
+    kc = &g_cores[0];
+    KU_CHECK("mono_info_flags",
+             nd->cores[0].monotonic_telemetry &&
+             nd->cores[0].last_total_hw_cycles == 5000ULL &&
+             nd->cores[0].last_total_stall_cycles == 500ULL);
+    KU_CHECK("mono_baseline_start_zero",
+             nd->cores[0].total_hw_cycles == 0ULL &&
+             nd->cores[0].total_stall_cycles == 0ULL);
+
+    memset(&hi, 0, sizeof(hi));
+    hi.abi_version = NPU_UAPI_ABI_VERSION;
+    hi.struct_size = (u32)sizeof(hi);
+    rc = (int)npu_ioctl_query_hw_info(nf, (unsigned long)&hi);
+    KU_CHECK("mono_hw_info_query_ok", rc == 0);
+    KU_CHECK("mono_hw_info_fields",
+             hi.abi_version == NPU_UAPI_ABI_VERSION &&
+             hi.struct_size == (u32)sizeof(hi) &&
+             hi.info_flags == (LITENPU_INFO_CLOCKS_VALID |
+                               LITENPU_INFO_MONOTONIC_TELEMETRY |
+                               LITENPU_INFO_CONFIG_ID_VALID) &&
+             hi.sys_clk_hz == 200000000ULL &&
+             hi.npu_clk_hz == 100000000ULL &&
+             hi.hw_config_id == 0xCAFEBABEu &&
+             hi.vram_bytes == KU_VRAM_BYTES &&
+             hi.num_cores == 1u);
+    hi.abi_version = 2u;
+    KU_CHECK("mono_hw_info_reject_bad_abi",
+             (int)npu_ioctl_query_hw_info(nf, (unsigned long)&hi) == -EINVAL);
+    hi.abi_version = NPU_UAPI_ABI_VERSION;
+    hi.struct_size = (u32)sizeof(hi) - 1u;
+    KU_CHECK("mono_hw_info_reject_bad_size",
+             (int)npu_ioctl_query_hw_info(nf, (unsigned long)&hi) == -EINVAL);
+
+    ku_make_fill_desc(&d);
+    for (i = 0u; i < 20u; ++i) {
+        descs[i] = d;
+    }
+    rc = ku_graph_create(nf, descs, 20u, 0u, 0u, 0u, 0ULL, &g, NULL);
+    KU_CHECK("mono_graph_create_ok", rc == 0 && g != 0u);
+    KU_CHECK("mono_bo_create_ok",
+             ku_bo_create(nf, KU_BO_SIZE_BYTES, NPU_BO_FLAG_HOST_RW, &bo) == 0 &&
+             bo != 0u);
+    ku_fill_binding(&bind, NPU_SPACE_OUTPUT, bo, 0ULL);
+
+    nd->ldev->cores[0].ring_order = 5u;
+    nd->ldev->cores[0].ring_size  = 32u;
+    nd->ldev->cores[0].ring_mask  = 31u;
+
+    kc->cyc_script_en = true;
+    kc->cyc_hold_first = true;
+    kc->cyc_busy = false;
+    kc->cyc_script_n = 4u;
+    kc->cyc_script_idx = 0u;
+    for (i = 0u; i < 4u; ++i) {
+        kc->cyc_script_perf[i] = 1000u;
+        kc->cyc_script_stall[i] = 10u;
+    }
+
+    memset(subs, 0, sizeof(subs));
+    for (i = 0u; i < 4u; ++i) {
+        subs[i].bindings_ptr = (u64)(uintptr_t)&bind;
+        subs[i].graph_handle = g;
+        subs[i].num_bindings = 1u;
+        subs[i].priority = NPU_PRIO_NORMAL;
+        subs[i].repeat = 1u;
+    }
+    memset(&batch, 0, sizeof(batch));
+    batch.submits_ptr = (u64)(uintptr_t)subs;
+    batch.fences_out_ptr = 0ULL;
+    batch.num_submits = 4u;
+    batch.flags = NPU_BATCH_GROUP_FENCE;
+    rc = (int)npu_ioctl_submit_batch(nf, (unsigned long)&batch);
+    KU_CHECK("mono_batch_submit_ok",
+             rc == 0 && batch.group_fence != 0u && kc->cyc_busy);
+    ku_cyc_complete_held(0u);
+    KU_CHECK("mono_batch_first_activation",
+             kc->perf == 1000u && kc->stall == 10u &&
+             kc->total_busy == 6000ULL && kc->total_stall == 510ULL);
+    rc = ku_wait(nf, batch.group_fence, KU_WAIT_LONG_MS, &wioc);
+    KU_CHECK("mono_batch_group_wait_ok", rc == 0 && wioc.status == 0);
+    KU_CHECK("mono_batch_group_hw_sum", wioc.hw_cycles == 4000ULL);
+    KU_CHECK("mono_batch_group_stall_sum", wioc.stall_cycles == 40ULL);
+    KU_CHECK("mono_batch_all_consumed",
+             kc->cyc_script_idx == 4u &&
+             kc->total_busy == 9000ULL && kc->total_stall == 540ULL);
+    memset(&dstats, 0, sizeof(dstats));
+    rc = (int)npu_ioctl_query_stats(nf, (unsigned long)&dstats);
+    KU_CHECK("mono_query_stats_after_batch",
+             rc == 0 && dstats.total_hw_cycles == 4000ULL &&
+             dstats.total_stall_cycles == 40ULL);
+    memset(&dstats, 0, sizeof(dstats));
+    rc = (int)npu_ioctl_query_stats(nf, (unsigned long)&dstats);
+    KU_CHECK("mono_query_stats_idle_same",
+             rc == 0 && dstats.total_hw_cycles == 4000ULL &&
+             dstats.total_stall_cycles == 40ULL);
+
+    /* Equal-cycle activation still accumulates a fresh 1000 cycles via hardware totals. */
+    kc->cyc_script_n = 1u;
+    kc->cyc_script_idx = 0u;
+    kc->cyc_script_perf[0] = 1000u;
+    kc->cyc_script_stall[0] = 10u;
+    kc->cyc_hold_first = false;
+    kc->cyc_busy = false;
+    fence = 0u;
+    rc = ku_submit(nf, g, &bind, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence);
+    KU_CHECK("mono_sync_equal_count_submit",
+             rc == 0 && fence != 0u && kc->perf == 1000u &&
+             kc->total_busy == 10000ULL);
+    rc = ku_wait(nf, fence, KU_WAIT_LONG_MS, &wioc);
+    KU_CHECK("mono_sync_wait_ok", rc == 0 && wioc.status == 0);
+    KU_CHECK("mono_sync_equal_count_hw", wioc.hw_cycles == 1000ULL);
+    KU_CHECK("mono_sync_equal_count_stall", wioc.stall_cycles == 10ULL);
+    memset(&dstats, 0, sizeof(dstats));
+    rc = (int)npu_ioctl_query_stats(nf, (unsigned long)&dstats);
+    KU_CHECK("mono_query_stats_after_sync",
+             rc == 0 && dstats.total_hw_cycles == 5000ULL &&
+             dstats.total_stall_cycles == 50ULL);
+
+    /* Soft reset clears per-act PERF_* but preserves monotonic TOTAL_* + kernel totals. */
+    KU_CHECK("mono_soft_reset_guarded_write",
+             npu_core_cycles_guarded_reg_write(nd, 0u,
+                                               LITENPU_REG_CTRL,
+                                               LITENPU_CTRL_SOFT_RESET));
+    KU_CHECK("mono_soft_reset_preserves_total",
+             kc->perf == 0u && kc->stall == 0u &&
+             kc->total_busy == 10000ULL && kc->total_stall == 550ULL);
+    memset(&dstats, 0, sizeof(dstats));
+    rc = (int)npu_ioctl_query_stats(nf, (unsigned long)&dstats);
+    KU_CHECK("mono_query_stats_after_soft_reset",
+             rc == 0 && dstats.total_hw_cycles == 5000ULL &&
+             dstats.total_stall_cycles == 50ULL);
+
+    ku_release_file_full(nf);
+    ku_teardown(nd);
+    KU_CHECK("mono_shutdown_frees_allocations", ku_all_allocs_freed());
+
+    memset(g_init_info_hw_info, 0, sizeof(g_init_info_hw_info));
+    memset(g_init_npu_clk_hz, 0, sizeof(g_init_npu_clk_hz));
+    memset(g_init_sys_clk_hz, 0, sizeof(g_init_sys_clk_hz));
+    memset(g_init_hw_config_id, 0, sizeof(g_init_hw_config_id));
+    memset(g_init_total_busy, 0, sizeof(g_init_total_busy));
+    memset(g_init_total_stall, 0, sizeof(g_init_total_stall));
+    return 0;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -2874,7 +3125,8 @@ static const ku_case_t g_ku_cases[] = {
     { "submit_bo_pins",          ku_case_submit_bo_pins },
     { "group_timeout_release",   ku_case_group_timeout_release },
     { "graph_reloc_binding",     ku_case_graph_reloc_binding },
-    { "cycle_accounting",        ku_case_cycle_accounting }
+    { "cycle_accounting",        ku_case_cycle_accounting },
+    { "cycle_accounting_monotonic", ku_case_cycle_accounting_monotonic }
 };
 
 int main(int argc, char **argv)
@@ -3187,6 +3439,25 @@ class TestKernelProfileConsistency(unittest.TestCase):
              "cyc_mc_batch_submit_ok", "cyc_mc_group_wait_ok",
              "cyc_mc_group_hw_sum", "cyc_mc_query_stats",
              "cyc_shutdown_frees_allocations"),
+        )
+
+    def test_10_kernel_uapi_monotonic_cycle_accounting_and_hw_info(self) -> None:
+        self._run_uapi_case(
+            "cycle_accounting_monotonic",
+            ("mono_partial_info_rejected", "mono_mismatch_info_rejected",
+             "mono_setup_ok", "mono_info_flags", "mono_baseline_start_zero",
+             "mono_hw_info_query_ok", "mono_hw_info_fields",
+             "mono_hw_info_reject_bad_abi", "mono_hw_info_reject_bad_size",
+             "mono_batch_submit_ok", "mono_batch_first_activation",
+             "mono_batch_group_wait_ok", "mono_batch_group_hw_sum",
+             "mono_batch_group_stall_sum", "mono_batch_all_consumed",
+             "mono_query_stats_after_batch", "mono_query_stats_idle_same",
+             "mono_sync_equal_count_submit", "mono_sync_wait_ok",
+             "mono_sync_equal_count_hw", "mono_sync_equal_count_stall",
+             "mono_query_stats_after_sync", "mono_soft_reset_guarded_write",
+             "mono_soft_reset_preserves_total",
+             "mono_query_stats_after_soft_reset",
+             "mono_shutdown_frees_allocations"),
         )
 
 

@@ -117,28 +117,54 @@ static bool parse_u32_arg(const char *s, uint32_t *out)
     return true;
 }
 
-static double read_npu_mhz_env(void)
+typedef struct {
+    double      mhz;
+    const char *source;
+} demo_npu_clk_t;
+
+static demo_npu_clk_t resolve_npu_clk(litenpu_device_t *dev)
 {
+    demo_npu_clk_t clk;
     const char *env = getenv("LITENPU_NPU_HZ");
     char *end = NULL;
     double hz;
 
-    if (env == NULL || *env == '\0') {
+    clk.mhz = 100.0;
+    clk.source = "fallback-100MHz";
+
+    if (env != NULL && *env != '\0') {
+        errno = 0;
+        hz = strtod(env, &end);
+        if (errno == 0 && end != env && *end == '\0' && isfinite(hz) && hz > 0.0) {
+            clk.mhz = hz / 1.0e6;
+            clk.source = "env-override";
+            fprintf(stderr,
+                    "[RISCV-LINUX-DEMO] NPU clock %.1f MHz from explicit LITENPU_NPU_HZ override\n",
+                    clk.mhz);
+            return clk;
+        }
         fprintf(stderr,
-                "[RISCV-LINUX-DEMO] WARN: LITENPU_NPU_HZ not set; assuming 100.0 MHz "
-                "(export LITENPU_NPU_HZ=<litenpu_npu_clk_freq from csr.csv> for accurate "
-                "GOPS/duty telemetry)\n");
-        return 100.0;
-    }
-    errno = 0;
-    hz = strtod(env, &end);
-    if (errno != 0 || end == env || *end != '\0' || !isfinite(hz) || hz <= 0.0) {
-        fprintf(stderr,
-                "[RISCV-LINUX-DEMO] WARN: invalid LITENPU_NPU_HZ='%s'; assuming 100.0 MHz\n",
+                "[RISCV-LINUX-DEMO] WARN: invalid LITENPU_NPU_HZ='%s'; "
+                "trying litenpu_get_hw_info()\n",
                 env);
-        return 100.0;
     }
-    return hz / 1.0e6;
+
+    if (dev != NULL) {
+        litenpu_hw_info_t hw_info;
+        memset(&hw_info, 0, sizeof(hw_info));
+        if (litenpu_get_hw_info(dev, &hw_info) == LITENPU_OK &&
+            (hw_info.info_flags & LITENPU_HW_INFO_FLAG_CLOCKS_VALID) != 0u &&
+            hw_info.npu_clk_hz > 0ULL) {
+            clk.mhz = (double)hw_info.npu_clk_hz / 1.0e6;
+            clk.source = "hw-info";
+            return clk;
+        }
+    }
+
+    fprintf(stderr,
+            "[RISCV-LINUX-DEMO] WARN: NPU clock unavailable from litenpu_get_hw_info(); "
+            "assuming 100.0 MHz (set LITENPU_NPU_HZ to override)\n");
+    return clk;
 }
 
 static int cmp_u64(const void *a, const void *b)
@@ -1294,7 +1320,8 @@ report:
 
     {
         uint32_t lat_count = (completed_iters <= num_timed_iters) ? completed_iters : num_timed_iters;
-        double f_mhz = read_npu_mhz_env();
+        demo_npu_clk_t npu_clk = resolve_npu_clk(dev);
+        double f_mhz = npu_clk.mhz;
         uint64_t elapsed_us = total_timed_ns / 1000ULL;
         double elapsed_us_f = (total_timed_ns > 0ULL) ? ((double)total_timed_ns / 1000.0) : 0.0;
         uint64_t avg_lat_us = (completed_iters > 0u) ? (elapsed_us / (uint64_t)completed_iters) : 0ULL;
@@ -1423,7 +1450,7 @@ report:
                gops_wall,
                result_str);
 
-        printf("[NPU-PERF] dev=%s cores=%u tile=%ux%ux%u pe=%ux%u f=%.1fMHz"
+        printf("[NPU-PERF] dev=%s cores=%u tile=%ux%ux%u pe=%ux%u f=%.1fMHz clk_src=%s"
                " feature=0x%08X model_layers=%u req_feat=0x%04X"
                " mode=%s batch=%u iters=%u warmup=%u jobs=%" PRIu64
                " elapsed_us=%" PRIu64 " lat_us(p50=%" PRIu64 ",min=%" PRIu64 ",max=%" PRIu64 ")\n",
@@ -1432,6 +1459,7 @@ report:
                dinfo.tile_m, dinfo.tile_n, dinfo.tile_k,
                dinfo.simd_k, dinfo.lanes_n,
                f_mhz,
+               npu_clk.source,
                dinfo.feature_mask,
                minfo.num_layers,
                minfo.required_features,

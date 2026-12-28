@@ -6,6 +6,8 @@
 
 """Single-source-of-truth CSR definitions & W1C IRQ helpers shared by `TileEngine` and `_EngineCDCBridge`."""
 
+import json
+
 from migen import *
 
 from litex.gen import *
@@ -16,8 +18,71 @@ from litenpu.common import (
     DType,
     HardwareConfig,
     LITENPU_DMA_TIMEOUT_DEFAULT,
+    compute_crc32,
     pack_topology_info,
+    serialize_hw_config_manifest,
 )
+
+
+# Hardware Info / Monotonic Telemetry Constants ----------------------------------------------------
+
+INFO_ABI_VERSION                = 1
+INFO_HW_INFO_CLOCKS_VALID       = 1 << 0
+INFO_HW_INFO_MONOTONIC_TELEMETRY = 1 << 1
+INFO_HW_INFO_CLOCK_DOMAIN_ASYNC = 1 << 2
+INFO_HW_INFO_CONFIG_ID_VALID    = 1 << 3
+INFO_HW_INFO_ABI_VERSION        = INFO_ABI_VERSION
+INFO_HW_INFO_ABI_VERSION_SHIFT  = 8
+INFO_HW_INFO_ABI_VERSION_MASK   = 0xFF
+INFO_HW_INFO_FLAGS_MASK         = 0x0F
+
+# Short aliases for external consumers.
+HW_INFO_CLOCKS_VALID        = INFO_HW_INFO_CLOCKS_VALID
+HW_INFO_MONOTONIC_TELEMETRY = INFO_HW_INFO_MONOTONIC_TELEMETRY
+HW_INFO_CLOCK_DOMAIN_ASYNC  = INFO_HW_INFO_CLOCK_DOMAIN_ASYNC
+HW_INFO_CONFIG_ID_VALID     = INFO_HW_INFO_CONFIG_ID_VALID
+
+
+def coerce_clk_hz(value, name: str = "clk_hz") -> int:
+    """Validate/coerce a reported clock frequency (`0..0xFFFFFFFF` Hz, `0` = unknown)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a non-negative integer number of Hz, got {value!r}.")
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(f"{name} must be finite, got {value!r}.")
+        ivalue = int(round(value))
+    else:
+        ivalue = int(value)
+    if ivalue < 0 or ivalue > 0xFFFFFFFF:
+        raise ValueError(f"{name} ({ivalue}) must be in [0..0xFFFFFFFF].")
+    return ivalue
+
+
+def compute_hw_config_id(
+    cfg: HardwareConfig,
+    sys_clk_hz: int = 0,
+    npu_clk_hz: int = 0,
+    async_cdc: bool = False,
+) -> int:
+    """Return the deterministic 32-bit CRC32 fingerprint of the synthesized configuration.
+
+    Canonical payload = the 23 normalized `HardwareConfig` fields (via
+    `serialize_hw_config_manifest()`), `sys_clk_hz`, `npu_clk_hz`, and the asynchronous clock-domain
+    flag, serialized as sorted compact ASCII JSON. No timestamps, paths, or environment data enter
+    the CRC (`0` is a legal CRC result; software checks `INFO_HW_INFO_CONFIG_ID_VALID`).
+    """
+    if not isinstance(cfg, HardwareConfig):
+        raise TypeError(f"compute_hw_config_id expects HardwareConfig, got {type(cfg).__name__}.")
+    sys_hz = coerce_clk_hz(sys_clk_hz, "sys_clk_hz")
+    npu_hz = coerce_clk_hz(npu_clk_hz, "npu_clk_hz")
+    payload = {
+        "clock_domain_async": bool(async_cdc),
+        "hw_config":          serialize_hw_config_manifest(cfg),
+        "npu_clk_hz":         npu_hz,
+        "sys_clk_hz":         sys_hz,
+    }
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return compute_crc32(blob)
 
 
 # Device-Readback CSRStorage -----------------------------------------------------------------------
@@ -199,6 +264,114 @@ def attach_engine_csrs(module: LiteXModule, cfg: HardwareConfig, cmdq_depth: int
         reset       = cfg.vram_bytes_hi,
         description = "High 32 bits of synthesized 64-bit physical DRAM/VRAM capacity in bytes.",
     )
+
+
+# Hardware Info & Monotonic Lifetime Telemetry CSR Bank (`0xDC .. 0xF8`) ---------------------------
+
+def attach_info_csrs(
+    module: LiteXModule,
+    cfg: HardwareConfig | None = None,
+    sys_clk_hz: int = 0,
+    npu_clk_hz: int = 0,
+    async_cdc: bool = False,
+    hw_config_id: int | None = None,
+) -> int:
+    """Attach the read-only info/telemetry CSR bank (`0xDC..0xF8`) to `module`.
+
+    Declarations live exclusively here so both synchronous `LiteNPUCore` and the asynchronous
+    `_EngineCDCBridge` expose byte-identical CSR names/offsets. Busy/stall lifetime CSR read values
+    are connected by `LiteNPUCore` (`TileEngine` counters in `sys` mode, CDC mirrors in async mode).
+    """
+    if cfg is None:
+        cfg = HardwareConfig()
+    sys_hz = coerce_clk_hz(sys_clk_hz, "sys_clk_hz")
+    npu_hz = coerce_clk_hz(npu_clk_hz, "npu_clk_hz")
+    async_flag = bool(async_cdc)
+    if hw_config_id is None:
+        cfg_id = compute_hw_config_id(cfg, sys_clk_hz=sys_hz, npu_clk_hz=npu_hz, async_cdc=async_flag)
+    else:
+        if isinstance(hw_config_id, bool) or not isinstance(hw_config_id, int):
+            raise ValueError(f"hw_config_id must be an int in [0..0xFFFFFFFF], got {hw_config_id!r}.")
+        if hw_config_id < 0 or hw_config_id > 0xFFFFFFFF:
+            raise ValueError(f"hw_config_id ({hw_config_id}) must be in [0..0xFFFFFFFF].")
+        cfg_id = int(hw_config_id)
+    clocks_valid = (sys_hz > 0) and (npu_hz > 0)
+    hw_info_word = (
+        (INFO_HW_INFO_CLOCKS_VALID if clocks_valid else 0) |
+        INFO_HW_INFO_MONOTONIC_TELEMETRY |
+        (INFO_HW_INFO_CLOCK_DOMAIN_ASYNC if async_flag else 0) |
+        INFO_HW_INFO_CONFIG_ID_VALID |
+        ((INFO_ABI_VERSION & INFO_HW_INFO_ABI_VERSION_MASK) << INFO_HW_INFO_ABI_VERSION_SHIFT)
+    )
+
+    module.hw_info = CSRStatus(
+        32,
+        reset       = hw_info_word,
+        description = "HWD info flags: [0]=CLOCKS_VALID, [1]=MONOTONIC_TELEMETRY, [2]=CLOCK_DOMAIN_ASYNC, [3]=CONFIG_ID_VALID, [15:8]=INFO_ABI_VERSION.",
+    )
+    module.npu_clk_hz = CSRStatus(
+        32,
+        reset       = npu_hz,
+        description = "Configured NPU/TileEngine clock frequency in Hz (`0` = unknown).",
+    )
+    module.sys_clk_hz = CSRStatus(
+        32,
+        reset       = sys_hz,
+        description = "Configured SoC/system clock frequency in Hz (`0` = unknown).",
+    )
+    module.hw_config_id = CSRStatus(
+        32,
+        reset       = cfg_id,
+        description = "Deterministic 32-bit CRC32 hardware configuration fingerprint (`0` is a valid CRC; check CONFIG_ID_VALID).",
+    )
+    module.total_busy_cycles_lo = CSRStatus(
+        32,
+        reset       = 0,
+        description = "Low 32 bits of monotonic cumulative NPU busy cycles (reset only on hardware/clock-domain reset).",
+    )
+    module.total_busy_cycles_hi = CSRStatus(
+        32,
+        reset       = 0,
+        description = "High 32 bits of monotonic cumulative NPU busy cycles (reset only on hardware/clock-domain reset).",
+    )
+    module.total_stall_cycles_lo = CSRStatus(
+        32,
+        reset       = 0,
+        description = "Low 32 bits of monotonic cumulative NPU stall cycles (reset only on hardware/clock-domain reset).",
+    )
+    module.total_stall_cycles_hi = CSRStatus(
+        32,
+        reset       = 0,
+        description = "High 32 bits of monotonic cumulative NPU stall cycles (reset only on hardware/clock-domain reset).",
+    )
+    module.comb += [
+        module.hw_info.status.eq(hw_info_word),
+        module.npu_clk_hz.status.eq(npu_hz),
+        module.sys_clk_hz.status.eq(sys_hz),
+        module.hw_config_id.status.eq(cfg_id),
+    ]
+    return hw_info_word
+
+
+class EngineInfoCSR(LiteXModule):
+    """Read-only `<name>_info_*` CSR bank (`0xDC..0xF8`) attached after `CommandRingCSR`."""
+
+    def __init__(
+        self,
+        cfg: HardwareConfig | None = None,
+        sys_clk_hz: int = 0,
+        npu_clk_hz: int = 0,
+        async_cdc: bool = False,
+        hw_config_id: int | None = None,
+    ):
+        attach_info_csrs(
+            self,
+            cfg                   = cfg,
+            sys_clk_hz            = sys_clk_hz,
+            npu_clk_hz            = npu_clk_hz,
+            async_cdc             = async_cdc,
+            hw_config_id          = hw_config_id,
+        )
 
 
 def attach_cmdq_engine_ports(module: LiteXModule, addr_bits: int, cmdq_depth: int) -> None:

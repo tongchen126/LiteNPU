@@ -1253,6 +1253,14 @@ class TileEngine(LiteXModule):
         dma_timeout_reg = Signal()
         perf_cyc_reg    = Signal(32)
         perf_stall_reg  = Signal(32)
+        self.total_busy_cycles_lo = Signal(32, name="total_busy_cycles_lo")
+        self.total_busy_cycles_hi = Signal(32, name="total_busy_cycles_hi")
+        self.total_stall_cycles_lo = Signal(32, name="total_stall_cycles_lo")
+        self.total_stall_cycles_hi = Signal(32, name="total_stall_cycles_hi")
+        direct_perf_inc = Signal()
+        direct_stall_inc = Signal()
+        total_busy_inc = Signal()
+        total_stall_inc = Signal()
         act_words_eff  = Signal(max(1, bits_for(act_total_words)))
 
         buf0_ready     = Signal()
@@ -1928,6 +1936,22 @@ class TileEngine(LiteXModule):
             self.cmd_ring.engine_cfg_err.eq(cfg_err_reg),
             self.cmd_ring.engine_stall.eq(stall_sig),
             self.cmd_ring.dma_err_in.eq(self.dma_err | sub_dma_err | dma_err_r),
+
+            # Monotonic lifetime busy/stall increment pulses: direct single-tile increments match
+            # the exact old `perf_cyc_reg`/`perf_stall_reg` increment branch; command-ring increments
+            # come from `CommandRing` (never both paths on the same cycle across mode transitions).
+            direct_perf_inc.eq(
+                ~self.ctrl.fields.soft_reset &
+                ~self.cmdq_abort_i &
+                ~abort_tile &
+                ~start_req &
+                ~prep_start_r &
+                busy_reg &
+                ~op_done
+            ),
+            direct_stall_inc.eq(direct_perf_inc & stall_sig),
+            total_busy_inc.eq(self.cmd_ring.perf_cycle_inc | (~use_cmdq_perf & direct_perf_inc)),
+            total_stall_inc.eq(self.cmd_ring.perf_stall_inc | (~use_cmdq_perf & direct_stall_inc)),
 
             self.cmdq_busy_o.eq(self.cmd_ring.busy),
             self.cmdq_idle_o.eq(self.cmd_ring.idle),
@@ -3171,6 +3195,23 @@ class TileEngine(LiteXModule):
                     If(stall_sig,
                         perf_stall_reg.eq(perf_stall_reg + 1),
                     ),
+                ),
+            ),
+        ]
+
+        # Monotonic lifetime 64-bit busy/stall counters (split 32-bit low + carry to high for
+        # timing; reset ONLY on hardware/clock-domain reset, never on soft_reset/abort/start).
+        self.sync += [
+            If(total_busy_inc,
+                self.total_busy_cycles_lo.eq(self.total_busy_cycles_lo + 1),
+                If(self.total_busy_cycles_lo == 0xFFFFFFFF,
+                    self.total_busy_cycles_hi.eq(self.total_busy_cycles_hi + 1),
+                ),
+            ),
+            If(total_stall_inc,
+                self.total_stall_cycles_lo.eq(self.total_stall_cycles_lo + 1),
+                If(self.total_stall_cycles_lo == 0xFFFFFFFF,
+                    self.total_stall_cycles_hi.eq(self.total_stall_cycles_hi + 1),
                 ),
             ),
         ]

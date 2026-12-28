@@ -133,6 +133,8 @@ litex_term "${UART_PORT:?Set UART_PORT to your serial port, for example <serial-
 ```
 
 You should see:
+- `[BAREMETAL-DEMO] NPU clock hz=... source=hw-info|build-macro|sync-clock-fallback`
+  (resolved via `litenpu_get_hw_info()` first; falls back to `LITENPU_NPU_CLK_FREQ` build macro, or to the synchronous system clock / 100 MHz with a warning when `source=sync-clock-fallback`)
 - `[BAREMETAL-DEMO] SUMMARY ...` / `PER_CORE_JOBS ...` / `GOPS ...` / `RESULT: PASS (0-ULP)`
 - `[MODEL-LOAD] ...` and `[MODEL-SELFTEST] PASS (0-ULP) ...`
 - `[WB-BRIDGE] ready ...`

@@ -87,6 +87,9 @@ struct npu_core_hw {
 	u32             last_stall_cyc;
 	u64             total_hw_cycles;
 	u64             total_stall_cycles;
+	bool            monotonic_telemetry;
+	u64             last_total_hw_cycles;
+	u64             last_total_stall_cycles;
 };
 
 struct npu_mem_block {
@@ -168,7 +171,9 @@ struct npu_dev {
 	atomic_t                        irq_pending_mask;
 
 	struct list_head                file_list;
+	/* Per-core hot-path attribution cursor; advanced only by fence wait/poll/drain/release. */
 	u64                             telemetry_attr_hw_cycles[LITENPU_MAX_CORES];
+	/* Legacy/unused baseline flag; retained for the private-struct layout manifest. */
 	bool                            telemetry_attr_valid;
 
 #ifdef CONFIG_DEBUG_FS
@@ -351,8 +356,11 @@ bool npu_core_cycles_guarded_reg_write(struct npu_dev *nd, u32 core_id,
 				       u32 offset, u32 val);
 void npu_kernel_sample_core_cycles(struct npu_dev *nd, u32 core_id,
 				   u64 *hw_out, u64 *stall_out);
+void npu_telemetry_sync_core(struct npu_dev *nd, u32 core_id, u64 cur_total_hw,
+			     bool allow_credit);
 
 long npu_ioctl_query_device(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_query_hw_info(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_query_stats(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_query_telemetry(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_query_clients(struct npu_file *nf, unsigned long arg);

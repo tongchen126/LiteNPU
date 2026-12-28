@@ -7,7 +7,7 @@
 """Phase 3 `litenpu_monitor` application tests.
 
 Compiles the single-source monitor app against a deterministic fake public
-monitor API (six `litenpu_monitor_*` symbols only), then exercises CLI parsing,
+monitor API (seven `litenpu_monitor_*` symbols only), then exercises CLI parsing,
 headless text/JSON output, error paths, sorting, env handling, PTY TUI smoke
 (alternate screen/keys/restore/resize), and static source/Makefile integration.
 All generated artifacts stay under the repository build directory.
@@ -36,9 +36,10 @@ from tools import check_layers as cl  # noqa: E402
 
 _APP_REL = Path("demo") / "app_common" / "monitor" / "litenpu_monitor_main.c"
 
-_FAKE_MONITOR_C = r'''/* Deterministic fake implementation of the six public monitor API functions. */
+_FAKE_MONITOR_C = r'''/* Deterministic fake implementation of the seven public monitor API functions. */
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -108,6 +109,19 @@ static void fake_init(void)
     g_dev[1].active = 0u;
     g_dev[1].peak_qdepth = 1u;
     g_dev[1].watchdog = 2u;
+}
+
+static uint32_t fake_cores_for(int idx)
+{
+    const char *e = (idx == 0) ? getenv("FAKE_MONITOR_DEV0_CORES")
+                               : getenv("FAKE_MONITOR_DEV1_CORES");
+    if (e != NULL && e[0] != '\0') {
+        int v = atoi(e);
+        if (v >= 1 && v <= (int)FAKE_MAX_CORES) {
+            return (uint32_t)v;
+        }
+    }
+    return (idx == 0) ? 2u : 4u;
 }
 
 static int fake_err_code(void)
@@ -231,7 +245,7 @@ int litenpu_monitor_get_info(litenpu_monitor_t *mon, litenpu_monitor_info_t *inf
         strcpy(info_out->pci_bdf, "0000:1f:00.0");
         info_out->bus_type = (uint32_t)LITENPU_MONITOR_BUS_PCI;
         info_out->dev_index = 0u;
-        info_out->num_cores = 2u;
+        info_out->num_cores = fake_cores_for(0);
         info_out->tile_m = 32u;
         info_out->tile_n = 32u;
         info_out->tile_k = 32u;
@@ -253,7 +267,7 @@ int litenpu_monitor_get_info(litenpu_monitor_t *mon, litenpu_monitor_info_t *inf
         strcpy(info_out->name, "fake-npu-plat");
         info_out->bus_type = (uint32_t)LITENPU_MONITOR_BUS_PLATFORM;
         info_out->dev_index = 1u;
-        info_out->num_cores = 4u;
+        info_out->num_cores = fake_cores_for(1);
         info_out->tile_m = 16u;
         info_out->tile_n = 16u;
         info_out->tile_k = 16u;
@@ -266,6 +280,67 @@ int litenpu_monitor_get_info(litenpu_monitor_t *mon, litenpu_monitor_info_t *inf
         info_out->mem_is_device_local = 0u;
         info_out->mem_total_bytes = 2147483648ULL;
         info_out->onchip_total_bytes = 65536ULL;
+    }
+    return LITENPU_OK;
+}
+
+static uint64_t fake_env_u64(const char *env_name)
+{
+    const char *e = getenv(env_name);
+    char *end = NULL;
+    unsigned long long v;
+
+    if (e == NULL || e[0] == '\0') {
+        return 0ULL;
+    }
+    v = strtoull(e, &end, 0);
+    if (end == e || *end != '\0') {
+        return 0ULL;
+    }
+    return (uint64_t)v;
+}
+
+int litenpu_monitor_get_hw_info(litenpu_monitor_t *mon, litenpu_hw_info_t *out)
+{
+    char name[64];
+    const char *flags_env;
+    uint64_t clk;
+    uint64_t sys_clk;
+    uint32_t flags;
+
+    if (mon == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    fake_init();
+    if (fake_fail_match("FAKE_MONITOR_FAIL_HW_INFO", mon->idx)) {
+        return fake_err_code();
+    }
+    memset(out, 0, sizeof(*out));
+    out->abi_version = LITENPU_HW_INFO_ABI_VERSION;
+    out->struct_size = (uint32_t)sizeof(*out);
+    out->num_cores = fake_cores_for(mon->idx);
+
+    (void)snprintf(name, sizeof(name), "FAKE_MONITOR_DEV%d_CLK_HZ", mon->idx);
+    clk = fake_env_u64(name);
+    (void)snprintf(name, sizeof(name), "FAKE_MONITOR_DEV%d_SYS_CLK_HZ", mon->idx);
+    sys_clk = fake_env_u64(name);
+    (void)snprintf(name, sizeof(name), "FAKE_MONITOR_DEV%d_HW_FLAGS", mon->idx);
+    flags_env = getenv(name);
+    flags = (clk > 0ULL) ? (uint32_t)LITENPU_HW_INFO_FLAG_CLOCKS_VALID : 0u;
+    if (flags_env != NULL && flags_env[0] != '\0') {
+        flags = (uint32_t)strtoul(flags_env, NULL, 0);
+    }
+    out->info_flags = flags;
+    out->npu_clk_hz = clk;
+    out->sys_clk_hz = sys_clk;
+    if (mon->idx == 0) {
+        out->tile_m = 32u;
+        out->tile_n = 32u;
+        out->tile_k = 32u;
+    } else {
+        out->tile_m = 16u;
+        out->tile_n = 16u;
+        out->tile_k = 16u;
     }
     return LITENPU_OK;
 }
@@ -286,7 +361,7 @@ int litenpu_monitor_query(litenpu_monitor_t *mon, litenpu_monitor_snapshot_t *sn
     }
     s = &g_dev[mon->idx];
     memset(snapshot_out, 0, sizeof(*snapshot_out));
-    nc = (mon->idx == 0) ? 2u : 4u;
+    nc = fake_cores_for(mon->idx);
     snapshot_out->timestamp_ns = s->ts_ns;
     snapshot_out->num_cores = nc;
     snapshot_out->bus_type = (mon->idx == 0)
@@ -327,6 +402,23 @@ int litenpu_monitor_query(litenpu_monitor_t *mon, litenpu_monitor_snapshot_t *sn
     }
     if (s->watchdog_bump != 0u) {
         snapshot_out->watchdog_resets = s->watchdog + s->watchdog_bump;
+        snapshot_out->cores[0].watchdog_resets += s->watchdog_bump;
+    }
+    if (mon->idx == 0u && s->qcount == 1u) {
+        if (getenv("FAKE_MONITOR_DROP_H2C_ON_SAMPLE2") != NULL) {
+            snapshot_out->h2c_bytes = 500000ULL;
+        }
+        if (getenv("FAKE_MONITOR_DROP_CORE_BUSY_ON_SAMPLE2") != NULL) {
+            snapshot_out->cores[0].busy_cycles = 4000000ULL;
+        }
+        if (getenv("FAKE_MONITOR_BUSY_SPIKE_SAMPLE2") != NULL) {
+            s->busy[0] += 20000000ULL;
+            snapshot_out->cores[0].busy_cycles = s->busy[0];
+        }
+        if (getenv("FAKE_MONITOR_PCIE_OVER_CAP_SAMPLE2") != NULL) {
+            s->h2c += 200000000ULL;
+            snapshot_out->h2c_bytes = s->h2c;
+        }
     }
     s->qcount += 1u;
 
@@ -359,6 +451,8 @@ int litenpu_monitor_query_clients(litenpu_monitor_t *mon, litenpu_monitor_client
     fake_dev_t *s;
     litenpu_monitor_client_t rows[3];
     uint32_t ncopy;
+    uint32_t nrows = 3u;
+    bool hide_proc_b;
 
     if (mon == NULL || count_out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -378,8 +472,10 @@ int litenpu_monitor_query_clients(litenpu_monitor_t *mon, litenpu_monitor_client
     if (getenv("FAKE_MONITOR_FAIL_CLIENTS_SAMPLE2") != NULL && s->qcount >= 2u) {
         return LITENPU_ERR_IO;
     }
-    *count_out = 3u;
     if (max_clients == 0u || clients_out == NULL) {
+        hide_proc_b = (getenv("FAKE_MONITOR_HIDE_PROC_B_SAMPLE1") != NULL &&
+                       s->qcount == 1u);
+        *count_out = hide_proc_b ? 2u : 3u;
         return LITENPU_OK;
     }
     memset(rows, 0, sizeof(rows));
@@ -420,7 +516,14 @@ int litenpu_monitor_query_clients(litenpu_monitor_t *mon, litenpu_monitor_client
     rows[2].per_core_busy_cycles[0] = s->cli_busy[2][0];
     rows[2].per_core_busy_cycles[1] = s->cli_busy[2][1];
 
-    ncopy = (max_clients < 3u) ? max_clients : 3u;
+    hide_proc_b = (getenv("FAKE_MONITOR_HIDE_PROC_B_SAMPLE1") != NULL &&
+                   s->qcount == 1u);
+    if (hide_proc_b) {
+        rows[1] = rows[2];
+        nrows = 2u;
+    }
+    *count_out = nrows;
+    ncopy = (max_clients < nrows) ? max_clients : nrows;
     for (uint32_t i = 0u; i < ncopy; ++i) {
         clients_out[i] = rows[i];
     }
@@ -435,16 +538,20 @@ int litenpu_monitor_query_clients(litenpu_monitor_t *mon, litenpu_monitor_client
 '''
 
 _TOP_KEYS = {
-    "schema_version", "interval_ms", "samples", "npu_hz", "timestamp_ns", "devices",
+    "schema_version", "interval_ms", "samples", "npu_hz", "npu_hz_estimated",
+    "timestamp_ns", "devices",
 }
 _DEVICE_KEYS = {
     "uri", "name", "pci_bdf", "bus_type", "dev_index", "num_cores",
+    "npu_hz", "npu_hz_estimated", "npu_hz_source",
     "tile_m", "tile_n", "tile_k", "mem_is_device_local",
     "pci_link_speed_mts", "pci_link_width", "pci_max_link_speed_mts", "pci_max_link_width",
     "memory_total_bytes", "memory_used_bytes", "memory_free_bytes", "memory_used_pct",
-    "h2c_bytes_per_s", "c2h_bytes_per_s", "pcie_bytes_per_s", "pcie_link_util_pct",
+    "h2c_bytes_per_s", "c2h_bytes_per_s", "pcie_bytes_per_s",
+    "pcie_link_capacity_bytes_per_s", "pcie_link_util_pct",
+    "h2c_link_util_pct", "c2h_link_util_pct",
     "h2c_total_bytes", "c2h_total_bytes", "utilization_valid", "overall_util_pct",
-    "clock_warning", "jobs", "cores", "processes", "error",
+    "aggregate_util_pct", "clock_warning", "jobs", "cores", "processes", "error",
 }
 _JOB_KEYS = {
     "submitted", "completed", "failed", "active", "peak_qdepth", "watchdog_resets",
@@ -542,10 +649,21 @@ class TestMonitorApp(unittest.TestCase):
         env.pop("FAKE_MONITOR_LIST_EMPTY", None)
         env.pop("FAKE_MONITOR_FAIL_OPEN", None)
         env.pop("FAKE_MONITOR_FAIL_QUERY", None)
+        env.pop("FAKE_MONITOR_FAIL_HW_INFO", None)
         env.pop("FAKE_MONITOR_ERR_CODE", None)
         env.pop("FAKE_MONITOR_FAIL_CLIENTS_SAMPLE2", None)
         env.pop("FAKE_MONITOR_RESET_EPOCH_ON_SAMPLE2", None)
         env.pop("FAKE_MONITOR_WATCHDOG_ON_SAMPLE2", None)
+        env.pop("FAKE_MONITOR_DROP_H2C_ON_SAMPLE2", None)
+        env.pop("FAKE_MONITOR_DROP_CORE_BUSY_ON_SAMPLE2", None)
+        env.pop("FAKE_MONITOR_BUSY_SPIKE_SAMPLE2", None)
+        env.pop("FAKE_MONITOR_PCIE_OVER_CAP_SAMPLE2", None)
+        env.pop("FAKE_MONITOR_HIDE_PROC_B_SAMPLE1", None)
+        env.pop("FAKE_MONITOR_DEV0_CORES", None)
+        env.pop("FAKE_MONITOR_DEV1_CORES", None)
+        for idx in (0, 1):
+            for suffix in ("_CLK_HZ", "_SYS_CLK_HZ", "_HW_FLAGS"):
+                env.pop(f"FAKE_MONITOR_DEV{idx}{suffix}", None)
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
@@ -569,13 +687,23 @@ class TestMonitorApp(unittest.TestCase):
         )
         for forbidden in forbidden_tokens:
             self.assertNotIn(forbidden, text)
-        # App depends only on the six public monitor functions from litenpu.h.
-        for sym in (
+        # App depends only on the seven public monitor functions from litenpu.h.
+        allowed_monitor_api = {
             "litenpu_monitor_list_devices", "litenpu_monitor_open",
             "litenpu_monitor_close", "litenpu_monitor_get_info",
-            "litenpu_monitor_query", "litenpu_monitor_query_clients",
-        ):
+            "litenpu_monitor_get_hw_info", "litenpu_monitor_query",
+            "litenpu_monitor_query_clients",
+        }
+        for sym in sorted(allowed_monitor_api):
             self.assertIn(sym, text)
+        called_monitor_api = set(
+            re.findall(r"\b(litenpu_monitor_[a-z0-9_]+)\s*\(", text))
+        self.assertEqual(called_monitor_api, allowed_monitor_api)
+        non_monitor_calls = set(
+            re.findall(r"\b(litenpu_(?!monitor_)[a-z0-9_]+)\s*\(", text))
+        self.assertEqual(non_monitor_calls, set())
+        self.assertNotIn("litenpu_get_device_info", text)
+        self.assertNotIn("litenpu_get_hw_info", text)
         self.assertEqual(cl.find_absolute_paths_in_text(text, _APP_REL.as_posix()), [])
 
         pcie_mk = (_REPO_ROOT / "demo" / "pcie_linux" / "Makefile").read_text(encoding="utf-8")
@@ -619,6 +747,12 @@ class TestMonitorApp(unittest.TestCase):
             "LITENPU_DEVICE_URI", "LITENPU_NPU_HZ", "1..60000", "util|mem|pid|name",
             "100000000", "Tab", "Shift-Tab", "Left / Right", "Esc",
             "q", "s", "p", "r", "a", "h", "?",
+            "schema_version 2", "aggregate_util_pct", "npu_hz_estimated",
+            "npu_hz_source", "hardware info", "hw-info", "cli|env|hw-info|assumed",
+            "overall_util_pct", "pcie_link_capacity_bytes_per_s",
+            "pcie_link_util_pct", "h2c_link_util_pct", "c2h_link_util_pct",
+            "per-direction", "(assumed)",
+            "Overall(avg/core)", "Aggregate(sum)",
         ):
             self.assertIn(token, p.stdout, f"help missing {token!r}")
         p = self._run(["--version"])
@@ -702,10 +836,11 @@ class TestMonitorApp(unittest.TestCase):
         self.assertNotIn("\x1b", out)
         data = json.loads(out)
         self.assertEqual(set(data.keys()), _TOP_KEYS)
-        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["schema_version"], 2)
         self.assertEqual(data["interval_ms"], 20)
         self.assertEqual(data["samples"], 3)
         self.assertAlmostEqual(float(data["npu_hz"]), 100000000.0)
+        self.assertIs(data["npu_hz_estimated"], False)
         self.assertGreater(int(data["timestamp_ns"]), 0)
         self.assertEqual(len(data["devices"]), 2)
 
@@ -717,6 +852,9 @@ class TestMonitorApp(unittest.TestCase):
         self.assertEqual(d0["bus_type"], "pci")
         self.assertEqual(d0["dev_index"], 0)
         self.assertEqual(d0["num_cores"], 2)
+        self.assertEqual(d0["npu_hz"], 100000000)
+        self.assertIs(d0["npu_hz_estimated"], False)
+        self.assertEqual(d0["npu_hz_source"], "cli")
         self.assertEqual((d0["tile_m"], d0["tile_n"], d0["tile_k"]), (32, 32, 32))
         self.assertEqual(d0["mem_is_device_local"], 1)
         self.assertEqual(d0["pci_link_speed_mts"], 8000)
@@ -730,12 +868,20 @@ class TestMonitorApp(unittest.TestCase):
         self.assertAlmostEqual(d0["h2c_bytes_per_s"], 1250000.0, delta=1.0)
         self.assertAlmostEqual(d0["c2h_bytes_per_s"], 250000.0, delta=1.0)
         self.assertAlmostEqual(d0["pcie_bytes_per_s"], 1500000.0, delta=1.0)
-        expected_link_util = 1500000.0 / ((8000.0 * 1.0e6 / 8.0) * 1.0) * 100.0
+        expected_capacity = (8000.0 * 1.0e6 / 8.0) * 1.0
+        self.assertAlmostEqual(d0["pcie_link_capacity_bytes_per_s"],
+                               expected_capacity, delta=1.0)
+        expected_h2c_util = 1250000.0 / expected_capacity * 100.0
+        expected_c2h_util = 250000.0 / expected_capacity * 100.0
+        expected_link_util = max(expected_h2c_util, expected_c2h_util)
+        self.assertAlmostEqual(d0["h2c_link_util_pct"], expected_h2c_util, places=4)
+        self.assertAlmostEqual(d0["c2h_link_util_pct"], expected_c2h_util, places=4)
         self.assertAlmostEqual(d0["pcie_link_util_pct"], expected_link_util, places=4)
         self.assertGreater(d0["h2c_total_bytes"], 0)
         self.assertGreater(d0["c2h_total_bytes"], 0)
         self.assertIs(d0["utilization_valid"], True)
         self.assertAlmostEqual(d0["overall_util_pct"], 30.0, places=4)
+        self.assertAlmostEqual(d0["aggregate_util_pct"], 60.0, places=4)
         self.assertIs(d0["clock_warning"], False)
         self.assertEqual(set(d0["jobs"].keys()), _JOB_KEYS)
         self.assertIsInstance(d0["jobs"]["submitted"], int)
@@ -787,9 +933,16 @@ class TestMonitorApp(unittest.TestCase):
         self.assertEqual(d1["name"], "fake-npu-plat")
         self.assertEqual(d1["bus_type"], "platform")
         self.assertEqual(d1["num_cores"], 4)
+        self.assertEqual(d1["npu_hz"], 100000000)
+        self.assertIs(d1["npu_hz_estimated"], False)
+        self.assertEqual(d1["npu_hz_source"], "cli")
+        self.assertIsNone(d1["pcie_link_capacity_bytes_per_s"])
+        self.assertIsNone(d1["h2c_link_util_pct"])
+        self.assertIsNone(d1["c2h_link_util_pct"])
         self.assertIsNone(d1["pcie_link_util_pct"])
         self.assertIs(d1["utilization_valid"], True)
         self.assertAlmostEqual(d1["overall_util_pct"], 25.0, places=4)
+        self.assertAlmostEqual(d1["aggregate_util_pct"], 100.0, places=4)
         self.assertEqual([round(c["busy_pct"], 1) for c in d1["cores"]],
                          [10.0, 20.0, 30.0, 40.0])
         self.assertEqual(d1["processes"], [])
@@ -804,15 +957,22 @@ class TestMonitorApp(unittest.TestCase):
         for dev in data["devices"]:
             self.assertIs(dev["utilization_valid"], False)
             self.assertAlmostEqual(dev["overall_util_pct"], 0.0)
+            self.assertAlmostEqual(dev["aggregate_util_pct"], 0.0)
             self.assertAlmostEqual(dev["h2c_bytes_per_s"], 0.0)
             self.assertAlmostEqual(dev["c2h_bytes_per_s"], 0.0)
             self.assertAlmostEqual(dev["pcie_bytes_per_s"], 0.0)
             self.assertIsNone(dev["pcie_link_util_pct"])
+            self.assertIsNone(dev["h2c_link_util_pct"])
+            self.assertIsNone(dev["c2h_link_util_pct"])
             self.assertEqual(dev["memory_total_bytes"] > 0, True)
             self.assertTrue(all(c["busy_pct"] == 0.0 for c in dev["cores"]))
             for row in dev["processes"]:
                 self.assertEqual(row["util_pct"], 0.0)
                 self.assertTrue(all(v == 0.0 for v in row["per_core_util_pct"]))
+        # Capacity stays available on warmup when link info is valid; non-PCI is null.
+        self.assertAlmostEqual(data["devices"][0]["pcie_link_capacity_bytes_per_s"],
+                               1.0e9, delta=1.0)
+        self.assertIsNone(data["devices"][1]["pcie_link_capacity_bytes_per_s"])
         # Memory/process raw data is still populated on the warmup sample.
         self.assertEqual(len(data["devices"][0]["processes"]), 2)
         self.assertEqual(data["devices"][0]["processes"][0]["memory_bytes"],
@@ -844,12 +1004,25 @@ class TestMonitorApp(unittest.TestCase):
         for token in (
             "LiteNPU Monitor", "Device [1/2] npu://0", "Device [2/2] npu://1",
             "fake-npu-pci", "fake-npu-plat", "0000:1f:00.0",
-            "Memory", "PCIe", "NPU Utilization", "Overall", "Tile 0", "Tile 1",
+            "Memory", "PCIe", "NPU Utilization", "Overall(avg/core)",
+            "Aggregate(sum)", "Tile 0", "Tile 1",
             "Processes (2)", "proc_a", "proc_b", "No active processes",
-            "H2C", "C2H", "Total", "30.0%", "10.0%", "50.0%",
+            "H2C", "C2H", "Total", "30.0%", "60.0%", "10.0%", "50.0%",
+            "Capacity", "per direction (raw line rate)",
             "N/A (platform bus)",
         ):
             self.assertIn(token, p.stdout, f"once output missing {token!r}")
+        # Wide ASCII bars: memory 48, overall 60, tile 36 cells.
+        mem_line = next(line for line in p.stdout.splitlines() if "Memory:" in line)
+        self.assertRegex(mem_line, r"Memory: \[[#-]{46}\]")
+        overall_line = next(line for line in p.stdout.splitlines()
+                            if "Overall(avg/core)" in line)
+        self.assertRegex(overall_line, r"Overall\(avg/core\) \[[#-]{58}\]")
+        self.assertIn("Aggregate(sum)  60.0%", overall_line)
+        tile_line = next(line for line in p.stdout.splitlines() if "Tile 0" in line)
+        self.assertRegex(tile_line, r"Tile 0 \[[#-]{34}\]")
+        pcie_line = next(line for line in p.stdout.splitlines() if "  PCIe:" in line)
+        self.assertIn("Capacity 954 MiB/s per direction (raw line rate)", pcie_line)
         # Profiling/monitor self row must be filtered from text too.
         self.assertNotIn("litenpu_monitor", p.stdout)
 
@@ -857,6 +1030,21 @@ class TestMonitorApp(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertNotIn("\x1b", p.stdout)
         self.assertIn("warming up", p.stdout)
+
+        # Unicode-wide bars still fit their buffers and preserve widths.
+        p = self._run(["--once", "--no-color", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "100000000"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        uni_mem = next(line for line in p.stdout.splitlines() if "Memory:" in line)
+        white = "\u2588"
+        light = "\u2591"
+        self.assertIn("Memory: [", uni_mem)
+        self.assertEqual(uni_mem.count(white) + uni_mem.count(light), 46)
+        uni_overall = next(line for line in p.stdout.splitlines()
+                           if "Overall(avg/core)" in line)
+        self.assertEqual(uni_overall.count(white) + uni_overall.count(light), 58)
+        uni_tile = next(line for line in p.stdout.splitlines() if "Tile 0" in line)
+        self.assertEqual(uni_tile.count(white) + uni_tile.count(light), 34)
 
     # ------------------------------------------------------------------ env & fallback
     def test_07_env_uri_hz_and_enumeration_fallback(self) -> None:
@@ -873,6 +1061,9 @@ class TestMonitorApp(unittest.TestCase):
         self.assertEqual(p.stderr, "")
         data = json.loads(p.stdout)
         self.assertAlmostEqual(float(data["npu_hz"]), 100000000.0)
+        self.assertIs(data["npu_hz_estimated"], False)
+        self.assertEqual(data["devices"][0]["npu_hz_source"], "env")
+        self.assertIs(data["devices"][0]["npu_hz_estimated"], False)
         self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 30.0, places=4)
 
         p = self._run(["--json", "--samples", "1"])
@@ -881,6 +1072,23 @@ class TestMonitorApp(unittest.TestCase):
         self.assertIn("100 MHz", p.stderr)
         data = json.loads(p.stdout)
         self.assertAlmostEqual(float(data["npu_hz"]), 100000000.0)
+        self.assertIs(data["npu_hz_estimated"], True)
+        self.assertEqual(data["devices"][0]["npu_hz_source"], "assumed")
+        self.assertIs(data["devices"][0]["npu_hz_estimated"], True)
+
+        # Estimated clock alone must not emit !clk or clock_warning.
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("!clk", p.stderr)
+        data = json.loads(p.stdout)
+        self.assertIs(data["npu_hz_estimated"], True)
+        self.assertIs(data["devices"][0]["clock_warning"], False)
+        self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 30.0, places=4)
+        p = self._run(["--once", "--samples", "2", "--interval-ms", "10"])
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("(assumed)", p.stdout)
+        self.assertNotIn("!clk", p.stdout)
+        self.assertNotIn("!clk", p.stderr)
 
         p = self._run(["--json", "--samples", "2", "--interval-ms", "10",
                        "--npu-hz", "100000000", "--uri", "npu://0", "--uri", "npu://1"])
@@ -944,7 +1152,8 @@ class TestMonitorApp(unittest.TestCase):
     def _run_pty(self, args: list[str], cols: int, rows: int,
                  keys: list[tuple[bytes, float]], resize: tuple[int, int] | None = None,
                  marker: bytes = b"Processes", bin_path: Path | None = None,
-                 extra_env: dict[str, str] | None = None) -> bytes:
+                 extra_env: dict[str, str] | None = None,
+                 settle: float = 0.0) -> bytes:
         try:
             import fcntl
             import pty
@@ -1009,6 +1218,8 @@ class TestMonitorApp(unittest.TestCase):
             self.assertIn(b"LiteNPU", out)
             self.assertIn(b"\x1b[?1049h", out)
             self.assertIn(b"\x1b[?25l", out)
+            if settle > 0.0:
+                drain(settle)
             if resize is not None:
                 fcntl.ioctl(master, termios.TIOCSWINSZ,
                             struct.pack("HHHH", resize[1], resize[0], 0, 0))
@@ -1040,6 +1251,31 @@ class TestMonitorApp(unittest.TestCase):
                 os.close(master)
             except OSError:
                 pass
+
+    @staticmethod
+    def _tui_ascii_frames(out: bytes, cols: int, rows: int) -> list[list[str]]:
+        frames: list[list[str]] = []
+        for raw in out.split(b"\x1b[H")[1:]:
+            clean = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", raw)
+            text = clean.decode("utf-8", errors="replace")
+            lines = [line.rstrip("\r") for line in text.split("\n")]
+            while lines and lines[-1] == "":
+                lines.pop()
+            if len(lines) != rows:
+                continue
+            if not lines or "LiteNPU" not in lines[0]:
+                continue
+            if not all(len(line) == cols for line in lines):
+                continue
+            frames.append(lines)
+        return frames
+
+    @staticmethod
+    def _bar_width(line: str) -> int | None:
+        match = re.search(r"\[([#-]+)\]", line)
+        if match is None:
+            return None
+        return len(match.group(1)) + 2
 
     def test_09_pty_tui_ascii_no_color_keys_and_restore(self) -> None:
         if self.cc is None:
@@ -1074,6 +1310,7 @@ class TestMonitorApp(unittest.TestCase):
             marker=b"NPU Utilization",
         )
         self.assertIn(b"\x1b[36m", out)  # color SGR present
+        self.assertNotIn(b"Terminal too small", out)
         self.assertTrue(any(g in out for g in ("\u2502".encode(), "\u2500".encode(),
                                                "\u2588".encode())),
                         "Unicode box/gauge glyphs not found in default mode")
@@ -1131,7 +1368,7 @@ class TestMonitorApp(unittest.TestCase):
         self.assertGreater(d0["memory_used_bytes"], 0)
         self.assertAlmostEqual(d0["overall_util_pct"], 30.0, places=4)
 
-    def test_13_snapshot_reset_epoch_and_watchdog_resets(self) -> None:
+    def test_13_reset_epoch_and_watchdog_diagnostics_do_not_reset(self) -> None:
         for env_key in ("FAKE_MONITOR_RESET_EPOCH_ON_SAMPLE2",
                         "FAKE_MONITOR_WATCHDOG_ON_SAMPLE2"):
             with self.subTest(trigger=env_key):
@@ -1139,19 +1376,28 @@ class TestMonitorApp(unittest.TestCase):
                                "--npu-hz", "100000000"], {env_key: "1"})
                 self.assertEqual(p.returncode, 0, p.stderr)
                 d0 = json.loads(p.stdout)["devices"][0]
-                self.assertIs(d0["utilization_valid"], False)
-                self.assertAlmostEqual(d0["overall_util_pct"], 0.0)
-                self.assertAlmostEqual(d0["h2c_bytes_per_s"], 0.0)
-                self.assertAlmostEqual(d0["c2h_bytes_per_s"], 0.0)
-                self.assertAlmostEqual(d0["pcie_bytes_per_s"], 0.0)
-                self.assertIsNone(d0["pcie_link_util_pct"])
-                self.assertTrue(all(c["busy_pct"] == 0.0 for c in d0["cores"]))
+                # Monotonic counters did not decrease: diagnostics changes alone
+                # must not reset baselines or zero utilization/rates.
+                self.assertIs(d0["utilization_valid"], True)
+                self.assertAlmostEqual(d0["overall_util_pct"], 30.0, places=4)
+                self.assertAlmostEqual(d0["aggregate_util_pct"], 60.0, places=4)
+                self.assertAlmostEqual(d0["h2c_bytes_per_s"], 1250000.0, delta=1.0)
+                self.assertAlmostEqual(d0["c2h_bytes_per_s"], 250000.0, delta=1.0)
+                self.assertAlmostEqual(d0["pcie_link_capacity_bytes_per_s"],
+                                       1.0e9, delta=1.0)
+                self.assertAlmostEqual(d0["h2c_link_util_pct"], 0.125, places=4)
+                self.assertAlmostEqual(d0["c2h_link_util_pct"], 0.025, places=4)
+                self.assertAlmostEqual(d0["pcie_link_util_pct"], 0.125, places=4)
+                self.assertEqual([round(c["busy_pct"], 1) for c in d0["cores"]],
+                                 [10.0, 50.0])
                 self.assertEqual(len(d0["processes"]), 2)
                 for row in d0["processes"]:
-                    self.assertEqual(row["util_pct"], 0.0)
-                    self.assertTrue(all(v == 0.0 for v in row["per_core_util_pct"]))
+                    self.assertGreater(row["util_pct"], 0.0)
+                if env_key == "FAKE_MONITOR_WATCHDOG_ON_SAMPLE2":
+                    self.assertEqual(d0["jobs"]["watchdog_resets"], 1)
+                    self.assertEqual(d0["cores"][0]["watchdog_resets"], 1)
 
-                # Sample 3 recovers from the re-baselined counters.
+                # Sample 3 also remains valid with unchanged deltas.
                 p = self._run(["--json", "--samples", "3", "--interval-ms", "10",
                                "--npu-hz", "100000000"], {env_key: "1"})
                 self.assertEqual(p.returncode, 0, p.stderr)
@@ -1159,6 +1405,514 @@ class TestMonitorApp(unittest.TestCase):
                 self.assertIs(d3["utilization_valid"], True)
                 self.assertAlmostEqual(d3["overall_util_pct"], 30.0, places=4)
                 self.assertAlmostEqual(d3["h2c_bytes_per_s"], 1250000.0, delta=1.0)
+                self.assertAlmostEqual(d3["pcie_link_util_pct"], 0.125, places=4)
+
+        for env_key in ("FAKE_MONITOR_DROP_H2C_ON_SAMPLE2",
+                        "FAKE_MONITOR_DROP_CORE_BUSY_ON_SAMPLE2"):
+            with self.subTest(trigger=env_key):
+                p = self._run(["--json", "--samples", "2", "--interval-ms", "10",
+                               "--npu-hz", "100000000"], {env_key: "1"})
+                self.assertEqual(p.returncode, 0, p.stderr)
+                d0 = json.loads(p.stdout)["devices"][0]
+                self.assertIs(d0["utilization_valid"], False)
+                self.assertAlmostEqual(d0["overall_util_pct"], 0.0)
+                self.assertAlmostEqual(d0["aggregate_util_pct"], 0.0)
+                self.assertAlmostEqual(d0["h2c_bytes_per_s"], 0.0)
+                self.assertAlmostEqual(d0["c2h_bytes_per_s"], 0.0)
+                self.assertAlmostEqual(d0["pcie_bytes_per_s"], 0.0)
+                self.assertIsNone(d0["pcie_link_util_pct"])
+                self.assertIsNone(d0["h2c_link_util_pct"])
+                self.assertIsNone(d0["c2h_link_util_pct"])
+                # Static link capacity remains known across a baseline reset.
+                self.assertAlmostEqual(d0["pcie_link_capacity_bytes_per_s"],
+                                       1.0e9, delta=1.0)
+                self.assertTrue(all(c["busy_pct"] == 0.0 for c in d0["cores"]))
+                self.assertEqual(len(d0["processes"]), 2)
+                for row in d0["processes"]:
+                    self.assertEqual(row["util_pct"], 0.0)
+                    self.assertTrue(all(v == 0.0 for v in row["per_core_util_pct"]))
+
+    def test_15_first_seen_process_has_zero_util_then_diffs_baseline(self) -> None:
+        env = {"FAKE_MONITOR_HIDE_PROC_B_SAMPLE1": "1"}
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d0 = json.loads(p.stdout)["devices"][0]
+        by_comm = {row["comm"]: row for row in d0["processes"]}
+        self.assertEqual(set(by_comm.keys()), {"proc_a", "proc_b"})
+        self.assertAlmostEqual(by_comm["proc_a"]["util_pct"], 25.0, places=4)
+        # First-seen process stores raw counters but reports zero util.
+        self.assertEqual(by_comm["proc_b"]["util_pct"], 0.0)
+        self.assertTrue(all(v == 0.0 for v in by_comm["proc_b"]["per_core_util_pct"]))
+        self.assertEqual(by_comm["proc_b"]["per_core_busy_cycles"],
+                         [2000000, 4000000])
+
+        # Sample 3 diffs from the raw baseline stored on sample 2.
+        p = self._run(["--json", "--samples", "3", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d3 = json.loads(p.stdout)["devices"][0]
+        by_comm3 = {row["comm"]: row for row in d3["processes"]}
+        self.assertAlmostEqual(by_comm3["proc_b"]["util_pct"], 30.0, places=4)
+        self.assertAlmostEqual(by_comm3["proc_b"]["per_core_util_pct"][0], 20.0, places=4)
+        self.assertAlmostEqual(by_comm3["proc_b"]["per_core_util_pct"][1], 40.0, places=4)
+
+    def test_16_clock_warning_is_non_sticky_busy_spike(self) -> None:
+        env = {"FAKE_MONITOR_BUSY_SPIKE_SAMPLE2": "1"}
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d2 = json.loads(p.stdout)["devices"][0]
+        self.assertIs(d2["utilization_valid"], True)
+        self.assertIs(d2["clock_warning"], True)
+        self.assertEqual([round(c["busy_pct"], 1) for c in d2["cores"]],
+                         [100.0, 50.0])
+        self.assertAlmostEqual(d2["overall_util_pct"], 75.0, places=4)
+        self.assertAlmostEqual(d2["aggregate_util_pct"], 150.0, places=4)
+
+        p = self._run(["--json", "--samples", "3", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d3 = json.loads(p.stdout)["devices"][0]
+        self.assertIs(d3["utilization_valid"], True)
+        self.assertIs(d3["clock_warning"], False)
+        self.assertEqual([round(c["busy_pct"], 1) for c in d3["cores"]],
+                         [10.0, 50.0])
+        self.assertAlmostEqual(d3["overall_util_pct"], 30.0, places=4)
+        self.assertAlmostEqual(d3["aggregate_util_pct"], 60.0, places=4)
+
+        p = self._run(["--once", "--ascii", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("!clk", p.stdout)
+        self.assertIn("Aggregate(sum) 150.0%", p.stdout)
+        p = self._run(["--once", "--ascii", "--samples", "3", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("!clk", p.stdout)
+
+    def test_17_pcie_over_cap_clamped_json_headless_tui(self) -> None:
+        env = {"FAKE_MONITOR_PCIE_OVER_CAP_SAMPLE2": "1"}
+        cap = 8000.0 * 1.0e6 / 8.0 * 1.0
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        d0 = json.loads(p.stdout)["devices"][0]
+        self.assertAlmostEqual(d0["pcie_link_capacity_bytes_per_s"], cap, delta=1.0)
+        self.assertAlmostEqual(d0["h2c_bytes_per_s"], 2001250000.0, delta=10.0)
+        self.assertAlmostEqual(d0["c2h_bytes_per_s"], 250000.0, delta=1.0)
+        self.assertAlmostEqual(d0["pcie_bytes_per_s"],
+                               d0["h2c_bytes_per_s"] + d0["c2h_bytes_per_s"], delta=1.0)
+        self.assertEqual(d0["h2c_link_util_pct"], 100.0)
+        self.assertAlmostEqual(d0["c2h_link_util_pct"], 0.025, places=4)
+        self.assertEqual(d0["pcie_link_util_pct"], 100.0)
+        self.assertEqual([round(c["busy_pct"], 1) for c in d0["cores"]],
+                         [10.0, 50.0])
+        self.assertAlmostEqual(d0["overall_util_pct"], 30.0, places=4)
+        self.assertAlmostEqual(d0["aggregate_util_pct"], 60.0, places=4)
+
+        p = self._run(["--once", "--ascii", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("\x1b", p.stdout)
+        self.assertIn("Link util 100.00%", p.stdout)
+        self.assertIn("H2C 1.86 GiB/s (100.00%)", p.stdout)
+        self.assertIn("Capacity 954 MiB/s per direction (raw line rate)", p.stdout)
+
+        out = self._run_pty(
+            ["--interval-ms", "150", "--ascii", "--no-color", "--npu-hz", "100000000"],
+            100, 30,
+            keys=[(b"q", 0.15)],
+            marker=b"100.00%",
+            extra_env=env,
+        )
+        self.assertIn(b"100.00%", out)
+        frames = self._tui_ascii_frames(out, 100, 30)
+        self.assertTrue(frames, "no complete over-cap ASCII TUI frame captured")
+        overcap = next(
+            (f for f in reversed(frames) if "100.00%" in "\n".join(f)),
+            frames[-1],
+        )
+        overcap_text = "\n".join(overcap)
+        self.assertIn("100.00%", overcap_text)
+        self.assertIn("sum 60.0%", overcap_text)
+        pcie_idx = next(i for i, line in enumerate(overcap)
+                        if line.startswith("+ PCIe "))
+        h2c_trend = overcap[pcie_idx + 3][1:-1]
+        c2h_trend = overcap[pcie_idx + 5][1:-1]
+        allowed = set("_.:-=+*# ")
+        self.assertTrue(set(h2c_trend) <= allowed, repr(h2c_trend))
+        self.assertTrue(set(c2h_trend) <= allowed, repr(c2h_trend))
+        self.assertIn("#", h2c_trend)
+        self.assertNotIn("#", c2h_trend)
+
+    def test_18_pty_100x30_wide_stacked_layout_bars_and_trends(self) -> None:
+        if self.cc is None:
+            self.skipTest("host C compiler unavailable")
+        out = self._run_pty(
+            ["--interval-ms", "20", "--ascii", "--no-color", "--npu-hz", "100000000"],
+            100, 30,
+            keys=[(b"q", 0.15)],
+            settle=0.25,
+        )
+        frames = self._tui_ascii_frames(out, 100, 30)
+        self.assertTrue(frames, "no complete 100x30 ASCII TUI frame captured")
+        frame = frames[-1]
+        text = "\n".join(frame)
+        self.assertNotIn("Terminal too small", text)
+        for row in frame:
+            self.assertEqual(len(row), 100, row)
+
+        # Memory and PCIe are stacked full-width panels (no side-by-side split).
+        mem_idx = next(i for i, line in enumerate(frame)
+                       if line.startswith("+ Memory ") and line.endswith("+"))
+        pcie_idx = next(i for i, line in enumerate(frame)
+                        if line.startswith("+ PCIe ") and line.endswith("+"))
+        self.assertLess(mem_idx, pcie_idx)
+        self.assertNotIn("PCIe", frame[mem_idx])
+        self.assertNotIn("Memory", frame[pcie_idx])
+
+        # Memory full-width bar plus Used/Free/Total details.
+        mem_bar_line = frame[mem_idx + 1]
+        self.assertIn("25.0%", mem_bar_line)
+        mem_barw = self._bar_width(mem_bar_line)
+        self.assertIsNotNone(mem_barw)
+        self.assertGreaterEqual(mem_barw, 72)
+        mem_meta_line = frame[mem_idx + 2]
+        for tok in ("Used", "Free", "Total", "Hist"):
+            self.assertIn(tok, mem_meta_line)
+
+        # Wide Overall label, aggregate sum, wide bar and sparkline.
+        overall_line = next(line for line in frame if "Overall avg" in line)
+        self.assertIn("30.0%", overall_line)
+        self.assertIn("sum 60.0%", overall_line)
+        overall_barw = self._bar_width(overall_line)
+        self.assertIsNotNone(overall_barw)
+        self.assertGreaterEqual(overall_barw, 56)
+        self.assertLessEqual(overall_barw, 64)
+        self.assertRegex(overall_line, r"sum 60\.0%  [_\.:\-=+*#]+\|$")
+
+        # Tile bars up to 48 cells with metadata where width permits.
+        tile0_line = next(line for line in frame
+                          if "Tile 0 " in line and "[" in line)
+        tile0_barw = self._bar_width(tile0_line)
+        self.assertIsNotNone(tile0_barw)
+        self.assertGreaterEqual(tile0_barw, 36)
+        self.assertLessEqual(tile0_barw, 48)
+        self.assertIn("10.0%", tile0_line)
+        for tok in ("act", "fl", "rst"):
+            self.assertIn(tok, tile0_line)
+        tile1_line = next(line for line in frame
+                          if "Tile 1 " in line and "[" in line)
+        self.assertIn("50.0%", tile1_line)
+
+        # PCIe: capacity row, directional info rows and full-width trends.
+        cap_line = frame[pcie_idx + 1]
+        self.assertIn("8.0 GT/s x1", cap_line)
+        self.assertIn("Capacity", cap_line)
+        self.assertIn("(raw line rate)", cap_line)
+        h2c_info = frame[pcie_idx + 2]
+        self.assertIn("H2C", h2c_info)
+        self.assertIn("MiB/s", h2c_info)
+        self.assertIn("% of raw link", h2c_info)
+        c2h_info = frame[pcie_idx + 4]
+        self.assertIn("C2H", c2h_info)
+        self.assertIn("KiB/s", c2h_info)
+        self.assertIn("% of raw link", c2h_info)
+        allowed = set("_.:-=+*#")
+        for trend_line in (frame[pcie_idx + 3], frame[pcie_idx + 5]):
+            interior = trend_line[1:-1]
+            self.assertTrue(interior.strip(), "trend chart row is empty")
+            self.assertTrue(set(interior) <= allowed | {" "}, repr(interior))
+
+        for tok in ("proc_b", "proc_a", "Processes (2)", "NPU Utilization"):
+            self.assertIn(tok, text)
+
+    def test_19_pty_responsive_80x24_56x18_2core_and_8core(self) -> None:
+        if self.cc is None:
+            self.skipTest("host C compiler unavailable")
+        cases = [
+            (80, 24, None),
+            (80, 24, "8"),
+            (56, 18, None),
+            (56, 18, "8"),
+        ]
+        for cols, rows, cores in cases:
+            with self.subTest(cols=cols, rows=rows, cores=cores):
+                extra_env = {"FAKE_MONITOR_DEV0_CORES": cores} if cores else {}
+                out = self._run_pty(
+                    ["--interval-ms", "20", "--ascii", "--no-color",
+                     "--npu-hz", "100000000", "--uri", "npu://0"],
+                    cols, rows,
+                    keys=[(b"q", 0.15)],
+                    settle=0.15,
+                    extra_env=extra_env,
+                )
+                frames = self._tui_ascii_frames(out, cols, rows)
+                self.assertTrue(frames, f"no complete {cols}x{rows} frame")
+                frame = frames[-1]
+                text = "\n".join(frame)
+                self.assertNotIn("Terminal too small", text)
+                self.assertEqual(len(frame), rows)
+                for row in frame:
+                    self.assertEqual(len(row), cols, row)
+                for tok in ("Memory", "PCIe", "NPU Utilization",
+                            "Processes (2)", "proc_b"):
+                    self.assertIn(tok, text)
+                if cores == "8":
+                    self.assertTrue(("T7" in text) or ("Tile 7" in text),
+                                    f"8-core tile 7 missing at {cols}x{rows}")
+                else:
+                    self.assertIn("Tile 0", text)
+
+    def test_20_pty_56x18_8core_banner_and_process_compact_summary(self) -> None:
+        if self.cc is None:
+            self.skipTest("host C compiler unavailable")
+        out = self._run_pty(
+            ["--interval-ms", "20", "--ascii", "--no-color",
+             "--npu-hz", "5000000", "--uri", "npu://0"],
+            56, 18,
+            keys=[(b"q", 0.15)],
+            settle=0.25,
+            extra_env={"FAKE_MONITOR_DEV0_CORES": "8"},
+        )
+        frames = self._tui_ascii_frames(out, 56, 18)
+        self.assertTrue(frames, "no complete 56x18 warning frame captured")
+        warn_frame = next(
+            (f for f in reversed(frames) if "!clk" in "\n".join(f)), None)
+        self.assertIsNotNone(warn_frame, "clock-warning banner frame missing")
+        assert warn_frame is not None
+        text = "\n".join(warn_frame)
+        self.assertNotIn("Terminal too small", text)
+        for row in warn_frame:
+            self.assertEqual(len(row), 56, row)
+        self.assertIn("! !clk", warn_frame[1])
+        proc_idx = next(i for i, line in enumerate(warn_frame)
+                        if line.startswith("+ Processes"))
+        summary_line = warn_frame[proc_idx + 1]
+        self.assertIn("Procs 2", summary_line)
+        self.assertIn("proc_b", summary_line)
+        self.assertNotIn("PID", summary_line)
+
+    def test_21_hw_info_clock_auto_detection_multi_device(self) -> None:
+        env = {
+            "FAKE_MONITOR_DEV0_CLK_HZ": "200000000",
+            "FAKE_MONITOR_DEV1_CLK_HZ": "50000000",
+        }
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        data = json.loads(p.stdout)
+        self.assertEqual(set(data.keys()), _TOP_KEYS)
+        self.assertEqual(data["schema_version"], 2)
+        # Top-level compatibility fields mirror the first device.
+        self.assertEqual(data["npu_hz"], 200000000)
+        self.assertIs(data["npu_hz_estimated"], False)
+        d0, d1 = data["devices"]
+        for dev, hz in ((d0, 200000000), (d1, 50000000)):
+            self.assertEqual(set(dev.keys()), _DEVICE_KEYS)
+            self.assertEqual(dev["npu_hz"], hz)
+            self.assertIs(dev["npu_hz_estimated"], False)
+            self.assertEqual(dev["npu_hz_source"], "hw-info")
+        self.assertAlmostEqual(d0["overall_util_pct"], 15.0, places=4)
+        self.assertAlmostEqual(d0["aggregate_util_pct"], 30.0, places=4)
+        self.assertEqual([round(c["busy_pct"], 1) for c in d0["cores"]], [5.0, 25.0])
+        self.assertIs(d0["clock_warning"], False)
+        by_comm = {row["comm"]: row for row in d0["processes"]}
+        self.assertAlmostEqual(by_comm["proc_b"]["util_pct"], 15.0, places=4)
+        self.assertAlmostEqual(by_comm["proc_b"]["per_core_util_pct"][0], 10.0, places=4)
+        self.assertAlmostEqual(by_comm["proc_b"]["per_core_util_pct"][1], 20.0, places=4)
+        self.assertAlmostEqual(by_comm["proc_a"]["util_pct"], 12.5, places=4)
+        self.assertAlmostEqual(d1["overall_util_pct"], 50.0, places=4)
+        self.assertAlmostEqual(d1["aggregate_util_pct"], 200.0, places=4)
+        self.assertEqual([round(c["busy_pct"], 1) for c in d1["cores"]],
+                         [20.0, 40.0, 60.0, 80.0])
+
+        p = self._run(["--once", "--ascii", "--no-color", "--samples", "2",
+                       "--interval-ms", "10"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        self.assertNotIn("\x1b", p.stdout)
+        self.assertIn("per-device", p.stdout)
+        self.assertIn("NPU clock: 200 MHz (hw-info)", p.stdout)
+        self.assertIn("NPU clock: 50 MHz (hw-info)", p.stdout)
+        self.assertNotIn("(assumed)", p.stdout)
+        self.assertNotIn("warning", p.stderr)
+
+        # One device without a hardware-info clock only warns for that device.
+        env_partial = {"FAKE_MONITOR_DEV0_CLK_HZ": "200000000"}
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10"], env_partial)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("warning", p.stderr)
+        self.assertIn("npu://1", p.stderr)
+        self.assertIn("assuming 100 MHz", p.stderr)
+        self.assertNotIn("npu://0: NPU clock unavailable", p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["devices"][0]["npu_hz"], 200000000)
+        self.assertEqual(data["devices"][0]["npu_hz_source"], "hw-info")
+        self.assertEqual(data["devices"][1]["npu_hz"], 100000000)
+        self.assertIs(data["devices"][1]["npu_hz_estimated"], True)
+        self.assertEqual(data["devices"][1]["npu_hz_source"], "assumed")
+        self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 15.0, places=4)
+        self.assertAlmostEqual(data["devices"][1]["overall_util_pct"], 25.0, places=4)
+        self.assertEqual(data["npu_hz"], 200000000)
+        self.assertIs(data["npu_hz_estimated"], False)
+
+        # TUI header follows the selected device's clock/source.
+        out = self._run_pty(
+            ["--interval-ms", "20", "--ascii", "--no-color"],
+            100, 30,
+            keys=[(b"\t", 0.25), (b"q", 0.15)],
+            settle=0.25,
+            extra_env=env,
+        )
+        self.assertNotIn(b"(assumed)", out)
+        frames = self._tui_ascii_frames(out, 100, 30)
+        self.assertTrue(frames, "no complete multi-clock TUI frame captured")
+        headers = [f[0] for f in frames]
+        self.assertTrue(any("NPU 200 MHz (hw-info)" in h for h in headers), headers)
+        self.assertTrue(any("NPU 50 MHz (hw-info)" in h for h in headers), headers)
+
+    def test_22_hw_info_invalid_flags_error_fallback(self) -> None:
+        # Clock present but CLOCKS_VALID flag clear -> legacy fallback assumed.
+        env = {
+            "FAKE_MONITOR_DEV0_CLK_HZ": "200000000",
+            "FAKE_MONITOR_DEV0_HW_FLAGS": "0",
+        }
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("warning", p.stderr)
+        self.assertIn("npu://0", p.stderr)
+        self.assertIn("assuming 100 MHz", p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["devices"][0]["npu_hz"], 100000000)
+        self.assertIs(data["devices"][0]["npu_hz_estimated"], True)
+        self.assertEqual(data["devices"][0]["npu_hz_source"], "assumed")
+        self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 30.0, places=4)
+        self.assertAlmostEqual(data["devices"][0]["aggregate_util_pct"], 60.0, places=4)
+
+        # Valid flag with zero clock -> assumed; the other device's API clock is used.
+        env = {
+            "FAKE_MONITOR_DEV0_HW_FLAGS": "1",
+            "FAKE_MONITOR_DEV1_CLK_HZ": "200000000",
+        }
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("npu://0: NPU clock unavailable", p.stderr)
+        self.assertNotIn("npu://1: NPU clock unavailable", p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["devices"][0]["npu_hz_source"], "assumed")
+        self.assertEqual(data["devices"][1]["npu_hz_source"], "hw-info")
+        self.assertEqual(data["devices"][1]["npu_hz"], 200000000)
+        self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 30.0, places=4)
+        self.assertAlmostEqual(data["devices"][1]["overall_util_pct"], 12.5, places=4)
+        self.assertAlmostEqual(data["devices"][1]["aggregate_util_pct"], 50.0, places=4)
+        self.assertEqual(data["npu_hz"], 100000000)
+        self.assertIs(data["npu_hz_estimated"], True)
+
+        # get_hw_info error (unsupported/legacy) is tolerated and falls back.
+        env = {
+            "FAKE_MONITOR_FAIL_HW_INFO": "all",
+            "FAKE_MONITOR_ERR_CODE": "UNSUPPORTED_OP",
+        }
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("warning", p.stderr)
+        data = json.loads(p.stdout)
+        for dev in data["devices"]:
+            self.assertEqual(dev["npu_hz_source"], "assumed")
+            self.assertEqual(dev["npu_hz"], 100000000)
+            self.assertIs(dev["npu_hz_estimated"], True)
+        self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 30.0, places=4)
+
+        # CLI override still works when get_hw_info fails (and suppresses warnings).
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "200000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        data = json.loads(p.stdout)
+        self.assertEqual(data["devices"][0]["npu_hz_source"], "cli")
+        self.assertEqual(data["devices"][0]["npu_hz"], 200000000)
+        self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 15.0, places=4)
+
+        # Invalid env warns, but valid hardware-info clocks still win without assumed warning.
+        env = {
+            "LITENPU_NPU_HZ": "bogus",
+            "FAKE_MONITOR_DEV0_CLK_HZ": "200000000",
+            "FAKE_MONITOR_DEV1_CLK_HZ": "50000000",
+        }
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("invalid LITENPU_NPU_HZ", p.stderr)
+        self.assertIn("bogus", p.stderr)
+        self.assertNotIn("NPU clock unavailable", p.stderr)
+        data = json.loads(p.stdout)
+        self.assertEqual(data["devices"][0]["npu_hz_source"], "hw-info")
+        self.assertEqual(data["devices"][0]["npu_hz"], 200000000)
+        self.assertEqual(data["devices"][1]["npu_hz_source"], "hw-info")
+        self.assertEqual(data["devices"][1]["npu_hz"], 50000000)
+        self.assertIs(data["devices"][0]["npu_hz_estimated"], False)
+
+    def test_23_clock_override_precedence_cli_env_over_hw_info(self) -> None:
+        api_env = {
+            "FAKE_MONITOR_DEV0_CLK_HZ": "200000000",
+            "FAKE_MONITOR_DEV1_CLK_HZ": "50000000",
+        }
+        # CLI override beats hardware-info for all devices.
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], api_env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        data = json.loads(p.stdout)
+        self.assertEqual(data["npu_hz"], 100000000)
+        self.assertIs(data["npu_hz_estimated"], False)
+        for dev in data["devices"]:
+            self.assertEqual(dev["npu_hz"], 100000000)
+            self.assertIs(dev["npu_hz_estimated"], False)
+            self.assertEqual(dev["npu_hz_source"], "cli")
+        self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 30.0, places=4)
+        self.assertAlmostEqual(data["devices"][0]["aggregate_util_pct"], 60.0, places=4)
+        self.assertAlmostEqual(data["devices"][1]["overall_util_pct"], 25.0, places=4)
+        self.assertAlmostEqual(data["devices"][1]["aggregate_util_pct"], 100.0, places=4)
+
+        # Valid env override beats hardware-info for all devices.
+        env = dict(api_env)
+        env["LITENPU_NPU_HZ"] = "100000000"
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        data = json.loads(p.stdout)
+        self.assertEqual(data["npu_hz"], 100000000)
+        self.assertIs(data["npu_hz_estimated"], False)
+        for dev in data["devices"]:
+            self.assertEqual(dev["npu_hz"], 100000000)
+            self.assertIs(dev["npu_hz_estimated"], False)
+            self.assertEqual(dev["npu_hz_source"], "env")
+        self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 30.0, places=4)
+        self.assertAlmostEqual(data["devices"][1]["overall_util_pct"], 25.0, places=4)
+
+        # CLI beats valid env (and emits no env warning).
+        env = dict(api_env)
+        env["LITENPU_NPU_HZ"] = "50000000"
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        data = json.loads(p.stdout)
+        self.assertEqual(data["devices"][0]["npu_hz_source"], "cli")
+        self.assertEqual(data["devices"][0]["npu_hz"], 100000000)
+        self.assertAlmostEqual(data["devices"][0]["overall_util_pct"], 30.0, places=4)
+
+        # CLI beats invalid env (env is not consulted, so no invalid-env warning).
+        env = dict(api_env)
+        env["LITENPU_NPU_HZ"] = "not-a-number"
+        p = self._run(["--json", "--samples", "2", "--interval-ms", "10",
+                       "--npu-hz", "100000000"], env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stderr, "")
+        data = json.loads(p.stdout)
+        self.assertEqual(data["devices"][0]["npu_hz_source"], "cli")
+        self.assertEqual(data["devices"][0]["npu_hz"], 100000000)
 
     def test_14_pty_paste_bursts_no_overflow_asan(self) -> None:
         if self.cc is None:

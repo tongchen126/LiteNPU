@@ -6,7 +6,7 @@
  *
  * Multi-core ABI v3 software mock backend (`mock://`) implementing sparse 64-bit
  * VRAM slabs (`>4 GiB` safe), discrete `device_local` H2C/C2H staging, full per-core
- * CSR bank (`0x00..0xDC`), `CommandRing v2` execution, and fault injection.
+ * CSR bank (`0x00..0xFC`), `CommandRing v2` execution, and fault injection.
  */
 
 #if !defined(__riscv) && !defined(_POSIX_C_SOURCE)
@@ -73,6 +73,10 @@ typedef struct {
     bool                      fault_armed;
     uint32_t                  fault_err_mask;
     uint32_t                  fault_countdown;
+
+    /* Monotonic lifetime telemetry totals (`0xEC..0xF8`, never reset by per-act resets) */
+    uint64_t                  total_busy_cycles;
+    uint64_t                  total_stall_cycles;
 } mock_core_t;
 
 typedef struct {
@@ -88,6 +92,7 @@ typedef struct {
     uint64_t           vram_bytes;
     uint8_t            mem_is_device_local;
     uint8_t            phys_addr_bits;
+    bool               info_valid;
 
     mock_slab_t       *slabs;
     size_t             slab_cap;
@@ -186,6 +191,11 @@ static int mock_parse_config(const char *uri, const litenpu_mock_cfg_t *in_cfg, 
         if (in_cfg->max_ring_order != 0u)      cfg->max_ring_order    = in_cfg->max_ring_order;
         if (in_cfg->phys_addr_bits != 0u)      cfg->phys_addr_bits    = in_cfg->phys_addr_bits;
         cfg->dma_phys_offset = in_cfg->dma_phys_offset;
+        if (in_cfg->info_flags != 0u)           cfg->info_flags        = in_cfg->info_flags;
+        if (in_cfg->npu_clk_hz != 0u)           cfg->npu_clk_hz        = in_cfg->npu_clk_hz;
+        if (in_cfg->sys_clk_hz != 0u)           cfg->sys_clk_hz        = in_cfg->sys_clk_hz;
+        if (in_cfg->hw_config_id != 0u)         cfg->hw_config_id      = in_cfg->hw_config_id;
+        if (in_cfg->legacy_info)                cfg->legacy_info       = true;
     }
 
     if (uri != NULL && uri[0] != '\0') {
@@ -267,6 +277,21 @@ static int mock_parse_config(const char *uri, const litenpu_mock_cfg_t *in_cfg, 
                     cfg->dma_phys_offset = (litenpu_dev_addr_t)v;
                 } else if (mock_key_eq(p, klen, "phys_addr_bits")) {
                     cfg->phys_addr_bits = (uint8_t)v;
+                } else if (mock_key_eq(p, klen, "info_flags")) {
+                    if (v > 0xFFFFFFFFULL) return LITENPU_ERR_INVALID_ARG;
+                    cfg->info_flags = (uint32_t)v;
+                } else if (mock_key_eq(p, klen, "npu_clk_hz")) {
+                    if (v > 0xFFFFFFFFULL) return LITENPU_ERR_INVALID_ARG;
+                    cfg->npu_clk_hz = (uint32_t)v;
+                } else if (mock_key_eq(p, klen, "sys_clk_hz")) {
+                    if (v > 0xFFFFFFFFULL) return LITENPU_ERR_INVALID_ARG;
+                    cfg->sys_clk_hz = (uint32_t)v;
+                } else if (mock_key_eq(p, klen, "hw_config_id")) {
+                    if (v > 0xFFFFFFFFULL) return LITENPU_ERR_INVALID_ARG;
+                    cfg->hw_config_id = (uint32_t)v;
+                } else if (mock_key_eq(p, klen, "legacy_info")) {
+                    if (v > 1ULL) return LITENPU_ERR_INVALID_ARG;
+                    cfg->legacy_info = (v != 0ULL);
                 } else {
                     return LITENPU_ERR_INVALID_ARG;
                 }
@@ -395,6 +420,24 @@ static uint32_t mock_synth_topology(const litenpu_core_caps_t *c)
            (((uint32_t)c->cmdq_fifo_depth & LITENPU_TOPOLOGY_CMDQ_DEPTH_MASK)     << LITENPU_TOPOLOGY_CMDQ_DEPTH_SHIFT)     |
            (((uint32_t)c->max_ring_order  & LITENPU_TOPOLOGY_MAX_RING_ORDER_MASK) << LITENPU_TOPOLOGY_MAX_RING_ORDER_SHIFT) |
            (((uint32_t)c->onchip_kb       & LITENPU_TOPOLOGY_ONCHIP_KB_MASK)      << LITENPU_TOPOLOGY_ONCHIP_KB_SHIFT);
+}
+
+static uint32_t mock_synth_info_hw_info(const mock_ctx_t *ctx, const litenpu_core_caps_t *c)
+{
+    uint32_t abi;
+
+    if (ctx == NULL || c == NULL || !ctx->info_valid) {
+        return 0u;
+    }
+    abi = ((uint32_t)LITENPU_INFO_ABI_VERSION & LITENPU_INFO_ABI_VERSION_MASK)
+          << LITENPU_INFO_ABI_VERSION_SHIFT;
+    return abi | (c->info_flags & LITENPU_INFO_FLAGS_MASK);
+}
+
+static void mock_perf_add(mock_core_t *core, uint32_t cycles)
+{
+    core->perf_cycles       += cycles;
+    core->total_busy_cycles += (uint64_t)cycles;
 }
 
 static uint32_t mock_synth_cmdq_status(const mock_core_t *core)
@@ -531,19 +574,19 @@ static void mock_step_cmdq(mock_ctx_t *ctx, uint32_t core_id)
             core->base_regs[sp] = (((uint64_t)lp_hwd_get_weight_base_value(desc.weight_base)) << 32) |
                                   (uint64_t)lp_hwd_get_in_base_value(desc.in_base);
             litenpu_mock_tile_state_reset(&core->tile_state, true);
-            core->perf_cycles += 1u;
+            mock_perf_add(core, 1u);
         } else if (opcode == (uint8_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE) {
             if (!mock_eval_pseudo_desc(&core->caps, &desc)) {
                 mock_latch_cmdq_error(core, LITENPU_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
                 break;
             }
-            core->perf_cycles += 1u;
+            mock_perf_add(core, 1u);
         } else if (opcode == (uint8_t)LP_HWD_DESC_OPCODE_TILE) {
             uint32_t hw_err = 0u, cyc = 0u;
             int rc = litenpu_mock_exec_tile_desc(
                 &core->tile_state, &core->caps, core_id, &desc,
                 mock_resolve_tile_ptr, ctx, &hw_err, &cyc);
-            core->perf_cycles += cyc;
+            mock_perf_add(core, cyc);
             if (rc != LITENPU_OK || hw_err != 0u) {
                 mock_latch_cmdq_error(core, (hw_err != 0u) ? hw_err : LITENPU_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
                 break;
@@ -619,6 +662,7 @@ static int mock_open(const char *uri, const void *backend_cfg, void **bctx_out)
     ctx->vram_bytes          = cfg.vram_bytes;
     ctx->mem_is_device_local = cfg.mem_is_device_local;
     ctx->phys_addr_bits      = cfg.phys_addr_bits;
+    ctx->info_valid          = !cfg.legacy_info;
 
     for (c = 0u; c < cfg.num_cores; ++c) {
         mock_core_t *core = &ctx->cores[c];
@@ -641,6 +685,22 @@ static int mock_open(const char *uri, const void *backend_cfg, void **bctx_out)
         core->caps.onchip_bytes        = (uint64_t)cfg.onchip_kb * 1024ULL;
         core->caps.vram_bytes          = cfg.vram_bytes;
         core->caps.dma_phys_offset     = cfg.dma_phys_offset;
+        if (ctx->info_valid) {
+            uint32_t flags = cfg.info_flags & LITENPU_INFO_FLAGS_MASK;
+
+            core->caps.info_flags      = flags;
+            core->caps.npu_clk_hz      = (flags & LITENPU_INFO_CLOCKS_VALID)
+                ? (uint64_t)cfg.npu_clk_hz : 0ULL;
+            core->caps.sys_clk_hz      = (flags & LITENPU_INFO_CLOCKS_VALID)
+                ? (uint64_t)cfg.sys_clk_hz : 0ULL;
+            core->caps.hw_config_id    = (flags & LITENPU_INFO_CONFIG_ID_VALID)
+                ? cfg.hw_config_id : 0u;
+        } else {
+            core->caps.info_flags      = 0u;
+            core->caps.npu_clk_hz      = 0ULL;
+            core->caps.sys_clk_hz      = 0ULL;
+            core->caps.hw_config_id    = 0u;
+        }
         core->dma_timeout_cycles       = LITENPU_DMA_TIMEOUT_DEFAULT;
         core->cmdq_ring_order          = LITENPU_CMDQ_DEFAULT_RING_ORDER;
         litenpu_mock_tile_state_reset(&core->tile_state, false);
@@ -718,6 +778,12 @@ static int mock_get_core_topology(void *bctx, uint32_t core_id, litenpu_core_cap
         (uint32_t)(core->caps.vram_bytes >> 32),
         core->caps.dma_phys_offset,
         out);
+    litenpu_decode_hw_info_csrs(
+        mock_synth_info_hw_info(ctx, &core->caps),
+        (uint32_t)core->caps.npu_clk_hz,
+        (uint32_t)core->caps.sys_clk_hz,
+        core->caps.hw_config_id,
+        out);
     mock_unlock(ctx);
     return LITENPU_OK;
 }
@@ -771,6 +837,30 @@ static uint32_t mock_reg_read32(void *bctx, uint32_t core_id, uint32_t reg_offse
             case LITENPU_REG_TOPOLOGY_INFO:      val = mock_synth_topology(&core->caps); break;
             case LITENPU_REG_VRAM_BYTES_LO:      val = (uint32_t)(core->caps.vram_bytes & 0xFFFFFFFFULL); break;
             case LITENPU_REG_VRAM_BYTES_HI:      val = (uint32_t)(core->caps.vram_bytes >> 32); break;
+            case LITENPU_REG_INFO_HW_INFO:       val = mock_synth_info_hw_info(ctx, &core->caps); break;
+            case LITENPU_REG_INFO_NPU_CLK_HZ:    val = (uint32_t)core->caps.npu_clk_hz; break;
+            case LITENPU_REG_INFO_SYS_CLK_HZ:    val = (uint32_t)core->caps.sys_clk_hz; break;
+            case LITENPU_REG_INFO_HW_CONFIG_ID:  val = core->caps.hw_config_id; break;
+            case LITENPU_REG_TOTAL_BUSY_CYCLES_LO:
+                if (ctx->info_valid &&
+                    (core->caps.info_flags & LITENPU_INFO_MONOTONIC_TELEMETRY) != 0u)
+                    val = (uint32_t)(core->total_busy_cycles & 0xFFFFFFFFULL);
+                break;
+            case LITENPU_REG_TOTAL_BUSY_CYCLES_HI:
+                if (ctx->info_valid &&
+                    (core->caps.info_flags & LITENPU_INFO_MONOTONIC_TELEMETRY) != 0u)
+                    val = (uint32_t)(core->total_busy_cycles >> 32);
+                break;
+            case LITENPU_REG_TOTAL_STALL_CYCLES_LO:
+                if (ctx->info_valid &&
+                    (core->caps.info_flags & LITENPU_INFO_MONOTONIC_TELEMETRY) != 0u)
+                    val = (uint32_t)(core->total_stall_cycles & 0xFFFFFFFFULL);
+                break;
+            case LITENPU_REG_TOTAL_STALL_CYCLES_HI:
+                if (ctx->info_valid &&
+                    (core->caps.info_flags & LITENPU_INFO_MONOTONIC_TELEMETRY) != 0u)
+                    val = (uint32_t)(core->total_stall_cycles >> 32);
+                break;
             case LITENPU_REG_CMDQ_STATUS:        val = mock_synth_cmdq_status(core); break;
             case LITENPU_REG_CMDQ_RING_BASE_LO:  val = (uint32_t)(core->cmdq_ring_base & 0xFFFFFFFFULL); break;
             case LITENPU_REG_CMDQ_RING_BASE_HI:  val = (uint32_t)(core->cmdq_ring_base >> 32); break;
@@ -840,6 +930,7 @@ static void mock_reg_write32(void *bctx, uint32_t core_id, uint32_t reg_offset, 
                 }
                 core->perf_cycles       = cyc;
                 core->perf_stall_cycles = 0u;
+                core->total_busy_cycles += (uint64_t)cyc;
                 if (hw_err != 0u) {
                     core->status      = hw_err & LITENPU_STATUS_ERR_MASK;
                     core->irq_status |= LITENPU_IRQ_ERR_HALT;

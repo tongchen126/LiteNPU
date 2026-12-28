@@ -4165,6 +4165,182 @@ int main(void)
         )
         self.assertTrue(assert_o.is_file())
 
+    def test_05b_public_hw_info_and_internal_caps(self) -> None:
+        """Public `litenpu_hw_info_t`/APIs + internal `litenpu_core_caps_t` INFO fields on mock."""
+        cc = _find_compiler("CC", "gcc")
+        self.assertIsNotNone(cc, "Host C compiler (CC / gcc) required")
+        work = self._work_root / "t5b_hw_info"
+        work.mkdir(parents=True, exist_ok=True)
+        out_dir = work / "driver_mock"
+        mk = subprocess.run(
+            [
+                "make", "-C", str(_REPO_ROOT / "driver"),
+                f"OUT_DIR={out_dir}", f"CC={cc}",
+                "LITENPU_ENABLE_MOCK_BACKEND=1", "all", f"-j{os.cpu_count() or 4}",
+            ],
+            cwd=str(_REPO_ROOT), env=_tool_env(), capture_output=True, text=True,
+            timeout=180, check=False,
+        )
+        self.assertEqual(mk.returncode, 0, f"mock driver build failed:\n{mk.stdout}\n{mk.stderr}")
+        lib_a = out_dir / "liblitenpu.a"
+        self.assertTrue(lib_a.is_file())
+
+        map_text = (_REPO_ROOT / "driver" / "liblitenpu.map").read_text(encoding="utf-8")
+        for sym in ("litenpu_get_hw_info", "litenpu_monitor_get_hw_info"):
+            self.assertRegex(map_text, rf"(?m)^\s*{sym};\s*$")
+
+        pub_src = work / "public_hw_info_probe.c"
+        pub_bin = work / "public_hw_info_probe"
+        pub_src.write_text(
+            r"""
+#include <stdio.h>
+#include <string.h>
+#include "litenpu.h"
+
+typedef char chk_hw_info_size[(sizeof(litenpu_hw_info_t) == 176u) ? 1 : -1];
+typedef char chk_dev_info_size[(sizeof(litenpu_device_info_t) == 112u) ? 1 : -1];
+typedef char chk_mon_info_size[(sizeof(litenpu_monitor_info_t) == 168u) ? 1 : -1];
+
+int main(void)
+{
+    litenpu_device_t *dev = NULL;
+    litenpu_hw_info_t hi;
+    litenpu_device_info_t di;
+    int rc;
+
+    if (litenpu_get_hw_info(NULL, &hi) != LITENPU_ERR_NULL_PTR) return 1;
+    rc = litenpu_open("mock://", NULL, &dev);
+    if (rc != LITENPU_OK || dev == NULL) return 2;
+    if (litenpu_get_hw_info(dev, NULL) != LITENPU_ERR_NULL_PTR) return 3;
+    memset(&hi, 0xAA, sizeof(hi));
+    rc = litenpu_get_hw_info(dev, &hi);
+    if (rc != LITENPU_OK) return 4;
+    if (hi.abi_version != LITENPU_HW_INFO_ABI_VERSION ||
+        hi.struct_size != (uint32_t)sizeof(hi)) return 5;
+    if (hi.info_flags != (LITENPU_HW_INFO_FLAG_CLOCKS_VALID |
+                          LITENPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY |
+                          LITENPU_HW_INFO_FLAG_CONFIG_ID_VALID)) return 6;
+    if (hi.npu_clk_hz != 100000000ULL || hi.sys_clk_hz != 100000000ULL ||
+        hi.hw_config_id != 0x4C4E5055u) return 7;
+    if (hi.num_cores == 0u || hi.hw_abi_version != 3u ||
+        hi.tile_m == 0u || hi.simd_k == 0u || hi.vram_bytes == 0ULL ||
+        hi.onchip_per_core_bytes == 0ULL || hi.onchip_total_bytes == 0ULL ||
+        hi.mem_total_bytes == 0ULL || hi.cmdq_fifo_depth == 0u ||
+        hi.max_ring_order == 0u) return 8;
+    if (litenpu_get_device_info(dev, &di) != LITENPU_OK || di.num_cores != hi.num_cores) return 9;
+    litenpu_close(dev);
+    dev = NULL;
+
+    rc = litenpu_open("mock://?legacy_info=1", NULL, &dev);
+    if (rc != LITENPU_OK || dev == NULL) return 10;
+    memset(&hi, 0xAA, sizeof(hi));
+    if (litenpu_get_hw_info(dev, &hi) != LITENPU_OK) return 11;
+    if (hi.info_flags != 0u || hi.npu_clk_hz != 0ULL ||
+        hi.sys_clk_hz != 0ULL || hi.hw_config_id != 0u) return 12;
+    if (hi.num_cores == 0u || hi.tile_m == 0u || hi.vram_bytes == 0ULL) return 13;
+    litenpu_close(dev);
+    printf("PASS PUBLIC_HW_INFO\n");
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        comp = subprocess.run(
+            [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic",
+             f"-I{get_driver_include_dir()}", str(pub_src), str(lib_a),
+             "-pthread", "-lm", "-o", str(pub_bin)],
+            cwd=str(_REPO_ROOT), env=_tool_env(), capture_output=True, text=True,
+            timeout=60, check=False,
+        )
+        self.assertEqual(comp.returncode, 0, f"public hw_info probe compile failed:\n{comp.stderr}")
+        run = subprocess.run([str(pub_bin)], cwd=str(_REPO_ROOT), env=_tool_env(),
+                             capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(run.returncode, 0, f"public hw_info probe failed:\n{run.stdout}\n{run.stderr}")
+        self.assertIn("PASS PUBLIC_HW_INFO", run.stdout)
+
+        int_src = work / "internal_caps_probe.c"
+        int_bin = work / "internal_caps_probe"
+        int_src.write_text(
+            r"""
+#include <stdio.h>
+#include <string.h>
+#include "litenpu_internal.h"
+
+int main(void)
+{
+    litenpu_device_t *dev = NULL;
+    litenpu_core_caps_t caps;
+    litenpu_hw_info_t hi;
+    int rc;
+
+    rc = litenpu_open("mock://?info_flags=0xf&npu_clk_hz=150000000&sys_clk_hz=200000000&hw_config_id=0x12345678",
+                      NULL, &dev);
+    if (rc != LITENPU_OK || dev == NULL) return 1;
+    memset(&caps, 0, sizeof(caps));
+    if (litenpu_get_core_caps(dev, 0u, &caps) != LITENPU_OK) return 2;
+    if (caps.info_flags != 0xFu || caps.npu_clk_hz != 150000000ULL ||
+        caps.sys_clk_hz != 200000000ULL || caps.hw_config_id != 0x12345678u) return 3;
+    if (litenpu_get_hw_info(dev, &hi) != LITENPU_OK) return 4;
+    if (hi.info_flags != 0xFu || hi.npu_clk_hz != 150000000ULL ||
+        hi.sys_clk_hz != 200000000ULL || hi.hw_config_id != 0x12345678u) return 5;
+    litenpu_close(dev);
+    dev = NULL;
+
+    rc = litenpu_open("mock://?legacy_info=1", NULL, &dev);
+    if (rc != LITENPU_OK || dev == NULL) return 6;
+    memset(&caps, 0, sizeof(caps));
+    if (litenpu_get_core_caps(dev, 0u, &caps) != LITENPU_OK) return 7;
+    if (caps.info_flags != 0u || caps.npu_clk_hz != 0ULL ||
+        caps.sys_clk_hz != 0ULL || caps.hw_config_id != 0u) return 8;
+    if (dev->ops == NULL || dev->ops->reg_read32 == NULL) return 9;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_INFO_HW_INFO) != 0u) return 10;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_INFO_NPU_CLK_HZ) != 0u) return 11;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_INFO_SYS_CLK_HZ) != 0u) return 12;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_INFO_HW_CONFIG_ID) != 0u) return 13;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_TOTAL_BUSY_CYCLES_LO) != 0u) return 14;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_TOTAL_BUSY_CYCLES_HI) != 0u) return 15;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_TOTAL_STALL_CYCLES_LO) != 0u) return 16;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_TOTAL_STALL_CYCLES_HI) != 0u) return 17;
+    litenpu_close(dev);
+    dev = NULL;
+
+    /* INFO ABI v1 with info_flags=0 must report zero clocks/config and zero telemetry CSRs. */
+    rc = litenpu_open("mock://?info_flags=0&npu_clk_hz=150000000&sys_clk_hz=200000000&hw_config_id=0x12345678",
+                      NULL, &dev);
+    if (rc != LITENPU_OK || dev == NULL) return 18;
+    memset(&caps, 0, sizeof(caps));
+    if (litenpu_get_core_caps(dev, 0u, &caps) != LITENPU_OK) return 19;
+    if (caps.info_flags != 0u || caps.npu_clk_hz != 0ULL ||
+        caps.sys_clk_hz != 0ULL || caps.hw_config_id != 0u) return 20;
+    if (litenpu_get_hw_info(dev, &hi) != LITENPU_OK) return 21;
+    if (hi.info_flags != 0u || hi.npu_clk_hz != 0ULL ||
+        hi.sys_clk_hz != 0ULL || hi.hw_config_id != 0u) return 22;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_INFO_NPU_CLK_HZ) != 0u) return 23;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_INFO_SYS_CLK_HZ) != 0u) return 24;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_INFO_HW_CONFIG_ID) != 0u) return 25;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_TOTAL_BUSY_CYCLES_LO) != 0u) return 26;
+    if (dev->ops->reg_read32(dev->bctx, 0u, LITENPU_REG_TOTAL_STALL_CYCLES_HI) != 0u) return 27;
+    litenpu_close(dev);
+    printf("PASS INTERNAL_CAPS\n");
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        comp = subprocess.run(
+            [cc, "-std=c99", "-Wall", "-Wextra", "-Werror",
+             f"-I{get_driver_include_dir()}", f"-I{get_driver_internal_include_dir()}",
+             f"-I{get_driver_common_dir()}", str(int_src), str(lib_a),
+             "-pthread", "-lm", "-o", str(int_bin)],
+            cwd=str(_REPO_ROOT), env=_tool_env(), capture_output=True, text=True,
+            timeout=60, check=False,
+        )
+        self.assertEqual(comp.returncode, 0, f"internal caps probe compile failed:\n{comp.stderr}")
+        run = subprocess.run([str(int_bin)], cwd=str(_REPO_ROOT), env=_tool_env(),
+                             capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(run.returncode, 0, f"internal caps probe failed:\n{run.stdout}\n{run.stderr}")
+        self.assertIn("PASS INTERNAL_CAPS", run.stdout)
+
     def test_05_backend_npu_dev_uri_and_no_sync_asan_ubsan(self) -> None:
         """Verify canonical npu://N URI parsing, removed `npu_dev://` alias rejection, /dev/npu0 fallback, and NPU_BIND_NO_SYNC on VRAM."""
         cc = _find_compiler("CC", "gcc")
@@ -4343,6 +4519,10 @@ static int mock_ioctl(int fd, unsigned long req, ...)
         }
         b->group_fence = 2u;
         return 0;
+    }
+    if (req == NPU_IOC_QUERY_HW_INFO) {
+        errno = ENOTTY;
+        return -1;
     }
     errno = EINVAL;
     return -1;
@@ -5535,6 +5715,10 @@ static int mc_ioctl(int fd, unsigned long req, ...)
         info->dma_bytes   = 16u;
         snprintf(info->name, sizeof(info->name), "mock-mc");
         return 0;
+    }
+    if (req == NPU_IOC_QUERY_HW_INFO) {
+        errno = ENOTTY;
+        return -1;
     }
     errno = EINVAL;
     return -1;

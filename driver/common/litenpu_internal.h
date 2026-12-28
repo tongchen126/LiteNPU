@@ -1018,8 +1018,9 @@ int  litenpu_sched_reset_core_locked(
 
 /* Mock Backend Configuration, Factory & Fault-Injection Hooks (`backend_mock.c`) --------------- */
 
-/* Optional mock fault-injection CSR offset (`reg_write32(bctx, core_id, 0xDC, err_status_mask)`). */
-#define LITENPU_MOCK_REG_FAULT_INJECT 0xDCu
+/* Optional mock fault-injection CSR offset (`reg_write32(bctx, core_id, 0x100, err_status_mask)`).
+ * Kept outside the `0x00..0xFC` hardware CSR bank; `0xDC` is now `INFO_HW_INFO`. */
+#define LITENPU_MOCK_REG_FAULT_INJECT 0x100u
 
 typedef struct {
     uint32_t           num_cores;           /* `0` -> `1` (`1..LITENPU_MAX_CORES`) */
@@ -1043,6 +1044,11 @@ typedef struct {
     uint8_t            max_ring_order;      /* `0` -> `16` */
     uint8_t            phys_addr_bits;      /* `0` -> `48` */
     litenpu_dev_addr_t dma_phys_offset;     /* CPU phys -> DMA offset */
+    uint32_t           info_flags;          /* Synthetic `INFO_HW_INFO` flags (default clocks+monotonic+config) */
+    uint32_t           npu_clk_hz;          /* Synthetic `INFO_NPU_CLK_HZ` (default 100 MHz) */
+    uint32_t           sys_clk_hz;          /* Synthetic `INFO_SYS_CLK_HZ` (default 100 MHz) */
+    uint32_t           hw_config_id;        /* Synthetic `INFO_HW_CONFIG_ID` */
+    bool               legacy_info;         /* When true synthesize legacy zero INFO CSRs */
 } litenpu_mock_cfg_t;
 
 static inline void litenpu_mock_cfg_init_default(litenpu_mock_cfg_t *mcfg)
@@ -1069,6 +1075,13 @@ static inline void litenpu_mock_cfg_init_default(litenpu_mock_cfg_t *mcfg)
     mcfg->cmdq_fifo_depth     = 32u;
     mcfg->max_ring_order      = (uint8_t)LITENPU_CMDQ_MAX_RING_ORDER;
     mcfg->phys_addr_bits      = (uint8_t)LITENPU_PHYS_ADDR_BITS;
+    mcfg->info_flags          = LITENPU_INFO_CLOCKS_VALID |
+                                LITENPU_INFO_MONOTONIC_TELEMETRY |
+                                LITENPU_INFO_CONFIG_ID_VALID;
+    mcfg->npu_clk_hz          = 100000000u;
+    mcfg->sys_clk_hz          = 100000000u;
+    mcfg->hw_config_id        = 0x4C4E5055u;
+    mcfg->legacy_info         = false;
 }
 
 const litenpu_backend_ops_t *litenpu_backend_mock_ops(void);

@@ -16,7 +16,9 @@ Compiles the real ``driver/kernel/core/npu_telemetry.c`` + ``npu_queue.c`` +
 * BO/memory/``bo_count`` accounting including allocation-failure rollback;
 * per-open-file identity capture and file-list lifecycle in ``npu_main.c``;
 * per-repeat submit/completion/failure job counters without double counting;
-* sampled busy-cycle attribution to the oldest pending client job per core;
+* hot-path watermark busy-cycle attribution on wait/poll, drain, and release
+  (queries are pure reads), including sequential/segmented/repeat/group/legacy
+  cases and clients <= core cumulative busy invariant;
 * multi-fd client listing including ``closing`` fd filtering.
 
 All artifacts stay under the repository build directory; no absolute paths.
@@ -50,6 +52,9 @@ static int g_fail;
 /* ---- Controlled backend / transport state -------------------------------------------------- */
 static u32 g_perf[LITENPU_MAX_CORES];
 static u32 g_stall[LITENPU_MAX_CORES];
+static u64 g_total_busy[LITENPU_MAX_CORES];
+static u64 g_total_stall[LITENPU_MAX_CORES];
+static litenpu_hw_info_t g_hw_info;
 static u64 g_bus_h2c;
 static u64 g_bus_c2h;
 static int g_bo_alloc_fail;
@@ -66,9 +71,17 @@ static u64 g_next_job_id = 1;
 static u32 g_submit_core_id;
 static int g_file_frees;
 static int g_release_checks;
+static int g_poll_pending_left;
+static u64 g_poll_pending_cycles;
+static int g_wait_calls;
 
 static litenpu_device_info_t g_info;
 static litenpu_device_stats_t g_stats;
+static struct npu_dev g_nd;
+static litenpu_device_t g_ldev;
+static struct npu_file g_nf1;
+static struct npu_file g_nf2;
+static struct npu_file g_nf3;
 
 static u32 mono_reg_read32(struct npu_dev *nd, u32 core_id, u32 offset)
 {
@@ -79,6 +92,14 @@ static u32 mono_reg_read32(struct npu_dev *nd, u32 core_id, u32 offset)
 		return g_perf[core_id];
 	if (offset == LITENPU_REG_PERF_STALL_CYCLES)
 		return g_stall[core_id];
+	if (offset == LITENPU_REG_TOTAL_BUSY_CYCLES_LO)
+		return (u32)(g_total_busy[core_id] & 0xFFFFFFFFULL);
+	if (offset == LITENPU_REG_TOTAL_BUSY_CYCLES_HI)
+		return (u32)(g_total_busy[core_id] >> 32);
+	if (offset == LITENPU_REG_TOTAL_STALL_CYCLES_LO)
+		return (u32)(g_total_stall[core_id] & 0xFFFFFFFFULL);
+	if (offset == LITENPU_REG_TOTAL_STALL_CYCLES_HI)
+		return (u32)(g_total_stall[core_id] >> 32);
 	return 0u;
 }
 
@@ -190,16 +211,28 @@ int litenpu_submit_graph(litenpu_device_t *d, const litenpu_cmd_graph_t *g,
 
 int litenpu_poll(litenpu_device_t *d, litenpu_fence_t fence)
 {
-	(void)d; (void)fence;
+	(void)d;
 	g_poll_calls++;
 	if (g_poll_mode == 2)
 		return LITENPU_ERR_HAL_TIMEOUT;
+	if (g_poll_pending_left > 0) {
+		g_poll_pending_left--;
+		if (fence.core_id < LITENPU_MAX_CORES &&
+		    g_poll_pending_cycles > 0ULL) {
+			if (g_nd.cores[fence.core_id].monotonic_telemetry)
+				g_total_busy[fence.core_id] += g_poll_pending_cycles;
+			else
+				g_perf[fence.core_id] += (u32)g_poll_pending_cycles;
+		}
+		return LITENPU_POLL_PENDING;
+	}
 	return LITENPU_POLL_DONE;
 }
 
 int litenpu_wait(litenpu_device_t *d, litenpu_fence_t fence, uint32_t timeout_ms)
 {
 	(void)d; (void)fence; (void)timeout_ms;
+	g_wait_calls++;
 	return LITENPU_OK;
 }
 
@@ -226,6 +259,15 @@ int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *stats)
 	if (!stats)
 		return LITENPU_ERR_NULL_PTR;
 	*stats = g_stats;
+	return LITENPU_OK;
+}
+
+int litenpu_get_hw_info(litenpu_device_t *d, litenpu_hw_info_t *out)
+{
+	(void)d;
+	if (!out)
+		return LITENPU_ERR_NULL_PTR;
+	*out = g_hw_info;
 	return LITENPU_OK;
 }
 
@@ -293,11 +335,6 @@ int litenpu_sched_core_telemetry(litenpu_device_t *dev, uint32_t core_id,
 }
 
 /* ---- Environment --------------------------------------------------------------------------- */
-static struct npu_dev g_nd;
-static litenpu_device_t g_ldev;
-static struct npu_file g_nf1;
-static struct npu_file g_nf2;
-static struct npu_file g_nf3;
 
 static void init_file(struct npu_file *nf, struct npu_dev *nd,
 		      u32 tgid, u32 pid, const char *comm)
@@ -329,6 +366,37 @@ static void env_init(void)
 	memset(&g_stats, 0, sizeof(g_stats));
 	memset(g_perf, 0, sizeof(g_perf));
 	memset(g_stall, 0, sizeof(g_stall));
+	memset(g_total_busy, 0, sizeof(g_total_busy));
+	memset(g_total_stall, 0, sizeof(g_total_stall));
+	memset(&g_hw_info, 0, sizeof(g_hw_info));
+	g_hw_info.abi_version = LITENPU_HW_INFO_ABI_VERSION;
+	g_hw_info.struct_size = (u32)sizeof(g_hw_info);
+	g_hw_info.info_flags = LITENPU_HW_INFO_FLAG_CLOCKS_VALID |
+			       LITENPU_HW_INFO_FLAG_MONOTONIC_TELEMETRY |
+			       LITENPU_HW_INFO_FLAG_CONFIG_ID_VALID;
+	g_hw_info.num_cores = 2u;
+	g_hw_info.hw_abi_version = 3u;
+	g_hw_info.drv_version = 0x00040000u;
+	g_hw_info.tile_m = 16u;
+	g_hw_info.tile_n = 16u;
+	g_hw_info.tile_k = 16u;
+	g_hw_info.simd_k = 8u;
+	g_hw_info.lanes_n = 8u;
+	g_hw_info.dma_bytes = 16u;
+	g_hw_info.feature_mask = 0xFu;
+	g_hw_info.feature_mask_any = 0xFu;
+	g_hw_info.dtype_mask = 0x76u;
+	g_hw_info.cmdq_fifo_depth = 32u;
+	g_hw_info.max_ring_order = 16u;
+	g_hw_info.mem_is_device_local = 1u;
+	g_hw_info.phys_addr_bits = 48u;
+	g_hw_info.hw_config_id = 0x1234ABCDu;
+	g_hw_info.sys_clk_hz = 100000000ULL;
+	g_hw_info.npu_clk_hz = 200000000ULL;
+	g_hw_info.vram_bytes = 128ULL * 1024ULL * 1024ULL;
+	g_hw_info.onchip_per_core_bytes = 65536ULL;
+	g_hw_info.onchip_total_bytes = 131072ULL;
+	g_hw_info.mem_total_bytes = 128ULL * 1024ULL * 1024ULL;
 
 	g_nd.transport = &g_tr;
 	g_nd.ldev = &g_ldev;
@@ -391,6 +459,9 @@ static void env_init(void)
 	g_submit_core_id = 0u;
 	g_file_frees = 0;
 	g_release_checks = 0;
+	g_poll_pending_left = 0;
+	g_poll_pending_cycles = 0ULL;
+	g_wait_calls = 0;
 
 	init_file(&g_nf1, &g_nd, 1001u, 1002u, "procA");
 	init_file(&g_nf2, &g_nd, 2001u, 2002u, "procB");
@@ -412,10 +483,16 @@ static void reset_attribution_state(void)
 		g_nd.cores[c].last_stall_cyc = 0u;
 		g_nd.cores[c].total_hw_cycles = 0ULL;
 		g_nd.cores[c].total_stall_cycles = 0ULL;
+		g_nd.cores[c].monotonic_telemetry = false;
+		g_nd.cores[c].last_total_hw_cycles = 0ULL;
+		g_nd.cores[c].last_total_stall_cycles = 0ULL;
 		g_perf[c] = 0u;
 		g_stall[c] = 0u;
+		g_total_busy[c] = 0ULL;
+		g_total_stall[c] = 0ULL;
 		atomic64_set(&g_nf1.per_core_busy_cycles[c], 0);
 		atomic64_set(&g_nf2.per_core_busy_cycles[c], 0);
+		atomic64_set(&g_nf3.per_core_busy_cycles[c], 0);
 	}
 }
 
@@ -724,7 +801,7 @@ int main(void)
 	      recs[0].per_core_active_jobs[0] == 0u);
 	CHECK("job_cleanup_bo", bo_destroy(&g_nf1, bo1) == 0);
 
-	/* 5. Sampled per-core busy-cycle attribution to oldest pending client job. */
+	/* 5. Hot-path watermark busy-cycle attribution. */
 	memset(&g_graph, 0, sizeof(g_graph));
 	reset_attribution_state();
 	atomic64_set(&g_nf1.submitted_jobs, 0);
@@ -733,71 +810,573 @@ int main(void)
 	atomic64_set(&g_nf2.submitted_jobs, 0);
 	atomic64_set(&g_nf2.completed_jobs, 0);
 	atomic64_set(&g_nf2.failed_jobs, 0);
+	atomic64_set(&g_nf3.submitted_jobs, 0);
+	atomic64_set(&g_nf3.completed_jobs, 0);
+	atomic64_set(&g_nf3.failed_jobs, 0);
 	g_next_job_id = 100ULL;
 	g_submit_core_id = 0u;
+
+	/* 5a. Count-only/full telemetry queries are pure reads; wait credits owner. */
 	rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &fid1);
 	CHECK("attr_submit_nf1_core0", rc == 0 && fid1 != 0u);
-	g_next_job_id = 101ULL;
-	rc = submit_repeat(&g_nf2, NULL, 0u, 1u, &fid2);
-	CHECK("attr_submit_nf2_core0", rc == 0 && fid2 != 0u);
-	g_submit_core_id = 1u;
-	g_next_job_id = 102ULL;
-	rc = submit_repeat(&g_nf2, NULL, 0u, 1u, &fid3);
-	CHECK("attr_submit_nf2_core1", rc == 0 && fid3 != 0u);
-
 	g_perf[0] = 100u; g_stall[0] = 5u;
-	g_perf[1] = 50u;  g_stall[1] = 2u;
+	memset(recs, 0, sizeof(recs));
+	q.max_clients = 0u;
+	q.clients_ptr = 0ULL;
+	q.num_clients = 0u;
+	rc = npu_ioctl_query_clients(&g_nf1, (unsigned long)&q);
+	CHECK("attr_count_query_no_side_effect",
+	      rc == 0 && q.num_clients == 2u &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 0ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 0ULL &&
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 0ULL);
+	memset(recs, 0, sizeof(recs));
+	q.max_clients = 4u;
+	q.clients_ptr = (u64)(uintptr_t)recs;
+	q.num_clients = 0u;
+	rc = npu_ioctl_query_clients(&g_nf1, (unsigned long)&q);
+	CHECK("attr_full_query_no_side_effect",
+	      rc == 0 && q.num_clients == 2u &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 0ULL &&
+	      recs[0].per_core_busy_cycles[0] == 0ULL &&
+	      recs[1].per_core_busy_cycles[0] == 0ULL);
 	t.abi_version = NPU_UAPI_ABI_VERSION;
 	t.struct_size = (u32)sizeof(t);
 	rc = npu_ioctl_query_telemetry(&g_nf1, (unsigned long)&t);
-	CHECK("attr_first_query_baseline",
-	      rc == 0 &&
+	CHECK("attr_telemetry_query_no_side_effect",
+	      rc == 0 && t.cores[0].busy_cycles == 100ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 0ULL &&
 	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 0ULL &&
-	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 0ULL &&
-	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[1]) == 0ULL);
-
-	g_perf[0] = 400u; g_perf[1] = 80u;
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 0ULL);
+	rc = wait_fence_mode(&g_nf1, fid1, 0);
+	CHECK("attr_wait_credits_owner",
+	      rc == 0 &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 100ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 100ULL &&
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 0ULL);
 	memset(recs, 0, sizeof(recs));
 	q.max_clients = 4u;
 	q.clients_ptr = (u64)(uintptr_t)recs;
 	rc = npu_ioctl_query_clients(&g_nf1, (unsigned long)&q);
-	CHECK("attr_query_clients_ok", rc == 0 && q.num_clients == 2u);
-	CHECK("attr_oldest_nf1_core0",
-	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL &&
-	      recs[0].per_core_busy_cycles[0] == 300ULL);
-	CHECK("attr_core1_nf2",
-	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[1]) == 30ULL &&
-	      recs[1].per_core_busy_cycles[1] == 30ULL &&
-	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 0ULL);
+	CHECK("attr_query_after_wait_idempotent",
+	      rc == 0 && recs[0].per_core_busy_cycles[0] == 100ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 100ULL);
+	{
+		struct npu_ioc_wait wioc;
 
-	rc = wait_fence_mode(&g_nf1, fid1, 0);
-	CHECK("attr_complete_nf1_core0", rc == 0);
-	g_perf[0] = 600u;
-	rc = npu_ioctl_query_clients(&g_nf1, (unsigned long)&q);
-	CHECK("attr_next_nf2_core0",
-	      rc == 0 &&
-	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL &&
-	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 200ULL);
+		memset(&wioc, 0, sizeof(wioc));
+		wioc.fence_id = fid1;
+		wioc.timeout_ms = 50u;
+		rc = npu_ioctl_wait(&g_nf1, (unsigned long)&wioc);
+		CHECK("attr_repeat_wait_enoent_no_credit",
+		      rc == -ENOENT &&
+		      g_nd.telemetry_attr_hw_cycles[0] == 100ULL &&
+		      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 100ULL);
+	}
 
+	/* 5b. Two clients sequential on same core get exact deltas, no cross-credit. */
+	g_submit_core_id = 0u;
+	g_next_job_id = 101ULL;
+	rc = submit_repeat(&g_nf2, NULL, 0u, 1u, &fid2);
+	CHECK("attr_sequential_submit_nf2", rc == 0 && fid2 != 0u);
+	g_perf[0] = 250u;
 	rc = wait_fence_mode(&g_nf2, fid2, 0);
-	CHECK("attr_complete_nf2_core0", rc == 0);
-	rc = wait_fence_mode(&g_nf2, fid3, 0);
-	CHECK("attr_complete_nf2_core1", rc == 0);
-	g_perf[0] = 700u; g_perf[1] = 90u;
-	rc = npu_ioctl_query_clients(&g_nf1, (unsigned long)&q);
-	CHECK("attr_discard_without_pending_owner",
+	CHECK("attr_sequential_nf2_delta",
 	      rc == 0 &&
-	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL &&
-	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 200ULL &&
-	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[1]) == 30ULL);
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 100ULL &&
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 150ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 250ULL);
+	g_next_job_id = 102ULL;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &fid1);
+	CHECK("attr_sequential_submit_nf1", rc == 0 && fid1 != 0u);
+	g_perf[0] = 400u;
+	rc = wait_fence_mode(&g_nf1, fid1, 0);
+	CHECK("attr_sequential_nf1_delta",
+	      rc == 0 &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 250ULL &&
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 150ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 400ULL);
 
-	g_nd.telemetry_attr_hw_cycles[0] = 0xFFFFFFFFULL;
-	g_perf[0] = 750u;
-	rc = npu_ioctl_query_clients(&g_nf1, (unsigned long)&q);
-	CHECK("attr_negative_delta_resets_baseline",
+	/* 5c. Legacy per-activation reset heuristic still advances watermark once. */
+	g_next_job_id = 103ULL;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &fid1);
+	CHECK("attr_legacy_reset_submit", rc == 0 && fid1 != 0u);
+	g_perf[0] = 100u;
+	rc = wait_fence_mode(&g_nf1, fid1, 0);
+	CHECK("attr_legacy_reset_delta",
 	      rc == 0 &&
+	      g_nd.cores[0].total_hw_cycles == 500ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 500ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 350ULL);
+
+	/* 5d. Pending poll segmented sampling credits each delta exactly once. */
+	reset_attribution_state();
+	g_next_job_id = 200ULL;
+	g_submit_core_id = 0u;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &fid1);
+	CHECK("attr_pending_submit", rc == 0 && fid1 != 0u);
+	g_poll_calls = 0;
+	g_poll_pending_left = 3;
+	g_poll_pending_cycles = 100ULL;
+	rc = wait_fence_mode(&g_nf1, fid1, 0);
+	g_poll_pending_left = 0;
+	g_poll_pending_cycles = 0ULL;
+	CHECK("attr_pending_wait_ok", rc == 0 && g_poll_calls == 4);
+	CHECK("attr_pending_segmented_credit_once",
 	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL &&
-	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 200ULL);
+	      g_nd.telemetry_attr_hw_cycles[0] == 300ULL &&
+	      g_nd.cores[0].total_hw_cycles == 300ULL);
+	memset(recs, 0, sizeof(recs));
+	q.max_clients = 4u;
+	q.clients_ptr = (u64)(uintptr_t)recs;
+	rc = npu_ioctl_query_clients(&g_nf1, (unsigned long)&q);
+	CHECK("attr_pending_query_idempotent",
+	      rc == 0 && recs[0].per_core_busy_cycles[0] == 300ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 300ULL);
+	{
+		struct npu_ioc_wait wioc;
+
+		memset(&wioc, 0, sizeof(wioc));
+		wioc.fence_id = fid1;
+		wioc.timeout_ms = 50u;
+		rc = npu_ioctl_wait(&g_nf1, (unsigned long)&wioc);
+		CHECK("attr_pending_repeat_wait_no_change",
+		      rc == -ENOENT &&
+		      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL &&
+		      g_nd.telemetry_attr_hw_cycles[0] == 300ULL);
+	}
+
+	/* 5e. Repeat HW fence items share owner and credit the watermark once. */
+	reset_attribution_state();
+	g_next_job_id = 300ULL;
+	g_submit_core_id = 0u;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 4u, &fid1);
+	CHECK("attr_repeat_submit", rc == 0 && fid1 != 0u);
+	{
+		struct npu_fence_entry *fe = idr_find(&g_nd.fence_idr, fid1);
+
+		CHECK("attr_repeat_items_present",
+		      fe != NULL && fe->num_hw_fences == 4u);
+	}
+	g_perf[0] = 500u;
+	rc = wait_fence_mode(&g_nf1, fid1, 0);
+	CHECK("attr_repeat_credit_once",
+	      rc == 0 &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 500ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 500ULL);
+	CHECK("attr_repeat_no_cross_credit",
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 0ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[1]) == 0ULL);
+
+	/* 5f. Group fence copies share owner; sub then group wait never double-credits. */
+	reset_attribution_state();
+	g_next_job_id = 400ULL;
+	g_submit_core_id = 0u;
+	{
+		struct npu_ioc_submit subs[2];
+		struct npu_ioc_submit_batch bioc;
+		u32 sub_fences[2] = { 0u, 0u };
+		u32 i;
+
+		for (i = 0u; i < 2u; ++i) {
+			memset(&subs[i], 0, sizeof(subs[i]));
+			subs[i].graph_handle = 1u;
+			subs[i].priority = NPU_PRIO_NORMAL;
+			subs[i].repeat = 1u;
+		}
+		memset(&bioc, 0, sizeof(bioc));
+		bioc.submits_ptr = (u64)(uintptr_t)subs;
+		bioc.fences_out_ptr = (u64)(uintptr_t)sub_fences;
+		bioc.num_submits = 2u;
+		bioc.flags = NPU_BATCH_GROUP_FENCE;
+		rc = npu_ioctl_submit_batch(&g_nf1, (unsigned long)&bioc);
+		CHECK("attr_batch_submit_ok",
+		      rc == 0 && bioc.group_fence != 0u &&
+		      sub_fences[0] != 0u && sub_fences[1] != 0u);
+		g_perf[0] = 200u;
+		rc = wait_fence_mode(&g_nf1, sub_fences[0], 0);
+		CHECK("attr_batch_sub1_credit",
+		      rc == 0 &&
+		      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 200ULL &&
+		      g_nd.telemetry_attr_hw_cycles[0] == 200ULL);
+		g_perf[0] = 260u;
+		rc = wait_fence_mode(&g_nf1, sub_fences[1], 0);
+		CHECK("attr_batch_sub2_credit",
+		      rc == 0 &&
+		      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 260ULL &&
+		      g_nd.telemetry_attr_hw_cycles[0] == 260ULL);
+		g_perf[0] = 300u;
+		rc = wait_fence_mode(&g_nf1, bioc.group_fence, 0);
+		CHECK("attr_batch_group_copy_no_double",
+		      rc == 0 &&
+		      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL &&
+		      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 0ULL &&
+		      g_nd.telemetry_attr_hw_cycles[0] == 300ULL);
+	}
+
+	/* 5g. Submit failure/register-fail drain advances watermark without credit. */
+	reset_attribution_state();
+	g_next_job_id = 500ULL;
+	g_submit_core_id = 0u;
+	g_perf[0] = 700u;
+	g_submit_budget = 1;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 2u, &fid1);
+	g_submit_budget = 100000;
+	CHECK("attr_submit_fail_busy", rc == -EBUSY);
+	CHECK("attr_submit_fail_discard_cursor",
+	      g_nd.telemetry_attr_hw_cycles[0] == 700ULL &&
+	      g_nd.cores[0].total_hw_cycles == 700ULL &&
+	      g_wait_calls >= 1);
+	CHECK("attr_submit_fail_no_credit",
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 0ULL &&
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 0ULL);
+	g_next_job_id = 501ULL;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &fid1);
+	CHECK("attr_after_fail_submit", rc == 0 && fid1 != 0u);
+	g_perf[0] = 900u;
+	rc = wait_fence_mode(&g_nf1, fid1, 0);
+	CHECK("attr_after_fail_credits_only_delta",
+	      rc == 0 &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 200ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 900ULL);
+
+	g_perf[0] = 1200u;
+	g_next_job_id = 502ULL;
+	g_nf1.closing = true;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &fid1);
+	g_nf1.closing = false;
+	CHECK("attr_register_fail_ebadf", rc == -EBADF);
+	CHECK("attr_register_fail_discard_cursor",
+	      g_nd.telemetry_attr_hw_cycles[0] == 1200ULL &&
+	      g_nd.cores[0].total_hw_cycles == 1200ULL);
+	CHECK("attr_register_fail_no_credit",
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 200ULL);
+	g_next_job_id = 503ULL;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &fid1);
+	CHECK("attr_after_register_fail_submit", rc == 0 && fid1 != 0u);
+	g_perf[0] = 1500u;
+	rc = wait_fence_mode(&g_nf1, fid1, 0);
+	CHECK("attr_after_register_fail_credits_only_delta",
+	      rc == 0 &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 500ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 1500ULL);
+
+	/* 5h. Closing-file release discards only touched cores; others survive. */
+	reset_attribution_state();
+	atomic64_set(&g_nf3.submitted_jobs, 0);
+	atomic64_set(&g_nf3.completed_jobs, 0);
+	atomic64_set(&g_nf3.failed_jobs, 0);
+	g_next_job_id = 700ULL;
+	g_submit_core_id = 0u;
+	g_nf3.closing = false;
+	rc = submit_repeat(&g_nf3, NULL, 0u, 1u, &fid3);
+	CHECK("attr_release_submit_nf3_core0", rc == 0 && fid3 != 0u);
+	g_submit_core_id = 1u;
+	g_next_job_id = 701ULL;
+	rc = submit_repeat(&g_nf2, NULL, 0u, 1u, &fid2);
+	CHECK("attr_release_submit_nf2_core1", rc == 0 && fid2 != 0u);
+	g_perf[0] = 250u; g_stall[0] = 5u;
+	g_perf[1] = 400u; g_stall[1] = 2u;
+	g_nf3.closing = true;
+	npu_queue_release_file(&g_nf3);
+	CHECK("attr_release_discards_touched_core",
+	      g_nd.telemetry_attr_hw_cycles[0] == 250ULL &&
+	      g_nd.cores[0].total_hw_cycles == 250ULL &&
+	      (u64)atomic64_read(&g_nf3.per_core_busy_cycles[0]) == 0ULL);
+	CHECK("attr_release_preserves_untouched_cursor",
+	      g_nd.telemetry_attr_hw_cycles[1] == 0ULL &&
+	      g_nd.cores[1].total_hw_cycles == 0ULL);
+	CHECK("attr_release_removed_fences",
+	      list_empty(&g_nf3.fence_list) &&
+	      idr_find(&g_nd.fence_idr, fid3) == NULL &&
+	      g_nf3.refcount.refcount == 1 &&
+	      g_nf2.refcount.refcount == 2);
+	g_perf[1] = 550u;
+	rc = wait_fence_mode(&g_nf2, fid2, 0);
+	CHECK("attr_release_preserves_other_client_core1",
+	      rc == 0 &&
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[1]) == 550ULL &&
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) == 0ULL &&
+	      g_nd.telemetry_attr_hw_cycles[1] == 550ULL);
+	g_submit_core_id = 0u;
+	g_next_job_id = 702ULL;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &fid1);
+	CHECK("attr_release_future_submit_core0", rc == 0 && fid1 != 0u);
+	rc = wait_fence_mode(&g_nf1, fid1, 0);
+	CHECK("attr_release_closing_cycles_not_credited",
+	      rc == 0 &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 0ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 250ULL);
+	{
+		u64 core_hw = 0ULL;
+		u64 sum_c0;
+		u64 sum_c1;
+		u32 c;
+
+		for (c = 0u; c < 2u; ++c)
+			npu_kernel_sample_core_cycles(&g_nd, c, &core_hw, NULL);
+		sum_c0 = (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) +
+			 (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) +
+			 (u64)atomic64_read(&g_nf3.per_core_busy_cycles[0]);
+		sum_c1 = (u64)atomic64_read(&g_nf1.per_core_busy_cycles[1]) +
+			 (u64)atomic64_read(&g_nf2.per_core_busy_cycles[1]) +
+			 (u64)atomic64_read(&g_nf3.per_core_busy_cycles[1]);
+		CHECK("attr_invariant_clients_le_core_total",
+		      sum_c0 <= g_nd.cores[0].total_hw_cycles &&
+		      sum_c1 <= g_nd.cores[1].total_hw_cycles);
+		(void)core_hw;
+	}
+
+	/* 5i. Out-of-order samples never rewind the watermark or double-credit. */
+	reset_attribution_state();
+	g_next_job_id = 800ULL;
+	g_submit_core_id = 0u;
+	rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &fid1);
+	CHECK("attr_watermark_submit", rc == 0 && fid1 != 0u);
+	npu_telemetry_sync_core(&g_nd, 0u, 200ULL, true);
+	CHECK("attr_watermark_forward_credit",
+	      g_nd.telemetry_attr_hw_cycles[0] == 200ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 200ULL);
+	npu_telemetry_sync_core(&g_nd, 0u, 100ULL, true);
+	CHECK("attr_watermark_stale_no_rewind",
+	      g_nd.telemetry_attr_hw_cycles[0] == 200ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 200ULL);
+	npu_telemetry_sync_core(&g_nd, 0u, 300ULL, true);
+	CHECK("attr_watermark_next_credits_only_delta",
+	      g_nd.telemetry_attr_hw_cycles[0] == 300ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL);
+	npu_telemetry_sync_core(&g_nd, 0u, 250ULL, false);
+	CHECK("attr_watermark_stale_discard_no_rewind",
+	      g_nd.telemetry_attr_hw_cycles[0] == 300ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL);
+	npu_telemetry_sync_core(&g_nd, 0u, 400ULL, false);
+	CHECK("attr_watermark_discard_advances",
+	      g_nd.telemetry_attr_hw_cycles[0] == 400ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL);
+	npu_telemetry_sync_core(&g_nd, 0u, 350ULL, true);
+	CHECK("attr_watermark_stale_after_discard",
+	      g_nd.telemetry_attr_hw_cycles[0] == 400ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 300ULL);
+	npu_telemetry_sync_core(&g_nd, 0u, 450ULL, true);
+	CHECK("attr_watermark_tail_delta",
+	      g_nd.telemetry_attr_hw_cycles[0] == 450ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 350ULL);
+	g_perf[0] = 450u;
+	rc = wait_fence_mode(&g_nf1, fid1, 0);
+	CHECK("attr_watermark_wait_cleanup_no_double",
+	      rc == 0 &&
+	      g_nd.cores[0].total_hw_cycles == 450ULL &&
+	      g_nd.telemetry_attr_hw_cycles[0] == 450ULL &&
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) == 350ULL);
+	CHECK("attr_watermark_invariant",
+	      (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) +
+	      (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) +
+	      (u64)atomic64_read(&g_nf3.per_core_busy_cycles[0]) <=
+	      g_nd.cores[0].total_hw_cycles);
+
+	/* 6. Hardware info UAPI + monotonic lifetime telemetry counters. */
+	memset(&g_graph, 0, sizeof(g_graph));
+	reset_attribution_state();
+	{
+		struct npu_ioc_hw_info hi;
+		struct npu_ioc_device_stats dstats;
+		struct npu_ioc_wait wioc;
+		u64 s_hw = 0ULL, s_st = 0ULL;
+		u32 c;
+		u32 mfid = 0u;
+
+		memset(&hi, 0, sizeof(hi));
+		hi.abi_version = 2u;
+		hi.struct_size = (u32)sizeof(hi);
+		rc = npu_ioctl_query_hw_info(&g_nf1, (unsigned long)&hi);
+		CHECK("hw_info_reject_bad_abi", rc == -EINVAL);
+		memset(&hi, 0, sizeof(hi));
+		hi.abi_version = NPU_UAPI_ABI_VERSION;
+		hi.struct_size = (u32)sizeof(hi) - 1u;
+		rc = npu_ioctl_query_hw_info(&g_nf1, (unsigned long)&hi);
+		CHECK("hw_info_reject_bad_size", rc == -EINVAL);
+
+		memset(&hi, 0, sizeof(hi));
+		hi.abi_version = NPU_UAPI_ABI_VERSION;
+		hi.struct_size = (u32)sizeof(hi);
+		rc = npu_ioctl_query_hw_info(&g_nf1, (unsigned long)&hi);
+		CHECK("hw_info_query_ok", rc == 0);
+		CHECK("hw_info_header",
+		      hi.abi_version == NPU_UAPI_ABI_VERSION &&
+		      hi.struct_size == (u32)sizeof(hi) &&
+		      hi.num_cores == 2u && hi.hw_abi_version == 3u);
+		CHECK("hw_info_fields",
+		      hi.info_flags == g_hw_info.info_flags &&
+		      hi.sys_clk_hz == 100000000ULL &&
+		      hi.npu_clk_hz == 200000000ULL &&
+		      hi.hw_config_id == 0x1234ABCDu &&
+		      hi.tile_m == 16u && hi.tile_n == 16u && hi.tile_k == 16u &&
+		      hi.simd_k == 8u && hi.lanes_n == 8u && hi.dma_bytes == 16u &&
+		      hi.dtype_mask == 0x76u && hi.cmdq_fifo_depth == 32u &&
+		      hi.max_ring_order == 16u && hi.phys_addr_bits == 48u &&
+		      hi.vram_bytes == g_hw_info.vram_bytes &&
+		      hi.onchip_per_core_bytes == 65536ULL &&
+		      hi.onchip_total_bytes == 131072ULL &&
+		      hi.mem_total_bytes == g_nd.pool_size);
+
+		/* Legacy bitstream info: flags/clocks/config_id all zero. */
+		{
+			u32 saved_flags = g_hw_info.info_flags;
+			u32 saved_cfg = g_hw_info.hw_config_id;
+			u64 saved_sys = g_hw_info.sys_clk_hz;
+			u64 saved_npu = g_hw_info.npu_clk_hz;
+
+			g_hw_info.info_flags = 0u;
+			g_hw_info.hw_config_id = 0u;
+			g_hw_info.sys_clk_hz = 0ULL;
+			g_hw_info.npu_clk_hz = 0ULL;
+			memset(&hi, 0, sizeof(hi));
+			hi.abi_version = NPU_UAPI_ABI_VERSION;
+			hi.struct_size = (u32)sizeof(hi);
+			rc = npu_ioctl_query_hw_info(&g_nf1, (unsigned long)&hi);
+			CHECK("hw_info_legacy_flags_zero",
+			      rc == 0 && hi.info_flags == 0u &&
+			      hi.sys_clk_hz == 0ULL && hi.npu_clk_hz == 0ULL &&
+			      hi.hw_config_id == 0u);
+			g_hw_info.info_flags = saved_flags;
+			g_hw_info.hw_config_id = saved_cfg;
+			g_hw_info.sys_clk_hz = saved_sys;
+			g_hw_info.npu_clk_hz = saved_npu;
+		}
+
+		/* Enable monotonic lifetime counters on both cores; baseline at raw
+		 * totals so software totals start at zero and survive soft resets. */
+		for (c = 0u; c < 2u; ++c) {
+			g_nd.cores[c].monotonic_telemetry = true;
+			g_nd.cores[c].last_total_hw_cycles = 1000ULL * (u64)(c + 1u);
+			g_nd.cores[c].last_total_stall_cycles = 100ULL * (u64)(c + 1u);
+			g_nd.cores[c].total_hw_cycles = 0ULL;
+			g_nd.cores[c].total_stall_cycles = 0ULL;
+			g_nd.cores[c].last_perf_cyc = 0u;
+			g_nd.cores[c].last_stall_cyc = 0u;
+			g_total_busy[c] = 1000ULL * (u64)(c + 1u);
+			g_total_stall[c] = 100ULL * (u64)(c + 1u);
+		}
+		npu_kernel_sample_core_cycles(&g_nd, 0u, &s_hw, &s_st);
+		CHECK("mono_baseline_zero", s_hw == 0ULL && s_st == 0ULL);
+
+		/* Guarded doorbell/abort/soft-reset writes must not reset the baseline. */
+		g_nd.ldev = &g_ldev;
+		CHECK("mono_guarded_wptr_write",
+		      npu_core_cycles_guarded_reg_write(&g_nd, 0u,
+							LITENPU_REG_CMDQ_WPTR,
+							1u));
+		g_total_busy[0] = 1500ULL;
+		g_total_stall[0] = 130ULL;
+		npu_kernel_sample_core_cycles(&g_nd, 0u, &s_hw, &s_st);
+		CHECK("mono_cross_activation_no_drop",
+		      s_hw == 500ULL && s_st == 30ULL);
+
+		CHECK("mono_guarded_soft_reset_write",
+		      npu_core_cycles_guarded_reg_write(&g_nd, 0u,
+							LITENPU_REG_CTRL,
+							LITENPU_CTRL_SOFT_RESET));
+		g_total_busy[0] = 1800ULL;
+		g_total_stall[0] = 160ULL;
+		npu_kernel_sample_core_cycles(&g_nd, 0u, &s_hw, &s_st);
+		CHECK("mono_cross_soft_reset_no_drop",
+		      s_hw == 800ULL && s_st == 60ULL);
+
+		/* Hardware hard reset (raw < last) adds the new raw progress. */
+		g_total_busy[0] = 100ULL;
+		g_total_stall[0] = 10ULL;
+		npu_kernel_sample_core_cycles(&g_nd, 0u, &s_hw, &s_st);
+		CHECK("mono_hard_reset_delta_is_raw",
+		      s_hw == 900ULL && s_st == 70ULL);
+		g_total_busy[0] = 300ULL;
+		g_total_stall[0] = 30ULL;
+		npu_kernel_sample_core_cycles(&g_nd, 0u, &s_hw, &s_st);
+		CHECK("mono_after_hard_reset_continues",
+		      s_hw == 1100ULL && s_st == 90ULL);
+
+		/* Core 1 progress toward query stats / telemetry sums. */
+		g_total_busy[1] = 3500ULL;
+		g_total_stall[1] = 500ULL;
+		npu_kernel_sample_core_cycles(&g_nd, 1u, &s_hw, &s_st);
+		CHECK("mono_core1_total", s_hw == 1500ULL && s_st == 300ULL);
+
+		memset(&dstats, 0, sizeof(dstats));
+		rc = npu_ioctl_query_stats(&g_nf1, (unsigned long)&dstats);
+		CHECK("mono_query_stats_sum_ok",
+		      rc == 0 &&
+		      dstats.total_hw_cycles == 2600ULL &&
+		      dstats.total_stall_cycles == 390ULL);
+		g_total_busy[0] = 400ULL;
+		g_total_stall[0] = 40ULL;
+		memset(&dstats, 0, sizeof(dstats));
+		rc = npu_ioctl_query_stats(&g_nf1, (unsigned long)&dstats);
+		CHECK("mono_query_stats_no_drop",
+		      rc == 0 &&
+		      dstats.total_hw_cycles == 2700ULL &&
+		      dstats.total_stall_cycles == 400ULL);
+
+		/* Telemetry snapshot per-core busy/stall reflect cumulative totals. */
+		memset(&t, 0, sizeof(t));
+		t.abi_version = NPU_UAPI_ABI_VERSION;
+		t.struct_size = (u32)sizeof(t);
+		rc = npu_ioctl_query_telemetry(&g_nf1, (unsigned long)&t);
+		CHECK("mono_telemetry_cumulative",
+		      rc == 0 &&
+		      t.cores[0].busy_cycles == 1200ULL &&
+		      t.cores[0].stall_cycles == 100ULL &&
+		      t.cores[1].busy_cycles == 1500ULL &&
+		      t.cores[1].stall_cycles == 300ULL);
+
+		/* Wait fence cycles use cumulative totals across activation/reset. */
+		memset(&g_graph, 0, sizeof(g_graph));
+		g_next_job_id = 500ULL;
+		g_submit_core_id = 0u;
+		rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &mfid);
+		CHECK("mono_wait_submit_ok", rc == 0 && mfid != 0u);
+		g_total_busy[0] = 700ULL;
+		g_total_stall[0] = 70ULL;
+		memset(&wioc, 0, sizeof(wioc));
+		wioc.fence_id = mfid;
+		wioc.timeout_ms = 50u;
+		rc = npu_ioctl_wait(&g_nf1, (unsigned long)&wioc);
+		CHECK("mono_wait_cycles_ok",
+		      rc == 0 && wioc.status == 0 &&
+		      wioc.hw_cycles == 300ULL && wioc.stall_cycles == 30ULL);
+
+		CHECK("mono_guarded_soft_reset_second",
+		      npu_core_cycles_guarded_reg_write(&g_nd, 0u,
+							LITENPU_REG_CTRL,
+							LITENPU_CTRL_SOFT_RESET));
+		g_total_busy[0] = 1000ULL;
+		g_total_stall[0] = 100ULL;
+		rc = submit_repeat(&g_nf1, NULL, 0u, 1u, &mfid);
+		CHECK("mono_wait_second_submit_ok", rc == 0 && mfid != 0u);
+		g_total_busy[0] = 1300ULL;
+		g_total_stall[0] = 130ULL;
+		memset(&wioc, 0, sizeof(wioc));
+		wioc.fence_id = mfid;
+		wioc.timeout_ms = 50u;
+		rc = npu_ioctl_wait(&g_nf1, (unsigned long)&wioc);
+		CHECK("mono_wait_cycles_after_soft_reset",
+		      rc == 0 && wioc.status == 0 &&
+		      wioc.hw_cycles == 300ULL && wioc.stall_cycles == 30ULL);
+		{
+			u64 sum_c0;
+			u64 sum_c1;
+
+			npu_kernel_sample_core_cycles(&g_nd, 0u, NULL, NULL);
+			npu_kernel_sample_core_cycles(&g_nd, 1u, NULL, NULL);
+			sum_c0 = (u64)atomic64_read(&g_nf1.per_core_busy_cycles[0]) +
+				 (u64)atomic64_read(&g_nf2.per_core_busy_cycles[0]) +
+				 (u64)atomic64_read(&g_nf3.per_core_busy_cycles[0]);
+			sum_c1 = (u64)atomic64_read(&g_nf1.per_core_busy_cycles[1]) +
+				 (u64)atomic64_read(&g_nf2.per_core_busy_cycles[1]) +
+				 (u64)atomic64_read(&g_nf3.per_core_busy_cycles[1]);
+			CHECK("mono_invariant_clients_le_core_total",
+			      sum_c0 <= g_nd.cores[0].total_hw_cycles &&
+			      sum_c1 <= g_nd.cores[1].total_hw_cycles);
+		}
+	}
 
 	CHECK("final_nf_closing_flag", !g_nf1.closing && !g_nf2.closing);
 	CHECK("final_file_refs_balanced",
@@ -864,6 +1443,7 @@ void npu_graph_release_file(struct npu_file *nf) { (void)nf; }
 int npu_queue_init(struct npu_dev *nd) { (void)nd; return 0; }
 void npu_queue_shutdown(struct npu_dev *nd) { (void)nd; }
 long npu_ioctl_query_device(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_query_hw_info(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_query_stats(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_query_telemetry(struct npu_file *nf, unsigned long a)
 { (void)nf; (void)a; return 0x601; }
@@ -994,13 +1574,58 @@ class TestMonitorTelemetry(KernelHostTestBase):
             "job_completed_counts_once", "job_submit_fail_repeat2_ok",
             "job_wait_fail_etimedout", "job_failed_counts_repeat",
             "clients_job_stats_fields", "job_cleanup_bo",
-            "attr_submit_nf1_core0", "attr_submit_nf2_core0",
-            "attr_submit_nf2_core1", "attr_first_query_baseline",
-            "attr_query_clients_ok", "attr_oldest_nf1_core0",
-            "attr_core1_nf2", "attr_complete_nf1_core0",
-            "attr_next_nf2_core0", "attr_complete_nf2_core0",
-            "attr_complete_nf2_core1", "attr_discard_without_pending_owner",
-            "attr_negative_delta_resets_baseline",
+            "attr_submit_nf1_core0",
+            "attr_count_query_no_side_effect", "attr_full_query_no_side_effect",
+            "attr_telemetry_query_no_side_effect", "attr_wait_credits_owner",
+            "attr_query_after_wait_idempotent",
+            "attr_repeat_wait_enoent_no_credit",
+            "attr_sequential_submit_nf2", "attr_sequential_nf2_delta",
+            "attr_sequential_submit_nf1", "attr_sequential_nf1_delta",
+            "attr_legacy_reset_submit", "attr_legacy_reset_delta",
+            "attr_pending_submit", "attr_pending_wait_ok",
+            "attr_pending_segmented_credit_once",
+            "attr_pending_query_idempotent",
+            "attr_pending_repeat_wait_no_change",
+            "attr_repeat_submit", "attr_repeat_items_present",
+            "attr_repeat_credit_once", "attr_repeat_no_cross_credit",
+            "attr_batch_submit_ok", "attr_batch_sub1_credit",
+            "attr_batch_sub2_credit", "attr_batch_group_copy_no_double",
+            "attr_submit_fail_busy", "attr_submit_fail_discard_cursor",
+            "attr_submit_fail_no_credit", "attr_after_fail_submit",
+            "attr_after_fail_credits_only_delta",
+            "attr_register_fail_ebadf", "attr_register_fail_discard_cursor",
+            "attr_register_fail_no_credit", "attr_after_register_fail_submit",
+            "attr_after_register_fail_credits_only_delta",
+            "attr_release_submit_nf3_core0",
+            "attr_release_submit_nf2_core1",
+            "attr_release_discards_touched_core",
+            "attr_release_preserves_untouched_cursor",
+            "attr_release_removed_fences",
+            "attr_release_preserves_other_client_core1",
+            "attr_release_future_submit_core0",
+            "attr_release_closing_cycles_not_credited",
+            "attr_invariant_clients_le_core_total",
+            "attr_watermark_submit", "attr_watermark_forward_credit",
+            "attr_watermark_stale_no_rewind",
+            "attr_watermark_next_credits_only_delta",
+            "attr_watermark_stale_discard_no_rewind",
+            "attr_watermark_discard_advances",
+            "attr_watermark_stale_after_discard",
+            "attr_watermark_tail_delta",
+            "attr_watermark_wait_cleanup_no_double",
+            "attr_watermark_invariant",
+            "hw_info_reject_bad_abi", "hw_info_reject_bad_size",
+            "hw_info_query_ok", "hw_info_header", "hw_info_fields",
+            "hw_info_legacy_flags_zero",
+            "mono_baseline_zero", "mono_guarded_wptr_write",
+            "mono_cross_activation_no_drop", "mono_guarded_soft_reset_write",
+            "mono_cross_soft_reset_no_drop", "mono_hard_reset_delta_is_raw",
+            "mono_after_hard_reset_continues", "mono_core1_total",
+            "mono_query_stats_sum_ok", "mono_query_stats_no_drop",
+            "mono_telemetry_cumulative", "mono_wait_submit_ok",
+            "mono_wait_cycles_ok", "mono_guarded_soft_reset_second",
+            "mono_wait_second_submit_ok", "mono_wait_cycles_after_soft_reset",
+            "mono_invariant_clients_le_core_total",
             "final_file_refs_balanced",
         ):
             with self.subTest(check=name):
