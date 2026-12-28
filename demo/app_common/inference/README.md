@@ -139,16 +139,65 @@ Headless vision runs print task-specific prediction info and a summary such as:
 
 ```text
 [onnx-detection] total_detections=4 last_frame_detections=1 per_class=[person=4]
-[onnx-detection] mode=real backend=onnxruntime device=npu://0 custom_ops=1 frames=4 avg_infer_ms=111.76 fps=8.9 model=build/inference_demo/real_assets/models/detection_int8_qdq.onnx output=build/inference_demo/out/onnx_detection_overlay.avi
-[et-segmentation] mode=real backend=executorch device=npu://0 delegated=1 blob=build/inference_demo/et_models/real_segmentation.etlt bytes=1547664 frames=4 avg_infer_ms=24.93 fps=40.1 model=build/inference_demo/real_assets/models/segmentation_int8_qdq.onnx output=build/inference_demo/out/et_segmentation_overlay.avi
-[lib-segmentation] mode=real backend=liblitenpu device=npu://0 package=build/inference_demo/lib_models/real_segmentation.pkg.bin bytes=... model_io=INT8->INT8 frames=4 avg_infer_ms=... fps=... model=build/inference_demo/real_assets/models/segmentation_int8_qdq.onnx output=build/inference_demo/out/lib_segmentation_overlay.avi
+[onnx-detection] mode=real exec_mode=async backend=onnxruntime device=npu://0 custom_ops=1 async_depth=2 frames=4 avg_infer_ms=111.76 fps=8.9 infer_fps=8.9 elapsed_s=0.45 model=build/inference_demo/real_assets/models/detection_int8_qdq.onnx output=build/inference_demo/out/onnx_detection_overlay.avi
+[et-segmentation] mode=real exec_mode=async backend=executorch device=npu://0 delegated=1 blob=build/inference_demo/et_models/real_segmentation.etlt bytes=1547664 async_depth=2 frames=4 avg_infer_ms=24.93 fps=40.1 infer_fps=40.1 elapsed_s=0.10 model=build/inference_demo/real_assets/models/segmentation_int8_qdq.onnx output=build/inference_demo/out/et_segmentation_overlay.avi
+[lib-segmentation] mode=real exec_mode=async backend=liblitenpu device=npu://0 package=build/inference_demo/lib_models/real_segmentation.pkg.bin bytes=... model_io=INT8->INT8 async_depth=2 frames=4 avg_infer_ms=... fps=... infer_fps=... elapsed_s=... model=build/inference_demo/real_assets/models/segmentation_int8_qdq.onnx output=build/inference_demo/out/lib_segmentation_overlay.avi
 ```
 
 Live GUI runs print a summary after the window closes, including live stats:
 
 ```text
-[onnx-classification] mode=real backend=onnxruntime device=npu://0 custom_ops=1 gui=live frames_processed=245 loops_completed=1 avg_infer_ms=18.91 fps=27.1 elapsed_s=9.03 last_info='water bottle 71.6%' model=... output=-
+[onnx-classification] mode=real exec_mode=async backend=onnxruntime device=npu://0 custom_ops=1 gui=live async_depth=1 frames_processed=245 loops_completed=1 avg_infer_ms=18.91 fps=27.1 elapsed_s=9.03 last_info='water bottle 71.6%' model=... output=-
 ```
+
+### 2.1 Sync vs async execution (default: async)
+
+All three vision backends default to **asynchronous execution**:
+
+```sh
+# Default: async, headless pipeline depth 2 (two frames in flight)
+python3 demo/app_common/inference/onnx/run_detection.py --max-frames 4
+
+# Legacy sequential/synchronous path (old behavior)
+python3 demo/app_common/inference/onnx/run_detection.py --execution-mode sync --max-frames 4
+# --exec-mode is an alias:
+python3 demo/app_common/inference/et/run_detection.py --exec-mode sync --max-frames 4
+
+# Explicit async depth (1..4, default 2)
+python3 demo/app_common/inference/library/run_segmentation.py \
+    --execution-mode async --async-depth 2 --max-frames 4
+```
+
+- `--execution-mode {async,sync}` (alias `--exec-mode`) selects the path for
+  every backend; default `async`, old synchronous behavior available via
+  `sync`.
+- `--async-depth N` (default `2`, bounded `1..4`) sets the maximum number of
+  in-flight frames for the **headless** async pipeline; out-of-range or
+  non-integer values are rejected by argparse (usage error, exit code 2). At
+  depth 2, frame `i+1` is preprocessed/submitted while frame `i` is still
+  running on the NPU; results are still waited, decoded, tracked, overlaid, and
+  written in exact frame order, so predictions/AVI output are deterministic and
+  identical to sync mode.
+- With `--gui`, `--execution-mode async` (the default) uses each backend's
+  native async submit/wait path **per displayed frame** (no cross-frame
+  pipeline) so the left/right panes, paused stepping, looping, and recorded
+  first pass stay synchronized. Startup logs, summaries, and result dicts
+  report the effective GUI depth `async_depth=1`.
+- Startup logs print `execution_mode=<mode> async_depth=<effective depth>
+  gui=<bool>` (effective depth is `1` for sync mode and GUI, otherwise the
+  requested headless depth) and summaries print `exec_mode=<mode>`; result
+  dictionaries include both `exec_mode`/`execution_mode` and `async_depth`.
+  `mode=real`/`mode=synthetic` keeps its existing meaning.
+- Timing/fields: per-frame `infer_ms` is the backend inference latency
+  (`run()` duration in sync mode; async submission-to-`wait()` completion in
+  async mode). Headless summaries and results consistently report
+  `avg_infer_ms`, `fps` (observed end-to-end throughput = `frames / elapsed_s`),
+  `infer_fps` (`1000 / avg_infer_ms`), and `elapsed_s`; headless results also
+  include `frames`, `async_depth`, `exec_mode`/`execution_mode`. GUI summaries
+  report `avg_infer_ms`, observed end-to-end `fps`, and `elapsed_s` and results
+  include those plus `async_depth=1`; GUI results intentionally do not report
+  `infer_fps`. Actual speedup depends on hardware overlap and workload shape
+  and is not assumed by the demos.
 
 Output videos are uncompressed 24-bit RGB AVI files (playable in VLC/mpv; the
 built-in `common.video_io.VideoReader` also reads them back). If OpenCV or
@@ -295,8 +344,9 @@ pre-render an overlay video first:
   automated smoke tests under `xvfb-run -a`). Without a display, the GUI raises
   a clear error mentioning `DISPLAY` / `xvfb-run`.
 - Closing the window exits the demo cleanly with exit code 0 and prints the
-  live summary (`frames_processed`, `loops_completed`, `avg_infer_ms`, observed
-  `fps`, `last_info`, and recorded output path when used).
+  live summary (`exec_mode`, `async_depth=1`, `frames_processed`,
+  `loops_completed`, `avg_infer_ms`, observed end-to-end `fps`, `elapsed_s`,
+  `last_info`, and recorded output path when used).
 
 ---
 
@@ -308,6 +358,8 @@ pre-render an overlay video first:
 |---|---|
 | `--video PATH` | Input `.avi` video. Omit for the cached real sample clip for the task; pass `synthetic` to select the legacy synthetic model/clip. |
 | `--synthetic` | Use the legacy compact synthetic demo model and generated conveyor clip instead of the real pretrained model/video. |
+| `--execution-mode {async,sync}` | Inference execution mode (default: `async`). Alias: `--exec-mode`. `async` uses each backend's native async API (headless pipelines up to `--async-depth` frames; GUI uses native async per frame); `sync` is the legacy sequential `run()` path. |
+| `--async-depth N` | Maximum in-flight frames for the headless async pipeline (`1..4`, default `2`). Out-of-range values fail argparse with exit code 2. Ignored in sync/GUI mode (effective depth 1). |
 | `--output PATH` | Output overlay AVI. Headless default: `build/inference_demo/out/<backend>_<task>_overlay.avi`. With `--gui`, only written when explicitly provided (records the first live pass). |
 | `--gui` | Open the live auto-playing dual-pane Tkinter GUI (continuous loop, per-frame inference). |
 | `--gui-auto-close-ms N` | Auto-close the live GUI after N ms (headless smoke tests). |
@@ -355,7 +407,8 @@ All three backends implement the small `VisionBackend` adapter interface in
 shared framework owns argument parsing, real/synthetic input resolution,
 preprocessing, decoding, overlay rendering, tracking, headless AVI recording,
 live GUI playback, and summary/report formatting. Backend runners contain only
-session/blob/package setup and the per-frame `run(model_input)` call.
+session/blob/package setup and the per-frame `run(model_input)` /
+`run_async(model_input)` calls.
 
 ### ONNX Runtime (`onnx/`)
 
@@ -370,6 +423,15 @@ session/blob/package setup and the per-frame `run(model_input)` call.
 - Input/output names are discovered dynamically from `OrtModel.input_names` /
   `output_names` and fed via `run_feed`: real models use `input`/`output`,
   legacy synthetic models use `X`/`Y`.
+- Async mode calls `OrtModel.run_feed_async`/`run_async`, which uses ONNX
+  Runtime `InferenceSession.run_async(output_names, input_feed, callback,
+  user_data)` with callback exception/error-string propagation and a
+  `threading.Event`-backed waitable result. Multiple concurrent async runs on
+  the same session are supported (the LiteNPU custom-op kernel checks out a
+  per-request execution slot). If native `run_async` is unavailable or rejects
+  submission, `OrtModel` transparently falls back to a bounded
+  `ThreadPoolExecutor` around synchronous `session.run` with the same waitable
+  contract. Sync `run`/`run_feed` are unchanged.
 
 ### ExecuTorch (`et/`)
 
@@ -387,6 +449,17 @@ session/blob/package setup and the per-frame `run(model_input)` call.
 - The `.etlt` blob is the exact delegate payload embedded in an ExecuTorch
   `.pte`; real vision outputs match the ONNX LiteNPU hardware path
   (0-diff on tested frames) and report `delegated=1`.
+- Async mode extends the bridge with `litenpu_et_bridge_run_async_{f32,i32}`,
+  `litenpu_et_bridge_poll`, `litenpu_et_bridge_wait`, and
+  `litenpu_et_bridge_cancel` around `LiteNPUBackend::execute_async` /
+  `poll` / `wait` / `cancel`. Because the adapter owns async handles in a
+  per-calling-thread TLS execution context, `EtModel.run_async` submits work to
+  a persistent worker-thread pool (`async_workers`, bounded 1..4) where each
+  thread owns its own adapter context; up to `async_workers` frames overlap
+  concurrently while `wait()` returns outputs in caller order and the bridge
+  remains race-free with thread-local error snapshots. Worker threads are shut
+  down and joined before the backend handle is destroyed. Sync `run` is
+  unchanged.
 
 ### Direct C library (`library/`)
 
@@ -421,6 +494,18 @@ session/blob/package setup and the per-frame `run(model_input)` call.
   Errors report the C return code, `litenpu_strerror`, structured load
   diagnostics (cause/required/available bytes), and
   `litenpu_context_last_error` where available.
+- Async mode binds `litenpu_context_run_async`, `litenpu_context_poll`,
+  `litenpu_context_wait` (with `litenpu_async_handle_t`, 32-byte ABI checked),
+  and `litenpu_context_cancel`. `LibLitenpuModel.run_async` checks out a free
+  execution context from a lazily grown pool (primary context plus additional
+  contexts created from the same loaded model/device, bounded by
+  `max_async_contexts`, default 4) so multiple frames can be in flight on
+  distinct contexts/cores; each returned `LibAsyncResult` keeps the input/output
+  NumPy arrays, tensor views, stats struct, and async handle alive until
+  `wait()` completes (looping on `LITENPU_ERR_HAL_TIMEOUT` with the default
+  context timeout). `last_stats` and `litenpu_context_last_error` semantics
+  match sync execution, and `close()` best-effort cancels/waits pending async
+  requests and destroys all pooled contexts before the model/device.
 
 ---
 

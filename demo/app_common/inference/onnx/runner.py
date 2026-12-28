@@ -109,6 +109,9 @@ class OnnxVisionBackend(VisionBackend):
                 raise RuntimeError("ONNX Runtime returned no outputs.")
             return outputs[0]
 
+        def run_async(model_input: np.ndarray):
+            return ort_model.run_async(model_input)
+
         display_name = model_display_label(
             task, args, model_path, real_mode=(mode_label == "real")
         )
@@ -123,6 +126,7 @@ class OnnxVisionBackend(VisionBackend):
             close=ort_model.close,
             summary_fields=(("custom_ops", ort_model.custom_ops),),
             result_extras={"custom_ops": ort_model.custom_ops},
+            run_async=run_async,
         )
 
 

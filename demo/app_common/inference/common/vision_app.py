@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import math
@@ -75,6 +76,7 @@ class OpenVisionModel:
     close: Callable[[], None]
     summary_fields: Sequence[tuple[str, Any]] = ()
     result_extras: Mapping[str, Any] = field(default_factory=dict)
+    run_async: Callable[[np.ndarray], Any] | None = None
 
     def close_model(self) -> None:
         """Release backend resources (idempotent)."""
@@ -119,6 +121,20 @@ class VisionBackend(ABC):
 
 # CLI helpers --------------------------------------------------------------------------------------
 
+def _async_depth_arg(raw: str) -> int:
+    try:
+        value = int(str(raw), 10)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"--async-depth must be an integer in [1, 4], got {raw!r}."
+        ) from exc
+    if value < 1 or value > 4:
+        raise argparse.ArgumentTypeError(
+            f"--async-depth must be in [1, 4], got {value}."
+        )
+    return value
+
+
 def build_vision_parser(backend: VisionBackend, task: str) -> argparse.ArgumentParser:
     """Build the shared CLI parser for a vision task on ``backend``."""
     parser = argparse.ArgumentParser(
@@ -143,6 +159,28 @@ def build_vision_parser(backend: VisionBackend, task: str) -> argparse.ArgumentP
         help=(
             "Use the legacy compact synthetic demo model and generated conveyor "
             "clip instead of the real pretrained model/video."
+        ),
+    )
+    parser.add_argument(
+        "--execution-mode",
+        "--exec-mode",
+        dest="execution_mode",
+        choices=("async", "sync"),
+        default="async",
+        help=(
+            "Inference execution mode (default: async). 'async' uses each "
+            "backend's native async API and pipelines up to --async-depth frames "
+            "in headless mode; 'sync' uses the legacy synchronous per-frame call."
+        ),
+    )
+    parser.add_argument(
+        "--async-depth",
+        type=_async_depth_arg,
+        default=2,
+        help=(
+            "Maximum in-flight frames for the headless async pipeline (1..4, "
+            "default: 2). Ignored in sync mode and GUI mode (GUI still uses the "
+            "native async API per frame)."
         ),
     )
     parser.add_argument(
@@ -227,6 +265,19 @@ def _validate_vision_args(
         raise ValueError(
             f"--gui-auto-close-ms must be >= 0, got {args.gui_auto_close_ms}."
         )
+    exec_mode = str(getattr(args, "execution_mode", "async")).strip().lower()
+    if exec_mode not in ("async", "sync"):
+        raise ValueError(
+            f"--execution-mode must be 'async' or 'sync', got {args.execution_mode!r}."
+        )
+    try:
+        async_depth = int(getattr(args, "async_depth", 2))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"--async-depth must be an integer in [1, 4], got {getattr(args, 'async_depth', None)!r}."
+        ) from exc
+    if async_depth < 1 or async_depth > 4:
+        raise ValueError(f"--async-depth must be in [1, 4], got {async_depth}.")
     if not math.isfinite(args.conf_threshold) or args.conf_threshold < 0.0:
         raise ValueError(
             f"--conf-threshold must be finite and >= 0, got {args.conf_threshold}."
@@ -527,6 +578,104 @@ def decode_and_overlay(
     return overlay
 
 
+def _preprocess_frame(
+    task: str, real_mode: bool, frame: np.ndarray
+) -> tuple[np.ndarray, Any]:
+    if real_mode:
+        return preprocess_real_frame(task, frame)
+    return to_model_input(frame, MODEL_INPUT_SIZE), None
+
+
+def _wait_async_handle(handle: Any, timeout: float | None = None) -> Any:
+    if handle is None:
+        raise RuntimeError("Async inference returned no result handle.")
+    wait_fn = getattr(handle, "wait", None)
+    if not callable(wait_fn):
+        raise TypeError(
+            "Async inference handle must expose a callable wait(timeout=None) method."
+        )
+    if timeout is None:
+        return wait_fn()
+    try:
+        return wait_fn(timeout=timeout)
+    except TypeError:
+        return wait_fn()
+
+
+def _dispose_async_handle(handle: Any) -> None:
+    """Best-effort cancel/wait for a pending handle on error/unwind paths."""
+    if handle is None:
+        return
+    cancel_fn = getattr(handle, "cancel", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn()
+        except Exception:
+            pass
+    wait_fn = getattr(handle, "wait", None)
+    if callable(wait_fn):
+        try:
+            wait_fn()
+        except Exception:
+            pass
+
+
+@dataclass
+class _PendingVisionFrame:
+    frame: np.ndarray
+    model_input: np.ndarray
+    meta: Any
+    handle: Any
+    submit_time: float
+
+
+def _submit_async_frame(
+    task: str,
+    real_mode: bool,
+    model: OpenVisionModel,
+    frame: np.ndarray,
+) -> _PendingVisionFrame:
+    if model.run_async is None:
+        raise RuntimeError("Backend model does not support async execution.")
+    model_input, meta = _preprocess_frame(task, real_mode, frame)
+    t0 = time.perf_counter()
+    handle = model.run_async(model_input)
+    if handle is None or not callable(getattr(handle, "wait", None)):
+        raise TypeError(
+            "model.run_async() must return a handle with a callable wait() method."
+        )
+    return _PendingVisionFrame(
+        frame=frame,
+        model_input=model_input,
+        meta=meta,
+        handle=handle,
+        submit_time=t0,
+    )
+
+
+def _finish_async_frame(
+    task: str,
+    real_mode: bool,
+    pending: _PendingVisionFrame,
+    tracker: VisionTracker,
+    conf_threshold: float,
+    iou_threshold: float,
+) -> tuple[np.ndarray, float]:
+    output = _wait_async_handle(pending.handle)
+    infer_ms = max(0.0, (time.perf_counter() - pending.submit_time) * 1000.0)
+    overlay = decode_and_overlay(
+        task,
+        real_mode,
+        pending.frame,
+        output,
+        pending.meta,
+        tracker,
+        conf_threshold,
+        iou_threshold,
+    )
+    return overlay, infer_ms
+
+
 def make_frame_processor(
     task: str,
     real_mode: bool,
@@ -534,14 +683,23 @@ def make_frame_processor(
     tracker: VisionTracker,
     conf_threshold: float,
     iou_threshold: float,
+    execution_mode: str = "sync",
 ):
+    mode = str(execution_mode).strip().lower()
+    if mode not in ("sync", "async"):
+        raise ValueError(
+            f"execution_mode must be 'sync' or 'async', got {execution_mode!r}."
+        )
+    use_async = mode == "async" and model.run_async is not None
+
     def process_frame(frame: np.ndarray) -> tuple[np.ndarray, float]:
-        if real_mode:
-            model_input, meta = preprocess_real_frame(task, frame)
-        else:
-            model_input, meta = to_model_input(frame, MODEL_INPUT_SIZE), None
+        model_input, meta = _preprocess_frame(task, real_mode, frame)
         t0 = time.perf_counter()
-        output = model.run(model_input)
+        if use_async:
+            handle = model.run_async(model_input)
+            output = _wait_async_handle(handle)
+        else:
+            output = model.run(model_input)
         infer_ms = (time.perf_counter() - t0) * 1000.0
         overlay = decode_and_overlay(
             task,
@@ -566,13 +724,20 @@ def _summary_line(
     mode_label: str,
     model: OpenVisionModel,
     fields: Sequence[tuple[str, Any]],
+    exec_mode: str | None = None,
 ) -> str:
     parts = [
         f"[{tag}]",
         f"mode={mode_label}",
-        f"backend={model.backend}",
-        f"device={model.device}",
     ]
+    if exec_mode is not None:
+        parts.append(f"exec_mode={exec_mode}")
+    parts.extend(
+        [
+            f"backend={model.backend}",
+            f"device={model.device}",
+        ]
+    )
     parts.extend(f"{key}={value}" for key, value in model.summary_fields)
     parts.extend(f"{key}={value}" for key, value in fields)
     return " ".join(parts)
@@ -589,6 +754,8 @@ def _run_headless(
     tracker: VisionTracker,
     frame_processor,
     mode_label: str,
+    execution_mode: str = "sync",
+    async_depth: int = 2,
 ) -> dict[str, Any]:
     if output_video is None:
         raise RuntimeError("Headless vision mode requires an output video path.")
@@ -597,6 +764,12 @@ def _run_headless(
     writer = None
     infer_times_ms: list[float] = []
     frames_processed = 0
+    real_mode = mode_label != "synthetic"
+    async_mode = execution_mode == "async" and model.run_async is not None
+    effective_depth = max(1, int(async_depth)) if async_mode else 1
+    conf_threshold = float(args.conf_threshold)
+    iou_threshold = float(args.iou_threshold)
+    pending_frames: deque[_PendingVisionFrame] = deque()
 
     try:
         reader = open_video_reader(input_video)
@@ -615,12 +788,57 @@ def _run_headless(
             raise RuntimeError(f"No frames to process for {input_video}")
 
         writer = open_video_writer(output_video, width, height, video_fps)
-        for idx in range(frames_to_run):
-            frame = reader.read_frame(idx)
-            overlay, infer_ms = frame_processor(frame)
-            writer.write_frame(overlay)
-            infer_times_ms.append(float(infer_ms))
-            frames_processed += 1
+        pipeline_start = time.perf_counter()
+        try:
+            for idx in range(frames_to_run):
+                frame = reader.read_frame(idx)
+                if async_mode:
+                    pending = _submit_async_frame(task, real_mode, model, frame)
+                    pending_frames.append(pending)
+                    if len(pending_frames) >= effective_depth:
+                        done = pending_frames.popleft()
+                        try:
+                            overlay, infer_ms = _finish_async_frame(
+                                task,
+                                real_mode,
+                                done,
+                                tracker,
+                                conf_threshold,
+                                iou_threshold,
+                            )
+                            writer.write_frame(overlay)
+                        except BaseException:
+                            _dispose_async_handle(done.handle)
+                            raise
+                        infer_times_ms.append(float(infer_ms))
+                        frames_processed += 1
+                else:
+                    overlay, infer_ms = frame_processor(frame)
+                    writer.write_frame(overlay)
+                    infer_times_ms.append(float(infer_ms))
+                    frames_processed += 1
+            while pending_frames:
+                done = pending_frames.popleft()
+                try:
+                    overlay, infer_ms = _finish_async_frame(
+                        task,
+                        real_mode,
+                        done,
+                        tracker,
+                        conf_threshold,
+                        iou_threshold,
+                    )
+                    writer.write_frame(overlay)
+                except BaseException:
+                    _dispose_async_handle(done.handle)
+                    raise
+                infer_times_ms.append(float(infer_ms))
+                frames_processed += 1
+            elapsed_s = max(0.0, time.perf_counter() - pipeline_start)
+        except BaseException:
+            while pending_frames:
+                _dispose_async_handle(pending_frames.popleft().handle)
+            raise
     finally:
         if writer is not None:
             writer.close()
@@ -633,15 +851,24 @@ def _run_headless(
     n = max(1, frames_processed)
     avg_infer_ms = float(sum(infer_times_ms) / n) if infer_times_ms else 0.0
     infer_fps = (1000.0 / avg_infer_ms) if avg_infer_ms > 0.0 else 0.0
+    throughput_fps = (
+        float(frames_processed) / elapsed_s
+        if elapsed_s > 0.0 and frames_processed > 0
+        else 0.0
+    )
     print(
         _summary_line(
             tag=tag,
             mode_label=mode_label,
+            exec_mode=execution_mode,
             model=model,
             fields=(
+                ("async_depth", effective_depth),
                 ("frames", frames_processed),
                 ("avg_infer_ms", f"{avg_infer_ms:.2f}"),
-                ("fps", f"{infer_fps:.1f}"),
+                ("fps", f"{throughput_fps:.1f}"),
+                ("infer_fps", f"{infer_fps:.1f}"),
+                ("elapsed_s", f"{elapsed_s:.2f}"),
                 ("model", model.model_path),
                 ("output", output_video),
             ),
@@ -651,12 +878,17 @@ def _run_headless(
     result: dict[str, Any] = {
         "task": task,
         "mode": mode_label,
+        "exec_mode": execution_mode,
+        "execution_mode": execution_mode,
+        "async_depth": effective_depth,
         "backend": model.backend,
         "device": model.device,
         "frames": frames_processed,
         "frames_processed": frames_processed,
         "avg_infer_ms": avg_infer_ms,
-        "fps": infer_fps,
+        "fps": throughput_fps,
+        "infer_fps": infer_fps,
+        "elapsed_s": elapsed_s,
         "last_info": tracker.last_info,
         "output": output_video,
         "model": model.model_path,
@@ -675,6 +907,7 @@ def _run_gui(
     tracker: VisionTracker,
     frame_processor,
     mode_label: str,
+    execution_mode: str = "sync",
 ) -> dict[str, Any]:
     reader = None
     writer = None
@@ -708,6 +941,7 @@ def _run_gui(
             "Model": model.display_name,
             "Backend": model.backend_label,
             "Device": model.device,
+            "Exec": execution_mode,
             "Task": f"{task} ({mode_label})",
             "Video": (
                 f"{input_video.name} ({width}x{height}, {frame_count} frames "
@@ -753,9 +987,11 @@ def _run_gui(
         _summary_line(
             tag=tag,
             mode_label=mode_label,
+            exec_mode=execution_mode,
             model=model,
             fields=(
                 ("gui", "live"),
+                ("async_depth", 1),
                 ("frames_processed", frames_processed),
                 ("loops_completed", loops_completed),
                 ("avg_infer_ms", f"{avg_infer_ms:.2f}"),
@@ -771,6 +1007,9 @@ def _run_gui(
     result: dict[str, Any] = {
         "task": task,
         "mode": mode_label,
+        "exec_mode": execution_mode,
+        "execution_mode": execution_mode,
+        "async_depth": 1,
         "backend": model.backend,
         "device": model.device,
         "frames": frames_processed,
@@ -800,6 +1039,23 @@ def _run_vision_inference(
 ) -> dict[str, Any]:
     real_mode = not synthetic_mode
     mode_label = "synthetic" if synthetic_mode else "real"
+    requested_exec_mode = str(getattr(args, "execution_mode", "async")).strip().lower()
+    if requested_exec_mode not in ("async", "sync"):
+        raise ValueError(
+            f"--execution-mode must be 'async' or 'sync', got {requested_exec_mode!r}."
+        )
+    requested_depth = int(getattr(args, "async_depth", 2))
+    if requested_depth < 1 or requested_depth > 4:
+        raise ValueError(f"--async-depth must be in [1, 4], got {requested_depth}.")
+    gui_selected = bool(getattr(args, "gui", False))
+    startup_depth = (
+        1 if (requested_exec_mode != "async" or gui_selected) else requested_depth
+    )
+    print(
+        f"[{backend.tag}-{task}] execution_mode={requested_exec_mode} "
+        f"async_depth={startup_depth} gui={gui_selected}",
+        flush=True,
+    )
     hw_dir, hw_config = backend.resolve_hardware(args)
     model = backend.open_model(
         task,
@@ -812,6 +1068,16 @@ def _run_vision_inference(
         mode_label,
     )
     try:
+        resolved_exec_mode = requested_exec_mode
+        if resolved_exec_mode == "async" and model.run_async is None:
+            print(
+                f"[{backend.tag}-{task}] warning: backend model does not expose "
+                "run_async(); falling back to synchronous execution.",
+                file=sys.stderr,
+                flush=True,
+            )
+            resolved_exec_mode = "sync"
+        effective_depth = requested_depth if resolved_exec_mode == "async" else 1
         tracker = VisionTracker(task, real_mode)
         frame_processor = make_frame_processor(
             task,
@@ -820,6 +1086,7 @@ def _run_vision_inference(
             tracker,
             float(args.conf_threshold),
             float(args.iou_threshold),
+            execution_mode=resolved_exec_mode,
         )
         if args.gui:
             return _run_gui(
@@ -831,6 +1098,7 @@ def _run_vision_inference(
                 tracker,
                 frame_processor,
                 mode_label,
+                execution_mode=resolved_exec_mode,
             )
         return _run_headless(
             task,
@@ -841,6 +1109,8 @@ def _run_vision_inference(
             tracker,
             frame_processor,
             mode_label,
+            execution_mode=resolved_exec_mode,
+            async_depth=effective_depth,
         )
     finally:
         model.close_model()

@@ -18,6 +18,7 @@ never calls the lower-level C runtime API directly.
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
 import json
 import os
@@ -25,6 +26,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 from typing import Any
 
 import numpy as np
@@ -64,6 +66,7 @@ LITENPU_DTYPE_INT8 = 1
 LITENPU_DTYPE_UINT8 = 2
 LITENPU_DTYPE_INT32 = 4
 LITENPU_DTYPE_FP32 = 9
+LITENPU_ERR_HAL_TIMEOUT = -13
 LITENPU_DTYPE_NAMES: dict[int, str] = {
     1: "INT8",
     2: "UINT8",
@@ -75,6 +78,23 @@ LITENPU_DTYPE_NAMES: dict[int, str] = {
     8: "BF16",
     9: "FP32",
 }
+
+
+class LitenpuAsyncHandle(ctypes.Structure):
+    """``litenpu_async_handle_t`` (32 bytes, frozen public ABI)."""
+
+    _fields_ = [
+        ("handle_id", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 3),
+    ]
+
+
+if ctypes.sizeof(LitenpuAsyncHandle) != 32:
+    raise ImportError(
+        f"ABI layout mismatch for LitenpuAsyncHandle: ctypes size "
+        f"{ctypes.sizeof(LitenpuAsyncHandle)} != expected 32."
+    )
+
 
 _LIB_CACHE: dict[tuple[str, int, int], ctypes.CDLL] = {}
 
@@ -320,6 +340,47 @@ def _configure_library(lib: ctypes.CDLL) -> None:
     ]
     lib.litenpu_et_bridge_run_i32.restype = c_int
 
+    p_async_handle = ctypes.POINTER(LitenpuAsyncHandle)
+    if hasattr(lib, "litenpu_et_bridge_run_async_f32"):
+        lib.litenpu_et_bridge_run_async_f32.argtypes = [
+            c_void_p,
+            p_float,
+            c_size_t,
+            p_int64,
+            c_uint32,
+            p_float,
+            c_size_t,
+            p_int64,
+            c_uint32,
+            p_size_t,
+            p_async_handle,
+        ]
+        lib.litenpu_et_bridge_run_async_f32.restype = c_int
+    if hasattr(lib, "litenpu_et_bridge_run_async_i32"):
+        lib.litenpu_et_bridge_run_async_i32.argtypes = [
+            c_void_p,
+            p_int32,
+            c_size_t,
+            p_int64,
+            c_uint32,
+            p_float,
+            c_size_t,
+            p_int64,
+            c_uint32,
+            p_size_t,
+            p_async_handle,
+        ]
+        lib.litenpu_et_bridge_run_async_i32.restype = c_int
+    if hasattr(lib, "litenpu_et_bridge_poll"):
+        lib.litenpu_et_bridge_poll.argtypes = [c_void_p, p_async_handle]
+        lib.litenpu_et_bridge_poll.restype = c_int
+    if hasattr(lib, "litenpu_et_bridge_wait"):
+        lib.litenpu_et_bridge_wait.argtypes = [c_void_p, p_async_handle, c_uint32]
+        lib.litenpu_et_bridge_wait.restype = c_int
+    if hasattr(lib, "litenpu_et_bridge_cancel"):
+        lib.litenpu_et_bridge_cancel.argtypes = [c_void_p, p_async_handle]
+        lib.litenpu_et_bridge_cancel.restype = c_int
+
     if hasattr(lib, "litenpu_et_bridge_last_open_error"):
         lib.litenpu_et_bridge_last_open_error.argtypes = []
         lib.litenpu_et_bridge_last_open_error.restype = ctypes.c_char_p
@@ -379,6 +440,55 @@ def _normalize_input_dtype(input_dtype: str) -> str:
     )
 
 
+class EtAsyncResult:
+    """Handle returned by :meth:`EtModel.run_async`.
+
+    The actual ``LiteNPUBackend::execute_async`` / ``poll`` / ``wait`` calls
+    run on one of ``EtModel``'s persistent worker threads because the adapter
+    owns async handles in a per-calling-thread execution context (TLS). Waiting
+    here returns the float32 output array in frame order and releases the
+    worker for the next request.
+    """
+
+    def __init__(
+        self,
+        model: "EtModel",
+        future: Future,
+        cancel_event: threading.Event,
+    ) -> None:
+        self._model = model
+        self._future = future
+        self._cancel_event = cancel_event
+
+    def wait(self, timeout: float | None = None) -> np.ndarray:
+        """Wait for completion and return the float32 output array."""
+        try:
+            if timeout is None:
+                return self._future.result()
+            return self._future.result(timeout=float(timeout))
+        finally:
+            if self._future.done():
+                self._model._forget_future(self._future)
+
+    def cancel(self) -> bool:
+        """Request best-effort cancellation.
+
+        Queued requests are cancelled directly via the future; already-running
+        requests are signalled via the cancel event and the worker attempts the
+        native ``cancel`` on its owning TLS context at its next wait timeout.
+        Returns ``True`` when cancellation was requested (request was still
+        pending) and ``False`` if the request had already completed.
+        """
+        if self._future.done():
+            return False
+        self._cancel_event.set()
+        try:
+            self._future.cancel()
+        except Exception:
+            pass
+        return True
+
+
 class EtModel:
     """Single-input/single-output LPU model executed through `LiteNPUBackend`."""
 
@@ -394,6 +504,7 @@ class EtModel:
         work_dir: str | Path | None = None,
         rebuild_bridge: bool = False,
         input_dtype: str = "float32",
+        async_workers: int = 4,
     ) -> None:
         self._closed = True
         self._handle: int | None = None
@@ -401,6 +512,14 @@ class EtModel:
         self._blob = b""
         self._buf: Any = None
         self.io_info: dict[str, Any] | None = None
+        self._async_workers = int(async_workers)
+        if self._async_workers < 1 or self._async_workers > 4:
+            raise ValueError(
+                f"async_workers must be in [1, 4], got {async_workers!r}."
+            )
+        self._executor: ThreadPoolExecutor | None = None
+        self._executor_lock = threading.Lock()
+        self._pending_requests: dict[Future, threading.Event] = {}
 
         self.blob_path = Path(blob_path).expanduser().resolve()
         if not self.blob_path.is_file():
@@ -583,12 +702,9 @@ class EtModel:
             return ""
         return _decode_c_string(raw)
 
-    def run(self, input_array: np.ndarray) -> np.ndarray:
-        """Run one inference and return the float32 output reshaped to ``output_shape``."""
+    def _prepare_input(self, input_array: np.ndarray) -> np.ndarray:
         if self.closed:
             raise RuntimeError("EtModel is closed.")
-        assert self._lib is not None and self._handle is not None
-
         if self.input_dtype == "float32":
             arr = np.ascontiguousarray(input_array, dtype=np.float32)
         else:
@@ -602,6 +718,23 @@ class EtModel:
             raise ValueError(
                 f"Input element count mismatch: got {int(arr.size)}, expected {self._in_elems}."
             )
+        return arr
+
+    def _forget_future(self, future: Future) -> None:
+        lock = getattr(self, "_executor_lock", None)
+        if lock is None:
+            return
+        with lock:
+            pending = getattr(self, "_pending_requests", None)
+            if pending is not None:
+                pending.pop(future, None)
+
+    def run(self, input_array: np.ndarray) -> np.ndarray:
+        """Run one inference and return the float32 output reshaped to ``output_shape``."""
+        if self.closed:
+            raise RuntimeError("EtModel is closed.")
+        assert self._lib is not None and self._handle is not None
+        arr = self._prepare_input(input_array)
 
         out = np.zeros(self.output_shape, dtype=np.float32)
         out_elems_out = ctypes.c_size_t(0)
@@ -651,12 +784,182 @@ class EtModel:
             )
         return out
 
+    def _run_async_on_worker(
+        self,
+        arr: np.ndarray,
+        out: np.ndarray,
+        cancel_event: threading.Event,
+    ) -> np.ndarray:
+        """Worker-thread body: submit ``execute_async`` and wait on this TLS context."""
+        lib = self._lib
+        handle = self._handle
+        if lib is None or handle is None:
+            raise RuntimeError("EtModel is closed.")
+        submit_fn = getattr(lib, "litenpu_et_bridge_run_async_f32", None)
+        if self.input_dtype != "float32":
+            submit_fn = getattr(lib, "litenpu_et_bridge_run_async_i32", None)
+        wait_fn = getattr(lib, "litenpu_et_bridge_wait", None)
+        cancel_fn = getattr(lib, "litenpu_et_bridge_cancel", None)
+        if submit_fn is None or wait_fn is None or cancel_fn is None:
+            raise RuntimeError(
+                "ExecuTorch bridge library does not expose the async ABI; rebuild "
+                "liblitenpu_et_bridge.so (pass --rebuild-bridge)."
+            )
+
+        out_elems_out = ctypes.c_size_t(0)
+        async_handle = LitenpuAsyncHandle()
+        out_ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        if self.input_dtype == "float32":
+            in_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        else:
+            in_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        rc = int(
+            submit_fn(
+                ctypes.c_void_p(handle),
+                in_ptr,
+                ctypes.c_size_t(int(arr.size)),
+                self._in_shape_c,
+                ctypes.c_uint32(len(self.input_shape)),
+                out_ptr,
+                ctypes.c_size_t(int(out.size)),
+                self._out_shape_c,
+                ctypes.c_uint32(len(self.output_shape)),
+                ctypes.byref(out_elems_out),
+                ctypes.byref(async_handle),
+            )
+        )
+        if rc != 0:
+            detail = _decode_c_string(
+                lib.litenpu_et_bridge_last_error(ctypes.c_void_p(handle))
+            )
+            raise RuntimeError(
+                f"ExecuTorch LiteNPU async submit failed (rc={rc}): "
+                f"{detail or 'unknown error'}"
+            )
+        if int(out_elems_out.value) != int(out.size):
+            raise RuntimeError(
+                f"ExecuTorch LiteNPU bridge returned {int(out_elems_out.value)} output "
+                f"elements, expected {int(out.size)}."
+            )
+
+        while True:
+            wait_rc = int(
+                wait_fn(
+                    ctypes.c_void_p(handle),
+                    ctypes.byref(async_handle),
+                    ctypes.c_uint32(1000),
+                )
+            )
+            if wait_rc == 0:
+                return out
+            if wait_rc == LITENPU_ERR_HAL_TIMEOUT:
+                if cancel_event.is_set():
+                    cancel_rc = int(
+                        cancel_fn(
+                            ctypes.c_void_p(handle),
+                            ctypes.byref(async_handle),
+                        )
+                    )
+                    if cancel_rc == 0:
+                        # Reap the cancelled slot state on this thread's context.
+                        try:
+                            wait_fn(
+                                ctypes.c_void_p(handle),
+                                ctypes.byref(async_handle),
+                                ctypes.c_uint32(1000),
+                            )
+                        except Exception:
+                            pass
+                        raise RuntimeError("ExecuTorch LiteNPU async inference cancelled")
+                continue
+            detail = _decode_c_string(
+                lib.litenpu_et_bridge_last_error(ctypes.c_void_p(handle))
+            )
+            raise RuntimeError(
+                f"ExecuTorch LiteNPU async inference failed (rc={wait_rc}): "
+                f"{detail or 'unknown error'}"
+            )
+
+    def run_async(self, input_array: np.ndarray) -> EtAsyncResult:
+        """Submit one inference on a worker thread using the native async ABI.
+
+        Up to ``async_workers`` requests can be in flight concurrently; each
+        persistent worker thread owns its own adapter execution context (TLS).
+        Input validation runs synchronously before submission so shape/dtype
+        errors fail fast. Output/input buffers remain alive in the worker until
+        the request completes.
+        """
+        if self.closed:
+            raise RuntimeError("EtModel is closed.")
+        arr = self._prepare_input(input_array)
+        async_symbol = (
+            "litenpu_et_bridge_run_async_f32"
+            if self.input_dtype == "float32"
+            else "litenpu_et_bridge_run_async_i32"
+        )
+        for symbol in (
+            async_symbol,
+            "litenpu_et_bridge_wait",
+            "litenpu_et_bridge_cancel",
+        ):
+            if not hasattr(self._lib, symbol):
+                raise RuntimeError(
+                    "ExecuTorch bridge library does not expose the async ABI "
+                    f"({symbol} missing); rebuild liblitenpu_et_bridge.so "
+                    "(pass --rebuild-bridge)."
+                )
+        out = np.zeros(self.output_shape, dtype=np.float32)
+        cancel_event = threading.Event()
+        with self._executor_lock:
+            if self.closed:
+                raise RuntimeError("EtModel is closed.")
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=self._async_workers,
+                    thread_name_prefix="litenpu-et-async",
+                )
+            future = self._executor.submit(
+                self._run_async_on_worker, arr, out, cancel_event
+            )
+            self._pending_requests[future] = cancel_event
+        return EtAsyncResult(self, future, cancel_event)
+
     def close(self) -> None:
         """Destroy the backend handle and release resources (idempotent)."""
+        self._closed = True
+        lock = getattr(self, "_executor_lock", None)
+        executor: ThreadPoolExecutor | None = None
+        pending: list[tuple[Future, threading.Event]] = []
+        if lock is not None:
+            with lock:
+                executor = getattr(self, "_executor", None)
+                self._executor = None
+                pending = list(getattr(self, "_pending_requests", {}).items())
+        else:
+            executor = getattr(self, "_executor", None)
+            self._executor = None
+        if executor is not None:
+            for future, cancel_event in pending:
+                try:
+                    cancel_event.set()
+                except Exception:
+                    pass
+                try:
+                    future.cancel()
+                except Exception:
+                    pass
+            try:
+                executor.shutdown(wait=True)
+            except Exception:
+                pass
+        if lock is not None:
+            with lock:
+                pending_map = getattr(self, "_pending_requests", None)
+                if pending_map is not None:
+                    pending_map.clear()
         handle = getattr(self, "_handle", None)
         lib = getattr(self, "_lib", None)
         self._handle = None
-        self._closed = True
         if handle is not None and lib is not None:
             try:
                 lib.litenpu_et_bridge_close(ctypes.c_void_p(handle))
@@ -684,6 +987,7 @@ __all__ = [
     "BRIDGE_LIBRARY_NAME",
     "DEFAULT_DEVICE_URI",
     "DEFAULT_FALLBACK_POLICY",
+    "EtAsyncResult",
     "EtModel",
     "FALLBACK_POLICIES",
     "FALLBACK_POLICY_CODES",
@@ -691,6 +995,7 @@ __all__ = [
     "LITENPU_DTYPE_INT32",
     "LITENPU_DTYPE_FP32",
     "LITENPU_DTYPE_UINT8",
+    "LitenpuAsyncHandle",
     "ensure_bridge_library",
     "load_bridge_library",
 ]

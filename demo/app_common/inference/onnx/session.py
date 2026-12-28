@@ -24,10 +24,12 @@ The module is imported as ``litenpu.demo.app_common.inference.onnx.session``.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any
 
 from ..common.hardware import resolve_hardware
@@ -377,6 +379,109 @@ def partition_and_cache_onnx(
 
 # ONNX Runtime session -----------------------------------------------------------------------------
 
+class OrtAsyncResult:
+    """Waitable result for :meth:`OrtModel.run_feed_async`.
+
+    Native ORT ``InferenceSession.run_async`` callbacks run on an ORT C++ thread;
+    the callback stores outputs or the error string and signals an event. The
+    fallback path (when ``run_async`` is unavailable) runs synchronous
+    ``session.run`` on a bounded thread pool and uses the same wait interface.
+    """
+
+    def __init__(
+        self,
+        session: Any,
+        feed_ref: Any,
+        ort_feed: Mapping[str, Any],
+    ) -> None:
+        self._session = session
+        self._feed_ref = feed_ref
+        self._ort_feed = dict(ort_feed)
+        self._event = threading.Event()
+        self._outputs: list[np.ndarray] | None = None
+        self._error: BaseException | None = None
+        self._future: Future | None = None
+        self._lock = threading.Lock()
+
+    def _complete(
+        self,
+        outputs: list[np.ndarray] | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        with self._lock:
+            self._outputs = outputs
+            self._error = error
+            self._ort_feed = {}
+            self._feed_ref = None
+        self._event.set()
+
+    def _native_callback(self, results: Any, _user_data: Any, err: str) -> None:
+        try:
+            if err:
+                self._complete(
+                    error=RuntimeError(f"ONNX Runtime async inference failed: {err}")
+                )
+                return
+            outputs = [np.asarray(out) for out in (results or [])]
+            self._complete(outputs=outputs)
+        except BaseException as exc:  # Never let an exception cross into ORT C++
+            try:
+                self._complete(error=exc)
+            except BaseException:
+                self._event.set()
+
+    def _bind_fallback_future(self, future: Future) -> None:
+        self._future = future
+
+        def _done(done_future: Future) -> None:
+            try:
+                raw_outputs = done_future.result()
+                outputs = [np.asarray(out) for out in raw_outputs]
+                self._complete(outputs=outputs)
+            except BaseException as exc:
+                self._complete(error=exc)
+
+        try:
+            future.add_done_callback(_done)
+        except BaseException as exc:
+            self._complete(error=exc)
+
+    def wait(self, timeout: float | None = None) -> list[np.ndarray]:
+        """Wait for completion and return all output arrays in model order."""
+        if not self._event.wait(timeout=timeout):
+            raise TimeoutError("Timed out waiting for ONNX Runtime async inference.")
+        if self._error is not None:
+            raise self._error
+        outputs = self._outputs
+        return list(outputs) if outputs is not None else []
+
+    def cancel(self) -> bool:
+        """Best-effort cancellation (only queued fallback work can be cancelled)."""
+        future = self._future
+        if future is None:
+            return False
+        try:
+            return bool(future.cancel())
+        except Exception:
+            return False
+
+
+class _FirstOutputOrtAsyncResult:
+    """Single-output wrapper matching the vision demo async handle protocol."""
+
+    def __init__(self, inner: OrtAsyncResult) -> None:
+        self._inner = inner
+
+    def wait(self, timeout: float | None = None) -> np.ndarray:
+        outputs = self._inner.wait(timeout=timeout)
+        if not outputs:
+            raise RuntimeError("ONNX Runtime returned no outputs.")
+        return outputs[0]
+
+    def cancel(self) -> bool:
+        return self._inner.cancel()
+
+
 class OrtModel:
     """Thin wrapper around an ``onnxruntime.InferenceSession`` with LiteNPU custom ops.
 
@@ -396,6 +501,10 @@ class OrtModel:
         fallback_policy: str = DEFAULT_FALLBACK_POLICY,
         require_custom_ops: bool = True,
     ) -> None:
+        self._fallback_executor: ThreadPoolExecutor | None = None
+        self._fallback_executor_lock = threading.Lock()
+        self._native_async_disabled = False
+        self._native_async_disabled_reason = ""
         self.model_path = Path(partitioned_model_path).expanduser().resolve()
         if not self.model_path.is_file():
             raise FileNotFoundError(f"Partitioned ONNX model not found: {self.model_path}")
@@ -523,8 +632,7 @@ class OrtModel:
         model.hw_config = cfg
         return model
 
-    def run_feed(self, feed: Mapping[str, Any]) -> list[np.ndarray]:
-        """Run the session with an explicit input feed dict and return all outputs."""
+    def _prepare_feed(self, feed: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(feed, Mapping):
             raise TypeError(f"run_feed expects a mapping of input name -> array, got {type(feed).__name__}")
         if not feed:
@@ -546,8 +654,91 @@ class OrtModel:
                 ort_feed[name] = np.ascontiguousarray(value)
             else:
                 ort_feed[name] = value
-        outputs = self.session.run(self.output_names, ort_feed)
+        return ort_feed
+
+    def _session_for_run(self):
+        session = getattr(self, "session", None)
+        if session is None:
+            raise RuntimeError("OrtModel is closed.")
+        return session
+
+    def run_feed(self, feed: Mapping[str, Any]) -> list[np.ndarray]:
+        """Run the session with an explicit input feed dict and return all outputs."""
+        ort_feed = self._prepare_feed(feed)
+        session = self._session_for_run()
+        outputs = session.run(self.output_names, ort_feed)
         return [np.asarray(out) for out in outputs]
+
+    def _fallback_run_feed(
+        self, session: Any, ort_feed: Mapping[str, Any]
+    ) -> list[np.ndarray]:
+        outputs = session.run(self.output_names, dict(ort_feed))
+        return [np.asarray(out) for out in outputs]
+
+    def _ensure_fallback_executor(self) -> ThreadPoolExecutor:
+        with self._fallback_executor_lock:
+            if self._fallback_executor is None:
+                self._fallback_executor = ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix="litenpu-ort-async",
+                )
+            return self._fallback_executor
+
+    @staticmethod
+    def _is_native_async_unsupported_error(exc: BaseException) -> bool:
+        """Only classify genuine capability/not-supported errors as permanent."""
+        if isinstance(exc, (AttributeError, NotImplementedError)):
+            return True
+        text = str(exc).strip().lower()
+        if not text:
+            return False
+        markers = (
+            "not supported",
+            "unsupported",
+            "not implemented",
+            "not available",
+            "unavailable",
+            "does not support",
+        )
+        return any(marker in text for marker in markers)
+
+    def run_feed_async(self, feed: Mapping[str, Any]) -> OrtAsyncResult:
+        """Submit an explicit input feed asynchronously and return a waitable result.
+
+        Uses ``InferenceSession.run_async`` when available (native ORT async
+        execution; multiple concurrent submissions on the same session are
+        supported by ORT). If native ``run_async`` is missing or reports a
+        genuine capability/not-supported error, falls back to a bounded thread
+        pool calling synchronous ``session.run`` while preserving the exact same
+        waitable contract. Malformed input and transient submission errors are
+        propagated directly without disabling native async for the session.
+        """
+        ort_feed = self._prepare_feed(feed)
+        session = self._session_for_run()
+        result = OrtAsyncResult(session, feed, ort_feed)
+        native_run_async = getattr(session, "run_async", None)
+        if callable(native_run_async) and not self._native_async_disabled:
+            try:
+                native_run_async(
+                    self.output_names,
+                    ort_feed,
+                    result._native_callback,
+                    result,
+                )
+                return result
+            except Exception as exc:
+                if not self._is_native_async_unsupported_error(exc):
+                    raise
+                # Native async unsupported for this session/provider; switch
+                # permanently to the thread-pool fallback.
+                self._native_async_disabled = True
+                self._native_async_disabled_reason = str(exc)
+        executor = self._ensure_fallback_executor()
+        future = executor.submit(
+            self._fallback_run_feed, session, dict(ort_feed)
+        )
+        result._bind_fallback_future(future)
+        return result
 
     def run(self, input_array: Any) -> np.ndarray:
         """Run a single-input model and return its first output as a NumPy array."""
@@ -565,6 +756,21 @@ class OrtModel:
             raise RuntimeError("ONNX Runtime returned no outputs.")
         return outputs[0]
 
+    def run_async(self, input_array: Any) -> _FirstOutputOrtAsyncResult:
+        """Submit a single-input model asynchronously; wait() returns first output."""
+        if len(self.input_names) != 1:
+            raise ValueError(
+                f"OrtModel.run_async() requires a single-input model, but "
+                f"{self.model_path.name} has inputs {self.input_names}; use "
+                "run_feed_async(feed) instead."
+            )
+        if isinstance(input_array, Mapping):
+            inner = self.run_feed_async(input_array)
+        else:
+            arr = np.ascontiguousarray(input_array)
+            inner = self.run_feed_async({self.input_names[0]: arr})
+        return _FirstOutputOrtAsyncResult(inner)
+
     def close(self) -> None:
         """Release the underlying ONNX Runtime session reference (idempotent)."""
         session = getattr(self, "session", None)
@@ -573,6 +779,13 @@ class OrtModel:
                 del session
             finally:
                 self.session = None  # type: ignore[assignment]
+        executor = getattr(self, "_fallback_executor", None)
+        self._fallback_executor = None
+        if executor is not None:
+            try:
+                executor.shutdown(wait=True)
+            except Exception:
+                pass
 
 
 # CPU reference helper -----------------------------------------------------------------------------
@@ -654,6 +867,7 @@ __all__ = [
     "DEFAULT_DEVICE_URI",
     "DEFAULT_FALLBACK_POLICY",
     "FALLBACK_POLICIES",
+    "OrtAsyncResult",
     "OrtModel",
     "add_session_arguments",
     "cpu_reference_output",

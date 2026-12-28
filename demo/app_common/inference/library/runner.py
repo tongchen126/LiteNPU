@@ -184,6 +184,7 @@ class LibraryVisionBackend(VisionBackend):
             fallback_policy=args.fallback_policy,
             input_shape=input_shape,
             output_shape=output_shape,
+            max_async_contexts=max(2, min(4, int(getattr(args, "async_depth", 2)))),
         )
         device = lib_model.device_uri or args.device
         layers_part = (
@@ -202,6 +203,9 @@ class LibraryVisionBackend(VisionBackend):
 
         def run(model_input: np.ndarray) -> np.ndarray:
             return lib_model.run(model_input)
+
+        def run_async(model_input: np.ndarray):
+            return lib_model.run_async(model_input)
 
         display_name = model_display_label(
             task, args, model_path, real_mode=real_mode
@@ -228,6 +232,7 @@ class LibraryVisionBackend(VisionBackend):
                 "package": package_path,
                 "package_bytes": pkg_info["package_bytes"],
             },
+            run_async=run_async,
         )
 
 

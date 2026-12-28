@@ -19,6 +19,8 @@ from __future__ import annotations
 import ctypes
 import os
 from pathlib import Path
+import threading
+import time
 from typing import Any
 
 import numpy as np
@@ -38,6 +40,9 @@ DEFAULT_FALLBACK_POLICY: str = "auto_cpu"
 LITENPU_OK = 0
 LITENPU_ERR_NOT_FOUND = -22
 LITENPU_ERR_BACKEND = -24
+LITENPU_ERR_HAL_TIMEOUT = -13
+LITENPU_POLL_DONE = 1
+LITENPU_POLL_PENDING = 0
 
 # Frozen public `litenpu_dtype_t` / layout codes from `driver/include/litenpu.h`.
 LITENPU_DTYPE_INT8 = 1
@@ -179,6 +184,15 @@ class LitenpuRunStats(ctypes.Structure):
     ]
 
 
+class LitenpuAsyncHandle(ctypes.Structure):
+    """``litenpu_async_handle_t`` (32 bytes, frozen public ABI)."""
+
+    _fields_ = [
+        ("handle_id", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 3),
+    ]
+
+
 # Guard the frozen public ABI layouts verified against driver/include/litenpu.h.
 _ABI_SIZES: tuple[tuple[type[ctypes.Structure], int], ...] = (
     (LitenpuIoInfo, 64),
@@ -188,6 +202,7 @@ _ABI_SIZES: tuple[tuple[type[ctypes.Structure], int], ...] = (
     (LitenpuContextCfg, 128),
     (LitenpuTensorView, 144),
     (LitenpuRunStats, 56),
+    (LitenpuAsyncHandle, 32),
 )
 for _struct_type, _expected_size in _ABI_SIZES:
     if ctypes.sizeof(_struct_type) != _expected_size:
@@ -256,6 +271,7 @@ def _configure_library(lib: ctypes.CDLL) -> None:
     p_model_info = ctypes.POINTER(LitenpuModelInfo)
     p_tensor_view = ctypes.POINTER(LitenpuTensorView)
     p_run_stats = ctypes.POINTER(LitenpuRunStats)
+    p_async_handle = ctypes.POINTER(LitenpuAsyncHandle)
 
     lib.litenpu_strerror.argtypes = [c_int]
     lib.litenpu_strerror.restype = c_char_p
@@ -326,6 +342,31 @@ def _configure_library(lib: ctypes.CDLL) -> None:
         p_run_stats,
     ]
     lib.litenpu_context_run.restype = c_int
+
+    if hasattr(lib, "litenpu_context_run_async"):
+        lib.litenpu_context_run_async.argtypes = [
+            c_void_p,
+            p_tensor_view,
+            c_uint32,
+            p_tensor_view,
+            c_uint32,
+            p_async_handle,
+        ]
+        lib.litenpu_context_run_async.restype = c_int
+    if hasattr(lib, "litenpu_context_poll"):
+        lib.litenpu_context_poll.argtypes = [c_void_p, LitenpuAsyncHandle]
+        lib.litenpu_context_poll.restype = c_int
+    if hasattr(lib, "litenpu_context_wait"):
+        lib.litenpu_context_wait.argtypes = [
+            c_void_p,
+            LitenpuAsyncHandle,
+            c_uint32,
+            p_run_stats,
+        ]
+        lib.litenpu_context_wait.restype = c_int
+    if hasattr(lib, "litenpu_context_cancel"):
+        lib.litenpu_context_cancel.argtypes = [c_void_p, LitenpuAsyncHandle]
+        lib.litenpu_context_cancel.restype = c_int
 
     lib.litenpu_context_last_error.argtypes = [c_void_p]
     lib.litenpu_context_last_error.restype = c_char_p
@@ -405,6 +446,149 @@ def _decode_struct_name(raw_name: Any) -> str:
     return str(raw_name or "")
 
 
+def _stats_to_dict(stats: LitenpuRunStats) -> dict[str, int]:
+    return {
+        "elapsed_us": int(stats.elapsed_us),
+        "hw_cycles": int(stats.hw_cycles),
+        "stall_cycles": int(stats.stall_cycles),
+        "logical_ops": int(stats.logical_ops),
+        "padded_ops": int(stats.padded_ops),
+        "total_layers": int(stats.total_layers),
+        "hw_layers": int(stats.hw_layers),
+        "cpu_fallback_layers": int(stats.cpu_fallback_layers),
+        "gops_x100": int(stats.gops_x100),
+    }
+
+
+class LibAsyncResult:
+    """Waitable handle returned by :meth:`LibLitenpuModel.run_async`.
+
+    Uses the public C async API (``litenpu_context_run_async`` /
+    ``litenpu_context_wait`` / ``litenpu_context_cancel``). The input/output
+    NumPy arrays, tensor views and stats struct stay referenced here until
+    ``wait`` completes so the native runtime never observes freed buffers.
+    """
+
+    def __init__(
+        self,
+        model: "LibLitenpuModel",
+        ctx: int,
+        arr: np.ndarray,
+        out: np.ndarray,
+        in_view: LitenpuTensorView,
+        out_view: LitenpuTensorView,
+        stats: LitenpuRunStats,
+        handle: LitenpuAsyncHandle,
+    ) -> None:
+        self._model = model
+        self._ctx = int(ctx)
+        self._arr = arr
+        self._out = out
+        self._in_view = in_view
+        self._out_view = out_view
+        self._stats = stats
+        self._handle = handle
+        self._lock = threading.Lock()
+        self._wait_lock = threading.Lock()
+        self._finished = False
+        self._error: BaseException | None = None
+        self._result: np.ndarray | None = None
+
+    def _complete(self, result: np.ndarray | None, error: BaseException | None) -> bool:
+        with self._lock:
+            if self._finished:
+                return False
+            self._finished = True
+            self._result = result
+            self._error = error
+        self._model._finish_async_result(
+            self,
+            self._ctx,
+            self._stats if error is None else None,
+        )
+        return True
+
+    def wait(self, timeout: float | None = None) -> np.ndarray:
+        """Wait for completion and return the float32 output array.
+
+        Concurrent ``wait`` calls on the same handle are serialized so only one
+        thread calls the native ``litenpu_context_wait`` for the request; later
+        waiters observe the stored result/error once the first completes.
+        """
+        with self._wait_lock:
+            with self._lock:
+                if self._finished:
+                    if self._error is not None:
+                        raise self._error
+                    assert self._result is not None
+                    return self._result
+            model = self._model
+            lib = model._lib
+            if lib is None:
+                raise RuntimeError("LibLitenpuModel is closed.")
+            if model.closed:
+                raise RuntimeError("LibLitenpuModel is closed.")
+            ctx = self._ctx
+            deadline = (
+                None
+                if timeout is None
+                else time.perf_counter() + max(0.0, float(timeout))
+            )
+            while True:
+                if deadline is None:
+                    wait_ms = 1000
+                else:
+                    remaining = deadline - time.perf_counter()
+                    if remaining <= 0.0:
+                        raise TimeoutError(
+                            "Timed out waiting for LiteNPU async inference."
+                        )
+                    wait_ms = max(1, min(1000, int(remaining * 1000.0)))
+                rc = int(
+                    lib.litenpu_context_wait(
+                        ctypes.c_void_p(ctx),
+                        self._handle,
+                        ctypes.c_uint32(wait_ms),
+                        ctypes.byref(self._stats),
+                    )
+                )
+                if rc == LITENPU_OK:
+                    self._complete(result=self._out, error=None)
+                    return self._out
+                if rc == LITENPU_ERR_HAL_TIMEOUT:
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        raise TimeoutError(
+                            "Timed out waiting for LiteNPU async inference."
+                        )
+                    continue
+                err = RuntimeError(model._format_run_error(lib, rc, ctx))
+                self._complete(result=None, error=err)
+                raise err
+
+    def cancel(self) -> bool:
+        """Best-effort cancellation; reaps the runtime slot when successful."""
+        with self._lock:
+            if self._finished:
+                return False
+        lib = self._model._lib
+        if lib is None or not hasattr(lib, "litenpu_context_cancel"):
+            return False
+        rc = int(
+            lib.litenpu_context_cancel(
+                ctypes.c_void_p(self._ctx),
+                self._handle,
+            )
+        )
+        if rc != LITENPU_OK:
+            return False
+        try:
+            # Wait clears the cancelled async slot and releases the context.
+            self.wait()
+        except Exception:
+            pass
+        return True
+
+
 class LibLitenpuModel:
     """Single-input/single-output model executed directly via ``liblitenpu.so``."""
 
@@ -418,12 +602,23 @@ class LibLitenpuModel:
         fallback_policy: str = DEFAULT_FALLBACK_POLICY,
         input_shape: tuple[int, ...],
         output_shape: tuple[int, ...],
+        max_async_contexts: int = 4,
     ) -> None:
         self._closed = True
         self._lib: ctypes.CDLL | None = None
         self._dev: int | None = None
         self._model: int | None = None
         self._ctx: int | None = None
+        self._contexts: list[int] = []
+        self._busy_contexts: set[int] = set()
+        self._pending_results: set[LibAsyncResult] = set()
+        self._last_ctx: int | None = None
+        self._lock = threading.RLock()
+        self._max_async_contexts = int(max_async_contexts)
+        if self._max_async_contexts < 1 or self._max_async_contexts > 8:
+            raise ValueError(
+                f"max_async_contexts must be in [1, 8], got {max_async_contexts!r}."
+            )
 
         self.package_path = Path(package_path).expanduser().resolve()
         if not self.package_path.is_file():
@@ -699,7 +894,7 @@ class LibLitenpuModel:
         self._in_elems = int(np.prod(self.input_shape, dtype=np.int64))
         self._out_elems = int(np.prod(self.output_shape, dtype=np.int64))
 
-    def _create_context(self) -> None:
+    def _create_context_handle(self) -> int:
         assert self._lib is not None and self._model is not None
         lib = self._lib
         cfg = LitenpuContextCfg()
@@ -734,7 +929,48 @@ class LibLitenpuModel:
                 f"{_format_load_diag(lib, diag)} "
                 f"litenpu_context_last_error={detail!r}"
             )
-        self._ctx = int(ctx_handle.value)
+        return int(ctx_handle.value)
+
+    def _create_context(self) -> None:
+        ctx = self._create_context_handle()
+        self._ctx = ctx
+        self._contexts = [ctx]
+
+    def _acquire_context(self) -> int:
+        with self._lock:
+            if self.closed:
+                raise RuntimeError("LibLitenpuModel is closed.")
+            for ctx in self._contexts:
+                if ctx not in self._busy_contexts:
+                    self._busy_contexts.add(ctx)
+                    return ctx
+            if len(self._contexts) < self._max_async_contexts:
+                ctx = self._create_context_handle()
+                self._contexts.append(ctx)
+                self._busy_contexts.add(ctx)
+                return ctx
+            raise RuntimeError(
+                f"LibLitenpuModel: all {len(self._contexts)} execution context(s) "
+                "are busy; wait for an in-flight async request or increase "
+                "max_async_contexts."
+            )
+
+    def _release_context(self, ctx: int) -> None:
+        with self._lock:
+            self._busy_contexts.discard(int(ctx))
+
+    def _finish_async_result(
+        self,
+        result: LibAsyncResult,
+        ctx: int,
+        stats: LitenpuRunStats | None,
+    ) -> None:
+        with self._lock:
+            self._busy_contexts.discard(int(ctx))
+            self._pending_results.discard(result)
+            self._last_ctx = int(ctx)
+            if stats is not None:
+                self.last_stats = _stats_to_dict(stats)
 
     # Runtime execution --------------------------------------------------------------------------
 
@@ -742,9 +978,23 @@ class LibLitenpuModel:
     def closed(self) -> bool:
         return bool(self._closed) or self._model is None or self._ctx is None
 
+    def _format_run_error(self, lib: ctypes.CDLL, rc: int, ctx: int) -> str:
+        detail = ""
+        try:
+            detail = _decode_c_string(
+                lib.litenpu_context_last_error(ctypes.c_void_p(int(ctx)))
+            )
+        except Exception:
+            detail = ""
+        return (
+            f"LiteNPU inference failed (rc={rc} {_format_strerror(lib, rc)}, "
+            f"device={self.device_uri}, fallback_policy={self.fallback_policy}): "
+            f"litenpu_context_last_error={detail or 'unknown error'}"
+        )
+
     def last_error(self) -> str:
         """Return the current ``litenpu_context_last_error`` snapshot."""
-        ctx = self._ctx
+        ctx = self._last_ctx if self._last_ctx is not None else self._ctx
         lib = self._lib
         if ctx is None or lib is None:
             return ""
@@ -774,12 +1024,9 @@ class LibLitenpuModel:
         view.zero_point = 0
         return view
 
-    def run(self, input_array: np.ndarray) -> np.ndarray:
-        """Run one inference and return the float32 output shaped to ``output_shape``."""
+    def _prepare_input(self, input_array: np.ndarray) -> np.ndarray:
         if self.closed:
             raise RuntimeError("LibLitenpuModel is closed.")
-        assert self._lib is not None and self._ctx is not None
-        lib = self._lib
         arr = np.ascontiguousarray(input_array, dtype=np.float32)
         if tuple(arr.shape) != self.input_shape:
             raise ValueError(
@@ -791,6 +1038,15 @@ class LibLitenpuModel:
                 f"Input element count mismatch: got {int(arr.size)}, "
                 f"expected {self._in_elems}."
             )
+        return arr
+
+    def run(self, input_array: np.ndarray) -> np.ndarray:
+        """Run one inference and return the float32 output shaped to ``output_shape``."""
+        if self.closed:
+            raise RuntimeError("LibLitenpuModel is closed.")
+        assert self._lib is not None and self._ctx is not None
+        lib = self._lib
+        arr = self._prepare_input(input_array)
         out = np.zeros(self.output_shape, dtype=np.float32)
         if int(out.size) != self._out_elems:
             raise RuntimeError(
@@ -799,50 +1055,123 @@ class LibLitenpuModel:
         in_view = self._make_tensor_view(int(arr.ctypes.data), self.input_shape)
         out_view = self._make_tensor_view(int(out.ctypes.data), self.output_shape)
         stats = LitenpuRunStats()
-        rc = int(
-            lib.litenpu_context_run(
-                ctypes.c_void_p(self._ctx),
-                ctypes.byref(in_view),
-                1,
-                ctypes.byref(out_view),
-                1,
-                ctypes.byref(stats),
+        ctx = self._acquire_context()
+        try:
+            rc = int(
+                lib.litenpu_context_run(
+                    ctypes.c_void_p(ctx),
+                    ctypes.byref(in_view),
+                    1,
+                    ctypes.byref(out_view),
+                    1,
+                    ctypes.byref(stats),
+                )
             )
-        )
+        finally:
+            self._release_context(ctx)
+        with self._lock:
+            self._last_ctx = ctx
         if rc != LITENPU_OK:
-            detail = self.last_error()
-            raise RuntimeError(
-                f"LiteNPU inference failed (rc={rc} {_format_strerror(lib, rc)}, "
-                f"device={self.device_uri}, fallback_policy={self.fallback_policy}): "
-                f"litenpu_context_last_error={detail or 'unknown error'}"
-            )
-        self.last_stats = {
-            "elapsed_us": int(stats.elapsed_us),
-            "hw_cycles": int(stats.hw_cycles),
-            "stall_cycles": int(stats.stall_cycles),
-            "logical_ops": int(stats.logical_ops),
-            "padded_ops": int(stats.padded_ops),
-            "total_layers": int(stats.total_layers),
-            "hw_layers": int(stats.hw_layers),
-            "cpu_fallback_layers": int(stats.cpu_fallback_layers),
-            "gops_x100": int(stats.gops_x100),
-        }
+            raise RuntimeError(self._format_run_error(lib, rc, ctx))
+        with self._lock:
+            self.last_stats = _stats_to_dict(stats)
         return out
 
-    def close(self) -> None:
-        """Destroy context/model/device and release resources (idempotent)."""
-        ctx = getattr(self, "_ctx", None)
-        model = getattr(self, "_model", None)
-        dev = getattr(self, "_dev", None)
-        lib = getattr(self, "_lib", None)
-        self._ctx = None
-        self._model = None
-        self._dev = None
-        self._closed = True
-        if lib is not None:
-            if ctx is not None:
+    def run_async(self, input_array: np.ndarray) -> LibAsyncResult:
+        """Submit one inference through ``litenpu_context_run_async``.
+
+        A free execution context is checked out from a lazily grown pool (up to
+        ``max_async_contexts``) so multiple frames can be in flight on distinct
+        contexts/cores. Buffers and results stay owned by the returned handle
+        until :meth:`LibAsyncResult.wait` completes.
+        """
+        if self.closed:
+            raise RuntimeError("LibLitenpuModel is closed.")
+        assert self._lib is not None and self._ctx is not None
+        lib = self._lib
+        if not hasattr(lib, "litenpu_context_run_async"):
+            raise RuntimeError(
+                "Loaded liblitenpu.so does not expose litenpu_context_run_async."
+            )
+        arr = self._prepare_input(input_array)
+        out = np.zeros(self.output_shape, dtype=np.float32)
+        if int(out.size) != self._out_elems:
+            raise RuntimeError(
+                f"Output buffer has {int(out.size)} elements, expected {self._out_elems}."
+            )
+        in_view = self._make_tensor_view(int(arr.ctypes.data), self.input_shape)
+        out_view = self._make_tensor_view(int(out.ctypes.data), self.output_shape)
+        stats = LitenpuRunStats()
+        ctx = self._acquire_context()
+        submitted = False
+        try:
+            handle = LitenpuAsyncHandle()
+            rc = int(
+                lib.litenpu_context_run_async(
+                    ctypes.c_void_p(ctx),
+                    ctypes.byref(in_view),
+                    1,
+                    ctypes.byref(out_view),
+                    1,
+                    ctypes.byref(handle),
+                )
+            )
+            if rc != LITENPU_OK:
+                detail = ""
                 try:
-                    lib.litenpu_context_destroy(ctypes.c_void_p(ctx))
+                    detail = _decode_c_string(
+                        lib.litenpu_context_last_error(ctypes.c_void_p(ctx))
+                    )
+                except Exception:
+                    detail = ""
+                raise RuntimeError(
+                    f"LiteNPU inference failed (rc={rc} {_format_strerror(lib, rc)}, "
+                    f"device={self.device_uri}, fallback_policy={self.fallback_policy}): "
+                    f"litenpu_context_last_error={detail or 'unknown error'}"
+                )
+            submitted = True
+        finally:
+            if not submitted:
+                self._release_context(ctx)
+        result = LibAsyncResult(self, ctx, arr, out, in_view, out_view, stats, handle)
+        with self._lock:
+            self._last_ctx = ctx
+            self._pending_results.add(result)
+        return result
+
+    def close(self) -> None:
+        """Destroy all contexts/model/device and release resources (idempotent)."""
+        with self._lock:
+            pending = list(getattr(self, "_pending_results", ()))
+        for result in pending:
+            try:
+                result.cancel()
+            except Exception:
+                pass
+            try:
+                result.wait()
+            except Exception:
+                pass
+        with self._lock:
+            contexts = list(getattr(self, "_contexts", ()))
+            ctx_primary = getattr(self, "_ctx", None)
+            if ctx_primary is not None and ctx_primary not in contexts:
+                contexts.insert(0, ctx_primary)
+            model = getattr(self, "_model", None)
+            dev = getattr(self, "_dev", None)
+            lib = getattr(self, "_lib", None)
+            self._contexts = []
+            self._busy_contexts = set()
+            self._pending_results = set()
+            self._last_ctx = None
+            self._ctx = None
+            self._model = None
+            self._dev = None
+            self._closed = True
+        if lib is not None:
+            for ctx in contexts:
+                try:
+                    lib.litenpu_context_destroy(ctypes.c_void_p(int(ctx)))
                 except Exception:
                     pass
             if model is not None:
@@ -882,8 +1211,13 @@ __all__ = [
     "LITENPU_DTYPE_INT32",
     "LITENPU_DTYPE_NAMES",
     "LITENPU_DTYPE_UINT8",
+    "LITENPU_ERR_HAL_TIMEOUT",
     "LITENPU_IO_LAYOUT_LOGICAL",
+    "LITENPU_POLL_DONE",
+    "LITENPU_POLL_PENDING",
+    "LibAsyncResult",
     "LibLitenpuModel",
+    "LitenpuAsyncHandle",
     "LitenpuContextCfg",
     "LitenpuIoInfo",
     "LitenpuLoadDiag",

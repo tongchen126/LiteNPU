@@ -188,6 +188,7 @@ class EtVisionBackend(VisionBackend):
             input_dtype="float32",
             work_dir=work_dir,
             rebuild_bridge=bool(args.rebuild_bridge),
+            async_workers=max(1, min(4, int(getattr(args, "async_depth", 2)))),
         )
         device = et_model.device_uri or args.device
         print(
@@ -199,6 +200,9 @@ class EtVisionBackend(VisionBackend):
 
         def run(model_input: np.ndarray) -> np.ndarray:
             return et_model.run(model_input)
+
+        def run_async(model_input: np.ndarray):
+            return et_model.run_async(model_input)
 
         display_name = model_display_label(
             task, args, model_path, real_mode=real_mode
@@ -222,6 +226,7 @@ class EtVisionBackend(VisionBackend):
                 "blob": blob_path,
                 "blob_bytes": blob_info["blob_bytes"],
             },
+            run_async=run_async,
         )
 
 
