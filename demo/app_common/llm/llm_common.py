@@ -52,7 +52,11 @@ from litenpu.demo.app_common.llm.chat_common import (
     # (`<|vision_start|><|image_pad|><|vision_end|>`).
     IMAGE_CONTENT_PLACEHOLDER,
     ChatConfig,
+    _scrub_paths_in_text,
+    collect_hw_fingerprint,
     detect_chat_template,
+    query_device_hw_info,
+    sanitize_telemetry_path,
 )
 
 
@@ -1746,8 +1750,127 @@ class _LitenpuDeviceStats(ctypes.Structure):
     ]
 
 
+_MONITOR_MAX_CORES = 8
+_MONITOR_CORE_SIZE = 56
+_MONITOR_SNAPSHOT_SIZE = 544
+
+
+class _LitenpuMonitorCore(ctypes.Structure):
+    """Frozen public 56-byte `litenpu_monitor_core_t` from `driver/include/litenpu_monitor.h`."""
+
+    _fields_ = [
+        ("busy_cycles", ctypes.c_uint64),
+        ("stall_cycles", ctypes.c_uint64),
+        ("completed_jobs", ctypes.c_uint64),
+        ("active_jobs", ctypes.c_uint32),
+        ("in_flight_descs", ctypes.c_uint32),
+        ("queued_descs", ctypes.c_uint32),
+        ("watchdog_resets", ctypes.c_uint32),
+        ("reset_epoch", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32 * 3),
+    ]
+
+
+class _LitenpuMonitorSnapshot(ctypes.Structure):
+    """Frozen public 544-byte `litenpu_monitor_snapshot_t` from `driver/include/litenpu_monitor.h`."""
+
+    _fields_ = [
+        ("timestamp_ns", ctypes.c_uint64),
+        ("num_cores", ctypes.c_uint32),
+        ("bus_type", ctypes.c_uint32),
+        ("mem_total_bytes", ctypes.c_uint64),
+        ("mem_free_bytes", ctypes.c_uint64),
+        ("mem_used_bytes", ctypes.c_uint64),
+        ("h2c_bytes", ctypes.c_uint64),
+        ("c2h_bytes", ctypes.c_uint64),
+        ("submitted_jobs", ctypes.c_uint64),
+        ("completed_jobs", ctypes.c_uint64),
+        ("failed_jobs", ctypes.c_uint64),
+        ("active_jobs", ctypes.c_uint32),
+        ("peak_qdepth", ctypes.c_uint32),
+        ("watchdog_resets", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("cores", _LitenpuMonitorCore * _MONITOR_MAX_CORES),
+    ]
+
+
+def query_monitor_telemetry(
+    lib_so: Path | str | None,
+    uri: str | None,
+) -> dict[str, Any] | None:
+    """Query live PCIe H2C/C2H and per-core monitor telemetry via public `liblitenpu.so`."""
+    if lib_so is None or not uri or str(uri).startswith("mock://"):
+        return None
+    if (
+        ctypes.sizeof(_LitenpuMonitorCore) != _MONITOR_CORE_SIZE
+        or ctypes.sizeof(_LitenpuMonitorSnapshot) != _MONITOR_SNAPSHOT_SIZE
+    ):
+        return None
+    lib_path = Path(lib_so)
+    if not lib_path.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+        open_fn = lib.litenpu_monitor_open
+        query_fn = lib.litenpu_monitor_query
+        close_fn = lib.litenpu_monitor_close
+    except (OSError, AttributeError):
+        return None
+
+    open_fn.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
+    open_fn.restype = ctypes.c_int
+    query_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_LitenpuMonitorSnapshot)]
+    query_fn.restype = ctypes.c_int
+    close_fn.argtypes = [ctypes.c_void_p]
+    close_fn.restype = None
+
+    mon = ctypes.c_void_p()
+    try:
+        rc = int(open_fn(str(uri).encode("utf-8"), ctypes.byref(mon)))
+    except Exception:
+        return None
+    if rc != 0 or not mon.value:
+        if mon.value:
+            try:
+                close_fn(mon)
+            except Exception:
+                pass
+        return None
+    try:
+        snap = _LitenpuMonitorSnapshot()
+        if int(query_fn(mon, ctypes.byref(snap))) != 0:
+            return None
+        ncores = min(int(snap.num_cores), _MONITOR_MAX_CORES)
+        return {
+            "timestamp_ns": int(snap.timestamp_ns),
+            "num_cores": ncores,
+            "bus_type": int(snap.bus_type),
+            "mem_total_bytes": int(snap.mem_total_bytes),
+            "mem_free_bytes": int(snap.mem_free_bytes),
+            "mem_used_bytes": int(snap.mem_used_bytes),
+            "h2c_bytes": int(snap.h2c_bytes),
+            "c2h_bytes": int(snap.c2h_bytes),
+            "submitted_jobs": int(snap.submitted_jobs),
+            "completed_jobs": int(snap.completed_jobs),
+            "failed_jobs": int(snap.failed_jobs),
+            "active_jobs": int(snap.active_jobs),
+            "peak_qdepth": int(snap.peak_qdepth),
+            "watchdog_resets": int(snap.watchdog_resets),
+            "per_core_busy_cycles": [int(snap.cores[c].busy_cycles) for c in range(ncores)],
+            "per_core_stall_cycles": [int(snap.cores[c].stall_cycles) for c in range(ncores)],
+            "per_core_completed": [int(snap.cores[c].completed_jobs) for c in range(ncores)],
+        }
+    except Exception:
+        return None
+    finally:
+        try:
+            close_fn(mon)
+        except Exception:
+            pass
+
+
 def query_device_telemetry(lib_so: Path, uri: str) -> dict[str, Any] | None:
-    """Query live VRAM and per-core job telemetry through public `liblitenpu.so`."""
+    """Query live VRAM, per-core job, and optional monitor H2C/C2H telemetry via `liblitenpu.so`."""
     if not lib_so.is_file() or uri.startswith("mock://"):
         return None
     try:
@@ -1768,21 +1891,159 @@ def query_device_telemetry(lib_so: Path, uri: str) -> dict[str, Any] | None:
             stats = _LitenpuDeviceStats()
             lib.litenpu_get_device_info(dev, ctypes.byref(info))
             lib.litenpu_get_device_stats(dev, ctypes.byref(stats))
-            return {
+            ncores = min(int(info.num_cores), _MONITOR_MAX_CORES)
+            tele: dict[str, Any] = {
                 "name": info.name.decode("utf-8", errors="replace"),
-                "num_cores": int(info.num_cores),
+                "num_cores": ncores,
                 "mem_total_bytes": int(info.mem_total_bytes),
                 "mem_free_bytes": int(info.mem_free_bytes),
                 "mem_used_bytes": int(info.mem_total_bytes - info.mem_free_bytes),
                 "completed_jobs": int(stats.completed_jobs),
                 "failed_jobs": int(stats.failed_jobs),
                 "total_hw_cycles": int(stats.total_hw_cycles),
-                "per_core_completed": [int(stats.per_core_completed[c]) for c in range(int(info.num_cores))],
+                "total_stall_cycles": int(stats.total_stall_cycles),
+                "per_core_completed": [int(stats.per_core_completed[c]) for c in range(ncores)],
             }
         finally:
             lib.litenpu_close(dev)
+
+        mon = query_monitor_telemetry(lib_so, uri)
+        if mon is not None:
+            tele["h2c_bytes"] = int(mon["h2c_bytes"])
+            tele["c2h_bytes"] = int(mon["c2h_bytes"])
+            tele["per_core_busy_cycles"] = list(mon["per_core_busy_cycles"])
+            tele["per_core_stall_cycles"] = list(mon["per_core_stall_cycles"])
+            if mon["per_core_stall_cycles"]:
+                tele["total_stall_cycles"] = int(sum(mon["per_core_stall_cycles"]))
+        return tele
     except Exception:
         return None
+
+
+def summarize_hw_telemetry_delta(
+    tele_start: dict[str, Any] | None,
+    tele_end: dict[str, Any] | None,
+    *,
+    device_name: str | None = None,
+    vram_allocated_mib: float | None = None,
+    vram_total_mib: float | None = None,
+) -> dict[str, Any] | None:
+    """Compute a per-run hardware telemetry delta (preserving legacy keys + optional H2C/C2H)."""
+    if not tele_start or not tele_end:
+        return None
+    ncores = min(
+        int(tele_end.get("num_cores", 0)),
+        len(tele_start.get("per_core_completed", ())),
+        len(tele_end.get("per_core_completed", ())),
+    )
+    out: dict[str, Any] = {
+        "device": device_name or tele_end.get("name"),
+        "vram_allocated_mib": vram_allocated_mib,
+        "vram_total_mib": vram_total_mib,
+        "jobs_completed": int(tele_end["completed_jobs"] - tele_start["completed_jobs"]),
+        "per_core_jobs": [
+            int(tele_end["per_core_completed"][c] - tele_start["per_core_completed"][c])
+            for c in range(ncores)
+        ],
+        "hw_cycles": int(tele_end["total_hw_cycles"] - tele_start["total_hw_cycles"]),
+        "failed_jobs": int(tele_end["failed_jobs"] - tele_start["failed_jobs"]),
+    }
+    if tele_start.get("h2c_bytes") is not None and tele_end.get("h2c_bytes") is not None:
+        out["h2c_bytes"] = max(0, int(tele_end["h2c_bytes"]) - int(tele_start["h2c_bytes"]))
+    if tele_start.get("c2h_bytes") is not None and tele_end.get("c2h_bytes") is not None:
+        out["c2h_bytes"] = max(0, int(tele_end["c2h_bytes"]) - int(tele_start["c2h_bytes"]))
+    if (
+        tele_start.get("total_stall_cycles") is not None
+        and tele_end.get("total_stall_cycles") is not None
+    ):
+        out["stall_cycles"] = max(
+            0, int(tele_end["total_stall_cycles"]) - int(tele_start["total_stall_cycles"])
+        )
+    return out
+
+
+def summarize_ort_profile_json(
+    profile_path: Path | str,
+    *,
+    base_dir: Path | str | None = None,
+    top_k: int = 10,
+) -> dict[str, Any]:
+    """Parse an ONNX Runtime Chrome-trace profile JSON into a portable summary dict.
+
+    Never emits absolute filesystem paths and raises on malformed files so callers
+    can wrap it in non-fatal error handling.
+    """
+    p = Path(profile_path)
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError(f"ORT profile JSON root must be a list, got {type(raw).__name__}.")
+
+    by_op: dict[str, dict[str, int]] = {}
+    total_node_events = 0
+    total_node_us = 0
+    custom_op_count = 0
+    custom_op_us = 0
+    host_op_count = 0
+    host_op_us = 0
+
+    for ev in raw:
+        if not isinstance(ev, dict):
+            continue
+        if str(ev.get("cat", "")) != "Node":
+            continue
+        dur = ev.get("dur")
+        if not isinstance(dur, (int, float)) or isinstance(dur, bool):
+            continue
+        dur_us = max(0, int(round(float(dur))))
+        args = ev.get("args")
+        op_name = (
+            str(args.get("op_name", ""))
+            if isinstance(args, dict) and args.get("op_name")
+            else str(ev.get("name", "unknown"))
+        )
+        total_node_events += 1
+        total_node_us += dur_us
+        if op_name == LITENPU_CUSTOM_OP_NAME:
+            custom_op_count += 1
+            custom_op_us += dur_us
+        else:
+            host_op_count += 1
+            host_op_us += dur_us
+        rec = by_op.get(op_name)
+        if rec is None:
+            by_op[op_name] = {"count": 1, "total_us": dur_us, "max_us": dur_us}
+        else:
+            rec["count"] += 1
+            rec["total_us"] += dur_us
+            if dur_us > rec["max_us"]:
+                rec["max_us"] = dur_us
+
+    ranked = sorted(
+        (
+            {
+                "op_name": op_name,
+                "count": int(st["count"]),
+                "total_us": int(st["total_us"]),
+                "max_us": int(st["max_us"]),
+            }
+            for op_name, st in by_op.items()
+        ),
+        key=lambda item: (-item["total_us"], item["op_name"]),
+    )
+    cap = max(1, int(top_k))
+    return {
+        "enabled": True,
+        "status": "ok",
+        "profile_file": sanitize_telemetry_path(p, base_dir=base_dir),
+        "total_events": len(raw),
+        "total_node_events": int(total_node_events),
+        "total_node_us": int(total_node_us),
+        "litenpu_custom_op_count": int(custom_op_count),
+        "litenpu_custom_op_us": int(custom_op_us),
+        "host_op_count": int(host_op_count),
+        "host_op_us": int(host_op_us),
+        "top_ops": ranked[:cap],
+    }
 
 
 def format_chat_prompt(

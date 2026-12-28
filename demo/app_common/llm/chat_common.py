@@ -16,14 +16,817 @@ Contains ZERO `onnxruntime` and ZERO `onnxruntime_genai` imports.
 from __future__ import annotations
 
 import argparse
+import csv
+import ctypes
 from dataclasses import dataclass
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shlex
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
+import zlib
+
+
+# --------------------------------------------------------------------------- #
+# Path Sanitization & Hardware/Config Fingerprint Telemetry (Pure-Python)     #
+# --------------------------------------------------------------------------- #
+
+_LITENPU_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+_HW_INFO_ABI_VERSION = 1
+_HW_INFO_SIZE = 176
+_HW_INFO_FLAG_CLOCKS_VALID = 1 << 0
+_HW_INFO_FLAG_MONOTONIC_TELEMETRY = 1 << 1
+_HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC = 1 << 2
+_HW_INFO_FLAG_CONFIG_ID_VALID = 1 << 3
+
+_HEX_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CORE_TILE_M_RE = re.compile(r"^litenpu(\d*)_tile_m$")
+
+
+class _LitenpuHwInfo(ctypes.Structure):
+    """Frozen public 176-byte `litenpu_hw_info_t` from `driver/include/litenpu_hw_info.h`."""
+
+    _fields_ = [
+        ("abi_version", ctypes.c_uint32),
+        ("struct_size", ctypes.c_uint32),
+        ("info_flags", ctypes.c_uint32),
+        ("num_cores", ctypes.c_uint32),
+        ("hw_abi_version", ctypes.c_uint32),
+        ("drv_version", ctypes.c_uint32),
+        ("tile_m", ctypes.c_uint32),
+        ("tile_n", ctypes.c_uint32),
+        ("tile_k", ctypes.c_uint32),
+        ("simd_k", ctypes.c_uint32),
+        ("lanes_n", ctypes.c_uint32),
+        ("dma_bytes", ctypes.c_uint32),
+        ("feature_mask", ctypes.c_uint32),
+        ("feature_mask_any", ctypes.c_uint32),
+        ("dtype_mask", ctypes.c_uint32),
+        ("cmdq_fifo_depth", ctypes.c_uint32),
+        ("max_ring_order", ctypes.c_uint32),
+        ("mem_is_device_local", ctypes.c_uint32),
+        ("phys_addr_bits", ctypes.c_uint32),
+        ("hw_config_id", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32 * 2),
+        ("sys_clk_hz", ctypes.c_uint64),
+        ("npu_clk_hz", ctypes.c_uint64),
+        ("vram_bytes", ctypes.c_uint64),
+        ("onchip_per_core_bytes", ctypes.c_uint64),
+        ("onchip_total_bytes", ctypes.c_uint64),
+        ("mem_total_bytes", ctypes.c_uint64),
+        ("reserved", ctypes.c_uint64 * 5),
+    ]
+
+
+def sanitize_telemetry_path(
+    path: Path | str | None,
+    *,
+    base_dir: Path | str | None = None,
+) -> str | None:
+    """Return a portable relative path or basename, never an absolute filesystem path."""
+    if path is None:
+        return None
+    raw = str(path).strip()
+    if not raw:
+        return ""
+    p = Path(raw)
+    if not p.is_absolute():
+        norm = os.path.normpath(raw).replace("\\", "/")
+        return norm.lstrip("/") if norm.startswith("/") else norm
+
+    try:
+        p_res = p.resolve()
+    except OSError:
+        p_res = p
+
+    anchors: list[Path] = []
+    if base_dir is not None:
+        try:
+            anchors.append(Path(base_dir).expanduser().resolve())
+        except OSError:
+            pass
+    anchors.append(_LITENPU_REPO_ROOT)
+    try:
+        anchors.append(Path.cwd().resolve())
+    except OSError:
+        pass
+
+    for anchor in anchors:
+        try:
+            if p_res.is_relative_to(anchor):
+                rel = p_res.relative_to(anchor).as_posix()
+                return rel if rel else "."
+        except (OSError, ValueError):
+            continue
+
+    name = p.name
+    return name if name else "."
+
+
+def _scrub_paths_in_text(text: str, paths: Sequence[Path | str | None] = ()) -> str:
+    """Replace absolute path strings in diagnostic/error text with sanitized forms."""
+    out = str(text)
+    replacements: list[tuple[str, str]] = []
+    for item in paths:
+        if item is None:
+            continue
+        p = Path(item)
+        sanitized = sanitize_telemetry_path(p) or ""
+        for cand in (str(p),):
+            if cand and Path(cand).is_absolute():
+                replacements.append((cand, sanitized))
+        try:
+            res = str(p.resolve())
+            if res and Path(res).is_absolute():
+                replacements.append((res, sanitized))
+        except OSError:
+            pass
+    for raw_s, rep_s in sorted(set(replacements), key=lambda kv: len(kv[0]), reverse=True):
+        out = out.replace(raw_s, rep_s)
+    # Also scrub any remaining leading-slash absolute paths from OS error messages.
+    def _scrub_abs(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        return sanitize_telemetry_path(tok) or "."
+
+    out = re.sub(r"(?<![A-Za-z0-9_.:/])(?:/[A-Za-z0-9._+-]+){2,}", _scrub_abs, out)
+    return out
+
+
+def _format_feature_mask_expr(mask: int | None) -> str | None:
+    if mask is None:
+        return None
+    m = int(mask) & 0x0F
+    presets = {
+        0x00: "CORE_BASE",
+        0x03: "CNN",
+        0x05: "SEQ_TF",
+        0x07: "VIT",
+        0x0F: "FULL",
+    }
+    if m in presets:
+        return presets[m]
+    names: list[str] = []
+    for bit, label in (
+        (1 << 0, "POINTWISE"),
+        (1 << 1, "SPATIAL2D"),
+        (1 << 2, "TRANSFORMER"),
+        (1 << 3, "LOWBIT"),
+    ):
+        if m & bit:
+            names.append(label)
+    return "+".join(names) if names else "CORE_BASE"
+
+
+def _parse_optional_u32(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return int(val) & 0xFFFFFFFF if 0 <= val <= 0xFFFFFFFF else None
+    if isinstance(val, str):
+        text = val.strip().strip('"').strip("'")
+        if not text:
+            return None
+        try:
+            iv = int(text, 0)
+        except ValueError:
+            return None
+        return iv & 0xFFFFFFFF if 0 <= iv <= 0xFFFFFFFF else None
+    return None
+
+
+def _parse_optional_positive_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return int(val) if val > 0 else None
+    if isinstance(val, float):
+        if math.isfinite(val) and val > 0.0:
+            return int(round(val))
+        return None
+    if isinstance(val, str):
+        text = val.strip().strip('"').strip("'")
+        if not text:
+            return None
+        try:
+            iv = int(text, 0)
+        except ValueError:
+            try:
+                fv = float(text)
+            except ValueError:
+                return None
+            return int(round(fv)) if math.isfinite(fv) and fv > 0.0 else None
+        return iv if iv > 0 else None
+    return None
+
+
+def _sha256_file(path: Path) -> str | None:
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def query_device_hw_info(
+    lib_so: Path | str | None,
+    uri: str | None,
+) -> dict[str, Any] | None:
+    """Query frozen public `litenpu_get_hw_info()` via `liblitenpu.so` with graceful fallback.
+
+    Returns a normalized dict on success or `None` when `liblitenpu.so`, the
+    symbol, or the target device is unavailable (never raises).
+    """
+    if lib_so is None or not uri:
+        return None
+    if ctypes.sizeof(_LitenpuHwInfo) != _HW_INFO_SIZE:
+        return None
+    lib_path = Path(lib_so)
+    if not lib_path.is_file():
+        return None
+    try:
+        lib = ctypes.CDLL(str(lib_path))
+        open_fn = lib.litenpu_open_uri
+        get_fn = lib.litenpu_get_hw_info
+        close_fn = lib.litenpu_close
+    except (OSError, AttributeError):
+        return None
+
+    open_fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    open_fn.restype = ctypes.c_int
+    get_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_LitenpuHwInfo)]
+    get_fn.restype = ctypes.c_int
+    close_fn.argtypes = [ctypes.c_void_p]
+    close_fn.restype = None
+
+    dev = ctypes.c_void_p()
+    try:
+        rc = int(open_fn(str(uri).encode("utf-8"), None, ctypes.byref(dev)))
+    except Exception:
+        return None
+    if rc != 0 or not dev.value:
+        if dev.value:
+            try:
+                close_fn(dev)
+            except Exception:
+                pass
+        return None
+
+    try:
+        hw = _LitenpuHwInfo()
+        rc = int(get_fn(dev, ctypes.byref(hw)))
+        if rc != 0:
+            return None
+        if int(hw.abi_version) != _HW_INFO_ABI_VERSION or int(hw.struct_size) != _HW_INFO_SIZE:
+            return None
+        flags = int(hw.info_flags)
+        clocks_valid = bool(flags & _HW_INFO_FLAG_CLOCKS_VALID)
+        config_id_valid = bool(flags & _HW_INFO_FLAG_CONFIG_ID_VALID)
+        clock_domain_async = bool(flags & _HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC) if flags != 0 else None
+        monotonic_telemetry = bool(flags & _HW_INFO_FLAG_MONOTONIC_TELEMETRY)
+        npu_clk_hz = int(hw.npu_clk_hz) if (clocks_valid and int(hw.npu_clk_hz) > 0) else None
+        sys_clk_hz = int(hw.sys_clk_hz) if (clocks_valid and int(hw.sys_clk_hz) > 0) else None
+        hw_config_id_u32 = int(hw.hw_config_id) if config_id_valid else None
+        dma_bytes = int(hw.dma_bytes)
+        return {
+            "abi_version": int(hw.abi_version),
+            "struct_size": int(hw.struct_size),
+            "info_flags": flags,
+            "clocks_valid": clocks_valid,
+            "config_id_valid": config_id_valid,
+            "clock_domain_async": clock_domain_async,
+            "monotonic_telemetry": monotonic_telemetry,
+            "num_cores": int(hw.num_cores) if int(hw.num_cores) > 0 else None,
+            "hw_abi_version": int(hw.hw_abi_version),
+            "drv_version": int(hw.drv_version),
+            "tile_m": int(hw.tile_m) if int(hw.tile_m) > 0 else None,
+            "tile_n": int(hw.tile_n) if int(hw.tile_n) > 0 else None,
+            "tile_k": int(hw.tile_k) if int(hw.tile_k) > 0 else None,
+            "simd_k": int(hw.simd_k) if int(hw.simd_k) > 0 else None,
+            "lanes_n": int(hw.lanes_n) if int(hw.lanes_n) > 0 else None,
+            "dma_bytes": dma_bytes if dma_bytes > 0 else None,
+            "dma_bus_width": (dma_bytes * 8) if dma_bytes > 0 else None,
+            "feature_mask": int(hw.feature_mask),
+            "feature_mask_any": int(hw.feature_mask_any),
+            "dtype_mask": int(hw.dtype_mask) if int(hw.dtype_mask) > 0 else None,
+            "cmdq_fifo_depth": int(hw.cmdq_fifo_depth),
+            "max_ring_order": int(hw.max_ring_order),
+            "mem_is_device_local": bool(hw.mem_is_device_local),
+            "phys_addr_bits": int(hw.phys_addr_bits),
+            "hw_config_id_u32": hw_config_id_u32,
+            "hw_config_id": (f"0x{hw_config_id_u32:08x}" if hw_config_id_u32 is not None else None),
+            "sys_clk_hz": sys_clk_hz,
+            "npu_clk_hz": npu_clk_hz,
+            "vram_bytes": int(hw.vram_bytes) if int(hw.vram_bytes) > 0 else None,
+            "onchip_per_core_bytes": int(hw.onchip_per_core_bytes),
+            "onchip_total_bytes": int(hw.onchip_total_bytes),
+            "mem_total_bytes": int(hw.mem_total_bytes) if int(hw.mem_total_bytes) > 0 else None,
+        }
+    except Exception:
+        return None
+    finally:
+        try:
+            close_fn(dev)
+        except Exception:
+            pass
+
+
+def _find_bitstream_in_hw_dir(base_dir: Path, manifest_obj: dict[str, Any]) -> Path | None:
+    """Discover a `.bit` bitstream file inside `base_dir` (deterministic search order)."""
+    candidates: list[Path] = []
+    artifacts = manifest_obj.get("artifacts")
+    if isinstance(artifacts, dict):
+        raw_bit = artifacts.get("bitstream")
+        if isinstance(raw_bit, str) and raw_bit.strip():
+            p = Path(raw_bit.strip())
+            candidates.append(p if p.is_absolute() else base_dir / p)
+    for key in ("bitstream", "fpga_bit"):
+        raw_bit = manifest_obj.get(key)
+        if isinstance(raw_bit, str) and raw_bit.strip():
+            p = Path(raw_bit.strip())
+            candidates.append(p if p.is_absolute() else base_dir / p)
+    candidates.append(base_dir / "fpga.bit")
+    for sub in (base_dir / "gateware", base_dir, base_dir / "soc" / "gateware"):
+        if sub.is_dir():
+            try:
+                candidates.extend(sorted(p for p in sub.glob("*.bit") if p.is_file()))
+            except OSError:
+                pass
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _compute_offline_hw_config_id(
+    hw_cfg: Any,
+    *,
+    sys_clk_hz: int | None,
+    npu_clk_hz: int | None,
+    clock_domain_async: bool,
+) -> int | None:
+    """Compute canonical 32-bit CRC32 matching `core/csr_defs.py::compute_hw_config_id`."""
+    try:
+        from litenpu.common import serialize_hw_config_manifest
+
+        payload = {
+            "clock_domain_async": bool(clock_domain_async),
+            "hw_config": serialize_hw_config_manifest(hw_cfg),
+            "npu_clk_hz": int(npu_clk_hz or 0) & 0xFFFFFFFF,
+            "sys_clk_hz": int(sys_clk_hz or 0) & 0xFFFFFFFF,
+        }
+        blob = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("ascii")
+        return zlib.crc32(blob) & 0xFFFFFFFF
+    except Exception:
+        return None
+
+
+def _read_hw_dir_metadata(hw_dir: Path | str) -> dict[str, Any] | None:
+    """Read hardware config, clocks, core count, and bitstream SHA-256 from `hw_dir`."""
+    target = Path(hw_dir).expanduser()
+    try:
+        if not target.exists():
+            return None
+    except OSError:
+        return None
+
+    base_dir = target.parent if target.is_file() else target
+    manifest_obj: dict[str, Any] = {}
+    csr_path: Path | None = None
+
+    if target.is_file():
+        if target.suffix.lower() == ".json":
+            try:
+                raw_m = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(raw_m, dict):
+                    manifest_obj = raw_m
+            except Exception:
+                manifest_obj = {}
+        elif target.name.lower().endswith(".csv"):
+            csr_path = target
+    else:
+        for mname in ("hw_manifest.json", "bundle_manifest.json"):
+            cand = base_dir / mname
+            if cand.is_file():
+                try:
+                    raw_m = json.loads(cand.read_text(encoding="utf-8"))
+                    if isinstance(raw_m, dict):
+                        manifest_obj = raw_m
+                        break
+                except Exception:
+                    continue
+        for ccand in (base_dir / "csr.csv", base_dir / "soc" / "csr.csv"):
+            if ccand.is_file():
+                csr_path = ccand
+                break
+
+    constants: dict[str, str] = {}
+    if csr_path is not None and csr_path.is_file():
+        try:
+            with csr_path.open("r", encoding="utf-8") as f:
+                reader = csv.reader(
+                    line for line in f if line.strip() and not line.startswith("#")
+                )
+                for row in reader:
+                    if len(row) >= 3 and row[0].strip() == "constant":
+                        constants[row[1].strip().lower()] = row[2].strip()
+        except Exception:
+            constants = {}
+
+    hw_cfg = None
+    try:
+        from litenpu.common import load_hw_config_from_dir
+
+        hw_cfg = load_hw_config_from_dir(target)
+    except Exception:
+        hw_cfg = None
+
+    bit_path = _find_bitstream_in_hw_dir(base_dir, manifest_obj)
+    bit_sha256: str | None = _sha256_file(bit_path) if bit_path is not None else None
+    bit_file = (
+        sanitize_telemetry_path(bit_path, base_dir=base_dir)
+        if bit_path is not None
+        else None
+    )
+    if bit_sha256 is None:
+        raw_sha = manifest_obj.get("bitstream_sha256")
+        if isinstance(raw_sha, str) and _HEX_SHA256_RE.match(raw_sha.strip()):
+            bit_sha256 = raw_sha.strip().lower()
+
+    if hw_cfg is None and not manifest_obj and not constants and bit_sha256 is None:
+        return None
+
+    m_cfg = manifest_obj.get("hw_config")
+    if not isinstance(m_cfg, dict):
+        m_cfg = manifest_obj if "tile_m" in manifest_obj else {}
+
+    sys_clk_hz = (
+        _parse_optional_positive_int(manifest_obj.get("sys_clk_hz"))
+        or _parse_optional_positive_int(manifest_obj.get("sys_clk_freq"))
+        or _parse_optional_positive_int(constants.get("litenpu_sys_clk_freq"))
+        or _parse_optional_positive_int(constants.get("config_clock_frequency"))
+    )
+    raw_clock_domain = manifest_obj.get("clock_domain") or constants.get("litenpu_clock_domain")
+    clock_domain = (
+        str(raw_clock_domain).strip().strip('"').strip("'").lower()
+        if raw_clock_domain not in (None, "")
+        else None
+    )
+    npu_clk_hz = (
+        _parse_optional_positive_int(manifest_obj.get("npu_clk_hz"))
+        or _parse_optional_positive_int(manifest_obj.get("npu_clk_freq"))
+        or _parse_optional_positive_int(constants.get("litenpu_npu_clk_freq"))
+    )
+    if npu_clk_hz is None and sys_clk_hz is not None and (clock_domain in (None, "sys")):
+        npu_clk_hz = sys_clk_hz
+
+    if clock_domain is not None:
+        clock_domain_async: bool | None = clock_domain != "sys"
+    elif sys_clk_hz is not None and npu_clk_hz is not None:
+        clock_domain_async = int(npu_clk_hz) != int(sys_clk_hz)
+    else:
+        clock_domain_async = None
+
+    num_cores = (
+        _parse_optional_positive_int(manifest_obj.get("num_cores"))
+        or _parse_optional_positive_int(constants.get("litenpu_num_cores"))
+    )
+    if num_cores is None:
+        core_matches = [k for k in constants if _CORE_TILE_M_RE.match(k)]
+        if len(core_matches) > 1:
+            num_cores = len(core_matches)
+    if num_cores is None and hw_cfg is not None and int(hw_cfg.num_engines) > 0:
+        num_cores = int(hw_cfg.num_engines)
+
+    out: dict[str, Any] = {
+        "hw_dir": sanitize_telemetry_path(target),
+        "sys_clk_hz": sys_clk_hz,
+        "npu_clk_hz": npu_clk_hz,
+        "clock_domain_async": clock_domain_async,
+        "num_cores": num_cores,
+        "bitstream_sha256": bit_sha256,
+        "bitstream_file": bit_file,
+    }
+
+    if hw_cfg is not None:
+        dma_bw = int(hw_cfg.dma_bus_width)
+        onchip_per_core = int(hw_cfg.onchip_arena_bytes)
+        out.update(
+            {
+                "tile_m": int(hw_cfg.tile_m),
+                "tile_n": int(hw_cfg.tile_n),
+                "tile_k": int(hw_cfg.tile_k),
+                "simd_k": int(hw_cfg.simd_k),
+                "lanes_n": int(hw_cfg.lanes_n),
+                "dma_bus_width": dma_bw,
+                "dma_bytes": dma_bw // 8,
+                "feature_mask": int(hw_cfg.feature_mask),
+                "dtype_mask": int(hw_cfg.dtype_mask),
+                "onchip_arena_bytes": onchip_per_core,
+                "onchip_total_bytes": (
+                    onchip_per_core * int(num_cores) if num_cores is not None else onchip_per_core
+                ),
+                "vram_bytes": int(hw_cfg.vram_bytes) if int(hw_cfg.vram_bytes) > 0 else None,
+            }
+        )
+    else:
+        for dst_k, m_k, c_k in (
+            ("tile_m", "tile_m", "litenpu_tile_m"),
+            ("tile_n", "tile_n", "litenpu_tile_n"),
+            ("tile_k", "tile_k", "litenpu_tile_k"),
+            ("simd_k", "simd_k", "litenpu_simd_k"),
+            ("lanes_n", "lanes_n", "litenpu_lanes_n"),
+            ("dma_bus_width", "dma_bus_width", "litenpu_dma_bus_width"),
+        ):
+            val = _parse_optional_positive_int(m_cfg.get(m_k)) or _parse_optional_positive_int(
+                constants.get(c_k)
+            )
+            if val is not None:
+                out[dst_k] = val
+        if "dma_bus_width" in out:
+            out["dma_bytes"] = int(out["dma_bus_width"]) // 8
+        fm = _parse_optional_u32(m_cfg.get("feature_mask"))
+        if fm is None:
+            fm = _parse_optional_u32(constants.get("litenpu_feature_mask"))
+        if fm is not None:
+            out["feature_mask"] = fm
+        dm = _parse_optional_u32(m_cfg.get("dtype_mask"))
+        if dm is None:
+            dm = _parse_optional_u32(constants.get("litenpu_dtype_mask"))
+        if dm is not None:
+            out["dtype_mask"] = dm
+        onchip_b = _parse_optional_u32(m_cfg.get("onchip_arena_bytes"))
+        if onchip_b is None:
+            onchip_b = _parse_optional_u32(constants.get("litenpu_onchip_arena_bytes"))
+        if onchip_b is None:
+            onchip_kb = _parse_optional_u32(m_cfg.get("onchip_arena_kb"))
+            if onchip_kb is None:
+                onchip_kb = _parse_optional_u32(constants.get("litenpu_onchip_arena_kb"))
+            if onchip_kb is not None:
+                onchip_b = int(onchip_kb) * 1024
+        if onchip_b is not None:
+            out["onchip_arena_bytes"] = int(onchip_b)
+            out["onchip_total_bytes"] = (
+                int(onchip_b) * int(num_cores) if num_cores is not None else int(onchip_b)
+            )
+
+    explicit_cfg_id = _parse_optional_u32(manifest_obj.get("hw_config_id"))
+    if explicit_cfg_id is None:
+        explicit_cfg_id = _parse_optional_u32(constants.get("litenpu_hw_config_id"))
+    if explicit_cfg_id is not None:
+        out["hw_config_id_u32"] = explicit_cfg_id
+        out["hw_config_id"] = f"0x{explicit_cfg_id:08x}"
+        out["hw_config_id_source"] = "hw_dir_manifest"
+    elif hw_cfg is not None:
+        computed = _compute_offline_hw_config_id(
+            hw_cfg,
+            sys_clk_hz=sys_clk_hz,
+            npu_clk_hz=npu_clk_hz,
+            clock_domain_async=bool(clock_domain_async),
+        )
+        if computed is not None:
+            out["hw_config_id_u32"] = computed
+            out["hw_config_id"] = f"0x{computed:08x}"
+            out["hw_config_id_source"] = "hw_dir_computed"
+
+    return out
+
+
+def collect_hw_fingerprint(
+    *,
+    lib_so: Path | str | None = None,
+    uri: str | None = None,
+    hw_dir: Path | str | None = None,
+    bundle_dir: Path | str | None = None,
+    manifest: dict[str, Any] | None = None,
+    hw_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Collect hardware/config fingerprint telemetry with graceful multi-source fallback.
+
+    Source priority:
+      1. Live runtime `litenpu_get_hw_info()` (via `hw_info` override or `lib_so` + `uri`).
+      2. Offline `hw_dir` (`hw_manifest.json` / `bundle_manifest.json` / `csr.csv` + bitstream SHA-256).
+      3. Bundle `llm_manifest.json` (`hw_geometry`, `target_cores`).
+
+    Never raises on missing/legacy `hw_info`, missing/corrupt `hw_dir`, or missing
+    manifest fields; never emits absolute filesystem paths.
+    """
+    live_info = hw_info if isinstance(hw_info, dict) else query_device_hw_info(lib_so, uri)
+    hw_dir_meta = _read_hw_dir_metadata(hw_dir) if hw_dir is not None else None
+
+    man_dict: dict[str, Any] = {}
+    if isinstance(manifest, dict):
+        man_dict = manifest
+    elif bundle_dir is not None:
+        mp = Path(bundle_dir) / "llm_manifest.json"
+        if mp.is_file():
+            try:
+                raw_m = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(raw_m, dict):
+                    man_dict = raw_m
+            except Exception:
+                man_dict = {}
+
+    man_geom = man_dict.get("hw_geometry")
+    if not isinstance(man_geom, dict):
+        man_geom = {}
+
+    sources: list[str] = []
+    if live_info:
+        sources.append("hw_info")
+    if hw_dir_meta:
+        sources.append("hw_dir")
+    if man_geom or man_dict.get("target_cores") is not None:
+        sources.append("manifest")
+
+    def _pick(*candidates: Any) -> Any:
+        for val in candidates:
+            if val is not None:
+                return val
+        return None
+
+    # Live hw_info fields (strictly honoring CLOCKS_VALID / CONFIG_ID_VALID gates).
+    live_flags = live_info.get("info_flags") if live_info else None
+    live_clocks_valid = (
+        bool(live_info.get("clocks_valid"))
+        if (live_info and "clocks_valid" in live_info)
+        else (bool(int(live_flags) & _HW_INFO_FLAG_CLOCKS_VALID) if live_flags is not None else False)
+    )
+    live_cfg_id_valid = (
+        bool(live_info.get("config_id_valid"))
+        if (live_info and "config_id_valid" in live_info)
+        else (bool(int(live_flags) & _HW_INFO_FLAG_CONFIG_ID_VALID) if live_flags is not None else False)
+    )
+
+    live_npu_clk = (
+        _parse_optional_positive_int(live_info.get("npu_clk_hz"))
+        if (live_info and live_clocks_valid)
+        else None
+    )
+    live_sys_clk = (
+        _parse_optional_positive_int(live_info.get("sys_clk_hz"))
+        if (live_info and live_clocks_valid)
+        else None
+    )
+    live_cfg_id_u32 = (
+        _parse_optional_u32(live_info.get("hw_config_id_u32", live_info.get("hw_config_id")))
+        if (live_info and live_cfg_id_valid)
+        else None
+    )
+
+    if live_cfg_id_u32 is not None:
+        hw_config_id_u32: int | None = live_cfg_id_u32
+        hw_config_id_source: str | None = "hw_info"
+    elif hw_dir_meta and hw_dir_meta.get("hw_config_id_u32") is not None:
+        hw_config_id_u32 = int(hw_dir_meta["hw_config_id_u32"])
+        hw_config_id_source = str(hw_dir_meta.get("hw_config_id_source") or "hw_dir")
+    else:
+        hw_config_id_u32 = None
+        hw_config_id_source = None
+
+    hw_config_id = f"0x{hw_config_id_u32:08x}" if hw_config_id_u32 is not None else None
+
+    if live_npu_clk is not None or live_sys_clk is not None:
+        npu_clk_hz = live_npu_clk if live_npu_clk is not None else (
+            hw_dir_meta.get("npu_clk_hz") if hw_dir_meta else None
+        )
+        sys_clk_hz = live_sys_clk if live_sys_clk is not None else (
+            hw_dir_meta.get("sys_clk_hz") if hw_dir_meta else None
+        )
+        clk_source: str | None = "hw_info"
+    elif hw_dir_meta and (
+        hw_dir_meta.get("npu_clk_hz") is not None or hw_dir_meta.get("sys_clk_hz") is not None
+    ):
+        npu_clk_hz = hw_dir_meta.get("npu_clk_hz")
+        sys_clk_hz = hw_dir_meta.get("sys_clk_hz")
+        clk_source = "hw_dir"
+    else:
+        npu_clk_hz = None
+        sys_clk_hz = None
+        clk_source = None
+
+    clock_domain_async = _pick(
+        live_info.get("clock_domain_async") if live_info else None,
+        hw_dir_meta.get("clock_domain_async") if hw_dir_meta else None,
+    )
+
+    def _geom_int(key: str) -> int | None:
+        return _pick(
+            _parse_optional_positive_int(live_info.get(key)) if live_info else None,
+            _parse_optional_positive_int(hw_dir_meta.get(key)) if hw_dir_meta else None,
+            _parse_optional_positive_int(man_geom.get(key)),
+        )
+
+    tile_m = _geom_int("tile_m")
+    tile_n = _geom_int("tile_n")
+    tile_k = _geom_int("tile_k")
+    simd_k = _geom_int("simd_k")
+    lanes_n = _geom_int("lanes_n")
+    dma_bytes = _geom_int("dma_bytes")
+    dma_bus_width = _geom_int("dma_bus_width")
+    if dma_bus_width is None and dma_bytes is not None:
+        dma_bus_width = dma_bytes * 8
+    if dma_bytes is None and dma_bus_width is not None:
+        dma_bytes = dma_bus_width // 8
+
+    feature_mask = _pick(
+        _parse_optional_u32(live_info.get("feature_mask")) if live_info else None,
+        _parse_optional_u32(hw_dir_meta.get("feature_mask")) if hw_dir_meta else None,
+        _parse_optional_u32(man_geom.get("feature_mask")),
+    )
+    dtype_mask = _pick(
+        _parse_optional_u32(live_info.get("dtype_mask")) if live_info else None,
+        _parse_optional_u32(hw_dir_meta.get("dtype_mask")) if hw_dir_meta else None,
+    )
+    num_cores = _pick(
+        _parse_optional_positive_int(live_info.get("num_cores")) if live_info else None,
+        _parse_optional_positive_int(hw_dir_meta.get("num_cores")) if hw_dir_meta else None,
+        _parse_optional_positive_int(man_dict.get("target_cores")),
+    )
+
+    live_onchip = (
+        live_info.get("onchip_per_core_bytes")
+        if (live_info and live_info.get("onchip_per_core_bytes") is not None)
+        else (
+            live_info.get("onchip_arena_bytes")
+            if (live_info and live_info.get("onchip_arena_bytes") is not None)
+            else None
+        )
+    )
+    onchip_arena_bytes = _pick(
+        _parse_optional_u32(live_onchip),
+        _parse_optional_u32(hw_dir_meta.get("onchip_arena_bytes")) if hw_dir_meta else None,
+        _parse_optional_u32(man_geom.get("onchip_arena_bytes")),
+    )
+    onchip_total_bytes = _pick(
+        _parse_optional_u32(live_info.get("onchip_total_bytes")) if live_info else None,
+        _parse_optional_u32(hw_dir_meta.get("onchip_total_bytes")) if hw_dir_meta else None,
+        (
+            int(onchip_arena_bytes) * int(num_cores)
+            if (onchip_arena_bytes is not None and num_cores is not None)
+            else None
+        ),
+    )
+    vram_bytes = _pick(
+        _parse_optional_positive_int(live_info.get("vram_bytes")) if live_info else None,
+        _parse_optional_positive_int(hw_dir_meta.get("vram_bytes")) if hw_dir_meta else None,
+    )
+
+    bitstream_sha256 = hw_dir_meta.get("bitstream_sha256") if hw_dir_meta else None
+    bitstream_file = hw_dir_meta.get("bitstream_file") if hw_dir_meta else None
+    sanitized_hw_dir = (
+        hw_dir_meta.get("hw_dir")
+        if hw_dir_meta
+        else (sanitize_telemetry_path(hw_dir) if hw_dir is not None else None)
+    )
+
+    return {
+        "schema_version": 1,
+        "source": sources[0] if sources else "unavailable",
+        "sources": sources,
+        "hw_config_id": hw_config_id,
+        "hw_config_id_u32": hw_config_id_u32,
+        "hw_config_id_source": hw_config_id_source,
+        "feature_mask": feature_mask,
+        "features": _format_feature_mask_expr(feature_mask),
+        "dtype_mask": dtype_mask,
+        "num_cores": num_cores,
+        "geometry": {
+            "tile_m": tile_m,
+            "tile_n": tile_n,
+            "tile_k": tile_k,
+            "simd_k": simd_k,
+            "lanes_n": lanes_n,
+            "dma_bus_width": dma_bus_width,
+            "dma_bytes": dma_bytes,
+        },
+        "npu_clk_hz": npu_clk_hz,
+        "sys_clk_hz": sys_clk_hz,
+        "clk_source": clk_source,
+        "clock_domain_async": clock_domain_async,
+        "onchip_arena_bytes": onchip_arena_bytes,
+        "onchip_total_bytes": onchip_total_bytes,
+        "vram_bytes": vram_bytes,
+        "info_flags": int(live_flags) if live_flags is not None else None,
+        "bitstream_sha256": bitstream_sha256,
+        "bitstream_file": bitstream_file,
+        "hw_dir": sanitized_hw_dir,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -839,11 +1642,13 @@ class BaseChatSession:
         engine: str,
         backend: Any,
         config: ChatConfig | None = None,
+        hw_dir: Path | None = None,
     ) -> None:
         self.bundle_dir = Path(bundle_dir)
         self.plugin_so = Path(plugin_so)
         self.uri = uri
         self.engine = engine
+        self.hw_dir: Path | None = Path(hw_dir) if hw_dir is not None else None
         self.cfg = config if config is not None else ChatConfig()
         self.template = detect_chat_template(self.bundle_dir)
         # Never keep/fake unsupported capability state on direct API construction.
@@ -859,6 +1664,7 @@ class BaseChatSession:
         self.turn_end_tok_id: int | None = None
         self.total_evicted_turns: int = 0
         self._tele_open: dict[str, Any] | None = None
+        self._hw_fingerprint: dict[str, Any] | None = None
         self.pending_images: list[ChatImageRecord] = []
         self._prefill_images: list[ChatImageRecord] = []
 
@@ -884,12 +1690,43 @@ class BaseChatSession:
         if max_pos > 0 and self.cfg.max_context_len > max_pos:
             self.cfg.max_context_len = max_pos
 
+    def get_hw_fingerprint(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Return hardware/config fingerprint telemetry with graceful fallback."""
+        if not refresh and self._hw_fingerprint is not None:
+            return self._hw_fingerprint
+        backend_fn = getattr(self.backend, "query_hw_fingerprint", None)
+        if callable(backend_fn):
+            try:
+                fp = backend_fn()
+                if isinstance(fp, dict):
+                    self._hw_fingerprint = fp
+                    return fp
+            except Exception:
+                pass
+        runner = getattr(self.backend, "runner", None)
+        runner_fp = getattr(runner, "hw_fingerprint", None) if runner is not None else None
+        if isinstance(runner_fp, dict) and (
+            self.hw_dir is None or runner_fp.get("hw_dir") is not None
+        ):
+            self._hw_fingerprint = runner_fp
+            return runner_fp
+        manifest = getattr(self.backend, "manifest", None)
+        self._hw_fingerprint = collect_hw_fingerprint(
+            lib_so=self.plugin_so.parent / "liblitenpu.so",
+            uri=self.uri,
+            hw_dir=self.hw_dir,
+            bundle_dir=self.bundle_dir,
+            manifest=manifest if isinstance(manifest, dict) else None,
+        )
+        return self._hw_fingerprint
+
     def __enter__(self) -> BaseChatSession:
         self._clamp_max_context_len()
         self.backend.__enter__()
         if self.template.turn_end_token:
             self.turn_end_tok_id = self.backend.token_to_id(self.template.turn_end_token)
         self._tele_open = self.backend.query_hw_telemetry()
+        self.get_hw_fingerprint(refresh=True)
         return self
 
     def close(self) -> None:
@@ -1416,7 +2253,7 @@ class BaseChatSession:
         ):
             res["rope_delta"] = int(turn_rope_delta)
         if tele_start and tele_end:
-            res["hw_telemetry"] = {
+            hw_tele: dict[str, Any] = {
                 "device": self.backend.device_name or tele_end["name"],
                 "vram_allocated_mib": self.backend.vram_allocated_mib,
                 "jobs_completed": int(tele_end["completed_jobs"] - tele_start["completed_jobs"]),
@@ -1427,6 +2264,18 @@ class BaseChatSession:
                 "hw_cycles": int(tele_end["total_hw_cycles"] - tele_start["total_hw_cycles"]),
                 "failed_jobs": int(tele_end["failed_jobs"] - tele_start["failed_jobs"]),
             }
+            if tele_start.get("h2c_bytes") is not None and tele_end.get("h2c_bytes") is not None:
+                hw_tele["h2c_bytes"] = max(0, int(tele_end["h2c_bytes"]) - int(tele_start["h2c_bytes"]))
+            if tele_start.get("c2h_bytes") is not None and tele_end.get("c2h_bytes") is not None:
+                hw_tele["c2h_bytes"] = max(0, int(tele_end["c2h_bytes"]) - int(tele_start["c2h_bytes"]))
+            if (
+                tele_start.get("total_stall_cycles") is not None
+                and tele_end.get("total_stall_cycles") is not None
+            ):
+                hw_tele["stall_cycles"] = max(
+                    0, int(tele_end["total_stall_cycles"]) - int(tele_start["total_stall_cycles"])
+                )
+            res["hw_telemetry"] = hw_tele
         return res
 
     def undo(self) -> ChatTurnRecord | None:
@@ -1513,9 +2362,10 @@ class BaseChatSession:
             info["vision_model"] = image_st["vision_model"]
         if image_st.get("cached_image_grids"):
             info["kv_image_grids"] = image_st["cached_image_grids"]
+        info["hw_fingerprint"] = self.get_hw_fingerprint()
         tele_now = self.backend.query_hw_telemetry()
         if tele_now and self._tele_open:
-            info["hw_session"] = {
+            hw_sess: dict[str, Any] = {
                 "device": self.backend.device_name or tele_now["name"],
                 "vram_allocated_mib": self.backend.vram_allocated_mib,
                 "estimated_vram_1x_mib": round(
@@ -1529,6 +2379,21 @@ class BaseChatSession:
                 "total_hw_cycles": int(tele_now["total_hw_cycles"] - self._tele_open["total_hw_cycles"]),
                 "failed_jobs": int(tele_now["failed_jobs"] - self._tele_open["failed_jobs"]),
             }
+            if (
+                self._tele_open.get("h2c_bytes") is not None
+                and tele_now.get("h2c_bytes") is not None
+            ):
+                hw_sess["h2c_bytes"] = max(
+                    0, int(tele_now["h2c_bytes"]) - int(self._tele_open["h2c_bytes"])
+                )
+            if (
+                self._tele_open.get("c2h_bytes") is not None
+                and tele_now.get("c2h_bytes") is not None
+            ):
+                hw_sess["c2h_bytes"] = max(
+                    0, int(tele_now["c2h_bytes"]) - int(self._tele_open["c2h_bytes"])
+                )
+            info["hw_session"] = hw_sess
         return info
 
 
@@ -1966,6 +2831,7 @@ def build_chat_arg_parser(engine_label: str, description: str) -> argparse.Argum
         default=None,
         help="Max pixels per image for smart_resize (default: vision processor cap / 262144).",
     )
+    p.add_argument("--hw-dir", type=Path, default=None, help="Optional HW build directory for hardware fingerprint telemetry.")
     p.add_argument("--quiet-metrics", action="store_true", help="Hide per-turn KV-cache and FPGA metric lines.")
     p.add_argument("--json-out", type=Path, default=None, help="Optional path to save multi-turn session JSON report.")
     p.set_defaults(_engine_label=engine_label)
@@ -2016,7 +2882,10 @@ def run_chat_cli(
 
     events: list[dict[str, Any]] = []
     exit_code = 0
-    with session_factory(args, cfg) as session:
+    session_obj = session_factory(args, cfg)
+    if getattr(args, "hw_dir", None) is not None and getattr(session_obj, "hw_dir", None) is None:
+        session_obj.hw_dir = Path(args.hw_dir)
+    with session_obj as session:
         st0 = session.stats()
         vram_s = ""
         if "hw_session" in st0 and st0["hw_session"].get("vram_allocated_mib") is not None:
@@ -2138,8 +3007,9 @@ def run_chat_cli(
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         report = {
             "engine": engine_label,
-            "bundle_dir": str(args.bundle_dir),
+            "bundle_dir": sanitize_telemetry_path(args.bundle_dir),
             "uri": args.uri,
+            "hw_fingerprint": final_stats.get("hw_fingerprint"),
             "final_stats": final_stats,
             "events": events,
         }

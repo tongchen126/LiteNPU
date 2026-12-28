@@ -52,10 +52,15 @@ from litenpu.demo.app_common.llm.chat_common import (
 )
 from litenpu.demo.app_common.llm.llm_common import (
     SPECIAL_STOP_TOKENS,
+    _scrub_paths_in_text,
+    collect_hw_fingerprint,
     encode_hf_ids,
     format_chat_prompt,
     load_hf_tokenizer,
     query_device_telemetry,
+    sanitize_telemetry_path,
+    summarize_hw_telemetry_delta,
+    summarize_ort_profile_json,
     verify_bundle_hw_parity,
 )
 from litenpu.demo.app_common.llm.qwen35_vision import (
@@ -435,10 +440,24 @@ class LitenpuOrtRunner:
         uri: str,
         *,
         intra_op_num_threads: int | None = None,
+        hw_dir: Path | None = None,
+        enable_ort_profile: bool = False,
+        ort_profile_dir: Path | None = None,
     ) -> None:
         self.bundle_dir = Path(bundle_dir)
         self.plugin_so = Path(plugin_so)
         self.uri = uri
+        self.hw_dir: Path | None = Path(hw_dir) if hw_dir is not None else None
+        self.enable_ort_profile: bool = bool(enable_ort_profile)
+        self.ort_profile_dir: Path | None = (
+            Path(ort_profile_dir) if ort_profile_dir is not None else None
+        )
+        self._resolved_ort_profile_dir: Path | None = None
+        self._ort_profile_active: bool = False
+        self.ort_profile_path: Path | None = None
+        self.ort_profile_error: str | None = None
+        self.ort_profile_summary: dict[str, Any] | None = None
+        self.hw_fingerprint: dict[str, Any] | None = None
         self.intra_op_num_threads = (
             int(intra_op_num_threads)
             if intra_op_num_threads is not None
@@ -496,6 +515,78 @@ class LitenpuOrtRunner:
             self.close()
             raise
 
+    def _configure_ort_profiling(self, so: ort.SessionOptions) -> None:
+        """Enable opt-in ORT profiling on `so`; non-fatal on setup errors."""
+        prof_dir: Path | None = None
+        try:
+            if self.ort_profile_dir is not None:
+                prof_dir = Path(self.ort_profile_dir)
+            else:
+                from litenpu.common import get_build_dir
+
+                prof_dir = get_build_dir("verify", "ort_profiles")
+            if prof_dir.exists() and not prof_dir.is_dir():
+                raise NotADirectoryError(
+                    f"ORT profile directory path is not a directory: {prof_dir.name}"
+                )
+            prof_dir.mkdir(parents=True, exist_ok=True)
+            if not os.access(prof_dir, os.W_OK):
+                raise PermissionError(
+                    f"ORT profile directory is not writable: {prof_dir.name}"
+                )
+            self._resolved_ort_profile_dir = prof_dir
+            so.enable_profiling = True
+            so.profile_file_prefix = str(prof_dir / "litenpu_ort_profile")
+            self._ort_profile_active = True
+        except Exception as exc:
+            self._ort_profile_active = False
+            self.ort_profile_error = _scrub_paths_in_text(str(exc), (prof_dir,))
+            try:
+                so.enable_profiling = False
+            except Exception:
+                pass
+
+    def end_ort_profiling(self) -> dict[str, Any] | None:
+        """Finalize opt-in ORT profiling and return a portable summary (never raises)."""
+        if not self.enable_ort_profile:
+            return None
+        if self.ort_profile_summary is not None:
+            return self.ort_profile_summary
+        if not self._ort_profile_active:
+            self.ort_profile_summary = {
+                "enabled": True,
+                "status": "error",
+                "error": self.ort_profile_error or "ORT profiling was not enabled",
+                "profile_file": None,
+            }
+            return self.ort_profile_summary
+
+        self._ort_profile_active = False
+        try:
+            if self.sess is None:
+                raise RuntimeError("ORT session is not open")
+            raw_prof_path = self.sess.end_profiling()
+            if not raw_prof_path:
+                raise RuntimeError("ORT end_profiling() returned an empty path")
+            self.ort_profile_path = Path(str(raw_prof_path))
+            self.ort_profile_summary = summarize_ort_profile_json(
+                self.ort_profile_path,
+                base_dir=self._resolved_ort_profile_dir,
+            )
+        except Exception as exc:
+            self.ort_profile_error = _scrub_paths_in_text(
+                str(exc), (self._resolved_ort_profile_dir, self.ort_profile_path)
+            )
+            self.ort_profile_summary = {
+                "enabled": True,
+                "status": "error",
+                "error": self.ort_profile_error,
+                "profile_file": sanitize_telemetry_path(
+                    self.ort_profile_path, base_dir=self._resolved_ort_profile_dir
+                ),
+            }
+        return self.ort_profile_summary
+
     def _enter_open(self, tele_before: dict[str, Any] | None) -> LitenpuOrtRunner:
         t0 = time.monotonic()
         so = ort.SessionOptions()
@@ -506,6 +597,8 @@ class LitenpuOrtRunner:
         # during multi-core parallel group execution.
         so.intra_op_num_threads = max(1, int(self.intra_op_num_threads))
         so.inter_op_num_threads = 1
+        if self.enable_ort_profile:
+            self._configure_ort_profiling(so)
         so.register_custom_ops_library(str(self.plugin_so))
         self.sess = ort.InferenceSession(
             str(self.bundle_dir / "model.onnx"),
@@ -544,9 +637,18 @@ class LitenpuOrtRunner:
                 (tele_loaded["mem_used_bytes"] - tele_before["mem_used_bytes"]) / (1024 * 1024), 2
             )
             self.vram_total_mib = round(tele_loaded["mem_total_bytes"] / (1024 * 1024), 1)
+        self.hw_fingerprint = collect_hw_fingerprint(
+            lib_so=self.lib_so,
+            uri=self.uri,
+            hw_dir=self.hw_dir,
+            bundle_dir=self.bundle_dir,
+            manifest=self.manifest,
+        )
         return self
 
     def close(self) -> None:
+        if self.enable_ort_profile and self.ort_profile_summary is None:
+            self.end_ort_profiling()
         self.sess = None
         self.embed_sess = None
         if self.vision_encoder is not None:
@@ -1223,7 +1325,7 @@ class LitenpuOrtRunner:
         response_text = self.tok.decode(generated, skip_special_tokens=True)
         image_meta = [
             {
-                "path": pre.source_path,
+                "path": sanitize_telemetry_path(pre.source_path),
                 "orig_height": pre.orig_height,
                 "orig_width": pre.orig_width,
                 "resized_height": pre.resized_height,
@@ -1263,25 +1365,23 @@ class LitenpuOrtRunner:
             if decode_steps > 0
             else 0.0,
             "estimated_vram_1x_mib": round(
-                self.manifest["estimated_vram_1x_bytes"] / (1024 * 1024), 2
+                self.manifest.get("estimated_vram_1x_bytes", 0) / (1024 * 1024), 2
             ),
         }
         if self.vision_encoder is not None:
             result["vision_model"] = self.vision_encoder.model_path.name
             result["vision_model_load_s"] = round(self.vision_encoder.load_s, 3)
-        if tele_start and tele_end:
-            result["hw_telemetry"] = {
-                "device": self.device_name or tele_end["name"],
-                "vram_allocated_mib": self.vram_allocated_mib,
-                "vram_total_mib": self.vram_total_mib,
-                "jobs_completed": int(tele_end["completed_jobs"] - tele_start["completed_jobs"]),
-                "per_core_jobs": [
-                    int(tele_end["per_core_completed"][c] - tele_start["per_core_completed"][c])
-                    for c in range(tele_end["num_cores"])
-                ],
-                "hw_cycles": int(tele_end["total_hw_cycles"] - tele_start["total_hw_cycles"]),
-                "failed_jobs": int(tele_end["failed_jobs"] - tele_start["failed_jobs"]),
-            }
+        if self.hw_fingerprint is not None:
+            result["hw_fingerprint"] = self.hw_fingerprint
+        hw_tele = summarize_hw_telemetry_delta(
+            tele_start,
+            tele_end,
+            device_name=self.device_name,
+            vram_allocated_mib=self.vram_allocated_mib,
+            vram_total_mib=self.vram_total_mib,
+        )
+        if hw_tele is not None:
+            result["hw_telemetry"] = hw_tele
         return result
 
     def generate(
@@ -1414,21 +1514,21 @@ class LitenpuOrtRunner:
             "decode_steps": decode_steps,
             "decode_ms_per_tok": round((dec_s * 1000.0) / max(decode_steps, 1), 2),
             "decode_tok_s": round(decode_steps / max(dec_s, 1e-6), 2) if decode_steps > 0 else 0.0,
-            "estimated_vram_1x_mib": round(self.manifest["estimated_vram_1x_bytes"] / (1024 * 1024), 2),
+            "estimated_vram_1x_mib": round(
+                self.manifest.get("estimated_vram_1x_bytes", 0) / (1024 * 1024), 2
+            ),
         }
-        if tele_start and tele_end:
-            result["hw_telemetry"] = {
-                "device": self.device_name or tele_end["name"],
-                "vram_allocated_mib": self.vram_allocated_mib,
-                "vram_total_mib": self.vram_total_mib,
-                "jobs_completed": int(tele_end["completed_jobs"] - tele_start["completed_jobs"]),
-                "per_core_jobs": [
-                    int(tele_end["per_core_completed"][c] - tele_start["per_core_completed"][c])
-                    for c in range(tele_end["num_cores"])
-                ],
-                "hw_cycles": int(tele_end["total_hw_cycles"] - tele_start["total_hw_cycles"]),
-                "failed_jobs": int(tele_end["failed_jobs"] - tele_start["failed_jobs"]),
-            }
+        if self.hw_fingerprint is not None:
+            result["hw_fingerprint"] = self.hw_fingerprint
+        hw_tele = summarize_hw_telemetry_delta(
+            tele_start,
+            tele_end,
+            device_name=self.device_name,
+            vram_allocated_mib=self.vram_allocated_mib,
+            vram_total_mib=self.vram_total_mib,
+        )
+        if hw_tele is not None:
+            result["hw_telemetry"] = hw_tele
         return result
 
 
@@ -1453,9 +1553,19 @@ def generate_text(
     effort: str | None = None,
     image_paths: Sequence[str | Path] | None = None,
     max_pixels: int | None = None,
+    hw_dir: Path | None = None,
+    enable_ort_profile: bool = False,
+    ort_profile_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Convenience single-prompt wrapper around `LitenpuOrtRunner`."""
-    with LitenpuOrtRunner(bundle_dir, plugin_so, uri) as runner:
+    with LitenpuOrtRunner(
+        bundle_dir,
+        plugin_so,
+        uri,
+        hw_dir=hw_dir,
+        enable_ort_profile=enable_ort_profile,
+        ort_profile_dir=ort_profile_dir,
+    ) as runner:
         return runner.generate(
             prompt,
             max_new_tokens=max_new_tokens,
@@ -1470,6 +1580,60 @@ def generate_text(
             image_paths=image_paths,
             max_pixels=max_pixels,
         )
+
+
+def _build_ort_metrics_summary(
+    manifest: dict[str, Any],
+    runs: Sequence[dict[str, Any]],
+    *,
+    vram_allocated_mib: float | None,
+    vram_total_mib: float | None,
+    ort_profile_enabled: bool,
+) -> dict[str, Any]:
+    """Aggregate per-model prefill/decode/VRAM/telemetry metrics across CLI runs."""
+    ttft_vals = [float(r["ttft_ms"]) for r in runs if r.get("ttft_ms") is not None]
+    pre_tps = [float(r["prefill_tok_s"]) for r in runs if r.get("prefill_tok_s") is not None]
+    dec_ms = [
+        float(r["decode_ms_per_tok"])
+        for r in runs
+        if int(r.get("decode_steps", 0)) > 0 and r.get("decode_ms_per_tok") is not None
+    ]
+    dec_tps = [
+        float(r["decode_tok_s"])
+        for r in runs
+        if int(r.get("decode_steps", 0)) > 0 and r.get("decode_tok_s") is not None
+    ]
+    hw_runs = [r["hw_telemetry"] for r in runs if isinstance(r.get("hw_telemetry"), dict)]
+    h2c_vals = [int(t["h2c_bytes"]) for t in hw_runs if t.get("h2c_bytes") is not None]
+    c2h_vals = [int(t["c2h_bytes"]) for t in hw_runs if t.get("c2h_bytes") is not None]
+    jobs_vals = [int(t["jobs_completed"]) for t in hw_runs if t.get("jobs_completed") is not None]
+    cyc_vals = [int(t["hw_cycles"]) for t in hw_runs if t.get("hw_cycles") is not None]
+    fail_vals = [int(t["failed_jobs"]) for t in hw_runs if t.get("failed_jobs") is not None]
+
+    return {
+        "model": manifest.get("repo_id"),
+        "architecture": manifest.get("architecture"),
+        "parallel_profile": manifest.get("parallel_profile"),
+        "prefill_m": manifest.get("prefill_m"),
+        "runs_count": len(runs),
+        "session_load_s": runs[0].get("session_load_s") if runs else None,
+        "ttft_ms_mean": round(float(np.mean(ttft_vals)), 2) if ttft_vals else None,
+        "ttft_ms_median": round(float(np.median(ttft_vals)), 2) if ttft_vals else None,
+        "prefill_tok_s_mean": round(float(np.mean(pre_tps)), 2) if pre_tps else None,
+        "decode_ms_per_tok_mean": round(float(np.mean(dec_ms)), 2) if dec_ms else None,
+        "decode_tok_s_mean": round(float(np.mean(dec_tps)), 2) if dec_tps else None,
+        "estimated_vram_1x_mib": round(
+            manifest.get("estimated_vram_1x_bytes", 0) / (1024 * 1024), 2
+        ),
+        "vram_allocated_mib": vram_allocated_mib,
+        "vram_total_mib": vram_total_mib,
+        "h2c_bytes_total": int(sum(h2c_vals)) if h2c_vals else None,
+        "c2h_bytes_total": int(sum(c2h_vals)) if c2h_vals else None,
+        "jobs_completed_total": int(sum(jobs_vals)) if jobs_vals else None,
+        "hw_cycles_total": int(sum(cyc_vals)) if cyc_vals else None,
+        "failed_jobs_total": int(sum(fail_vals)) if fail_vals else None,
+        "ort_profile_enabled": bool(ort_profile_enabled),
+    }
 
 
 def _print_image_unsupported(reason: str | None = None) -> None:
@@ -1540,7 +1704,26 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--intra-threads", type=int, default=None, help="ORT intra-op CPU thread cap (default: min(4, cpu_count)).")
     p.add_argument("--verify-hw-parity", action="store_true", help="Verify 0-ULP silicon parity against GoldenTileEmulator.")
     p.add_argument("--parity-layers", type=int, default=2, help="Number of layers to check for --verify-hw-parity.")
-    p.add_argument("--json-out", type=Path, default=None, help="Optional path to save benchmark JSON report.")
+    p.add_argument(
+        "--ort-profile",
+        action="store_true",
+        default=False,
+        help="Enable opt-in ONNX Runtime per-operator profiling (default: off; non-fatal on profiling errors).",
+    )
+    p.add_argument(
+        "--ort-profile-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for ORT profile trace JSON files when --ort-profile is enabled.",
+    )
+    p.add_argument(
+        "--json-out",
+        "--metrics-json",
+        dest="json_out",
+        type=Path,
+        default=None,
+        help="Optional path to save benchmark JSON metrics & hardware fingerprint report.",
+    )
     args = p.parse_args(argv)
     if args.image and args.raw_prompt:
         p.error("--image cannot be combined with --raw-prompt.")
@@ -1554,12 +1737,12 @@ def main(argv: list[str] | None = None) -> int:
     prompts = args.prompt or ["Explain what an FPGA is in two simple sentences."]
     report: dict[str, Any] = {
         "engine": "onnxruntime",
-        "bundle_dir": str(args.bundle_dir),
+        "bundle_dir": sanitize_telemetry_path(args.bundle_dir),
         "uri": args.uri,
         "runs": [],
     }
     if args.image:
-        report["image_paths"] = [str(p) for p in args.image]
+        report["image_paths"] = [sanitize_telemetry_path(p) for p in args.image]
         for raw_image in args.image:
             image_p = Path(raw_image)
             if not image_p.is_file():
@@ -1590,8 +1773,18 @@ def main(argv: list[str] | None = None) -> int:
     for hint in cap_hints:
         print(hint, flush=True)
 
+    eff_profile_dir = args.ort_profile_dir
+    if args.ort_profile and eff_profile_dir is None and args.json_out is not None:
+        eff_profile_dir = args.json_out.parent
+
     with LitenpuOrtRunner(
-        args.bundle_dir, args.plugin, args.uri, intra_op_num_threads=args.intra_threads
+        args.bundle_dir,
+        args.plugin,
+        args.uri,
+        intra_op_num_threads=args.intra_threads,
+        hw_dir=args.hw_dir,
+        enable_ort_profile=bool(args.ort_profile),
+        ort_profile_dir=eff_profile_dir,
     ) as runner:
         if args.image:
             if template_spec.family != "chatml":
@@ -1657,6 +1850,32 @@ def main(argv: list[str] | None = None) -> int:
                     f"per_core={t['per_core_jobs']} cycles={t['hw_cycles']} failed={t['failed_jobs']}",
                     flush=True,
                 )
+
+        report["hw_fingerprint"] = runner.hw_fingerprint
+        report["metrics_summary"] = _build_ort_metrics_summary(
+            runner.manifest,
+            report["runs"],
+            vram_allocated_mib=runner.vram_allocated_mib,
+            vram_total_mib=runner.vram_total_mib,
+            ort_profile_enabled=bool(args.ort_profile),
+        )
+        if args.ort_profile:
+            ort_prof = runner.end_ort_profiling()
+            if ort_prof is not None:
+                report["ort_profile"] = ort_prof
+                if ort_prof.get("status") == "ok":
+                    print(
+                        f"[ort-profile] status=ok file={ort_prof.get('profile_file')} "
+                        f"node_events={ort_prof.get('total_node_events')} "
+                        f"custom_op_us={ort_prof.get('litenpu_custom_op_us')} "
+                        f"host_op_us={ort_prof.get('host_op_us')}",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[ort-profile] status=error error={ort_prof.get('error')}",
+                        flush=True,
+                    )
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

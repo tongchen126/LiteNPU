@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -56,8 +57,18 @@ from litenpu.common import (  # noqa: E402
 
 FALLBACK_POLICIES: tuple[str, ...] = ("auto_cpu", "disabled", "force_cpu")
 DEFAULT_FALLBACK_POLICY: str = "auto_cpu"
+OUTPUT_FORMATS: tuple[str, ...] = ("custom_op", "epcontext")
+DEFAULT_OUTPUT_FORMAT: str = "custom_op"
 DEFAULT_DEVICE_URI: str = "npu://0"
-CACHE_SCHEMA_VERSION: int = 1
+CACHE_SCHEMA_VERSION: int = 2
+_HW_DIR_METADATA_FILES: tuple[tuple[str, ...], ...] = (
+    ("hw_manifest.json",),
+    ("bundle_manifest.json",),
+    ("csr.csv",),
+    ("soc", "hw_manifest.json"),
+    ("soc", "bundle_manifest.json"),
+    ("soc", "csr.csv"),
+)
 
 # Lazily imported/cached ep_partitioner symbols so importing session.py stays fast.
 _LITENPU_CUSTOM_OP_DOMAIN: str | None = None
@@ -238,22 +249,141 @@ def _ensure_device_uri_in_model(model: onnx.ModelProto, device_uri: str | None) 
     return changed
 
 
-def _cache_key(
-    onnx_path: Path,
+def _normalize_parallel_profile(parallel_profile: str | None) -> str:
+    if parallel_profile is None:
+        return ""
+    return str(parallel_profile).strip()
+
+
+def _normalize_num_cores(num_cores: int | None) -> int | None:
+    if num_cores is None:
+        return None
+    if isinstance(num_cores, bool) or not isinstance(num_cores, int):
+        raise TypeError(
+            f"num_cores must be a positive int or None, got {type(num_cores).__name__}"
+        )
+    if num_cores < 1:
+        raise ValueError(f"num_cores must be >= 1, got {num_cores}")
+    return int(num_cores)
+
+
+def _normalize_output_format(output_format: str | None) -> str:
+    raw = (
+        DEFAULT_OUTPUT_FORMAT
+        if output_format is None
+        else str(output_format).strip().lower()
+    )
+    if not raw:
+        raw = DEFAULT_OUTPUT_FORMAT
+    if raw not in OUTPUT_FORMATS:
+        raise ValueError(
+            f"Unsupported output_format {output_format!r}; expected one of "
+            f"{', '.join(OUTPUT_FORMATS)}."
+        )
+    return raw
+
+
+def _normalize_hw_dir(hw_dir: str | Path | None) -> Path | None:
+    if hw_dir is None:
+        return None
+    raw = str(hw_dir).strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    candidate = candidate.resolve(strict=False)
+    if candidate.is_file() and candidate.name.lower().endswith(".csv"):
+        candidate = candidate.parent
+    elif not candidate.exists() and candidate.name.lower() == "csr.csv":
+        candidate = candidate.parent
+    return candidate
+
+
+def _hw_dir_cache_identity(hw_dir: str | Path | None) -> str:
+    """Return a normalized SHA-256 identity for ``hw_dir`` (empty if unset).
+
+    Hashes the canonical directory path plus any present board metadata files
+    (``hw_manifest.json``, ``bundle_manifest.json``, ``csr.csv``, including
+    under ``soc/``) so distinct build directories never collide, in-place
+    hardware metadata rebuilds invalidate stale cache entries, and raw host
+    absolute paths are never embedded verbatim in cache-key metadata.
+    """
+    resolved = _normalize_hw_dir(hw_dir)
+    if resolved is None:
+        return ""
+    hasher = hashlib.sha256()
+    hasher.update(b"hw_dir\0")
+    hasher.update(os.path.normcase(str(resolved)).encode("utf-8"))
+    for rel_parts in _HW_DIR_METADATA_FILES:
+        meta_path = resolved.joinpath(*rel_parts)
+        try:
+            if meta_path.is_file():
+                hasher.update(b"\0meta\0")
+                hasher.update("/".join(rel_parts).encode("utf-8"))
+                hasher.update(b"\0")
+                hasher.update(meta_path.read_bytes())
+        except OSError:
+            continue
+    return hasher.hexdigest()
+
+
+def _has_partitioned_nodes(model: onnx.ModelProto, output_format: str) -> bool:
+    if output_format == DEFAULT_OUTPUT_FORMAT:
+        return bool(_custom_nodes(model))
+    return any(str(node.op_type) == "EPContext" for node in model.graph.node)
+
+
+def _cache_key_payload(
+    onnx_path: str | Path,
     hw_config: HardwareConfig,
     fallback_policy: str,
     device_uri: str | None,
-) -> str:
-    stat = onnx_path.stat()
-    payload = {
+    *,
+    parallel_profile: str | None = None,
+    num_cores: int | None = None,
+    hw_dir: str | Path | None = None,
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
+) -> dict[str, Any]:
+    resolved_model = Path(onnx_path).expanduser().resolve()
+    stat = resolved_model.stat()
+    policy = str(fallback_policy or DEFAULT_FALLBACK_POLICY).strip().lower()
+    return {
         "cache_schema": CACHE_SCHEMA_VERSION,
-        "model_path": str(onnx_path.resolve()),
+        "model_path": str(resolved_model),
         "model_mtime_ns": int(stat.st_mtime_ns),
         "model_size": int(stat.st_size),
         "hw_config": serialize_hw_config_manifest(hw_config),
-        "fallback_policy": fallback_policy,
+        "fallback_policy": policy,
         "device_uri": "" if device_uri is None else str(device_uri).strip(),
+        "parallel_profile": _normalize_parallel_profile(parallel_profile),
+        "num_cores": _normalize_num_cores(num_cores),
+        "hw_dir": _hw_dir_cache_identity(hw_dir),
+        "output_format": _normalize_output_format(output_format),
     }
+
+
+def _cache_key(
+    onnx_path: str | Path,
+    hw_config: HardwareConfig,
+    fallback_policy: str,
+    device_uri: str | None,
+    *,
+    parallel_profile: str | None = None,
+    num_cores: int | None = None,
+    hw_dir: str | Path | None = None,
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
+) -> str:
+    payload = _cache_key_payload(
+        onnx_path,
+        hw_config,
+        fallback_policy,
+        device_uri,
+        parallel_profile=parallel_profile,
+        num_cores=num_cores,
+        hw_dir=hw_dir,
+        output_format=output_format,
+    )
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -265,6 +395,10 @@ def partition_and_cache_onnx(
     device_uri: str | None = DEFAULT_DEVICE_URI,
     work_dir: str | Path | None = None,
     *,
+    parallel_profile: str | None = None,
+    num_cores: int | None = None,
+    hw_dir: str | Path | None = None,
+    output_format: str = DEFAULT_OUTPUT_FORMAT,
     verbose: bool = True,
     refresh: bool = False,
 ) -> Path:
@@ -272,9 +406,10 @@ def partition_and_cache_onnx(
 
     The cache lives under ``<work_dir>/partitioned/<stem>_<hash>.onnx`` and is
     keyed by the model path, mtime, size, hardware geometry/features
-    (``serialize_hw_config_manifest``), ``fallback_policy`` and ``device_uri``.
-    Existing valid partitioned models are reused; a cache file without any
-    ``com.litenpu::LiteNPUSubgraph`` node is treated as stale and rebuilt.
+    (``serialize_hw_config_manifest``), ``fallback_policy``, ``device_uri``,
+    ``parallel_profile``, ``num_cores``, normalized ``hw_dir`` identity, and
+    ``output_format``. Existing valid partitioned models are reused; stale
+    cache files without expected partitioned nodes are rebuilt.
     """
     model_path = Path(onnx_path).expanduser()
     if not model_path.is_file():
@@ -295,13 +430,26 @@ def partition_and_cache_onnx(
     uri_value = None if device_uri is None else str(device_uri).strip()
     if uri_value == "":
         uri_value = None
+    profile_value = _normalize_parallel_profile(parallel_profile) or None
+    cores_value = _normalize_num_cores(num_cores)
+    resolved_hw_dir = _normalize_hw_dir(hw_dir)
+    format_value = _normalize_output_format(output_format)
 
     wd = default_work_dir() if work_dir is None else Path(work_dir).expanduser()
     wd.mkdir(parents=True, exist_ok=True)
     partition_dir = wd / "partitioned"
     partition_dir.mkdir(parents=True, exist_ok=True)
 
-    digest = _cache_key(model_path, hw_config, policy, uri_value)
+    digest = _cache_key(
+        model_path,
+        hw_config,
+        policy,
+        uri_value,
+        parallel_profile=profile_value,
+        num_cores=cores_value,
+        hw_dir=resolved_hw_dir,
+        output_format=format_value,
+    )
     cache_path = partition_dir / f"{model_path.stem}_{digest[:16]}.onnx"
 
     cache_valid = False
@@ -309,8 +457,12 @@ def partition_and_cache_onnx(
         try:
             if cache_path.stat().st_size > 0:
                 cached_model = onnx.load(str(cache_path))
-                if _custom_nodes(cached_model):
-                    changed = _ensure_device_uri_in_model(cached_model, uri_value)
+                if _has_partitioned_nodes(cached_model, format_value):
+                    changed = (
+                        _ensure_device_uri_in_model(cached_model, uri_value)
+                        if format_value == DEFAULT_OUTPUT_FORMAT
+                        else False
+                    )
                     if changed:
                         tmp_cached = cache_path.with_name(
                             f".{cache_path.name}.{os.getpid()}.tmp"
@@ -335,21 +487,47 @@ def partition_and_cache_onnx(
 
         if uri_value is not None:
             os.environ["LITENPU_DEVICE_URI"] = uri_value
+        part_kwargs: dict[str, Any] = {
+            "hw_config": hw_config,
+            "fallback_policy": policy,
+            "device_uri": uri_value,
+            "parallel_profile": profile_value,
+            "num_cores": cores_value,
+            "hw_dir": resolved_hw_dir,
+        }
+        sig = inspect.signature(partition_onnx_for_litenpu)
+        params = sig.parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        if "output_format" in params or has_var_kw:
+            part_kwargs["output_format"] = format_value
+        elif format_value != DEFAULT_OUTPUT_FORMAT:
+            raise ValueError(
+                f"partition_onnx_for_litenpu does not support "
+                f"output_format={format_value!r}."
+            )
         part_model = partition_onnx_for_litenpu(
             str(model_path),
-            hw_config=hw_config,
-            fallback_policy=policy,
-            device_uri=uri_value,
+            **part_kwargs,
         )
         info = inspect_partitioned_model(part_model)
-        if info["custom_ops"] < 1:
-            domain, op_name = _custom_op_ids()
+        if not _has_partitioned_nodes(part_model, format_value):
+            if format_value == DEFAULT_OUTPUT_FORMAT:
+                domain, op_name = _custom_op_ids()
+                raise RuntimeError(
+                    f"No {domain}::{op_name} custom-op nodes were produced when partitioning "
+                    f"{model_path} (fallback_policy={policy}, features={hw_config.features}). "
+                    "Check the hardware features/geometry and try --fallback-policy auto_cpu."
+                )
             raise RuntimeError(
-                f"No {domain}::{op_name} custom-op nodes were produced when partitioning "
-                f"{model_path} (fallback_policy={policy}, features={hw_config.features}). "
-                "Check the hardware features/geometry and try --fallback-policy auto_cpu."
+                f"No EPContext nodes were produced when partitioning {model_path} "
+                f"(output_format={format_value}, fallback_policy={policy}, "
+                f"features={hw_config.features})."
             )
-        if _ensure_device_uri_in_model(part_model, uri_value):
+        if format_value == DEFAULT_OUTPUT_FORMAT and _ensure_device_uri_in_model(
+            part_model, uri_value
+        ):
             info = inspect_partitioned_model(part_model)
         tmp_path = cache_path.with_name(f".{cache_path.name}.{os.getpid()}.tmp")
         try:
@@ -368,7 +546,8 @@ def partition_and_cache_onnx(
                 f"[onnx-session] partitioned model written: {cache_path} "
                 f"custom_ops={info['custom_ops']} "
                 f"required_features={info['required_features']} "
-                f"fallback_policy={policy}",
+                f"fallback_policy={policy} "
+                f"output_format={format_value}",
                 flush=True,
             )
 
@@ -594,6 +773,9 @@ class OrtModel:
         fallback_policy: str = DEFAULT_FALLBACK_POLICY,
         device_uri: str | None = DEFAULT_DEVICE_URI,
         work_dir: str | Path | None = None,
+        parallel_profile: str | None = None,
+        num_cores: int | None = None,
+        output_format: str = DEFAULT_OUTPUT_FORMAT,
         verbose: bool = True,
         refresh: bool = False,
     ) -> "OrtModel":
@@ -619,6 +801,10 @@ class OrtModel:
             fallback_policy,
             device_uri,
             work_dir,
+            parallel_profile=parallel_profile,
+            num_cores=num_cores,
+            hw_dir=resolved_hw_dir,
+            output_format=output_format,
             verbose=verbose,
             refresh=refresh,
         )
@@ -866,7 +1052,9 @@ __all__ = [
     "CACHE_SCHEMA_VERSION",
     "DEFAULT_DEVICE_URI",
     "DEFAULT_FALLBACK_POLICY",
+    "DEFAULT_OUTPUT_FORMAT",
     "FALLBACK_POLICIES",
+    "OUTPUT_FORMATS",
     "OrtAsyncResult",
     "OrtModel",
     "add_session_arguments",
