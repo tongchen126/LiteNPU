@@ -5222,6 +5222,8 @@ _HWD_GENERATED_CONTRACT_RELS = frozenset({
     "driver/include/internal/litenpu_op_registry_gen.h",
     "driver/include/internal/litenpu_capability_gen.h",
     "driver/kernel/include/uapi/litenpu_contract_gen.h",
+    "adapters/onnxruntime/_ep_context_gen.py",
+    "adapters/onnxruntime/_ep_context_gen.h",
 })
 _HWD_ORACLE_EXEMPT_RELS = frozenset({"compiler/emulator.py"})
 _HWD_GENERATOR_EXEMPT_RELS = frozenset({"tools/gen_contracts.py"})

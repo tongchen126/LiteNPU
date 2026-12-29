@@ -71,6 +71,7 @@ from litenpu.adapters import (
     LITENPU_CUSTOM_OP_DOMAIN,
     LITENPU_CUSTOM_OP_NAME,
 )
+from litenpu.adapters.onnxruntime import ep_context as _ep_context
 from litenpu.adapters.parallel_policy import resolve_parallel_profile
 from litenpu.common import (
     HardwareConfig,
@@ -78,30 +79,28 @@ from litenpu.common import (
     get_build_dir,
     load_hw_config_from_dir,
 )
-from litenpu.demo.app_common.llm.export_llm_litenpu import (
-    SUPPORTED_W4_CALIB_MODES,
-    SUPPORTED_W4_SCHEMES,
-    evaluate_w4_quant_accuracy,
-    quantize_w4_group_calibrated,
-    resolve_w4_calib_mode,
-    summarize_w4_accuracy_records,
-    validate_w4_block_size,
-)
 from litenpu.demo.app_common.llm.llm_common import (
     CALIBRATION_PROMPTS,
     DEFAULT_HF_ENDPOINT,
     LlmConfig,
+    SUPPORTED_W4_CALIB_MODES,
+    SUPPORTED_W4_SCHEMES,
     UNIT_INPUT_SCALE,
     WRAPPER_FUSION_VERSION,
     build_genai_config_dict,
     compile_planned_w4_islands_batch,
     dequant_w4_group_asym,
     download_hub_file,
+    evaluate_w4_quant_accuracy,
     fuse_litenpu_island_wrappers,
     load_hf_tokenizer,
     parse_prefill_m_tiers,
     quantize_w4_group_asym,
+    quantize_w4_group_calibrated,
     resolve_text_config,
+    resolve_w4_calib_mode,
+    summarize_w4_accuracy_records,
+    validate_w4_block_size,
 )
 
 
@@ -1399,6 +1398,41 @@ def _copy_embed_tokens_sidecar(embed_path: Path, out_dir: Path) -> str:
     return _copy_onnx_sidecar_with_external_data(embed_path, out_dir)
 
 
+def emit_llm_ep_context_model(
+    model_proto: onnx.ModelProto,
+    *,
+    hw_cfg: HardwareConfig,
+    embed_mode: int = 1,
+    out_dir: Path | str | None = None,
+    pkgs_dir: Path | str | None = None,
+    sidecar_subdir: str = "epctx",
+    onnx_model_filename: str = "",
+    ep_sdk_version: str | None = None,
+    notes: str = "",
+    hw_config_id: int = 0,
+    max_size: int | None = None,
+) -> onnx.ModelProto:
+    """Convert LLM `LiteNPUSubgraph` nodes into canonical `com.microsoft::EPContext` nodes via `ep_context.py`."""
+    return _ep_context.convert_litenpu_model_to_ep_context(
+        model_proto,
+        hw_config=hw_cfg,
+        embed_mode=embed_mode,
+        sidecar_dir=out_dir,
+        pkgs_dir=pkgs_dir,
+        sidecar_subdir=sidecar_subdir,
+        onnx_model_filename=onnx_model_filename,
+        ep_sdk_version=ep_sdk_version,
+        notes=notes,
+        hw_config_id=hw_config_id,
+        max_size=max_size,
+    )
+
+
+def emit_llm_ep_context_node(**kwargs: Any) -> onnx.NodeProto:
+    """Emit one canonical `com.microsoft::EPContext` node via the single `ep_context.py` serializer."""
+    return _ep_context.build_ep_context_node_from_subgraph(**kwargs)
+
+
 def rewrite_onnx_llm_bundle(
     onnx_path: Path,
     hw_cfg: HardwareConfig,
@@ -1423,9 +1457,13 @@ def rewrite_onnx_llm_bundle(
     num_cores: int | None = None,
     hw_dir: Path | str | None = None,
     policy_path: Path | str | None = None,
+    output_format: str = "custom_op",
+    ep_embed_mode: int = 1,
 ) -> dict[str, Any]:
     """Rewrite an existing ONNX LLM into a LiteNPU W4A8 + ORT bundle."""
     t0 = time.monotonic()
+    out_fmt = _ep_context.normalize_output_format(output_format)
+    embed_mode_norm = _ep_context.validate_embed_mode(ep_embed_mode)
     eff_target_bs = validate_w4_block_size(block_size, hw_cfg)
     eff_scheme = str(w4_scheme).strip().lower()
     if eff_scheme not in SUPPORTED_W4_SCHEMES:
@@ -1838,6 +1876,15 @@ def rewrite_onnx_llm_bundle(
     # 4. Garbage-collect offloaded weight initializers & dead constant Cast/Transpose helpers.
     rm_nodes, rm_inits = _prune_dead_const_nodes_and_inits(model_proto.graph)
 
+    if out_fmt == "epcontext":
+        model_proto = emit_llm_ep_context_model(
+            model_proto,
+            hw_cfg=hw_cfg,
+            embed_mode=embed_mode_norm,
+            out_dir=out_dir,
+            pkgs_dir=pkgs_dir,
+        )
+
     # Materialize external data ONLY for the retained host initializers before saving consolidated external file.
     for init in model_proto.graph.initializer:
         if init.data_location == TensorProto.EXTERNAL:
@@ -1954,6 +2001,9 @@ def rewrite_onnx_llm_bundle(
         manifest["wrapper_fusion_enabled"] = True
         manifest["wrapper_fusion_version"] = int(WRAPPER_FUSION_VERSION)
         manifest["wrapper_fusion_stats"] = wrapper_fusion_stats
+    if out_fmt == "epcontext":
+        manifest["output_format"] = "epcontext"
+        manifest["ep_embed_mode"] = int(embed_mode_norm)
     if record_calib_meta:
         manifest["w4_quant_calibration"] = summarize_w4_accuracy_records(
             quant_acc_records,
@@ -2079,6 +2129,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Override target core count for sharding (default: auto-detected from --hw-dir csr.csv).",
     )
+    p.add_argument(
+        "--output-format",
+        choices=_ep_context.OUTPUT_FORMATS,
+        default=_ep_context.DEFAULT_OUTPUT_FORMAT,
+        help="Subgraph output format: custom_op (default) or epcontext (standard com.microsoft::EPContext).",
+    )
+    p.add_argument(
+        "--ep-embed-mode",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help="EPContext payload mode when --output-format=epcontext: 1=embedded raw bytes (default), 0=relative sidecar.",
+    )
     p.add_argument("--workers", type=int, default=4, help="Parallel island compile workers (default: 4).")
     return p.parse_args(argv)
 
@@ -2121,6 +2184,8 @@ def main(argv: list[str] | None = None) -> int:
         parallel_profile=args.parallel_profile,
         num_cores=args.num_cores,
         hw_dir=args.hw_dir,
+        output_format=args.output_format,
+        ep_embed_mode=args.ep_embed_mode,
     )
     return 0
 

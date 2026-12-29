@@ -7,7 +7,7 @@
 """P8.S7 operator metadata registry parity, tamper, and negative tests.
 
 Covers the single-source operator registry contract (``spec/ops.json`` +
-``spec/plan_contract.json`` + 9 generated artifacts + thin ``compiler/operators.py``):
+``spec/plan_contract.json`` + 11 generated artifacts + thin ``compiler/operators.py``):
 
 * P8.S2 interface segment: independent 32 canonical codes, 33 ``OpType`` members,
   ``SOFTMAX -> SOFTMAX_FP32`` alias identity, and generated Python/C exports
@@ -1543,6 +1543,8 @@ class TestOperatorMetadataManualMirrorP8S8(unittest.TestCase):
             "driver/include/internal/litenpu_plan_contract_gen.h",
             "driver/include/internal/litenpu_hw_desc_contract_gen.h",
             "driver/include/internal/litenpu_capability_gen.h",
+            "adapters/onnxruntime/_ep_context_gen.py",
+            "adapters/onnxruntime/_ep_context_gen.h",
             "test/test_operator_registry.py",
             "docs/operator_support.md",
             "tools/check_layers.py",
@@ -1564,6 +1566,19 @@ class TestOperatorMetadataManualMirrorP8S8(unittest.TestCase):
             "driver/include/internal/litenpu_op_registry_gen.h",
             cl._HWD_GENERATED_CONTRACT_RELS,
         )
+        self.assertIn(
+            "adapters/onnxruntime/_ep_context_gen.py",
+            cl._HWD_GENERATED_CONTRACT_RELS,
+        )
+        self.assertIn(
+            "adapters/onnxruntime/_ep_context_gen.h",
+            cl._HWD_GENERATED_CONTRACT_RELS,
+        )
+        self.assertEqual(
+            cl._HWD_GENERATED_CONTRACT_RELS,
+            {p.as_posix() for p in gc.GENERATED_RELS},
+        )
+        self.assertEqual(len(gc.GENERATED_RELS), 11)
 
     def test_01_real_consumers_generated_and_exempt_policy_sets_are_clean(self) -> None:
         self.assertEqual(

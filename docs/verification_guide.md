@@ -14,11 +14,12 @@ test is run or claimed).
 > cleanup (P10.S1 guard/test/dead-code/rule-dedup cleanup) and documentation closeout (P10.S2) are
 > complete and staged for the final Phase 10 commit of this refactor series; final phase-exit
 > verification (`V-STATIC-P10`/`V-SIM-P10`/`PERF-P10`) and the Phase 10 commit remain integrator-owned
-> (see git history and phase reports; no P10 commit hash is claimed here). Current tree: 117 root
+> (see git history and phase reports; no P10 commit hash is claimed here). Current tree: 180 root
 > `test/test_*.py`, 42 `driver/common/*.c`, raw `stride|STRIDED|PAD64` grep 25/42
-> (informational), profiling source-pattern audit 27 patterns across 9 files, 9 generated
-> artifacts, 22 baseline entries, `check_layers.py` `PASS: findings=98 baselined=98
-> non_baselined=0`, `gen_contracts.py --check` OK. See
+> (informational), profiling source-pattern audit 27 patterns across 9 files, 11 generated
+> artifacts (`GENERATED_RELS=11`, including `adapters/onnxruntime/_ep_context_gen.py` and
+> adapter-local `adapters/onnxruntime/_ep_context_gen.h`), 22 baseline entries, `check_layers.py`
+> `PASS: findings=98 baselined=98 non_baselined=0`, `gen_contracts.py --check` OK. See
 > [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md) for the P1–P9 phase table,
 > P10.S1 dead-code deletion list, rule/check dedup table, kept/rejected surfaces, updated test
 > index, and local evidence paths (including historical per-phase verification reports under
@@ -206,8 +207,11 @@ kernel graph handles are owned solely by the runner
 (`litenpu_runner_kernel_graph_bind_request`/`commit_prepared`/`invalidate_active`); scheduler
 batch/fence delegation uses `litenpu_sched_submit_batch_ext`/`wait_fence_ext`. Validator has five
 owner modules behind declaration-only `litenpu_plan_validator_internal.h` with 9 narrow APIs and
-shared `_validator_sources()`. Operator metadata single source is `spec/ops.json` + 9 generated
-artifacts (`GENERATED_RELS=9`) queried via `compiler/operators.py` with exact 7
+shared `_validator_sources()`. Operator metadata single source is `spec/ops.json` (part of the
+11 generated contract artifacts, `GENERATED_RELS=11`, including
+`adapters/onnxruntime/_ep_context_gen.py` and adapter-local
+`adapters/onnxruntime/_ep_context_gen.h` from `spec/ep_context.json`) queried via
+`compiler/operators.py` with exact 7
 `OPERATOR_METADATA_EXEMPT_SYMBOLS`, spec-derived `BOUNDARY_PASS_LAYER_OPS`, descriptor aliases
 `LITENPU_OP_SET_BASE`/`LITENPU_OP_NOP_FENCE`, and `DequantizeLinear` as the sole `dispatch=false`
 ONNX op.
@@ -643,7 +647,7 @@ reports under `build/refactor/verify/P7/`; host-only, no board/hardware tests):
   `test_kernel_graph_cache.py`, `test_batch_flags_spread_group.py`,
   `test_batch_group_submission.py`, `test_mf22_kernel_queue.py`, `test_mf23_backend_kernel.py`,
   `test_mf23_runtime_session.py`, `test_baremetal_range_cache.py`, `test_baremetal_demo_mf25.py`)
-  plus extended contract/kernel/runtime suites; current tree root count is **117
+  plus extended contract/kernel/runtime suites; current tree root count is **180
   `test/test_*.py`** (including 13 Phase 7 suites, the 11 later performance/hardening suites,
   2 Phase 2 validator/loader suites, the P8.S7/P8.S8 `test_operator_registry.py`
   operator-registry parity/manual-mirror suite, and the RF-F1 regression
@@ -706,7 +710,8 @@ P10.S1 consolidates repeated guard/rule test scans without weakening fail-closed
 * **Test economy:** ownership/operator registry suites cache immutable real-repo
   `ownership_metrics` payloads test-locally (keyed by resolved repo root + stage, returning deep
   copies; synthetic temp roots are never cached) and retain one real P10.S1 CLI gate plus all
-  synthetic stage/tamper/threshold/CLI rc=1/rc=2 tests. Root test file count remains 117;
+  synthetic stage/tamper/threshold/CLI rc=1/rc=2 tests. Current-tree root test file count is 180
+  (117 at P10.S1);
   `tools/check_layers.py` remains `PASS: findings=98 baselined=98 non_baselined=0` with 22
   baseline entries (no added exceptions).
 

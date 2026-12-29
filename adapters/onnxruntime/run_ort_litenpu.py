@@ -39,6 +39,7 @@ if importlib.util.find_spec("litenpu") is None:
         sys.modules["litenpu"] = _mod
         _spec.loader.exec_module(_mod)
 
+from litenpu.adapters.onnxruntime import ep_context as _ep_context
 from litenpu.adapters.onnxruntime.ep_partitioner import (
     LITENPU_CUSTOM_OP_DOMAIN,
     LITENPU_CUSTOM_OP_NAME,
@@ -614,6 +615,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override target core count for parallel partitioning (default: read from --csr-csv).",
     )
+    p.add_argument(
+        "--output-format",
+        choices=_ep_context.OUTPUT_FORMATS,
+        default=_ep_context.DEFAULT_OUTPUT_FORMAT,
+        help="Partitioned subgraph output format: custom_op (default) or epcontext (standard com.microsoft::EPContext).",
+    )
+    p.add_argument(
+        "--ep-embed-mode",
+        type=int,
+        choices=(0, 1),
+        default=1,
+        help="EPContext payload mode when --output-format=epcontext: 1=embedded raw bytes (default), 0=relative sidecar.",
+    )
     p.add_argument("--work-dir", type=Path, default=get_build_dir("ort_litenpu_run"), help="Scratch directory.")
     return p
 
@@ -623,7 +637,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args = build_arg_parser().parse_args(argv)
     hw_cfg = _resolve_hw_config(args.csr_csv)
-    plugin_path = _resolve_plugin_path(args.plugin)
+    output_format = _ep_context.normalize_output_format(args.output_format)
+    ep_embed_mode = _ep_context.validate_embed_mode(args.ep_embed_mode)
 
     if args.model is not None:
         base_model = onnx.load(str(args.model))
@@ -639,6 +654,48 @@ def main(argv: list[str] | None = None) -> int:
         policy = args.fallback_policy or "disabled"
         mode = "mixed"
 
+    if output_format == "epcontext":
+        ep_sidecar_dir: Path | None = None
+        if ep_embed_mode == 0:
+            ep_sidecar_dir = (
+                args.save_partitioned.parent
+                if args.save_partitioned is not None
+                else args.work_dir
+            )
+            ep_sidecar_dir.mkdir(parents=True, exist_ok=True)
+        part_model = partition_onnx_for_litenpu(
+            base_model,
+            hw_config=hw_cfg,
+            fallback_policy=policy,
+            parallel_profile=args.parallel_profile,
+            num_cores=args.num_cores,
+            hw_dir=args.csr_csv,
+            output_format="epcontext",
+            ep_embed_mode=ep_embed_mode,
+            ep_sidecar_dir=ep_sidecar_dir,
+        )
+        ep_nodes = [n for n in part_model.graph.node if _ep_context.is_litenpu_ep_context_node(n)]
+        if not ep_nodes:
+            print(f"Error: no EPContext nodes partitioned (fallback_policy={policy}).", file=sys.stderr)
+            return 1
+        for ep_nd in ep_nodes:
+            _ep_context.load_ep_context_from_node(
+                ep_nd,
+                expected_hw_config=hw_cfg,
+                model_dir=ep_sidecar_dir,
+                verify_external_sidecars=(ep_embed_mode == 0),
+            )
+        if args.save_partitioned is not None:
+            args.save_partitioned.parent.mkdir(parents=True, exist_ok=True)
+            onnx.save(part_model, str(args.save_partitioned))
+        cpu_nodes = [n.op_type for n in part_model.graph.node if not _ep_context.is_litenpu_ep_context_node(n)]
+        print(
+            f"[run_ort_litenpu] mode={mode} output_format=epcontext embed_mode={ep_embed_mode} "
+            f"ep_context_nodes={len(ep_nodes)} cpu_ops={cpu_nodes}"
+        )
+        return 0
+
+    plugin_path = _resolve_plugin_path(args.plugin)
     part_model = partition_onnx_for_litenpu(
         base_model,
         hw_config=hw_cfg,

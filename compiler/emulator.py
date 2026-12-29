@@ -249,7 +249,8 @@ _V6_RELOC32_OFFSETS = frozenset(plan_gen.LP_HW_TILE_DESC_RELOC32_OFFSETS)
 _V6_RELOC32_FIELD_OFFSETS = _V6_RELOC32_OFFSETS
 
 # Clean-room 64-byte hardware tile descriptor wire bitfield constants (matches RTL / v6 wire spec).
-_V6_HWD_FMT = "<16I"
+_V6_HWD_WORDS = _V6_HW_TILE_DESC_BYTES // plan_gen.LP_HW_TILE_DESC_WORD_BYTES
+_V6_HWD_STRUCT = struct.Struct("<" + "I" * _V6_HWD_WORDS)
 _V6_HWD_OP_MODE_SHIFT = 3
 _V6_HWD_OP_MODE_MASK = 0x1F
 _V6_HWD_OP_MODE_DMA_2D_OP = 7
@@ -276,7 +277,7 @@ _V6_SLOT_ARENA_DDR = 6
 
 def _v6_decode_hwd_desc(raw: bytes) -> dict[str, int]:
     """Decode one 64-byte hardware tile descriptor word-by-word without external helpers."""
-    words = struct.unpack(_V6_HWD_FMT, raw)
+    words = _V6_HWD_STRUCT.unpack(raw)
     flags_w = int(words[0])
     quant_w = int(words[8])
     spatial_w = int(words[11])

@@ -1,0 +1,442 @@
+{
+  "schema_version": 1,
+  "description": "LiteNPU Stage 3A com.microsoft::EPContext node attribute and binary payload envelope contract (sole machine-readable source for adapters/onnxruntime/_ep_context_gen.py and adapter-local adapters/onnxruntime/_ep_context_gen.h; zero JSON dependency in C99).",
+  "onnx": {
+    "domain": "com.microsoft",
+    "op_type": "EPContext",
+    "source_canonical": "LiteNPUExecutionProvider",
+    "ep_sdk_version_default": "1.0",
+    "standard_attributes": [
+      {
+        "name": "source",
+        "onnx_type": "STRING",
+        "required": true,
+        "description": "Canonical provider identifier; must equal LiteNPUExecutionProvider."
+      },
+      {
+        "name": "main_context",
+        "onnx_type": "INT",
+        "required": true,
+        "description": "1 for main context node; 0 reserved/unsupported in v1."
+      },
+      {
+        "name": "embed_mode",
+        "onnx_type": "INT",
+        "required": true,
+        "description": "1 embeds raw binary envelope bytes in ep_cache_context; 0 stores a relative POSIX sidecar path."
+      },
+      {
+        "name": "ep_cache_context",
+        "onnx_type": "STRING",
+        "required": true,
+        "description": "Byte-preserving raw binary envelope when embed_mode=1, or relative POSIX path within model dir when embed_mode=0."
+      },
+      {
+        "name": "ep_sdk_version",
+        "onnx_type": "STRING",
+        "required": false,
+        "description": "Optional LiteNPU EPContext contract/SDK version string."
+      },
+      {
+        "name": "onnx_model_filename",
+        "onnx_type": "STRING",
+        "required": false,
+        "description": "Optional relative ONNX model filename (never an absolute host path)."
+      },
+      {
+        "name": "hardware_architecture",
+        "onnx_type": "STRING",
+        "required": false,
+        "description": "Optional concise LiteNPU hardware architecture/geometry descriptor string."
+      },
+      {
+        "name": "partition_name",
+        "onnx_type": "STRING",
+        "required": false,
+        "description": "Optional partition or subgraph identifier."
+      },
+      {
+        "name": "notes",
+        "onnx_type": "STRING",
+        "required": false,
+        "description": "Optional non-normative human-readable note (never parsed by C99)."
+      },
+      {
+        "name": "max_size",
+        "onnx_type": "INT",
+        "required": false,
+        "description": "Optional advisory maximum payload size hint in bytes."
+      }
+    ],
+    "forbidden_attributes": [
+      "ep_cache_context_content"
+    ],
+    "embed_modes": {
+      "EXTERNAL": 0,
+      "EMBEDDED": 1
+    },
+    "main_context_values": {
+      "SECONDARY": 0,
+      "MAIN": 1
+    }
+  },
+  "envelope": {
+    "magic_ascii": "LNPU_EPC",
+    "magic_bytes": [76, 78, 80, 85, 95, 69, 80, 67],
+    "magic_u32_lo": 1431326284,
+    "magic_u32_hi": 1129334111,
+    "magic_u64_le": 4850453074433560140,
+    "format_version": 1,
+    "header_bytes": 96,
+    "header_crc_covered_bytes": 92,
+    "tlv_header_bytes": 16,
+    "tlv_align_bytes": 8,
+    "endianness": "little",
+    "crc32_algorithm": "ieee8023",
+    "hash_algorithm": "sha256",
+    "sha256_bytes": 32,
+    "v6_pkg_magic": 1313757260,
+    "v6_pkg_abi_version": 6,
+    "min_v6_pkg_bytes": 128,
+    "flags": {
+      "EMBEDDED_BLOBS": 1,
+      "EXTERNAL_SIDECARS": 2,
+      "HAS_WRAPPER_FUSION": 4,
+      "HAS_STATE_INOUT": 8,
+      "HAS_MTIER": 16,
+      "SHARDED": 32,
+      "HAS_SHA256": 64,
+      "ALL_MASK": 127
+    }
+  },
+  "tlv_flags": {
+    "OPTIONAL": 0,
+    "REQUIRED": 1,
+    "ALL_MASK": 1
+  },
+  "tlv_tags": {
+    "HW_FINGERPRINT": 1,
+    "IO_DESC": 2,
+    "VARIANT_TABLE": 3,
+    "V6_PKG_BLOB": 4,
+    "WRAPPER_FUSION": 5,
+    "PARTITION_META": 6
+  },
+  "tlv_versions": {
+    "HW_FINGERPRINT": 1,
+    "IO_DESC": 1,
+    "VARIANT_TABLE": 1,
+    "V6_PKG_BLOB": 1,
+    "WRAPPER_FUSION": 1,
+    "PARTITION_META": 1
+  },
+  "wire_structs": {
+    "envelope_header": {
+      "size_bytes": 96,
+      "fields": [
+        {"name": "magic", "ctype": "uint8_t[8]", "offset": 0, "size": 8},
+        {"name": "format_version", "ctype": "uint16_t", "offset": 8, "size": 2},
+        {"name": "header_bytes", "ctype": "uint16_t", "offset": 10, "size": 2},
+        {"name": "flags", "ctype": "uint32_t", "offset": 12, "size": 4},
+        {"name": "total_bytes", "ctype": "uint64_t", "offset": 16, "size": 8},
+        {"name": "body_bytes", "ctype": "uint64_t", "offset": 24, "size": 8},
+        {"name": "payload_crc32", "ctype": "uint32_t", "offset": 32, "size": 4},
+        {"name": "tlv_count", "ctype": "uint16_t", "offset": 36, "size": 2},
+        {"name": "variant_count", "ctype": "uint16_t", "offset": 38, "size": 2},
+        {"name": "io_count", "ctype": "uint16_t", "offset": 40, "size": 2},
+        {"name": "blob_count", "ctype": "uint16_t", "offset": 42, "size": 2},
+        {"name": "hw_config_id", "ctype": "uint32_t", "offset": 44, "size": 4},
+        {"name": "required_features_lo", "ctype": "uint32_t", "offset": 48, "size": 4},
+        {"name": "required_features_hi", "ctype": "uint32_t", "offset": 52, "size": 4},
+        {"name": "payload_sha256", "ctype": "uint8_t[32]", "offset": 56, "size": 32},
+        {"name": "reserved0", "ctype": "uint32_t", "offset": 88, "size": 4},
+        {"name": "header_crc32", "ctype": "uint32_t", "offset": 92, "size": 4}
+      ]
+    },
+    "tlv_header": {
+      "size_bytes": 16,
+      "fields": [
+        {"name": "tag", "ctype": "uint16_t", "offset": 0, "size": 2},
+        {"name": "flags", "ctype": "uint16_t", "offset": 2, "size": 2},
+        {"name": "version", "ctype": "uint32_t", "offset": 4, "size": 4},
+        {"name": "value_bytes", "ctype": "uint64_t", "offset": 8, "size": 8}
+      ]
+    },
+    "hw_fingerprint_header": {
+      "size_bytes": 64,
+      "fields": [
+        {"name": "hw_config_id", "ctype": "uint32_t", "offset": 0, "size": 4},
+        {"name": "hw_abi_version", "ctype": "uint32_t", "offset": 4, "size": 4},
+        {"name": "pkg_abi_version", "ctype": "uint32_t", "offset": 8, "size": 4},
+        {"name": "tile_m", "ctype": "uint32_t", "offset": 12, "size": 4},
+        {"name": "tile_n", "ctype": "uint32_t", "offset": 16, "size": 4},
+        {"name": "tile_k", "ctype": "uint32_t", "offset": 20, "size": 4},
+        {"name": "simd_k", "ctype": "uint32_t", "offset": 24, "size": 4},
+        {"name": "lanes_n", "ctype": "uint32_t", "offset": 28, "size": 4},
+        {"name": "dma_bus_width", "ctype": "uint32_t", "offset": 32, "size": 4},
+        {"name": "num_engines", "ctype": "uint32_t", "offset": 36, "size": 4},
+        {"name": "onchip_arena_bytes", "ctype": "uint64_t", "offset": 40, "size": 8},
+        {"name": "required_features_lo", "ctype": "uint32_t", "offset": 48, "size": 4},
+        {"name": "required_features_hi", "ctype": "uint32_t", "offset": 52, "size": 4},
+        {"name": "dtype_mask", "ctype": "uint32_t", "offset": 56, "size": 4},
+        {"name": "hw_arch_str_bytes", "ctype": "uint16_t", "offset": 60, "size": 2},
+        {"name": "reserved0", "ctype": "uint16_t", "offset": 62, "size": 2}
+      ]
+    },
+    "io_desc_header": {
+      "size_bytes": 8,
+      "fields": [
+        {"name": "io_count", "ctype": "uint16_t", "offset": 0, "size": 2},
+        {"name": "reserved0", "ctype": "uint16_t", "offset": 2, "size": 2},
+        {"name": "reserved1", "ctype": "uint32_t", "offset": 4, "size": 4}
+      ]
+    },
+    "io_desc_entry": {
+      "size_bytes": 64,
+      "fields": [
+        {"name": "io_index", "ctype": "uint16_t", "offset": 0, "size": 2},
+        {"name": "paired_io_index", "ctype": "uint16_t", "offset": 2, "size": 2},
+        {"name": "direction", "ctype": "uint8_t", "offset": 4, "size": 1},
+        {"name": "litenpu_dtype", "ctype": "uint8_t", "offset": 5, "size": 1},
+        {"name": "onnx_elem_type", "ctype": "uint8_t", "offset": 6, "size": 1},
+        {"name": "rank", "ctype": "uint8_t", "offset": 7, "size": 1},
+        {"name": "layout", "ctype": "uint8_t", "offset": 8, "size": 1},
+        {"name": "flags", "ctype": "uint8_t", "offset": 9, "size": 1},
+        {"name": "name_bytes", "ctype": "uint16_t", "offset": 10, "size": 2},
+        {"name": "reserved0", "ctype": "uint32_t", "offset": 12, "size": 4},
+        {"name": "dims", "ctype": "int64_t[6]", "offset": 16, "size": 48}
+      ]
+    },
+    "variant_table_header": {
+      "size_bytes": 24,
+      "fields": [
+        {"name": "variant_count", "ctype": "uint16_t", "offset": 0, "size": 2},
+        {"name": "num_shards", "ctype": "uint16_t", "offset": 2, "size": 2},
+        {"name": "num_m_tiers", "ctype": "uint16_t", "offset": 4, "size": 2},
+        {"name": "out_map_count", "ctype": "uint16_t", "offset": 6, "size": 2},
+        {"name": "parallel_mode", "ctype": "uint8_t", "offset": 8, "size": 1},
+        {"name": "fallback_policy", "ctype": "uint8_t", "offset": 9, "size": 1},
+        {"name": "strip_batch_enable", "ctype": "uint8_t", "offset": 10, "size": 1},
+        {"name": "reserved0", "ctype": "uint8_t", "offset": 11, "size": 1},
+        {"name": "batch_split_max_chunk", "ctype": "uint32_t", "offset": 12, "size": 4},
+        {"name": "shard_in_offset_count", "ctype": "uint16_t", "offset": 16, "size": 2},
+        {"name": "shard_in_index_count", "ctype": "uint16_t", "offset": 18, "size": 2},
+        {"name": "shard_out_offset_count", "ctype": "uint16_t", "offset": 20, "size": 2},
+        {"name": "reserved1", "ctype": "uint16_t", "offset": 22, "size": 2}
+      ]
+    },
+    "variant_entry": {
+      "size_bytes": 80,
+      "fields": [
+        {"name": "variant_index", "ctype": "uint16_t", "offset": 0, "size": 2},
+        {"name": "role", "ctype": "uint16_t", "offset": 2, "size": 2},
+        {"name": "shard_index", "ctype": "uint16_t", "offset": 4, "size": 2},
+        {"name": "shard_count", "ctype": "uint16_t", "offset": 6, "size": 2},
+        {"name": "m_val", "ctype": "uint32_t", "offset": 8, "size": 4},
+        {"name": "flags", "ctype": "uint32_t", "offset": 12, "size": 4},
+        {"name": "blob_index", "ctype": "uint16_t", "offset": 16, "size": 2},
+        {"name": "sidecar_path_bytes", "ctype": "uint16_t", "offset": 18, "size": 2},
+        {"name": "pkg_crc32", "ctype": "uint32_t", "offset": 20, "size": 4},
+        {"name": "pkg_byte_offset", "ctype": "uint64_t", "offset": 24, "size": 8},
+        {"name": "pkg_byte_length", "ctype": "uint64_t", "offset": 32, "size": 8},
+        {"name": "pkg_sha256", "ctype": "uint8_t[32]", "offset": 40, "size": 32},
+        {"name": "required_features_lo", "ctype": "uint32_t", "offset": 72, "size": 4},
+        {"name": "reserved0", "ctype": "uint32_t", "offset": 76, "size": 4}
+      ]
+    },
+    "out_map_entry": {
+      "size_bytes": 20,
+      "fields": [
+        {"name": "out_idx", "ctype": "uint32_t", "offset": 0, "size": 4},
+        {"name": "mode", "ctype": "uint32_t", "offset": 4, "size": 4},
+        {"name": "axis", "ctype": "uint32_t", "offset": 8, "size": 4},
+        {"name": "slice_offset", "ctype": "uint32_t", "offset": 12, "size": 4},
+        {"name": "slice_length", "ctype": "uint32_t", "offset": 16, "size": 4}
+      ]
+    },
+    "v6_pkg_blob_header": {
+      "size_bytes": 48,
+      "fields": [
+        {"name": "blob_index", "ctype": "uint16_t", "offset": 0, "size": 2},
+        {"name": "reserved0", "ctype": "uint16_t", "offset": 2, "size": 2},
+        {"name": "pkg_crc32", "ctype": "uint32_t", "offset": 4, "size": 4},
+        {"name": "pkg_byte_length", "ctype": "uint64_t", "offset": 8, "size": 8},
+        {"name": "pkg_sha256", "ctype": "uint8_t[32]", "offset": 16, "size": 32}
+      ]
+    },
+    "wrapper_fusion_header": {
+      "size_bytes": 40,
+      "fields": [
+        {"name": "fusion_version", "ctype": "uint16_t", "offset": 0, "size": 2},
+        {"name": "num_outputs", "ctype": "uint16_t", "offset": 2, "size": 2},
+        {"name": "in_cast", "ctype": "int16_t", "offset": 4, "size": 2},
+        {"name": "out_cast", "ctype": "int16_t", "offset": 6, "size": 2},
+        {"name": "in_norm_mode", "ctype": "uint8_t", "offset": 8, "size": 1},
+        {"name": "out_denorm_mode", "ctype": "uint8_t", "offset": 9, "size": 1},
+        {"name": "flags", "ctype": "uint16_t", "offset": 10, "size": 2},
+        {"name": "in_norm_eps_bits", "ctype": "uint32_t", "offset": 12, "size": 4},
+        {"name": "in_scale_bits", "ctype": "uint32_t", "offset": 16, "size": 4},
+        {"name": "out_scale_bits", "ctype": "uint32_t", "offset": 20, "size": 4},
+        {"name": "in_bias_elem_count", "ctype": "uint32_t", "offset": 24, "size": 4},
+        {"name": "in_bias_name_bytes", "ctype": "uint16_t", "offset": 28, "size": 2},
+        {"name": "out_bias_count", "ctype": "uint16_t", "offset": 30, "size": 2},
+        {"name": "reserved0", "ctype": "uint32_t", "offset": 32, "size": 4},
+        {"name": "reserved1", "ctype": "uint32_t", "offset": 36, "size": 4}
+      ]
+    },
+    "wrapper_out_bias_header": {
+      "size_bytes": 16,
+      "fields": [
+        {"name": "output_index", "ctype": "uint16_t", "offset": 0, "size": 2},
+        {"name": "bias_order", "ctype": "uint8_t", "offset": 2, "size": 1},
+        {"name": "elem_dtype", "ctype": "uint8_t", "offset": 3, "size": 1},
+        {"name": "elem_count", "ctype": "uint32_t", "offset": 4, "size": 4},
+        {"name": "data_bytes", "ctype": "uint32_t", "offset": 8, "size": 4},
+        {"name": "name_bytes", "ctype": "uint16_t", "offset": 12, "size": 2},
+        {"name": "reserved0", "ctype": "uint16_t", "offset": 14, "size": 2}
+      ]
+    },
+    "partition_meta_header": {
+      "size_bytes": 24,
+      "fields": [
+        {"name": "max_size", "ctype": "uint64_t", "offset": 0, "size": 8},
+        {"name": "partition_name_bytes", "ctype": "uint16_t", "offset": 8, "size": 2},
+        {"name": "onnx_model_filename_bytes", "ctype": "uint16_t", "offset": 10, "size": 2},
+        {"name": "ep_sdk_version_bytes", "ctype": "uint16_t", "offset": 12, "size": 2},
+        {"name": "notes_bytes", "ctype": "uint16_t", "offset": 14, "size": 2},
+        {"name": "flags", "ctype": "uint32_t", "offset": 16, "size": 4},
+        {"name": "reserved0", "ctype": "uint32_t", "offset": 20, "size": 4}
+      ]
+    }
+  },
+  "enums": {
+    "io_dir": {
+      "INPUT": 0,
+      "OUTPUT": 1,
+      "STATE_INOUT": 2
+    },
+    "io_flags": {
+      "DYNAMIC_DIM": 1,
+      "STATE_INPUT": 2,
+      "STATE_OUTPUT": 4,
+      "ALL_MASK": 7
+    },
+    "io_layout": {
+      "RAW": 0,
+      "NCHW": 1,
+      "NCL": 2,
+      "NHWC": 3,
+      "LOGICAL": 4
+    },
+    "variant_role": {
+      "DEFAULT": 0,
+      "DECODE": 1,
+      "PREFILL": 2,
+      "PREFILL_TIER": 3
+    },
+    "variant_flags": {
+      "EMBEDDED": 1,
+      "EXTERNAL": 2,
+      "SHARED_WEIGHTS": 4,
+      "ALL_MASK": 7
+    },
+    "parallel_mode": {
+      "NONE": 0,
+      "ROW_STRIP": 1,
+      "DAG_BRANCH": 2,
+      "TENSOR_SHARD": 3
+    },
+    "out_map_mode": {
+      "WHOLE": 0,
+      "SLICE_AXIS": 1
+    },
+    "fallback_policy": {
+      "AUTO_CPU": 0,
+      "DISABLED": 1,
+      "FORCE_CPU": 2
+    },
+    "wrapper_in_norm_mode": {
+      "NONE": 0,
+      "PER_TOKEN_ABSMAX_UNIT": 1
+    },
+    "wrapper_out_denorm_mode": {
+      "NONE": 0,
+      "PER_TOKEN_ALPHA_MUL": 1
+    },
+    "wrapper_cast": {
+      "MIXED": -1,
+      "NONE": 0,
+      "FLOAT16": 10
+    },
+    "wrapper_out_bias_order": {
+      "NONE": 0,
+      "BEFORE_CAST_F32": 1,
+      "AFTER_CAST_NATIVE": 2
+    },
+    "wrapper_flags": {
+      "HAS_IN_SCALE": 1,
+      "HAS_IN_BIAS": 2,
+      "HAS_OUT_SCALES": 4,
+      "HAS_OUT_CASTS": 8,
+      "HAS_OUT_BIAS": 16,
+      "ALL_MASK": 31
+    },
+    "partition_meta_flags": {
+      "MAIN_CONTEXT": 1,
+      "HAS_MAX_SIZE": 2,
+      "ALL_MASK": 3
+    }
+  },
+  "wrapper_fusion": {
+    "contract_id": "G-04",
+    "version": 1,
+    "onnx_dtype_float": 1,
+    "onnx_dtype_float16": 10
+  },
+  "limits": {
+    "max_variants": 64,
+    "max_shards": 8,
+    "default_max_m_tiers": 4,
+    "max_m_tiers": 8,
+    "max_ios": 127,
+    "max_tensor_dims": 6,
+    "max_tlv_count": 256,
+    "max_blobs": 64,
+    "max_out_map_entries": 256,
+    "max_total_bytes": 2147483648,
+    "max_rel_path_bytes": 256,
+    "max_name_bytes": 256,
+    "max_string_bytes": 1024,
+    "max_notes_bytes": 4096,
+    "max_wrapper_bias_elems": 65536,
+    "index_none_u16": 65535
+  },
+  "status_codes": {
+    "OK": 0,
+    "ERR_NULL_PTR": -1,
+    "ERR_TRUNCATED": -2,
+    "ERR_BAD_MAGIC": -3,
+    "ERR_BAD_VERSION": -4,
+    "ERR_BAD_HEADER": -5,
+    "ERR_HEADER_CRC": -6,
+    "ERR_PAYLOAD_CRC": -7,
+    "ERR_PAYLOAD_SHA256": -8,
+    "ERR_BAD_FLAGS": -9,
+    "ERR_RESERVED_NONZERO": -10,
+    "ERR_TLV_BOUNDS": -11,
+    "ERR_TLV_UNKNOWN_REQUIRED": -12,
+    "ERR_TLV_DUPLICATE": -13,
+    "ERR_TLV_MISSING_REQUIRED": -14,
+    "ERR_TLV_PADDING_NONZERO": -15,
+    "ERR_LIMIT_EXCEEDED": -16,
+    "ERR_OVERFLOW": -17,
+    "ERR_INVALID_PATH": -18,
+    "ERR_BAD_IO_DESC": -19,
+    "ERR_BAD_VARIANT": -20,
+    "ERR_BAD_BLOB": -21,
+    "ERR_BAD_HW_FINGERPRINT": -22,
+    "ERR_BAD_WRAPPER_FUSION": -23,
+    "ERR_BAD_ATTR": -24,
+    "ERR_HW_MISMATCH": -25
+  }
+}

@@ -194,18 +194,27 @@ def _custom_nodes(model: onnx.ModelProto) -> list[onnx.NodeProto]:
     ]
 
 
+def _ep_context_nodes(model: onnx.ModelProto) -> list[onnx.NodeProto]:
+    from litenpu.adapters.onnxruntime.ep_context import is_litenpu_ep_context_node
+
+    return [node for node in model.graph.node if is_litenpu_ep_context_node(node)]
+
+
 def inspect_partitioned_model(model_or_path: onnx.ModelProto | str | Path) -> dict[str, Any]:
-    """Return a summary of LiteNPU custom-op nodes in a partitioned model."""
+    """Return a summary of LiteNPU custom-op / EPContext nodes in a partitioned model."""
     if isinstance(model_or_path, onnx.ModelProto):
         model = model_or_path
     else:
         model = onnx.load(str(model_or_path))
     custom = _custom_nodes(model)
+    ep_nodes = _ep_context_nodes(model)
     domain, op_name = _custom_op_ids()
+    ep_node_ids = {id(n) for n in ep_nodes}
     cpu_ops = [
         str(n.op_type)
         for n in model.graph.node
         if not (str(n.domain) == domain and str(n.op_type) == op_name)
+        and id(n) not in ep_node_ids
     ]
     required_features = 0
     num_layers = 0
@@ -224,8 +233,22 @@ def inspect_partitioned_model(model_or_path: onnx.ModelProto | str | Path) -> di
         uri = _attr_str(node, "device_uri")
         if uri:
             device_uris.append(uri)
+    if ep_nodes:
+        from litenpu.adapters.onnxruntime import ep_context as _ep_context
+
+        for node in ep_nodes:
+            if _attr_int(node, _ep_context.epc.EPC_ATTR_EMBED_MODE) == _ep_context.epc.EPC_EMBED_MODE_EMBEDDED:
+                for attr in node.attribute:
+                    if attr.name == _ep_context.epc.EPC_ATTR_EP_CACHE_CONTEXT and attr.type == onnx.AttributeProto.STRING:
+                        try:
+                            parsed = _ep_context.parse_and_validate_ep_context_payload(bytes(attr.s))
+                            required_features |= int(parsed.required_features)
+                        except _ep_context.EpContextError:
+                            pass
+                        break
     return {
         "custom_ops": len(custom),
+        "ep_context_nodes": len(ep_nodes),
         "required_features": int(required_features),
         "num_layers": int(num_layers),
         "arena_bytes": int(arena_bytes),
@@ -331,7 +354,7 @@ def _hw_dir_cache_identity(hw_dir: str | Path | None) -> str:
 def _has_partitioned_nodes(model: onnx.ModelProto, output_format: str) -> bool:
     if output_format == DEFAULT_OUTPUT_FORMAT:
         return bool(_custom_nodes(model))
-    return any(str(node.op_type) == "EPContext" for node in model.graph.node)
+    return bool(_ep_context_nodes(model))
 
 
 def _cache_key_payload(

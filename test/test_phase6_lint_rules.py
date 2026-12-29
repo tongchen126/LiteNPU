@@ -35,6 +35,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from tools import check_layers as cl
+from tools import gen_contracts as gc
 from test.harness.validator_sources import _validator_sources
 
 
@@ -403,11 +404,18 @@ class TestPhase6LintRules(unittest.TestCase):
             "driver/include/internal/litenpu_op_registry_gen.h",
             "driver/include/internal/litenpu_capability_gen.h",
             "driver/kernel/include/uapi/litenpu_contract_gen.h",
+            "adapters/onnxruntime/_ep_context_gen.py",
+            "adapters/onnxruntime/_ep_context_gen.h",
             "tools/gen_contracts.py",
             "software/include/litenpu_abi.h",
             "software/include/litenpu_hal.h",
             "software/pcie_boot_rom/main.c",
             "demo/baremetal/fpga_img_batch_feeder.py",
+        )
+        self.assertEqual(len(gc.GENERATED_RELS), 11)
+        self.assertEqual(
+            cl._HWD_GENERATED_CONTRACT_RELS,
+            {p.as_posix() for p in gc.GENERATED_RELS},
         )
         for rel in exempt_rels:
             with self.subTest(exempt_rel=rel):
@@ -421,6 +429,24 @@ class TestPhase6LintRules(unittest.TestCase):
                         "desc->window_cfg = ((kh & 0xF) << 28);\n",
                     ),
                     [],
+                )
+        # Non-generated adapter files remain scanned (exempting only the two generated
+        # EPContext artifacts does not weaken hand-written adapter scanning).
+        for non_exempt_adapter in (
+            "adapters/onnxruntime/probe.c",
+            "adapters/onnxruntime/probe.py",
+        ):
+            with self.subTest(non_exempt_adapter=non_exempt_adapter):
+                self.assertTrue(
+                    cl.is_descriptor_bitfield_mirror_scan_target(non_exempt_adapter)
+                )
+                probe_src = (
+                    "ROGUE_W15_OPCODE_SHIFT = 28\n"
+                    if non_exempt_adapter.endswith(".py")
+                    else "#define ROGUE_W15_OPCODE_SHIFT 28u\n"
+                )
+                self.assertTrue(
+                    cl.scan_descriptor_bitfield_mirror(non_exempt_adapter, probe_src)
                 )
         self.assertEqual(
             cl.scan_descriptor_bitfield_mirror(

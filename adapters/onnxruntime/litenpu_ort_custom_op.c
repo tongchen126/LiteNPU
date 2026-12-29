@@ -1844,7 +1844,7 @@ static int ort_ensure_single_tier_loaded(
     if (rc != LITENPU_OK) {
         pthread_mutex_unlock(&k->tier_mu);
         if (err_buf != NULL && err_cap > 0u) {
-            snprintf(err_buf, err_cap, "lazy tier %u (M=%u) open failed: %s",
+            snprintf(err_buf, err_cap, "lazy tier %u (M=%u) open failed: %.180s",
                      tier_idx, te->rows, io_err);
         }
         return rc;
@@ -1932,7 +1932,7 @@ static int ort_ensure_sharded_tier_loaded(
         rc = ort_pkg_mmap_open_file(te->open_path, &tier_mmap, io_err, sizeof(io_err));
         if (rc != LITENPU_OK) {
             if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "shard %u lazy tier %u (M=%u) open failed: %s",
+                snprintf(err_buf, err_cap, "shard %u lazy tier %u (M=%u) open failed: %.180s",
                          s, tier_idx, k->tier_rows[tier_idx], io_err);
             }
             goto fail_rollback;
@@ -1946,7 +1946,7 @@ static int ort_ensure_sharded_tier_loaded(
         ort_pkg_mmap_release(tier_mmap);
         if (rc != LITENPU_OK) {
             if (err_buf != NULL && err_cap > 0u) {
-                snprintf(err_buf, err_cap, "shard %u lazy tier %u (M=%u) load failed: %s",
+                snprintf(err_buf, err_cap, "shard %u lazy tier %u (M=%u) load failed: %.180s",
                          s, tier_idx, k->tier_rows[tier_idx],
                          (detail[0] != '\0') ? detail : ort_rc_text(rc));
             }

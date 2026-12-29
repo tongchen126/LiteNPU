@@ -44,7 +44,7 @@ from litenpu.adapters.parallel_policy import (
     ShardOutputBinding,
     encode_sharded_subgraph_attrs,
 )
-from litenpu.common import HardwareConfig
+from litenpu.common import HardwareConfig, LOWBIT_GROUP_SIZES
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_schema as ps
 from litenpu.demo.app_common.llm.chat_common import (
@@ -631,6 +631,256 @@ def dequant_w4_group_asym(
     sc = scales.reshape(n_dim, n_blocks, 1)
     zv = zp.reshape(n_dim, n_blocks, 1).astype(np.float32)
     return ((q - zv) * sc).reshape(n_dim, k_dim)
+
+
+# --------------------------------------------------------------------------- #
+# Vectorized W4 Group-Size Validation, Quantization & Calibration (L2.6/RW3.3)#
+# --------------------------------------------------------------------------- #
+
+SUPPORTED_W4_SCHEMES: tuple[str, ...] = ("asym", "sym")
+SUPPORTED_W4_CALIB_MODES: tuple[str, ...] = ("auto", "minmax", "mse", "awq_mse")
+
+
+def validate_w4_block_size(
+    block_size: int,
+    hw_cfg: HardwareConfig | None = None,
+    *,
+    k_dim: int | None = None,
+    label: str | None = None,
+) -> int:
+    """Validate W4A8 group `block_size` against `LOWBIT_GROUP_SIZES`, `hw_cfg.tile_k`, and `K`."""
+    if isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer)):
+        raise ValueError(f"block_size must be an integer, got {block_size!r}.")
+    bs = int(block_size)
+    if bs <= 0 or bs not in LOWBIT_GROUP_SIZES:
+        raise ValueError(
+            f"Unsupported block_size={bs}; expected one of {LOWBIT_GROUP_SIZES}."
+        )
+    if hw_cfg is not None:
+        tk = int(hw_cfg.tile_k)
+        if tk <= 0 or bs < tk or (bs % tk) != 0:
+            supported_for_hw = tuple(g for g in LOWBIT_GROUP_SIZES if g >= tk and (g % tk) == 0)
+            raise ValueError(
+                f"block_size={bs} is incompatible with hardware tile_k={tk}; "
+                f"expected one of {supported_for_hw}."
+            )
+    if k_dim is not None:
+        kd = int(k_dim)
+        if kd <= 0 or (kd % bs) != 0:
+            ctx_s = f" for '{label}'" if label else ""
+            raise ValueError(
+                f"Weight K={kd}{ctx_s} is not divisible by block_size={bs}."
+            )
+    return bs
+
+
+def resolve_w4_calib_mode(
+    calib: str,
+    block_size: int,
+    *,
+    has_act_rms: bool = False,
+) -> str:
+    """Resolve `calib='auto'` into a concrete mode (`minmax` for <=32, `awq_mse`/`mse` for >=64)."""
+    mode = str(calib).strip().lower()
+    if mode not in SUPPORTED_W4_CALIB_MODES:
+        raise ValueError(
+            f"Unsupported w4_calib={calib!r}; expected one of {SUPPORTED_W4_CALIB_MODES}."
+        )
+    if mode == "auto":
+        if int(block_size) <= 32:
+            return "minmax"
+        return "awq_mse" if has_act_rms else "mse"
+    if mode == "awq_mse" and not has_act_rms:
+        return "mse"
+    return mode
+
+
+def quantize_w4_group_calibrated(
+    w_nk: np.ndarray,
+    block_size: int = 32,
+    *,
+    scheme: str = "asym",
+    calib: str = "auto",
+    act_rms: np.ndarray | None = None,
+    clip_steps: int = 10,
+    clip_min_ratio: float = 0.55,
+    row_chunk: int = 256,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy vectorized per-group W4 quantization with MSE / AWQ-MSE clipping.
+
+    Returns `(b_pack_u8 [N, n_blocks, block_size // 2], scales_f32 [N * n_blocks], zp_u8 [N * n_blocks])`
+    compatible with ONNX `MatMulNBits` (`bits=4`) and LiteNPU hardware `UINT4` `GROUP_QUANT`.
+    When `scheme='asym'` and `calib` resolves to `'minmax'` (the default for `block_size=32`),
+    delegates directly to `quantize_w4_group_asym` for 100% bit-exact legacy parity.
+    """
+    w_arr = np.asarray(w_nk, dtype=np.float32)
+    if w_arr.ndim != 2:
+        raise ValueError(f"Expected 2D [N, K] weight matrix, got shape {w_arr.shape}.")
+    n_dim, k_dim = int(w_arr.shape[0]), int(w_arr.shape[1])
+    bs = validate_w4_block_size(block_size, k_dim=k_dim)
+    sch = str(scheme).strip().lower()
+    if sch not in SUPPORTED_W4_SCHEMES:
+        raise ValueError(
+            f"Unsupported w4_scheme={scheme!r}; expected one of {SUPPORTED_W4_SCHEMES}."
+        )
+
+    act_w_grp: np.ndarray | None = None
+    if act_rms is not None:
+        act_v = np.asarray(act_rms, dtype=np.float32).reshape(-1)
+        if act_v.size != k_dim:
+            raise ValueError(f"act_rms length {act_v.size} != weight K={k_dim}.")
+        act_abs = np.abs(act_v)
+        floor = max(float(np.mean(act_abs)) * 1e-3, 1e-6)
+        act_w_grp = np.maximum(act_abs, np.float32(floor)).reshape(1, k_dim // bs, bs)
+
+    eff_calib = resolve_w4_calib_mode(calib, bs, has_act_rms=(act_w_grp is not None))
+    if sch == "asym" and eff_calib == "minmax":
+        return quantize_w4_group_asym(w_arr, block_size=bs)
+
+    n_blocks = k_dim // bs
+    if eff_calib == "minmax":
+        # Symmetric UINT4 (`zp = 8`, effective signed range `[-7..+7]` around zero).
+        w_grp = w_arr.reshape(n_dim, n_blocks, bs)
+        amax = np.max(np.abs(w_grp), axis=2)
+        scales = np.maximum(amax / np.float32(7.0), np.float32(1e-6)).astype(np.float32)
+        q = np.clip(
+            np.round(w_grp / scales[:, :, None]) + np.float32(8.0), 0.0, 15.0
+        ).astype(np.uint8)
+        pairs = q.reshape(n_dim, k_dim // 2, 2)
+        packed = (pairs[:, :, 0] | (pairs[:, :, 1] << 4)).astype(np.uint8)
+        zp = np.full((n_dim * n_blocks,), 8, dtype=np.uint8)
+        return packed.reshape(n_dim, n_blocks, bs // 2), scales.reshape(-1), zp
+
+    # Vectorized MSE / activation-weighted MSE clipping grid search over bounded row chunks.
+    n_steps = max(2, int(clip_steps))
+    min_r = float(clip_min_ratio)
+    if not (0.2 <= min_r < 1.0):
+        raise ValueError(f"clip_min_ratio must be in [0.2, 1.0), got {clip_min_ratio!r}.")
+    # Start at r=1.0 so ties strictly preserve the unclipped baseline.
+    ratios = np.linspace(1.0, min_r, num=n_steps, dtype=np.float32)
+    chunk_n = max(1, int(row_chunk))
+
+    out_packed = np.empty((n_dim, n_blocks, bs // 2), dtype=np.uint8)
+    out_scales = np.empty((n_dim, n_blocks), dtype=np.float32)
+    out_zp = np.empty((n_dim, n_blocks), dtype=np.uint8)
+    use_act_w = (eff_calib == "awq_mse") and (act_w_grp is not None)
+
+    for r0 in range(0, n_dim, chunk_n):
+        r1 = min(n_dim, r0 + chunk_n)
+        rows = r1 - r0
+        w_c = w_arr[r0:r1].reshape(rows, n_blocks, bs)
+        best_err = np.full((rows, n_blocks), np.inf, dtype=np.float32)
+        best_sc = np.empty((rows, n_blocks), dtype=np.float32)
+        best_zp = np.empty((rows, n_blocks), dtype=np.uint8)
+        best_q = np.empty((rows, n_blocks, bs), dtype=np.uint8)
+
+        if sch == "asym":
+            w_min = np.min(w_c, axis=2)
+            w_max = np.max(w_c, axis=2)
+            mid = np.float32(0.5) * (w_max + w_min)
+            half = np.float32(0.5) * (w_max - w_min)
+            for ratio in ratios:
+                # Keep 0.0 inside [lo, hi] so UINT4 affine (q - zp) * s with zp in [0..15]
+                # represents the full clipped dynamic range without one-sided saturation.
+                lo = np.minimum(mid - ratio * half, np.float32(0.0))
+                hi = np.maximum(mid + ratio * half, np.float32(0.0))
+                span = np.maximum(hi - lo, np.float32(1e-6))
+                sc = (span / np.float32(15.0)).astype(np.float32)
+                zp_f = np.clip(np.round(-lo / sc), 0.0, 15.0).astype(np.float32)
+                q_f = np.clip(np.round(w_c / sc[:, :, None]) + zp_f[:, :, None], 0.0, 15.0)
+                diff = w_c - (q_f - zp_f[:, :, None]) * sc[:, :, None]
+                if use_act_w:
+                    assert act_w_grp is not None
+                    diff = diff * act_w_grp
+                err = np.mean(diff * diff, axis=2)
+                better = err < best_err
+                if np.any(better):
+                    best_err = np.where(better, err, best_err)
+                    best_sc = np.where(better, sc, best_sc)
+                    best_zp = np.where(better, zp_f.astype(np.uint8), best_zp)
+                    best_q = np.where(better[:, :, None], q_f.astype(np.uint8), best_q)
+        else:
+            amax = np.max(np.abs(w_c), axis=2)
+            for ratio in ratios:
+                sc = np.maximum((ratio * amax) / np.float32(7.0), np.float32(1e-6)).astype(np.float32)
+                q_f = np.clip(np.round(w_c / sc[:, :, None]) + np.float32(8.0), 0.0, 15.0)
+                diff = w_c - (q_f - np.float32(8.0)) * sc[:, :, None]
+                if use_act_w:
+                    assert act_w_grp is not None
+                    diff = diff * act_w_grp
+                err = np.mean(diff * diff, axis=2)
+                better = err < best_err
+                if np.any(better):
+                    best_err = np.where(better, err, best_err)
+                    best_sc = np.where(better, sc, best_sc)
+                    best_q = np.where(better[:, :, None], q_f.astype(np.uint8), best_q)
+            best_zp.fill(np.uint8(8))
+
+        pairs = best_q.reshape(rows, k_dim // 2, 2)
+        out_packed[r0:r1] = (pairs[:, :, 0] | (pairs[:, :, 1] << 4)).reshape(rows, n_blocks, bs // 2)
+        out_scales[r0:r1] = best_sc
+        out_zp[r0:r1] = best_zp
+
+    return out_packed, out_scales.reshape(-1), out_zp.reshape(-1)
+
+
+def evaluate_w4_quant_accuracy(
+    w_ref_nk: np.ndarray,
+    b_pack: np.ndarray,
+    scales: np.ndarray,
+    zp: np.ndarray,
+    block_size: int,
+    *,
+    x_samples: np.ndarray | None = None,
+) -> dict[str, float]:
+    """Compute vectorized weight (and optional activation-output) cosine similarity & rel-RMSE."""
+    w_ref = np.asarray(w_ref_nk, dtype=np.float32)
+    n_dim, k_dim = int(w_ref.shape[0]), int(w_ref.shape[1])
+    w_hat = dequant_w4_group_asym(b_pack, scales, zp, n_dim, k_dim, int(block_size))
+    r64 = w_ref.astype(np.float64, copy=False).reshape(-1)
+    h64 = w_hat.astype(np.float64, copy=False).reshape(-1)
+    rn = float(np.linalg.norm(r64))
+    hn = float(np.linalg.norm(h64))
+    diff_n = float(np.linalg.norm(r64 - h64))
+    out: dict[str, float] = {
+        "weight_cos_sim": float(np.dot(r64, h64) / (rn * hn + 1e-12)),
+        "weight_rel_rmse": float(diff_n / (rn + 1e-12)),
+    }
+    if x_samples is not None:
+        x32 = np.asarray(x_samples, dtype=np.float32).reshape(-1, k_dim)
+        y_ref = (x32 @ w_ref.T).astype(np.float64).reshape(-1)
+        y_hat = (x32 @ w_hat.T).astype(np.float64).reshape(-1)
+        yrn = float(np.linalg.norm(y_ref))
+        yhn = float(np.linalg.norm(y_hat))
+        out["output_cos_sim"] = float(np.dot(y_ref, y_hat) / (yrn * yhn + 1e-12))
+        out["output_rel_rmse"] = float(np.linalg.norm(y_ref - y_hat) / (yrn + 1e-12))
+    return out
+
+
+def summarize_w4_accuracy_records(
+    records: Sequence[dict[str, float]],
+    *,
+    block_size: int,
+    scheme: str,
+    calib_requested: str,
+    calib_effective: str,
+) -> dict[str, Any]:
+    """Aggregate per-projection W4 quantization accuracy metrics for manifest reporting."""
+    summary: dict[str, Any] = {
+        "block_size": int(block_size),
+        "scheme": str(scheme),
+        "calib_requested": str(calib_requested),
+        "calib_effective": str(calib_effective),
+        "quantized_projections": len(records),
+    }
+    if records:
+        w_cos = [float(r["weight_cos_sim"]) for r in records]
+        w_rmse = [float(r["weight_rel_rmse"]) for r in records]
+        summary["min_weight_cos_sim"] = round(min(w_cos), 6)
+        summary["mean_weight_cos_sim"] = round(sum(w_cos) / len(w_cos), 6)
+        summary["max_weight_rel_rmse"] = round(max(w_rmse), 6)
+        summary["mean_weight_rel_rmse"] = round(sum(w_rmse) / len(w_rmse), 6)
+    return summary
 
 
 def unit_output_scale(arr: np.ndarray) -> float:

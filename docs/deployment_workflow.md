@@ -16,7 +16,7 @@ Each stage only talks to the next through the LiteX output directory (`csr.csv`,
 
 > **Phase 3B clean-build note:** This tree has no backward compatibility with bitstreams or `.pkg.bin` packages produced before Phase 3B; rebuild hardware and models from this tree. Only canonical device URIs are accepted (`npu://` on Linux, `baremetal://` on bare-metal; test-only opt-in `mock://`). Retained production software assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and the PCIe boot ROM source in `software/pcie_boot_rom/` (`litenpu.software.get_include_dir()` / `get_boot_rom_dir()`).
 
-> **Project status:** Phases P1–P9 are committed (P1 `4dcd0dc` … P9 `c5d2920`); Phase 10 cleanup (P10.S1) and documentation closeout (P10.S2) are complete and staged for the final Phase 10 commit of this refactor series; final phase-exit verification and the Phase 10 commit remain integrator-owned (see git history and phase reports; no P10 commit hash is claimed here). Current tree: 117 root `test/test_*.py`, 42 `driver/common/*.c`, 9 generated artifacts, 22 baseline entries, `check_layers.py` `PASS: findings=98 baselined=98 non_baselined=0`. Ownership/header/runtime/operator contracts are summarized in [`operator_support.md`](operator_support.md) §6 and [`verification_guide.md`](verification_guide.md); P10.S1 dead-code/rule-dedup audit is in [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md). Verification is host/software-only; board-level hardware testing is out of scope and not claimed.
+> **Project status:** Phases P1–P9 are committed (P1 `4dcd0dc` … P9 `c5d2920`); Phase 10 cleanup (P10.S1) and documentation closeout (P10.S2) are complete and staged for the final Phase 10 commit of this refactor series; final phase-exit verification and the Phase 10 commit remain integrator-owned (see git history and phase reports; no P10 commit hash is claimed here). Current tree: 180 root `test/test_*.py`, 42 `driver/common/*.c`, 11 generated artifacts (`GENERATED_RELS=11`, including `adapters/onnxruntime/_ep_context_gen.py` and adapter-local `adapters/onnxruntime/_ep_context_gen.h`), 22 baseline entries, `check_layers.py` `PASS: findings=98 baselined=98 non_baselined=0`. Ownership/header/runtime/operator contracts are summarized in [`operator_support.md`](operator_support.md) §6 and [`verification_guide.md`](verification_guide.md); P10.S1 dead-code/rule-dedup audit is in [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md). Verification is host/software-only; board-level hardware testing is out of scope and not claimed.
 
 ## Prerequisites
 
@@ -190,7 +190,10 @@ by the runner (`litenpu_runner_kernel_graph_bind_request`/`commit_prepared`/`inv
 Shared freestanding `driver/common/litenpu_reloc_binding.c` + `.h` is the single relocation/binding
 authority across kernel/userspace/mock/baremetal; `npu_queue.c` uses narrow scheduler lifecycle
 APIs; `backend_npu_dev.c` forwards raw canonical UAPI relocs plus BO handle/offset only.
-`spec/ops.json` + 9 generated artifacts are the single operator-metadata source queried through
+`spec/ops.json` (part of the 11 generated contract artifacts, `GENERATED_RELS=11`, including
+`adapters/onnxruntime/_ep_context_gen.py` and adapter-local
+`adapters/onnxruntime/_ep_context_gen.h` from `spec/ep_context.json`) is the single
+operator-metadata source queried through
 `compiler/operators.py` with exact 7 `OPERATOR_METADATA_EXEMPT_SYMBOLS`; the four-file C CPU
 fallback surface is frozen (`CPU_FALLBACK_FREEZE_RULES`). See
 [`operator_support.md`](operator_support.md) §6 and

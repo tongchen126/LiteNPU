@@ -38,11 +38,13 @@ try:
         LITENPU_CUSTOM_OP_DOMAIN,
         LITENPU_CUSTOM_OP_NAME,
     )
+    from litenpu.adapters.onnxruntime import ep_context as _ep_context
 except ImportError:
     from adapters import (
         LITENPU_CUSTOM_OP_DOMAIN,
         LITENPU_CUSTOM_OP_NAME,
     )
+    from adapters.onnxruntime import ep_context as _ep_context
 
 # Compatibility aliases derived from the single-source `compiler.capabilities` tables.
 _TRIVIAL_GLUE_OPS = capabilities.ONNX_BOUNDARY_OPS
@@ -725,7 +727,7 @@ def _attach_partition_diagnostics(model: onnx.ModelProto, summary: dict[str, Any
 
 
 def partition_onnx_for_litenpu(
-    onnx_model: str | onnx.ModelProto,
+    onnx_model: str | Path | onnx.ModelProto,
     hw_config: HardwareConfig = HardwareConfig(),
     fallback_policy: str = "disabled",
     min_nodes: int = 1,
@@ -736,8 +738,17 @@ def partition_onnx_for_litenpu(
     num_cores: int | None = None,
     hw_dir: Path | str | None = None,
     policy_path: Path | str | None = None,
+    output_format: str = "custom_op",
+    ep_embed_mode: int = 1,
+    ep_sidecar_dir: Path | str | None = None,
+    ep_sidecar_subdir: str = "epctx",
+    ep_onnx_model_filename: str = "",
+    ep_sdk_version: str | None = None,
+    ep_notes: str = "",
+    ep_hw_config_id: int = 0,
+    ep_max_size: int | None = None,
 ) -> onnx.ModelProto:
-    """Partition an ONNX model into `com.litenpu::LiteNPUSubgraph` CustomOp nodes + CPU EP nodes.
+    """Partition an ONNX model into `com.litenpu::LiteNPUSubgraph` (default) or `com.microsoft::EPContext` nodes.
 
     Every node is classified through `compiler.capabilities.onnx_node_partition_decision` (with
     graph-local CORE_BASE fusion facts).  Policies:
@@ -745,12 +756,22 @@ def partition_onnx_for_litenpu(
         CPU-fallback layers or compile errors are recursively split so supported regions remain
         delegated rather than silently leaving the whole graph on CPU;
       - `auto_cpu`/`force_cpu`: compiler-supported nodes may be delegated with CPU fallback layers.
+    When `output_format="epcontext"`, delegated subgraphs are serialized via the single canonical
+    `adapters/onnxruntime/ep_context.py` serializer using standard `com.microsoft::EPContext`
+    attributes only (never `ep_cache_context_content`).
     Deterministic per-node diagnostics are appended to `diagnostics_out` when provided and always
     embedded in the returned model as JSON metadata prop `litenpu.partition.diagnostics`.
     """
     pol_norm = capabilities.normalize_fallback_policy(fallback_policy)
+    out_fmt = _ep_context.normalize_output_format(output_format)
+    embed_mode_norm = _ep_context.validate_embed_mode(ep_embed_mode)
+    if out_fmt == "epcontext" and embed_mode_norm == 0 and ep_sidecar_dir is None:
+        raise _ep_context.EpContextError(
+            _ep_context.epc.EPC_ERR_INVALID_PATH,
+            "output_format='epcontext' with ep_embed_mode=0 requires ep_sidecar_dir.",
+        )
 
-    orig = onnx.load(onnx_model) if isinstance(onnx_model, str) else deepcopy(onnx_model)
+    orig = onnx.load(str(onnx_model)) if isinstance(onnx_model, (str, Path)) else deepcopy(onnx_model)
     try:
         model = onnx.shape_inference.infer_shapes(orig)
     except Exception:
@@ -1344,5 +1365,20 @@ def partition_onnx_for_litenpu(
 
     out_model = helper.make_model(new_graph, opset_imports=opsets)
     out_model.ir_version = model.ir_version
+    if out_fmt == "epcontext":
+        out_model = _ep_context.convert_litenpu_model_to_ep_context(
+            out_model,
+            hw_config=hw_config,
+            embed_mode=embed_mode_norm,
+            sidecar_dir=ep_sidecar_dir,
+            sidecar_subdir=ep_sidecar_subdir,
+            onnx_model_filename=ep_onnx_model_filename,
+            ep_sdk_version=ep_sdk_version,
+            notes=ep_notes,
+            hw_config_id=ep_hw_config_id,
+            max_size=ep_max_size,
+        )
+        summary["output_format"] = "epcontext"
+        summary["ep_embed_mode"] = int(embed_mode_norm)
     _attach_partition_diagnostics(out_model, summary)
     return out_model

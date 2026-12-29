@@ -1732,11 +1732,16 @@ int main(int argc, char **argv)
     # 9. A-03 contract generator --check + tamper reverse gate -------------------------------------
 
     def test_09_contract_generator_check_and_tamper_gate(self) -> None:
+        from tools import gen_contracts as gc  # noqa: WPS433
+
         env = get_tool_env(include_vivado=False)
+        self.assertEqual(len(gc.GENERATED_RELS), 11)
         gen_rels = [
             "compiler/_contract_gen.py",
             "driver/include/internal/litenpu_capability_gen.h",
             "driver/kernel/include/uapi/litenpu_contract_gen.h",
+            "adapters/onnxruntime/_ep_context_gen.py",
+            "adapters/onnxruntime/_ep_context_gen.h",
         ]
         repo_before = {rel: hashlib.sha256((_REPO_ROOT / rel).read_bytes()).hexdigest() for rel in gen_rels}
         check = subprocess.run(

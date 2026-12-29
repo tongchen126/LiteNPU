@@ -1873,27 +1873,31 @@ class TestDescriptorContractGen(unittest.TestCase):
             "driver/include/internal/litenpu_hw_desc_contract_gen.h",
             "compiler/_op_registry_gen.py",
             "driver/include/internal/litenpu_op_registry_gen.h",
+            "adapters/onnxruntime/_ep_context_gen.py",
+            "adapters/onnxruntime/_ep_context_gen.h",
         }
-        self.assertEqual(len(gen_contracts.GENERATED_RELS), 9)
+        self.assertEqual(len(gen_contracts.GENERATED_RELS), 11)
         self.assertEqual({p.as_posix() for p in gen_contracts.GENERATED_RELS}, expected_generated)
         rendered = gen_contracts.render_contracts(self.cap_spec, self.plan_spec)
         self.assertIn("compiler/_hw_desc_contract_gen.py", rendered)
         self.assertIn("driver/include/internal/litenpu_hw_desc_contract_gen.h", rendered)
         self.assertIn("compiler/_op_registry_gen.py", rendered)
         self.assertIn("driver/include/internal/litenpu_op_registry_gen.h", rendered)
+        self.assertIn("adapters/onnxruntime/_ep_context_gen.py", rendered)
+        self.assertIn("adapters/onnxruntime/_ep_context_gen.h", rendered)
         for rel, expected in rendered.items():
             self.assertEqual((_REPO_ROOT / rel).read_text(encoding="utf-8"), expected, rel)
             self.assertIn("DO NOT EDIT", expected, rel)
         self.assertEqual(set(rendered.keys()), expected_generated)
         self.assertEqual(set(rendered.keys()), {p.as_posix() for p in gen_contracts.GENERATED_RELS})
-        # Independent fixture root containing all three specs.
+        # Independent fixture root containing all four specs.
         base = _WORK / "tamper"
         shutil.rmtree(base, ignore_errors=True)
         root = base / "root"
         out = base / "out"
         (root / "spec").mkdir(parents=True, exist_ok=True)
         out.mkdir(parents=True, exist_ok=True)
-        for name in ("capability_geometry.json", "plan_contract.json", "ops.json"):
+        for name in ("capability_geometry.json", "plan_contract.json", "ops.json", "ep_context.json"):
             shutil.copyfile(_REPO_ROOT / "spec" / name, root / "spec" / name)
         rel_root = os.path.relpath(str(root), str(_REPO_ROOT))
         rel_out = os.path.relpath(str(out), str(_REPO_ROOT))
@@ -1973,6 +1977,21 @@ class TestDescriptorContractGen(unittest.TestCase):
         self.assertNotEqual(stale_ops.returncode, 0)
         self.assertIn("STALE", stale_ops.stderr)
         fixture_ops_path.write_text(original_ops_text, encoding="utf-8")
+        # A valid ep_context.json mutation is also caught by --check for the EPContext artifacts.
+        fixture_epc_path = root / "spec" / "ep_context.json"
+        original_epc_text = fixture_epc_path.read_text(encoding="utf-8")
+        fixture_epc = json.loads(original_epc_text)
+        fixture_epc["onnx"]["ep_sdk_version_default"] = "1.0-tampered"
+        fixture_epc_path.write_text(json.dumps(fixture_epc, indent=2) + "\n", encoding="utf-8")
+        stale_epc = subprocess.run(
+            [sys.executable, "tools/gen_contracts.py", "--check",
+             "--root", rel_root, "--output-dir", rel_out],
+            cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertNotEqual(stale_epc.returncode, 0)
+        self.assertIn("STALE adapters/onnxruntime/_ep_context_gen.py", stale_epc.stderr)
+        self.assertIn("STALE adapters/onnxruntime/_ep_context_gen.h", stale_epc.stderr)
+        fixture_epc_path.write_text(original_epc_text, encoding="utf-8")
 
     def test_06c_generated_op_registry_python_and_c_tables(self):
         from litenpu.compiler import _op_registry_gen as opreg
@@ -2138,6 +2157,144 @@ class TestDescriptorContractGen(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertIn("Contract check error", proc.stderr)
+
+    def test_06d_generated_ep_context_python_c99_and_fallback(self):
+        import struct
+        from litenpu.adapters.onnxruntime import _ep_context_gen as epc
+
+        epc_spec = gen_contracts.load_ep_context_spec()
+        self.assertEqual(epc.EPC_SCHEMA_VERSION, 1)
+        self.assertEqual(epc.EPC_ONNX_DOMAIN, "com.microsoft")
+        self.assertEqual(epc.EPC_ONNX_OP_TYPE, "EPContext")
+        self.assertEqual(epc.EPC_SOURCE_CANONICAL, "LiteNPUExecutionProvider")
+        self.assertNotIn("ep_cache_context_content", epc.EPC_STANDARD_ATTRIBUTE_SET)
+        self.assertIn("ep_cache_context_content", epc.EPC_FORBIDDEN_ATTRIBUTE_SET)
+        self.assertEqual(len(epc.EPC_STANDARD_ATTRIBUTES), 10)
+        self.assertEqual(epc.EPC_MAGIC_BYTES, b"LNPU_EPC")
+        self.assertEqual(epc.EPC_FORMAT_VERSION, 1)
+        self.assertEqual(epc.EPC_HEADER_BYTES, 96)
+        self.assertEqual(epc.EPC_TLV_HEADER_BYTES, 16)
+        self.assertEqual(epc.EPC_V6_PKG_ABI_VERSION, 6)
+        self.assertEqual(epc.EPC_V6_PKG_MAGIC, int(self.cap_spec["abi"]["pkg_magic"]))
+        for sname, sz in epc.EPC_WIRE_STRUCT_SIZES.items():
+            self.assertEqual(struct.calcsize(epc.EPC_WIRE_STRUCT_FORMATS[sname]), sz, sname)
+
+        # Adapter-local pure C99 header contract: NOT under driver/include/internal/,
+        # includes ONLY <stdint.h> (zero ORT headers, zero driver internal headers).
+        hdr_path = _REPO_ROOT / "adapters" / "onnxruntime" / "_ep_context_gen.h"
+        py_path = _REPO_ROOT / "adapters" / "onnxruntime" / "_ep_context_gen.py"
+        self.assertTrue(hdr_path.is_file())
+        self.assertTrue(py_path.is_file())
+        self.assertFalse(
+            (_REPO_ROOT / "driver" / "include" / "internal" / "_ep_context_gen.h").exists()
+        )
+        self.assertFalse(
+            (_REPO_ROOT / "driver" / "include" / "internal" / "litenpu_ep_context_gen.h").exists()
+        )
+        hdr_text = hdr_path.read_text(encoding="utf-8")
+        self.assertIn("DO NOT EDIT", hdr_text)
+        self.assertIn("DO NOT EDIT", py_path.read_text(encoding="utf-8"))
+        include_lines = [
+            line.strip() for line in hdr_text.splitlines() if line.strip().startswith("#include")
+        ]
+        self.assertEqual(include_lines, ["#include <stdint.h>"])
+
+        # Strict standalone C99 + C++17 compile/run probe with NO driver/ or ORT include paths.
+        _WORK.mkdir(parents=True, exist_ok=True)
+        src = _WORK / "ep_context_gen_probe.c"
+        exe_c = _WORK / "ep_context_gen_probe_c"
+        exe_cpp = _WORK / "ep_context_gen_probe_cpp"
+        src.write_text(
+            '#include "_ep_context_gen.h"\n'
+            '#include <stdio.h>\n'
+            '#include <string.h>\n'
+            'int main(void) {\n'
+            '    if (strcmp(LP_EPC_ONNX_DOMAIN, "com.microsoft") != 0) return 1;\n'
+            '    if (strcmp(LP_EPC_ONNX_OP_TYPE, "EPContext") != 0) return 2;\n'
+            '    if (strcmp(LP_EPC_SOURCE_CANONICAL, "LiteNPUExecutionProvider") != 0) return 3;\n'
+            '    if (strcmp(LP_EPC_FORBIDDEN_ATTR_EP_CACHE_CONTEXT_CONTENT, "ep_cache_context_content") != 0) return 4;\n'
+            '    if (LP_EPC_STANDARD_ATTR_COUNT != 10u) return 5;\n'
+            '    if (LP_EPC_HEADER_BYTES != 96u || LP_EPC_TLV_HEADER_BYTES != 16u) return 6;\n'
+            '    if (LP_EPC_MAGIC_U64_LE != UINT64_C(0x4350455F55504E4C)) return 7;\n'
+            '    if (LP_EPC_TLV_TAG_HW_FINGERPRINT != 1u || LP_EPC_TLV_TAG_PARTITION_META != 6u) return 8;\n'
+            '    if (LP_EPC_VARIANT_ENTRY_BYTES != 80u || LP_EPC_V6_PKG_BLOB_HEADER_BYTES != 48u) return 9;\n'
+            '    if (LP_EPC_WRAPPER_FUSION_VERSION != 1u || LP_EPC_WRAPPER_CAST_MIXED != (-1)) return 10;\n'
+            '    if (LP_EPC_MAX_SHARDS != 8u || LP_EPC_MAX_M_TIERS != 8u || LP_EPC_MAX_IOS != 127u) return 11;\n'
+            '    if (LP_EPC_OK != 0 || LP_EPC_ERR_HW_MISMATCH != (-25)) return 12;\n'
+            '    puts("EP_CONTEXT_GEN_PROBE=0");\n'
+            '    return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        for std, lang, out in (("c99", "c", exe_c), ("c++17", "c++", exe_cpp)):
+            cmd = [
+                self._cc(), f"-std={std}", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                "-I", str(_REPO_ROOT / "adapters" / "onnxruntime"),
+            ]
+            if lang == "c++":
+                cmd += ["-x", "c++"]
+            cmd += [str(src), "-o", str(out)]
+            comp = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(comp.returncode, 0, f"{std} ep_context probe compile failed:\n{comp.stderr}")
+            run = subprocess.run([str(out)], capture_output=True, text=True, timeout=30, check=False)
+            self.assertEqual(run.returncode, 0, f"{std} ep_context probe failed rc={run.returncode}")
+            self.assertIn("EP_CONTEXT_GEN_PROBE=0", run.stdout)
+
+        # Legacy-root fallback, local fixture precedence, and explicit --ep-context-spec missing error.
+        base = _WORK / "ep_context_spec_semantics"
+        shutil.rmtree(base, ignore_errors=True)
+        legacy_root = base / "legacy_root"
+        (legacy_root / "spec").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            _REPO_ROOT / "spec" / "capability_geometry.json",
+            legacy_root / "spec" / "capability_geometry.json",
+        )
+        self.assertEqual(gen_contracts.load_ep_context_spec(root=legacy_root), epc_spec)
+
+        local_root = base / "local_root"
+        (local_root / "spec").mkdir(parents=True, exist_ok=True)
+        local_epc = copy.deepcopy(epc_spec)
+        local_epc["onnx"]["ep_sdk_version_default"] = "1.0-fixture"
+        (local_root / "spec" / "ep_context.json").write_text(
+            json.dumps(local_epc, indent=2) + "\n", encoding="utf-8"
+        )
+        self.assertEqual(
+            gen_contracts.load_ep_context_spec(root=local_root)["onnx"]["ep_sdk_version_default"],
+            "1.0-fixture",
+        )
+
+        missing_path = base / "missing_ep_context.json"
+        with self.assertRaises(FileNotFoundError):
+            gen_contracts.load_ep_context_spec(missing_path)
+        rel_missing = os.path.relpath(str(missing_path), str(_REPO_ROOT))
+        proc = subprocess.run(
+            [sys.executable, "tools/gen_contracts.py", "--check",
+             "--ep-context-spec", rel_missing],
+            cwd=str(_REPO_ROOT), env=self.env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("Contract check error", proc.stderr)
+
+        # Schema negative checks reject invalid mutations deterministically.
+        bad_cases = []
+        s = copy.deepcopy(epc_spec)
+        s["onnx"]["source_canonical"] = "WrongEP"
+        bad_cases.append(s)
+        s = copy.deepcopy(epc_spec)
+        s["onnx"]["standard_attributes"][0]["name"] = "ep_cache_context_content"
+        bad_cases.append(s)
+        s = copy.deepcopy(epc_spec)
+        s["envelope"]["format_version"] = 2
+        bad_cases.append(s)
+        s = copy.deepcopy(epc_spec)
+        s["wire_structs"]["tlv_header"]["fields"][1]["offset"] = 4
+        bad_cases.append(s)
+        s = copy.deepcopy(epc_spec)
+        s["status_codes"]["ERR_BAD_MAGIC"] = 3
+        bad_cases.append(s)
+        for bad in bad_cases:
+            with self.assertRaises(ValueError):
+                gen_contracts.validate_ep_context_spec(bad, self.cap_spec, self.plan_spec)
 
 
 if __name__ == "__main__":

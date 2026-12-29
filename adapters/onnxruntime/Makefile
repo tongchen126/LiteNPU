@@ -49,14 +49,17 @@ include $(REPO_ROOT)/driver/ort.mk
 
 C_FLAGS   := -std=c99 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -Wall -Wextra -Werror \
              -I$(REPO_ROOT)/driver/include -I$(HERE) -I$(REPO_ROOT)/adapters/common $(ORT_CFLAGS) $(EXTRA_CFLAGS)
+EPC_CFLAGS := -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
+              -I$(REPO_ROOT)/driver/include -I$(HERE) $(EXTRA_CFLAGS)
 CXX_FLAGS := -std=c++17 -O2 -Wall -Wextra -Werror \
              -I$(REPO_ROOT)/adapters/common $(ORT_CXXFLAGS) $(EXTRA_CXXFLAGS)
 
 PLUGIN_SO   := $(DRV_DIR)/liblitenpu_ort.so
 RUNNER_C    := $(OUT_DIR)/ort_plugin_runner_c
 RUNNER_CPP  := $(OUT_DIR)/ort_runner
+EPC_OBJ     := $(OBJ_DIR)/litenpu_ort_ep_context.o
 
-.PHONY: all plugin runner_c runner_cpp clean
+.PHONY: all plugin runner_c runner_cpp ep_context_validator clean
 
 all: plugin runner_c $(if $(HAS_ORT_CXX),runner_cpp)
 
@@ -71,6 +74,11 @@ plugin:
 runner_c: $(RUNNER_C)
 
 runner_cpp: $(RUNNER_CPP)
+
+ep_context_validator: $(EPC_OBJ)
+
+$(EPC_OBJ): $(HERE)/litenpu_ort_ep_context.c $(HERE)/litenpu_ort_ep_context.h $(HERE)/_ep_context_gen.h $(REPO_ROOT)/driver/include/litenpu.h $(REPO_ROOT)/driver/include/litenpu_hw_info.h | $(OBJ_DIR)
+	$(CC) $(EPC_CFLAGS) -c $< -o $@
 
 $(RUNNER_C): $(HERE)/ort_plugin_runner_c.c $(HERE)/litenpu_ort_custom_op.h $(REPO_ROOT)/driver/include/litenpu.h $(REPO_ROOT)/adapters/common/litenpu_adapter_io.h | $(OUT_DIR)
 	$(CC) $(C_FLAGS) $< -o $@ -Wl,-rpath,'$$ORIGIN' -ldl -pthread -lm $(EXTRA_LDFLAGS)

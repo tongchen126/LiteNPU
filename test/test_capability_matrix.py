@@ -1438,7 +1438,7 @@ class TestCapabilityMatrix(unittest.TestCase):
             set(rendered.keys()),
             {p.as_posix() for p in gen_contracts.GENERATED_RELS},
         )
-        self.assertEqual(len(rendered), 9)
+        self.assertEqual(len(rendered), 11)
         for rel, expected_text in rendered.items():
             self.assertEqual(
                 (_REPO_ROOT / rel).read_text(encoding="utf-8"), expected_text,
@@ -1586,7 +1586,7 @@ class TestCapabilityMatrix(unittest.TestCase):
         out = base / "out"
         (root / "spec").mkdir(parents=True, exist_ok=True)
         out.mkdir(parents=True, exist_ok=True)
-        for name in ("capability_geometry.json", "plan_contract.json", "ops.json"):
+        for name in ("capability_geometry.json", "plan_contract.json", "ops.json", "ep_context.json"):
             shutil.copyfile(_REPO_ROOT / "spec" / name, root / "spec" / name)
         rel_root = _rel_to_repo(root)
         rel_out = _rel_to_repo(out)
@@ -1600,7 +1600,7 @@ class TestCapabilityMatrix(unittest.TestCase):
         )
         self.assertEqual(write.returncode, 0, write.stderr)
         gen_rels = sorted(p.as_posix() for p in gen_contracts.GENERATED_RELS)
-        self.assertEqual(len(gen_rels), 9)
+        self.assertEqual(len(gen_rels), 11)
         for rel in gen_rels:
             with self.subTest(tamper=rel):
                 generated = out / rel
