@@ -2178,6 +2178,7 @@ static int sess_analyze_view(
         bo_kind = litenpu_bo_memory_kind(view->bo);
         bo_is_device_resident = sess_mem_kind_is_device_resident(bo_kind);
         if (view->bo->in_use == 0u ||
+            view->bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP ||
             bo_kind == LITENPU_MEM_KIND_ONCHIP ||
             bo_kind == LITENPU_MEM_KIND_MODEL_OWNED) {
             *err_msg_out = "Tensor view BO is invalid, ONCHIP, or MODEL_OWNED";

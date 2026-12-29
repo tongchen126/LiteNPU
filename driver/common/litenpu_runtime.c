@@ -225,6 +225,14 @@ static int rt_model_map_layout_slots(
             diag->code = rc;
             return rc;
         }
+        if (t.layout_kind == (uint8_t)LP_LAYOUT_TILED_BLOCKED) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_UNSUPPORTED_OP;
+            diag->section_id = LP_SECTION_ID_TENSORS;
+            diag->expected   = (uint64_t)LP_LAYOUT_RAW;
+            diag->actual     = (uint64_t)t.layout_kind;
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
         if (t.layout_kind > (uint8_t)LP_LAYOUT_ONCHIP) {
             rt_diag_reset(diag);
             diag->code = LITENPU_ERR_BAD_PLAN;
@@ -325,61 +333,121 @@ static int rt_model_map_layout_slots(
     /*
      * ONCHIP workspace BOs are device-local (space 7) and have no host pointer,
      * while every non-COMPUTE_HW step executes on the host CPU through slot
-     * host pointers. If the plan marks a host-touched slot as ONCHIP in its
-     * tensor metadata, keep that slot in its canonical host-accessible DDR arena
-     * space so the CPU step and the HW templates address one shared physical
-     * buffer. In-place FLATTEN_RESHAPE alias steps are pure view changes and
-     * are skipped by the CPU executor, so they do not force demotion.
+     * host pointers. In-place FLATTEN_RESHAPE alias steps are pure view changes
+     * and are skipped by the CPU executor, so they do not conflict with ONCHIP.
+     *
+     * When a plan explicitly commits slot 4 to ONCHIP (hardware descriptors
+     * encode SPACE_ONCHIP, OpRecords set LAYER_SPACE_*_ONCHIP, or a 7-slot
+     * mixed layout pairs slot 4 ONCHIP with slot 6 DDR arena), any non-pure-HW
+     * CPU step touching slot 4 is rejected deterministically (0 HW jobs).
+     * Legacy 6-slot plans whose templates still encode SPACE_ARENA retain
+     * host-access demotion to canonical DDR arena.
      */
-    for (i = 0u; i < rt->loaded.step_count; ++i) {
-        lp_step_t step;
-        uint32_t  a;
-        int       rc;
+    {
+        bool slot4_explicit_onchip_desc = false;
 
-        litenpu_drv_memzero(&step, sizeof(step));
-        rc = lp_load_read_step(&rt->loaded, i, &step);
-        if (rc != LITENPU_OK) {
-            rt_diag_reset(diag);
-            diag->code = rc;
-            return rc;
-        }
-        if (step.kind == (uint8_t)LP_STEP_COMPUTE_HW ||
-            step.kind == (uint8_t)LP_STEP_SYNC_RANGE ||
-            step.kind == (uint8_t)LP_STEP_COMPACT_ROWS) {
-            continue;
-        }
-        {
-            lp_op_record_t rec;
-            litenpu_drv_memzero(&rec, sizeof(rec));
-            if (lp_decode_step_op_record(&rt->loaded, i, &rec) == LITENPU_OK &&
-                litenpu_cpu_step_flatten_in_place_identity(
-                    &rec, &rt->loaded, &step) != 0) {
-                continue;
+        if (rt->loaded.templates_raw != NULL &&
+            (rt->loaded.templates_bytes % (uint32_t)LP_HWD_BYTES) == 0u) {
+            uint32_t tcnt = rt->loaded.templates_bytes / (uint32_t)LP_HWD_BYTES;
+            uint32_t r;
+
+            for (r = 0u; r < rt->loaded.reloc_count; ++r) {
+                lp_reloc_t rel;
+                litenpu_drv_memzero(&rel, sizeof(rel));
+                if (lp_load_read_reloc(&rt->loaded, r, &rel) != LITENPU_OK) {
+                    break;
+                }
+                if (rel.width == (uint8_t)LP_RELOC_WIDTH_32 &&
+                    rel.bo_slot == 4u) {
+                    uint32_t di = rel.template_byte_offset / (uint32_t)LP_HWD_BYTES;
+                    uint32_t intra = rel.template_byte_offset % (uint32_t)LP_HWD_BYTES;
+                    if (di < tcnt) {
+                        uint32_t w15 = lp_hwd_load_le32(
+                            rt->loaded.templates_raw +
+                            ((size_t)di * (size_t)LP_HWD_BYTES) +
+                            LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+                        uint8_t sp = 0u;
+                        if (lp_reloc_binding_reloc32_space_get(w15, intra, &sp) ==
+                                LP_RELOC_BINDING_OK &&
+                            sp == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+                            slot4_explicit_onchip_desc = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
-        for (a = 0u; a < step.access_count; ++a) {
-            lp_access_t acc;
-            uint32_t    slot_idx;
 
-            litenpu_drv_memzero(&acc, sizeof(acc));
-            rc = lp_load_read_access(&rt->loaded, step.access_offset + a, &acc);
+        for (i = 0u; i < rt->loaded.step_count; ++i) {
+            lp_step_t      step;
+            lp_op_record_t rec;
+            bool           has_rec = false;
+            bool           step_explicit_onchip = false;
+            uint32_t       a;
+            int            rc;
+
+            litenpu_drv_memzero(&step, sizeof(step));
+            rc = lp_load_read_step(&rt->loaded, i, &step);
             if (rc != LITENPU_OK) {
                 rt_diag_reset(diag);
                 diag->code = rc;
                 return rc;
             }
-            slot_idx = (uint32_t)acc.buffer_slot;
-            if (slot_idx >= rt->slot_count) {
-                rt_diag_reset(diag);
-                diag->code       = LITENPU_ERR_BOUNDS;
-                diag->section_id = LP_SECTION_ID_EXEC_PLAN;
-                return LITENPU_ERR_BOUNDS;
-            }
-            if (slots[slot_idx].owner_class == (uint8_t)LP_BUF_OWNER_WEIGHTS ||
-                slots[slot_idx].owner_class == (uint8_t)LP_BUF_OWNER_CONSTANT) {
+            if (step.kind == (uint8_t)LP_STEP_COMPUTE_HW ||
+                step.kind == (uint8_t)LP_STEP_SYNC_RANGE ||
+                step.kind == (uint8_t)LP_STEP_COMPACT_ROWS) {
                 continue;
             }
-            slots[slot_idx].layout_onchip = 0u;
+            litenpu_drv_memzero(&rec, sizeof(rec));
+            if (lp_decode_step_op_record(&rt->loaded, i, &rec) == LITENPU_OK) {
+                has_rec = true;
+                if (litenpu_cpu_step_flatten_in_place_identity(
+                        &rec, &rt->loaded, &step) != 0) {
+                    continue;
+                }
+                step_explicit_onchip =
+                    ((rec.out_dtype &
+                      (uint16_t)(LP_LAYER_SPACE_IN_ONCHIP |
+                                 LP_LAYER_SPACE_IN2_ONCHIP |
+                                 LP_LAYER_SPACE_OUT_ONCHIP)) != 0u);
+            }
+            (void)has_rec;
+            for (a = 0u; a < step.access_count; ++a) {
+                lp_access_t acc;
+                uint32_t    slot_idx;
+
+                litenpu_drv_memzero(&acc, sizeof(acc));
+                rc = lp_load_read_access(&rt->loaded, step.access_offset + a, &acc);
+                if (rc != LITENPU_OK) {
+                    rt_diag_reset(diag);
+                    diag->code = rc;
+                    return rc;
+                }
+                slot_idx = (uint32_t)acc.buffer_slot;
+                if (slot_idx >= rt->slot_count) {
+                    rt_diag_reset(diag);
+                    diag->code       = LITENPU_ERR_BOUNDS;
+                    diag->section_id = LP_SECTION_ID_EXEC_PLAN;
+                    return LITENPU_ERR_BOUNDS;
+                }
+                if (slots[slot_idx].owner_class == (uint8_t)LP_BUF_OWNER_WEIGHTS ||
+                    slots[slot_idx].owner_class == (uint8_t)LP_BUF_OWNER_CONSTANT) {
+                    continue;
+                }
+                if (slots[slot_idx].layout_onchip != 0u) {
+                    if (slot4_explicit_onchip_desc || rt->slot_count > 6u ||
+                        step_explicit_onchip) {
+                        rt_diag_reset(diag);
+                        diag->code       = LITENPU_ERR_UNSUPPORTED_OP;
+                        diag->section_id = LP_SECTION_ID_STEPS;
+                        diag->step_index = i;
+                        diag->expected   = (uint64_t)LP_STEP_COMPUTE_HW;
+                        diag->actual     = (uint64_t)step.kind;
+                        return LITENPU_ERR_UNSUPPORTED_OP;
+                    }
+                    slots[slot_idx].layout_onchip = 0u;
+                }
+            }
         }
     }
 
@@ -424,6 +492,439 @@ static int rt_model_map_layout_slots(
     }
     if (onchip_span_end_out != NULL) {
         *onchip_span_end_out = onchip_span_end;
+    }
+    return LITENPU_OK;
+}
+
+static bool rt_copy2d_span_bytes(
+    const uint8_t *desc,
+    uint32_t       tile_m,
+    bool           is_in,
+    uint64_t      *span_out)
+{
+    uint32_t sp_cfg = lp_hwd_load_le32(desc + LP_HWD_FIELD_SPATIAL_CFG_OFFSET);
+    uint32_t sp_lo  = lp_hwd_get_spatial_cfg_lo16(sp_cfg);
+    uint32_t rows   = (sp_lo == 0u) ? ((tile_m == 0u) ? 16u : tile_m) : sp_lo;
+    uint32_t k_len  = lp_hwd_load_le32(desc + LP_HWD_FIELD_K_LEN_OFFSET);
+    uint32_t stride = lp_hwd_load_le32(
+        desc + (is_in ? LP_HWD_FIELD_IN_ROW_STRIDE_OFFSET
+                      : LP_HWD_FIELD_OUT_ROW_STRIDE_OFFSET));
+    uint64_t row_span = 0ULL;
+    uint64_t total = 0ULL;
+
+    if (span_out == NULL || rows == 0u || k_len == 0u) {
+        return false;
+    }
+    if (rows == 1u) {
+        *span_out = (uint64_t)k_len;
+        return true;
+    }
+    if (stride == 0u) {
+        stride = k_len;
+    }
+    if (!rt_mul_u64_safe((uint64_t)(rows - 1u), (uint64_t)stride, &row_span) ||
+        !rt_add_u64_safe(row_span, (uint64_t)k_len, &total)) {
+        return false;
+    }
+    *span_out = total;
+    return true;
+}
+
+/*
+ * Enforce ADR-0026 / PF1.R runtime ONCHIP & standalone COPY_2D staging
+ * contracts at model load time (0 BO allocations / 0 HW jobs on rejection):
+ *   - external host IO slots (INPUT/OUTPUT) never bind ONCHIP or tile-blocked;
+ *   - slot 4 ONCHIP / slot 6 DDR sibling flags stay strictly single-space;
+ *   - standalone pure-HW COPY_2D staging steps have strictly 1 contiguous
+ *     row-major descriptor, require HWFeature.POINTWISE, and never touch
+ *     STATE_INOUT external ranges;
+ *   - templates never emit OP_SET_BASE/width64 on ONCHIP slots, never bind
+ *     tile_blocked_in on external INPUT space, and all COPY_2D ONCHIP spans
+ *     fit within device `onchip_bytes`.
+ */
+static int rt_model_validate_onchip_and_copy2d(
+    litenpu_rt_model_t       *rt,
+    const litenpu_rt_slot_t  *slots,
+    lp_load_diag_t           *diag)
+{
+    bool     slot4_is_onchip = (rt->slot_count > 4u && slots[4u].layout_onchip != 0u);
+    uint64_t onchip_cap = rt->caps.onchip_bytes;
+    uint32_t tile_m = (rt->caps.tile_m == 0u) ? 16u : (uint32_t)rt->caps.tile_m;
+    bool     has_state_inout = false;
+    uint64_t state_lo = 0ULL;
+    uint64_t state_hi = 0ULL;
+    uint32_t tcnt = 0u;
+    uint32_t i;
+
+    for (i = 0u; i < rt->num_inputs; ++i) {
+        if (rt->inputs[i].direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            has_state_inout = true;
+            state_lo = (uint64_t)rt->inputs[i].arena_offset;
+            state_hi = state_lo + (uint64_t)rt->inputs[i].byte_size;
+            break;
+        }
+    }
+    if (!has_state_inout) {
+        for (i = 0u; i < rt->num_outputs; ++i) {
+            if (rt->outputs[i].direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+                has_state_inout = true;
+                state_lo = (uint64_t)rt->outputs[i].arena_offset;
+                state_hi = state_lo + (uint64_t)rt->outputs[i].byte_size;
+                break;
+            }
+        }
+    }
+
+    if (rt->loaded.templates_raw != NULL &&
+        (rt->loaded.templates_bytes % (uint32_t)LP_HWD_BYTES) == 0u) {
+        tcnt = rt->loaded.templates_bytes / (uint32_t)LP_HWD_BYTES;
+    }
+
+    /* 1. Per-step OpRecord external IO, single-space slot 4, and standalone COPY_2D checks. */
+    for (i = 0u; i < rt->loaded.step_count; ++i) {
+        lp_step_t      step;
+        lp_op_record_t rec;
+        bool           in_oc;
+        bool           in2_oc;
+        bool           out_oc;
+        bool           in_is_ext;
+        bool           in2_is_ext;
+        bool           out_is_ext;
+        bool           im2col_nd;
+        bool           is_staging_candidate;
+        int            rc;
+
+        litenpu_drv_memzero(&step, sizeof(step));
+        rc = lp_load_read_step(&rt->loaded, i, &step);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(diag);
+            diag->code = rc;
+            return rc;
+        }
+        litenpu_drv_memzero(&rec, sizeof(rec));
+        if (lp_decode_step_op_record(&rt->loaded, i, &rec) != LITENPU_OK ||
+            rec.op_type == (uint8_t)LP_OP_TYPE_NOP) {
+            continue;
+        }
+
+        in_oc  = ((rec.out_dtype & (uint16_t)LP_LAYER_SPACE_IN_ONCHIP) != 0u);
+        in2_oc = ((rec.out_dtype & (uint16_t)LP_LAYER_SPACE_IN2_ONCHIP) != 0u);
+        out_oc = ((rec.out_dtype & (uint16_t)LP_LAYER_SPACE_OUT_ONCHIP) != 0u);
+        im2col_nd = ((rec.layer_flags & (uint16_t)LP_LAYER_FLAG_IM2COL_NEEDED) != 0u);
+
+        in_is_ext = ((uint32_t)rec.input_slot < rt->slot_count &&
+                     slots[rec.input_slot].owner_class == (uint8_t)LP_BUF_OWNER_INPUT);
+        in2_is_ext = (rec.input2_slot != (uint16_t)LP_OP_RECORD_SLOT_NONE &&
+                      (uint32_t)rec.input2_slot < rt->slot_count &&
+                      slots[rec.input2_slot].owner_class == (uint8_t)LP_BUF_OWNER_INPUT);
+        out_is_ext = ((uint32_t)rec.output_slot < rt->slot_count &&
+                      slots[rec.output_slot].owner_class == (uint8_t)LP_BUF_OWNER_OUTPUT);
+
+        if (in_is_ext &&
+            (in_oc || (rec.layer_flags & (uint16_t)LP_LAYER_FLAG_TILE_BLOCKED_IN) != 0u)) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_BAD_PLAN;
+            diag->section_id = LP_SECTION_ID_STEPS;
+            diag->step_index = i;
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        if (in2_is_ext && in2_oc) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_BAD_PLAN;
+            diag->section_id = LP_SECTION_ID_STEPS;
+            diag->step_index = i;
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        if (out_is_ext &&
+            (out_oc || (rec.layer_flags & (uint16_t)LP_LAYER_FLAG_TILE_BLOCKED_OUT) != 0u)) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_BAD_PLAN;
+            diag->section_id = LP_SECTION_ID_STEPS;
+            diag->step_index = i;
+            return LITENPU_ERR_BAD_PLAN;
+        }
+
+        if ((in_oc && rec.input_slot != 4u) ||
+            (in2_oc && rec.input2_slot != (uint16_t)LP_OP_RECORD_SLOT_NONE &&
+             rec.input2_slot != 4u) ||
+            (out_oc && rec.output_slot != 4u)) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_BAD_PLAN;
+            diag->section_id = LP_SECTION_ID_STEPS;
+            diag->step_index = i;
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        if ((in_oc || in2_oc || out_oc) && !slot4_is_onchip) {
+            if (onchip_cap == 0ULL) {
+                rt_diag_onchip_fail(diag, LITENPU_ERR_ARENA_TOO_SMALL,
+                                    (rt->onchip_required_bytes > 0ULL)
+                                        ? rt->onchip_required_bytes : 1ULL,
+                                    0ULL);
+                return LITENPU_ERR_ARENA_TOO_SMALL;
+            }
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_BAD_PLAN;
+            diag->section_id = LP_SECTION_ID_STEPS;
+            diag->step_index = i;
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        if (slot4_is_onchip) {
+            if ((rec.input_slot == 4u && !in_oc && !im2col_nd) ||
+                (rec.input2_slot == 4u && !in2_oc && !im2col_nd) ||
+                (rec.output_slot == 4u && !out_oc)) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_BAD_PLAN;
+                diag->section_id = LP_SECTION_ID_STEPS;
+                diag->step_index = i;
+                return LITENPU_ERR_BAD_PLAN;
+            }
+        }
+
+        is_staging_candidate =
+            (step.kind == (uint8_t)LP_STEP_COMPUTE_HW &&
+             step.engine_id == (uint8_t)LP_ENGINE_DMA2D &&
+             (rec.op_type == (uint8_t)LP_OP_TYPE_SLICE ||
+              rec.op_type == (uint8_t)LP_OP_TYPE_CONCAT) &&
+             (rec.layer_flags & (uint16_t)LP_LAYER_FLAG_HW_ACCELERATED) != 0u &&
+             (rec.layer_flags & (uint16_t)LP_LAYER_FLAG_FUSED_LUT) == 0u &&
+             (in_oc != out_oc) &&
+             ((rec.input_slot == 0u && rec.output_slot == 4u) ||
+              (rec.input_slot == 4u && rec.output_slot == 5u)) &&
+             ((uint64_t)rec.in_h * (uint64_t)rec.in_w ==
+              (uint64_t)rec.out_h * (uint64_t)rec.out_w) &&
+             rec.in_c == rec.out_c &&
+             rec.pads_packed == 0u &&
+             rec.param3 == 0u && rec.param4 == 0u);
+
+        if (is_staging_candidate) {
+            const uint8_t *desc;
+            uint32_t w0, w5, w6, w7, w11, w12, w15;
+            uint32_t opcode, op_mode, submode, in_sp, out_sp;
+            uint32_t exp_in_sp, exp_out_sp;
+            uint32_t sp_lo, rows;
+            uint64_t total_bytes = 0ULL;
+            bool     is_copy_in = (out_oc && !in_oc);
+
+            if (step.template_size != (uint32_t)LP_HWD_BYTES ||
+                rt->loaded.templates_raw == NULL ||
+                step.template_offset > rt->loaded.templates_bytes ||
+                step.template_size > (rt->loaded.templates_bytes - step.template_offset)) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_BAD_PLAN;
+                diag->section_id = LP_SECTION_ID_STEPS;
+                diag->step_index = i;
+                diag->expected   = (uint64_t)LP_HWD_BYTES;
+                diag->actual     = (uint64_t)step.template_size;
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            desc   = rt->loaded.templates_raw + step.template_offset;
+            w0     = lp_hwd_load_le32(desc + LP_HWD_FIELD_FLAGS_OFFSET);
+            w5     = lp_hwd_load_le32(desc + LP_HWD_FIELD_IN_ROW_STRIDE_OFFSET);
+            w6     = lp_hwd_load_le32(desc + LP_HWD_FIELD_OUT_ROW_STRIDE_OFFSET);
+            w7     = lp_hwd_load_le32(desc + LP_HWD_FIELD_K_LEN_OFFSET);
+            w11    = lp_hwd_load_le32(desc + LP_HWD_FIELD_SPATIAL_CFG_OFFSET);
+            w12    = lp_hwd_load_le32(desc + LP_HWD_FIELD_WINDOW_CFG_OFFSET);
+            w15    = lp_hwd_load_le32(desc + LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+            opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
+            op_mode = lp_hwd_get_flags_op_mode(w0);
+            submode = lp_hwd_get_window_cfg_aux(w12) & 0xFFu;
+            in_sp   = lp_hwd_get_addr_space_cfg_in_space(w15);
+            out_sp  = lp_hwd_get_addr_space_cfg_out_space(w15);
+            exp_in_sp  = is_copy_in ? (uint32_t)LP_HWD_SPACE_INPUT
+                                    : (uint32_t)LP_HWD_SPACE_ONCHIP;
+            exp_out_sp = is_copy_in ? (uint32_t)LP_HWD_SPACE_ONCHIP
+                                    : (uint32_t)LP_HWD_SPACE_OUTPUT;
+            if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_TILE ||
+                op_mode != (uint32_t)LP_HWD_OP_MODE_DMA_2D_OP ||
+                submode != (uint32_t)LP_HWD_DMA_SUBMODE_COPY_2D ||
+                in_sp != exp_in_sp || out_sp != exp_out_sp) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_BAD_PLAN;
+                diag->section_id = LP_SECTION_ID_TEMPLATES;
+                diag->step_index = i;
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            sp_lo = lp_hwd_get_spatial_cfg_lo16(w11);
+            rows  = (sp_lo == 0u) ? tile_m : sp_lo;
+            if (rows == 0u || w7 == 0u || w5 != w7 || w6 != w7 ||
+                !rt_mul_u64_safe((uint64_t)rows, (uint64_t)w7, &total_bytes)) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_BAD_PLAN;
+                diag->section_id = LP_SECTION_ID_TEMPLATES;
+                diag->step_index = i;
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            if ((rt->caps.feature_mask & (uint32_t)LP_HWD_FEAT_POINTWISE) == 0u) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_HW_CAPS_MISMATCH;
+                diag->section_id = LP_SECTION_ID_STEPS;
+                diag->step_index = i;
+                diag->expected   = (uint64_t)LP_HWD_FEAT_POINTWISE;
+                diag->actual     = (uint64_t)rt->caps.feature_mask;
+                return LITENPU_ERR_HW_CAPS_MISMATCH;
+            }
+            if (has_state_inout) {
+                uint64_t ext_off = is_copy_in ? (uint64_t)rec.in_arena_off
+                                              : (uint64_t)rec.out_arena_off;
+                uint64_t ext_end = 0ULL;
+                if (!rt_add_u64_safe(ext_off, total_bytes, &ext_end) ||
+                    !(ext_end <= state_lo || ext_off >= state_hi)) {
+                    rt_diag_reset(diag);
+                    diag->code       = LITENPU_ERR_BAD_PLAN;
+                    diag->section_id = LP_SECTION_ID_STEPS;
+                    diag->step_index = i;
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+            }
+        }
+    }
+
+    /* 2. Per-descriptor template invariant checks (external INPUT tile-blocked, OP_SET_BASE, ONCHIP cap). */
+    for (i = 0u; i < tcnt; ++i) {
+        const uint8_t *desc = rt->loaded.templates_raw + ((size_t)i * (size_t)LP_HWD_BYTES);
+        uint32_t w15 = lp_hwd_load_le32(desc + LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+        uint32_t opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
+
+        if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+            if (lp_hwd_get_addr_space_cfg_op_space_id(w15) == (uint32_t)LP_HWD_SPACE_ONCHIP) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_BAD_PACKAGE;
+                diag->section_id = LP_SECTION_ID_TEMPLATES;
+                diag->tile_index = i;
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
+        } else if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_TILE) {
+            uint32_t w8 = lp_hwd_load_le32(desc + LP_HWD_FIELD_QUANT_CFG_OFFSET);
+            uint32_t in_sp  = lp_hwd_get_addr_space_cfg_in_space(w15);
+            uint32_t out_sp = lp_hwd_get_addr_space_cfg_out_space(w15);
+            uint32_t in2_sp = lp_hwd_get_addr_space_cfg_in2_space(w15);
+
+            if (in_sp == (uint32_t)LP_HWD_SPACE_INPUT &&
+                lp_hwd_get_quant_cfg_tile_blocked_in(w8) != 0u) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_BAD_PLAN;
+                diag->section_id = LP_SECTION_ID_TEMPLATES;
+                diag->tile_index = i;
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            if (in_sp == (uint32_t)LP_HWD_SPACE_ONCHIP ||
+                out_sp == (uint32_t)LP_HWD_SPACE_ONCHIP ||
+                in2_sp == (uint32_t)LP_HWD_SPACE_ONCHIP) {
+                if (onchip_cap == 0ULL) {
+                    rt_diag_onchip_fail(diag, LITENPU_ERR_ARENA_TOO_SMALL,
+                                        (rt->onchip_required_bytes > 0ULL)
+                                            ? rt->onchip_required_bytes : 1ULL,
+                                        0ULL);
+                    return LITENPU_ERR_ARENA_TOO_SMALL;
+                }
+                if (!slot4_is_onchip) {
+                    rt_diag_reset(diag);
+                    diag->code       = LITENPU_ERR_BAD_PLAN;
+                    diag->section_id = LP_SECTION_ID_TEMPLATES;
+                    diag->tile_index = i;
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+            }
+        }
+    }
+
+    /* 3. Per-relocation ONCHIP slot/space consistency & COPY_2D ONCHIP bounds. */
+    for (i = 0u; i < rt->loaded.reloc_count; ++i) {
+        lp_reloc_t rel;
+        uint32_t   di;
+        uint32_t   intra;
+        const uint8_t *desc;
+        uint32_t   w15;
+        uint8_t    sp = 0u;
+        int        rc;
+
+        litenpu_drv_memzero(&rel, sizeof(rel));
+        rc = lp_load_read_reloc(&rt->loaded, i, &rel);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(diag);
+            diag->code = rc;
+            return rc;
+        }
+        if (rel.width != (uint8_t)LP_RELOC_WIDTH_32) {
+            if ((uint32_t)rel.bo_slot < rt->slot_count &&
+                slots[rel.bo_slot].layout_onchip != 0u) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_BAD_PACKAGE;
+                diag->section_id = LP_SECTION_ID_RELOCS;
+                diag->expected   = (uint64_t)LP_RELOC_WIDTH_32;
+                diag->actual     = (uint64_t)rel.width;
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
+            continue;
+        }
+        if (tcnt == 0u) {
+            continue;
+        }
+        di = rel.template_byte_offset / (uint32_t)LP_HWD_BYTES;
+        intra = rel.template_byte_offset % (uint32_t)LP_HWD_BYTES;
+        if (di >= tcnt) {
+            continue;
+        }
+        desc = rt->loaded.templates_raw + ((size_t)di * (size_t)LP_HWD_BYTES);
+        w15  = lp_hwd_load_le32(desc + LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+        if (lp_reloc_binding_reloc32_space_get(w15, intra, &sp) != LP_RELOC_BINDING_OK) {
+            continue;
+        }
+        if (sp == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            uint32_t w0;
+            uint32_t w12;
+            if (onchip_cap == 0ULL) {
+                rt_diag_onchip_fail(diag, LITENPU_ERR_ARENA_TOO_SMALL,
+                                    (rt->onchip_required_bytes > 0ULL)
+                                        ? rt->onchip_required_bytes : 1ULL,
+                                    0ULL);
+                return LITENPU_ERR_ARENA_TOO_SMALL;
+            }
+            if (rel.bo_slot != 4u || !slot4_is_onchip) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_BAD_PLAN;
+                diag->section_id = LP_SECTION_ID_RELOCS;
+                diag->tile_index = di;
+                diag->expected   = 4ULL;
+                diag->actual     = (uint64_t)rel.bo_slot;
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            w0  = lp_hwd_load_le32(desc + LP_HWD_FIELD_FLAGS_OFFSET);
+            w12 = lp_hwd_load_le32(desc + LP_HWD_FIELD_WINDOW_CFG_OFFSET);
+            if (lp_hwd_get_flags_op_mode(w0) == (uint32_t)LP_HWD_OP_MODE_DMA_2D_OP &&
+                (lp_hwd_get_window_cfg_aux(w12) & 0xFFu) == (uint32_t)LP_HWD_DMA_SUBMODE_COPY_2D &&
+                (intra == (uint32_t)LP_HWD_FIELD_IN_BASE_OFFSET ||
+                 intra == (uint32_t)LP_HWD_FIELD_OUT_BASE_OFFSET)) {
+                uint64_t span = 0ULL;
+                uint64_t oc_end = 0ULL;
+                bool is_in = (intra == (uint32_t)LP_HWD_FIELD_IN_BASE_OFFSET);
+                if (!rt_copy2d_span_bytes(desc, tile_m, is_in, &span) ||
+                    !rt_add_u64_safe((uint64_t)rel.bo_byte_offset, span, &oc_end)) {
+                    rt_diag_reset(diag);
+                    diag->code       = LITENPU_ERR_BAD_PLAN;
+                    diag->section_id = LP_SECTION_ID_RELOCS;
+                    diag->tile_index = di;
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+                if (oc_end > onchip_cap) {
+                    rt_diag_onchip_fail(diag, LITENPU_ERR_ARENA_TOO_SMALL,
+                                        oc_end, onchip_cap);
+                    return LITENPU_ERR_ARENA_TOO_SMALL;
+                }
+                if (oc_end > rt->onchip_required_bytes) {
+                    rt->onchip_required_bytes = oc_end;
+                }
+            }
+        } else if (slot4_is_onchip && rel.bo_slot == 4u &&
+                   sp != (uint8_t)LP_HWD_SPACE_ARENA) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_BAD_PLAN;
+            diag->section_id = LP_SECTION_ID_RELOCS;
+            diag->tile_index = di;
+            diag->expected   = (uint64_t)LP_HWD_SPACE_ONCHIP;
+            diag->actual     = (uint64_t)sp;
+            return LITENPU_ERR_BAD_PLAN;
+        }
     }
     return LITENPU_OK;
 }
@@ -1446,6 +1947,11 @@ static int rt_model_setup_slots(
         }
         if (onchip_span_end > rt->onchip_required_bytes) {
             rt->onchip_required_bytes = onchip_span_end;
+        }
+        rc = rt_model_validate_onchip_and_copy2d(rt, slots, &diag);
+        if (rc != LITENPU_OK) {
+            rt->load_diag = diag;
+            return rc;
         }
         for (i = 0u; i < count; ++i) {
             if (litenpu_rt_owner_is_model_owned(slots[i].owner_class) &&
@@ -4101,7 +4607,7 @@ int litenpu_rt_workspace_init(
                 litenpu_dev_admission_unlock(dev);
                 goto fail_cleanup;
             }
-            if (slot->bo == NULL) {
+            if (slot->bo == NULL || slot->bo->host_ptr != NULL) {
                 rt_diag_reset(&diag);
                 diag.code = LITENPU_ERR_INVALID_ARG;
                 rt_workspace_free_slot_bos(ws, slots);
@@ -5371,8 +5877,15 @@ static int rt_workspace_binding_from_bo(
             out->window_offset = bo->dev_addr - base;
         }
         out->base_addr64 = base;
-        /* ONCHIP uses raw space-7 offsets (no BASE_REG/OP_SET_BASE): the BO offset is the base. */
-        if (!override_slot && bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+        /* ONCHIP uses raw space-7 offsets (no BASE_REG/OP_SET_BASE) and forbids host pointers. */
+        if (space == (uint8_t)LP_HWD_SPACE_ONCHIP ||
+            bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            if (space != (uint8_t)LP_HWD_SPACE_ONCHIP ||
+                bo->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP ||
+                bo->partition != (uint8_t)LITENPU_BO_ONCHIP ||
+                bo->host_ptr != NULL || override_slot) {
+                return LITENPU_ERR_INVALID_ARG;
+            }
             out->window_offset = bo->dev_addr;
         }
     }
@@ -5536,7 +6049,9 @@ int litenpu_rt_workspace_build_binding_table_ex(
             return LITENPU_ERR_INVALID_ARG;
         }
         if (space == (uint8_t)LP_HWD_SPACE_ONCHIP &&
-            bo->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            (bo->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP ||
+             bo->partition != (uint8_t)LITENPU_BO_ONCHIP ||
+             bo->host_ptr != NULL)) {
             return LITENPU_ERR_INVALID_ARG;
         }
         if (space != (uint8_t)LP_HWD_SPACE_ONCHIP &&
@@ -5584,14 +6099,17 @@ int litenpu_rt_workspace_build_binding_table(
 
 /*
  * Binding-resolution mapping for compiler `layout_kind == ONCHIP` slots:
- * compiler plans currently encode ONCHIP intermediate tensors in the canonical arena slot but
- * leave `HWTileDesc.addr_space_cfg` operand space fields at the legacy slot space (ARENA/2).
- * Rewrite only the relocated operand-space fields belonging to ONCHIP-bound slots to
- * `SPACE_ONCHIP (7)` so raw on-chip offsets execute against the selected core's BRAM. The
- * subsequent `lp_binding_apply_relocs()` call validates every rewritten field/reloc against the
- * ONCHIP slot binding (`space_id == 7`, `window_offset == BO on-chip offset`). No other
- * descriptor field is modified. OP_SET_BASE/width64 relocations on ONCHIP slots are rejected
- * deterministically (hardware forbids `OP_SET_BASE` for space 7).
+ *   - Legacy plans leave `HWTileDesc.addr_space_cfg` operand space fields at
+ *     the canonical slot space (ARENA/2); rewrite them to `SPACE_ONCHIP (7)`
+ *     when bound to an active ONCHIP workspace BO.
+ *   - L2.2b ONCHIP-staged plans directly emit `SPACE_ONCHIP (7)` in `w15`; keep
+ *     `SPACE_ONCHIP (7)` when bound to ONCHIP, or rewrite `SPACE_ONCHIP (7)` ->
+ *     `SPACE_ARENA (2)` when an ONCHIP model slot falls back/demotes to DDR
+ *     ARENA (e.g., `allow_onchip_ddr_fallback`, `FORCE_CPU`, `grow_slices`, or
+ *     mixed slot 4/6 subview fallback).
+ * The subsequent `lp_binding_apply_relocs()` validates every relocated field
+ * against its exact binding (`space_id`, `window_offset`). `OP_SET_BASE`/width64
+ * relocations on ONCHIP slots are always rejected deterministically.
  */
 static int rt_rewrite_onchip_template_spaces(
     const litenpu_rt_model_t *model,
@@ -5614,6 +6132,9 @@ static int rt_rewrite_onchip_template_spaces(
         uint32_t   new_w15;
         uint8_t    cur_space;
         uint8_t    legacy_space;
+        uint8_t    target_space;
+        bool       is_onchip_target;
+        bool       is_onchip_fallback;
         const litenpu_rt_slot_t *ms;
         uint8_t   *w15_ptr;
 
@@ -5629,8 +6150,15 @@ static int rt_rewrite_onchip_template_spaces(
         }
         slot_idx = (uint32_t)rel.bo_slot;
         if (bindings == NULL || slot_idx >= binding_count ||
-            bindings[slot_idx].valid == 0u ||
-            bindings[slot_idx].space_id != (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            bindings[slot_idx].valid == 0u) {
+            continue;
+        }
+        ms = litenpu_rt_model_get_slot(model, slot_idx);
+        target_space = bindings[slot_idx].space_id;
+        is_onchip_target = (target_space == (uint8_t)LP_HWD_SPACE_ONCHIP);
+        is_onchip_fallback = (!is_onchip_target && ms != NULL &&
+                              ms->layout_onchip != 0u);
+        if (!is_onchip_target && !is_onchip_fallback) {
             continue;
         }
         if (rel.width != (uint8_t)LP_RELOC_WIDTH_32) {
@@ -5648,14 +6176,20 @@ static int rt_rewrite_onchip_template_spaces(
         }
         desc_index = rel.template_byte_offset / LP_HWD_BYTES;
         intra = rel.template_byte_offset % LP_HWD_BYTES;
-        if (desc_index >= template_count) {
-            return LITENPU_ERR_BAD_PACKAGE;
-        }
-        ms = litenpu_rt_model_get_slot(model, slot_idx);
-        if (ms == NULL) {
+        if (desc_index >= template_count || ms == NULL) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
         legacy_space = litenpu_rt_slot_space_id(slot_idx, ms->owner_class);
+        if (is_onchip_fallback && target_space != legacy_space) {
+            if (diag != NULL) {
+                rt_diag_reset(diag);
+                diag->code = LITENPU_ERR_BAD_PACKAGE;
+                diag->section_id = LP_SECTION_ID_RELOCS;
+                diag->expected = (uint64_t)legacy_space;
+                diag->actual = (uint64_t)target_space;
+            }
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
         w15_ptr = template_copy + ((size_t)desc_index * (size_t)LP_HWD_BYTES) +
                   LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET;
         w15 = lp_hwd_load_le32(w15_ptr);
@@ -5679,9 +6213,9 @@ static int rt_rewrite_onchip_template_spaces(
             }
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        if (cur_space != (uint8_t)LP_HWD_SPACE_ONCHIP) {
+        if (cur_space != target_space) {
             if (lp_reloc_binding_reloc32_space_set(
-                    w15, intra, (uint8_t)LP_HWD_SPACE_ONCHIP, &new_w15) !=
+                    w15, intra, target_space, &new_w15) !=
                 LP_RELOC_BINDING_OK) {
                 if (diag != NULL) {
                     rt_diag_reset(diag);

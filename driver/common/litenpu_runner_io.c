@@ -751,7 +751,8 @@ static int runner_ws_slot_view_ex(
         return LITENPU_ERR_BAD_PLAN;
     }
     bo_kind = litenpu_bo_memory_kind(bo);
-    if (bo_kind == LITENPU_MEM_KIND_ONCHIP) {
+    if (bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP ||
+        bo_kind == LITENPU_MEM_KIND_ONCHIP) {
         return LITENPU_ERR_BAD_PLAN;
     }
     if (runner_mem_kind_is_device_resident(bo_kind)) {
