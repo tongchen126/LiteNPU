@@ -682,10 +682,11 @@ static struct npu_dev *make_plat_dev(bool has_pool, bool coherent, u8 addr_bits)
 	nd->dma_phys_offset     = SIM_DMA_PHYS_OFF;
 	nd->dma_coherent        = coherent;
 	nd->phys_addr_bits      = addr_bits;
-	nd->has_reserved_pool   = has_pool;
 	nd->pool_phys_base      = SIM_DMA_PHYS_OFF + 0x00100000ULL;
 	nd->pool_size           = has_pool ? sizeof(g_pool_backing) : 0ULL;
 	nd->pool_vaddr          = has_pool ? g_pool_backing : NULL;
+	npu_plat_configure_mem_backend(nd, has_pool ? NPU_MEM_KIND_CARVEOUT :
+						      NPU_MEM_KIND_DMA_COHERENT);
 	nd->mem_total_bytes     = 65536ULL;
 	nd->per_fd_quota_bytes  = 65536ULL;
 	nd->ldev                = (litenpu_device_t *)(uintptr_t)0x1u;

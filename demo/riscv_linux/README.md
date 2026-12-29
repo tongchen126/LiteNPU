@@ -54,7 +54,7 @@ The build places Linux at the base of `main_ram` and carves out the DMA pool at 
 | `0x41000000 .. 0x4bffffff` | `rootfs.cpio.gz` | Initramfs (`BusyBox` + `musl` + `liblitenpu.so` + model) |
 | `0x4c000000 .. 0x4fffffff` | `litenpu_dma` (`no-map`) | Zero-copy `reserved-memory` DMA pool (`64 MiB`) |
 
-`gen_dts.py` computes `dma-ranges` from the target's memory layout. When NativePort DMA addresses start at `0`, CPU physical address `0x4c000000` maps to DMA address `0x0c000000`, and the backend handles address translation and cache maintenance automatically.
+`gen_dts.py` computes `dma-ranges` from the target's memory layout. When NativePort DMA addresses start at `0`, CPU physical address `0x4c000000` maps to DMA address `0x0c000000`, and the backend handles address translation and cache maintenance automatically. By default (`--dma-pool-mode carveout`), `litenpu_dma` uses `compatible = "litex,litenpu-dma"` with `no-map;`. Pass `--dma-pool-mode cma` to opt into a 4 MiB-aligned `compatible = "shared-dma-pool"` + `reusable;` CMA region (omitting `no-map;`) paired with the optional `configs/linux_rv32_litex_cma_dmabuf.config` kernel fragment (`CONFIG_CMA`, `CONFIG_DMA_CMA`, `CONFIG_OF_RESERVED_MEM`, `CONFIG_DMA_SHARED_BUFFER`, `CONFIG_GENERIC_ALLOCATOR`; DRM, V4L2/media, and test-only `CONFIG_UDMABUF` remain disabled in production configs).
 
 ## Prerequisites
 
@@ -89,6 +89,7 @@ Outputs default to `${LITENPU_BUILD_DIR:-build}/demo_riscv_linux`, and downloade
 | `--onnx <PATH>` | *(auto CNN/MLP)* | Custom quantized `.onnx` or `.pkg.bin` staged as the rootfs `model.pkg.bin` |
 | `--samples <N>` | `4` | Number of golden samples written to `samples.bin` |
 | `--dma-pool-mb <MB>` | `64` | `reserved-memory` zero-copy DMA pool size in MiB |
+| `--dma-pool-mode <MODE>` | `carveout` | Reserved-memory binding mode: `carveout` (`no-map`, default) or `cma` (`shared-dma-pool` + `reusable`, layers `configs/linux_rv32_litex_cma_dmabuf.config`) |
 | `--baudrate <N>` | `115200` | Console baud rate written to DT `bootargs` only (pass `--uart-baudrate` too if changing target UART speed) |
 | `--features <EXPR>` | `CNN` | `HWFeature` preset/expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
 | `--num-cores <N>` | `1` | Parallel `LiteNPUCore` instances (`1..8`) |
@@ -112,6 +113,7 @@ Used by `build_system_images.sh` and `build.sh` (handy for offline/mirrored buil
 | `LITENPU_LINUX_URL` | Override Linux tarball URL (must be version-exact for `LINUX_VER=6.6.63` and extract to `linux-6.6.63`) |
 | `LITENPU_RISCV_OPENSBI_BIN` | Use a prebuilt `opensbi.bin` |
 | `LITENPU_RISCV_KERNEL_IMAGE` | Use a prebuilt Linux `Image` (pair with `LITENPU_RISCV_MODULES_DIR`) |
+| `LITENPU_RISCV_ENABLE_CMA_DMABUF` | Set to `1` to layer `configs/linux_rv32_litex_cma_dmabuf.config` onto `configs/linux_rv32_litex.config` (default `0`; auto-enabled by `--dma-pool-mode cma`) |
 | `LITENPU_RISCV_MODULES_DIR` | Directory containing prebuilt `litenpu_npu.ko` |
 | `LITENPU_RISCV_KERNEL_BUILD_DIR` | Configured kernel build dir used to compile `litenpu_npu.ko` (defaults to cache `build/linux-${LINUX_VER}`) |
 | `LITENPU_RISCV_SYSROOT` | Prebuilt RV32IMA `musl` sysroot directory |

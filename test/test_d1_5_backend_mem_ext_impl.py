@@ -332,8 +332,8 @@ int main(void)
     CHECK(ext->mem_write != NULL, 12);
     CHECK(ext->mem_read != NULL, 13);
     CHECK(ext->mem_import_userptr != NULL, 14);
-    CHECK(ext->mem_import_dmabuf == NULL, 15);
-    CHECK(ext->mem_export_dmabuf == NULL, 16);
+    CHECK(ext->mem_import_dmabuf != NULL, 15);
+    CHECK(ext->mem_export_dmabuf != NULL, 16);
 
     /* 2. Open shared-memory mock (`device_local=0`) and discrete VRAM mock (`device_local=1`, >4GB) */
     CHECK(ops->open("mock://?cores=1&device_local=0&vram=0x1000000&features=0x0f",

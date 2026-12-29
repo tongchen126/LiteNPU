@@ -9,16 +9,169 @@
  */
 
 #include <linux/errno.h>
+#include <linux/fs.h>
 #include <linux/highmem.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <linux/overflow.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/version.h>
 
 #include "npu_drv.h"
+
+#ifndef KSHIM_H
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
+#include <linux/fcntl.h>
+#if defined(MODULE_IMPORT_NS)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+MODULE_IMPORT_NS("DMA_BUF");
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0)
+MODULE_IMPORT_NS(DMA_BUF);
+#endif
+#endif
+#endif /* !KSHIM_H */
+
+#ifndef KBUILD_MODNAME
+#define KBUILD_MODNAME "litenpu_npu"
+#endif
+
+#if defined(KSHIM_H) && !defined(KSHIM_HAS_DMABUF_API)
+/*
+ * Legacy host-shim compatibility for pre-D2B.4a/4b test harnesses that compile
+ * `npu_mem.c` against `KSHIM_H` without defining the dma-buf / dma-resv API.
+ * Real Linux kernel builds never define `KSHIM_H`, and D2B.4a/4b+ host tests
+ * define `KSHIM_HAS_DMABUF_API` with full in-memory dma-buf/dma-resv mocks.
+ */
+#ifndef O_RDWR
+#define O_RDWR    00000002
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 02000000
+#endif
+
+struct dma_resv {
+	int initialized;
+};
+
+struct dma_buf_ops {
+	int (*attach)(struct dma_buf *, struct dma_buf_attachment *);
+	void (*detach)(struct dma_buf *, struct dma_buf_attachment *);
+	struct sg_table *(*map_dma_buf)(struct dma_buf_attachment *,
+					enum dma_data_direction);
+	void (*unmap_dma_buf)(struct dma_buf_attachment *,
+			      struct sg_table *,
+			      enum dma_data_direction);
+	void (*release)(struct dma_buf *);
+	int (*begin_cpu_access)(struct dma_buf *, enum dma_data_direction);
+	int (*end_cpu_access)(struct dma_buf *, enum dma_data_direction);
+	int (*mmap)(struct dma_buf *, struct vm_area_struct *vma);
+};
+
+struct dma_buf {
+	size_t                    size;
+	const struct dma_buf_ops *ops;
+	const char               *exp_name;
+	void                     *owner;
+	void                     *priv;
+	struct dma_resv          *resv;
+};
+
+struct dma_buf_attachment {
+	struct dma_buf *dmabuf;
+	struct device  *dev;
+	void           *priv;
+};
+
+struct dma_buf_export_info {
+	const char               *exp_name;
+	void                     *owner;
+	const struct dma_buf_ops *ops;
+	size_t                    size;
+	int                       flags;
+	struct dma_resv          *resv;
+	void                     *priv;
+};
+
+#define DEFINE_DMA_BUF_EXPORT_INFO(name) \
+	struct dma_buf_export_info name = { .exp_name = KBUILD_MODNAME, \
+					    .owner = THIS_MODULE }
+
+__attribute__((weak)) void dma_resv_init(struct dma_resv *obj)
+{
+	if (obj)
+		obj->initialized = 1;
+}
+
+__attribute__((weak)) void dma_resv_fini(struct dma_resv *obj)
+{
+	if (obj)
+		obj->initialized = 0;
+}
+
+__attribute__((weak)) struct dma_buf *
+dma_buf_export(const struct dma_buf_export_info *exp_info)
+{
+	(void)exp_info;
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+__attribute__((weak)) int dma_buf_fd(struct dma_buf *dmabuf, int flags)
+{
+	(void)dmabuf;
+	(void)flags;
+	return -EOPNOTSUPP;
+}
+
+__attribute__((weak)) struct dma_buf *dma_buf_get(int fd)
+{
+	(void)fd;
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+__attribute__((weak)) void dma_buf_put(struct dma_buf *dmabuf)
+{
+	(void)dmabuf;
+}
+
+__attribute__((weak)) struct dma_buf_attachment *
+dma_buf_attach(struct dma_buf *dmabuf, struct device *dev)
+{
+	(void)dmabuf;
+	(void)dev;
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+__attribute__((weak)) void dma_buf_detach(struct dma_buf *dmabuf,
+					  struct dma_buf_attachment *attach)
+{
+	(void)dmabuf;
+	(void)attach;
+}
+
+__attribute__((weak)) struct sg_table *
+dma_buf_map_attachment(struct dma_buf_attachment *attach,
+		       enum dma_data_direction dir)
+{
+	(void)attach;
+	(void)dir;
+	return ERR_PTR(-EOPNOTSUPP);
+}
+
+__attribute__((weak)) void
+dma_buf_unmap_attachment(struct dma_buf_attachment *attach,
+			 struct sg_table *sgt,
+			 enum dma_data_direction dir)
+{
+	(void)attach;
+	(void)sgt;
+	(void)dir;
+}
+#endif /* KSHIM_H && !KSHIM_HAS_DMABUF_API */
 
 #if defined(KSHIM_H) && !defined(KSHIM_HAS_USER_PAGES_API)
 /*
@@ -111,6 +264,71 @@ __attribute__((weak)) void flush_dcache_page(struct page *page)
 }
 #endif /* KSHIM_H && !KSHIM_HAS_USER_PAGES_API */
 
+/* Mandatory 1 MiB Chunked Zeroing & Device Visibility Scrub (D2B.3 / ADR-0019 §3) -------------- */
+
+int npu_mem_zero_kvaddr_chunked(void *kvaddr, u64 size)
+{
+	size_t total;
+	size_t zeroed = 0;
+
+	if (size == 0ULL)
+		return 0;
+	if (!kvaddr || size > (u64)(~(size_t)0))
+		return -EINVAL;
+
+	total = (size_t)size;
+	/*
+	 * Mandatory chunked zeroing in 1 MiB slices with cond_resched() between
+	 * chunks so multi-MiB allocations never monopolize the CPU (process
+	 * context, no locks held) and stale bytes are never exposed across fds.
+	 */
+	while (zeroed < total) {
+		size_t chunk = min_t(size_t, total - zeroed,
+				     (size_t)NPU_ZERO_CHUNK_BYTES);
+
+		memset((u8 *)kvaddr + zeroed, 0, chunk);
+		zeroed += chunk;
+		cond_resched();
+	}
+	return 0;
+}
+
+int npu_mem_zero_and_sync_bo(struct npu_dev *nd, struct npu_bo *bo)
+{
+	enum npu_sync_model model;
+	u64 zero_len;
+	int rc;
+
+	if (!nd || !bo)
+		return -EINVAL;
+	if (!bo->kvaddr)
+		return 0;
+
+	zero_len = (bo->dma_size > bo->alloc_size) ? bo->dma_size : bo->alloc_size;
+	if (zero_len == 0ULL)
+		return 0;
+
+	rc = npu_mem_zero_kvaddr_chunked(bo->kvaddr, zero_len);
+	if (rc != 0)
+		return rc;
+
+	model = npu_bo_effective_sync_model(nd, bo);
+	if (model == NPU_SYNC_MODEL_UNCACHED) {
+		dma_wmb();
+		return 0;
+	}
+	if (npu_sync_model_needs_maintenance(model) &&
+	    ((nd->transport && nd->transport->prep_for_device) ||
+	     (bo->mem_ops && bo->mem_ops->prep_for_device) ||
+	     (nd->mem_backend.ops && nd->mem_backend.ops->prep_for_device))) {
+		return npu_mem_prep_for_device(nd, bo, 0ULL, zero_len,
+					       LITENPU_SYNC_TO_DEV);
+	}
+	if (model == NPU_SYNC_MODEL_COHERENT)
+		dma_wmb();
+	return 0;
+}
+
 /* Coalescing 64B-Aligned Reserved Memory Pool -------------------------------------------------- */
 
 int npu_pool_init(struct npu_dev *nd)
@@ -121,7 +339,7 @@ int npu_pool_init(struct npu_dev *nd)
 	INIT_LIST_HEAD(&nd->pool_blocks);
 	INIT_LIST_HEAD(&nd->kmem_allocs);
 
-	if (!nd->has_reserved_pool || nd->pool_size == 0) {
+	if (!npu_dev_uses_pool_allocator(nd) || nd->pool_size == 0) {
 		nd->mem_free_bytes = 0;
 		return 0;
 	}
@@ -171,7 +389,7 @@ int npu_pool_alloc_region(struct npu_dev *nd, u64 size, u64 align,
 	u64 blk_end;
 	u64 alloc_end;
 
-	if (!nd->has_reserved_pool || size == 0)
+	if (!npu_dev_uses_pool_allocator(nd) || size == 0)
 		return -EINVAL;
 
 	eff_align = (align < LITENPU_ALIGN_BYTES) ? LITENPU_ALIGN_BYTES : align;
@@ -243,40 +461,31 @@ int npu_pool_alloc_region(struct npu_dev *nd, u64 size, u64 align,
 		mutex_unlock(&nd->pool_lock);
 
 		/*
-		 * Recycled pool memory still holds the previous owner's data: scrub it before handing
-		 * it out (the block is already marked `used`, so nobody else can claim it), then push
-		 * the zeros to DRAM so a non-coherent NPU DMA read cannot observe stale bytes either.
+		 * Recycled pool memory still holds the previous owner's data: scrub it in
+		 * mandatory 1 MiB cond_resched() chunks before handing it out (the block is
+		 * already marked `used`, so nobody else can claim it), then push the zeros
+		 * to DRAM so a non-coherent NPU DMA read cannot observe stale bytes either.
 		 */
 		if (*kvaddr_out) {
-			size_t zeroed = 0;
+			struct npu_bo scrub_bo;
+			int sync_rc;
 
-			/* Chunked so multi-GiB BOs do not hog the CPU (process context, no locks held). */
-			while (zeroed < (size_t)eff_size) {
-				size_t chunk = min_t(size_t, (size_t)eff_size - zeroed, 1UL << 20);
-
-				memset((u8 *)*kvaddr_out + zeroed, 0, chunk);
-				zeroed += chunk;
-				cond_resched();
-			}
-			if (nd->transport && nd->transport->prep_for_device) {
-				struct npu_bo scrub_bo;
-				int sync_rc;
-
-				memset(&scrub_bo, 0, sizeof(scrub_bo));
-				scrub_bo.nd        = nd;
-				scrub_bo.dev_addr  = *dev_out;
-				scrub_bo.phys_addr = *phys_out;
-				scrub_bo.kvaddr    = *kvaddr_out;
-				scrub_bo.size      = eff_size;
-				scrub_bo.alloc_size = eff_size;
-				sync_rc = nd->transport->prep_for_device(nd, &scrub_bo, 0ULL,
-									 eff_size,
-									 LITENPU_SYNC_TO_DEV);
-				if (sync_rc != 0) {
-					/* Roll back the reservation and propagate scrub failure. */
-					npu_pool_free_region(nd, aligned_off);
-					return sync_rc;
-				}
+			memset(&scrub_bo, 0, sizeof(scrub_bo));
+			scrub_bo.nd           = nd;
+			scrub_bo.dev_addr     = *dev_out;
+			scrub_bo.phys_addr    = *phys_out;
+			scrub_bo.kvaddr       = *kvaddr_out;
+			scrub_bo.size         = eff_size;
+			scrub_bo.alloc_size   = eff_size;
+			scrub_bo.mem_kind     = NPU_BO_MEM_KIND_HOST_VISIBLE;
+			scrub_bo.backing_kind = npu_dev_mem_kind(nd);
+			scrub_bo.sync_model   = npu_dev_sync_model(nd);
+			scrub_bo.mem_ops      = nd->mem_backend.ops;
+			sync_rc = npu_mem_zero_and_sync_bo(nd, &scrub_bo);
+			if (sync_rc != 0) {
+				/* Roll back the reservation and propagate scrub failure. */
+				npu_pool_free_region(nd, aligned_off);
+				return sync_rc;
 			}
 		}
 		return 0;
@@ -331,7 +540,8 @@ int npu_kmem_alloc(struct npu_dev *nd, u64 size, u64 align,
 
 	if (!nd || !dev_addr_out || !host_ptr_out || size == 0)
 		return -EINVAL;
-	if (!nd->transport || !nd->transport->bo_alloc)
+	if ((!nd->transport || !nd->transport->bo_alloc) &&
+	    (!nd->mem_backend.ops || !nd->mem_backend.ops->alloc))
 		return -ENODEV;
 
 	eff_align = max_t(u64, align, LITENPU_ALIGN_BYTES);
@@ -346,13 +556,17 @@ int npu_kmem_alloc(struct npu_dev *nd, u64 size, u64 align,
 	if (!ka)
 		return -ENOMEM;
 
-	ka->bo.nd         = nd;
-	ka->bo.size       = size;
-	ka->bo.alloc_size = alloc_sz;
-	ka->bo.pool_off   = eff_align;
-	ka->bo.flags      = NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_RING_HINT;
+	ka->bo.nd           = nd;
+	ka->bo.size         = size;
+	ka->bo.alloc_size   = alloc_sz;
+	ka->bo.pool_off     = eff_align;
+	ka->bo.flags        = NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_RING_HINT;
+	ka->bo.mem_kind     = NPU_BO_MEM_KIND_HOST_VISIBLE;
+	ka->bo.backing_kind = npu_dev_mem_kind(nd);
+	ka->bo.sync_model   = npu_dev_sync_model(nd);
+	ka->bo.mem_ops      = nd->mem_backend.ops;
 
-	rc = nd->transport->bo_alloc(nd, &ka->bo);
+	rc = npu_mem_bo_alloc(nd, &ka->bo);
 	if (rc) {
 		kfree(ka);
 		return rc;
@@ -391,33 +605,99 @@ void npu_kmem_free(struct npu_dev *nd, litenpu_dev_addr_t dev_addr,
 	if (!found)
 		return;
 
-	if (nd->transport && nd->transport->bo_free)
-		nd->transport->bo_free(nd, &ka->bo);
+	npu_mem_bo_free(nd, &ka->bo);
 
 	kfree(ka);
 }
 
 /* User Buffer Object Lifecycle, Quota & Reference Counting ------------------------------------- */
 
+/*
+ * Per-fd quota tracking is strictly separated from backend physical pool capacity:
+ * both native and imported BOs are charged against `per_fd_quota_bytes`, while
+ * imported BOs are additionally tracked in dedicated per-fd and per-device stats.
+ * Caller holds `nd->obj_lock`.
+ */
+static int npu_file_quota_charge_locked(struct npu_file *nf, u64 alloc_sz,
+					bool is_imported)
+{
+	struct npu_dev *nd = nf->nd;
+	u64 quota;
+
+	if (nf->closing)
+		return -EBADF;
+
+	quota = READ_ONCE(nd->per_fd_quota_bytes);
+	if (quota > 0ULL && (nf->mem_bytes + alloc_sz < nf->mem_bytes ||
+			     nf->mem_bytes + alloc_sz > quota))
+		return -ENOSPC;
+
+	nf->mem_bytes += alloc_sz;
+	nf->bo_count  += 1ULL;
+	if (is_imported) {
+		nf->imported_mem_bytes += alloc_sz;
+		nf->imported_bo_count  += 1ULL;
+		atomic64_add((s64)alloc_sz, &nd->imported_mem_bytes);
+		atomic64_inc(&nd->imported_bo_count);
+	}
+	return 0;
+}
+
+static void npu_file_quota_uncharge_locked(struct npu_file *nf, u64 alloc_sz,
+					   bool is_imported)
+{
+	struct npu_dev *nd = nf->nd;
+
+	if (nf->mem_bytes >= alloc_sz)
+		nf->mem_bytes -= alloc_sz;
+	else
+		nf->mem_bytes = 0ULL;
+	if (nf->bo_count > 0ULL)
+		nf->bo_count -= 1ULL;
+
+	if (is_imported) {
+		if (nf->imported_mem_bytes >= alloc_sz)
+			nf->imported_mem_bytes -= alloc_sz;
+		else
+			nf->imported_mem_bytes = 0ULL;
+		if (nf->imported_bo_count > 0ULL)
+			nf->imported_bo_count -= 1ULL;
+		if (nd) {
+			s64 cur_bytes = atomic64_read(&nd->imported_mem_bytes);
+			s64 cur_cnt = atomic64_read(&nd->imported_bo_count);
+
+			if (cur_bytes > 0 && (u64)cur_bytes >= alloc_sz)
+				atomic64_set(&nd->imported_mem_bytes,
+					     cur_bytes - (s64)alloc_sz);
+			else
+				atomic64_set(&nd->imported_mem_bytes, 0);
+			if (cur_cnt > 0)
+				atomic64_set(&nd->imported_bo_count, cur_cnt - 1);
+		}
+	}
+}
+
 static void npu_bo_release(struct kref *ref)
 {
 	struct npu_bo *bo = container_of(ref, struct npu_bo, refcount);
 	struct npu_dev *nd = bo->nd;
 	struct npu_file *nf = bo->owner;
+	bool is_imported = npu_bo_is_imported(bo);
 
-	if (bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR || bo->is_userptr)
+	if (bo->backing_kind == NPU_MEM_KIND_IMPORTED_USERPTR ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR ||
+	    bo->is_userptr)
 		npu_bo_unpin_userptr_safe(nd, bo);
-	else if (nd->transport && nd->transport->bo_free)
-		nd->transport->bo_free(nd, bo);
+	else if (bo->backing_kind == NPU_MEM_KIND_IMPORTED_DMABUF ||
+		 bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_DMABUF ||
+		 bo->is_dmabuf)
+		npu_bo_release_dmabuf_safe(nd, bo);
+	else
+		npu_mem_bo_free(nd, bo);
 
 	if (nf) {
 		mutex_lock(&nd->obj_lock);
-		if (nf->mem_bytes >= bo->alloc_size)
-			nf->mem_bytes -= bo->alloc_size;
-		else
-			nf->mem_bytes = 0;
-		if (nf->bo_count > 0ULL)
-			nf->bo_count -= 1ULL;
+		npu_file_quota_uncharge_locked(nf, bo->alloc_size, is_imported);
 		mutex_unlock(&nd->obj_lock);
 		npu_file_put(nf);
 	}
@@ -475,7 +755,6 @@ long npu_ioctl_bo_create(struct npu_file *nf, unsigned long arg)
 	u64 min_align;
 	u64 eff_align;
 	u64 alloc_sz;
-	u64 quota;
 	int id;
 	int rc;
 
@@ -516,47 +795,37 @@ long npu_ioctl_bo_create(struct npu_file *nf, unsigned long arg)
 		return -ENOMEM;
 
 	kref_init(&bo->refcount);
-	bo->nd         = nd;
-	bo->owner      = nf;
-	bo->flags      = ioc.flags;
-	bo->space_hint = ioc.space_hint;
-	bo->size       = ioc.size;
-	bo->alloc_size = alloc_sz;
-	bo->align      = eff_align;
-	bo->mem_kind   = (ioc.flags & NPU_BO_FLAG_DEVICE_ONLY) ?
-			 NPU_BO_MEM_KIND_DEVICE_ONLY :
-			 NPU_BO_MEM_KIND_HOST_VISIBLE;
+	bo->nd           = nd;
+	bo->owner        = nf;
+	bo->flags        = ioc.flags;
+	bo->space_hint   = ioc.space_hint;
+	bo->size         = ioc.size;
+	bo->alloc_size   = alloc_sz;
+	bo->align        = eff_align;
+	bo->mem_kind     = (ioc.flags & NPU_BO_FLAG_DEVICE_ONLY) ?
+			   NPU_BO_MEM_KIND_DEVICE_ONLY :
+			   NPU_BO_MEM_KIND_HOST_VISIBLE;
+	bo->backing_kind = npu_dev_mem_kind(nd);
+	bo->sync_model   = npu_dev_sync_model(nd);
+	bo->mem_ops      = nd->mem_backend.ops;
 	INIT_LIST_HEAD(&bo->file_node);
 
 	mutex_lock(&nd->obj_lock);
-	if (nf->closing) {
+	rc = npu_file_quota_charge_locked(nf, alloc_sz, false);
+	if (rc) {
 		mutex_unlock(&nd->obj_lock);
 		kfree(bo);
-		return -EBADF;
+		return rc;
 	}
-	quota = READ_ONCE(nd->per_fd_quota_bytes);
-	if (quota > 0 && (nf->mem_bytes + alloc_sz < nf->mem_bytes ||
-			  nf->mem_bytes + alloc_sz > quota)) {
-		mutex_unlock(&nd->obj_lock);
-		kfree(bo);
-		return -ENOSPC;
-	}
-	nf->mem_bytes += alloc_sz;
-	nf->bo_count  += 1ULL;
 	kref_get(&nf->refcount);
 	mutex_unlock(&nd->obj_lock);
 
-	/* Temporarily store requested alignment in pool_off for transport->bo_alloc. */
+	/* Temporarily store requested alignment in pool_off for backend/transport alloc. */
 	bo->pool_off = eff_align;
-	rc = nd->transport->bo_alloc(nd, bo);
+	rc = npu_mem_bo_alloc(nd, bo);
 	if (rc) {
 		mutex_lock(&nd->obj_lock);
-		if (nf->mem_bytes >= alloc_sz)
-			nf->mem_bytes -= alloc_sz;
-		else
-			nf->mem_bytes = 0;
-		if (nf->bo_count > 0ULL)
-			nf->bo_count -= 1ULL;
+		npu_file_quota_uncharge_locked(nf, alloc_sz, false);
 		mutex_unlock(&nd->obj_lock);
 		npu_file_put(nf);
 		kfree(bo);
@@ -640,10 +909,16 @@ long npu_ioctl_bo_map(struct npu_file *nf, unsigned long arg)
 	if (!bo)
 		return err;
 
+	if (bo->is_dmabuf ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_DMABUF ||
+	    bo->backing_kind == NPU_MEM_KIND_IMPORTED_DMABUF) {
+		npu_bo_put(bo);
+		return -EOPNOTSUPP;
+	}
+
 	if ((bo->flags & NPU_BO_FLAG_DEVICE_ONLY) != 0u ||
 	    bo->mem_kind == NPU_BO_MEM_KIND_DEVICE_ONLY ||
-	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR ||
-	    bo->is_userptr) {
+	    npu_bo_is_imported(bo)) {
 		npu_bo_put(bo);
 		return -EINVAL;
 	}
@@ -689,13 +964,13 @@ long npu_ioctl_bo_sync(struct npu_file *nf, unsigned long arg)
 	}
 
 	if (sync_len > 0) {
-		if ((ioc.dir & NPU_BO_SYNC_TO_DEVICE) && nd->transport->prep_for_device) {
-			rc = nd->transport->prep_for_device(nd, bo, ioc.offset, sync_len,
-							    LITENPU_SYNC_TO_DEV);
+		if (ioc.dir & NPU_BO_SYNC_TO_DEVICE) {
+			rc = npu_mem_prep_for_device(nd, bo, ioc.offset, sync_len,
+						     LITENPU_SYNC_TO_DEV);
 		}
-		if (!rc && (ioc.dir & NPU_BO_SYNC_FROM_DEVICE) && nd->transport->finish_for_cpu) {
-			rc = nd->transport->finish_for_cpu(nd, bo, ioc.offset, sync_len,
-							   LITENPU_SYNC_FROM_DEV);
+		if (!rc && (ioc.dir & NPU_BO_SYNC_FROM_DEVICE)) {
+			rc = npu_mem_finish_for_cpu(nd, bo, ioc.offset, sync_len,
+						    LITENPU_SYNC_FROM_DEV);
 		}
 	}
 
@@ -742,10 +1017,16 @@ int npu_bo_mmap(struct file *filp, struct vm_area_struct *vma)
 	if (!bo)
 		return err;
 
+	if (bo->is_dmabuf ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_DMABUF ||
+	    bo->backing_kind == NPU_MEM_KIND_IMPORTED_DMABUF) {
+		npu_bo_put(bo);
+		return -EOPNOTSUPP;
+	}
+
 	if ((bo->flags & NPU_BO_FLAG_DEVICE_ONLY) != 0u ||
 	    bo->mem_kind == NPU_BO_MEM_KIND_DEVICE_ONLY ||
-	    bo->mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR ||
-	    bo->is_userptr) {
+	    npu_bo_is_imported(bo)) {
 		npu_bo_put(bo);
 		return -EINVAL;
 	}
@@ -756,7 +1037,7 @@ int npu_bo_mmap(struct file *filp, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
-	rc = nd->transport->bo_mmap(nd, bo, vma);
+	rc = npu_mem_bo_mmap(nd, bo, vma);
 	if (rc) {
 		npu_bo_put(bo);
 		return rc;
@@ -885,6 +1166,58 @@ int npu_sgtable_check_dma_mask(const struct sg_table *sgt, u8 addr_bits)
 		if (check_add_overflow(daddr, dlen - 1ULL, &end) || end > mask)
 			return -EOVERFLOW;
 	}
+	return 0;
+}
+
+int npu_sgtable_validate_phys_contiguous(const struct sg_table *sgt,
+					 u64 expected_size,
+					 u64 *phys_addr_out)
+{
+	struct scatterlist *sg;
+	unsigned int i;
+	bool have_first = false;
+	u64 base_phys = 0ULL;
+	u64 expected_next = 0ULL;
+	u64 total_len = 0ULL;
+
+	if (!sgt || !sgt->sgl || sgt->orig_nents == 0u ||
+	    expected_size == 0ULL || !phys_addr_out)
+		return -EINVAL;
+
+	for_each_sgtable_sg(sgt, sg, i) {
+		u64 seg_phys;
+		u64 seg_len  = (u64)sg->length;
+		u64 seg_end;
+
+		if (seg_len == 0ULL)
+			continue;
+#ifndef KSHIM_H
+		if (!sg_page(sg))
+			return -EOPNOTSUPP;
+#endif
+		seg_phys = (u64)sg_phys(sg);
+		if (check_add_overflow(seg_phys, seg_len, &seg_end))
+			return -EOVERFLOW;
+
+		if (!have_first) {
+			base_phys     = seg_phys;
+			expected_next = seg_end;
+			total_len     = seg_len;
+			have_first    = true;
+		} else {
+			/* Reject holes, overlaps, and non-contiguous physical segments. */
+			if (seg_phys != expected_next)
+				return -EOPNOTSUPP;
+			if (check_add_overflow(total_len, seg_len, &total_len))
+				return -EOVERFLOW;
+			expected_next = seg_end;
+		}
+	}
+
+	if (!have_first || total_len != expected_size)
+		return -EIO;
+
+	*phys_addr_out = base_phys;
 	return 0;
 }
 
@@ -1227,12 +1560,17 @@ int npu_bo_host_write_from_user(struct npu_dev *nd, struct npu_bo *bo,
 			cond_resched();
 	}
 
-	if ((!nd->dma_coherent || nd->mem_is_device_local != 0u) &&
-	    nd->transport && nd->transport->prep_for_device) {
-		rc = nd->transport->prep_for_device(nd, bo, bo_offset, size,
-						    LITENPU_SYNC_TO_DEV);
-		if (rc != 0)
-			return rc;
+	{
+		enum npu_sync_model model = npu_bo_effective_sync_model(nd, bo);
+
+		if (model == NPU_SYNC_MODEL_UNCACHED) {
+			dma_wmb();
+		} else if (npu_sync_model_needs_maintenance(model)) {
+			rc = npu_mem_prep_for_device(nd, bo, bo_offset, size,
+						     LITENPU_SYNC_TO_DEV);
+			if (rc != 0)
+				return rc;
+		}
 	}
 	return 0;
 }
@@ -1250,12 +1588,17 @@ int npu_bo_host_read_to_user(struct npu_dev *nd, struct npu_bo *bo,
 	if (rc != 0)
 		return rc;
 
-	if ((!nd->dma_coherent || nd->mem_is_device_local != 0u) &&
-	    nd->transport && nd->transport->finish_for_cpu) {
-		rc = nd->transport->finish_for_cpu(nd, bo, bo_offset, size,
-						   LITENPU_SYNC_FROM_DEV);
-		if (rc != 0)
-			return rc;
+	{
+		enum npu_sync_model model = npu_bo_effective_sync_model(nd, bo);
+
+		if (model == NPU_SYNC_MODEL_UNCACHED) {
+			dma_rmb();
+		} else if (npu_sync_model_needs_maintenance(model)) {
+			rc = npu_mem_finish_for_cpu(nd, bo, bo_offset, size,
+						    LITENPU_SYNC_FROM_DEV);
+			if (rc != 0)
+				return rc;
+		}
 	}
 
 	off   = (size_t)bo_offset;
@@ -1474,7 +1817,6 @@ int npu_bo_import_userptr_shared(struct npu_dev *nd, struct npu_file *nf,
 	unsigned long u_size;
 	unsigned long u_end;
 	u64 alloc_sz;
-	u64 quota;
 	u64 phys_addr = 0ULL;
 	u64 dev_addr = 0ULL;
 	bool allow_write;
@@ -1489,7 +1831,7 @@ int npu_bo_import_userptr_shared(struct npu_dev *nd, struct npu_file *nf,
 	if (!nd->dev)
 		return -ENODEV;
 	/* Shared-memory platforms only; discrete VRAM strictly returns -EOPNOTSUPP. */
-	if (nd->mem_is_device_local != 0u)
+	if (npu_dev_is_device_local(nd))
 		return -EOPNOTSUPP;
 
 	if (req->reserved != 0u)
@@ -1526,31 +1868,26 @@ int npu_bo_import_userptr_shared(struct npu_dev *nd, struct npu_file *nf,
 		return -ENOMEM;
 
 	kref_init(&bo->refcount);
-	bo->nd         = nd;
-	bo->owner      = nf;
-	bo->flags      = req->flags;
-	bo->space_hint = req->usage;
-	bo->size       = req->size;
-	bo->alloc_size = alloc_sz;
-	bo->align      = (u64)LITENPU_ALIGN_BYTES;
-	bo->mem_kind   = NPU_BO_MEM_KIND_IMPORTED_USERPTR;
+	bo->nd           = nd;
+	bo->owner        = nf;
+	bo->flags        = req->flags;
+	bo->space_hint   = req->usage;
+	bo->size         = req->size;
+	bo->alloc_size   = alloc_sz;
+	bo->align        = (u64)LITENPU_ALIGN_BYTES;
+	bo->mem_kind     = NPU_BO_MEM_KIND_IMPORTED_USERPTR;
+	bo->backing_kind = NPU_MEM_KIND_IMPORTED_USERPTR;
+	bo->sync_model   = npu_imported_bo_sync_model(nd);
+	bo->mem_ops      = nd->mem_backend.ops;
 	INIT_LIST_HEAD(&bo->file_node);
 
 	mutex_lock(&nd->obj_lock);
-	if (nf->closing) {
+	rc = npu_file_quota_charge_locked(nf, alloc_sz, true);
+	if (rc) {
 		mutex_unlock(&nd->obj_lock);
 		kfree(bo);
-		return -EBADF;
+		return rc;
 	}
-	quota = READ_ONCE(nd->per_fd_quota_bytes);
-	if (quota > 0ULL && (nf->mem_bytes + alloc_sz < nf->mem_bytes ||
-			     nf->mem_bytes + alloc_sz > quota)) {
-		mutex_unlock(&nd->obj_lock);
-		kfree(bo);
-		return -ENOSPC;
-	}
-	nf->mem_bytes += alloc_sz;
-	nf->bo_count  += 1ULL;
 	kref_get(&nf->refcount);
 	mutex_unlock(&nd->obj_lock);
 
@@ -1605,14 +1942,617 @@ int npu_bo_import_userptr_shared(struct npu_dev *nd, struct npu_file *nf,
 
 err_rollback_quota:
 	mutex_lock(&nd->obj_lock);
-	if (nf->mem_bytes >= alloc_sz)
-		nf->mem_bytes -= alloc_sz;
-	else
-		nf->mem_bytes = 0ULL;
-	if (nf->bo_count > 0ULL)
-		nf->bo_count -= 1ULL;
+	npu_file_quota_uncharge_locked(nf, alloc_sz, true);
 	mutex_unlock(&nd->obj_lock);
 	npu_file_put(nf);
 	kfree(bo);
 	return rc;
+}
+
+/* Contiguous CMA dma-buf Export & Strict sg_phys() Contiguous Import (D2B.4a / D2B.4b) --------- */
+
+static inline struct sg_table *
+npu_dmabuf_map_attachment(struct dma_buf_attachment *attach,
+			  enum dma_data_direction dir)
+{
+#if !defined(KSHIM_H) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+	return dma_buf_map_attachment_unlocked(attach, dir);
+#else
+	return dma_buf_map_attachment(attach, dir);
+#endif
+}
+
+static inline void
+npu_dmabuf_unmap_attachment(struct dma_buf_attachment *attach,
+			    struct sg_table *sgt,
+			    enum dma_data_direction dir)
+{
+#if !defined(KSHIM_H) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
+	dma_buf_unmap_attachment_unlocked(attach, sgt, dir);
+#else
+	dma_buf_unmap_attachment(attach, sgt, dir);
+#endif
+}
+
+struct npu_dmabuf_export {
+	struct npu_bo   *bo;
+	struct dma_resv  resv;
+};
+
+static int npu_dmabuf_attach(struct dma_buf *dmabuf,
+			     struct dma_buf_attachment *attach)
+{
+	struct npu_dmabuf_export *exp = dmabuf ? dmabuf->priv : NULL;
+	struct npu_bo *bo = exp ? exp->bo : NULL;
+	struct npu_dev *nd = bo ? bo->nd : NULL;
+
+	if (!nd || !bo || !attach || !attach->dev)
+		return -EINVAL;
+	if (READ_ONCE(nd->unregistered))
+		return -ENODEV;
+	if (!npu_dev_can_dmabuf_export(nd, bo) ||
+	    bo->backing_kind != NPU_MEM_KIND_CMA ||
+	    !bo->is_dma_alloc || !bo->contiguous_verified)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+static void npu_dmabuf_detach(struct dma_buf *dmabuf,
+			      struct dma_buf_attachment *attach)
+{
+	(void)dmabuf;
+	(void)attach;
+}
+
+static struct sg_table *npu_dmabuf_map_dma_buf(struct dma_buf_attachment *attach,
+					       enum dma_data_direction dir)
+{
+	struct npu_dmabuf_export *exp;
+	struct npu_bo *bo;
+	struct npu_dev *nd;
+	struct sg_table *sgt;
+	int rc;
+
+	if (!attach || !attach->dmabuf || !attach->dev)
+		return ERR_PTR(-EINVAL);
+	if (dir != DMA_BIDIRECTIONAL && dir != DMA_TO_DEVICE &&
+	    dir != DMA_FROM_DEVICE)
+		return ERR_PTR(-EINVAL);
+
+	exp = attach->dmabuf->priv;
+	bo  = exp ? exp->bo : NULL;
+	nd  = bo ? bo->nd : NULL;
+	if (!nd || !bo)
+		return ERR_PTR(-EINVAL);
+	if (READ_ONCE(nd->unregistered))
+		return ERR_PTR(-ENODEV);
+	if (!npu_dev_can_dmabuf_export(nd, bo) ||
+	    bo->backing_kind != NPU_MEM_KIND_CMA ||
+	    !bo->is_dma_alloc || !bo->contiguous_verified)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+
+	rc = npu_mem_get_sgtable(nd, bo, sgt);
+	if (rc != 0) {
+		kfree(sgt);
+		return ERR_PTR(rc);
+	}
+
+	rc = dma_map_sgtable(attach->dev, sgt, dir, 0);
+	if (rc != 0) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		return ERR_PTR(rc);
+	}
+
+	return sgt;
+}
+
+static void npu_dmabuf_unmap_dma_buf(struct dma_buf_attachment *attach,
+				     struct sg_table *sgt,
+				     enum dma_data_direction dir)
+{
+	if (!sgt)
+		return;
+	if (attach && attach->dev)
+		dma_unmap_sgtable(attach->dev, sgt, dir, 0);
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static void npu_dmabuf_release(struct dma_buf *dmabuf)
+{
+	struct npu_dmabuf_export *exp;
+
+	if (!dmabuf)
+		return;
+	exp = dmabuf->priv;
+	if (!exp)
+		return;
+
+	dmabuf->priv = NULL;
+	dmabuf->resv = NULL;
+	dma_resv_fini(&exp->resv);
+	npu_bo_put(exp->bo);
+	kfree(exp);
+}
+
+static int npu_dmabuf_begin_cpu_access(struct dma_buf *dmabuf,
+				       enum dma_data_direction dir)
+{
+	struct npu_dmabuf_export *exp = dmabuf ? dmabuf->priv : NULL;
+	struct npu_bo *bo = exp ? exp->bo : NULL;
+	struct npu_dev *nd = bo ? bo->nd : NULL;
+
+	if (!nd || !bo)
+		return -EINVAL;
+	if (READ_ONCE(nd->unregistered))
+		return -ENODEV;
+	if (dir == DMA_FROM_DEVICE || dir == DMA_BIDIRECTIONAL) {
+		u64 len = bo->dma_size ? bo->dma_size : bo->alloc_size;
+
+		return npu_mem_finish_for_cpu(nd, bo, 0ULL, len,
+					      LITENPU_SYNC_FROM_DEV);
+	}
+	return 0;
+}
+
+static int npu_dmabuf_end_cpu_access(struct dma_buf *dmabuf,
+				     enum dma_data_direction dir)
+{
+	struct npu_dmabuf_export *exp = dmabuf ? dmabuf->priv : NULL;
+	struct npu_bo *bo = exp ? exp->bo : NULL;
+	struct npu_dev *nd = bo ? bo->nd : NULL;
+
+	if (!nd || !bo)
+		return -EINVAL;
+	if (READ_ONCE(nd->unregistered))
+		return -ENODEV;
+	if (dir == DMA_TO_DEVICE || dir == DMA_BIDIRECTIONAL) {
+		u64 len = bo->dma_size ? bo->dma_size : bo->alloc_size;
+
+		return npu_mem_prep_for_device(nd, bo, 0ULL, len,
+					       LITENPU_SYNC_TO_DEV);
+	}
+	return 0;
+}
+
+static int npu_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
+{
+	struct npu_dmabuf_export *exp = dmabuf ? dmabuf->priv : NULL;
+	struct npu_bo *bo = exp ? exp->bo : NULL;
+	struct npu_dev *nd = bo ? bo->nd : NULL;
+	unsigned long map_size;
+
+	if (!nd || !bo || !vma)
+		return -EINVAL;
+	if (READ_ONCE(nd->unregistered))
+		return -ENODEV;
+	if ((bo->flags & NPU_BO_FLAG_DEVICE_ONLY) != 0u ||
+	    bo->mem_kind == NPU_BO_MEM_KIND_DEVICE_ONLY ||
+	    npu_bo_is_imported(bo))
+		return -EOPNOTSUPP;
+	if (vma->vm_pgoff != 0UL)
+		return -EINVAL;
+
+	map_size = vma->vm_end - vma->vm_start;
+	if (map_size == 0UL || (u64)map_size > bo->alloc_size ||
+	    (bo->dma_size > 0ULL && (u64)map_size > bo->dma_size))
+		return -EINVAL;
+
+	/* Delegate to CMA `dma_mmap_attrs()` so VMA/sync_model parity is enforced. */
+	return npu_mem_bo_mmap(nd, bo, vma);
+}
+
+static const struct dma_buf_ops npu_dmabuf_ops = {
+	.attach           = npu_dmabuf_attach,
+	.detach           = npu_dmabuf_detach,
+	.map_dma_buf      = npu_dmabuf_map_dma_buf,
+	.unmap_dma_buf    = npu_dmabuf_unmap_dma_buf,
+	.release          = npu_dmabuf_release,
+	.begin_cpu_access = npu_dmabuf_begin_cpu_access,
+	.end_cpu_access   = npu_dmabuf_end_cpu_access,
+	.mmap             = npu_dmabuf_mmap,
+};
+
+int npu_bo_export_dmabuf(struct npu_file *nf, u32 handle, u32 flags, int *fd_out)
+{
+	struct npu_dev *nd;
+	struct npu_bo *bo;
+	struct npu_dmabuf_export *exp;
+	struct dma_buf *dmabuf;
+	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+	u64 export_size;
+	int err = 0;
+	int fd;
+
+	if (!nf || !nf->nd || !fd_out)
+		return -EINVAL;
+	*fd_out = -1;
+	nd = nf->nd;
+
+	if (flags != 0u)
+		return -EINVAL;
+	if (!npu_dev_can_dmabuf_export(nd, NULL))
+		return -EOPNOTSUPP;
+	if (handle == 0u)
+		return -EINVAL;
+
+	bo = npu_bo_lookup_get(nf, handle, &err);
+	if (!bo)
+		return err;
+
+	/*
+	 * Export ONLY validated contiguous non-imported CMA BOs with a working
+	 * `get_sgtable` backend op; deterministically reject PCIe VRAM, no-map
+	 * carveout, DMA_COHERENT, unverified, and already-imported BOs.
+	 */
+	if (!npu_dev_can_dmabuf_export(nd, bo) ||
+	    npu_bo_is_imported(bo) ||
+	    bo->backing_kind != NPU_MEM_KIND_CMA ||
+	    !bo->is_dma_alloc ||
+	    !bo->contiguous_verified ||
+	    !bo->kvaddr ||
+	    bo->dma_size == 0ULL ||
+	    ((!bo->mem_ops || !bo->mem_ops->get_sgtable) &&
+	     (!nd->mem_backend.ops || !nd->mem_backend.ops->get_sgtable))) {
+		npu_bo_put(bo);
+		return -EOPNOTSUPP;
+	}
+
+	export_size = bo->dma_size ? bo->dma_size : bo->alloc_size;
+	if (export_size == 0ULL || export_size > (u64)(~(size_t)0)) {
+		npu_bo_put(bo);
+		return -EINVAL;
+	}
+
+	exp = kzalloc(sizeof(*exp), GFP_KERNEL);
+	if (!exp) {
+		npu_bo_put(bo);
+		return -ENOMEM;
+	}
+
+	dma_resv_init(&exp->resv);
+	/* Transfer the `npu_bo_lookup_get` kref to the exported dma-buf wrapper. */
+	exp->bo = bo;
+
+	exp_info.ops   = &npu_dmabuf_ops;
+	exp_info.size  = (size_t)export_size;
+	exp_info.flags = O_CLOEXEC | O_RDWR;
+	exp_info.resv  = &exp->resv;
+	exp_info.priv  = exp;
+
+	dmabuf = dma_buf_export(&exp_info);
+	if (IS_ERR_OR_NULL(dmabuf)) {
+		int rc = dmabuf ? (int)PTR_ERR(dmabuf) : -ENOMEM;
+
+		dma_resv_fini(&exp->resv);
+		npu_bo_put(exp->bo);
+		kfree(exp);
+		return rc;
+	}
+
+	fd = dma_buf_fd(dmabuf, O_CLOEXEC | O_RDWR);
+	if (fd < 0) {
+		/* Drops the sole dma-buf ref -> invokes `npu_dmabuf_release()`. */
+		dma_buf_put(dmabuf);
+		return fd;
+	}
+
+	*fd_out = fd;
+	return 0;
+}
+
+static int npu_dmabuf_validate_sg_contiguous(struct npu_dev *nd,
+					     const struct sg_table *sgt,
+					     u64 expected_size,
+					     u64 *phys_addr_out,
+					     u64 *dev_addr_out)
+{
+	u64 base_phys = 0ULL;
+	u64 dma_off;
+	u64 dev_addr;
+	u64 dev_end;
+	u64 phys_end;
+	u8 addr_bits;
+	int rc;
+
+	if (!nd || !sgt || !sgt->sgl || sgt->orig_nents == 0u ||
+	    sgt->nents == 0u || expected_size == 0ULL ||
+	    !phys_addr_out || !dev_addr_out)
+		return -EINVAL;
+
+	/*
+	 * Validate strict physical contiguity via `sg_phys()`:
+	 * - total length matches `dmabuf->size` (no holes, overlaps, or truncation),
+	 * - adjacent SG segments satisfy `sg_phys(prev) + prev->length == sg_phys(curr)`.
+	 */
+	rc = npu_sgtable_validate_phys_contiguous(sgt, expected_size, &base_phys);
+	if (rc != 0) {
+		if (rc == -EIO)
+			return -EINVAL;
+		if (rc == -EOVERFLOW)
+			return -EOPNOTSUPP;
+		return rc;
+	}
+
+	/* Base physical address must be at least 64 B and PAGE_SIZE aligned. */
+	if (((base_phys & ((u64)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL) ||
+	    ((base_phys & ((u64)PAGE_SIZE - 1ULL)) != 0ULL))
+		return -EINVAL;
+
+	if (check_add_overflow(base_phys, expected_size - 1ULL, &phys_end))
+		return -EOPNOTSUPP;
+
+	dma_off = (nd->transport && nd->transport->get_dma_phys_offset) ?
+		  nd->transport->get_dma_phys_offset(nd, 0u) :
+		  nd->dma_phys_offset;
+	if (base_phys < dma_off)
+		return -EOPNOTSUPP;
+
+	dev_addr = base_phys - dma_off;
+	if ((dev_addr & ((u64)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)
+		return -EINVAL;
+
+	if (check_add_overflow(dev_addr, expected_size - 1ULL, &dev_end))
+		return -EOPNOTSUPP;
+
+	addr_bits = nd->phys_addr_bits ? nd->phys_addr_bits : (u8)LITENPU_PHYS_ADDR_BITS;
+	if (addr_bits == 0u || addr_bits > 64u)
+		return -EINVAL;
+	if (addr_bits < 64u) {
+		u64 max_addr = DMA_BIT_MASK(addr_bits);
+
+		if (dev_end > max_addr)
+			return -EOPNOTSUPP;
+	}
+
+	*phys_addr_out = base_phys;
+	*dev_addr_out  = dev_addr;
+	return 0;
+}
+
+void npu_bo_release_dmabuf_safe(struct npu_dev *nd, struct npu_bo *bo)
+{
+	struct dma_buf *dmabuf = NULL;
+	struct dma_buf_attachment *attach = NULL;
+	struct sg_table *sgt = NULL;
+	enum dma_data_direction dir = DMA_BIDIRECTIONAL;
+
+	if (!bo)
+		return;
+
+	if (nd)
+		mutex_lock(&nd->obj_lock);
+	if (bo->is_dmabuf) {
+		dmabuf            = bo->dmabuf;
+		attach            = bo->dmabuf_attach;
+		sgt               = bo->dmabuf_sgt;
+		dir               = bo->dmabuf_dir;
+		bo->dmabuf        = NULL;
+		bo->dmabuf_attach = NULL;
+		bo->dmabuf_sgt    = NULL;
+		bo->is_dmabuf     = false;
+	}
+	if (nd)
+		mutex_unlock(&nd->obj_lock);
+
+	/* Strict reverse-order teardown outside `obj_lock`: unmap -> detach -> put. */
+	if (attach && sgt)
+		npu_dmabuf_unmap_attachment(attach, sgt, dir);
+	if (dmabuf && attach)
+		dma_buf_detach(dmabuf, attach);
+	if (dmabuf)
+		dma_buf_put(dmabuf);
+}
+
+int npu_bo_import_dmabuf(struct npu_file *nf, int dmabuf_fd, u32 flags,
+			 u32 *handle_out)
+{
+	struct npu_dev *nd;
+	struct npu_bo *bo;
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	u64 size;
+	u64 alloc_sz;
+	u64 phys_addr = 0ULL;
+	u64 dev_addr = 0ULL;
+	int id;
+	int rc;
+
+	if (!nf || !nf->nd || !handle_out)
+		return -EINVAL;
+	*handle_out = 0u;
+	nd = nf->nd;
+
+	if (flags != 0u)
+		return -EINVAL;
+	/* PCIe discrete VRAM and unsupported backends deterministically return -EOPNOTSUPP. */
+	if (!npu_dev_can_dmabuf_import(nd))
+		return -EOPNOTSUPP;
+	if (dmabuf_fd < 0)
+		return -EINVAL;
+	if (!nd->dev)
+		return -ENODEV;
+
+	dmabuf = dma_buf_get(dmabuf_fd);
+	if (IS_ERR_OR_NULL(dmabuf))
+		return dmabuf ? (int)PTR_ERR(dmabuf) : -EBADF;
+
+	size = (u64)dmabuf->size;
+	if (size == 0ULL) {
+		rc = -EINVAL;
+		goto err_put_dmabuf;
+	}
+	alloc_sz = ALIGN(size, (u64)LITENPU_ALIGN_BYTES);
+	if (alloc_sz < size) {
+		rc = -EINVAL;
+		goto err_put_dmabuf;
+	}
+
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+	if (!bo) {
+		rc = -ENOMEM;
+		goto err_put_dmabuf;
+	}
+
+	kref_init(&bo->refcount);
+	bo->nd           = nd;
+	bo->owner        = nf;
+	bo->flags        = 0u;
+	bo->space_hint   = 0u;
+	bo->size         = size;
+	bo->alloc_size   = alloc_sz;
+	bo->align        = (u64)PAGE_SIZE;
+	bo->kvaddr       = NULL;
+	bo->is_dma_alloc = false;
+	bo->mem_kind     = NPU_BO_MEM_KIND_IMPORTED_DMABUF;
+	bo->backing_kind = NPU_MEM_KIND_IMPORTED_DMABUF;
+	bo->sync_model   = npu_imported_bo_sync_model(nd);
+	bo->mem_ops      = nd->mem_backend.ops;
+	INIT_LIST_HEAD(&bo->file_node);
+
+	mutex_lock(&nd->obj_lock);
+	rc = npu_file_quota_charge_locked(nf, alloc_sz, true);
+	if (rc != 0) {
+		mutex_unlock(&nd->obj_lock);
+		kfree(bo);
+		goto err_put_dmabuf;
+	}
+	kref_get(&nf->refcount);
+	mutex_unlock(&nd->obj_lock);
+
+	attach = dma_buf_attach(dmabuf, nd->dev);
+	if (IS_ERR_OR_NULL(attach)) {
+		rc = attach ? (int)PTR_ERR(attach) : -ENOMEM;
+		goto err_rollback_quota;
+	}
+
+	sgt = npu_dmabuf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR_OR_NULL(sgt)) {
+		rc = sgt ? (int)PTR_ERR(sgt) : -ENOMEM;
+		goto err_detach;
+	}
+
+	rc = npu_dmabuf_validate_sg_contiguous(nd, sgt, size,
+					       &phys_addr, &dev_addr);
+	if (rc != 0)
+		goto err_unmap;
+
+	bo->phys_addr           = phys_addr;
+	bo->dev_addr            = dev_addr;
+	bo->contiguous_verified = true;
+	bo->is_dmabuf           = true;
+	bo->dmabuf              = dmabuf;
+	bo->dmabuf_attach       = attach;
+	bo->dmabuf_sgt          = sgt;
+	bo->dmabuf_dir          = DMA_BIDIRECTIONAL;
+
+	mutex_lock(&nd->obj_lock);
+	if (nf->closing) {
+		mutex_unlock(&nd->obj_lock);
+		npu_bo_put(bo);
+		return -EBADF;
+	}
+	id = idr_alloc(&nd->bo_idr, bo, 1, INT_MAX, GFP_KERNEL);
+	if (id < 0) {
+		mutex_unlock(&nd->obj_lock);
+		npu_bo_put(bo);
+		return id;
+	}
+	bo->handle = (u32)id;
+	list_add_tail(&bo->file_node, &nf->bo_list);
+	mutex_unlock(&nd->obj_lock);
+
+	*handle_out = bo->handle;
+	return 0;
+
+err_unmap:
+	npu_dmabuf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
+err_detach:
+	dma_buf_detach(dmabuf, attach);
+err_rollback_quota:
+	mutex_lock(&nd->obj_lock);
+	npu_file_quota_uncharge_locked(nf, alloc_sz, true);
+	mutex_unlock(&nd->obj_lock);
+	npu_file_put(nf);
+	kfree(bo);
+err_put_dmabuf:
+	dma_buf_put(dmabuf);
+	return rc;
+}
+
+long npu_ioctl_bo_export_dmabuf(struct npu_file *nf, unsigned long arg)
+{
+	struct npu_ioc_bo_dmabuf ioc;
+	int fd = -1;
+	int rc;
+
+	if (!nf || !nf->nd)
+		return -ENODEV;
+	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
+		return -EFAULT;
+	if (ioc.reserved != 0u || ioc.flags != 0u)
+		return -EINVAL;
+	if (!npu_dev_can_dmabuf_export(nf->nd, NULL))
+		return -EOPNOTSUPP;
+	if (!access_ok((void __user *)arg, sizeof(ioc)))
+		return -EFAULT;
+
+	rc = npu_bo_export_dmabuf(nf, ioc.handle, ioc.flags, &fd);
+	if (rc != 0)
+		return rc;
+
+	ioc.dmabuf_fd = (s32)fd;
+	ioc.reserved  = 0u;
+	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc)))
+		return -EFAULT;
+	return 0;
+}
+
+long npu_ioctl_bo_import_dmabuf(struct npu_file *nf, unsigned long arg)
+{
+	struct npu_dev *nd;
+	struct npu_ioc_bo_dmabuf ioc;
+	u32 handle = 0u;
+	int rc;
+
+	if (!nf || !nf->nd)
+		return -ENODEV;
+	nd = nf->nd;
+
+	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
+		return -EFAULT;
+	if (ioc.reserved != 0u || ioc.flags != 0u)
+		return -EINVAL;
+	if (!npu_dev_can_dmabuf_import(nd))
+		return -EOPNOTSUPP;
+
+	rc = npu_bo_import_dmabuf(nf, (int)ioc.dmabuf_fd, ioc.flags, &handle);
+	if (rc != 0)
+		return rc;
+
+	ioc.handle   = handle;
+	ioc.reserved = 0u;
+	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc))) {
+		struct npu_bo *bo;
+
+		mutex_lock(&nd->obj_lock);
+		bo = idr_find(&nd->bo_idr, handle);
+		if (bo && bo->owner == nf) {
+			list_del_init(&bo->file_node);
+			idr_remove(&nd->bo_idr, handle);
+		} else {
+			bo = NULL;
+		}
+		mutex_unlock(&nd->obj_lock);
+		if (bo)
+			npu_bo_put(bo);
+		return -EFAULT;
+	}
+	return 0;
 }

@@ -380,10 +380,40 @@ static u64 npu_pci_get_dma_phys_offset(struct npu_dev *nd, u32 core_id)
 	return nd->dma_phys_offset;
 }
 
-/* Buffer Object Lifecycle & mmap --------------------------------------------------------------- */
+/* Buffer Object Lifecycle & mmap (Device-Local VRAM Memory Backend) ---------------------------- */
 
 static int npu_pci_scrub_vram(struct npu_dev *nd, struct npu_pci_priv *priv,
 			      u64 vram_addr, u64 total_bytes);
+static int npu_pci_bo_alloc(struct npu_dev *nd, struct npu_bo *bo);
+static void npu_pci_bo_free(struct npu_dev *nd, struct npu_bo *bo);
+static int npu_pci_bo_mmap(struct npu_dev *nd, struct npu_bo *bo,
+			   struct vm_area_struct *vma);
+static int npu_pci_prep_for_device(struct npu_dev *nd, struct npu_bo *bo,
+				   u64 off, u64 len, u32 dir);
+static int npu_pci_finish_for_cpu(struct npu_dev *nd, struct npu_bo *bo,
+				  u64 off, u64 len, u32 dir);
+
+static void npu_pci_vram_query_capacity(const struct npu_dev *nd,
+					u64 *total_out, u64 *free_out)
+{
+	npu_mem_pool_query_capacity(nd, total_out, free_out);
+}
+
+static const struct npu_mem_backend_ops npu_pci_vram_mem_ops = {
+	.name            = "vram",
+	.alloc           = npu_pci_bo_alloc,
+	.free            = npu_pci_bo_free,
+	.mmap            = npu_pci_bo_mmap,
+	.prep_for_device = npu_pci_prep_for_device,
+	.finish_for_cpu  = npu_pci_finish_for_cpu,
+	.query_capacity  = npu_pci_vram_query_capacity,
+};
+
+static void npu_pci_configure_mem_backend(struct npu_dev *nd)
+{
+	npu_mem_backend_init_kind(nd, NPU_MEM_KIND_VRAM, false, true,
+				  &npu_pci_vram_mem_ops);
+}
 
 static unsigned long npu_pci_bo_key(const struct npu_bo *bo)
 {
@@ -443,6 +473,9 @@ static int npu_pci_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
 		return rc;
 
 	bo->is_dma_alloc = false;
+	bo->backing_kind = NPU_MEM_KIND_VRAM;
+	bo->sync_model   = NPU_SYNC_MODEL_PER_BO;
+	bo->mem_ops      = &npu_pci_vram_mem_ops;
 
 	/* Scrub newly claimed device-local VRAM before exposing it to any process/FD. */
 	rc = npu_pci_scrub_vram(nd, priv, bo->dev_addr,
@@ -535,6 +568,9 @@ static void npu_pci_bo_free(struct npu_dev *nd, struct npu_bo *bo)
 {
 	struct npu_pci_priv *priv = nd->bus_priv;
 
+	if (npu_bo_is_imported(bo))
+		return;
+
 	if (priv && !(bo->flags & NPU_BO_FLAG_DEVICE_ONLY) &&
 	    bo->dev_addr != LITENPU_DEV_ADDR_INVALID) {
 		struct npu_pci_bo_ext *ext;
@@ -550,7 +586,7 @@ static void npu_pci_bo_free(struct npu_dev *nd, struct npu_bo *bo)
 		npu_pci_bo_ext_free(nd, ext);
 		bo->kvaddr = NULL;
 	}
-	if (nd->has_reserved_pool)
+	if (npu_dev_uses_pool_allocator(nd))
 		npu_pool_free_region(nd, bo->pool_off);
 }
 
@@ -562,7 +598,8 @@ static int npu_pci_bo_mmap(struct npu_dev *nd, struct npu_bo *bo,
 	unsigned long saved_pgoff;
 	int rc;
 
-	if (!priv || (bo->flags & NPU_BO_FLAG_DEVICE_ONLY))
+	if (!priv || (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) ||
+	    npu_bo_is_imported(bo))
 		return -EINVAL;
 
 	mutex_lock(&priv->bo_lock);
@@ -2015,21 +2052,58 @@ static int npu_pci_bo_read_to_user(struct npu_dev *nd, struct npu_bo *bo,
 				    size, false);
 }
 
+static bool npu_pci_can_dmabuf_export(const struct npu_dev *nd,
+				      const struct npu_bo *bo)
+{
+	(void)nd;
+	(void)bo;
+	/* ADR-0019 §4: discrete PCIe VRAM export is strictly forbidden. */
+	return false;
+}
+
+static bool npu_pci_can_dmabuf_import(const struct npu_dev *nd)
+{
+	(void)nd;
+	/* ADR-0019 §4: discrete PCIe VRAM dma-buf import is unsupported. */
+	return false;
+}
+
+static void npu_pci_query_transport_caps(const struct npu_dev *nd,
+					 struct npu_transport_caps *out)
+{
+	(void)nd;
+	if (!out)
+		return;
+	memset(out, 0, sizeof(*out));
+	out->default_mem_kind      = NPU_MEM_KIND_VRAM;
+	out->device_local          = true;
+	out->supports_carveout     = false;
+	out->supports_cma          = false;
+	out->supports_dma_coherent = false;
+	out->supports_vram         = true;
+	out->can_import_userptr    = false;
+	out->can_dmabuf_export     = false;
+	out->can_dmabuf_import     = false;
+}
+
 static const struct npu_transport_ops npu_pci_transport_ops = {
-	.name                = "npu-pci",
-	.reg_read32          = npu_pci_reg_read32,
-	.reg_write32         = npu_pci_reg_write32,
-	.bo_alloc            = npu_pci_bo_alloc,
-	.bo_free             = npu_pci_bo_free,
-	.bo_mmap             = npu_pci_bo_mmap,
-	.prep_for_device     = npu_pci_prep_for_device,
-	.finish_for_cpu      = npu_pci_finish_for_cpu,
-	.get_dma_phys_offset = npu_pci_get_dma_phys_offset,
-	.dev_release         = npu_pci_dev_release,
-	.bus_type            = NPU_BUS_TYPE_PCI,
-	.get_bus_telemetry   = npu_pci_get_bus_telemetry,
-	.bo_write_from_user  = npu_pci_bo_write_from_user,
-	.bo_read_to_user     = npu_pci_bo_read_to_user,
+	.name                 = "npu-pci",
+	.reg_read32           = npu_pci_reg_read32,
+	.reg_write32          = npu_pci_reg_write32,
+	.bo_alloc             = npu_pci_bo_alloc,
+	.bo_free              = npu_pci_bo_free,
+	.bo_mmap              = npu_pci_bo_mmap,
+	.prep_for_device      = npu_pci_prep_for_device,
+	.finish_for_cpu       = npu_pci_finish_for_cpu,
+	.get_dma_phys_offset  = npu_pci_get_dma_phys_offset,
+	.dev_release          = npu_pci_dev_release,
+	.bus_type             = NPU_BUS_TYPE_PCI,
+	.get_bus_telemetry    = npu_pci_get_bus_telemetry,
+	.bo_write_from_user   = npu_pci_bo_write_from_user,
+	.bo_read_to_user      = npu_pci_bo_read_to_user,
+	.can_dmabuf_export    = npu_pci_can_dmabuf_export,
+	.can_dmabuf_import    = npu_pci_can_dmabuf_import,
+	.query_transport_caps = npu_pci_query_transport_caps,
 };
 
 /* MSI Interrupt Handler ------------------------------------------------------------------------ */
@@ -2379,12 +2453,11 @@ static int npu_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_put_nd;
 	}
 
-	nd->has_reserved_pool   = true;
 	nd->pool_phys_base      = 0ULL;
 	nd->pool_size           = vram_bytes;
 	nd->pool_vaddr          = NULL;
-	nd->mem_is_device_local = 1u;
 	nd->dma_phys_offset     = 0ULL;
+	npu_pci_configure_mem_backend(nd);
 	nd->phys_addr_bits      = (u8)((topo0 >> LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT) &
 				       LITENPU_TOPOLOGY_PHYS_ADDR_BITS_MASK);
 	if (nd->phys_addr_bits == 0u)

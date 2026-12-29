@@ -732,13 +732,14 @@ static struct npu_dev *mk_plat_dev(struct device *parent, bool has_pool,
 	idr_init(&nd->graph_idr);
 	idr_init(&nd->fence_idr);
 	nd->transport          = &npu_plat_transport_ops;
-	nd->has_reserved_pool  = has_pool;
 	nd->pool_phys_base     = pool_phys;
 	nd->pool_size          = pool_sz;
 	nd->pool_vaddr         = pool_vaddr;
 	nd->dma_phys_offset    = SIM_DMA_PHYS_OFF;
 	nd->dma_coherent       = coherent;
 	nd->mem_is_device_local = 0u;
+	npu_plat_configure_mem_backend(nd, has_pool ? NPU_MEM_KIND_CARVEOUT :
+						      NPU_MEM_KIND_DMA_COHERENT);
 	nd->mem_total_bytes    = pool_sz;
 	nd->per_fd_quota_bytes = pool_sz;
 	npu_pool_init(nd);

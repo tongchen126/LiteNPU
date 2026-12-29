@@ -36,6 +36,7 @@ BUSYBOX_URL="${LITENPU_BUSYBOX_URL:-https://busybox.net/downloads/busybox-${BUSY
 RAW_CACHE_DIR="${LITENPU_RISCV_CACHE_DIR:-${LITENPU_BUILD_DIR:-build}/riscv_linux_cache}"
 OPENSBI_JUMP_ADDR="${LITENPU_OPENSBI_JUMP_ADDR:-0x40000000}"
 OPENSBI_FDT_ADDR="${LITENPU_OPENSBI_FDT_ADDR:-0x40ef0000}"
+ENABLE_CMA_DMABUF="${LITENPU_RISCV_ENABLE_CMA_DMABUF:-0}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 OUT_ENV_FILE=""
 PRINT_ENV=0
@@ -61,6 +62,8 @@ Options:
   --cache-dir <DIR>    Override cache directory (default: ${RAW_CACHE_DIR})
   --out-env <FILE>     Write resolved shell environment exports to <FILE>
   --print-env          Print resolved shell environment exports to stdout
+  --enable-cma-dmabuf  Layer configs/linux_rv32_litex_cma_dmabuf.config onto the
+                       base RV32 kernel config (opt-in CMA + dma-buf + genalloc)
   --jobs <N>           Parallel make jobs (default: ${JOBS})
   -h, --help           Show this help message and exit
 
@@ -68,6 +71,7 @@ Environment Overrides:
   LITENPU_RISCV_OPENSBI_BIN    Prebuilt opensbi.bin (skips OpenSBI build)
   LITENPU_OPENSBI_JUMP_ADDR    OpenSBI FW_JUMP_ADDR (default: 0x40000000)
   LITENPU_OPENSBI_FDT_ADDR     OpenSBI FW_JUMP_FDT_ADDR fallback (default: 0x40ef0000)
+  LITENPU_RISCV_ENABLE_CMA_DMABUF  Set to 1 to layer linux_rv32_litex_cma_dmabuf.config (default: 0)
   LITENPU_RISCV_KERNEL_IMAGE   Prebuilt Linux Image (requires LITENPU_RISCV_MODULES_DIR too)
   LITENPU_RISCV_MODULES_DIR    Prebuilt directory containing litenpu_npu.ko
   LITENPU_RISCV_SYSROOT        Prebuilt RV32IMA sysroot path
@@ -111,6 +115,10 @@ while [[ $# -gt 0 ]]; do
             PRINT_ENV=1
             shift
             ;;
+        --enable-cma-dmabuf)
+            ENABLE_CMA_DMABUF=1
+            shift
+            ;;
         --jobs)
             require_arg "$#" "$1"
             JOBS="$2"
@@ -140,6 +148,9 @@ if [[ ! "${OPENSBI_JUMP_ADDR}" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
 fi
 if [[ ! "${OPENSBI_FDT_ADDR}" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
     die "Invalid LITENPU_OPENSBI_FDT_ADDR: '${OPENSBI_FDT_ADDR}' (expected hex address e.g. 0x40ef0000)."
+fi
+if [[ "${ENABLE_CMA_DMABUF}" != "0" && "${ENABLE_CMA_DMABUF}" != "1" ]]; then
+    die "Invalid LITENPU_RISCV_ENABLE_CMA_DMABUF: '${ENABLE_CMA_DMABUF}' (expected 0 or 1)."
 fi
 command -v "${PYTHON_BIN}" >/dev/null 2>&1 || die "Python interpreter not found: ${PYTHON_BIN}"
 
@@ -521,9 +532,21 @@ fi
 
 # 4. Linux 6.6 LTS Kernel --------------------------------------------------------------------------
 
-KERNEL_IMAGE="${LITENPU_RISCV_KERNEL_IMAGE:-${CACHE_DIR}/artifacts/Image}"
+if [[ "${ENABLE_CMA_DMABUF}" == "1" ]]; then
+    DEFAULT_KERNEL_IMAGE="${CACHE_DIR}/artifacts/Image_cma_dmabuf"
+    DEFAULT_VMLINUX="${CACHE_DIR}/artifacts/vmlinux_cma_dmabuf"
+    DEFAULT_KERNEL_BUILD_DIR="${CACHE_DIR}/build/linux-${LINUX_VER}-cma-dmabuf"
+    KERNEL_DONE_MARKER="${CACHE_DIR}/markers/linux_strict_devmem_cma_dmabuf_v1.done"
+else
+    DEFAULT_KERNEL_IMAGE="${CACHE_DIR}/artifacts/Image"
+    DEFAULT_VMLINUX="${CACHE_DIR}/artifacts/vmlinux"
+    DEFAULT_KERNEL_BUILD_DIR="${CACHE_DIR}/build/linux-${LINUX_VER}"
+    KERNEL_DONE_MARKER="${CACHE_DIR}/markers/linux_strict_devmem_v1.done"
+fi
+
+KERNEL_IMAGE="${LITENPU_RISCV_KERNEL_IMAGE:-${DEFAULT_KERNEL_IMAGE}}"
 MODULES_DIR="${LITENPU_RISCV_MODULES_DIR:-${CACHE_DIR}/artifacts/modules}"
-KERNEL_BUILD_DIR="${LITENPU_RISCV_KERNEL_BUILD_DIR:-${CACHE_DIR}/build/linux-${LINUX_VER}}"
+KERNEL_BUILD_DIR="${LITENPU_RISCV_KERNEL_BUILD_DIR:-${DEFAULT_KERNEL_BUILD_DIR}}"
 
 if [[ -n "${LITENPU_RISCV_KERNEL_IMAGE:-}" && -n "${LITENPU_RISCV_MODULES_DIR:-}" ]]; then
     [[ -f "${KERNEL_IMAGE}" ]] || die "LITENPU_RISCV_KERNEL_IMAGE not found: ${KERNEL_IMAGE}"
@@ -532,12 +555,17 @@ if [[ -n "${LITENPU_RISCV_KERNEL_IMAGE:-}" && -n "${LITENPU_RISCV_MODULES_DIR:-}
 elif [[ -n "${LITENPU_RISCV_KERNEL_IMAGE:-}" || -n "${LITENPU_RISCV_MODULES_DIR:-}" ]]; then
     die "Both LITENPU_RISCV_KERNEL_IMAGE and LITENPU_RISCV_MODULES_DIR must be set together for prebuilt kernel artifacts (got LITENPU_RISCV_KERNEL_IMAGE='${LITENPU_RISCV_KERNEL_IMAGE:-}', LITENPU_RISCV_MODULES_DIR='${LITENPU_RISCV_MODULES_DIR:-}'). Set both (plus LITENPU_RISCV_KERNEL_BUILD_DIR if building out-of-tree modules) or unset both to build from source."
 else
-    if [[ ! -f "${CACHE_DIR}/markers/linux_strict_devmem_v1.done" || \
+    if [[ ! -f "${KERNEL_DONE_MARKER}" || \
           ! -f "${KERNEL_IMAGE}" ]]; then
         LINUX_SRC="$(ensure_source "${LINUX_URL}" "linux-${LINUX_VER}.tar.xz" "linux-${LINUX_VER}")"
         KBUILD="${KERNEL_BUILD_DIR}"
-        KCONFIG_FRAG="${SCRIPT_DIR}/configs/linux_rv32_litex.config"
-        [[ -f "${KCONFIG_FRAG}" ]] || die "Kernel config fragment not found: ${KCONFIG_FRAG}"
+        KCONFIG_FRAGS=("${SCRIPT_DIR}/configs/linux_rv32_litex.config")
+        if [[ "${ENABLE_CMA_DMABUF}" == "1" ]]; then
+            KCONFIG_FRAGS+=("${SCRIPT_DIR}/configs/linux_rv32_litex_cma_dmabuf.config")
+        fi
+        for frag in "${KCONFIG_FRAGS[@]}"; do
+            [[ -f "${frag}" ]] || die "Kernel config fragment not found: ${frag}"
+        done
 
         resolve_elf_linker_for_kernel
         if [[ -e "${LINUX_SRC}/.config" || \
@@ -548,19 +576,19 @@ else
             make -C "${LINUX_SRC}" ARCH=riscv mrproper >&2
         fi
         if [[ -f "${KBUILD}/.config" ]]; then
-            log "Incrementally updating Linux ${LINUX_VER} .config (linux_rv32_litex.config + olddefconfig)"
+            log "Incrementally updating Linux ${LINUX_VER} .config (${KCONFIG_FRAGS[*]} + olddefconfig)"
             "${LINUX_SRC}/scripts/kconfig/merge_config.sh" -m -O "${KBUILD}" \
-                "${KBUILD}/.config" "${KCONFIG_FRAG}" >&2
+                "${KBUILD}/.config" "${KCONFIG_FRAGS[@]}" >&2
             make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
                 CC="${ELF_CC}" LD="${ELF_LD}" olddefconfig >&2
         else
             rm -rf "${KBUILD}"
             mkdir -p "${KBUILD}"
-            log "Configuring Linux ${LINUX_VER} (allnoconfig + linux_rv32_litex.config)"
+            log "Configuring Linux ${LINUX_VER} (allnoconfig + ${KCONFIG_FRAGS[*]})"
             make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
                 CC="${ELF_CC}" LD="${ELF_LD}" allnoconfig >&2
             "${LINUX_SRC}/scripts/kconfig/merge_config.sh" -m -O "${KBUILD}" \
-                "${KBUILD}/.config" "${KCONFIG_FRAG}" >&2
+                "${KBUILD}/.config" "${KCONFIG_FRAGS[@]}" >&2
             make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
                 CC="${ELF_CC}" LD="${ELF_LD}" olddefconfig >&2
         fi
@@ -574,14 +602,29 @@ else
         fi
         grep -q '^CONFIG_SERIAL_LITEUART_CONSOLE=y$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_SERIAL_LITEUART_CONSOLE=y"
         grep -q '^CONFIG_STRICT_DEVMEM=y$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_STRICT_DEVMEM=y"
+        if [[ "${ENABLE_CMA_DMABUF}" == "1" ]]; then
+            for req_cfg in \
+                CONFIG_CMA \
+                CONFIG_DMA_CMA \
+                CONFIG_OF_RESERVED_MEM \
+                CONFIG_DMA_SHARED_BUFFER \
+                CONFIG_GENERIC_ALLOCATOR; do
+                grep -q "^${req_cfg}=y\$" "${KBUILD}/.config" || die "CMA/dma-buf kernel .config missing ${req_cfg}=y"
+            done
+            for forbid_cfg in CONFIG_DRM CONFIG_MEDIA_SUPPORT CONFIG_VIDEO_DEV; do
+                if grep -Eq "^${forbid_cfg}=(y|m)\$" "${KBUILD}/.config"; then
+                    die "Kernel .config unexpectedly enabled ${forbid_cfg}"
+                fi
+            done
+        fi
 
         log "Building Linux ${LINUX_VER} Image"
         make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
             CC="${ELF_CC}" LD="${ELF_LD}" -j"${JOBS}" Image modules >&2
 
         cp -f "${KBUILD}/arch/riscv/boot/Image" "${KERNEL_IMAGE}"
-        cp -f "${KBUILD}/vmlinux" "${CACHE_DIR}/artifacts/vmlinux"
-        touch "${CACHE_DIR}/markers/linux_strict_devmem_v1.done"
+        cp -f "${KBUILD}/vmlinux" "${DEFAULT_VMLINUX}"
+        touch "${KERNEL_DONE_MARKER}"
     fi
 fi
 

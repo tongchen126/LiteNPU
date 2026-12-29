@@ -70,6 +70,10 @@ extern "C" {
 #define LITENPU_RANGE_SYNC_DIR_MASK \
     ((uint32_t)(LITENPU_SYNC_TO_DEV | LITENPU_SYNC_FROM_DEV))
 
+/* Optional plan execution flags (`litenpu_range_sync_plan_t.flags`, D2B.5b). */
+#define LITENPU_RANGE_SYNC_FLAG_NONE       0u
+#define LITENPU_RANGE_SYNC_FLAG_FORCE_SYNC (1u << 0) /* Force explicit sync even if kernel submit covers WHOLE_CACHE */
+
 /* One Validated, Non-Skipped Range Entry ------------------------------------------------------ */
 
 typedef struct {
@@ -94,6 +98,8 @@ typedef struct litenpu_range_sync_plan {
     uint64_t                           skipped_unused;
     uint32_t                           count; /* Raw entries before execute, merged after */
     uint32_t                           skip_slot_mask; /* Bit `slot`: suppress exact-boundary sync */
+    uint32_t                           flags; /* `LITENPU_RANGE_SYNC_FLAG_*` */
+    uint32_t                           reserved_pad;
     litenpu_range_sync_range_t         ranges[LITENPU_RANGE_SYNC_MAX_RANGES];
 } litenpu_range_sync_plan_t;
 
@@ -109,7 +115,33 @@ typedef struct {
     uint64_t skipped_zero;       /* Zero-length range no-ops */
     uint64_t skipped_unused;     /* Missing/unused slot BO skips */
     int      first_error;        /* First non-OK error, or `LITENPU_OK` */
+    /* Stage 2B D2B.5a/5b additive sync/coalescing attribution counters. */
+    uint64_t coalesced_flushes;         /* Redundant flushes coalesced or suppressed */
+    uint64_t suppressed_kernel_to_dev;  /* Pre-submit TO_DEV ranges covered by kernel Point 1 */
+    uint64_t suppressed_kernel_from_dev;/* Post-wait FROM_DEV ranges covered by kernel Point 2 */
+    uint64_t whole_cache_to_dev_calls;  /* Userspace whole-cache TO_DEV flushes issued */
+    uint64_t whole_cache_from_dev_calls;/* Userspace whole-cache FROM_DEV flushes issued */
 } litenpu_range_sync_metrics_t;
+
+/* Userspace Internal/Debug Sync & Flush Instrumentation (Stage 2B D2B.5a / ADR-0019 §5) ------- */
+
+typedef struct {
+    uint64_t whole_cache_flush_to_dev;    /* Userspace-emitted whole-cache TO_DEV flushes */
+    uint64_t whole_cache_flush_from_dev;  /* Userspace-emitted whole-cache FROM_DEV flushes */
+    uint64_t bo_sync_calls;               /* Total `litenpu_bo_sync_range` calls issued */
+    uint64_t bo_sync_to_dev_calls;        /* TO_DEV `litenpu_bo_sync_range` calls issued */
+    uint64_t bo_sync_from_dev_calls;      /* FROM_DEV `litenpu_bo_sync_range` calls issued */
+    uint64_t bo_sync_bytes;               /* Total logical bytes synced */
+    uint64_t h2c_staging_bytes;           /* H2C / input staging bytes recorded */
+    uint64_t c2h_staging_bytes;           /* C2H / output staging bytes recorded */
+    uint64_t coalesced_to_dev_flushes;    /* Redundant TO_DEV flushes coalesced or suppressed */
+    uint64_t coalesced_from_dev_flushes;  /* Redundant FROM_DEV flushes coalesced or suppressed */
+    uint64_t suppressed_kernel_to_dev;    /* Pre-submit TO_DEV syncs covered by kernel Point 1 */
+    uint64_t suppressed_kernel_from_dev;  /* Post-wait FROM_DEV syncs covered by kernel Point 2 */
+    uint64_t suppressed_coherent_syncs;   /* Syncs skipped on COHERENT/UNCACHED (Stage R2 reserved) */
+    uint64_t plan_exec_calls;             /* Total `litenpu_range_sync_plan_execute` calls */
+    uint64_t run_count;                   /* Total execution runs recorded by `litenpu_exec_io.c` */
+} litenpu_sync_inst_stats_t;
 
 /* Plan Lifecycle & Range Accumulation --------------------------------------------------------- */
 
@@ -207,6 +239,21 @@ int litenpu_range_sync_plan_execute(
 const litenpu_range_sync_range_t *litenpu_range_sync_plan_get_range(
     const litenpu_range_sync_plan_t *plan,
     uint32_t                         index);
+
+/* Per-Device Sync Capability Query & Instrumentation Snapshots (D2B.5a / D2B.5b) -------------- */
+
+uint32_t litenpu_range_sync_query_backend_caps(
+    const litenpu_device_t *dev,
+    litenpu_sync_model_t   *model_out);
+
+void litenpu_sync_inst_reset(const litenpu_device_t *dev);
+void litenpu_sync_inst_snapshot(
+    const litenpu_device_t    *dev,
+    litenpu_sync_inst_stats_t *out);
+void litenpu_sync_inst_record_io_run(
+    const litenpu_device_t *dev,
+    uint64_t                h2c_staging_bytes,
+    uint64_t                c2h_staging_bytes);
 
 #ifdef __cplusplus
 }

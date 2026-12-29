@@ -1168,8 +1168,7 @@ static void test_range_sync_scenarios(struct npu_dev *nd, struct npu_file *nf)
 	g_graph.min_space_bytes[2] = 0x80ULL;
 	fill_binding(&binds[0], 1u, 1u, 0ULL, NPU_BIND_READ | NPU_BIND_WRITE);
 	fill_binding(&binds[1], 2u, 2u, 0ULL, NPU_BIND_READ | NPU_BIND_WRITE);
-	nd->mem_is_device_local = 0u;
-	nd->has_reserved_pool = 1u;
+	npu_mem_backend_init_kind(nd, NPU_MEM_KIND_CARVEOUT, false, false, NULL);
 	all_reset(nd);
 	reset_sync();
 	rc = submit_single(nf, binds, 2u, 1u, &fid);
@@ -1196,8 +1195,7 @@ static void test_range_sync_scenarios(struct npu_dev *nd, struct npu_file *nf)
 	g_graph.min_space_bytes[2] = 0x80ULL;
 	fill_binding(&binds[0], 1u, 1u, 0ULL, NPU_BIND_READ | NPU_BIND_WRITE);
 	fill_binding(&binds[1], 2u, 2u, 0ULL, NPU_BIND_READ | NPU_BIND_WRITE);
-	nd->mem_is_device_local = 1u;
-	nd->has_reserved_pool = 1u;
+	npu_mem_backend_init_kind(nd, NPU_MEM_KIND_VRAM, false, true, NULL);
 	all_reset(nd);
 	reset_sync();
 	rc = submit_single(nf, binds, 2u, 1u, &fid);
@@ -1205,8 +1203,8 @@ static void test_range_sync_scenarios(struct npu_dev *nd, struct npu_file *nf)
 	reset_sync();
 	rc = wait_fid(nf, fid, 50u, &wioc);
 	CHECK("range_devlocal_two_finish", rc == 0 && g_finish_calls == 2);
+	memset(&nd->mem_backend, 0, sizeof(nd->mem_backend));
 	nd->mem_is_device_local = 0u;
-	nd->has_reserved_pool = 0u;
 
 	/* Validated graph (space_access_valid!=0): kernel derives READ/WRITE/NO_SYNC
 	 * from space_access_flags and ignores contradictory user binding flags. */

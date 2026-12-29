@@ -1901,12 +1901,11 @@ int main(void)
 	u8 fallback_buf[64];
 	int rc;
 
-	/* Simulate discrete PCIe VRAM: has_reserved_pool=true, pool_vaddr=NULL, mem_is_device_local=1 */
-	nd->has_reserved_pool   = true;
+	/* Simulate discrete PCIe VRAM: NPU_MEM_KIND_VRAM, pool_vaddr=NULL, device_local=true */
 	nd->pool_phys_base      = 0x10000000ULL;
 	nd->pool_size           = 0x00100000ULL;
 	nd->pool_vaddr          = NULL;
-	nd->mem_is_device_local = 1u;
+	npu_mem_backend_init_kind(nd, NPU_MEM_KIND_VRAM, false, true, NULL);
 	nd->transport           = &g_pcie_tr;
 
 	CHECK("pool_init_ok", npu_pool_init(nd) == 0);
@@ -2007,6 +2006,8 @@ long npu_ioctl_bo_destroy(struct npu_file *nf, unsigned long a) { (void)nf; (voi
 long npu_ioctl_bo_map(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_bo_sync(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_bo_sync_v4(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x413; }
+long npu_ioctl_bo_import_dmabuf(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x414; }
+long npu_ioctl_bo_export_dmabuf(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x415; }
 long npu_ioctl_bo_write(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x416; }
 long npu_ioctl_bo_read(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x417; }
 long npu_ioctl_bo_query(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x418; }
@@ -2073,10 +2074,10 @@ int main(void)
 		fake_nf.nd = nd;
 		CHECK("dispatch_bo_create_v4", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_CREATE, 0UL) == 0x410);
 		CHECK("dispatch_bo_sync_v4", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_SYNC, 0UL) == 0x413);
-		CHECK("dispatch_dmabuf_import_eopnotsupp",
-		      npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_IMPORT_DMABUF, 0UL) == -EOPNOTSUPP);
-		CHECK("dispatch_dmabuf_export_eopnotsupp",
-		      npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_EXPORT_DMABUF, 0UL) == -EOPNOTSUPP);
+		CHECK("dispatch_bo_import_dmabuf",
+		      npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_IMPORT_DMABUF, 0UL) == 0x414);
+		CHECK("dispatch_bo_export_dmabuf",
+		      npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_EXPORT_DMABUF, 0UL) == 0x415);
 		CHECK("dispatch_bo_write", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_WRITE, 0UL) == 0x416);
 		CHECK("dispatch_bo_read", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_READ, 0UL) == 0x417);
 		CHECK("dispatch_bo_query", npu_ioctl_dispatch(&fake_nf, NPU_IOC_BO_QUERY, 0UL) == 0x418);
@@ -4333,7 +4334,7 @@ class TestKernelKmemAndDevLifecycle(KernelHostTestBase):
         for name in (
             "dev_alloc_ok", "dev_release_ordering", "dev_release_invoked_once",
             "dispatch_bo_create_v4", "dispatch_bo_sync_v4",
-            "dispatch_dmabuf_import_eopnotsupp", "dispatch_dmabuf_export_eopnotsupp",
+            "dispatch_bo_import_dmabuf", "dispatch_bo_export_dmabuf",
             "dispatch_bo_write", "dispatch_bo_read", "dispatch_bo_query",
             "dispatch_bo_import_userptr", "dispatch_unknown_enotty",
         ):
@@ -4595,7 +4596,8 @@ class TestKernelSourcesCompileAgainstShim(KernelHostTestBase):
             "#define EPERM 1\n#define ENOENT 2\n#define EIO 5\n#define ENXIO 6\n"
             "#define EBADF 9\n#define ENOMEM 12\n#define EACCES 13\n#define EFAULT 14\n"
             "#define EBUSY 16\n#define ENODEV 19\n#define EINVAL 22\n#define ENOTTY 25\n"
-            "#define ENOSPC 28\n#define EPROTO 71\n#define EOVERFLOW 75\n#define EOPNOTSUPP 95\n#define ETIMEDOUT 110\n"
+            "#define ENOSPC 28\n#define ENOSYS 38\n#define EPROTO 71\n"
+            "#define EOVERFLOW 75\n#define EOPNOTSUPP 95\n#define ETIMEDOUT 110\n"
         )
         (rv_shim / "sys" / "types.h").write_text("typedef long ssize_t;\ntypedef long long loff_t;\ntypedef unsigned int dev_t;\n")
         (rv_shim / "stdio.h").write_text("int snprintf(char *, __SIZE_TYPE__, const char *, ...);\n")

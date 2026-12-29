@@ -19,6 +19,7 @@
 #include "litenpu_runner_internal.h"
 #include "litenpu_layout.h"
 #include "litenpu_liveness.h"
+#include "litenpu_range_sync.h"
 #include "litenpu_exec_core.h"
 #include "litenpu_exec_core_internal.h"
 #include "litenpu_exec_io_internal.h"
@@ -63,6 +64,7 @@ static int sess_check_device_resident_plan(
     litenpu_exec_core_t     *core,
     const litenpu_runner_t  *runner,
     const litenpu_io_info_t *info,
+    litenpu_mem_kind_t       bo_kind,
     bool                     is_output)
 {
     uint32_t cpu_layers = 0u;
@@ -71,24 +73,38 @@ static int sess_check_device_resident_plan(
         info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
         litenpu_exec_error_session_set(
             core,
-            "STATE_INOUT binding requires host-visible BO (DEVICE_ONLY unsupported)",
+            "STATE_INOUT binding requires host-visible BO (device-resident BO unsupported)",
             LITENPU_ERR_UNSUPPORTED_OP);
         return LITENPU_ERR_UNSUPPORTED_OP;
     }
     if (runner == NULL) {
         litenpu_exec_error_session_set(
             core,
-            "DEVICE_ONLY BO requires initialized runner",
+            "Device-resident BO requires initialized runner",
             LITENPU_ERR_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
+    }
+    if (bo_kind == LITENPU_MEM_KIND_IMPORTED_DMABUF) {
+        litenpu_device_t *dev = litenpu_exec_core_dev(core);
+        const litenpu_backend_mem_ext_ops_t *ext =
+            (dev != NULL) ? litenpu_backend_mem_ext_lookup(dev->ops) : NULL;
+        if (dev == NULL ||
+            (dev->num_cores > 0u && dev->cores[0].caps.mem_is_device_local != 0u) ||
+            ext == NULL || ext->mem_import_dmabuf == NULL) {
+            litenpu_exec_error_session_set(
+                core,
+                "IMPORTED_DMABUF BO requires shared-memory backend with DMA-BUF support",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
     }
     (void)litenpu_runner_get_pkg_summary(runner, NULL, NULL, &cpu_layers, NULL);
     if (litenpu_runner_forces_cpu(runner) || cpu_layers > 0u) {
         litenpu_exec_error_session_set(
             core,
             is_output
-                ? "DEVICE_ONLY output BO unsupported on CPU fallback or FORCE_CPU model"
-                : "DEVICE_ONLY input BO unsupported on CPU fallback or FORCE_CPU model",
+                ? "Device-resident output BO unsupported on CPU fallback or FORCE_CPU model"
+                : "Device-resident input BO unsupported on CPU fallback or FORCE_CPU model",
             LITENPU_ERR_UNSUPPORTED_OP);
         return LITENPU_ERR_UNSUPPORTED_OP;
     }
@@ -96,8 +112,8 @@ static int sess_check_device_resident_plan(
         litenpu_exec_error_session_set(
             core,
             is_output
-                ? "DEVICE_ONLY output BO requires pure-HW single-segment plan (host staging/layout unsupported)"
-                : "DEVICE_ONLY input BO requires pure-HW single-segment plan (host staging/layout unsupported)",
+                ? "Device-resident output BO requires pure-HW single-segment plan (host staging/layout unsupported)"
+                : "Device-resident input BO requires pure-HW single-segment plan (host staging/layout unsupported)",
             LITENPU_ERR_UNSUPPORTED_OP);
         return LITENPU_ERR_UNSUPPORTED_OP;
     }
@@ -863,6 +879,32 @@ int litenpu_exec_io_slot_unpack_outputs(
             return rc;
         }
     }
+    {
+        uint64_t h2c_bytes = 0ULL;
+        uint64_t c2h_bytes = 0ULL;
+        uint32_t k;
+
+        if (tr->ins != NULL) {
+            for (k = 0u; k < tr->num_in; ++k) {
+                if (tr->ins[k].staging_host != NULL) {
+                    h2c_bytes += (uint64_t)tr->ins[k].staging_bytes;
+                } else if (tr->ins[k].view.bo == NULL) {
+                    h2c_bytes += tr->ins[k].view_span_bytes;
+                }
+            }
+        }
+        if (tr->outs != NULL) {
+            for (k = 0u; k < num_out; ++k) {
+                if (tr->outs[k].staging_host != NULL) {
+                    c2h_bytes += (uint64_t)tr->outs[k].staging_bytes;
+                } else if (tr->outs[k].view.bo == NULL) {
+                    c2h_bytes += tr->outs[k].view_span_bytes;
+                }
+            }
+        }
+        litenpu_sync_inst_record_io_run(
+            litenpu_exec_core_dev(core), h2c_bytes, c2h_bytes);
+    }
     return LITENPU_OK;
 }
 
@@ -1566,10 +1608,19 @@ static int sess_prepare_input_binding(
         litenpu_bo_t             *eff_bo;
 
         if (is_dev_res) {
-            rc = sess_check_device_resident_plan(core, runner, info, false);
+            rc = sess_check_device_resident_plan(core, runner, info, bo_kind, false);
             if (rc != LITENPU_OK) {
                 return rc;
             }
+        }
+        if (bo_kind == LITENPU_MEM_KIND_IMPORTED_USERPTR &&
+            dev != NULL && dev->num_cores > 0u &&
+            dev->cores[0].caps.mem_is_device_local != 0u) {
+            litenpu_exec_error_session_set(
+                core,
+                "IMPORTED_USERPTR input BO unsupported on device-local VRAM backend",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
         }
         if (is_state_inout) {
             rc = sess_check_state_inout_plan(core, runner);
@@ -2196,22 +2247,40 @@ static int sess_analyze_view(
             }
         } else {
             if (bo_is_device_resident && view->data != NULL) {
-                *err_msg_out = "DEVICE_ONLY BO tensor view must not set host data pointer";
+                *err_msg_out = "Device-resident BO tensor view must not set host data pointer";
                 return LITENPU_ERR_INVALID_ARG;
-            }
-            if (bo_is_device_resident && bo_kind != LITENPU_MEM_KIND_DEVICE_ONLY) {
-                *err_msg_out = "IMPORTED_DMABUF tensor view is not supported in this stage";
-                return LITENPU_ERR_UNSUPPORTED_OP;
             }
             if (bo_is_device_resident &&
                 (view->bo->dev_addr == LITENPU_DEV_ADDR_INVALID ||
-                 (view->bo->dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)) {
-                *err_msg_out = "DEVICE_ONLY BO dev_addr must be valid and 64-byte aligned";
+                 (view->bo->dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL ||
+                 (view->bo->sub_offset & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)) {
+                *err_msg_out = "Device-resident BO dev_addr and sub_offset must be valid and 64-byte aligned";
                 return LITENPU_ERR_ALIGNMENT;
             }
             if (bo_is_device_resident && view->bo->host_ptr != NULL) {
-                *err_msg_out = "DEVICE_ONLY BO must not expose a host pointer";
+                *err_msg_out = "Device-resident BO must not expose a host pointer";
                 return LITENPU_ERR_INVALID_ARG;
+            }
+            if (bo_is_device_resident && view->bo->is_subview != 0u) {
+                const litenpu_bo_t *parent = view->bo->parent;
+                if (parent == NULL || parent->in_use == 0u ||
+                    litenpu_bo_memory_kind(parent) != bo_kind ||
+                    parent->host_ptr != NULL) {
+                    *err_msg_out = "Device-resident BO subview has invalid parent";
+                    return LITENPU_ERR_INVALID_ARG;
+                }
+                if (view->bo->sub_offset > parent->size_bytes ||
+                    view->bo->size_bytes > (parent->size_bytes - view->bo->sub_offset) ||
+                    view->bo->dev_addr != (parent->dev_addr + view->bo->sub_offset)) {
+                    *err_msg_out = "Device-resident BO subview exceeds parent BO bounds";
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+            if (bo_kind == LITENPU_MEM_KIND_IMPORTED_USERPTR &&
+                info->direction == (uint8_t)LITENPU_IO_DIR_OUTPUT &&
+                (litenpu_bo_alloc_flags(view->bo) & (uint32_t)LITENPU_BO_IMPORT_FLAG_WRITE) == 0u) {
+                *err_msg_out = "Read-only IMPORTED_USERPTR BO cannot be bound as output";
+                return LITENPU_ERR_UNSUPPORTED_OP;
             }
         }
     } else if (is_state_inout) {
@@ -3285,9 +3354,27 @@ static int sess_prepare_output_binding(
         litenpu_bo_t             *eff_bo;
 
         if (is_dev_res) {
-            rc = sess_check_device_resident_plan(core, runner, info, true);
+            rc = sess_check_device_resident_plan(core, runner, info, bo_kind, true);
             if (rc != LITENPU_OK) {
                 return rc;
+            }
+        }
+        if (bo_kind == LITENPU_MEM_KIND_IMPORTED_USERPTR) {
+            if (dev != NULL && dev->num_cores > 0u &&
+                dev->cores[0].caps.mem_is_device_local != 0u) {
+                litenpu_exec_error_session_set(
+                    core,
+                    "IMPORTED_USERPTR output BO unsupported on device-local VRAM backend",
+                    LITENPU_ERR_UNSUPPORTED_OP);
+                return LITENPU_ERR_UNSUPPORTED_OP;
+            }
+            if ((litenpu_bo_alloc_flags(out_view->bo) &
+                 (uint32_t)LITENPU_BO_IMPORT_FLAG_WRITE) == 0u) {
+                litenpu_exec_error_session_set(
+                    core,
+                    "Read-only IMPORTED_USERPTR BO cannot be bound as output",
+                    LITENPU_ERR_UNSUPPORTED_OP);
+                return LITENPU_ERR_UNSUPPORTED_OP;
             }
         }
         if (is_state_inout) {
@@ -3556,6 +3643,26 @@ int sess_run_locked(
         if (rc != LITENPU_OK) {
             goto done;
         }
+    }
+    {
+        uint64_t h2c_bytes = 0ULL;
+        uint64_t c2h_bytes = 0ULL;
+
+        for (i = 0u; i < num_in; ++i) {
+            if (in_res[i].staging_host != NULL) {
+                h2c_bytes += (uint64_t)run_ins[i].byte_size;
+            } else if (run_ins[i].bo_opt == NULL) {
+                h2c_bytes += (uint64_t)run_ins[i].byte_size;
+            }
+        }
+        for (i = 0u; i < num_out; ++i) {
+            if (out_res[i].staging_host != NULL) {
+                c2h_bytes += (uint64_t)out_res[i].staging_bytes;
+            } else if (run_outs[i].bo_opt == NULL) {
+                c2h_bytes += out_res[i].view_span_bytes;
+            }
+        }
+        litenpu_sync_inst_record_io_run(dev, h2c_bytes, c2h_bytes);
     }
 
     litenpu_exec_error_session_clear(core);

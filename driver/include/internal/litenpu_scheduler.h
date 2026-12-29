@@ -496,6 +496,24 @@ int litenpu_sched_core_telemetry(
     uint32_t                       core_id,
     litenpu_sched_core_telemetry_t *out);
 
+/*
+ * Scheduler sync/flush instrumentation & per-device sync capability hints
+ * (Stage 2B D2B.5a / D2B.5b, internal/debug only, zero public UAPI/ABI impact).
+ */
+typedef struct {
+    uint64_t ring_sync_calls;          /* Actual `ops->mem_sync64(TO_DEV)` calls from scheduler */
+    uint64_t ring_sync_bytes;          /* Logical CommandRing bytes synced */
+    uint64_t ring_whole_cache_flushes; /* Whole-cache TO_DEV flushes at Point 1 (ring + inputs) */
+    uint64_t ring_wrap_coalesced;      /* Wrapped ring second-half flushes suppressed on WHOLE_CACHE */
+    uint64_t ring_coherent_skipped;    /* Ring syncs on COHERENT/UNCACHED requiring 0 cache flushes */
+    uint64_t ring_submits;             /* CommandRing doorbells rung */
+} litenpu_sched_sync_stats_t;
+
+void     litenpu_sched_set_device_sync_caps(const litenpu_device_t *dev, uint32_t sync_caps);
+uint32_t litenpu_sched_get_device_sync_caps(const litenpu_device_t *dev);
+bool     litenpu_sched_get_sync_stats(const litenpu_device_t *dev, litenpu_sched_sync_stats_t *out);
+void     litenpu_sched_reset_sync_stats(const litenpu_device_t *dev);
+
 #ifdef __cplusplus
 }
 #endif

@@ -10,6 +10,7 @@
 
 #include <linux/errno.h>
 #include <linux/jiffies.h>
+#include <linux/kernel.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
@@ -434,6 +435,15 @@ extern void npu_telemetry_sync_core(struct npu_dev *nd, u32 core_id,
 				    u64 cur_total_hw, bool allow_credit)
 	__attribute__((weak));
 
+extern void litenpu_sched_set_device_sync_caps(const litenpu_device_t *dev,
+					       uint32_t sync_caps)
+	__attribute__((weak));
+
+extern int litenpu_sched_core_telemetry(litenpu_device_t *dev,
+					uint32_t core_id,
+					litenpu_sched_core_telemetry_t *out)
+	__attribute__((weak));
+
 static inline void npu_queue_sync_telemetry(struct npu_dev *nd, u32 core_id,
 					    u64 cur_total_hw, bool allow_credit)
 {
@@ -442,6 +452,41 @@ static inline void npu_queue_sync_telemetry(struct npu_dev *nd, u32 core_id,
 
 	if (sync_fn)
 		sync_fn(nd, core_id, cur_total_hw, allow_credit);
+}
+
+static inline void npu_queue_configure_sched_sync_caps(struct npu_dev *nd)
+{
+	void (*set_fn)(const litenpu_device_t *, uint32_t) =
+		litenpu_sched_set_device_sync_caps;
+	enum npu_sync_model sm;
+	u32 caps = 0u;
+
+	if (!set_fn || !nd || !nd->ldev)
+		return;
+	sm = npu_dev_sync_model(nd);
+	if (sm == NPU_SYNC_MODEL_WHOLE_CACHE)
+		caps = (u32)(LITENPU_SYNC_CAP_TO_FULL_CACHE |
+			     LITENPU_SYNC_CAP_FROM_FULL_CACHE);
+	else if (sm == NPU_SYNC_MODEL_UNCACHED)
+		caps = (u32)LITENPU_SYNC_CAP_UNCACHED_NO_FLUSH;
+	else if (sm == NPU_SYNC_MODEL_COHERENT)
+		caps = (u32)LITENPU_SYNC_CAP_COHERENT_NO_FLUSH;
+	set_fn(nd->ldev, caps);
+}
+
+static inline bool npu_queue_core_has_queued_descs(struct npu_dev *nd, u32 core_id)
+{
+	int (*tel_fn)(litenpu_device_t *, uint32_t,
+		      litenpu_sched_core_telemetry_t *) =
+		litenpu_sched_core_telemetry;
+	litenpu_sched_core_telemetry_t ct;
+
+	if (!tel_fn || !nd || !nd->ldev || core_id >= nd->num_cores)
+		return false;
+	memset(&ct, 0, sizeof(ct));
+	if (tel_fn(nd->ldev, core_id, &ct) != LITENPU_OK)
+		return false;
+	return ct.queued_descs > 0u;
 }
 
 int npu_errno_from_litenpu(int rc)
@@ -798,7 +843,12 @@ int npu_queue_init(struct npu_dev *nd)
 	nd->feature_mask        = info.feature_mask;
 	nd->feature_mask_any    = info.feature_mask_any;
 	nd->dtype_mask          = info.dtype_mask;
-	nd->mem_total_bytes     = nd->pool_size ? nd->pool_size : info.mem_total_bytes;
+	{
+		u64 cap_total = 0ULL;
+
+		(void)npu_mem_query_capacity(nd, &cap_total, NULL);
+		nd->mem_total_bytes = cap_total ? cap_total : info.mem_total_bytes;
+	}
 	nd->onchip_total_bytes  = info.onchip_total_bytes;
 	{
 		litenpu_core_caps_t caps;
@@ -907,6 +957,7 @@ int npu_queue_init(struct npu_dev *nd)
 	}
 
 	npu_queue_reuse_reset_device(nd, false);
+	npu_queue_configure_sched_sync_caps(nd);
 	return 0;
 }
 
@@ -1131,17 +1182,65 @@ struct npu_sync_range {
 };
 
 /*
- * Shared non-coherent VexRiscv DRAM: one full D-Cache flush covers every BO, so the
- * first prepared/finished range lets the loop stop after a single transport call.
+ * Whole-cache sync backends (e.g. shared non-coherent VexRiscv DRAM) cover every BO
+ * in a single D-Cache flush, so the first prepared/finished range lets the loop stop
+ * after a single backend sync call.
  */
 static bool npu_sync_one_flush_covers_all(const struct npu_dev *nd)
 {
-#ifdef NPU_USE_VEXRISCV_FLUSH
-	return (!nd->mem_is_device_local && nd->has_reserved_pool);
-#else
-	(void)nd;
-	return false;
-#endif
+	return npu_dev_sync_model(nd) == NPU_SYNC_MODEL_WHOLE_CACHE;
+}
+
+/*
+ * D2B.5b Point 1 (TO_DEV) ownership check: when `sync_model == WHOLE_CACHE` and
+ * the kernel scheduler's CommandRing sync hook (`nd->backend_ops.mem_sync64`) is
+ * wired, `litenpu_scheduler.c::sched_sync_ring_range_locked()` executes a single
+ * whole-cache TO_DEV flush AFTER both input writes and CommandRing descriptor
+ * writes complete and strictly BEFORE ringing `REG_CMDQ_WPTR`. Suppressing the
+ * premature pre-ring flush in `npu_sync_prep_refs()` eliminates the duplicate
+ * whole-cache flush while keeping a post-submit safety fallback if a path ever
+ * bypasses CommandRing sync.
+ */
+static bool npu_queue_scheduler_owns_point1_to_dev(const struct npu_dev *nd)
+{
+	return nd != NULL &&
+	       npu_sync_one_flush_covers_all(nd) &&
+	       nd->backend_ops.mem_sync64 != NULL;
+}
+
+static const struct npu_fence_bo_ref *
+npu_find_first_sync_ref(const struct npu_fence_bo_ref *refs, u32 count,
+			u32 dir_flag, u32 *eligible_count_out,
+			u64 *total_bytes_out)
+{
+	const struct npu_fence_bo_ref *first = NULL;
+	u32 eligible = 0u;
+	u64 total_bytes = 0ULL;
+	u32 i;
+
+	if (refs) {
+		for (i = 0u; i < count; ++i) {
+			const struct npu_fence_bo_ref *r = &refs[i];
+
+			if (!r->bo || r->len == 0ULL)
+				continue;
+			if (r->bind_flags & NPU_BIND_NO_SYNC)
+				continue;
+			if ((r->bind_flags & (NPU_BIND_READ | NPU_BIND_WRITE)) == 0u)
+				continue;
+			if ((r->bind_flags & dir_flag) == 0u)
+				continue;
+			if (!first)
+				first = r;
+			eligible++;
+			total_bytes += r->len;
+		}
+	}
+	if (eligible_count_out)
+		*eligible_count_out = eligible;
+	if (total_bytes_out)
+		*total_bytes_out = total_bytes;
+	return first;
 }
 
 /*
@@ -1222,9 +1321,44 @@ static int npu_sync_prep_refs(struct npu_dev *nd,
 
 	if (!nd || !refs || count == 0u)
 		return 0;
-	if (!nd->transport || !nd->transport->prep_for_device)
+	if ((!nd->transport || !nd->transport->prep_for_device) &&
+	    (!nd->mem_backend.ops || !nd->mem_backend.ops->prep_for_device))
 		return 0;
 	one_flush = npu_sync_one_flush_covers_all(nd);
+
+	if (one_flush) {
+		u32 eligible = 0u;
+		u64 total_bytes = 0ULL;
+		const struct npu_fence_bo_ref *first =
+			npu_find_first_sync_ref(refs, count, NPU_BIND_READ,
+						&eligible, &total_bytes);
+
+		if (eligible == 0u || !first)
+			return 0;
+		if (npu_queue_scheduler_owns_point1_to_dev(nd)) {
+			/*
+			 * Coalesced into Point 1 (TO_DEV): deferred to
+			 * `litenpu_scheduler.c::sched_sync_ring_range_locked()`
+			 * immediately after CommandRing write and before doorbell.
+			 */
+			nd->mem_backend.sync_stats.coalesced_to_dev_flushes += (u64)eligible;
+			return 0;
+		}
+		err = npu_mem_prep_for_device(nd, first->bo, first->offset,
+					      first->len, LITENPU_SYNC_TO_DEV);
+		if (err)
+			return err;
+		npu_queue_ring_reuse_note_staging_sync(
+			nd, first->bo, first->offset, first->len);
+		nd->mem_backend.sync_stats.whole_cache_flush_to_dev          += 1ULL;
+		nd->mem_backend.sync_stats.point1_ring_inputs_to_dev_flushes += 1ULL;
+		nd->mem_backend.sync_stats.bo_sync_calls                     += 1ULL;
+		nd->mem_backend.sync_stats.bo_sync_to_dev_calls              += 1ULL;
+		nd->mem_backend.sync_stats.bo_sync_bytes                     += total_bytes;
+		if (eligible > 1u)
+			nd->mem_backend.sync_stats.coalesced_to_dev_flushes += (u64)(eligible - 1u);
+		return 0;
+	}
 
 	for (i = 0u; i < count; ++i) {
 		const struct npu_fence_bo_ref *r = &refs[i];
@@ -1242,7 +1376,10 @@ static int npu_sync_prep_refs(struct npu_dev *nd,
 		while (!npu_sync_range_try_add(ranges, &nr, r->bo,
 					       r->offset, r->len)) {
 			for (j = 0u; j < nr; ++j) {
-				err = nd->transport->prep_for_device(
+				enum npu_sync_model sm =
+					npu_bo_effective_sync_model(nd, ranges[j].bo);
+
+				err = npu_mem_prep_for_device(
 					nd, ranges[j].bo, ranges[j].offset,
 					ranges[j].len, LITENPU_SYNC_TO_DEV);
 				if (err)
@@ -1250,23 +1387,36 @@ static int npu_sync_prep_refs(struct npu_dev *nd,
 				npu_queue_ring_reuse_note_staging_sync(
 					nd, ranges[j].bo, ranges[j].offset,
 					ranges[j].len);
-				if (one_flush)
-					return 0;
+				if (npu_sync_model_needs_maintenance(sm)) {
+					nd->mem_backend.sync_stats.bo_sync_calls        += 1ULL;
+					nd->mem_backend.sync_stats.bo_sync_to_dev_calls += 1ULL;
+					nd->mem_backend.sync_stats.bo_sync_bytes        += ranges[j].len;
+					if (npu_dev_is_device_local(nd))
+						nd->mem_backend.sync_stats.h2c_staging_bytes += ranges[j].len;
+				}
 			}
 			nr = 0u;
 		}
 	}
 
 	for (j = 0u; j < nr; ++j) {
-		err = nd->transport->prep_for_device(
+		enum npu_sync_model sm =
+			npu_bo_effective_sync_model(nd, ranges[j].bo);
+
+		err = npu_mem_prep_for_device(
 			nd, ranges[j].bo, ranges[j].offset,
 			ranges[j].len, LITENPU_SYNC_TO_DEV);
 		if (err)
 			return err;
 		npu_queue_ring_reuse_note_staging_sync(
 			nd, ranges[j].bo, ranges[j].offset, ranges[j].len);
-		if (one_flush)
-			return 0;
+		if (npu_sync_model_needs_maintenance(sm)) {
+			nd->mem_backend.sync_stats.bo_sync_calls        += 1ULL;
+			nd->mem_backend.sync_stats.bo_sync_to_dev_calls += 1ULL;
+			nd->mem_backend.sync_stats.bo_sync_bytes        += ranges[j].len;
+			if (npu_dev_is_device_local(nd))
+				nd->mem_backend.sync_stats.h2c_staging_bytes += ranges[j].len;
+		}
 	}
 	return 0;
 }
@@ -1278,7 +1428,9 @@ static void npu_flush_finish_ranges(struct npu_dev *nd,
 	u32 j;
 
 	for (j = 0u; j < nr; ++j) {
-		int rc = nd->transport->finish_for_cpu(
+		enum npu_sync_model sm =
+			npu_bo_effective_sync_model(nd, ranges[j].bo);
+		int rc = npu_mem_finish_for_cpu(
 			nd, ranges[j].bo, ranges[j].offset,
 			ranges[j].len, LITENPU_SYNC_FROM_DEV);
 
@@ -1286,6 +1438,13 @@ static void npu_flush_finish_ranges(struct npu_dev *nd,
 			npu_queue_ring_reuse_note_staging_sync(
 				nd, ranges[j].bo, ranges[j].offset,
 				ranges[j].len);
+			if (npu_sync_model_needs_maintenance(sm)) {
+				nd->mem_backend.sync_stats.bo_sync_calls          += 1ULL;
+				nd->mem_backend.sync_stats.bo_sync_from_dev_calls += 1ULL;
+				nd->mem_backend.sync_stats.bo_sync_bytes          += ranges[j].len;
+				if (npu_dev_is_device_local(nd))
+					nd->mem_backend.sync_stats.c2h_staging_bytes += ranges[j].len;
+			}
 		} else if (*first_err == 0) {
 			*first_err = rc;
 		}
@@ -1303,11 +1462,47 @@ static int npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry 
 	bool one_flush;
 	int first_err = 0;
 
-	if (!nd || !fe || !nd->transport || !nd->transport->finish_for_cpu)
+	if (!nd || !fe)
+		return 0;
+	if ((!nd->transport || !nd->transport->finish_for_cpu) &&
+	    (!nd->mem_backend.ops || !nd->mem_backend.ops->finish_for_cpu))
 		return 0;
 	if (!fe->bo_refs || fe->num_bo_refs == 0u)
 		return 0;
 	one_flush = npu_sync_one_flush_covers_all(nd);
+
+	if (one_flush) {
+		u32 eligible = 0u;
+		u64 total_bytes = 0ULL;
+		const struct npu_fence_bo_ref *first =
+			npu_find_first_sync_ref(fe->bo_refs, fe->num_bo_refs,
+						NPU_BIND_WRITE,
+						&eligible, &total_bytes);
+		int rc;
+
+		if (eligible == 0u || !first)
+			return 0;
+		/*
+		 * Point 2 (FROM_DEV): single whole-cache flush strictly AFTER HW
+		 * fence completion covers every output and STATE_INOUT BO.
+		 */
+		rc = npu_mem_finish_for_cpu(nd, first->bo, first->offset,
+					    first->len, LITENPU_SYNC_FROM_DEV);
+		if (rc == 0) {
+			npu_queue_ring_reuse_note_staging_sync(
+				nd, first->bo, first->offset, first->len);
+			nd->mem_backend.sync_stats.whole_cache_flush_from_dev          += 1ULL;
+			nd->mem_backend.sync_stats.point2_outputs_state_from_dev_flushes += 1ULL;
+			nd->mem_backend.sync_stats.bo_sync_calls                       += 1ULL;
+			nd->mem_backend.sync_stats.bo_sync_from_dev_calls              += 1ULL;
+			nd->mem_backend.sync_stats.bo_sync_bytes                       += total_bytes;
+			if (eligible > 1u) {
+				nd->mem_backend.sync_stats.coalesced_from_dev_flushes +=
+					(u64)(eligible - 1u);
+			}
+		}
+		return rc;
+	}
 
 	for (i = 0u; i < fe->num_bo_refs; ++i) {
 		struct npu_fence_bo_ref *r = &fe->bo_refs[i];
@@ -1324,14 +1519,12 @@ static int npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry 
 
 		while (!npu_sync_range_try_add(ranges, &nr, r->bo,
 					       r->offset, r->len)) {
-			npu_flush_finish_ranges(nd, ranges, nr, one_flush,
+			npu_flush_finish_ranges(nd, ranges, nr, false,
 						&first_err);
-			if (one_flush)
-				return first_err;
 			nr = 0u;
 		}
 	}
-	npu_flush_finish_ranges(nd, ranges, nr, one_flush, &first_err);
+	npu_flush_finish_ranges(nd, ranges, nr, false, &first_err);
 	return first_err;
 }
 
@@ -1496,11 +1689,28 @@ long npu_ioctl_query_device(struct npu_file *nf, unsigned long arg)
 	ioc.dtype_mask          = info.dtype_mask;
 	ioc.mem_is_device_local = info.mem_is_device_local;
 	ioc.phys_addr_bits      = info.phys_addr_bits;
-	ioc.mem_total_bytes     = nd->pool_size ? nd->pool_size : info.mem_total_bytes;
-	ioc.mem_free_bytes      = nd->has_reserved_pool ?
-				  READ_ONCE(nd->mem_free_bytes) : info.mem_free_bytes;
+	{
+		u64 cap_total = 0ULL;
+		u64 cap_free = 0ULL;
+		bool managed = npu_mem_query_capacity(nd, &cap_total, &cap_free);
+
+		ioc.mem_total_bytes = cap_total ? cap_total : info.mem_total_bytes;
+		ioc.mem_free_bytes  = managed ? cap_free : info.mem_free_bytes;
+	}
 	ioc.onchip_total_bytes  = info.onchip_total_bytes;
-	strscpy(ioc.name, info.name, sizeof(ioc.name));
+	{
+		enum npu_sync_model sm = npu_dev_sync_model(nd);
+		const char *base_name = info.name[0] ? info.name : "npu";
+
+		if (sm == NPU_SYNC_MODEL_WHOLE_CACHE)
+			snprintf(ioc.name, sizeof(ioc.name), "%.26s[wc]", base_name);
+		else if (sm == NPU_SYNC_MODEL_UNCACHED)
+			snprintf(ioc.name, sizeof(ioc.name), "%.26s[uc]", base_name);
+		else if (sm == NPU_SYNC_MODEL_COHERENT)
+			snprintf(ioc.name, sizeof(ioc.name), "%.25s[coh]", base_name);
+		else
+			strscpy(ioc.name, base_name, sizeof(ioc.name));
+	}
 
 	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc)))
 		return -EFAULT;
@@ -1555,8 +1765,12 @@ long npu_ioctl_query_hw_info(struct npu_file *nf, unsigned long arg)
 	ioc.vram_bytes             = hi.vram_bytes;
 	ioc.onchip_per_core_bytes  = hi.onchip_per_core_bytes;
 	ioc.onchip_total_bytes     = hi.onchip_total_bytes;
-	ioc.mem_total_bytes        = nd->pool_size ? nd->pool_size :
-				     hi.mem_total_bytes;
+	{
+		u64 cap_total = 0ULL;
+
+		(void)npu_mem_query_capacity(nd, &cap_total, NULL);
+		ioc.mem_total_bytes = cap_total ? cap_total : hi.mem_total_bytes;
+	}
 
 	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc)))
 		return -EFAULT;
@@ -1740,7 +1954,7 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 		if (g->space_access_valid != 0u) {
 			refs[i].bind_flags = (u32)lp_reloc_binding_binding_flags_for_space(
 				g->space_access_flags, b->space_id,
-				nd->mem_is_device_local != 0u);
+				npu_dev_is_device_local(nd));
 		} else {
 			refs[i].bind_flags = b->flags;
 		}
@@ -1825,8 +2039,13 @@ static int npu_submit_graph_repeat(struct npu_dev *nd,
 	if (sub->flags & NPU_SUBMIT_FLAG_KEEP_BASES)
 		opts.flags |= LITENPU_SUBMIT_FLAG_KEEP_BASES;
 
+	npu_queue_configure_sched_sync_caps(nd);
+
 	for (r = 0u; r < repeat; ++r) {
 		litenpu_fence_t hwf;
+		u64 seq_before = nd->mem_backend.sync_stats.ring_sync_seq;
+		bool deferred_point1 = (r == 0u) &&
+				       npu_queue_scheduler_owns_point1_to_dev(nd);
 		u32 cid;
 
 		npu_prepare_core_cycle_baseline(nd, pre_hw, pre_st);
@@ -1854,10 +2073,41 @@ static int npu_submit_graph_repeat(struct npu_dev *nd,
 			return npu_errno_from_litenpu(rc);
 		}
 
+		nd->mem_backend.sync_stats.submit_count += 1ULL;
+		cid = hwf.core_id;
+		/*
+		 * Safety fallback: if Point 1 was deferred to CommandRing sync on a
+		 * WHOLE_CACHE backend, verify a ring TO_DEV flush ran (or the job was
+		 * queued in the deferred queue and will flush before its doorbell).
+		 * If a path skipped CommandRing write entirely, fire Point 1 once here.
+		 */
+		if (deferred_point1 &&
+		    nd->mem_backend.sync_stats.ring_sync_seq == seq_before &&
+		    !npu_queue_core_has_queued_descs(nd, cid)) {
+			u32 eligible = 0u;
+			u64 total_bytes = 0ULL;
+			const struct npu_fence_bo_ref *first =
+				npu_find_first_sync_ref(refs, num_refs,
+							NPU_BIND_READ,
+							&eligible, &total_bytes);
+
+			if (first && eligible > 0u) {
+				int sync_err = npu_mem_prep_for_device(
+					nd, first->bo, first->offset,
+					first->len, LITENPU_SYNC_TO_DEV);
+
+				if (!sync_err) {
+					nd->mem_backend.sync_stats.whole_cache_flush_to_dev          += 1ULL;
+					nd->mem_backend.sync_stats.point1_ring_inputs_to_dev_flushes += 1ULL;
+					nd->mem_backend.sync_stats.bo_sync_calls                     += 1ULL;
+					nd->mem_backend.sync_stats.bo_sync_to_dev_calls              += 1ULL;
+					nd->mem_backend.sync_stats.bo_sync_bytes                     += total_bytes;
+				}
+			}
+		}
+
 		npu_queue_ring_reuse_note_submit(
 			nd, g, refs, num_refs, bt, sub->flags, &hwf);
-
-		cid = hwf.core_id;
 		items[r].fence              = hwf;
 		items[r].done               = false;
 		items[r].status             = 0;
@@ -2439,6 +2689,7 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 	/* CPU cache sync exactly once, before *any* waiter reports completion. */
 	mutex_lock(&fe->lock);
 	if (!fe->cpu_synced && first_err == 0) {
+		nd->mem_backend.sync_stats.wait_count += 1ULL;
 		fe->cpu_sync_err = npu_finish_fence_cpu_sync(nd, fe);
 		fe->cpu_synced   = true;
 	}

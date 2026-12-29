@@ -169,8 +169,13 @@ static int npu_bops_get_core_topology(void *bctx, uint32_t core_id,
 					    config_id, out);
 	}
 
-	if (out->vram_bytes == 0ULL && nd->pool_size > 0ULL)
-		out->vram_bytes = nd->pool_size;
+	{
+		u64 cap_total = 0ULL;
+
+		(void)npu_mem_query_capacity(nd, &cap_total, NULL);
+		if (out->vram_bytes == 0ULL && cap_total > 0ULL)
+			out->vram_bytes = cap_total;
+	}
 
 	return LITENPU_OK;
 }
@@ -225,7 +230,7 @@ static int npu_bops_mem_sync64(void *bctx, litenpu_dev_addr_t dev_addr,
 	bool found = false;
 	int rc = 0;
 
-	if (!nd || !nd->transport)
+	if (!nd || (!nd->transport && !nd->mem_backend.ops))
 		return LITENPU_ERR_INVALID_ARG;
 	if (size == 0ULL)
 		return LITENPU_OK;
@@ -245,18 +250,47 @@ static int npu_bops_mem_sync64(void *bctx, litenpu_dev_addr_t dev_addr,
 
 	if (!found) {
 		memset(&bo_snap, 0, sizeof(bo_snap));
-		bo_snap.nd         = nd;
-		bo_snap.dev_addr   = dev_addr;
-		bo_snap.phys_addr  = dev_addr + nd->dma_phys_offset;
-		bo_snap.kvaddr     = host_ptr;
-		bo_snap.size       = size;
-		bo_snap.alloc_size = size;
+		bo_snap.nd           = nd;
+		bo_snap.dev_addr     = dev_addr;
+		bo_snap.phys_addr    = dev_addr + nd->dma_phys_offset;
+		bo_snap.kvaddr       = host_ptr;
+		bo_snap.size         = size;
+		bo_snap.alloc_size   = size;
+		bo_snap.mem_kind     = NPU_BO_MEM_KIND_HOST_VISIBLE;
+		bo_snap.backing_kind = npu_dev_mem_kind(nd);
+		bo_snap.sync_model   = npu_dev_sync_model(nd);
+		bo_snap.mem_ops      = nd->mem_backend.ops;
 	}
 
-	if ((dir & LITENPU_SYNC_TO_DEV) && nd->transport->prep_for_device)
-		rc = nd->transport->prep_for_device(nd, &bo_snap, off, size, dir);
-	if (!rc && (dir & LITENPU_SYNC_FROM_DEV) && nd->transport->finish_for_cpu)
-		rc = nd->transport->finish_for_cpu(nd, &bo_snap, off, size, dir);
+	if (dir & LITENPU_SYNC_TO_DEV) {
+		rc = npu_mem_prep_for_device(nd, &bo_snap, off, size, dir);
+		if (!rc) {
+			enum npu_sync_model sm = npu_bo_effective_sync_model(nd, &bo_snap);
+
+			nd->mem_backend.sync_stats.mem_sync64_calls += 1ULL;
+			nd->mem_backend.sync_stats.mem_sync64_bytes += size;
+			nd->mem_backend.sync_stats.ring_sync_seq    += 1ULL;
+			if (sm == NPU_SYNC_MODEL_WHOLE_CACHE) {
+				nd->mem_backend.sync_stats.whole_cache_flush_to_dev          += 1ULL;
+				nd->mem_backend.sync_stats.point1_ring_inputs_to_dev_flushes += 1ULL;
+			} else if (npu_dev_is_device_local(nd)) {
+				nd->mem_backend.sync_stats.h2c_staging_bytes += size;
+			}
+		}
+	}
+	if (!rc && (dir & LITENPU_SYNC_FROM_DEV)) {
+		rc = npu_mem_finish_for_cpu(nd, &bo_snap, off, size, dir);
+		if (!rc) {
+			enum npu_sync_model sm = npu_bo_effective_sync_model(nd, &bo_snap);
+
+			nd->mem_backend.sync_stats.mem_sync64_calls += 1ULL;
+			nd->mem_backend.sync_stats.mem_sync64_bytes += size;
+			if (sm == NPU_SYNC_MODEL_WHOLE_CACHE)
+				nd->mem_backend.sync_stats.whole_cache_flush_from_dev += 1ULL;
+			else if (npu_dev_is_device_local(nd))
+				nd->mem_backend.sync_stats.c2h_staging_bytes += size;
+		}
+	}
 
 	return rc ? LITENPU_ERR_IO : LITENPU_OK;
 }
@@ -374,15 +408,38 @@ long npu_ioctl_bo_sync_v4(struct npu_file *nf, unsigned long arg)
 		return -EINVAL;
 	}
 
-	if (sync_len > 0ULL && nd->transport) {
-		if ((ioc.dir & NPU_BO_SYNC_TO_DEVICE) && nd->transport->prep_for_device) {
-			rc = nd->transport->prep_for_device(nd, bo, ioc.offset, sync_len,
-							    LITENPU_SYNC_TO_DEV);
+	if (sync_len > 0ULL && (nd->transport || nd->mem_backend.ops)) {
+		enum npu_sync_model sm = npu_bo_effective_sync_model(nd, bo);
+
+		if (ioc.dir & NPU_BO_SYNC_TO_DEVICE) {
+			rc = npu_mem_prep_for_device(nd, bo, ioc.offset, sync_len,
+						     LITENPU_SYNC_TO_DEV);
+			if (!rc) {
+				nd->mem_backend.sync_stats.bo_sync_calls        += 1ULL;
+				nd->mem_backend.sync_stats.bo_sync_to_dev_calls += 1ULL;
+				nd->mem_backend.sync_stats.bo_sync_bytes        += sync_len;
+				if (sm == NPU_SYNC_MODEL_WHOLE_CACHE) {
+					nd->mem_backend.sync_stats.whole_cache_flush_to_dev  += 1ULL;
+					nd->mem_backend.sync_stats.standalone_bo_sync_flushes += 1ULL;
+				} else if (npu_dev_is_device_local(nd)) {
+					nd->mem_backend.sync_stats.h2c_staging_bytes += sync_len;
+				}
+			}
 		}
-		if (!rc && (ioc.dir & NPU_BO_SYNC_FROM_DEVICE) &&
-		    nd->transport->finish_for_cpu) {
-			rc = nd->transport->finish_for_cpu(nd, bo, ioc.offset, sync_len,
-							   LITENPU_SYNC_FROM_DEV);
+		if (!rc && (ioc.dir & NPU_BO_SYNC_FROM_DEVICE)) {
+			rc = npu_mem_finish_for_cpu(nd, bo, ioc.offset, sync_len,
+						    LITENPU_SYNC_FROM_DEV);
+			if (!rc) {
+				nd->mem_backend.sync_stats.bo_sync_calls          += 1ULL;
+				nd->mem_backend.sync_stats.bo_sync_from_dev_calls += 1ULL;
+				nd->mem_backend.sync_stats.bo_sync_bytes          += sync_len;
+				if (sm == NPU_SYNC_MODEL_WHOLE_CACHE) {
+					nd->mem_backend.sync_stats.whole_cache_flush_from_dev += 1ULL;
+					nd->mem_backend.sync_stats.standalone_bo_sync_flushes += 1ULL;
+				} else if (npu_dev_is_device_local(nd)) {
+					nd->mem_backend.sync_stats.c2h_staging_bytes += sync_len;
+				}
+			}
 		}
 	}
 
@@ -442,7 +499,8 @@ long npu_ioctl_bo_query(struct npu_file *nf, unsigned long arg)
 	out.can_mmap    = (mem_kind == NPU_BO_MEM_KIND_HOST_VISIBLE &&
 			   (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) == 0u) ? 1u : 0u;
 	out.can_sync    = ((mem_kind == NPU_BO_MEM_KIND_HOST_VISIBLE ||
-			    mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR) &&
+			    mem_kind == NPU_BO_MEM_KIND_IMPORTED_USERPTR ||
+			    mem_kind == NPU_BO_MEM_KIND_IMPORTED_DMABUF) &&
 			   (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) == 0u) ? 1u : 0u;
 
 	npu_bo_put(bo);
@@ -542,6 +600,13 @@ static long npu_ops_bo_rw(struct npu_file *nf, unsigned long arg, bool is_write)
 		}
 	}
 
+	if (rc == 0) {
+		if (is_write)
+			nd->mem_backend.sync_stats.h2c_staging_bytes += ioc.size;
+		else
+			nd->mem_backend.sync_stats.c2h_staging_bytes += ioc.size;
+	}
+
 	npu_bo_dma_unpin(bo);
 	npu_bo_put(bo);
 	return rc;
@@ -595,7 +660,7 @@ long npu_ioctl_bo_import_userptr(struct npu_file *nf, unsigned long arg)
 		return -EINVAL;
 
 	/* ADR-0017 §5: USERPTR import is supported on shared-memory platforms only. */
-	if (nd->mem_is_device_local != 0u)
+	if (npu_dev_is_device_local(nd))
 		return -EOPNOTSUPP;
 	if (!nd->transport || !nd->transport->bo_import_userptr)
 		return -EOPNOTSUPP;

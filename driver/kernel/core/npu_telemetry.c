@@ -127,9 +127,14 @@ long npu_ioctl_query_telemetry(struct npu_file *nf, unsigned long arg)
 	ioc.num_cores = info.num_cores;
 	ioc.bus_type = (nd->transport && nd->transport->bus_type) ?
 		       nd->transport->bus_type : NPU_BUS_TYPE_UNKNOWN;
-	ioc.mem_total_bytes = nd->pool_size ? nd->pool_size : info.mem_total_bytes;
-	ioc.mem_free_bytes = nd->has_reserved_pool ?
-			     READ_ONCE(nd->mem_free_bytes) : info.mem_free_bytes;
+	{
+		u64 cap_total = 0ULL;
+		u64 cap_free = 0ULL;
+		bool managed = npu_mem_query_capacity(nd, &cap_total, &cap_free);
+
+		ioc.mem_total_bytes = cap_total ? cap_total : info.mem_total_bytes;
+		ioc.mem_free_bytes  = managed ? cap_free : info.mem_free_bytes;
+	}
 	memset(&bus, 0, sizeof(bus));
 	if (nd->transport && nd->transport->get_bus_telemetry)
 		nd->transport->get_bus_telemetry(nd, &bus);

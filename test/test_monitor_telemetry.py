@@ -401,7 +401,7 @@ static void env_init(void)
 	g_nd.transport = &g_tr;
 	g_nd.ldev = &g_ldev;
 	g_nd.num_cores = 2u;
-	g_nd.has_reserved_pool = true;
+	npu_mem_backend_init_kind(&g_nd, NPU_MEM_KIND_CARVEOUT, false, false, NULL);
 	g_nd.pool_size = 0x20000000ULL;
 	g_nd.mem_free_bytes = 0x1F000000ULL;
 	mutex_init(&g_nd.obj_lock);
@@ -629,7 +629,7 @@ int main(void)
 	CHECK("telemetry_unused_cores_zero",
 	      t.cores[2].busy_cycles == 0ULL && t.cores[7].completed_jobs == 0ULL);
 
-	g_nd.has_reserved_pool = false;
+	npu_mem_backend_init_kind(&g_nd, NPU_MEM_KIND_DMA_COHERENT, false, false, NULL);
 	{
 		u64 saved_pool = g_nd.pool_size;
 		g_nd.pool_size = 0ULL;
@@ -640,7 +640,7 @@ int main(void)
 		      rc == 0 && t.mem_total_bytes == 111ULL && t.mem_free_bytes == 222ULL);
 		g_nd.pool_size = saved_pool;
 	}
-	g_nd.has_reserved_pool = true;
+	npu_mem_backend_init_kind(&g_nd, NPU_MEM_KIND_CARVEOUT, false, false, NULL);
 
 	g_nd.transport = &g_tr_no_bus;
 	t.abi_version = NPU_UAPI_ABI_VERSION;
@@ -1431,6 +1431,8 @@ long npu_ioctl_bo_destroy(struct npu_file *nf, unsigned long a) { (void)nf; (voi
 long npu_ioctl_bo_map(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_bo_sync(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_bo_sync_v4(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x413; }
+long npu_ioctl_bo_import_dmabuf(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x414; }
+long npu_ioctl_bo_export_dmabuf(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x415; }
 long npu_ioctl_bo_write(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x416; }
 long npu_ioctl_bo_read(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x417; }
 long npu_ioctl_bo_query(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0x418; }

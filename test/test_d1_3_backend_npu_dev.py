@@ -743,8 +743,8 @@ int main(void)
           ext->mem_write != NULL &&
           ext->mem_read != NULL &&
           ext->mem_import_userptr != NULL &&
-          ext->mem_import_dmabuf == NULL &&
-          ext->mem_export_dmabuf == NULL);
+          ext->mem_import_dmabuf != NULL &&
+          ext->mem_export_dmabuf != NULL);
 
     /* 2. UAPI v4 acceptance + legacy v3 rejection + ENOTTY mapping */
     {

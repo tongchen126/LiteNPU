@@ -192,10 +192,10 @@ static bool runner_mem_kind_needs_host_sync(litenpu_mem_kind_t kind)
     switch (kind) {
     case LITENPU_MEM_KIND_HOST_VISIBLE:
     case LITENPU_MEM_KIND_IMPORTED_USERPTR:
+    case LITENPU_MEM_KIND_IMPORTED_DMABUF:
         return true;
     case LITENPU_MEM_KIND_ONCHIP:
     case LITENPU_MEM_KIND_DEVICE_ONLY:
-    case LITENPU_MEM_KIND_IMPORTED_DMABUF:
     case LITENPU_MEM_KIND_MODEL_OWNED:
     default:
         return false;
@@ -204,14 +204,22 @@ static bool runner_mem_kind_needs_host_sync(litenpu_mem_kind_t kind)
 
 static uint8_t runner_cache_bo_kind_tag(const litenpu_bo_t *bo)
 {
+    const litenpu_bo_t *root;
     uint8_t tag;
 
     if (bo == NULL) {
         return 0u;
     }
+    root = litenpu_bo_root_const(bo);
     tag = (uint8_t)((uint32_t)litenpu_bo_memory_kind(bo) & 0x0Fu);
     if (litenpu_bo_is_imported(bo)) {
         tag |= 0x80u;
+    }
+    if ((litenpu_bo_alloc_flags(bo) & (uint32_t)LITENPU_BO_IMPORT_FLAG_WRITE) != 0u) {
+        tag |= 0x40u;
+    }
+    if (root != NULL && root->mem_ext_owned != 0u) {
+        tag |= 0x20u;
     }
     return tag;
 }
@@ -228,10 +236,18 @@ static int runner_validate_device_resident_bo_admission(
     uint32_t                                num_inputs,
     uint32_t                                num_outputs)
 {
+    litenpu_mem_kind_t bo_kind;
+
     if (host_data != NULL) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (litenpu_bo_memory_kind(bo) != LITENPU_MEM_KIND_DEVICE_ONLY) {
+    bo_kind = litenpu_bo_memory_kind(bo);
+    if (bo_kind != LITENPU_MEM_KIND_DEVICE_ONLY &&
+        bo_kind != LITENPU_MEM_KIND_IMPORTED_DMABUF) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (bo_kind == LITENPU_MEM_KIND_IMPORTED_DMABUF &&
+        runner->caps.mem_is_device_local != 0u) {
         return LITENPU_ERR_UNSUPPORTED_OP;
     }
     if (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
@@ -615,6 +631,9 @@ int runner_validate_io(
                 if (adm_rc != LITENPU_OK) {
                     return adm_rc;
                 }
+            } else if (bo_kind == LITENPU_MEM_KIND_IMPORTED_USERPTR &&
+                       runner->caps.mem_is_device_local != 0u) {
+                return LITENPU_ERR_UNSUPPORTED_OP;
             }
         } else if (inputs[i].data == NULL && logical_b > 0u) {
             return (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT)
@@ -665,6 +684,12 @@ int runner_validate_io(
                     false, NULL, num_inputs, num_outputs);
                 if (adm_rc != LITENPU_OK) {
                     return adm_rc;
+                }
+            } else if (bo_kind == LITENPU_MEM_KIND_IMPORTED_USERPTR) {
+                if (runner->caps.mem_is_device_local != 0u ||
+                    (litenpu_bo_alloc_flags(bo) &
+                     (uint32_t)LITENPU_BO_IMPORT_FLAG_WRITE) == 0u) {
+                    return LITENPU_ERR_UNSUPPORTED_OP;
                 }
             }
         } else if (outputs[i].data == NULL && logical_b > 0u) {
@@ -1619,6 +1644,7 @@ int runner_prime_direct_output_bo(
     litenpu_bo_t     *bo,
     uint32_t          bytes)
 {
+    const litenpu_bo_t *root;
     litenpu_mem_kind_t bo_kind;
 
     if (runner == NULL || runner->dev == NULL || bo == NULL || bytes == 0u) {
@@ -1628,7 +1654,15 @@ int runner_prime_direct_output_bo(
     if (!runner_mem_kind_needs_host_sync(bo_kind)) {
         return LITENPU_OK;
     }
-    if (!litenpu_bo_is_imported(bo)) {
+    /*
+     * Only legacy `litenpu_bo_import_external()` BOs (`mem_ext_owned == 0`)
+     * need TO_DEV priming to lazily register their slab on mock/shared backends.
+     * `IMPORTED_USERPTR` and `IMPORTED_DMABUF` (`mem_ext_owned == 1`) already
+     * own backend handles at import time and receive their normal FROM_DEV
+     * cache sync on completion (unless coherent_io).
+     */
+    root = litenpu_bo_root_const(bo);
+    if (root == NULL || root->is_imported == 0u || root->mem_ext_owned != 0u) {
         return LITENPU_OK;
     }
     return litenpu_bo_sync_range(runner->dev, bo, 0ULL, (uint64_t)bytes,
@@ -2009,15 +2043,14 @@ static bool runner_direct_io_eligible_uncached(
                 }
             }
         } else if (runner_mem_kind_is_device_resident(bo_kind)) {
-            litenpu_bo_alloc_caps_t bo_caps;
-
             /*
-             * D1.7 + L1.2b (ADR-0016 §3): enable positive direct-IO fastpath
-             * for LITENPU_MEM_KIND_DEVICE_ONLY native contiguous RAW BOs
-             * (root or aligned subview) with zero host staging and zero host
-             * sync. Keep IMPORTED_DMABUF rejected until Stage 2B.
+             * D1.7 + D2B.5c (ADR-0016 §3 / ADR-0019): direct-IO fastpath for
+             * `DEVICE_ONLY` (zero host staging, zero host sync) and shared-memory
+             * `IMPORTED_DMABUF` (zero host staging, physical cache sync preserved
+             * unless coherent_io).
              */
-            if (bo_kind != LITENPU_MEM_KIND_DEVICE_ONLY) {
+            if (bo_kind != LITENPU_MEM_KIND_DEVICE_ONLY &&
+                bo_kind != LITENPU_MEM_KIND_IMPORTED_DMABUF) {
                 return false;
             }
             if (litenpu_runner_forces_cpu(runner) ||
@@ -2042,7 +2075,8 @@ static bool runner_direct_io_eligible_uncached(
             if (bo->is_subview != 0u) {
                 const litenpu_bo_t *parent = bo->parent;
                 if (parent == NULL || parent->in_use == 0u ||
-                    litenpu_bo_memory_kind(parent) != LITENPU_MEM_KIND_DEVICE_ONLY ||
+                    litenpu_bo_memory_kind(parent) != bo_kind ||
+                    parent->host_ptr != NULL ||
                     (parent->owner_dev != NULL && parent->owner_dev != runner->dev) ||
                     bo->sub_offset > parent->size_bytes ||
                     bo->size_bytes > (parent->size_bytes - bo->sub_offset) ||
@@ -2050,20 +2084,43 @@ static bool runner_direct_io_eligible_uncached(
                     return false;
                 }
             }
-            litenpu_drv_memzero(&bo_caps, sizeof(bo_caps));
-            if (litenpu_bo_alloc_caps(runner->dev, &bo_caps) != LITENPU_OK ||
-                (bo_caps.caps & (uint32_t)LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO) == 0u) {
+            if (bo_kind == LITENPU_MEM_KIND_DEVICE_ONLY) {
+                litenpu_bo_alloc_caps_t bo_caps;
+                litenpu_drv_memzero(&bo_caps, sizeof(bo_caps));
+                if (litenpu_bo_alloc_caps(runner->dev, &bo_caps) != LITENPU_OK ||
+                    (bo_caps.caps & (uint32_t)LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO) == 0u) {
+                    return false;
+                }
+            } else {
+                const litenpu_backend_mem_ext_ops_t *ext =
+                    litenpu_backend_mem_ext_lookup(runner->dev->ops);
+                if (runner->caps.mem_is_device_local != 0u ||
+                    ext == NULL || ext->mem_import_dmabuf == NULL) {
+                    return false;
+                }
+            }
+        } else {
+            if (bo_kind == LITENPU_MEM_KIND_IMPORTED_USERPTR) {
+                if (runner->caps.mem_is_device_local != 0u) {
+                    return false;
+                }
+                if (is_output &&
+                    (litenpu_bo_alloc_flags(bo) &
+                     (uint32_t)LITENPU_BO_IMPORT_FLAG_WRITE) == 0u) {
+                    return false;
+                }
+            }
+            if (bo->host_ptr == NULL ||
+                (uintptr_t)bo->host_ptr < (uintptr_t)info->arena_offset) {
                 return false;
             }
-        } else if (bo->host_ptr == NULL ||
-                   (uintptr_t)bo->host_ptr < (uintptr_t)info->arena_offset) {
-            return false;
         }
     }
     if (runner_bo_aliases_slot_pool(runner, bo)) {
         return false;
     }
     if (litenpu_bo_is_imported(bo) &&
+        litenpu_bo_root_const(bo)->mem_ext_owned == 0u &&
         (eff_bytes < (uint32_t)LITENPU_ALIGN_BYTES ||
          (eff_bytes & ((uint32_t)LITENPU_ALIGN_BYTES - 1u)) != 0u)) {
         return false;

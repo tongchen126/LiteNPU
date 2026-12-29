@@ -94,7 +94,9 @@ typedef struct {
 typedef struct {
     const litenpu_device_t       *dev;
     uint8_t                       in_use;
-    uint8_t                       reserved[7];
+    uint8_t                       reserved[3];
+    uint32_t                      sync_caps;
+    litenpu_sched_sync_stats_t    sync_stats;
     sched_ring_reuse_counters_t   counters;
     sched_ring_reuse_core_entry_t cores[LITENPU_MAX_CORES];
 } sched_ring_reuse_dev_slot_t;
@@ -236,6 +238,79 @@ static LITENPU_SCHED_MAYBE_UNUSED void sched_ring_reuse_reset_counters(
 
     if (rslot != NULL) {
         litenpu_drv_memzero(&rslot->counters, sizeof(rslot->counters));
+    }
+}
+
+void litenpu_sched_set_device_sync_caps(
+    const litenpu_device_t *dev,
+    uint32_t                sync_caps)
+{
+    sched_ring_reuse_dev_slot_t *rslot;
+
+    if (dev == NULL) {
+        return;
+    }
+    rslot = sched_ring_reuse_slot_get(dev, true, false);
+    if (rslot != NULL) {
+        litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+        rslot->sync_caps = sync_caps;
+        litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
+    }
+}
+
+uint32_t litenpu_sched_get_device_sync_caps(const litenpu_device_t *dev)
+{
+    uint32_t caps = 0u;
+    sched_ring_reuse_dev_slot_t *rslot;
+
+    if (dev == NULL) {
+        return 0u;
+    }
+    caps = litenpu_drv_backend_sync_caps(dev->ops);
+    rslot = sched_ring_reuse_slot_get(dev, false, false);
+    if (rslot != NULL) {
+        litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+        caps |= rslot->sync_caps;
+        litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
+    }
+    return caps;
+}
+
+bool litenpu_sched_get_sync_stats(
+    const litenpu_device_t     *dev,
+    litenpu_sched_sync_stats_t *out)
+{
+    sched_ring_reuse_dev_slot_t *rslot;
+
+    if (out == NULL) {
+        return false;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    if (dev == NULL) {
+        return false;
+    }
+    rslot = sched_ring_reuse_slot_get(dev, false, false);
+    if (rslot == NULL) {
+        return false;
+    }
+    litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+    *out = rslot->sync_stats;
+    litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
+    return true;
+}
+
+void litenpu_sched_reset_sync_stats(const litenpu_device_t *dev)
+{
+    sched_ring_reuse_dev_slot_t *rslot;
+
+    if (dev == NULL) {
+        return;
+    }
+    rslot = sched_ring_reuse_slot_get(dev, false, false);
+    if (rslot != NULL) {
+        litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+        litenpu_drv_memzero(&rslot->sync_stats, sizeof(rslot->sync_stats));
+        litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
     }
 }
 
@@ -508,6 +583,33 @@ static void sched_track_inline_set_base(
     }
 }
 
+static void sched_sync_stats_note_ring_sync(
+    const litenpu_device_t *dev,
+    uint64_t                calls,
+    uint64_t                bytes,
+    bool                    is_whole_cache,
+    bool                    is_no_flush,
+    bool                    wrap_coalesced)
+{
+    sched_ring_reuse_dev_slot_t *rslot = sched_ring_reuse_slot_get(dev, true, false);
+
+    if (rslot == NULL) {
+        return;
+    }
+    litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+    rslot->sync_stats.ring_sync_calls += calls;
+    rslot->sync_stats.ring_sync_bytes += bytes;
+    if (is_whole_cache) {
+        rslot->sync_stats.ring_whole_cache_flushes += calls;
+    } else if (is_no_flush) {
+        rslot->sync_stats.ring_coherent_skipped += 1ULL;
+    }
+    if (wrap_coalesced) {
+        rslot->sync_stats.ring_wrap_coalesced += 1ULL;
+    }
+    litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
+}
+
 static int sched_sync_ring_range_locked(
     litenpu_device_t     *dev,
     litenpu_core_state_t *core,
@@ -516,20 +618,36 @@ static int sched_sync_ring_range_locked(
 {
     uint32_t start_slot = start_wptr & core->ring_mask;
     uint32_t first_cnt;
+    uint64_t total_bytes;
+    uint32_t sync_caps;
+    bool     is_whole_cache;
+    bool     is_no_flush;
     int rc;
 
     if (emit_count == 0u) {
         return LITENPU_OK;
     }
 
+    total_bytes    = (uint64_t)emit_count * (uint64_t)LP_HWD_BYTES;
+    sync_caps      = litenpu_sched_get_device_sync_caps(dev);
+    is_whole_cache = ((sync_caps & (uint32_t)LITENPU_SYNC_CAP_TO_FULL_CACHE) != 0u);
+    is_no_flush    = ((sync_caps &
+                       ((uint32_t)LITENPU_SYNC_CAP_COHERENT_NO_FLUSH |
+                        (uint32_t)LITENPU_SYNC_CAP_UNCACHED_NO_FLUSH)) != 0u);
+
     if ((start_slot + emit_count) <= core->ring_size) {
-        return dev->ops->mem_sync64(
+        rc = dev->ops->mem_sync64(
             dev->bctx,
             core->ring_dev_addr + ((uint64_t)start_slot * (uint64_t)LP_HWD_BYTES),
             &core->ring_host[start_slot],
-            (uint64_t)emit_count * (uint64_t)LP_HWD_BYTES,
+            total_bytes,
             LITENPU_SYNC_TO_DEV
         );
+        if (rc == LITENPU_OK) {
+            sched_sync_stats_note_ring_sync(
+                dev, 1ULL, total_bytes, is_whole_cache, is_no_flush, false);
+        }
+        return rc;
     }
 
     first_cnt = core->ring_size - start_slot;
@@ -543,19 +661,25 @@ static int sched_sync_ring_range_locked(
     if (rc != LITENPU_OK) {
         return rc;
     }
-    if ((litenpu_drv_backend_sync_caps(dev->ops) &
-         LITENPU_SYNC_CAP_TO_FULL_CACHE) != 0u) {
-        /* First call already performed whole-cache maintenance covering both spans. */
+    if (is_whole_cache || is_no_flush) {
+        /* First call already performed whole-cache maintenance (or ordering fence) covering both spans. */
+        sched_sync_stats_note_ring_sync(
+            dev, 1ULL, total_bytes, is_whole_cache, is_no_flush, true);
         return LITENPU_OK;
     }
 
-    return dev->ops->mem_sync64(
+    rc = dev->ops->mem_sync64(
         dev->bctx,
         core->ring_dev_addr,
         &core->ring_host[0],
         (uint64_t)(emit_count - first_cnt) * (uint64_t)LP_HWD_BYTES,
         LITENPU_SYNC_TO_DEV
     );
+    if (rc == LITENPU_OK) {
+        sched_sync_stats_note_ring_sync(
+            dev, 2ULL, total_bytes, false, false, false);
+    }
+    return rc;
 }
 
 static uint8_t sched_ring_reuse_compute_set_base_mask(
@@ -1057,6 +1181,11 @@ static int sched_emit_job_to_ring_locked(
     } else {
         dev->ops->reg_write32(dev->bctx, core_id, LITENPU_REG_CMDQ_WPTR, cur_wptr);
     }
+    if (rslot != NULL) {
+        litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+        rslot->sync_stats.ring_submits += 1ULL;
+        litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
+    }
 
     return LITENPU_OK;
 }
@@ -1239,6 +1368,11 @@ static int sched_stream_feed_locked(litenpu_device_t *dev, uint32_t core_id)
             }
         } else {
             dev->ops->reg_write32(dev->bctx, core_id, LITENPU_REG_CMDQ_WPTR, cur_wptr);
+        }
+        if (rslot != NULL) {
+            litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+            rslot->sync_stats.ring_submits += 1ULL;
+            litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
         }
     }
 

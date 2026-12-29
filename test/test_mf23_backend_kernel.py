@@ -2922,7 +2922,7 @@ int main(void)
 		void *kv = NULL;
 		int prc;
 		pnd->transport = &g_tr;
-		pnd->has_reserved_pool = true;
+		npu_mem_backend_init_kind(pnd, NPU_MEM_KIND_CARVEOUT, false, false, NULL);
 		pnd->pool_size = (u64)sizeof(pool_mem);
 		pnd->pool_vaddr = pool_mem;
 		pnd->pool_phys_base = 0x20000000ULL;

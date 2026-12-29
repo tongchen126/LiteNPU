@@ -1689,9 +1689,8 @@ static int ku_setup(struct npu_dev **nd_out, struct npu_file **nf_out, u32 num_c
     nd->transport = &g_ku_transport;
     nd->num_cores = num_cores;
     nd->num_irqs = 0u;
-    nd->has_reserved_pool = false;
     nd->pool_size = 0ULL;
-    nd->mem_is_device_local = 1u;
+    npu_mem_backend_init_kind(nd, NPU_MEM_KIND_VRAM, false, true, NULL);
     kref_init(&nd->refcount);
     mutex_init(&nd->obj_lock);
     idr_init(&nd->bo_idr);

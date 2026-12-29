@@ -346,15 +346,51 @@ typedef struct litenpu_backend_registration {
  * the first range with a non-NULL host pointer (when one exists) as carrier;
  * NULL-host/zero-size calls still issue the ordering fence without cache
  * maintenance on backends that require a host span.
+ *
+ * Stage 2B D2B.5b additive flags (ADR-0019 §5, zero v1 layout change):
+ *   - `LITENPU_SYNC_CAP_KERNEL_SUBMIT_TO_FULL`: kernel `SUBMIT` guarantees 1x
+ *     post-CommandRing-write / pre-doorbell whole-cache TO_DEV flush covering
+ *     all bound inputs + CommandRing; userspace submit-bound range_sync TO_DEV
+ *     may be suppressed while standalone non-submit syncs still execute.
+ *   - `LITENPU_SYNC_CAP_KERNEL_WAIT_FROM_FULL`: kernel `WAIT` guarantees 1x
+ *     post-fence whole-cache FROM_DEV flush covering all bound outputs + state;
+ *     userspace wait-bound range_sync FROM_DEV may be suppressed while
+ *     standalone non-submit syncs still execute.
+ *   - `LITENPU_SYNC_CAP_UNCACHED_NO_FLUSH`: reserved for future Stage R2
+ *     uncached/WC memory aliases (ordering fence only, 0 cache flushes).
+ *   - `LITENPU_SYNC_CAP_COHERENT_NO_FLUSH`: hardware DMA-coherent memory
+ *     (0 whole-cache flushes needed).
+ *   - `LITENPU_SYNC_CAP_DYNAMIC_QUERY`: backend provides a per-instance
+ *     `LITENPU_BACKEND_SYNC_QUERY_SECTION` hook reporting the live device's
+ *     `litenpu_sync_model_t` and effective `LITENPU_SYNC_CAP_*` bitmask.
  */
-#define LITENPU_SYNC_CAP_TO_FULL_CACHE    (1u << 0)
-#define LITENPU_SYNC_CAP_FROM_FULL_CACHE  (1u << 1)
-#define LITENPU_BACKEND_SYNC_CAPS_SECTION "litenpu_reg_backend_sync_caps"
+#define LITENPU_SYNC_CAP_TO_FULL_CACHE         (1u << 0)
+#define LITENPU_SYNC_CAP_FROM_FULL_CACHE       (1u << 1)
+#define LITENPU_SYNC_CAP_KERNEL_SUBMIT_TO_FULL (1u << 2)
+#define LITENPU_SYNC_CAP_KERNEL_WAIT_FROM_FULL (1u << 3)
+#define LITENPU_SYNC_CAP_UNCACHED_NO_FLUSH     (1u << 4)
+#define LITENPU_SYNC_CAP_COHERENT_NO_FLUSH     (1u << 5)
+#define LITENPU_SYNC_CAP_DYNAMIC_QUERY         (1u << 6)
+#define LITENPU_BACKEND_SYNC_CAPS_SECTION      "litenpu_reg_backend_sync_caps"
 
 typedef struct litenpu_backend_sync_caps_registration {
     const litenpu_backend_ops_t *ops;
     uint32_t                     sync_caps;
 } litenpu_backend_sync_caps_registration_t;
+
+typedef enum {
+    LITENPU_SYNC_MODEL_PER_BO      = 0,
+    LITENPU_SYNC_MODEL_WHOLE_CACHE = 1,
+    LITENPU_SYNC_MODEL_UNCACHED    = 2, /* Reserved for Stage R2 */
+    LITENPU_SYNC_MODEL_COHERENT    = 3
+} litenpu_sync_model_t;
+
+#define LITENPU_BACKEND_SYNC_QUERY_SECTION "litenpu_reg_backend_sync_query"
+
+typedef struct litenpu_backend_sync_query_registration {
+    const litenpu_backend_ops_t *ops;
+    uint32_t (*query_sync_caps)(void *bctx, litenpu_sync_model_t *model_out);
+} litenpu_backend_sync_query_registration_t;
 
 /* Public BO Flags, Capability Mirror & Explicit Memory-Kind Enum (`LITENPU_1.1` / ADR-0016) ---- */
 
@@ -550,7 +586,7 @@ typedef struct litenpu_backend_mem_ext_ops {
         litenpu_dev_addr_t *dev_addr_out,
         void              **mem_handle_out);
 
-    /* Stage 2B extension hooks (NULL / `LITENPU_ERR_UNSUPPORTED_OP` until Stage 2B). */
+    /* Stage 2B internal DMA-BUF hooks (ADR-0019; internal-only, never exported publicly). */
     int  (*mem_import_dmabuf)(
         void               *backend_ctx,
         int                 fd,

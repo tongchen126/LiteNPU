@@ -38,6 +38,7 @@ REUSE_SOC_DIR=""
 ONNX_PATH=""
 SAMPLES_N="4"
 DMA_POOL_MB="64"
+DMA_POOL_MODE="carveout"
 BAUDRATE="115200"
 
 HAS_CSR_CSV=0
@@ -84,6 +85,9 @@ Model & Linux Bundle Options:
   --samples <N>                Number of golden samples in samples.bin (default: 4).
   --dma-pool-mb <MB>           Device-Tree reserved-memory zero-copy NPU DMA pool
                                size in MiB (default: 64).
+  --dma-pool-mode <MODE>       Reserved-memory binding mode: 'carveout' (no-map,
+                               default) or 'cma' (shared-dma-pool, reusable; also
+                               layers configs/linux_rv32_litex_cma_dmabuf.config).
   --baudrate <N>               LiteUART serial console baudrate in DT bootargs
                                (default: 115200).
 
@@ -188,6 +192,15 @@ while [[ $# -gt 0 ]]; do
             DMA_POOL_MB="${1#*=}"
             shift
             ;;
+        --dma-pool-mode)
+            require_arg "$#" "$1"
+            DMA_POOL_MODE="$2"
+            shift 2
+            ;;
+        --dma-pool-mode=*)
+            DMA_POOL_MODE="${1#*=}"
+            shift
+            ;;
         --baudrate)
             require_arg "$#" "$1"
             BAUDRATE="$2"
@@ -262,6 +275,11 @@ done
 PYTHON_BIN="${PYTHON_BIN:-python3}"
 if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v python3)"
+fi
+
+if [[ "${DMA_POOL_MODE}" != "carveout" && "${DMA_POOL_MODE}" != "cma" ]]; then
+    echo "Error: invalid --dma-pool-mode '${DMA_POOL_MODE}' (expected 'carveout' or 'cma')." >&2
+    exit 1
 fi
 
 if [[ -z "${REUSE_SOC_DIR}" ]]; then
@@ -442,6 +460,7 @@ if [[ "${SKIP_LINUX_IMAGE}" -eq 1 ]]; then
             --soc-json "${OUT_DIR}/soc.json"
             --out-dts "${OUT_DIR}/rv32.dts"
             --dma-pool-mb "${DMA_POOL_MB}"
+            --dma-pool-mode "${DMA_POOL_MODE}"
             --baudrate "${BAUDRATE}"
         )
         if command -v dtc >/dev/null 2>&1; then
@@ -473,8 +492,13 @@ read -r SOC_MAIN_RAM_BASE_HEX SOC_DTB_ADDR_HEX <<< "${SOC_OPENSBI_ADDRS}"
 export PYTHON_BIN
 
 SYS_ENV_FILE="${OUT_DIR}/sys_images.env"
+SYS_ENABLE_CMA_DMABUF="${LITENPU_RISCV_ENABLE_CMA_DMABUF:-0}"
+if [[ "${DMA_POOL_MODE}" == "cma" ]]; then
+    SYS_ENABLE_CMA_DMABUF="1"
+fi
 LITENPU_OPENSBI_JUMP_ADDR="${LITENPU_OPENSBI_JUMP_ADDR:-${SOC_MAIN_RAM_BASE_HEX}}" \
 LITENPU_OPENSBI_FDT_ADDR="${LITENPU_OPENSBI_FDT_ADDR:-${SOC_DTB_ADDR_HEX}}" \
+LITENPU_RISCV_ENABLE_CMA_DMABUF="${SYS_ENABLE_CMA_DMABUF}" \
     "${SCRIPT_DIR}/build_system_images.sh" --out-env "${SYS_ENV_FILE}"
 # shellcheck disable=SC1090
 source "${SYS_ENV_FILE}"
@@ -671,19 +695,21 @@ PY
     --out-dts "${OUT_DIR}/rv32.dts" \
     --out-dtb "${OUT_DIR}/rv32.dtb" \
     --dma-pool-mb "${DMA_POOL_MB}" \
+    --dma-pool-mode "${DMA_POOL_MODE}" \
     --baudrate "${BAUDRATE}" \
     --initrd-start "${INITRD_START_HEX}" \
     --initrd-file "${OUT_DIR}/rootfs.cpio.gz"
 
-"${PYTHON_BIN}" - "${OUT_DIR}" "${DMA_POOL_MB}" "${OPENSBI_JUMP_ADDR:-0x40000000}" "${OPENSBI_FDT_ADDR:-0x40ef0000}" <<'PY'
+"${PYTHON_BIN}" - "${OUT_DIR}" "${DMA_POOL_MB}" "${DMA_POOL_MODE}" "${OPENSBI_JUMP_ADDR:-0x40000000}" "${OPENSBI_FDT_ADDR:-0x40ef0000}" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
 dma_pool_mb = int(sys.argv[2])
-opensbi_jump_addr = int(sys.argv[3], 0)
-opensbi_fdt_addr = int(sys.argv[4], 0)
+dma_pool_mode = sys.argv[3]
+opensbi_jump_addr = int(sys.argv[4], 0)
+opensbi_fdt_addr = int(sys.argv[5], 0)
 
 soc = json.loads((out_dir / "soc.json").read_text(encoding="utf-8"))
 main_ram_base = int(soc["memories"]["main_ram"]["base"])
@@ -717,8 +743,13 @@ if dtb_sz >= 0x00010000:
 if opensbi_sz >= 0x00100000:
     raise SystemExit(f"Error: opensbi.bin ({opensbi_sz} B) exceeds 0x00100000 slot before rootfs.cpio.gz.")
 
-pool_bytes = min(dma_pool_mb * 1024 * 1024, main_ram_size // 4) & ~0xFFF
-pool_base = main_ram_base + main_ram_size - pool_bytes
+if dma_pool_mode == "cma":
+    cma_align = 4 * 1024 * 1024
+    pool_bytes = min(dma_pool_mb * 1024 * 1024, main_ram_size // 4) & ~(cma_align - 1)
+    pool_base = (main_ram_base + main_ram_size - pool_bytes) & ~(cma_align - 1)
+else:
+    pool_bytes = min(dma_pool_mb * 1024 * 1024, main_ram_size // 4) & ~0xFFF
+    pool_base = main_ram_base + main_ram_size - pool_bytes
 if initrd_addr + initrd_sz > pool_base:
     raise SystemExit(
         f"Error: rootfs.cpio.gz [0x{initrd_addr:08x}, 0x{initrd_addr + initrd_sz:08x}) "

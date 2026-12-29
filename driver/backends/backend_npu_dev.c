@@ -60,6 +60,8 @@ LITENPU_STATIC_ASSERT(sizeof(struct npu_ioc_bo_rw) == 48u, npu_dev_bo_rw_size_48
 LITENPU_STATIC_ASSERT(sizeof(struct npu_ioc_bo_query) == 64u, npu_dev_bo_query_size_64);
 LITENPU_STATIC_ASSERT(sizeof(struct npu_ioc_bo_import_userptr) == 40u,
                       npu_dev_bo_import_userptr_size_40);
+LITENPU_STATIC_ASSERT(sizeof(struct npu_ioc_bo_dmabuf) == 16u,
+                      npu_dev_bo_dmabuf_size_16);
 
 static const litenpu_backend_ops_t         g_npu_dev_ops;
 static const litenpu_backend_mem_ext_ops_t g_npu_dev_mem_ext_ops;
@@ -78,6 +80,8 @@ typedef struct {
     void              *host_ptr;
     size_t             mmap_len;
     uint64_t           bo_size;
+    uint64_t           alloc_size;
+    uint64_t           align;
     litenpu_mem_kind_t memory_kind;
     uint32_t           uapi_flags;
     bool               in_use;
@@ -103,6 +107,8 @@ typedef struct {
     struct npu_ioc_device_info dev_info;
     struct npu_ioc_hw_info     hw_info;
     bool                       hw_info_valid;
+    litenpu_sync_model_t       sync_model;
+    uint32_t                   sync_caps;
     npu_dev_bo_rec_t          *bos;
     uint32_t                   bos_cap;
     uint32_t                   bos_high;
@@ -1543,6 +1549,67 @@ LITENPU_API int litenpu_monitor_query_clients(
 
 /* Backend Lifecycle & Topology Ops ------------------------------------------------------------- */
 
+static void npu_dev_refresh_sync_caps_locked(npu_dev_ctx_t *ctx)
+{
+    char safe_name[sizeof(ctx->dev_info.name) + 1u];
+
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->dev_info.mem_is_device_local != 0u) {
+        /* Discrete PCIe VRAM always requires exact per-BO H2C/C2H DMA sync. */
+        ctx->sync_model = LITENPU_SYNC_MODEL_PER_BO;
+        ctx->sync_caps  = 0u;
+        return;
+    }
+
+    memcpy(safe_name, ctx->dev_info.name, sizeof(ctx->dev_info.name));
+    safe_name[sizeof(ctx->dev_info.name)] = '\0';
+
+    if (strstr(safe_name, "[wc]") != NULL) {
+        /*
+         * Kernel driver guarantees 2-point whole-cache coalescing (D2B.5b):
+         *   Point 1: 1x TO_DEV whole-cache flush after CommandRing write, before doorbell.
+         *   Point 2: 1x FROM_DEV whole-cache flush after HW fence completion.
+         */
+        ctx->sync_model = LITENPU_SYNC_MODEL_WHOLE_CACHE;
+        ctx->sync_caps  = (uint32_t)(LITENPU_SYNC_CAP_TO_FULL_CACHE |
+                                     LITENPU_SYNC_CAP_FROM_FULL_CACHE |
+                                     LITENPU_SYNC_CAP_KERNEL_SUBMIT_TO_FULL |
+                                     LITENPU_SYNC_CAP_KERNEL_WAIT_FROM_FULL);
+    } else if (strstr(safe_name, "[uc]") != NULL) {
+        /* Reserved for future Stage R2 uncached control/data aliases. */
+        ctx->sync_model = LITENPU_SYNC_MODEL_UNCACHED;
+        ctx->sync_caps  = (uint32_t)LITENPU_SYNC_CAP_UNCACHED_NO_FLUSH;
+    } else if (strstr(safe_name, "[coh]") != NULL) {
+        ctx->sync_model = LITENPU_SYNC_MODEL_COHERENT;
+        ctx->sync_caps  = (uint32_t)LITENPU_SYNC_CAP_COHERENT_NO_FLUSH;
+    } else {
+        ctx->sync_model = LITENPU_SYNC_MODEL_PER_BO;
+        ctx->sync_caps  = 0u;
+    }
+}
+
+static uint32_t npu_dev_query_sync_caps(
+    void                 *bctx,
+    litenpu_sync_model_t *model_out)
+{
+    npu_dev_ctx_t *ctx = (npu_dev_ctx_t *)bctx;
+    uint32_t caps = 0u;
+    litenpu_sync_model_t model = LITENPU_SYNC_MODEL_PER_BO;
+
+    if (ctx != NULL) {
+        pthread_mutex_lock(&ctx->lock);
+        caps  = ctx->sync_caps;
+        model = ctx->sync_model;
+        pthread_mutex_unlock(&ctx->lock);
+    }
+    if (model_out != NULL) {
+        *model_out = model;
+    }
+    return caps;
+}
+
 static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_out)
 {
     int fd = -1;
@@ -1606,6 +1673,7 @@ static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_ou
         close(fd);
         return LITENPU_ERR_BAD_ABI;
     }
+    npu_dev_refresh_sync_caps_locked(ctx);
 
     {
         int hi_errno = 0;
@@ -1956,6 +2024,8 @@ static int npu_dev_track_bo_ex(
     rec->host_ptr    = host_ptr;
     rec->mmap_len    = mmap_len;
     rec->bo_size     = bo_size;
+    rec->alloc_size  = LITENPU_PAD64(bo_size);
+    rec->align       = (uint64_t)LITENPU_ALIGN_BYTES;
     rec->memory_kind = memory_kind;
     rec->uapi_flags  = uapi_flags;
     rec->in_use      = true;
@@ -2026,6 +2096,8 @@ static void npu_dev_unlink_bo_slot_locked(
     rec->host_ptr    = NULL;
     rec->mmap_len    = 0u;
     rec->bo_size     = 0ULL;
+    rec->alloc_size  = 0ULL;
+    rec->align       = 0ULL;
     rec->memory_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
     rec->uapi_flags  = 0u;
     rec->hash_next   = 0u;
@@ -2501,6 +2573,7 @@ static int npu_dev_mem_rw_common(
     uint32_t idx = 0u;
     uint32_t bo_handle = 0u;
     uint64_t bo_size = 0ULL;
+    litenpu_mem_kind_t bo_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
     bool found;
     struct npu_ioc_bo_rw rw_ioc;
     unsigned long req;
@@ -2533,10 +2606,14 @@ static int npu_dev_mem_rw_common(
     if (found) {
         bo_handle = ctx->bos[idx].handle;
         bo_size   = ctx->bos[idx].bo_size;
+        bo_kind   = ctx->bos[idx].memory_kind;
     }
     pthread_mutex_unlock(&ctx->lock);
     if (!found) {
         return LITENPU_ERR_NOT_FOUND;
+    }
+    if (bo_kind == LITENPU_MEM_KIND_IMPORTED_DMABUF) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
     if (bo_offset > bo_size || size_bytes > (bo_size - bo_offset)) {
         return LITENPU_ERR_BOUNDS;
@@ -2706,6 +2783,180 @@ static int npu_dev_mem_import_userptr(
     return LITENPU_OK;
 }
 
+static int npu_dev_mem_import_dmabuf(
+    void               *backend_ctx,
+    int                 fd,
+    uint32_t            flags,
+    uint64_t           *size_out,
+    litenpu_dev_addr_t *dev_addr_out,
+    void              **mem_handle_out)
+{
+    npu_dev_ctx_t *ctx = (npu_dev_ctx_t *)backend_ctx;
+    struct npu_ioc_bo_dmabuf imp_ioc;
+    struct npu_ioc_bo_query q_ioc;
+    struct npu_ioc_bo_destroy destroy_ioc;
+    uint32_t mem_id = 0u;
+    uint32_t rec_idx = 0u;
+    uint8_t is_local;
+    int rc;
+
+    if (ctx == NULL || size_out == NULL || dev_addr_out == NULL || mem_handle_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *size_out       = 0ULL;
+    *dev_addr_out   = LITENPU_DEV_ADDR_INVALID;
+    *mem_handle_out = NULL;
+
+    if (fd < 0 || flags != 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    pthread_mutex_lock(&ctx->lock);
+    is_local = ctx->dev_info.mem_is_device_local;
+    pthread_mutex_unlock(&ctx->lock);
+    if (is_local != 0u) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    memset(&imp_ioc, 0, sizeof(imp_ioc));
+    imp_ioc.handle    = 0u;
+    imp_ioc.dmabuf_fd = (int32_t)fd;
+    imp_ioc.flags     = 0u;
+    imp_ioc.reserved  = 0u;
+    if (ioctl(ctx->fd, NPU_IOC_BO_IMPORT_DMABUF, &imp_ioc) != 0) {
+        int err = errno;
+        if (err == EBADF) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        return npu_dev_bo_errno_to_litenpu(err);
+    }
+    if (imp_ioc.handle == 0u || imp_ioc.reserved != 0u) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+
+    /*
+     * ADR-0019: Mandatory `NPU_IOC_BO_QUERY` (`0x18`) after `0x14` import to
+     * populate authoritative size, alloc_size, align, flags, and memory_kind.
+     * Imported DMA-BUF BOs NEVER call `NPU_IOC_BO_MAP` or `mmap()`.
+     */
+    memset(&q_ioc, 0, sizeof(q_ioc));
+    rc = npu_dev_bo_query_ioc(ctx, imp_ioc.handle, &q_ioc);
+    if (rc != LITENPU_OK) {
+        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+        destroy_ioc.handle = imp_ioc.handle;
+        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+        return rc;
+    }
+    if (q_ioc.size == 0ULL ||
+        q_ioc.size > NPU_DEV_TOKEN_OFFSET_MASK ||
+        q_ioc.alloc_size < q_ioc.size ||
+        q_ioc.alloc_size > NPU_DEV_TOKEN_OFFSET_MASK ||
+        (q_ioc.alloc_size & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL ||
+        q_ioc.align < (uint64_t)LITENPU_ALIGN_BYTES ||
+        (q_ioc.align & (q_ioc.align - 1ULL)) != 0ULL ||
+        q_ioc.memory_kind != NPU_BO_MEM_KIND_IMPORTED_DMABUF ||
+        q_ioc.can_mmap != 0u ||
+        q_ioc.can_sync == 0u) {
+        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+        destroy_ioc.handle = imp_ioc.handle;
+        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+        return LITENPU_ERR_BAD_ABI;
+    }
+
+    pthread_mutex_lock(&ctx->lock);
+    rc = npu_dev_track_bo_ex(
+        ctx,
+        imp_ioc.handle,
+        NULL,
+        0u,
+        q_ioc.size,
+        LITENPU_MEM_KIND_IMPORTED_DMABUF,
+        q_ioc.flags,
+        &mem_id);
+    if (rc == LITENPU_OK && npu_dev_bo_find_by_mem_id_locked(ctx, mem_id, &rec_idx)) {
+        ctx->bos[rec_idx].alloc_size = q_ioc.alloc_size;
+        ctx->bos[rec_idx].align      = q_ioc.align;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+    if (rc != LITENPU_OK) {
+        memset(&destroy_ioc, 0, sizeof(destroy_ioc));
+        destroy_ioc.handle = imp_ioc.handle;
+        (void)ioctl(ctx->fd, NPU_IOC_BO_DESTROY, &destroy_ioc);
+        return rc;
+    }
+
+    *size_out       = q_ioc.size;
+    *dev_addr_out   = npu_dev_encode_token(imp_ioc.handle, 0ULL);
+    *mem_handle_out = (void *)(uintptr_t)mem_id;
+    return LITENPU_OK;
+}
+
+static int npu_dev_mem_export_dmabuf(
+    void     *backend_ctx,
+    void     *mem_handle,
+    uint32_t  flags,
+    int      *fd_out)
+{
+    npu_dev_ctx_t *ctx = (npu_dev_ctx_t *)backend_ctx;
+    struct npu_ioc_bo_dmabuf exp_ioc;
+    uintptr_t raw_id;
+    uint32_t idx = 0u;
+    uint32_t bo_handle = 0u;
+    litenpu_mem_kind_t bo_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
+    uint8_t is_local;
+    bool found;
+
+    if (ctx == NULL || mem_handle == NULL || fd_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *fd_out = -1;
+
+    if (flags != 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    raw_id = (uintptr_t)mem_handle;
+    if (raw_id == 0u || raw_id > (uintptr_t)UINT32_MAX) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
+
+    pthread_mutex_lock(&ctx->lock);
+    is_local = ctx->dev_info.mem_is_device_local;
+    found = npu_dev_bo_find_by_mem_id_locked(ctx, (uint32_t)raw_id, &idx);
+    if (found) {
+        bo_handle = ctx->bos[idx].handle;
+        bo_kind   = ctx->bos[idx].memory_kind;
+    }
+    pthread_mutex_unlock(&ctx->lock);
+
+    if (is_local != 0u) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (!found) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
+    if (bo_kind != LITENPU_MEM_KIND_HOST_VISIBLE) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    memset(&exp_ioc, 0, sizeof(exp_ioc));
+    exp_ioc.handle    = bo_handle;
+    exp_ioc.dmabuf_fd = -1;
+    exp_ioc.flags     = 0u;
+    exp_ioc.reserved  = 0u;
+    if (ioctl(ctx->fd, NPU_IOC_BO_EXPORT_DMABUF, &exp_ioc) != 0) {
+        return npu_dev_bo_errno_to_litenpu(errno);
+    }
+    if (exp_ioc.dmabuf_fd < 0 || exp_ioc.reserved != 0u) {
+        if (exp_ioc.dmabuf_fd >= 0) {
+            (void)close((int)exp_ioc.dmabuf_fd);
+        }
+        return LITENPU_ERR_BAD_ABI;
+    }
+    *fd_out = (int)exp_ioc.dmabuf_fd;
+    return LITENPU_OK;
+}
+
 static uint64_t npu_dev_now_us(void *bctx)
 {
     struct timespec ts;
@@ -2734,6 +2985,7 @@ static int npu_dev_query_device_info(void *bctx, void *info_out)
 
     pthread_mutex_lock(&ctx->lock);
     ctx->dev_info = kinfo;
+    npu_dev_refresh_sync_caps_locked(ctx);
     pthread_mutex_unlock(&ctx->lock);
 
     memset(info, 0, sizeof(*info));
@@ -3371,8 +3623,8 @@ static const litenpu_backend_mem_ext_ops_t g_npu_dev_mem_ext_ops = {
     npu_dev_mem_write,
     npu_dev_mem_read,
     npu_dev_mem_import_userptr,
-    NULL,
-    NULL
+    npu_dev_mem_import_dmabuf,
+    npu_dev_mem_export_dmabuf
 };
 
 const litenpu_backend_mem_ext_ops_t *litenpu_backend_npu_dev_mem_ext_ops(void);
@@ -3401,6 +3653,18 @@ LITENPU_REGISTER_BACKEND_MEM_EXT(
     g_litenpu_npu_dev_mem_ext_registration,
     &g_npu_dev_ops,
     &g_npu_dev_mem_ext_ops);
+
+static const litenpu_backend_sync_caps_registration_t g_litenpu_npu_dev_sync_caps_registration
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_SYNC_CAPS_SECTION) = {
+        &g_npu_dev_ops,
+        (uint32_t)LITENPU_SYNC_CAP_DYNAMIC_QUERY
+    };
+
+static const litenpu_backend_sync_query_registration_t g_litenpu_npu_dev_sync_query_registration
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_SYNC_QUERY_SECTION) = {
+        &g_npu_dev_ops,
+        npu_dev_query_sync_caps
+    };
 
 static const litenpu_backend_registration_t g_litenpu_npu_dev_backend_registration
     LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_REG_SECTION) = {

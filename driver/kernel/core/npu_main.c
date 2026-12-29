@@ -61,6 +61,8 @@ struct npu_dev *npu_dev_alloc(struct device *dev)
 	}
 	kref_init(&nd->refcount);
 	INIT_LIST_HEAD(&nd->file_list);
+	atomic64_set(&nd->imported_bo_count, 0);
+	atomic64_set(&nd->imported_mem_bytes, 0);
 	nd->dev = get_device(dev);
 	return nd;
 }
@@ -108,13 +110,21 @@ static int npu_debugfs_info_show(struct seq_file *m, void *v)
 	litenpu_device_stats_t st;
 	u32 c;
 
+	u64 cap_total = 0ULL;
+	u64 cap_free = 0ULL;
+	bool managed = npu_mem_query_capacity(nd, &cap_total, &cap_free);
+
 	(void)v;
 	seq_printf(m, "name: %s\n", nd->transport ? nd->transport->name : "npu");
 	seq_printf(m, "num_cores: %u\n", nd->num_cores);
 	seq_printf(m, "feature_mask: 0x%08x\n", nd->feature_mask);
 	seq_printf(m, "feature_mask_any: 0x%08x\n", nd->feature_mask_any);
-	seq_printf(m, "mem_total_bytes: %llu\n", nd->mem_total_bytes);
-	seq_printf(m, "mem_free_bytes: %llu\n", READ_ONCE(nd->mem_free_bytes));
+	seq_printf(m, "mem_backend: %s\n", npu_mem_kind_name(npu_dev_mem_kind(nd)));
+	seq_printf(m, "sync_model: %s\n", npu_sync_model_name(npu_dev_sync_model(nd)));
+	seq_printf(m, "mem_total_bytes: %llu\n", cap_total ? cap_total : nd->mem_total_bytes);
+	seq_printf(m, "mem_free_bytes: %llu\n", managed ? cap_free : READ_ONCE(nd->mem_free_bytes));
+	seq_printf(m, "imported_bo_count: %lld\n", (long long)atomic64_read(&nd->imported_bo_count));
+	seq_printf(m, "imported_mem_bytes: %lld\n", (long long)atomic64_read(&nd->imported_mem_bytes));
 	seq_printf(m, "onchip_total_bytes: %llu\n", nd->onchip_total_bytes);
 
 	if (nd->ldev && litenpu_get_device_stats(nd->ldev, &st) == LITENPU_OK) {
@@ -174,18 +184,23 @@ static DEVICE_ATTR_RO(tile_shape);
 static ssize_t mem_total_bytes_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct npu_dev *nd = dev_get_drvdata(dev);
+	u64 cap_total = 0ULL;
 
 	(void)attr;
-	return sysfs_emit(buf, "%llu\n", nd->mem_total_bytes);
+	(void)npu_mem_query_capacity(nd, &cap_total, NULL);
+	return sysfs_emit(buf, "%llu\n", cap_total ? cap_total : nd->mem_total_bytes);
 }
 static DEVICE_ATTR_RO(mem_total_bytes);
 
 static ssize_t mem_free_bytes_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct npu_dev *nd = dev_get_drvdata(dev);
+	u64 cap_free = 0ULL;
+	bool managed;
 
 	(void)attr;
-	return sysfs_emit(buf, "%llu\n", READ_ONCE(nd->mem_free_bytes));
+	managed = npu_mem_query_capacity(nd, NULL, &cap_free);
+	return sysfs_emit(buf, "%llu\n", managed ? cap_free : READ_ONCE(nd->mem_free_bytes));
 }
 static DEVICE_ATTR_RO(mem_free_bytes);
 
@@ -386,8 +401,9 @@ static long npu_ioctl_dispatch(struct npu_file *nf, unsigned int cmd, unsigned l
 	case NPU_IOC_BO_SYNC:
 		return npu_ioctl_bo_sync_v4(nf, arg);
 	case NPU_IOC_BO_IMPORT_DMABUF:
+		return npu_ioctl_bo_import_dmabuf(nf, arg);
 	case NPU_IOC_BO_EXPORT_DMABUF:
-		return -EOPNOTSUPP;
+		return npu_ioctl_bo_export_dmabuf(nf, arg);
 	case NPU_IOC_BO_WRITE:
 		return npu_ioctl_bo_write(nf, arg);
 	case NPU_IOC_BO_READ:
@@ -515,10 +531,7 @@ int npu_core_register(struct npu_dev *nd)
 	if (rc)
 		goto err_pool;
 
-	if (per_fd_quota_bytes > 0)
-		nd->per_fd_quota_bytes = (u64)per_fd_quota_bytes;
-	else
-		nd->per_fd_quota_bytes = nd->mem_total_bytes;
+	nd->per_fd_quota_bytes = npu_mem_default_fd_quota(nd, (u64)per_fd_quota_bytes);
 
 	nd->cdev = cdev_alloc();
 	if (!nd->cdev) {
@@ -561,11 +574,19 @@ int npu_core_register(struct npu_dev *nd)
 #endif
 
 	nd->core_inited = true;
-	dev_info(nd->dev,
-		 "registered NPU device %s (%u cores, feat=0x%x/0x%x, tile=%ux%ux%u, pool=%lluB)\n",
-		 name,
-		 nd->num_cores, nd->feature_mask, nd->feature_mask_any,
-		 nd->tile_m, nd->tile_n, nd->tile_k, nd->pool_size);
+	{
+		u64 cap_total = 0ULL;
+
+		(void)npu_mem_query_capacity(nd, &cap_total, NULL);
+		dev_info(nd->dev,
+			 "registered NPU device %s (%u cores, feat=0x%x/0x%x, tile=%ux%ux%u, backend=%s, sync=%s, cap=%lluB)\n",
+			 name,
+			 nd->num_cores, nd->feature_mask, nd->feature_mask_any,
+			 nd->tile_m, nd->tile_n, nd->tile_k,
+			 npu_mem_kind_name(npu_dev_mem_kind(nd)),
+			 npu_sync_model_name(npu_dev_sync_model(nd)),
+			 cap_total ? cap_total : nd->mem_total_bytes);
+	}
 	return 0;
 
 err_cdev:

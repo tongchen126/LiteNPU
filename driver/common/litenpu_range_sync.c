@@ -14,6 +14,219 @@
 
 #include "litenpu_range_sync.h"
 
+/* Optional Link-Time Per-Device Sync Capability Query & Instrumentation State ------------------ */
+
+#if LITENPU_CFG_USE_LINK_TIME_REGISTRY
+static const litenpu_backend_sync_query_registration_t g_rs_sync_query_sentinel
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_SYNC_QUERY_SECTION) = { NULL, NULL };
+
+extern const litenpu_backend_sync_query_registration_t __start_litenpu_reg_backend_sync_query[];
+extern const litenpu_backend_sync_query_registration_t __stop_litenpu_reg_backend_sync_query[];
+#endif
+
+#define RS_SYNC_INST_MAX_DEVS 8u
+
+typedef struct {
+    const litenpu_device_t   *dev;
+    uint8_t                   in_use;
+    uint8_t                   reserved[7];
+    litenpu_sync_inst_stats_t stats;
+} rs_sync_inst_slot_t;
+
+static rs_sync_inst_slot_t g_rs_sync_inst_slots[RS_SYNC_INST_MAX_DEVS];
+static uint32_t            g_rs_sync_inst_spin;
+
+static rs_sync_inst_slot_t *rs_sync_inst_slot_locked(
+    const litenpu_device_t *dev,
+    bool                    create)
+{
+    uint32_t i;
+    int32_t  free_idx = -1;
+
+    if (dev == NULL) {
+        return NULL;
+    }
+    for (i = 0u; i < (uint32_t)RS_SYNC_INST_MAX_DEVS; ++i) {
+        if (g_rs_sync_inst_slots[i].in_use != 0u &&
+            g_rs_sync_inst_slots[i].dev == dev) {
+            return &g_rs_sync_inst_slots[i];
+        }
+        if (free_idx < 0 && g_rs_sync_inst_slots[i].in_use == 0u) {
+            free_idx = (int32_t)i;
+        }
+    }
+    if (create && free_idx >= 0) {
+        rs_sync_inst_slot_t *slot = &g_rs_sync_inst_slots[(uint32_t)free_idx];
+        litenpu_drv_memzero(slot, sizeof(*slot));
+        slot->dev    = dev;
+        slot->in_use = 1u;
+        return slot;
+    }
+    return NULL;
+}
+
+static void rs_sync_inst_accum(
+    const litenpu_device_t          *dev,
+    const litenpu_sync_inst_stats_t *delta)
+{
+    rs_sync_inst_slot_t *slot;
+
+    if (dev == NULL || delta == NULL) {
+        return;
+    }
+    litenpu_drv_spin_lock(&g_rs_sync_inst_spin);
+    slot = rs_sync_inst_slot_locked(dev, true);
+    if (slot != NULL) {
+        slot->stats.whole_cache_flush_to_dev   += delta->whole_cache_flush_to_dev;
+        slot->stats.whole_cache_flush_from_dev += delta->whole_cache_flush_from_dev;
+        slot->stats.bo_sync_calls              += delta->bo_sync_calls;
+        slot->stats.bo_sync_to_dev_calls       += delta->bo_sync_to_dev_calls;
+        slot->stats.bo_sync_from_dev_calls     += delta->bo_sync_from_dev_calls;
+        slot->stats.bo_sync_bytes              += delta->bo_sync_bytes;
+        slot->stats.h2c_staging_bytes          += delta->h2c_staging_bytes;
+        slot->stats.c2h_staging_bytes          += delta->c2h_staging_bytes;
+        slot->stats.coalesced_to_dev_flushes   += delta->coalesced_to_dev_flushes;
+        slot->stats.coalesced_from_dev_flushes += delta->coalesced_from_dev_flushes;
+        slot->stats.suppressed_kernel_to_dev   += delta->suppressed_kernel_to_dev;
+        slot->stats.suppressed_kernel_from_dev += delta->suppressed_kernel_from_dev;
+        slot->stats.suppressed_coherent_syncs  += delta->suppressed_coherent_syncs;
+        slot->stats.plan_exec_calls            += delta->plan_exec_calls;
+        slot->stats.run_count                  += delta->run_count;
+    }
+    litenpu_drv_spin_unlock(&g_rs_sync_inst_spin);
+}
+
+void litenpu_sync_inst_reset(const litenpu_device_t *dev)
+{
+    uint32_t i;
+
+    litenpu_drv_spin_lock(&g_rs_sync_inst_spin);
+    if (dev == NULL) {
+        litenpu_drv_memzero(g_rs_sync_inst_slots, sizeof(g_rs_sync_inst_slots));
+    } else {
+        for (i = 0u; i < (uint32_t)RS_SYNC_INST_MAX_DEVS; ++i) {
+            if (g_rs_sync_inst_slots[i].in_use != 0u &&
+                g_rs_sync_inst_slots[i].dev == dev) {
+                litenpu_drv_memzero(&g_rs_sync_inst_slots[i].stats,
+                                    sizeof(g_rs_sync_inst_slots[i].stats));
+                break;
+            }
+        }
+    }
+    litenpu_drv_spin_unlock(&g_rs_sync_inst_spin);
+}
+
+void litenpu_sync_inst_snapshot(
+    const litenpu_device_t    *dev,
+    litenpu_sync_inst_stats_t *out)
+{
+    uint32_t i;
+
+    if (out == NULL) {
+        return;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    litenpu_drv_spin_lock(&g_rs_sync_inst_spin);
+    if (dev == NULL) {
+        for (i = 0u; i < (uint32_t)RS_SYNC_INST_MAX_DEVS; ++i) {
+            if (g_rs_sync_inst_slots[i].in_use == 0u) {
+                continue;
+            }
+            out->whole_cache_flush_to_dev   += g_rs_sync_inst_slots[i].stats.whole_cache_flush_to_dev;
+            out->whole_cache_flush_from_dev += g_rs_sync_inst_slots[i].stats.whole_cache_flush_from_dev;
+            out->bo_sync_calls              += g_rs_sync_inst_slots[i].stats.bo_sync_calls;
+            out->bo_sync_to_dev_calls       += g_rs_sync_inst_slots[i].stats.bo_sync_to_dev_calls;
+            out->bo_sync_from_dev_calls     += g_rs_sync_inst_slots[i].stats.bo_sync_from_dev_calls;
+            out->bo_sync_bytes              += g_rs_sync_inst_slots[i].stats.bo_sync_bytes;
+            out->h2c_staging_bytes          += g_rs_sync_inst_slots[i].stats.h2c_staging_bytes;
+            out->c2h_staging_bytes          += g_rs_sync_inst_slots[i].stats.c2h_staging_bytes;
+            out->coalesced_to_dev_flushes   += g_rs_sync_inst_slots[i].stats.coalesced_to_dev_flushes;
+            out->coalesced_from_dev_flushes += g_rs_sync_inst_slots[i].stats.coalesced_from_dev_flushes;
+            out->suppressed_kernel_to_dev   += g_rs_sync_inst_slots[i].stats.suppressed_kernel_to_dev;
+            out->suppressed_kernel_from_dev += g_rs_sync_inst_slots[i].stats.suppressed_kernel_from_dev;
+            out->suppressed_coherent_syncs  += g_rs_sync_inst_slots[i].stats.suppressed_coherent_syncs;
+            out->plan_exec_calls            += g_rs_sync_inst_slots[i].stats.plan_exec_calls;
+            out->run_count                  += g_rs_sync_inst_slots[i].stats.run_count;
+        }
+    } else {
+        rs_sync_inst_slot_t *slot = rs_sync_inst_slot_locked(dev, false);
+        if (slot != NULL) {
+            *out = slot->stats;
+        }
+    }
+    litenpu_drv_spin_unlock(&g_rs_sync_inst_spin);
+}
+
+void litenpu_sync_inst_record_io_run(
+    const litenpu_device_t *dev,
+    uint64_t                h2c_staging_bytes,
+    uint64_t                c2h_staging_bytes)
+{
+    litenpu_sync_inst_stats_t delta;
+
+    if (dev == NULL) {
+        return;
+    }
+    litenpu_drv_memzero(&delta, sizeof(delta));
+    delta.h2c_staging_bytes = h2c_staging_bytes;
+    delta.c2h_staging_bytes = c2h_staging_bytes;
+    delta.run_count         = 1ULL;
+    rs_sync_inst_accum(dev, &delta);
+}
+
+uint32_t litenpu_range_sync_query_backend_caps(
+    const litenpu_device_t *dev,
+    litenpu_sync_model_t   *model_out)
+{
+    uint32_t caps;
+    litenpu_sync_model_t model = LITENPU_SYNC_MODEL_PER_BO;
+
+    if (dev == NULL || dev->ops == NULL) {
+        if (model_out != NULL) {
+            *model_out = LITENPU_SYNC_MODEL_PER_BO;
+        }
+        return 0u;
+    }
+    /* Discrete VRAM is always strictly PER_BO H2C/C2H DMA. */
+    if (dev->num_cores > 0u && dev->cores[0].caps.mem_is_device_local != 0u) {
+        if (model_out != NULL) {
+            *model_out = LITENPU_SYNC_MODEL_PER_BO;
+        }
+        return 0u;
+    }
+
+    caps = litenpu_drv_backend_sync_caps(dev->ops);
+#if LITENPU_CFG_USE_LINK_TIME_REGISTRY
+    {
+        const litenpu_backend_sync_query_registration_t *entry;
+        for (entry = __start_litenpu_reg_backend_sync_query;
+             entry < __stop_litenpu_reg_backend_sync_query;
+             ++entry) {
+            if (entry->ops == dev->ops && entry->query_sync_caps != NULL) {
+                litenpu_sync_model_t dyn_model = LITENPU_SYNC_MODEL_PER_BO;
+                uint32_t dyn_caps = entry->query_sync_caps(dev->bctx, &dyn_model);
+                if (model_out != NULL) {
+                    *model_out = dyn_model;
+                }
+                return dyn_caps;
+            }
+        }
+    }
+#endif
+    if ((caps & ((uint32_t)LITENPU_SYNC_CAP_TO_FULL_CACHE |
+                 (uint32_t)LITENPU_SYNC_CAP_FROM_FULL_CACHE)) != 0u) {
+        model = LITENPU_SYNC_MODEL_WHOLE_CACHE;
+    } else if ((caps & (uint32_t)LITENPU_SYNC_CAP_UNCACHED_NO_FLUSH) != 0u) {
+        model = LITENPU_SYNC_MODEL_UNCACHED;
+    } else if ((caps & (uint32_t)LITENPU_SYNC_CAP_COHERENT_NO_FLUSH) != 0u) {
+        model = LITENPU_SYNC_MODEL_COHERENT;
+    }
+    if (model_out != NULL) {
+        *model_out = model;
+    }
+    return caps;
+}
+
 /* Helpers -------------------------------------------------------------------------------------- */
 
 static bool range_dir_valid(uint32_t dir)
@@ -191,6 +404,8 @@ void litenpu_range_sync_plan_init_ex(
     plan->skipped_unused        = 0ULL;
     plan->count                 = 0u;
     plan->skip_slot_mask        = skip_slot_mask;
+    plan->flags                 = (uint32_t)LITENPU_RANGE_SYNC_FLAG_NONE;
+    plan->reserved_pad          = 0u;
 }
 
 void litenpu_range_sync_plan_init(
@@ -535,24 +750,98 @@ int litenpu_range_sync_plan_execute(
         return plan_execute_finish(metrics_out, &metrics, rc);
     }
     {
-        uint32_t backend_caps = litenpu_drv_backend_sync_caps(plan->dev->ops);
+        litenpu_sync_model_t      sync_model = LITENPU_SYNC_MODEL_PER_BO;
+        uint32_t                  backend_caps =
+            litenpu_range_sync_query_backend_caps(plan->dev, &sync_model);
+        bool                      is_submit_boundary =
+            (plan->model != NULL && plan->ws != NULL &&
+             (plan->flags & (uint32_t)LITENPU_RANGE_SYNC_FLAG_FORCE_SYNC) == 0u);
+        bool                      is_dev_local =
+            (plan->dev->num_cores > 0u &&
+             plan->dev->cores[0].caps.mem_is_device_local != 0u);
+        litenpu_sync_inst_stats_t inst_delta;
+
+        litenpu_drv_memzero(&inst_delta, sizeof(inst_delta));
+        inst_delta.plan_exec_calls = 1ULL;
+
         for (i = 0u; i < plan->count; ++i) {
             const litenpu_range_sync_range_t *r = &plan->ranges[i];
             uint32_t run_end = i + 1u;
             uint32_t dir_cap;
+            litenpu_mem_kind_t bo_kind = litenpu_bo_memory_kind(r->bo);
 
-            if (range_mem_kind_is_device_only(litenpu_bo_memory_kind(r->bo))) {
+            if (range_mem_kind_is_device_only(bo_kind)) {
                 continue;
             }
+
+            /*
+             * Reserved Stage R2 uncached-alias / hardware-coherent skip path:
+             * when a submit-bound slot sits on COHERENT or UNCACHED memory,
+             * skip redundant whole-cache/per-BO userspace sync ioctls cleanly.
+             */
+            if (is_submit_boundary &&
+                (backend_caps & ((uint32_t)LITENPU_SYNC_CAP_COHERENT_NO_FLUSH |
+                                 (uint32_t)LITENPU_SYNC_CAP_UNCACHED_NO_FLUSH)) != 0u) {
+                metrics.bytes_synced      += r->size_bytes;
+                metrics.coalesced_flushes += 1ULL;
+                inst_delta.suppressed_coherent_syncs += 1ULL;
+                if ((r->dir & (uint32_t)LITENPU_SYNC_TO_DEV) != 0u) {
+                    inst_delta.coalesced_to_dev_flushes += 1ULL;
+                }
+                if ((r->dir & (uint32_t)LITENPU_SYNC_FROM_DEV) != 0u) {
+                    inst_delta.coalesced_from_dev_flushes += 1ULL;
+                }
+                continue;
+            }
+
+            /*
+             * D2B.5b 2-point kernel submit/wait whole-cache coalescing:
+             * when the backend guarantees kernel Point 1 (single post-CommandRing-write /
+             * pre-doorbell TO_DEV whole-cache flush) and Point 2 (single post-fence
+             * FROM_DEV whole-cache flush), suppress redundant userspace per-BO BO_SYNC
+             * ioctls for submit-bound workspace/model slots while preserving standalone
+             * non-submit syncs (`slot == DIRECT`, `plan->model == NULL`, `FORCE_SYNC`)
+             * and exact per-BO sync on `PER_BO` / `VRAM` backends.
+             */
+            if (is_submit_boundary &&
+                sync_model == LITENPU_SYNC_MODEL_WHOLE_CACHE) {
+                if (r->dir == (uint32_t)LITENPU_SYNC_TO_DEV &&
+                    (backend_caps & (uint32_t)LITENPU_SYNC_CAP_KERNEL_SUBMIT_TO_FULL) != 0u) {
+                    metrics.bytes_synced             += r->size_bytes;
+                    metrics.coalesced_flushes        += 1ULL;
+                    metrics.suppressed_kernel_to_dev += 1ULL;
+                    inst_delta.suppressed_kernel_to_dev += 1ULL;
+                    inst_delta.coalesced_to_dev_flushes += 1ULL;
+                    continue;
+                }
+                if (r->dir == (uint32_t)LITENPU_SYNC_FROM_DEV &&
+                    (backend_caps & (uint32_t)LITENPU_SYNC_CAP_KERNEL_WAIT_FROM_FULL) != 0u) {
+                    metrics.bytes_synced               += r->size_bytes;
+                    metrics.coalesced_flushes          += 1ULL;
+                    metrics.suppressed_kernel_from_dev += 1ULL;
+                    inst_delta.suppressed_kernel_from_dev += 1ULL;
+                    inst_delta.coalesced_from_dev_flushes += 1ULL;
+                    continue;
+                }
+            }
+
             dir_cap = (r->dir == LITENPU_SYNC_TO_DEV)
                 ? (uint32_t)LITENPU_SYNC_CAP_TO_FULL_CACHE
                 : ((r->dir == LITENPU_SYNC_FROM_DEV)
                     ? (uint32_t)LITENPU_SYNC_CAP_FROM_FULL_CACHE : 0u);
 
+            /*
+             * Preserve exact per-BO cache maintenance for `IMPORTED_DMABUF`
+             * ranges: never coalesce them into a neighbor BO's whole-cache
+             * carrier so DMA-BUF sync calls are always emitted explicitly.
+             */
             if (i + 1u < plan->count && dir_cap != 0u &&
-                (backend_caps & dir_cap) != 0u) {
+                (backend_caps & dir_cap) != 0u &&
+                bo_kind != LITENPU_MEM_KIND_IMPORTED_DMABUF) {
                 while (run_end < plan->count &&
-                       plan->ranges[run_end].dir == r->dir) {
+                       plan->ranges[run_end].dir == r->dir &&
+                       litenpu_bo_memory_kind(plan->ranges[run_end].bo) !=
+                           LITENPU_MEM_KIND_IMPORTED_DMABUF) {
                     run_end += 1u;
                 }
             }
@@ -560,6 +849,8 @@ int litenpu_range_sync_plan_execute(
             if (run_end > (i + 1u)) {
                 uint32_t carrier = i;
                 uint32_t k;
+                uint64_t merged_cnt = 0ULL;
+                uint64_t run_bytes = 0ULL;
 
                 /*
                  * Whole-cache fallback: one maintenance call covers every range in this run.
@@ -577,6 +868,17 @@ int litenpu_range_sync_plan_execute(
                     }
                 }
                 metrics.bo_sync_calls += 1ULL;
+                inst_delta.bo_sync_calls += 1ULL;
+                if ((r->dir & (uint32_t)LITENPU_SYNC_TO_DEV) != 0u) {
+                    metrics.whole_cache_to_dev_calls   += 1ULL;
+                    inst_delta.bo_sync_to_dev_calls    += 1ULL;
+                    inst_delta.whole_cache_flush_to_dev += 1ULL;
+                }
+                if ((r->dir & (uint32_t)LITENPU_SYNC_FROM_DEV) != 0u) {
+                    metrics.whole_cache_from_dev_calls   += 1ULL;
+                    inst_delta.bo_sync_from_dev_calls    += 1ULL;
+                    inst_delta.whole_cache_flush_from_dev += 1ULL;
+                }
                 rc = litenpu_bo_sync_range(
                     plan->dev,
                     plan->ranges[carrier].bo,
@@ -585,26 +887,66 @@ int litenpu_range_sync_plan_execute(
                     r->dir
                 );
                 if (rc != LITENPU_OK) {
+                    rs_sync_inst_accum(plan->dev, &inst_delta);
                     return plan_execute_finish(metrics_out, &metrics, rc);
                 }
                 while (i < run_end) {
                     if (!range_mem_kind_is_device_only(
                             litenpu_bo_memory_kind(plan->ranges[i].bo))) {
-                        metrics.bytes_synced += plan->ranges[i].size_bytes;
+                        run_bytes += plan->ranges[i].size_bytes;
+                        merged_cnt += 1ULL;
                     }
                     i += 1u;
                 }
+                metrics.bytes_synced     += run_bytes;
+                inst_delta.bo_sync_bytes += run_bytes;
+                if (merged_cnt > 1ULL) {
+                    uint64_t saved = merged_cnt - 1ULL;
+                    metrics.coalesced_flushes += saved;
+                    if ((r->dir & (uint32_t)LITENPU_SYNC_TO_DEV) != 0u) {
+                        inst_delta.coalesced_to_dev_flushes += saved;
+                    }
+                    if ((r->dir & (uint32_t)LITENPU_SYNC_FROM_DEV) != 0u) {
+                        inst_delta.coalesced_from_dev_flushes += saved;
+                    }
+                }
                 i -= 1u;
             } else {
-                metrics.bo_sync_calls += 1ULL;
+                metrics.bo_sync_calls    += 1ULL;
+                inst_delta.bo_sync_calls += 1ULL;
+                if ((r->dir & (uint32_t)LITENPU_SYNC_TO_DEV) != 0u) {
+                    inst_delta.bo_sync_to_dev_calls += 1ULL;
+                    if (dir_cap != 0u && (backend_caps & dir_cap) != 0u) {
+                        metrics.whole_cache_to_dev_calls    += 1ULL;
+                        inst_delta.whole_cache_flush_to_dev += 1ULL;
+                    }
+                }
+                if ((r->dir & (uint32_t)LITENPU_SYNC_FROM_DEV) != 0u) {
+                    inst_delta.bo_sync_from_dev_calls += 1ULL;
+                    if (dir_cap != 0u && (backend_caps & dir_cap) != 0u) {
+                        metrics.whole_cache_from_dev_calls    += 1ULL;
+                        inst_delta.whole_cache_flush_from_dev += 1ULL;
+                    }
+                }
                 rc = litenpu_bo_sync_range(plan->dev, r->bo, r->offset_bytes,
                                            r->size_bytes, r->dir);
                 if (rc != LITENPU_OK) {
+                    rs_sync_inst_accum(plan->dev, &inst_delta);
                     return plan_execute_finish(metrics_out, &metrics, rc);
                 }
-                metrics.bytes_synced += r->size_bytes;
+                metrics.bytes_synced     += r->size_bytes;
+                inst_delta.bo_sync_bytes += r->size_bytes;
+                if (is_dev_local) {
+                    if ((r->dir & (uint32_t)LITENPU_SYNC_TO_DEV) != 0u) {
+                        inst_delta.h2c_staging_bytes += r->size_bytes;
+                    }
+                    if ((r->dir & (uint32_t)LITENPU_SYNC_FROM_DEV) != 0u) {
+                        inst_delta.c2h_staging_bytes += r->size_bytes;
+                    }
+                }
             }
         }
+        rs_sync_inst_accum(plan->dev, &inst_delta);
     }
     return plan_execute_finish(metrics_out, &metrics, LITENPU_OK);
 }

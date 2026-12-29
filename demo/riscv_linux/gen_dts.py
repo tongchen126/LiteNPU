@@ -234,11 +234,25 @@ def discover_litenpu_cores(soc_dict: dict) -> list[tuple[int, str, int]]:
     return cores
 
 
+DMA_POOL_MODES = ("carveout", "cma")
+CMA_ALIGN_BYTES = 4 * 1024 * 1024  # Linux RV32 4 KiB pages / pageblock_order=10 -> 4 MiB
+
+
+def _validate_dma_pool_mode(dma_pool_mode: str) -> str:
+    if dma_pool_mode not in DMA_POOL_MODES:
+        raise ValueError(
+            f"Unsupported dma_pool_mode '{dma_pool_mode}' "
+            f"(expected one of {', '.join(DMA_POOL_MODES)})."
+        )
+    return dma_pool_mode
+
+
 def patch_dts(
     base_dts: str,
     soc_dict: dict,
     *,
     dma_pool_mb: int = 64,
+    dma_pool_mode: str = "carveout",
     baudrate: int = 115200,
     initrd_start: int | None = None,
     initrd_size: int | None = None,
@@ -248,6 +262,7 @@ def patch_dts(
     """Patch a LiteX VexRiscv-SMP base DTS with LiteNPU kernel driver nodes, reserved DMA pool & dma-ranges."""
     if npu_driver != "npu":
         raise ValueError(f"Unsupported npu_driver '{npu_driver}' (only 'npu' / litex,npu is supported).")
+    _validate_dma_pool_mode(dma_pool_mode)
     memories  = soc_dict.get("memories", {})
     csr_bases = soc_dict.get("csr_bases", {})
     constants = soc_dict.get("constants", {})
@@ -286,10 +301,24 @@ def patch_dts(
     max_pool_bytes = main_ram_size // 4
     req_pool_bytes = int(dma_pool_mb) * 1024 * 1024
     pool_bytes = min(req_pool_bytes, max_pool_bytes)
-    pool_bytes &= ~0xFFF  # page-align
-    if pool_bytes <= 0:
-        raise ValueError(f"Invalid DMA pool size ({pool_bytes} bytes) for main_ram_size=0x{main_ram_size:x}.")
-    pool_base = main_ram_base + main_ram_size - pool_bytes
+    if dma_pool_mode == "cma":
+        pool_bytes &= ~(CMA_ALIGN_BYTES - 1)  # 4 MiB CMA pageblock alignment
+        if pool_bytes <= 0:
+            raise ValueError(
+                f"Invalid CMA DMA pool size ({pool_bytes} bytes) for main_ram_size=0x{main_ram_size:x} "
+                f"(CMA requires at least 0x{CMA_ALIGN_BYTES:x} bytes aligned to 4 MiB)."
+            )
+        pool_base = (main_ram_base + main_ram_size - pool_bytes) & ~(CMA_ALIGN_BYTES - 1)
+        if pool_base < main_ram_base or (pool_base + pool_bytes) > (main_ram_base + main_ram_size):
+            raise ValueError(
+                f"CMA DMA pool [0x{pool_base:x}, 0x{pool_base + pool_bytes:x}) does not fit in "
+                f"main_ram [0x{main_ram_base:x}, 0x{main_ram_base + main_ram_size:x})."
+            )
+    else:
+        pool_bytes &= ~0xFFF  # page-align
+        if pool_bytes <= 0:
+            raise ValueError(f"Invalid DMA pool size ({pool_bytes} bytes) for main_ram_size=0x{main_ram_size:x}.")
+        pool_base = main_ram_base + main_ram_size - pool_bytes
 
     eff_initrd_start = (
         int(initrd_start) if initrd_start is not None else (main_ram_base + 0x01000000)
@@ -363,13 +392,22 @@ def patch_dts(
         lambda lbl, _nm, body: (lbl == "litenpu_dma") or ('"litex,litenpu-dma"' in body),
     )
     child_indent_r = indent_r + "\t"
-    dma_node = (
-        f"{child_indent_r}litenpu_dma: buffer@{pool_base:x} {{\n"
-        f'{child_indent_r}\tcompatible = "litex,litenpu-dma";\n'
-        f"{child_indent_r}\treg = <{_format_cells(pool_base, rm_ac)} {_format_cells(pool_bytes, rm_sc)}>;\n"
-        f"{child_indent_r}\tno-map;\n"
-        f"{child_indent_r}}};\n"
-    )
+    if dma_pool_mode == "cma":
+        dma_node = (
+            f"{child_indent_r}litenpu_dma: buffer@{pool_base:x} {{\n"
+            f'{child_indent_r}\tcompatible = "shared-dma-pool";\n'
+            f"{child_indent_r}\treg = <{_format_cells(pool_base, rm_ac)} {_format_cells(pool_bytes, rm_sc)}>;\n"
+            f"{child_indent_r}\treusable;\n"
+            f"{child_indent_r}}};\n"
+        )
+    else:
+        dma_node = (
+            f"{child_indent_r}litenpu_dma: buffer@{pool_base:x} {{\n"
+            f'{child_indent_r}\tcompatible = "litex,litenpu-dma";\n'
+            f"{child_indent_r}\treg = <{_format_cells(pool_base, rm_ac)} {_format_cells(pool_bytes, rm_sc)}>;\n"
+            f"{child_indent_r}\tno-map;\n"
+            f"{child_indent_r}}};\n"
+        )
     rm_body = rm_body.rstrip() + "\n" + dma_node + indent_r
     dts = dts[: open_r + 1] + rm_body + dts[close_r:]
 
@@ -449,6 +487,7 @@ def generate_litenpu_dts(
     *,
     out_dtb_path: Path | None = None,
     dma_pool_mb: int = 64,
+    dma_pool_mode: str = "carveout",
     baudrate: int = 115200,
     initrd_start: int | None = None,
     initrd_size: int | None = None,
@@ -459,6 +498,7 @@ def generate_litenpu_dts(
     """Read `soc.json`, generate and patch DTS, write `.dts`, and optionally compile `.dtb`."""
     if npu_driver != "npu":
         raise ValueError(f"Unsupported npu_driver '{npu_driver}' (only 'npu' / litex,npu is supported).")
+    _validate_dma_pool_mode(dma_pool_mode)
     if _litex_generate_dts is None:
         raise RuntimeError(
             "litex.tools.litex_json2dts_linux could not be imported; ensure LiteX is in PYTHONPATH/PATH."
@@ -475,6 +515,7 @@ def generate_litenpu_dts(
         base_dts,
         soc_dict,
         dma_pool_mb=dma_pool_mb,
+        dma_pool_mode=dma_pool_mode,
         baudrate=baudrate,
         initrd_start=initrd_start,
         initrd_size=eff_initrd_size,
@@ -512,6 +553,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dts", required=True, type=Path, help="Output .dts path.")
     parser.add_argument("--out-dtb", default=None, type=Path, help="Optional output .dtb path (requires dtc).")
     parser.add_argument("--dma-pool-mb", default=64, type=int, help="Reserved DMA pool size in MiB (default: 64).")
+    parser.add_argument(
+        "--dma-pool-mode",
+        default="carveout",
+        choices=DMA_POOL_MODES,
+        help="Reserved DMA pool binding mode: 'carveout' (no-map, default) or 'cma' (shared-dma-pool, reusable).",
+    )
     parser.add_argument("--baudrate", default=115200, type=int, help="LiteUART console baudrate (default: 115200).")
     parser.add_argument("--initrd-start", default=None, type=_parse_int_arg, help="Initrd physical load address (hex/dec).")
     parser.add_argument("--initrd-size", default=None, type=_parse_int_arg, help="Initrd size in bytes (hex/dec).")
@@ -524,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dts_path=args.out_dts,
         out_dtb_path=args.out_dtb,
         dma_pool_mb=args.dma_pool_mb,
+        dma_pool_mode=args.dma_pool_mode,
         baudrate=args.baudrate,
         initrd_start=args.initrd_start,
         initrd_size=args.initrd_size,

@@ -357,6 +357,30 @@ LITENPU_API int  litenpu_bo_import_userptr(
     litenpu_bo_t         **bo_out);
 
 /*
+ * Stage 2B internal-only DMA-BUF import/export lifecycle entry points (ADR-0019).
+ * Internal linkage/header ONLY — NEVER exported in `driver/include/litenpu.h`
+ * or `driver/liblitenpu.map`.
+ *
+ * Imported DMA-BUF BOs carry `memory_kind == LITENPU_MEM_KIND_IMPORTED_DMABUF`,
+ * `host_ptr == NULL` (never mmap'd), `is_imported == 1`, `mem_ext_owned == 1`,
+ * and release their backend handle via `ext->mem_free_ex` on `litenpu_bo_free()`
+ * / `litenpu_close()`. Unsupported backends (e.g. PCIe VRAM, baremetal) return
+ * `LITENPU_ERR_UNSUPPORTED_OP`.
+ */
+int  litenpu_bo_import_dmabuf_internal(
+    litenpu_device_t      *dev,
+    litenpu_bo_partition_t partition,
+    int                    dmabuf_fd,
+    uint32_t               flags,
+    litenpu_bo_t         **bo_out);
+
+int  litenpu_bo_export_dmabuf_internal(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint32_t          flags,
+    int              *dmabuf_fd_out);
+
+/*
  * Wrap an externally allocated zero-copy DMA buffer (`dev_addr`, optional `host_ptr`) as a root BO.
  * Supports `litenpu_bo_subview` and `litenpu_bo_sync*`; `litenpu_bo_free` releases metadata only.
  */
