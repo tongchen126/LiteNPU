@@ -176,6 +176,10 @@ class LiteNPUPCIeSoC(SoCCore):
         mig_burst_quantum          = RK_XCKU5P_MIG_DEFAULT_BURST_QUANTUM,
         mig_max_outstanding_reads  = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_READS,
         mig_max_outstanding_writes = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_WRITES,
+        engine_num_slots           = 3,
+        engine_prefetch_depth      = 2,
+        dma_pipelined_issue        = True,
+        dma_coalesce_rows          = True,
         onchip_arena_kb            = 128,
         phys_addr_width            = 48,
         w4_dsp_lanes               = 16,
@@ -204,8 +208,26 @@ class LiteNPUPCIeSoC(SoCCore):
             raise ValueError(
                 f"Unsupported pcie_bridge_fifo_depth={pcie_bridge_fifo_depth}; expected integer >= 2."
             )
-        num_cores = int(num_cores)
+        if isinstance(engine_num_slots, bool) or int(engine_num_slots) not in (2, 3, 4):
+            raise ValueError(
+                f"Unsupported engine_num_slots={engine_num_slots}; expected integer in (2, 3, 4)."
+            )
+        if isinstance(engine_prefetch_depth, bool) or int(engine_prefetch_depth) not in (1, 2):
+            raise ValueError(
+                f"Unsupported engine_prefetch_depth={engine_prefetch_depth}; expected integer in (1, 2)."
+            )
+        if not isinstance(dma_pipelined_issue, bool):
+            raise ValueError(
+                f"Unsupported dma_pipelined_issue={dma_pipelined_issue!r}; expected bool."
+            )
+        if not isinstance(dma_coalesce_rows, bool):
+            raise ValueError(
+                f"Unsupported dma_coalesce_rows={dma_coalesce_rows!r}; expected bool."
+            )
+        num_cores              = int(num_cores)
         pcie_bridge_fifo_depth = int(pcie_bridge_fifo_depth)
+        engine_num_slots       = int(engine_num_slots)
+        engine_prefetch_depth  = int(engine_prefetch_depth)
 
         platform = aliexpress_rk_xcku5p.Platform(toolchain=toolchain)
         self.with_std_bios = bool(with_standard_bios)
@@ -368,6 +390,10 @@ class LiteNPUPCIeSoC(SoCCore):
                 fifo_depth             = dma_fifo_depth,
                 scratchpad_fifo_depth  = scratchpad_fifo_depth,
                 scratchpad_ram_style   = scratchpad_ram_style,
+                engine_num_slots       = engine_num_slots,
+                engine_prefetch_depth  = engine_prefetch_depth,
+                dma_pipelined_issue    = dma_pipelined_issue,
+                dma_coalesce_rows      = dma_coalesce_rows,
                 onchip_arena_kb        = onchip_arena_kb,
                 clock_domain        = npu_cd,
                 npu_clk_freq        = eff_npu_freq,
@@ -623,6 +649,12 @@ def main():
     parser.add_target_argument("--mig-burst-quantum",          default=8, type=int,                                         help="MIGFairAXIInterconnect per-master burst quantum (0=disabled, 1..16).")
     parser.add_target_argument("--mig-max-outstanding-reads",  default=4, type=int,                                         help="MIGAXIAdapter max in-flight same-ID reads (1..16; e.g. 1, 4, 8).")
     parser.add_target_argument("--mig-max-outstanding-writes", default=4, type=int,                                         help="MIGAXIAdapter max in-flight same-ID writes (1..16; e.g. 1, 4, 8).")
+    parser.add_target_argument("--engine-num-slots",           default=3, type=int, choices=[2, 3, 4],                      help="TileEngine K-tile buffer slots (2=legacy, 3=Build-B default, 4=quad; 0 extra RAMB36 on 32x32x32@256b).")
+    parser.add_target_argument("--engine-prefetch-depth",      default=2, type=int, choices=[1, 2],                         help="TileEngine dense-GEMM cross-K prefetch depth (1=legacy fallback, 2=Build-B default).")
+    parser.add_target_argument("--dma-pipelined-issue",        action="store_true",  dest="dma_pipelined_issue",            help="Enable TensorDMAAXI pipelined AR/AW/W command issue (Build-B default).")
+    parser.add_target_argument("--no-dma-pipelined-issue",     action="store_false", dest="dma_pipelined_issue",            help="Disable TensorDMAAXI pipelined command issue (Build-A single-issue FSM rollback).")
+    parser.add_target_argument("--dma-coalesce-rows",          action="store_true",  dest="dma_coalesce_rows",              help="Enable TensorDMAAXI contiguous cross-row burst coalescing (Build-B default).")
+    parser.add_target_argument("--no-dma-coalesce-rows",       action="store_false", dest="dma_coalesce_rows",              help="Disable TensorDMAAXI contiguous cross-row coalescing (Build-A per-row rollback).")
     parser.add_target_argument("--onchip-arena-kb",            default=128, type=int,                                       help="LiteNPU on-chip activation scratchpad in KiB.")
     parser.add_target_argument("--phys-addr-width",            default=48, type=int,                                        help="Physical DMA byte address width in bits (32..48 for MIG AXI fabric).")
     parser.add_target_argument("--w4-dsp-lanes",               default="16", type=str,                                      help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
@@ -639,6 +671,8 @@ def main():
 
     parser.set_defaults(
         with_cdc_xdc                         = True,
+        dma_pipelined_issue                  = True,
+        dma_coalesce_rows                    = True,
         cpu_type                             = "vexriscv",
         cpu_variant                          = "minimal",
         uart_name                            = "serial",
@@ -682,6 +716,10 @@ def main():
         mig_burst_quantum          = args.mig_burst_quantum,
         mig_max_outstanding_reads  = args.mig_max_outstanding_reads,
         mig_max_outstanding_writes = args.mig_max_outstanding_writes,
+        engine_num_slots           = args.engine_num_slots,
+        engine_prefetch_depth      = args.engine_prefetch_depth,
+        dma_pipelined_issue        = args.dma_pipelined_issue,
+        dma_coalesce_rows          = args.dma_coalesce_rows,
         onchip_arena_kb            = args.onchip_arena_kb,
         phys_addr_width        = args.phys_addr_width,
         w4_dsp_lanes           = args.w4_dsp_lanes,

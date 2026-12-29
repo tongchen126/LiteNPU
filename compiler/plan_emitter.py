@@ -792,6 +792,15 @@ class _StepEmitter:
 
     def _validate_external_io_not_tile_blocked(self) -> None:
         flags = self._flags
+        tb_in = (flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0 and (flags & int(LayerFlags.IM2COL_NEEDED)) == 0
+        tb_out = (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
+        if bool(self.step.is_staging_copy) and (tb_in or tb_out):
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' forbids TILE_BLOCKED_IN/OUT "
+                "(ADR-0026 RW-3.1 requires 0 extra copy descriptors for tile-blocked roots).",
+                code="SCATTER_COPY2D_FORBIDDEN",
+                details={"layer": self.step.name},
+            )
         in_span = (
             self.step.input_span
             if self.step.input_span is not None
@@ -799,29 +808,43 @@ class _StepEmitter:
         )
         if (
             in_span is not None
-            and int(in_span.buffer_slot) == int(BUFFER_SLOT_INPUT)
-            and (flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0
-            and (flags & int(LayerFlags.IM2COL_NEEDED)) == 0
+            and int(in_span.buffer_slot) in (int(BUFFER_SLOT_INPUT), int(BUFFER_SLOT_OUTPUT))
+            and tb_in
         ):
             raise PlanEmitterError(
-                f"Layer '{self.step.name}' attempts to bind external graph input "
-                f"(slot {BUFFER_SLOT_INPUT}) with TILE_BLOCKED_IN (ADR-0026 bans external "
+                f"Layer '{self.step.name}' attempts to bind external graph-IO tensor "
+                f"(slot {int(in_span.buffer_slot)}) with TILE_BLOCKED_IN (ADR-0026 bans external "
                 "host tile-blocked IO views).",
                 code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
-                details={"layer": self.step.name, "slot": int(BUFFER_SLOT_INPUT)},
+                details={"layer": self.step.name, "slot": int(in_span.buffer_slot)},
             )
         if (
             self.step.output_span is not None
-            and int(self.step.output_span.buffer_slot) == int(BUFFER_SLOT_OUTPUT)
-            and (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
+            and int(self.step.output_span.buffer_slot) in (int(BUFFER_SLOT_INPUT), int(BUFFER_SLOT_OUTPUT))
+            and tb_out
         ):
             raise PlanEmitterError(
-                f"Layer '{self.step.name}' attempts to bind external graph output "
-                f"(slot {BUFFER_SLOT_OUTPUT}) with TILE_BLOCKED_OUT (ADR-0026 bans external "
+                f"Layer '{self.step.name}' attempts to bind external graph-IO tensor "
+                f"(slot {int(self.step.output_span.buffer_slot)}) with TILE_BLOCKED_OUT (ADR-0026 bans external "
                 "host tile-blocked IO views).",
                 code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
-                details={"layer": self.step.name, "slot": int(BUFFER_SLOT_OUTPUT)},
+                details={"layer": self.step.name, "slot": int(self.step.output_span.buffer_slot)},
             )
+        if tb_in or tb_out:
+            if self.tn != self.tk:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' uses TILE_BLOCKED layout with tile_n={self.tn} != tile_k={self.tk}.",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
+                    details={"layer": self.step.name, "tile_n": int(self.tn), "tile_k": int(self.tk)},
+                )
+            m_logical = int(self.desc.out_h) * int(self.desc.out_w)
+            if m_logical <= 1:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' uses TILE_BLOCKED layout with M={m_logical} <= 1 "
+                    "(M == 1 must stay row-major).",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
+                    details={"layer": self.step.name, "m_logical": int(m_logical)},
+                )
 
     def emit(self) -> EmittedStepTemplates:
         if int(self.step.step_kind) != int(ps.StepKind.COMPUTE_HW):
@@ -3161,8 +3184,35 @@ def validate_normalized_plan_for_emission(normalized_plan: NormalizedPlan) -> No
                 )
     seen_staging_roots: set[tuple[str, str]] = set()
     for s_idx, step in enumerate(normalized_plan.steps):
+        st_flags = int(step.layer_desc.flags)
+        if (
+            step.input_span is not None
+            and int(step.input_span.buffer_slot) in (int(BUFFER_SLOT_INPUT), int(BUFFER_SLOT_OUTPUT))
+            and (st_flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+            and (st_flags & int(LayerFlags.IM2COL_NEEDED)) == 0
+        ):
+            raise PlanEmitterError(
+                f"Step {s_idx} ('{step.name}') binds external graph-IO slot "
+                f"{int(step.input_span.buffer_slot)} with TILE_BLOCKED_IN.",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+            )
+        if (
+            step.output_span is not None
+            and int(step.output_span.buffer_slot) in (int(BUFFER_SLOT_INPUT), int(BUFFER_SLOT_OUTPUT))
+            and (st_flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
+        ):
+            raise PlanEmitterError(
+                f"Step {s_idx} ('{step.name}') binds external graph-IO slot "
+                f"{int(step.output_span.buffer_slot)} with TILE_BLOCKED_OUT.",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+            )
         if not bool(step.is_staging_copy):
             continue
+        if (st_flags & (int(LayerFlags.TILE_BLOCKED_IN) | int(LayerFlags.TILE_BLOCKED_OUT))) != 0:
+            raise PlanEmitterError(
+                f"Staging COPY_2D step {s_idx} ('{step.name}') forbids TILE_BLOCKED_IN/OUT.",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
         if int(step.step_kind) != int(ps.StepKind.COMPUTE_HW):
             raise PlanEmitterError(
                 f"Staging COPY_2D step {s_idx} ('{step.name}') must be StepKind.COMPUTE_HW.",

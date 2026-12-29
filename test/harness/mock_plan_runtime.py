@@ -785,9 +785,19 @@ def _validate_adr0026_contracts(
     )
 
     copy2d_specs: dict[int, dict[str, Any]] = {}
+    tile_blocked_in_steps: list[int] = []
+    tile_blocked_out_steps: list[int] = []
+    external_io_slots = input_slots | output_slots
+    geom_tk = int(parsed.hw_geometry.tile_k)
+    geom_tn = int(parsed.hw_geometry.tile_n)
     for step_idx, (step, ov) in enumerate(zip(parsed.steps, op_views)):
         if int(ov.op_type) == int(OpType.NOP):
             continue
+        ov_tb_in = (
+            (int(ov.flags) & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+            and (int(ov.flags) & int(LayerFlags.IM2COL_NEEDED)) == 0
+        )
+        ov_tb_out = (int(ov.flags) & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
         if int(ov.input_slot) in input_slots:
             if ov.in_onchip:
                 _fail_plan(
@@ -796,13 +806,13 @@ def _validate_adr0026_contracts(
                     step=step_idx,
                     slot=int(ov.input_slot),
                 )
-            if (int(ov.flags) & int(LayerFlags.TILE_BLOCKED_IN)) != 0:
-                _fail_plan(
-                    ps.LP_ERR_BAD_PLAN,
-                    f"step {step_idx} binds external INPUT slot {ov.input_slot} as tile-blocked view",
-                    step=step_idx,
-                    slot=int(ov.input_slot),
-                )
+        if int(ov.input_slot) in external_io_slots and ov_tb_in:
+            _fail_plan(
+                ps.LP_ERR_BAD_PLAN,
+                f"step {step_idx} binds external IO slot {ov.input_slot} as tile-blocked view",
+                step=step_idx,
+                slot=int(ov.input_slot),
+            )
         if int(ov.input2_slot) != _SLOT_NONE and int(ov.input2_slot) in input_slots:
             if ov.in2_onchip:
                 _fail_plan(
@@ -819,13 +829,17 @@ def _validate_adr0026_contracts(
                     step=step_idx,
                     slot=int(ov.output_slot),
                 )
-            if (int(ov.flags) & int(LayerFlags.TILE_BLOCKED_OUT)) != 0:
-                _fail_plan(
-                    ps.LP_ERR_BAD_PLAN,
-                    f"step {step_idx} binds external OUTPUT slot {ov.output_slot} as tile-blocked view",
-                    step=step_idx,
-                    slot=int(ov.output_slot),
-                )
+        if int(ov.output_slot) in external_io_slots and ov_tb_out:
+            _fail_plan(
+                ps.LP_ERR_BAD_PLAN,
+                f"step {step_idx} binds external IO slot {ov.output_slot} as tile-blocked view",
+                step=step_idx,
+                slot=int(ov.output_slot),
+            )
+        if ov_tb_in:
+            tile_blocked_in_steps.append(int(step_idx))
+        if ov_tb_out:
+            tile_blocked_out_steps.append(int(step_idx))
 
         for slot_val, is_oc, role in (
             (int(ov.input_slot), ov.in_onchip, "in"),
@@ -869,10 +883,39 @@ def _validate_adr0026_contracts(
                             desc=di,
                         )
                 elif opcode == int(DescOpcode.TILE):
-                    if int(info["in_space"]) == int(AddrSpaceID.INPUT) and int(info["tile_blocked_in"]) != 0:
+                    if (
+                        int(info["in_space"]) in (int(AddrSpaceID.INPUT), int(AddrSpaceID.OUTPUT))
+                        and int(info["tile_blocked_in"]) != 0
+                    ):
                         _fail_plan(
                             ps.LP_ERR_BAD_PLAN,
-                            f"step {step_idx} desc {di} binds external INPUT space as tile-blocked",
+                            f"step {step_idx} desc {di} binds external IO space {int(info['in_space'])} as tile-blocked",
+                            step=step_idx,
+                            desc=di,
+                        )
+                    if (
+                        int(info["op_mode"]) == int(HWOpMode.GEMM)
+                        and int(info["tile_blocked_in"]) != 0
+                        and geom_tk > 0
+                        and int(info["in_row_stride"]) != geom_tk
+                    ):
+                        _fail_plan(
+                            ps.LP_ERR_BAD_PLAN,
+                            f"step {step_idx} desc {di} tile_blocked_in requires contiguous "
+                            f"in_row_stride == tile_k ({geom_tk}), got {int(info['in_row_stride'])}",
+                            step=step_idx,
+                            desc=di,
+                        )
+                    if (
+                        ov_tb_out
+                        and int(info["op_mode"]) == int(HWOpMode.GEMM)
+                        and geom_tn > 0
+                        and int(info["out_row_stride"]) != geom_tn
+                    ):
+                        _fail_plan(
+                            ps.LP_ERR_BAD_PLAN,
+                            f"step {step_idx} desc {di} TILE_BLOCKED_OUT requires contiguous "
+                            f"out_row_stride == tile_n ({geom_tn}), got {int(info['out_row_stride'])}",
                             step=step_idx,
                             desc=di,
                         )
@@ -1064,6 +1107,8 @@ def _validate_adr0026_contracts(
         "slot4_is_onchip": bool(slot4_is_onchip),
         "has_slot6_ddr_sibling": bool(len(parsed.buffers) > _SLOT_ARENA_DDR),
         "copy2d_specs": copy2d_specs,
+        "tile_blocked_in_steps": tuple(tile_blocked_in_steps),
+        "tile_blocked_out_steps": tuple(tile_blocked_out_steps),
     }
 
 
@@ -1756,6 +1801,8 @@ def _step_access_covers(
     offset: int,
     length: int,
     required_mode: int,
+    *,
+    exact_only: bool = False,
 ) -> bool:
     accesses = tuple(getattr(step, "access", ()) or ())
     if not accesses:
@@ -1771,7 +1818,11 @@ def _step_access_covers(
         acc_len = int(acc.byte_len)
         if acc_off == int(offset) and acc_len == int(length):
             return True
-        if acc_off <= int(offset) and int(offset) + int(length) <= acc_off + acc_len:
+        if (
+            (not exact_only)
+            and acc_off <= int(offset)
+            and int(offset) + int(length) <= acc_off + acc_len
+        ):
             return True
     return False
 
@@ -1797,91 +1848,99 @@ def _resolve_operand_tensor(
         return None
     phase_matches: list[tuple[int, Any]] = []
     for phase in (0, 1):
-        found: list[tuple[int, Any]] = []
-        for ti, tensor in enumerate(parsed.tensors):
-            layout = int(tensor.layout_kind)
-            if layout > int(ps.LayoutKind.ONCHIP):
-                continue
-            dt = int(tensor.dtype)
-            if (not dtype_any) and dt != int(dtype_code):
-                continue
-            if int(tensor.offset_bytes) != int(offset):
-                continue
-            if phase == 0:
-                shape = _desc_shape(tensor)
-                if shape != (rows, cols):
+        for exact_access in (True, False):
+            found: list[tuple[int, Any]] = []
+            for ti, tensor in enumerate(parsed.tensors):
+                layout = int(tensor.layout_kind)
+                if layout > int(ps.LayoutKind.ONCHIP):
                     continue
-            try:
-                elem_b = int(_np_dtype_from_code(dt, where=where).itemsize)
-            except MockPlanUnsupportedError:
-                continue
-            row_stride_bytes = int(tensor.row_stride_bytes)
-            if row_stride_bytes <= 0 or (row_stride_bytes % elem_b) != 0:
-                continue
-            stride_elems = row_stride_bytes // elem_b
-            if stride_elems < cols:
-                continue
-            need = (rows - 1) * row_stride_bytes + cols * elem_b
-            sp_match = False
-            for sp in tensor.spans:
-                sp_slot = int(sp.buffer_slot)
-                if slot is not None and sp_slot != int(slot):
+                dt = int(tensor.dtype)
+                if (not dtype_any) and dt != int(dtype_code):
                     continue
-                if int(sp.byte_offset) != int(offset):
+                if int(tensor.offset_bytes) != int(offset):
                     continue
-                if int(sp.byte_len) < need:
+                if phase == 0:
+                    shape = _desc_shape(tensor)
+                    if shape != (rows, cols):
+                        continue
+                try:
+                    elem_b = int(_np_dtype_from_code(dt, where=where).itemsize)
+                except MockPlanUnsupportedError:
                     continue
-                if not _step_access_covers(
-                    step, sp_slot, int(sp.byte_offset), int(sp.byte_len), int(required_mode)
-                ):
+                row_stride_bytes = int(tensor.row_stride_bytes)
+                if row_stride_bytes <= 0 or (row_stride_bytes % elem_b) != 0:
                     continue
-                sp_match = True
-                break
-            if not sp_match:
-                continue
-            # Validate any duplicate matching descriptors agree on frozen layout/stride.
-            duplicate_conflict = False
-            for _prev_i, prev in found:
-                if (
-                    int(prev.dtype) != dt
-                    or int(prev.layout_kind) != layout
-                    or int(prev.row_stride_bytes) != row_stride_bytes
-                ):
-                    duplicate_conflict = True
+                stride_elems = row_stride_bytes // elem_b
+                if stride_elems < cols:
+                    continue
+                need = (rows - 1) * row_stride_bytes + cols * elem_b
+                sp_match = False
+                for sp in tensor.spans:
+                    sp_slot = int(sp.buffer_slot)
+                    if slot is not None and sp_slot != int(slot):
+                        continue
+                    if int(sp.byte_offset) != int(offset):
+                        continue
+                    if int(sp.byte_len) < need:
+                        continue
+                    if not _step_access_covers(
+                        step,
+                        sp_slot,
+                        int(sp.byte_offset),
+                        int(sp.byte_len),
+                        int(required_mode),
+                        exact_only=exact_access,
+                    ):
+                        continue
+                    sp_match = True
                     break
-                prev_span = next(
-                    (
-                        sp for sp in prev.spans
-                        if (slot is None or int(sp.buffer_slot) == int(slot))
-                        and int(sp.byte_offset) == int(offset)
-                    ),
-                    None,
-                )
-                cur_span = next(
-                    (
-                        sp for sp in tensor.spans
-                        if (slot is None or int(sp.buffer_slot) == int(slot))
-                        and int(sp.byte_offset) == int(offset)
-                    ),
-                    None,
-                )
-                if (
-                    prev_span is not None and cur_span is not None
-                    and (
-                        int(prev_span.buffer_slot) != int(cur_span.buffer_slot)
-                        or int(prev_span.byte_len) != int(cur_span.byte_len)
+                if not sp_match:
+                    continue
+                # Validate any duplicate matching descriptors agree on frozen layout/stride.
+                duplicate_conflict = False
+                for _prev_i, prev in found:
+                    if (
+                        int(prev.dtype) != dt
+                        or int(prev.layout_kind) != layout
+                        or int(prev.row_stride_bytes) != row_stride_bytes
+                    ):
+                        duplicate_conflict = True
+                        break
+                    prev_span = next(
+                        (
+                            sp for sp in prev.spans
+                            if (slot is None or int(sp.buffer_slot) == int(slot))
+                            and int(sp.byte_offset) == int(offset)
+                        ),
+                        None,
                     )
-                ):
-                    duplicate_conflict = True
-                    break
-            if duplicate_conflict:
-                raise MockPlanRuntimeError(
-                    f"{where}: ambiguous frozen descriptors at offset {offset} "
-                    f"(phase={phase})."
-                )
-            found.append((ti, tensor))
-        if found:
-            phase_matches = found
+                    cur_span = next(
+                        (
+                            sp for sp in tensor.spans
+                            if (slot is None or int(sp.buffer_slot) == int(slot))
+                            and int(sp.byte_offset) == int(offset)
+                        ),
+                        None,
+                    )
+                    if (
+                        prev_span is not None and cur_span is not None
+                        and (
+                            int(prev_span.buffer_slot) != int(cur_span.buffer_slot)
+                            or int(prev_span.byte_len) != int(cur_span.byte_len)
+                        )
+                    ):
+                        duplicate_conflict = True
+                        break
+                if duplicate_conflict:
+                    raise MockPlanRuntimeError(
+                        f"{where}: ambiguous frozen descriptors at offset {offset} "
+                        f"(phase={phase})."
+                    )
+                found.append((ti, tensor))
+            if found:
+                phase_matches = found
+                break
+        if phase_matches:
             break
     if not phase_matches:
         return None
@@ -4950,6 +5009,8 @@ def _execute_prepared_plan(
         "has_slot6_ddr_sibling": bool(has_slot6_ddr),
         "copy2d_descriptors_executed": int(copy2d_exec_count),
         "copy2d_staging_steps": copy2d_steps,
+        "tile_blocked_in_steps": [int(x) for x in adr_info.get("tile_blocked_in_steps", ())],
+        "tile_blocked_out_steps": [int(x) for x in adr_info.get("tile_blocked_out_steps", ())],
         "required_features": int(parsed.required_features),
         "hw_geometry_hash": f"0x{int(parsed.hw_geometry.hash):016X}",
         "allow_pipelined": bool(allow_pipelined or ((int(abi_capabilities) & int(ps.PLAN_CAP_PIPELINED_TILE_LOOP)) != 0)),

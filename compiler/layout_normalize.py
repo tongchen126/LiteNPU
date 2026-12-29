@@ -988,6 +988,13 @@ def _reconstruct_placement_for_lowered(
         if fl & int(LayerFlags.TILE_BLOCKED_OUT):
             tile_blocked_roots.add(ro)
 
+    if tile_blocked_roots and not policy.enable_tile_blocked_internal:
+        raise LayoutNormalizeError(
+            f"Lowered program contains internal TILE_BLOCKED roots {sorted(tile_blocked_roots)} "
+            "but placement_policy.enable_tile_blocked_internal=False; lower/compile with "
+            "internal_tile_blocked='off' or allow_tile_blocked=False.",
+            code="TILE_BLOCKED_POLICY_MISMATCH",
+        )
     state_pairs = (
         ((str(state_ctx["in_ir"]), str(state_ctx["out_ir"])),)
         if state_ctx is not None
@@ -1116,6 +1123,37 @@ def _validate_and_bind_activation_placement(
                 f"External graph-IO or STATE_INOUT root '{rname}' cannot be tile-blocked.",
                 code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
             )
+    for info in layer_infos:
+        l_fl = int(info["flags"])
+        in_nms = info["input_names"]
+        if in_nms and (l_fl & int(LayerFlags.TILE_BLOCKED_IN)) != 0 and (l_fl & int(LayerFlags.IM2COL_NEEDED)) == 0:
+            r0 = resolve_alias_root(alias_parent, str(in_nms[0]))
+            if r0 in in_roots or r0 in out_roots or r0 in state_io_roots:
+                raise LayoutNormalizeError(
+                    f"Layer '{info['layer'].name}' binds external graph-IO/STATE_INOUT root '{r0}' "
+                    "with TILE_BLOCKED_IN.",
+                    code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+                )
+            if r0 not in placement.tile_blocked_roots:
+                raise LayoutNormalizeError(
+                    f"Layer '{info['layer'].name}' sets TILE_BLOCKED_IN on root '{r0}' not enabled "
+                    "in ActivationPlacementPlan.tile_blocked_roots.",
+                    code="TILE_BLOCKED_POLICY_MISMATCH",
+                )
+        if (l_fl & int(LayerFlags.TILE_BLOCKED_OUT)) != 0:
+            ro = resolve_alias_root(alias_parent, str(info["output_name"]))
+            if ro in in_roots or ro in out_roots or ro in state_io_roots:
+                raise LayoutNormalizeError(
+                    f"Layer '{info['layer'].name}' binds external graph-IO/STATE_INOUT root '{ro}' "
+                    "with TILE_BLOCKED_OUT.",
+                    code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+                )
+            if ro not in placement.tile_blocked_roots:
+                raise LayoutNormalizeError(
+                    f"Layer '{info['layer'].name}' sets TILE_BLOCKED_OUT on root '{ro}' not enabled "
+                    "in ActivationPlacementPlan.tile_blocked_roots.",
+                    code="TILE_BLOCKED_POLICY_MISMATCH",
+                )
 
     dma_bytes = max(1, int(hw_config.dma_bus_width) // 8)
     consumers_by_root: dict[str, list[dict[str, Any]]] = {}
@@ -1156,6 +1194,11 @@ def _validate_and_bind_activation_placement(
             raise LayoutNormalizeError(
                 f"STATE_INOUT root '{rname}' cannot be staged to ONCHIP.",
                 code="STATE_INOUT_ONCHIP_FORBIDDEN",
+            )
+        if rname in placement.tile_blocked_roots:
+            raise LayoutNormalizeError(
+                f"Internal tile-blocked root '{rname}' cannot emit extra COPY_2D staging descriptors.",
+                code="SCATTER_COPY2D_FORBIDDEN",
             )
         if rname in in_roots and rname in out_roots:
             raise LayoutNormalizeError(
@@ -2034,6 +2077,12 @@ def layout_normalize_full(
         idx = len(activation_specs)
         activation_specs.append(spec)
         io_activation_indices.append(idx)
+        if bool(spec["tile_blocked"]):
+            raise LayoutNormalizeError(
+                f"External graph-{role} tensor '{display_name}' cannot use a tile-blocked view "
+                "(ADR-0026 restricts tile-blocked roots to internal pure-HW roots).",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+            )
         if ir_name not in act_index_by_name:
             act_index_by_name[ir_name] = idx
         if display_name not in act_index_by_name:

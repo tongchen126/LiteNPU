@@ -121,6 +121,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-engines",   default=None, type=int,      help="Number of hardware tile engine instances.")
     parser.add_argument("--onchip-arena-kb", default=None, type=int,    help="Optional per-core on-chip BRAM scratchpad size override in KiB (0 disables ONCHIP).")
     parser.add_argument("--onchip-io-staging", default="off", choices=list(_plan_payload.ONCHIP_IO_STAGING_MODES), help="ADR-0026 graph-IO ONCHIP staging mode: 'off' (legacy default), 'auto' (M>1 single COPY_2D staging; M==1 gated to DDR), or 'force_m1' (opt-in M==1 staging).")
+    parser.add_argument("--internal-tile-blocked", default="auto", choices=list(_plan_payload.INTERNAL_TILE_BLOCKED_MODES), help="ADR-0026 RW-3.1 internal pure-HW producer->consumer tile-blocked mode: 'auto' (default, M>1 internal roots use TILE_BLOCKED_OUT->TILE_BLOCKED_IN with 0 extra copy descriptors) or 'off' (row-major internal activations).")
     parser.add_argument("--state-inout",   action="append", default=None, metavar="IN=OUT", help="Optional v0 STATE_INOUT pair mapping an ONNX input tensor to an ONNX output tensor (`IN=OUT`; at most one pair).")
     parser.add_argument("--quiet",         action="store_true",         help="Suppress JSON summary on stdout.")
     return parser
@@ -180,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             strict_hw             = bool(args.strict_hw),
             state_inout           = args.state_inout,
             onchip_io_staging     = args.onchip_io_staging,
+            internal_tile_blocked = args.internal_tile_blocked,
         )
     except StrictHWError as exc:
         if args.diagnostics_json:

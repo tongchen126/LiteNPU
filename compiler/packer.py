@@ -70,6 +70,7 @@ from litenpu.compiler.plan_builder import (
     buffer_space_bindings,
     compute_plan_stats,
     plan_budget_breakdown,
+    resolve_internal_tile_blocked,
     resolve_placement_inputs,
 )
 
@@ -1109,11 +1110,29 @@ def _build_metadata_payload(
     if normalized is not None:
         staging_specs = tuple(getattr(normalized, "staging_copy_specs", ()) or ())
         staging_indices = tuple(getattr(normalized, "staging_step_indices", ()) or ())
+        tb_names = [
+            str(x) for x in getattr(normalized, "tile_blocked_tensor_names", ())
+        ]
+        tb_prod_steps = [
+            int(sidx)
+            for sidx, nstep in enumerate(getattr(normalized, "steps", ()))
+            if (int(nstep.op_record.layer_flags) & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
+        ]
+        tb_cons_steps = [
+            int(sidx)
+            for sidx, nstep in enumerate(getattr(normalized, "steps", ()))
+            if (int(nstep.op_record.layer_flags) & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+        ]
         normalized_info = {
             "layout_warnings": [str(x) for x in getattr(normalized, "layout_warnings", ())],
-            "tile_blocked_tensor_names": [
-                str(x) for x in getattr(normalized, "tile_blocked_tensor_names", ())
-            ],
+            "tile_blocked_tensor_names": tb_names,
+            "internal_tile_blocked": {
+                "enabled": bool(tb_names or tb_prod_steps or tb_cons_steps),
+                "tile_blocked_tensor_names": tb_names,
+                "producer_step_indices": tb_prod_steps,
+                "consumer_step_indices": tb_cons_steps,
+                "extra_copy_descriptors": 0,
+            },
             "input_tensor_indices": [
                 int(x) for x in getattr(normalized, "input_tensor_indices", ())
             ],
@@ -1140,6 +1159,13 @@ def _build_metadata_payload(
         normalized_info = {
             "layout_warnings": [],
             "tile_blocked_tensor_names": [],
+            "internal_tile_blocked": {
+                "enabled": False,
+                "tile_blocked_tensor_names": [],
+                "producer_step_indices": [],
+                "consumer_step_indices": [],
+                "extra_copy_descriptors": 0,
+            },
             "input_tensor_indices": [],
             "output_tensor_indices": [],
             "onchip_staging": {
@@ -1719,6 +1745,7 @@ def compile_onnx_to_package(
     activation_placement: ActivationPlacementPlan | None = None,
     placement_policy: ActivationPlacementPolicy | None = None,
     onchip_io_staging: str | None = None,
+    internal_tile_blocked: str | None = None,
 ) -> CompiledPackage:
     """End-to-end v6 compiler entry: ONNX QDQ -> GraphIR -> lower -> v6 plan -> v6 package.
 
@@ -1732,21 +1759,30 @@ def compile_onnx_to_package(
     emission (``"IN=OUT"`` or ``(in_name, out_name)``; ADR-0018). Optional
     ``activation_placement``, ``placement_policy``, or ``onchip_io_staging``
     (``"off"``, ``"auto"``, ``"force_m1"``) enables ADR-0026 ONCHIP activation placement
-    and standalone pure-HW ``COPY_2D`` graph-IO staging.
+    and standalone pure-HW ``COPY_2D`` graph-IO staging. Optional ``internal_tile_blocked``
+    (``"auto"`` default or ``"off"``) controls ADR-0026 RW-3.1 internal pure-HW
+    producer->consumer ``TILE_BLOCKED_OUT -> TILE_BLOCKED_IN`` lowering/emission.
     """
     if not isinstance(hw_config, HardwareConfig):
         raise TypeError(f"hw_config must be HardwareConfig, got {type(hw_config).__name__}.")
     validate_geometry(hw_config)
     state_pair = pp.parse_state_inout_spec(state_inout)
+    allow_tb = resolve_internal_tile_blocked(
+        internal_tile_blocked,
+        activation_placement=activation_placement,
+        placement_policy=placement_policy,
+    )
     resolved_placement, resolved_policy = resolve_placement_inputs(
         activation_placement=activation_placement,
         placement_policy=placement_policy,
         onchip_io_staging=onchip_io_staging,
+        internal_tile_blocked=internal_tile_blocked,
     )
     graph_ir = extract_onnx_qdq_graph(onnx_path)
     lowered, _pass_diagnostics = lower_graph_ir_with_diagnostics(
         graph_ir,
         hw_config=hw_config,
+        allow_tile_blocked=allow_tb,
         fold_identity_layout=(padded_row_align_bytes is None),
     )
     if state_pair is not None:
@@ -1759,6 +1795,7 @@ def compile_onnx_to_package(
         binding_mode=binding_mode,
         activation_placement=resolved_placement,
         placement_policy=resolved_policy,
+        internal_tile_blocked=internal_tile_blocked,
     )
     if built.hw_geometry != ps.hw_geometry_from_hw_config(hw_config):
         raise ValueError(

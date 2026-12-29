@@ -38,7 +38,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
-from litenpu.common import get_build_dir, get_tool_env
+from litenpu.common import get_build_dir, get_tool_env, load_hw_config_from_dir
+from litenpu.core.csr_defs import compute_hw_config_id
+from litenpu.soc import add_litenpu
 from litenpu.soc.board import (
     LITENPU_PCIE_BOARD_GPIO_SLOT,
     LITENPU_PCIE_CSR_PAGE_BYTES,
@@ -107,6 +109,7 @@ _CANONICAL_PCIE_TARGETS = (
     "xc7k70t_litenpu_pcie",
 )
 _MIG_MEM_STATUS_SLOT = 23
+_MIG_SILICON_HW_CONFIG_ID = 0xA8404980
 _MIG_RT1_CLI_DEFAULTS = {
     "--dma-fifo-depth":             (64, None),
     "--scratchpad-fifo-depth":      (32, None),
@@ -118,14 +121,41 @@ _MIG_RT1_CLI_DEFAULTS = {
     "--mig-max-outstanding-reads":  (4, None),
     "--mig-max-outstanding-writes": (4, None),
 }
+_MIG_RT2_CLI_DEFAULTS = {
+    "--engine-num-slots":       (3,    [2, 3, 4], None),
+    "--engine-prefetch-depth":  (2,    [1, 2],    None),
+    "--dma-pipelined-issue":    (True, None,      "store_true"),
+    "--no-dma-pipelined-issue": (True, None,      "store_false"),
+    "--dma-coalesce-rows":      (True, None,      "store_true"),
+    "--no-dma-coalesce-rows":   (True, None,      "store_false"),
+}
+_BUILD_B_VERILOG_SYMBOLS = (
+    "tile_slot2_alloc",
+    "tile_slot2_ready",
+    "k_prefetch_pf_tag_kind_0",
+    "k_prefetch_pf_tag_kind_3",
+    "ar_valid_r",
+    "aw_valid_r",
+    "rd_prep0_valid",
+    "wr_prep0_valid",
+)
 
 
 def _parse_target_cli_args(target_path: Path) -> dict[str, dict[str, object]]:
     """Extract `parser.add_target_argument(...)` options/defaults/choices via AST (zero import)."""
     tree = ast.parse(target_path.read_text(encoding="utf-8"), filename=str(target_path))
     parsed: dict[str, dict[str, object]] = {}
+    set_defaults: dict[str, object] = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr == "set_defaults":
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    try:
+                        set_defaults[kw.arg] = ast.literal_eval(kw.value)
+                    except (ValueError, SyntaxError):
+                        pass
             continue
         if node.func.attr not in ("add_target_argument", "add_argument"):
             continue
@@ -134,10 +164,32 @@ def _parse_target_cli_args(target_path: Path) -> dict[str, dict[str, object]]:
         opt = node.args[0].value
         entry: dict[str, object] = {}
         for kw in node.keywords:
-            if kw.arg in ("default", "choices"):
+            if kw.arg in ("default", "choices", "action", "dest"):
                 entry[kw.arg] = ast.literal_eval(kw.value)
         parsed[opt] = entry
+    for opt, entry in parsed.items():
+        if "default" not in entry:
+            dest_name = str(entry.get("dest") or opt.lstrip("-").replace("-", "_"))
+            if dest_name in set_defaults:
+                entry["default"] = set_defaults[dest_name]
     return parsed
+
+
+def _parse_gateware_hw_config_id(gateware_dir: Path) -> int:
+    """Extract the elaborated 32-bit `hw_config_id` constant driven into CSR status in gateware Verilog."""
+    pat = re.compile(
+        r"\bassign\s+(?:\w*_)?hw_config_id_status\s*=\s*([0-9]+'[dDhHbBoO][0-9A-Fa-f_]+|\d+)\s*;"
+    )
+    found: set[int] = set()
+    for vlog in sorted(gateware_dir.glob("*.v")):
+        text = vlog.read_text(encoding="utf-8")
+        for m in pat.finditer(text):
+            found.add(_parse_verilog_int(m.group(1)))
+    if len(found) != 1:
+        raise AssertionError(
+            f"Expected exactly one hw_config_id_status assignment in {gateware_dir}/*.v, found {sorted(found)}"
+        )
+    return found.pop()
 
 
 def _audit_verilog_ram_style_sync_reads(verilog_text: str) -> dict[str, list[dict[str, object]]]:
@@ -818,6 +870,308 @@ class TestTargetsContract(unittest.TestCase):
                 self.assertNotEqual(
                     proc.returncode, 0,
                     f"Expected invalid CLI {bad_args} to fail, got rc=0",
+                )
+
+    def test_05e_mig_pcie_rt2_build_b_contract_and_all_pcie_parity(self) -> None:
+        from migen import ClockDomain
+        from litex.build.generic_platform import GenericPlatform
+        from litex.soc.integration.soc_core import SoCMini
+        from litex.soc.interconnect.axi.axi_full import AXIInterface
+
+        # 1. Build-B CLI defaults, choices, and paired boolean rollback flags on rk_xcku5p_litenpu_mig_pcie.
+        mig_target = _TARGETS_DIR / "rk_xcku5p_litenpu_mig_pcie.py"
+        cli_args = _parse_target_cli_args(mig_target)
+        for opt, (exp_default, exp_choices, exp_action) in _MIG_RT2_CLI_DEFAULTS.items():
+            with self.subTest(option=opt):
+                self.assertIn(opt, cli_args, f"Missing Build-B CLI argument {opt} in {mig_target.name}")
+                self.assertEqual(cli_args[opt].get("default"), exp_default, f"Default mismatch for {opt}")
+                if exp_choices is not None:
+                    self.assertEqual(cli_args[opt].get("choices"), exp_choices, f"Choices mismatch for {opt}")
+                if exp_action is not None:
+                    self.assertEqual(cli_args[opt].get("action"), exp_action, f"Action mismatch for {opt}")
+        self.assertEqual(cli_args["--dma-pipelined-issue"].get("dest"), "dma_pipelined_issue")
+        self.assertEqual(cli_args["--no-dma-pipelined-issue"].get("dest"), "dma_pipelined_issue")
+        self.assertEqual(cli_args["--dma-coalesce-rows"].get("dest"), "dma_coalesce_rows")
+        self.assertEqual(cli_args["--no-dma-coalesce-rows"].get("dest"), "dma_coalesce_rows")
+
+        # 2. Pure generic `add_litenpu()` / `LiteNPUCore` wiring: backward-compatible defaults,
+        #    Build-B defaults, Build-A rollback, quad-slot, and silicon `hw_config_id=0xa8404980` invariance.
+        def _build_silicon_core(**rt2_kwargs):
+            soc = SoCMini(
+                GenericPlatform("sim", [], []),
+                clk_freq       = int(100e6),
+                bus_data_width = 32,
+                csr_data_width = 32,
+            )
+            soc.cd_sys = ClockDomain("sys")
+            soc.clock_domains.cd_npu = ClockDomain("npu")
+            m_axi = AXIInterface(
+                data_width    = 256,
+                address_width = 48,
+                addressing    = "byte",
+                id_width      = 1,
+                version       = "axi4",
+                clock_domain  = "npu",
+            )
+            return add_litenpu(
+                soc,
+                mode                  = "axi",
+                m_axi                 = m_axi,
+                mem_is_device_local   = True,
+                vram_bytes            = 2 * 1024**3,
+                phys_addr_width       = 48,
+                dma_phys_offset       = 0,
+                features              = "FULL",
+                tile_m                = 32,
+                tile_n                = 32,
+                tile_k                = 32,
+                simd_k                = 16,
+                lanes_n               = 16,
+                fifo_depth            = 64,
+                scratchpad_fifo_depth = 32,
+                scratchpad_ram_style  = "ultra",
+                onchip_arena_kb       = 128,
+                clock_domain          = "npu",
+                npu_clk_freq          = 200_000_000,
+                w4_dsp_lanes          = 16,
+                small_ram_style       = "block",
+                **rt2_kwargs,
+            )
+
+        for label, rt2_kwargs, exp_state in (
+            (
+                "soc_default_backward_compat",
+                {},
+                (2, 1, False, True, True),
+            ),
+            (
+                "build_b_defaults",
+                {
+                    "engine_num_slots": 3,
+                    "engine_prefetch_depth": 2,
+                    "dma_pipelined_issue": True,
+                    "dma_coalesce_rows": True,
+                },
+                (3, 2, True, True, True),
+            ),
+            (
+                "build_a_rollback",
+                {
+                    "engine_num_slots": 2,
+                    "engine_prefetch_depth": 1,
+                    "dma_pipelined_issue": False,
+                    "dma_coalesce_rows": False,
+                },
+                (2, 1, False, False, False),
+            ),
+            (
+                "quad_slot_prefetch",
+                {
+                    "engine_num_slots": 4,
+                    "engine_prefetch_depth": 2,
+                    "dma_pipelined_issue": True,
+                    "dma_coalesce_rows": True,
+                },
+                (4, 2, True, True, True),
+            ),
+        ):
+            with self.subTest(soc_wiring=label):
+                core = _build_silicon_core(**rt2_kwargs)
+                exp_slots, exp_pf, exp_en, exp_pipe, exp_coal = exp_state
+                self.assertEqual(core.engine_num_slots, exp_slots)
+                self.assertEqual(core.engine_prefetch_depth, exp_pf)
+                self.assertEqual(core.engine_enable_k_prefetch, exp_en)
+                self.assertEqual(core.dma_pipelined_issue, exp_pipe)
+                self.assertEqual(core.dma_coalesce_rows, exp_coal)
+                self.assertEqual(core.npu_engine.num_slots, exp_slots)
+                self.assertEqual(core.npu_engine.prefetch_depth, exp_pf)
+                self.assertEqual(core.npu_engine.enable_k_prefetch, exp_en)
+                self.assertEqual(core.dma.backend.pipelined_issue, exp_pipe)
+                self.assertEqual(core.dma.backend.coalesce_contiguous_rows, exp_coal)
+                rv = core.info.hw_config_id.status.reset
+                csr_id = int(getattr(rv, "value", rv))
+                calc_id = compute_hw_config_id(
+                    core.cfg, sys_clk_hz=100_000_000, npu_clk_hz=200_000_000, async_cdc=True,
+                )
+                self.assertEqual(csr_id, _MIG_SILICON_HW_CONFIG_ID)
+                self.assertEqual(calc_id, _MIG_SILICON_HW_CONFIG_ID)
+
+        # Fail-closed validation on invalid RT2 arguments in `add_litenpu()`.
+        for bad_kwargs in (
+            {"engine_num_slots": 1},
+            {"engine_num_slots": 2, "engine_prefetch_depth": 3},
+            {"dma_pipelined_issue": "yes"},
+            {"dma_coalesce_rows": 0},
+        ):
+            with self.subTest(invalid_soc_kwargs=bad_kwargs):
+                with self.assertRaises((TypeError, ValueError)):
+                    _build_silicon_core(**bad_kwargs)
+
+        # 3. All-3 canonical `_pcie` targets BAR0 CSR map, info CSR offset, and `hw_config_id` parity.
+        pcie_elaborated = {
+            t.stem: out for t, out in self._targets(pcie_only=True)
+            if t.stem in _CANONICAL_PCIE_TARGETS
+        }
+        self.assertTrue(pcie_elaborated, "Expected at least one canonical `_pcie` target to be elaborated.")
+        hw_cfg_id_offsets: dict[str, int] = {}
+        target_hw_config_ids: dict[str, int] = {}
+        shared_map = litenpu_pcie_csr_map()
+        for stem, out in sorted(pcie_elaborated.items()):
+            with self.subTest(pcie_parity=stem):
+                csr = _CsrCsv(out / "csr.csv")
+                for bank in (*_PCIE_REQUIRED_BANKS, "xadc"):
+                    self.assertEqual(
+                        csr.bank_offset(bank),
+                        shared_map[bank] * LITENPU_PCIE_CSR_PAGE_BYTES,
+                        f"{stem}: BAR0 offset mismatch for `{bank}`",
+                    )
+                self.assertEqual(int(csr.consts["litenpu_pcie_bar0_bytes"], 0), 0x10_0000)
+                self.assertEqual(int(csr.consts["litenpu_num_cores"], 0), 1)
+                self.assertIn("litenpu_info_hw_config_id", csr.regs)
+                hw_cfg_id_offsets[stem] = csr.reg_offset("litenpu_info_hw_config_id")
+                cfg = load_hw_config_from_dir(out)
+                sys_hz = int(csr.consts["config_clock_frequency"], 0)
+                npu_hz = int(csr.consts["litenpu_npu_clk_freq"], 0)
+                async_cdc = csr.consts.get("litenpu_clock_domain", "sys").strip('"') != "sys"
+                expected_id = compute_hw_config_id(
+                    cfg, sys_clk_hz=sys_hz, npu_clk_hz=npu_hz, async_cdc=async_cdc,
+                )
+                gateware_id = _parse_gateware_hw_config_id(out / "gateware")
+                self.assertEqual(
+                    gateware_id, expected_id,
+                    f"{stem}: gateware hw_config_id 0x{gateware_id:08x} != computed 0x{expected_id:08x}",
+                )
+                target_hw_config_ids[stem] = gateware_id
+
+        self.assertEqual(
+            len(set(hw_cfg_id_offsets.values())), 1,
+            f"All elaborated `_pcie` targets must share identical `litenpu_info_hw_config_id` BAR0 offset: {hw_cfg_id_offsets}",
+        )
+        if (
+            "rk_xcku5p_litenpu_mig_pcie" in pcie_elaborated
+            and "rk_xcku5p_litenpu_pcie" in pcie_elaborated
+        ):
+            self.assertEqual(
+                target_hw_config_ids["rk_xcku5p_litenpu_mig_pcie"],
+                target_hw_config_ids["rk_xcku5p_litenpu_pcie"],
+                "RK-XCKU5P MIG PCIe and LiteDRAM PCIe default configs must produce identical hw_config_id.",
+            )
+
+        # 4. Elaborated `rk_xcku5p_litenpu_mig_pcie` Build-B symbols, Build-A rollback CLI, and
+        #    end-to-end silicon `hw_config_id=0xa8404980` invariance.
+        mig_stem = "rk_xcku5p_litenpu_mig_pcie"
+        if mig_stem in self.skipped:
+            self.skipTest(f"{mig_stem} skipped: {self.skipped[mig_stem]}")
+        self.assertIn(mig_stem, self.out, f"{mig_stem} failed elaboration: {self.failures.get(mig_stem)}")
+
+        default_vlog = "\n".join(
+            p.read_text(encoding="utf-8") for p in sorted((self.out[mig_stem] / "gateware").glob("*.v"))
+        )
+        for sym in _BUILD_B_VERILOG_SYMBOLS:
+            self.assertIn(sym, default_vlog, f"{mig_stem}: expected Build-B RTL symbol `{sym}` in default gateware")
+
+        # End-to-end elaboration of silicon FULL@200MHz: Build-B defaults vs exact Build-A rollback.
+        for tag, extra_args, expect_build_b in (
+            (
+                "rk_xcku5p_mig_rt2_build_b_full",
+                ["--features", "FULL", "--npu-clk-freq", "200e6"],
+                True,
+            ),
+            (
+                "rk_xcku5p_mig_rt2_build_a_rollback_full",
+                [
+                    "--features", "FULL",
+                    "--npu-clk-freq", "200e6",
+                    "--engine-num-slots", "2",
+                    "--engine-prefetch-depth", "1",
+                    "--no-dma-pipelined-issue",
+                    "--no-dma-coalesce-rows",
+                ],
+                False,
+            ),
+        ):
+            with self.subTest(mig_elaboration=tag):
+                out_dir = get_build_dir("test_targets_contract", tag)
+                if out_dir.exists():
+                    shutil.rmtree(out_dir)
+                out_dir.mkdir(parents=True)
+                proc = subprocess.run(
+                    [
+                        sys.executable, str(mig_target),
+                        "--build", "--no-compile",
+                        "--output-dir", str(out_dir),
+                        *extra_args,
+                    ],
+                    cwd=_REPO_ROOT, env=get_tool_env(), capture_output=True, text=True,
+                    timeout=300, check=False,
+                )
+                self.assertEqual(
+                    proc.returncode, 0,
+                    f"{tag} elaboration failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-2000:]}",
+                )
+                gw_dir = out_dir / "gateware"
+                self.assertEqual(_parse_gateware_hw_config_id(gw_dir), _MIG_SILICON_HW_CONFIG_ID)
+                csr_sub = _CsrCsv(out_dir / "csr.csv")
+                self.assertEqual(
+                    csr_sub.bank_offset("mem_status"),
+                    _MIG_MEM_STATUS_SLOT * LITENPU_PCIE_CSR_PAGE_BYTES,
+                )
+                vlog_sub = "\n".join(p.read_text(encoding="utf-8") for p in sorted(gw_dir.glob("*.v")))
+                ram_audit = _audit_verilog_ram_style_sync_reads(vlog_sub)
+                for style in ("block", "ultra"):
+                    for item in ram_audit[style]:
+                        self.assertEqual(
+                            item["async_reads"], [],
+                            f"{tag}: async read on ram_style={style!r} array {item['name']}",
+                        )
+                self.assertTrue(
+                    any("onchip_scratchpad_mem" in str(item["name"]) for item in ram_audit["ultra"]),
+                    f"{tag}: expected OnChipArenaScratchpad locked to ram_style='ultra'",
+                )
+                for sym in _BUILD_B_VERILOG_SYMBOLS:
+                    if expect_build_b:
+                        self.assertIn(sym, vlog_sub, f"{tag}: missing Build-B symbol `{sym}`")
+                    else:
+                        self.assertNotIn(sym, vlog_sub, f"{tag}: unexpected Build-B symbol `{sym}` on Build-A rollback")
+
+        # Additional valid Build-B CLI combinations (no --build).
+        for extra_args in (
+            [
+                "--engine-num-slots", "3",
+                "--engine-prefetch-depth", "2",
+                "--dma-pipelined-issue",
+                "--dma-coalesce-rows",
+            ],
+            ["--engine-num-slots", "4", "--engine-prefetch-depth", "2"],
+            ["--engine-num-slots", "2", "--engine-prefetch-depth", "2"],
+        ):
+            with self.subTest(valid_rt2_cli=extra_args):
+                proc = subprocess.run(
+                    [sys.executable, str(mig_target), "--no-compile", *extra_args],
+                    cwd=_REPO_ROOT, env=get_tool_env(), capture_output=True, text=True,
+                    timeout=180, check=False,
+                )
+                self.assertEqual(
+                    proc.returncode, 0,
+                    f"Valid RT2 CLI {extra_args} failed:\n{proc.stdout[-1500:]}\n{proc.stderr[-1500:]}",
+                )
+
+        # Out-of-bounds RT2 CLI options fail deterministically.
+        for bad_args in (
+            ["--engine-num-slots", "1"],
+            ["--engine-num-slots", "5"],
+            ["--engine-prefetch-depth", "0"],
+            ["--engine-prefetch-depth", "3"],
+        ):
+            with self.subTest(invalid_rt2_cli=bad_args):
+                proc = subprocess.run(
+                    [sys.executable, str(mig_target), "--no-compile", *bad_args],
+                    cwd=_REPO_ROOT, env=get_tool_env(), capture_output=True, text=True,
+                    timeout=180, check=False,
+                )
+                self.assertNotEqual(
+                    proc.returncode, 0,
+                    f"Expected invalid RT2 CLI {bad_args} to fail, got rc=0",
                 )
 
     # Helper API (no elaboration) ------------------------------------------------------------------

@@ -953,6 +953,31 @@ def parse_onchip_io_staging_mode(mode: str | None) -> str:
     return norm
 
 
+INTERNAL_TILE_BLOCKED_MODES: tuple[str, ...] = ("off", "auto")
+
+
+def parse_internal_tile_blocked_mode(mode: str | None) -> str:
+    """Parse and validate an ADR-0026 RW-3.1 ``--internal-tile-blocked`` mode string.
+
+    Accepts ``None`` (normalized to ``"auto"``, preserving existing default behavior)
+    or one of ``"off"``, ``"auto"`` (case-insensitive, surrounding whitespace ignored).
+    """
+    if mode is None:
+        return "auto"
+    if not isinstance(mode, str):
+        raise ValueError(
+            f"internal_tile_blocked must be one of {INTERNAL_TILE_BLOCKED_MODES} or None, "
+            f"got {type(mode).__name__}."
+        )
+    norm = mode.strip().lower()
+    if norm not in INTERNAL_TILE_BLOCKED_MODES:
+        raise ValueError(
+            f"Unsupported internal_tile_blocked mode {mode!r}; expected one of "
+            f"{INTERNAL_TILE_BLOCKED_MODES}."
+        )
+    return norm
+
+
 def validate_v6_io_records_state_inout(
     io_records: Sequence[V6IoRecord],
 ) -> V6IoRecord | None:
@@ -1553,6 +1578,8 @@ __all__ = [
     "parse_state_inout_spec",
     "ONCHIP_IO_STAGING_MODES",
     "parse_onchip_io_staging_mode",
+    "INTERNAL_TILE_BLOCKED_MODES",
+    "parse_internal_tile_blocked_mode",
     "validate_v6_io_records_state_inout",
     "PAYLOAD_OP_KIND_GEMM",
     "PAYLOAD_FLAG_PER_CHANNEL",

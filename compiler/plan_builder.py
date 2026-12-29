@@ -49,6 +49,7 @@ from litenpu.common import (
     AddrSpaceID,
     HWFeature,
     HardwareConfig,
+    LayerFlags,
     OpType,
 )
 from litenpu.compiler import plan_payload as pp
@@ -61,6 +62,7 @@ from litenpu.compiler.layout_normalize import (
     BUFFER_SLOT_ARENA_DDR,
     BUFFER_SLOT_COUNT,
     BUFFER_SPACE_IDS,
+    LayoutNormalizeError,
     NormalizedPlan,
     NormalizedStep,
     buffer_slot_space_id,
@@ -358,7 +360,11 @@ def compute_wait_derivation_stats(steps: Sequence[Any]) -> dict[str, int]:
 
 # Placement Policy Resolution Helpers --------------------------------------------------------------
 
-def placement_policy_for_staging_mode(mode: str | None) -> ActivationPlacementPolicy | None:
+def placement_policy_for_staging_mode(
+    mode: str | None,
+    *,
+    enable_tile_blocked_internal: bool = True,
+) -> ActivationPlacementPolicy | None:
     """Map an ADR-0026 ``onchip_io_staging`` mode to an ``ActivationPlacementPolicy`` (or None)."""
     norm = pp.parse_onchip_io_staging_mode(mode)
     if norm == "off":
@@ -367,14 +373,58 @@ def placement_policy_for_staging_mode(mode: str | None) -> ActivationPlacementPo
         return ActivationPlacementPolicy(
             enable_graph_io_staging=True,
             allow_m1_io_staging=False,
+            enable_tile_blocked_internal=bool(enable_tile_blocked_internal),
         )
     if norm == "force_m1":
         return ActivationPlacementPolicy(
             enable_graph_io_staging=True,
             allow_m1_io_staging=True,
+            enable_tile_blocked_internal=bool(enable_tile_blocked_internal),
             require_net_cycle_gain_for_m1_opt_in=False,
         )
     raise ValueError(f"Unsupported onchip_io_staging mode {mode!r}.")
+
+
+def resolve_internal_tile_blocked(
+    internal_tile_blocked: str | None = None,
+    *,
+    activation_placement: ActivationPlacementPlan | None = None,
+    placement_policy: ActivationPlacementPolicy | None = None,
+) -> bool:
+    """Resolve effective ADR-0026 RW-3.1 internal tile-blocked enable flag.
+
+    Defaults to ``True`` (``"auto"``) when omitted so existing callers and tests stay
+    100% backward compatible, while explicit ``"off"`` disables internal tile-blocked
+    lowering/placement and explicit conflicts with ``placement_policy`` /
+    ``activation_placement`` raise ``ValueError``.
+    """
+    if internal_tile_blocked is not None:
+        norm = pp.parse_internal_tile_blocked_mode(internal_tile_blocked)
+        want_tb = norm == "auto"
+        if (
+            placement_policy is not None
+            and bool(placement_policy.enable_tile_blocked_internal) != want_tb
+        ):
+            raise ValueError(
+                f"internal_tile_blocked={norm!r} conflicts with "
+                f"placement_policy.enable_tile_blocked_internal="
+                f"{bool(placement_policy.enable_tile_blocked_internal)}."
+            )
+        if (
+            activation_placement is not None
+            and bool(activation_placement.policy.enable_tile_blocked_internal) != want_tb
+        ):
+            raise ValueError(
+                f"internal_tile_blocked={norm!r} conflicts with "
+                f"activation_placement.policy.enable_tile_blocked_internal="
+                f"{bool(activation_placement.policy.enable_tile_blocked_internal)}."
+            )
+        return want_tb
+    if placement_policy is not None:
+        return bool(placement_policy.enable_tile_blocked_internal)
+    if activation_placement is not None:
+        return bool(activation_placement.policy.enable_tile_blocked_internal)
+    return True
 
 
 def resolve_placement_inputs(
@@ -382,9 +432,15 @@ def resolve_placement_inputs(
     activation_placement: ActivationPlacementPlan | None = None,
     placement_policy: ActivationPlacementPolicy | None = None,
     onchip_io_staging: str | None = None,
+    internal_tile_blocked: str | None = None,
 ) -> tuple[ActivationPlacementPlan | None, ActivationPlacementPolicy | None]:
-    """Validate and resolve explicit placement / policy / staging-mode arguments."""
+    """Validate and resolve explicit placement / policy / staging / tile-blocked arguments."""
     norm_mode = pp.parse_onchip_io_staging_mode(onchip_io_staging)
+    allow_tb = resolve_internal_tile_blocked(
+        internal_tile_blocked,
+        activation_placement=activation_placement,
+        placement_policy=placement_policy,
+    )
     if activation_placement is not None and placement_policy is not None:
         raise ValueError(
             "Pass either activation_placement or placement_policy, not both."
@@ -395,7 +451,10 @@ def resolve_placement_inputs(
             "activation_placement or placement_policy."
         )
     if norm_mode != "off":
-        return None, placement_policy_for_staging_mode(norm_mode)
+        return None, placement_policy_for_staging_mode(
+            norm_mode,
+            enable_tile_blocked_internal=allow_tb,
+        )
     return activation_placement, placement_policy
 
 
@@ -411,6 +470,7 @@ def build_v6_plan_from_graph_ir(
     activation_placement: ActivationPlacementPlan | None = None,
     placement_policy: ActivationPlacementPolicy | None = None,
     onchip_io_staging: str | None = None,
+    internal_tile_blocked: str | None = None,
 ) -> BuiltV6Plan:
     """Build a deterministic validated full v6 ``Plan`` from ``GraphIR`` + ``LoweredProgram``.
 
@@ -428,10 +488,30 @@ def build_v6_plan_from_graph_ir(
         raise TypeError("lowered program must carry an explicit HardwareConfig.")
     hw_config.validate()
 
+    allow_tb = resolve_internal_tile_blocked(
+        internal_tile_blocked,
+        activation_placement=activation_placement,
+        placement_policy=placement_policy,
+    )
+    if not allow_tb:
+        tb_mask = int(LayerFlags.TILE_BLOCKED_IN) | int(LayerFlags.TILE_BLOCKED_OUT)
+        tb_layers = [
+            str(ly.name)
+            for ly, desc in zip(lowered.effective_layers, lowered.layer_descs)
+            if (int(desc.flags) & tb_mask) != 0
+        ]
+        if tb_layers:
+            raise LayoutNormalizeError(
+                f"internal_tile_blocked='off' conflicts with lowered layers {tb_layers} "
+                "carrying TILE_BLOCKED flags; lower with allow_tile_blocked=False or "
+                "internal_tile_blocked='off'.",
+                code="TILE_BLOCKED_POLICY_MISMATCH",
+            )
     resolved_placement, resolved_policy = resolve_placement_inputs(
         activation_placement=activation_placement,
         placement_policy=placement_policy,
         onchip_io_staging=onchip_io_staging,
+        internal_tile_blocked=internal_tile_blocked,
     )
     normalized = layout_normalize_full(
         graph_ir,
@@ -633,6 +713,7 @@ def build_v6_plan_from_compiled(
     activation_placement: ActivationPlacementPlan | None = None,
     placement_policy: ActivationPlacementPolicy | None = None,
     onchip_io_staging: str | None = None,
+    internal_tile_blocked: str | None = None,
 ) -> BuiltV6Plan:
     """Build a v6 ``Plan`` from a ``CompiledPackage``-like object (GraphIR + LoweredProgram)."""
     graph_ir = getattr(compiled, "graph_ir", None)
@@ -651,6 +732,7 @@ def build_v6_plan_from_compiled(
         activation_placement=activation_placement,
         placement_policy=placement_policy,
         onchip_io_staging=onchip_io_staging,
+        internal_tile_blocked=internal_tile_blocked,
     )
 
 
@@ -970,6 +1052,21 @@ def _build_metadata(
         "steps": steps_meta,
         "layout_warnings": list(nl.layout_warnings),
         "tile_blocked_tensor_names": list(nl.tile_blocked_tensor_names),
+        "internal_tile_blocked": {
+            "enabled": bool(nl.tile_blocked_tensor_names),
+            "tile_blocked_tensor_names": list(nl.tile_blocked_tensor_names),
+            "producer_step_indices": [
+                int(sidx)
+                for sidx, nstep in enumerate(nl.steps)
+                if (int(nstep.op_record.layer_flags) & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
+            ],
+            "consumer_step_indices": [
+                int(sidx)
+                for sidx, nstep in enumerate(nl.steps)
+                if (int(nstep.op_record.layer_flags) & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+            ],
+            "extra_copy_descriptors": 0,
+        },
         "onchip_staging": onchip_staging_meta,
         "template_fallback_steps": [int(x) for x in built.template_fallback_steps],
         "wait_derivation": stats.wait_derivation_stats,
@@ -1043,6 +1140,7 @@ def compile_onnx_to_v6_package(
     activation_placement: ActivationPlacementPlan | None = None,
     placement_policy: ActivationPlacementPolicy | None = None,
     onchip_io_staging: str | None = None,
+    internal_tile_blocked: str | None = None,
 ) -> V6CompileResult:
     """Compile an ONNX QDQ model into a deterministic validated full v6 package.
 
@@ -1053,17 +1151,28 @@ def compile_onnx_to_v6_package(
     if not isinstance(hw_config, HardwareConfig):
         raise TypeError(f"hw_config must be HardwareConfig, got {type(hw_config).__name__}.")
     hw_config.validate()
+    allow_tb = resolve_internal_tile_blocked(
+        internal_tile_blocked,
+        activation_placement=activation_placement,
+        placement_policy=placement_policy,
+    )
+    resolved_placement, resolved_policy = resolve_placement_inputs(
+        activation_placement=activation_placement,
+        placement_policy=placement_policy,
+        onchip_io_staging=onchip_io_staging,
+        internal_tile_blocked=internal_tile_blocked,
+    )
     graph_ir = extract_onnx_qdq_graph(onnx_path_or_model)
-    lowered = lower_graph_ir(graph_ir, hw_config=hw_config)
+    lowered = lower_graph_ir(graph_ir, hw_config=hw_config, allow_tile_blocked=allow_tb)
     built = build_v6_plan_from_graph_ir(
         graph_ir,
         lowered,
         padded_row_align_bytes=padded_row_align_bytes,
         max_k_chunk=max_k_chunk,
         binding_mode=binding_mode,
-        activation_placement=activation_placement,
-        placement_policy=placement_policy,
-        onchip_io_staging=onchip_io_staging,
+        activation_placement=resolved_placement,
+        placement_policy=resolved_policy,
+        internal_tile_blocked=internal_tile_blocked,
     )
     source_path = str(onnx_path_or_model) if isinstance(onnx_path_or_model, (str, os.PathLike)) else None
     result = serialize_v6_plan(built, source_path=source_path)
@@ -1231,6 +1340,7 @@ __all__ = [
     "build_v6_plan_from_graph_ir",
     "build_v6_plan_from_compiled",
     "placement_policy_for_staging_mode",
+    "resolve_internal_tile_blocked",
     "resolve_placement_inputs",
     "serialize_v6_plan",
     "compile_onnx_to_v6_package",

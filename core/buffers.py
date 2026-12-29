@@ -30,6 +30,111 @@ def apply_small_sync_ram_style(mem: Memory, small_ram_style: str = "auto") -> Me
     return mem
 
 
+def validate_num_slots(num_slots: int) -> int:
+    """Validate parameterized tile buffer slot count (`2 <= num_slots <= 8`)."""
+    if isinstance(num_slots, bool) or not isinstance(num_slots, int):
+        raise TypeError(
+            f"num_slots must be a Python int in [2..8], got {type(num_slots).__name__}: {num_slots!r}"
+        )
+    if num_slots < 2 or num_slots > 8:
+        raise ValueError(f"num_slots ({num_slots}) must be in [2..8].")
+    return int(num_slots)
+
+
+def next_slot_expr(slot_sig, num_slots: int):
+    """Return circular `(slot_sig + 1) mod num_slots` expression with minimal LUT logic."""
+    if num_slots == 2:
+        return ~slot_sig
+    if (num_slots & (num_slots - 1)) == 0:
+        return (slot_sig + 1)[:slot_sig.nbits]
+    return Mux(slot_sig == (num_slots - 1), Constant(0, slot_sig.nbits), slot_sig + 1)
+
+
+def legacy_2slot_toggle_expr(slot_sig):
+    """Return exact 2-slot `0 <-> 1` toggle expression regardless of `slot_sig` bit width."""
+    if slot_sig.nbits == 1:
+        return ~slot_sig
+    return Mux(slot_sig == 0, Constant(1, slot_sig.nbits), Constant(0, slot_sig.nbits))
+
+
+class TileSlotTracker(LiteXModule):
+    """Parameterized `num_slots` tile-buffer occupancy (`allocated`) & readiness (`ready`) tracker.
+
+    Implemented purely with `2 * num_slots` flip-flops (zero BRAM/LUTRAM, zero combinational
+    `VALID <-> READY` loops). In default 2-slot legacy mode (`alloc_en == 0`), tracks the exact
+    ping-pong `buf0_ready`/`buf1_ready` semantics; in cross-K-tile prefetch mode (`RW-2.2a`),
+    separates issue-side slot reservation (`alloc_en`) from receive-side slot completion
+    (`ready_en`) and compute-side slot release (`free_en`).
+    """
+    def __init__(self, num_slots: int = 2):
+        num_slots = validate_num_slots(num_slots)
+        slot_bits = max(1, bits_for(num_slots - 1))
+
+        self.num_slots = num_slots
+        self.slot_bits = slot_bits
+
+        # Control inputs (synchronous updates).
+        self.clear      = Signal()
+        self.alloc_en   = Signal()
+        self.alloc_slot = Signal(slot_bits)
+        self.ready_en   = Signal()
+        self.ready_slot = Signal(slot_bits)
+        self.free_en    = Signal()
+        self.free_slot  = Signal(slot_bits)
+
+        # Combinational queries over registered per-slot flags.
+        self.query_alloc_slot      = Signal(slot_bits)
+        self.query_alloc_busy      = Signal()
+        self.query_ld_slot         = Signal(slot_bits)
+        self.query_ld_busy         = Signal()
+        self.query_other_ld_slot   = Signal(slot_bits)
+        self.query_other_ld_busy   = Signal()
+        self.query_cp_slot         = Signal(slot_bits)
+        self.query_cp_avail        = Signal()
+        self.query_next_cp_slot    = Signal(slot_bits)
+        self.query_next_cp_avail   = Signal()
+
+        self.slot_allocated = [Signal(name=f"tile_slot{s}_alloc") for s in range(num_slots)]
+        self.slot_ready     = [Signal(name=f"tile_slot{s}_ready") for s in range(num_slots)]
+
+        # # #
+
+        for s in range(num_slots):
+            self.sync += [
+                If(self.clear,
+                    self.slot_allocated[s].eq(0),
+                    self.slot_ready[s].eq(0),
+                ).Else(
+                    If(self.free_en & (self.free_slot == s),
+                        self.slot_allocated[s].eq(0),
+                        self.slot_ready[s].eq(0),
+                    ).Else(
+                        If(self.alloc_en & (self.alloc_slot == s),
+                            self.slot_allocated[s].eq(1),
+                        ),
+                        If(self.ready_en & (self.ready_slot == s),
+                            self.slot_allocated[s].eq(1),
+                            self.slot_ready[s].eq(1),
+                        ),
+                    ),
+                ),
+            ]
+
+        def _drive_slot_query(dst_sig, sel_sig, src_list):
+            if num_slots == 2:
+                self.comb += dst_sig.eq(Mux(sel_sig, src_list[1], src_list[0]))
+            else:
+                cases = {s: dst_sig.eq(src_list[s]) for s in range(num_slots)}
+                cases["default"] = dst_sig.eq(0)
+                self.comb += Case(sel_sig, cases)
+
+        _drive_slot_query(self.query_alloc_busy,    self.query_alloc_slot,    self.slot_allocated)
+        _drive_slot_query(self.query_ld_busy,       self.query_ld_slot,       self.slot_ready)
+        _drive_slot_query(self.query_other_ld_busy, self.query_other_ld_slot, self.slot_ready)
+        _drive_slot_query(self.query_cp_avail,      self.query_cp_slot,       self.slot_ready)
+        _drive_slot_query(self.query_next_cp_avail, self.query_next_cp_slot,  self.slot_ready)
+
+
 # 1. Banked Per-Channel Epilogue Parameter Table Buffer --------------------------------------------
 
 class EpilogueParamBuffer(LiteXModule):
@@ -599,15 +704,16 @@ class LutTableBuffer(LiteXModule):
         ]
 
 
-# 3. Ping-Pong Activation Sub-Tile Buffer ----------------------------------------------------------
+# 3. Multi-Slot / Ping-Pong Activation Sub-Tile Buffer ---------------------------------------------
 
 class ActivationPingPongBuffer(LiteXModule):
-    """Double-buffered `[TM, TK]` synchronous Block RAM activation tile (`act_tile_mem_merged`).
+    """Multi-slot (`num_slots >= 2`, default `2`) `[TM, TK]` synchronous Block RAM activation tile.
 
-    Ping/Pong banks are merged into the upper address bit of a single `Memory(dw, 2*next_pow2(depth))`
-    (`READ_FIRST` write port + synchronous `async_read=False` read port), eliminating the 2:1
-    `cp_buf_d1` read mux and duplicate bank storage while preserving the bank/address/pipeline
-    behavior.
+    All `num_slots` banks are merged into the upper address bits of a single synchronous
+    `Memory(dw, num_slots * next_pow2(depth))` (`READ_FIRST` write port + synchronous
+    `async_read=False` read port), eliminating per-slot bank output muxes while preserving exact
+    2-slot cycle/BRAM behavior when `num_slots == 2` and enabling `num_slots = 3/4` with zero
+    extra RAMB36 blocks whenever `num_slots * bank_depth <= 512`.
     """
     def __init__(
         self,
@@ -617,7 +723,10 @@ class ActivationPingPongBuffer(LiteXModule):
         has_transformer: bool,
         has_lowbit:      bool,
         double_k_4b:     bool,
+        num_slots:       int = 2,
     ):
+        num_slots        = validate_num_slots(num_slots)
+        slot_bits        = max(1, bits_for(num_slots - 1))
         tm               = cfg.tile_m
         tk               = cfg.tile_k
         sk               = cfg.simd_k
@@ -635,12 +744,14 @@ class ActivationPingPongBuffer(LiteXModule):
         m_bits           = max(1, bits_for(tm - 1))
         ks_bits          = max(1, bits_for(k_steps - 1))
 
+        self.num_slots       = num_slots
+        self.slot_bits       = slot_bits
         self.act_row_words   = act_row_words
         self.act_total_words = act_total_words
         self.act_addr_bits   = act_addr_bits
 
         # Main / Spatial2D / BMM write-side inputs.
-        self.ld_buf         = Signal()
+        self.ld_buf         = Signal(slot_bits)
         self.act_wr_cnt     = Signal(act_addr_bits)
         self.act_wr_en      = Signal()
         self.main_rd_data   = Signal(dw)
@@ -664,7 +775,7 @@ class ActivationPingPongBuffer(LiteXModule):
         self.pw_rd_en   = Signal(reset=1)
 
         # Compute read-side inputs (`Cycle T`), synchronous outputs (`Cycle T+1`), & BRAM-output FFs (`Cycle T+2`).
-        self.cp_buf      = Signal()
+        self.cp_buf      = Signal(slot_bits)
         self.comp_m      = Signal(m_bits)
         self.comp_ks     = Signal(ks_bits)
         self.act_slice_c = Signal(simd_bits)
@@ -674,13 +785,12 @@ class ActivationPingPongBuffer(LiteXModule):
 
         # # #
 
-        # Single merged Ping/Pong synchronous memory: bank select is the address MSB, so the
-        # synchronous read address `Cat(act_rd_adr, cp_buf)` returns the requested bank's word
-        # in `Cycle T+1` (equivalent to the former delayed `cp_buf_d1` bank-output mux).
-        # Non-power-of-two bank depths are padded to `next_pow2(act_mem_depth)` per bank; the
-        # padded locations are never addressed by valid reads/writes.
-        act_bank_depth = 1 << mem_addr_bits
-        act_mem_total_depth = 2 * act_bank_depth
+        # Single merged multi-slot synchronous memory: slot select occupies the upper address bits,
+        # so the synchronous read address `Cat(act_rd_adr, cp_buf)` returns the requested slot's
+        # word in `Cycle T+1` without an external read-bank mux. Non-power-of-two per-slot depths
+        # are padded to `next_pow2(act_mem_depth)` per slot; padded locations are never addressed.
+        act_bank_depth      = 1 << mem_addr_bits
+        act_mem_total_depth = num_slots * act_bank_depth
         act_mem = apply_small_sync_ram_style(
             Memory(dw, act_mem_total_depth, name="act_tile_mem_merged"),
             cfg.small_ram_style,
@@ -693,7 +803,7 @@ class ActivationPingPongBuffer(LiteXModule):
         act_chunk_idx    = Signal(max(1, bits_for(total_act_chunks - 1)))
         gemm_act_rd_adr  = Signal(act_addr_bits)
         act_rd_adr       = Signal(mem_addr_bits)
-        act_rd_mem_adr   = Signal(mem_addr_bits + 1, name="act_rd_mem_adr")
+        act_rd_mem_adr   = Signal(mem_addr_bits + slot_bits, name="act_rd_mem_adr")
         act_rd_re        = Signal()
         act_sub_sel      = Signal(max(1, bits_for(max(1, act_chunks_pword - 1))))
         act_sub_sel_d1   = Signal(max(1, bits_for(max(1, act_chunks_pword - 1))), reset_less=True)
@@ -751,11 +861,11 @@ class ActivationPingPongBuffer(LiteXModule):
         eff_wr_u8     = Signal()
         raw_act_dat   = Signal(dw)
         bmm_act_dat   = Signal(dw)
-        eff_act_adr   = Signal(mem_addr_bits)
-        eff_act_dat   = Signal(dw)
-        eff_act_we    = Signal()
-        eff_ld_buf    = Signal()
-        act_wr_mem_adr = Signal(mem_addr_bits + 1, name="act_wr_mem_adr")
+        eff_act_adr    = Signal(mem_addr_bits)
+        eff_act_dat    = Signal(dw)
+        eff_act_we     = Signal()
+        eff_ld_buf     = Signal(slot_bits)
+        act_wr_mem_adr = Signal(mem_addr_bits + slot_bits, name="act_wr_mem_adr")
 
         self.comb += [
             eff_wr_u8.eq(Mux(self.pw_active & self.pw_wr_buf, self.w_is_u8, self.in_is_u8) if has_pointwise else self.in_is_u8),
@@ -850,15 +960,15 @@ class ActivationPingPongBuffer(LiteXModule):
         ]
 
 
-# 4. Ping-Pong Weight Sub-Tile & Low-Bit Group Header Buffer ---------------------------------------
+# 4. Multi-Slot / Ping-Pong Weight Sub-Tile & Low-Bit Group Header Buffer --------------------------
 
 class WeightPingPongBuffer(LiteXModule):
-    """Double-buffered `[TN, TK]` synchronous Block RAM weight tile (`w_tile_bank*`) & `W4A8` headers.
+    """Multi-slot (`num_slots >= 2`, default `2`) `[TN, TK]` synchronous BRAM weight tile & W4A8 headers.
 
-    Merges Ping (`buf = 0`) and Pong (`buf = 1`) slots into the upper address bit of a single
-    synchronous `Memory(dw, 2 * half_depth)` per beat bank (`async_read=False, mode=READ_FIRST`),
-    inferring dedicated Block RAM (`RAMB36` / `M20K`) while eliminating both `704` LUTRAMs and the
-    `512-bit` 2-to-1 Ping-Pong read mux.
+    Merges all `num_slots` slots into the upper address bits of a single synchronous
+    `Memory(dw, num_slots * slot_depth)` per beat bank (`async_read=False, mode=READ_FIRST`),
+    inferring dedicated Block RAM (`RAMB36` / `M20K`) while eliminating bank read muxes and
+    preserving exact 2-slot behavior when `num_slots == 2`.
     """
     def __init__(
         self,
@@ -867,7 +977,10 @@ class WeightPingPongBuffer(LiteXModule):
         has_lowbit:      bool,
         double_k_4b:     bool,
         lowbit_geom_ok:  bool,
+        num_slots:       int = 2,
     ):
+        num_slots   = validate_num_slots(num_slots)
+        slot_bits   = max(1, bits_for(num_slots - 1))
         tn          = cfg.tile_n
         tk          = cfg.tile_k
         sk          = cfg.simd_k
@@ -897,11 +1010,13 @@ class WeightPingPongBuffer(LiteXModule):
         w_bank_addr_bits = max(1, bits_for(w_bank_depth - 1))
         w_half_bits      = max(3, w_bank_addr_bits)
         w_half_depth     = 1 << w_half_bits
-        w_mem_depth      = 2 * w_half_depth
+        w_mem_depth      = num_slots * w_half_depth
         w_bank_sel_bits  = max(1, bits_for(max(1, beats_per_wstep - 1)))
         grp_hdr_bytes    = align_up(LOWBIT_GROUP_ENTRY_BYTES * tn, dma_bytes)
         grp_hdr_beats    = grp_hdr_bytes // dma_bytes
 
+        self.num_slots        = num_slots
+        self.slot_bits        = slot_bits
         self.w_total_words    = w_total_words
         self.beats_per_wstep  = beats_per_wstep
         self.w_bank_addr_bits = w_bank_addr_bits
@@ -910,7 +1025,7 @@ class WeightPingPongBuffer(LiteXModule):
         self.grp_hdr_beats    = grp_hdr_beats
 
         # Loader write inputs.
-        self.ld_buf       = Signal()
+        self.ld_buf       = Signal(slot_bits)
         self.w_wr_idx     = Signal(w_bank_addr_bits)
         self.w_wr_bank    = Signal(w_bank_sel_bits)
         self.w_wr_en      = Signal()
@@ -926,7 +1041,7 @@ class WeightPingPongBuffer(LiteXModule):
         self.grp_copy_en  = Signal()
 
         # Compute read inputs (`Cycle T`), synchronous `w_step_vec` (`T+1`), BRAM-output FF `w_step_r` (`T+2`), & `pe_s0_*` (`T+3`).
-        self.cp_buf      = Signal()
+        self.cp_buf      = Signal(slot_bits)
         self.comp_ks     = Signal(ks_bits)
         self.comp_ng     = Signal(ng_bits)
         self.w_is_4b     = Signal()
@@ -960,7 +1075,7 @@ class WeightPingPongBuffer(LiteXModule):
         self.comb += w_step_idx.eq(eff_comp_ks * n_groups + self.comp_ng)
 
         rd_half_adr = Signal(w_half_bits)
-        rd_mem_adr  = Signal(w_half_bits + 1)
+        rd_mem_adr  = Signal(w_half_bits + slot_bits)
         self.comb += rd_mem_adr.eq(Cat(rd_half_adr, self.cp_buf))
 
         if w_step_bits >= dw:
@@ -1008,7 +1123,7 @@ class WeightPingPongBuffer(LiteXModule):
         eff_w_dat     = Signal(dw)
         eff_w_we      = Signal()
         wr_half_adr   = Signal(w_half_bits)
-        wr_mem_adr    = Signal(w_half_bits + 1)
+        wr_mem_adr    = Signal(w_half_bits + slot_bits)
         self.comb += w_wr_data.eq(Mux(self.w_is_u8, self.main_rd_data ^ msb_flip_mask, self.main_rd_data))
 
         if has_transformer:
@@ -1026,7 +1141,7 @@ class WeightPingPongBuffer(LiteXModule):
                 eff_w_we.eq(self.w_wr_en),
             ]
 
-        w_buf_ld_r = Signal(reset_less=True)
+        w_buf_ld_r = Signal(slot_bits, reset_less=True)
         self.sync += w_buf_ld_r.eq(self.ld_buf)
         self.comb += [
             wr_half_adr.eq(eff_w_idx),
@@ -1045,11 +1160,11 @@ class WeightPingPongBuffer(LiteXModule):
             cur_grp_wzp  = [Signal((6, True), name=f"cur_gwzp_c{c}", reset_less=True) for c in range(tn)]
             buf_grp_mult = [
                 [Signal(10, name=f"buf{b}_gmult_c{c}", reset_less=True) for c in range(tn)]
-                for b in range(2)
+                for b in range(num_slots)
             ]
             buf_grp_wzp = [
                 [Signal((6, True), name=f"buf{b}_gwzp_c{c}", reset_less=True) for c in range(tn)]
-                for b in range(2)
+                for b in range(num_slots)
             ]
 
             grp_mult_c   = [Signal(10,        name=f"gmult_c_l{l}") for l in range(ln)]
@@ -1059,21 +1174,53 @@ class WeightPingPongBuffer(LiteXModule):
             s_mem1_gmult = [Signal(10,        name=f"smem1_gmult_l{l}", reset_less=True) for l in range(ln)]
             s_mem1_gwzp  = [Signal((6, True), name=f"smem1_gwzp_l{l}",  reset_less=True) for l in range(ln)]
 
-            ng_grp_cases = {}
-            for ng_i in range(n_groups):
-                stmts = []
-                for l in range(ln):
-                    ch = ng_i * ln + l
-                    stmts += [
-                        grp_mult_c[l].eq(Mux(self.cp_buf, buf_grp_mult[1][ch], buf_grp_mult[0][ch])),
-                        grp_wzp_c[l].eq(Mux(self.cp_buf, buf_grp_wzp[1][ch], buf_grp_wzp[0][ch])),
+            if num_slots == 2:
+                ng_grp_cases = {}
+                for ng_i in range(n_groups):
+                    stmts = []
+                    for l in range(ln):
+                        ch = ng_i * ln + l
+                        stmts += [
+                            grp_mult_c[l].eq(Mux(self.cp_buf, buf_grp_mult[1][ch], buf_grp_mult[0][ch])),
+                            grp_wzp_c[l].eq(Mux(self.cp_buf, buf_grp_wzp[1][ch], buf_grp_wzp[0][ch])),
+                        ]
+                    ng_grp_cases[ng_i] = stmts
+                ng_grp_cases["default"] = [
+                    *[grp_mult_c[l].eq(0) for l in range(ln)],
+                    *[grp_wzp_c[l].eq(0) for l in range(ln)],
+                ]
+                self.comb += Case(self.comp_ng, ng_grp_cases)
+            else:
+                sel_gmult = [Signal(10,        name=f"sel_gmult_c{c}") for c in range(tn)]
+                sel_gwzp  = [Signal((6, True), name=f"sel_gwzp_c{c}")  for c in range(tn)]
+                slot_grp_cases = {
+                    s: [
+                        *[sel_gmult[c].eq(buf_grp_mult[s][c]) for c in range(tn)],
+                        *[sel_gwzp[c].eq(buf_grp_wzp[s][c])   for c in range(tn)],
                     ]
-                ng_grp_cases[ng_i] = stmts
-            ng_grp_cases["default"] = [
-                *[grp_mult_c[l].eq(0) for l in range(ln)],
-                *[grp_wzp_c[l].eq(0) for l in range(ln)],
-            ]
-            self.comb += Case(self.comp_ng, ng_grp_cases)
+                    for s in range(num_slots)
+                }
+                slot_grp_cases["default"] = [
+                    *[sel_gmult[c].eq(0) for c in range(tn)],
+                    *[sel_gwzp[c].eq(0)  for c in range(tn)],
+                ]
+                self.comb += Case(self.cp_buf, slot_grp_cases)
+
+                ng_grp_cases = {}
+                for ng_i in range(n_groups):
+                    stmts = []
+                    for l in range(ln):
+                        ch = ng_i * ln + l
+                        stmts += [
+                            grp_mult_c[l].eq(sel_gmult[ch]),
+                            grp_wzp_c[l].eq(sel_gwzp[ch]),
+                        ]
+                    ng_grp_cases[ng_i] = stmts
+                ng_grp_cases["default"] = [
+                    *[grp_mult_c[l].eq(0) for l in range(ln)],
+                    *[grp_wzp_c[l].eq(0) for l in range(ln)],
+                ]
+                self.comb += Case(self.comp_ng, ng_grp_cases)
 
             # Delay `(grp_mult, grp_wzp)` 3 cycles (`Cycle T -> T+1 -> T+2 -> T+3`) to align with
             # `w_tile_bank` synchronous Block RAM read (`T -> T+1`), `w_step_r` (`T+1 -> T+2`), & `pe_s0` (`T+2 -> T+3`).
@@ -1089,8 +1236,8 @@ class WeightPingPongBuffer(LiteXModule):
 
             grp_hdr_beat_cases = {}
             for b_i in range(grp_hdr_beats):
-                b_stmts0 = []
-                b_stmts1 = []
+                cur_stmts  = []
+                slot_stmts = {s: [] for s in range(num_slots)}
                 for j in range(u16_per_beat):
                     ch = b_i * u16_per_beat + j
                     if ch >= tn:
@@ -1098,33 +1245,40 @@ class WeightPingPongBuffer(LiteXModule):
                     w16  = self.main_rd_data[16 * j : 16 * (j + 1)]
                     gm10 = w16[0:10]
                     gz6  = w16[10:16]
-                    b_stmts0 += [
+                    cur_stmts += [
                         cur_grp_mult[ch].eq(gm10),
                         cur_grp_wzp[ch].eq(gz6),
-                        buf_grp_mult[0][ch].eq(gm10),
-                        buf_grp_wzp[0][ch].eq(gz6),
                     ]
-                    b_stmts1 += [
-                        cur_grp_mult[ch].eq(gm10),
-                        cur_grp_wzp[ch].eq(gz6),
-                        buf_grp_mult[1][ch].eq(gm10),
-                        buf_grp_wzp[1][ch].eq(gz6),
+                    for s in range(num_slots):
+                        slot_stmts[s] += [
+                            buf_grp_mult[s][ch].eq(gm10),
+                            buf_grp_wzp[s][ch].eq(gz6),
+                        ]
+                if num_slots == 2:
+                    grp_hdr_beat_cases[b_i] = [
+                        *cur_stmts,
+                        If(self.ld_buf, *slot_stmts[1]).Else(*slot_stmts[0]),
                     ]
-                grp_hdr_beat_cases[b_i] = If(self.ld_buf, *b_stmts1).Else(*b_stmts0)
+                else:
+                    grp_hdr_beat_cases[b_i] = [
+                        *cur_stmts,
+                        Case(self.ld_buf, slot_stmts),
+                    ]
 
-            copy_grp_to_buf0 = [
-                *[buf_grp_mult[0][c].eq(cur_grp_mult[c]) for c in range(tn)],
-                *[buf_grp_wzp[0][c].eq(cur_grp_wzp[c])   for c in range(tn)],
-            ]
-            copy_grp_to_buf1 = [
-                *[buf_grp_mult[1][c].eq(cur_grp_mult[c]) for c in range(tn)],
-                *[buf_grp_wzp[1][c].eq(cur_grp_wzp[c])   for c in range(tn)],
-            ]
+            copy_grp_to_buf = {
+                s: [
+                    *[buf_grp_mult[s][c].eq(cur_grp_mult[c]) for c in range(tn)],
+                    *[buf_grp_wzp[s][c].eq(cur_grp_wzp[c])   for c in range(tn)],
+                ]
+                for s in range(num_slots)
+            }
             self.sync += [
                 If(self.grp_hdr_we,
                     Case(self.grp_beat_cnt, grp_hdr_beat_cases),
                 ).Elif(self.grp_copy_en,
-                    If(self.ld_buf, *copy_grp_to_buf1).Else(*copy_grp_to_buf0),
+                    If(self.ld_buf, *copy_grp_to_buf[1]).Else(*copy_grp_to_buf[0])
+                    if num_slots == 2 else
+                    Case(self.ld_buf, copy_grp_to_buf),
                 ),
             ]
         else:
@@ -1134,6 +1288,11 @@ class WeightPingPongBuffer(LiteXModule):
                     self.pe_s0_gmult[l].eq(0),
                     self.pe_s0_gwzp[l].eq(0),
                 ]
+
+
+# Canonical multi-slot aliases (`RW-2.1`) preserving legacy `*PingPongBuffer` names.
+ActivationMultiSlotBuffer = ActivationPingPongBuffer
+WeightMultiSlotBuffer     = WeightPingPongBuffer
 
 
 # 5. Shared Output DMA Word Packer -----------------------------------------------------------------

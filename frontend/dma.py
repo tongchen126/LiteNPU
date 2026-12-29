@@ -797,6 +797,16 @@ class TensorDMAAXI(LiteXModule):
       - Automatically splits every 2D row into `INCR` bursts satisfying BOTH the AXI4 burst limit
         (`beats <= 256`, `ax.len <= 255`) AND zero `4 KiB` (`0x1000`) physical byte boundary crossings
         (at 256-bit / 32-byte beats the 4 KiB boundary caps a burst at 128 beats, `ax.len <= 127`).
+      - Supports pipelined command issue (`pipelined_issue=True`, default) eliminating inter-row,
+        4 KiB-split, and back-to-back descriptor bubbles to sustain up to `1 AR/cycle` with purely
+        registered `AR`/`AW`/`W` outputs (zero combinational `VALID <-> READY` loops), while
+        retaining `pipelined_issue=False` single-issue FSM fallback for A/B attribution & rollback.
+      - Supports physical contiguous cross-row burst coalescing (`coalesce_contiguous_rows=True`,
+        default): when `num_rows > 1`, `row_stride == row_bytes`, and all beat-alignment and
+        capacity bounds hold, folds the contiguous 2D transfer into a single flat burst stream
+        (`total_beats = num_rows * row_beats`, `eff_rows = 1`) split strictly at 4 KiB boundaries
+        and `<= 256` beats (`AxLEN <= 255`), while retaining `coalesce_contiguous_rows=False` exact
+        per-row fallback for A/B attribution & rollback.
       - Tracks `b_pending` (`AW` handshakes vs `BVALID & BREADY` completions) so `wr_done` /
         `wr_drained` never asserts until all `W` beats AND all `B` responses have completed.
       - Tracks `rd_inflight_beats` (`+(ar.len + 1)` on `AR`, `-1` on `R`); on `soft_reset | abort`,
@@ -821,7 +831,9 @@ class TensorDMAAXI(LiteXModule):
         rdata_fifo_depth: int | None          = None,
         wdata_fifo_depth: int | None          = None,
         cmd_fifo_depth:   int | None          = None,
-        fifo_ram_style:   str | None          = None,
+        fifo_ram_style:           str | None          = None,
+        pipelined_issue:          bool                = True,
+        coalesce_contiguous_rows: bool                = True,
     ):
         addr_bits = int(phys_addr_bits if phys_addr_width is None else phys_addr_width)
         if addr_bits < 12 or addr_bits > 64:
@@ -884,8 +896,10 @@ class TensorDMAAXI(LiteXModule):
         self.dma_phys_offset  = int(dma_phys_offset)
         self.rdata_fifo_depth = rdata_depth
         self.wdata_fifo_depth = wdata_depth
-        self.cmd_fifo_depth   = cmd_depth
-        cmd_layout            = make_dma_cmd_layout(addr_bits)
+        self.cmd_fifo_depth           = cmd_depth
+        self.pipelined_issue          = bool(pipelined_issue)
+        self.coalesce_contiguous_rows = bool(coalesce_contiguous_rows)
+        cmd_layout                    = make_dma_cmd_layout(addr_bits)
 
         # Engine-facing stream & status interface.
         self.rd_cmd             = stream.Endpoint(cmd_layout)
@@ -939,8 +953,14 @@ class TensorDMAAXI(LiteXModule):
             max_byte_bound = phys_limit
         calc_bits = max(addr_bits, bits_for(max_byte_bound)) + 3
 
-        min_bound_c = Constant(min_byte_bound, calc_bits)
-        max_bound_c = Constant(max_byte_bound, calc_bits)
+        min_bound_c      = Constant(min_byte_bound, calc_bits)
+        max_bound_c      = Constant(max_byte_bound, calc_bits)
+        coal_row_bits    = 20  # Coalesce contiguous rows with row_bytes < 1 MiB (fits 1 DSP48).
+        coal_rbeats_bits = coal_row_bits - beat_shift
+        coal_prod_bits   = coal_rbeats_bits + 16
+        rem_beats_bits   = 32 - beat_shift
+        coal_end_bits    = max(calc_bits, 33)
+        coal_max_bound_c = Constant(max_byte_bound, coal_end_bits)
 
         clr_req         = Signal()
         draining_reg    = Signal()
@@ -1001,6 +1021,64 @@ class TensorDMAAXI(LiteXModule):
             m_axi.b.ready.eq(1),
         ]
 
+        # Shared 4 KiB + <=256-Beat Burst Split Helper --------------------------------------------
+        def _build_burst_split(cur_addr, rem_row_beats, rows_left):
+            burst_cap       = Signal(9)
+            next_inrow_addr = Signal(calc_bits)
+            rem_gt_cap      = Signal()
+            burst_beats     = Signal(9)
+            last_in_row     = Signal()
+            last_in_cmd     = Signal()
+            next_rem_beats  = Signal(32 - beat_shift)
+
+            next_4k_addr = Cat(Constant(0, 12), (cur_addr[12:] + 1)[:calc_bits - 12])
+            if beat_shift == 5:
+                # 256-bit (32 B/beat): max 128 beats/4 KiB page (always <= 256 AXI4 beat cap).
+                beats_to_4k = Signal(8)
+                self.comb += [
+                    beats_to_4k.eq((Constant(128, 8) - cur_addr[5:12])[:8]),
+                    burst_cap.eq(Cat(beats_to_4k, Constant(0, 1))),
+                    next_inrow_addr.eq(next_4k_addr),
+                ]
+            elif beat_shift == 4:
+                # 128-bit (16 B/beat): max 256 beats/4 KiB page (exact match to AXI4 beat cap).
+                self.comb += [
+                    burst_cap.eq((Constant(256, 9) - cur_addr[4:12])[:9]),
+                    next_inrow_addr.eq(next_4k_addr),
+                ]
+            elif beat_shift == 3:
+                # 64-bit (8 B/beat): 512 beats/4 KiB; top half (cur_addr[11]==1) hits 4 KiB first.
+                hi_half = cur_addr[11]
+                self.comb += [
+                    burst_cap.eq(Mux(hi_half, (Constant(256, 9) - cur_addr[3:11])[:9], Constant(256, 9))),
+                    next_inrow_addr.eq(Mux(
+                        hi_half,
+                        next_4k_addr,
+                        Cat(cur_addr[:11], Constant(1, 1), cur_addr[12:]),
+                    )),
+                ]
+            else:
+                # 32-bit (4 B/beat): 1024 beats/4 KiB; top quarter (cur_addr[10:12]==3) hits 4 KiB first.
+                top_q = Signal()
+                self.comb += [
+                    top_q.eq(cur_addr[10:12] == 3),
+                    burst_cap.eq(Mux(top_q, (Constant(256, 9) - cur_addr[2:10])[:9], Constant(256, 9))),
+                    next_inrow_addr.eq(Mux(
+                        top_q,
+                        next_4k_addr,
+                        Cat(cur_addr[:10], (cur_addr[10:12] + 1)[:2], cur_addr[12:]),
+                    )),
+                ]
+
+            self.comb += [
+                rem_gt_cap.eq((rem_row_beats[9:] != 0) | (rem_row_beats[:9] > burst_cap)),
+                burst_beats.eq(Mux(rem_gt_cap, burst_cap, rem_row_beats[:9])),
+                last_in_row.eq(~rem_gt_cap),
+                last_in_cmd.eq(~rem_gt_cap & (rows_left == 1)),
+                next_rem_beats.eq((rem_row_beats - burst_cap)[:32 - beat_shift]),
+            ]
+            return burst_beats, last_in_row, last_in_cmd, next_inrow_addr, next_rem_beats
+
         # Read Path (2D Strided -> <=256-Beat & 4 KiB-Safe `AR` -> `R` -> `rd_fifo` -> `rd_data`) --
         rd_row_addr       = Signal(calc_bits)
         rd_row_next       = Signal(calc_bits)
@@ -1015,22 +1093,19 @@ class TensorDMAAXI(LiteXModule):
 
         ar_addr_reg        = Signal(m_axi.address_width)
         ar_len_reg         = Signal(8)
-        ar_burst_beats_reg = Signal(9)
         ar_is_first_reg    = Signal()
-        ar_is_last_row_reg = Signal()
         ar_is_last_cmd_reg = Signal()
 
-        rd_unaligned   = Signal()
-        rd_empty_cmd   = Signal()
-        rd_end0_byte   = Signal(calc_bits)
-        rd_oob_cmd     = Signal()
+        rd_unaligned     = Signal()
+        rd_empty_cmd     = Signal()
+        rd_end0_byte     = Signal(calc_bits)
+        rd_oob_cmd       = Signal()
+        rd_cmd_bad       = Signal()
+        rd_cmd_row_limit = Signal(calc_bits)
 
-        rd_beats_to_4k = Signal(12)
-        rd_burst_cap   = Signal(9)
-        rd_burst_beats = Signal(9)
-        rd_last_in_row = Signal()
-        rd_last_in_cmd = Signal()
-        rd_can_prep_ar = Signal()
+        rd_cmd_idle      = Signal()
+        rd_axi_active    = Signal()
+        rd_err_set       = Signal()
 
         self.comb += [
             rd_unaligned.eq(
@@ -1046,79 +1121,465 @@ class TensorDMAAXI(LiteXModule):
                 (rd_end0_byte > max_bound_c) |
                 ((self.rd_cmd.num_rows > 1) & (self.rd_cmd.row_stride > max_bound_c))
             ),
+            rd_cmd_bad.eq(rd_unaligned | rd_empty_cmd | rd_oob_cmd),
+            rd_cmd_row_limit.eq((max_bound_c - self.rd_cmd.row_bytes)[:calc_bits]),
             rd_row_next.eq(rd_row_addr + rd_stride),
-
-            rd_beats_to_4k.eq(Constant(beats_4k_max, 12) - rd_cur_addr[beat_shift:12]),
-            rd_burst_cap.eq(Mux(rd_beats_to_4k > 256, Constant(256, 9), rd_beats_to_4k[:9])),
-            rd_burst_beats.eq(Mux(rd_rem_row_beats > rd_burst_cap, rd_burst_cap, rd_rem_row_beats[:9])),
-            rd_last_in_row.eq(rd_rem_row_beats == rd_burst_beats),
-            rd_last_in_cmd.eq(rd_last_in_row & (rd_rows_left == 1)),
-            rd_can_prep_ar.eq(
-                (self.rd_meta_fifo.level < (meta_depth - 1)) &
-                (rd_inflight_cnt <= (0xFFFF - 256))
-            ),
 
             m_axi.ar.addr.eq(ar_addr_reg),
             m_axi.ar.len.eq(ar_len_reg),
         ]
 
-        self.rd_fsm = rd_fsm = FSM(reset_state="IDLE")
-        rd_fsm.act("IDLE",
-            self.rd_cmd.ready.eq(~drain_active),
-            If(self.rd_cmd.valid & ~drain_active,
-                If(rd_unaligned | rd_empty_cmd | rd_oob_cmd,
-                    NextValue(rd_addr_err, 1),
-                ).Else(
-                    NextValue(rd_row_addr,       self.rd_cmd.base),
-                    NextValue(rd_row_limit_r,    max_bound_c - self.rd_cmd.row_bytes),
-                    NextValue(rd_row_oob_r,      0),
-                    NextValue(rd_cur_addr,       self.rd_cmd.base),
-                    NextValue(rd_row_bytes,      self.rd_cmd.row_bytes),
-                    NextValue(rd_stride,         self.rd_cmd.row_stride),
-                    NextValue(rd_rows_left,      self.rd_cmd.num_rows),
-                    NextValue(rd_rem_row_beats,  self.rd_cmd.row_bytes[beat_shift:]),
-                    NextValue(rd_is_first_burst, 1),
-                    NextState("PREP_BURST"),
+        if self.pipelined_issue:
+            # 2-stage pipelined AR command issue (`rd_hold` or coalescing `rd_prep0/1` -> `rd_gen`
+            # -> registered `ar_out`): sustains up to 1 AR/cycle across 2D rows, 4 KiB splits,
+            # 256-beat splits, and back-to-back `rd_cmd` descriptors with ZERO combinational
+            # `ARREADY -> ARVALID` or `ARREADY -> rd_cmd.ready` paths.
+            rd_burst_beats, rd_last_in_row, rd_last_in_cmd, rd_next_inrow_addr, rd_next_rem_beats = (
+                _build_burst_split(rd_cur_addr, rd_rem_row_beats, rd_rows_left)
+            )
+
+            rd_gen_valid      = Signal()
+            ar_valid_r        = Signal()
+
+            rd_cmd_fire         = Signal()
+            rd_cmd_ok_fire      = Signal()
+            rd_meta_in_flight   = Signal(bits_for(meta_depth + 2))
+            rd_can_issue_ar     = Signal()
+            ar_out_can_load     = Signal()
+            rd_gen_oob_drop     = Signal()
+            rd_gen_push_ar      = Signal()
+            rd_gen_becomes_free = Signal()
+
+            self.comb += [
+                rd_cmd_fire.eq(self.rd_cmd.valid & self.rd_cmd.ready),
+                rd_cmd_ok_fire.eq(rd_cmd_fire & ~rd_cmd_bad),
+
+                # Strict credit invariant: `rd_meta_fifo.level + ar_valid_r <= meta_depth`,
+                # guaranteeing `rd_meta_fifo.sink.ready == 1` on every `ar_fire & ~drain_active`.
+                rd_meta_in_flight.eq(self.rd_meta_fifo.level + ar_valid_r),
+                rd_can_issue_ar.eq(
+                    (rd_meta_in_flight < meta_depth) &
+                    (rd_inflight_cnt <= (0xFFFF - 512))
                 ),
-            ),
-        )
-        rd_fsm.act("PREP_BURST",
-            If(drain_active,
-                NextState("IDLE"),
-            ).Elif(rd_row_oob_r,
-                NextValue(rd_addr_err, 1),
-                NextState("IDLE"),
-            ).Elif(rd_can_prep_ar,
-                NextValue(ar_addr_reg,        rd_cur_addr[:addr_bits]),
-                NextValue(ar_len_reg,         (rd_burst_beats - 1)[:8]),
-                NextValue(ar_burst_beats_reg, rd_burst_beats),
-                NextValue(ar_is_first_reg,    rd_is_first_burst),
-                NextValue(ar_is_last_row_reg, rd_last_in_row),
-                NextValue(ar_is_last_cmd_reg, rd_last_in_cmd),
-                NextState("ISSUE_AR"),
-            ),
-        )
-        rd_fsm.act("ISSUE_AR",
-            m_axi.ar.valid.eq(1),
-            If(m_axi.ar.ready,
-                If(drain_active | ar_is_last_cmd_reg,
+                ar_out_can_load.eq(~ar_valid_r | m_axi.ar.ready),
+                rd_gen_oob_drop.eq(rd_gen_valid & rd_row_oob_r & ~drain_active),
+                rd_gen_push_ar.eq(
+                    rd_gen_valid & ~rd_row_oob_r & ~drain_active & rd_can_issue_ar & ar_out_can_load
+                ),
+                rd_gen_becomes_free.eq(
+                    ~rd_gen_valid | rd_gen_oob_drop | (rd_gen_push_ar & rd_last_in_cmd)
+                ),
+
+                m_axi.ar.valid.eq(ar_valid_r),
+                rd_axi_active.eq(ar_valid_r),
+                rd_err_set.eq((rd_cmd_fire & rd_cmd_bad) | rd_gen_oob_drop),
+            ]
+
+            self.sync += [
+                # Registered AXI AR output stage (strict AXI4 VALID/payload stability).
+                If(rd_gen_push_ar,
+                    ar_valid_r.eq(1),
+                    ar_addr_reg.eq(rd_cur_addr[:addr_bits]),
+                    ar_len_reg.eq((rd_burst_beats - 1)[:8]),
+                    ar_is_first_reg.eq(rd_is_first_burst),
+                    ar_is_last_cmd_reg.eq(rd_last_in_cmd),
+                ).Elif(ar_fire,
+                    ar_valid_r.eq(0),
+                ),
+            ]
+
+            if self.coalesce_contiguous_rows:
+                # 2-slot registered coalescing prep pipeline (`rd_cmd` -> `rd_prep0/1` -> `rd_gen`):
+                # Stage 0 (`rd_cmd` -> `rd_prep`): computes `num_rows * row_beats` directly into FF.
+                # Stage 1 (`rd_prep0` -> `rd_gen`): verifies `base + total_bytes <= max_bound`
+                # with zero multiplier on the adder/comparator path; falls back to exact per-row
+                # 2D issue whenever non-contiguous, unaligned, overflow, or OOB.
+                rd_cmd_contig_cand = Signal()
+                rd_cmd_coal_prod   = Signal(coal_prod_bits)
+
+                rd_prep0_valid       = Signal()
+                rd_prep0_base        = Signal(calc_bits, reset_less=True)
+                rd_prep0_row_limit   = Signal(calc_bits, reset_less=True)
+                rd_prep0_row_bytes   = Signal(32, reset_less=True)
+                rd_prep0_stride      = Signal(32, reset_less=True)
+                rd_prep0_rows        = Signal(16, reset_less=True)
+                rd_prep0_row_beats   = Signal(rem_beats_bits, reset_less=True)
+                rd_prep0_contig_cand = Signal(reset_less=True)
+                rd_prep0_coal_prod   = Signal(coal_prod_bits, reset_less=True)
+
+                rd_prep1_valid       = Signal()
+                rd_prep1_base        = Signal(calc_bits, reset_less=True)
+                rd_prep1_row_limit   = Signal(calc_bits, reset_less=True)
+                rd_prep1_row_bytes   = Signal(32, reset_less=True)
+                rd_prep1_stride      = Signal(32, reset_less=True)
+                rd_prep1_rows        = Signal(16, reset_less=True)
+                rd_prep1_row_beats   = Signal(rem_beats_bits, reset_less=True)
+                rd_prep1_contig_cand = Signal(reset_less=True)
+                rd_prep1_coal_prod   = Signal(coal_prod_bits, reset_less=True)
+
+                rd_prep0_prod_lo     = Signal(rem_beats_bits)
+                rd_prep0_prod_hi     = Signal(coal_prod_bits - rem_beats_bits)
+                rd_prep0_total_bytes = Signal(32)
+                rd_prep0_end_total   = Signal(coal_end_bits)
+                rd_prep0_coalesce    = Signal()
+                rd_prep_pop          = Signal()
+
+                self.comb += [
+                    # Purely registered `rd_cmd.ready` (no comb path from `m_axi.ar.ready`).
+                    self.rd_cmd.ready.eq(~drain_active & ~rd_prep1_valid),
+                    rd_cmd_idle.eq(~rd_gen_valid & ~rd_prep0_valid & ~rd_prep1_valid & ~ar_valid_r),
+
+                    rd_cmd_contig_cand.eq(
+                        (self.rd_cmd.num_rows > 1) &
+                        (self.rd_cmd.row_stride == self.rd_cmd.row_bytes) &
+                        (self.rd_cmd.row_bytes[:beat_shift] == 0) &
+                        (self.rd_cmd.row_bytes[coal_row_bits:] == 0)
+                    ),
+                    rd_cmd_coal_prod.eq(
+                        self.rd_cmd.num_rows * self.rd_cmd.row_bytes[beat_shift:coal_row_bits]
+                    ),
+
+                    rd_prep0_prod_lo.eq(rd_prep0_coal_prod[:rem_beats_bits]),
+                    rd_prep0_prod_hi.eq(rd_prep0_coal_prod[rem_beats_bits:]),
+                    rd_prep0_total_bytes.eq(Cat(Constant(0, beat_shift), rd_prep0_prod_lo)),
+                    rd_prep0_end_total.eq(rd_prep0_base + rd_prep0_total_bytes),
+                    rd_prep0_coalesce.eq(
+                        rd_prep0_contig_cand &
+                        (rd_prep0_prod_hi == 0) &
+                        (rd_prep0_end_total <= coal_max_bound_c)
+                    ),
+                    rd_prep_pop.eq(rd_prep0_valid & rd_gen_becomes_free & ~rd_gen_oob_drop),
+                ]
+
+                def _load_rd_prep0_from_cmd():
+                    return [
+                        rd_prep0_valid.eq(1),
+                        rd_prep0_base.eq(self.rd_cmd.base),
+                        rd_prep0_row_limit.eq(rd_cmd_row_limit),
+                        rd_prep0_row_bytes.eq(self.rd_cmd.row_bytes),
+                        rd_prep0_stride.eq(self.rd_cmd.row_stride),
+                        rd_prep0_rows.eq(self.rd_cmd.num_rows),
+                        rd_prep0_row_beats.eq(self.rd_cmd.row_bytes[beat_shift:]),
+                        rd_prep0_contig_cand.eq(rd_cmd_contig_cand),
+                        rd_prep0_coal_prod.eq(rd_cmd_coal_prod),
+                    ]
+
+                def _load_rd_prep1_from_cmd():
+                    return [
+                        rd_prep1_valid.eq(1),
+                        rd_prep1_base.eq(self.rd_cmd.base),
+                        rd_prep1_row_limit.eq(rd_cmd_row_limit),
+                        rd_prep1_row_bytes.eq(self.rd_cmd.row_bytes),
+                        rd_prep1_stride.eq(self.rd_cmd.row_stride),
+                        rd_prep1_rows.eq(self.rd_cmd.num_rows),
+                        rd_prep1_row_beats.eq(self.rd_cmd.row_bytes[beat_shift:]),
+                        rd_prep1_contig_cand.eq(rd_cmd_contig_cand),
+                        rd_prep1_coal_prod.eq(rd_cmd_coal_prod),
+                    ]
+
+                self.sync += [
+                    If(drain_active,
+                        rd_gen_valid.eq(0),
+                        rd_prep0_valid.eq(0),
+                        rd_prep1_valid.eq(0),
+                        rd_row_oob_r.eq(0),
+                    ).Else(
+                        # 2-slot coalescing prep skid buffer (`rd_prep0` / `rd_prep1`).
+                        If(rd_gen_oob_drop,
+                            rd_prep0_valid.eq(0),
+                            rd_prep1_valid.eq(0),
+                        ).Elif(~rd_prep0_valid,
+                            If(rd_cmd_ok_fire, *_load_rd_prep0_from_cmd()),
+                        ).Elif(~rd_prep1_valid,
+                            If(rd_cmd_ok_fire & rd_prep_pop,
+                                *_load_rd_prep0_from_cmd(),
+                            ).Elif(rd_cmd_ok_fire & ~rd_prep_pop,
+                                *_load_rd_prep1_from_cmd(),
+                            ).Elif(~rd_cmd_ok_fire & rd_prep_pop,
+                                rd_prep0_valid.eq(0),
+                            ),
+                        ).Else(
+                            If(rd_prep_pop,
+                                rd_prep0_base.eq(rd_prep1_base),
+                                rd_prep0_row_limit.eq(rd_prep1_row_limit),
+                                rd_prep0_row_bytes.eq(rd_prep1_row_bytes),
+                                rd_prep0_stride.eq(rd_prep1_stride),
+                                rd_prep0_rows.eq(rd_prep1_rows),
+                                rd_prep0_row_beats.eq(rd_prep1_row_beats),
+                                rd_prep0_contig_cand.eq(rd_prep1_contig_cand),
+                                rd_prep0_coal_prod.eq(rd_prep1_coal_prod),
+                                rd_prep1_valid.eq(0),
+                            ),
+                        ),
+
+                        # 2D / coalesced flat burst generator (`rd_gen`).
+                        If(rd_gen_push_ar & ~rd_last_in_cmd,
+                            rd_is_first_burst.eq(0),
+                            If(rd_last_in_row,
+                                rd_rows_left.eq((rd_rows_left - 1)[:16]),
+                                rd_row_addr.eq(rd_row_next),
+                                rd_cur_addr.eq(rd_row_next),
+                                rd_row_oob_r.eq((rd_row_next < min_bound_c) | (rd_row_next > rd_row_limit_r)),
+                                rd_rem_row_beats.eq(rd_row_bytes[beat_shift:]),
+                            ).Else(
+                                rd_cur_addr.eq(rd_next_inrow_addr),
+                                rd_rem_row_beats.eq(rd_next_rem_beats),
+                            ),
+                        ).Elif(rd_gen_becomes_free,
+                            If(rd_gen_oob_drop,
+                                rd_gen_valid.eq(0),
+                                rd_row_oob_r.eq(0),
+                            ).Elif(rd_prep0_valid,
+                                rd_gen_valid.eq(1),
+                                rd_row_addr.eq(rd_prep0_base),
+                                rd_row_limit_r.eq(rd_prep0_row_limit),
+                                rd_row_oob_r.eq(0),
+                                rd_cur_addr.eq(rd_prep0_base),
+                                rd_row_bytes.eq(rd_prep0_row_bytes),
+                                rd_stride.eq(rd_prep0_stride),
+                                rd_rows_left.eq(Mux(rd_prep0_coalesce, Constant(1, 16), rd_prep0_rows)),
+                                rd_rem_row_beats.eq(Mux(rd_prep0_coalesce, rd_prep0_prod_lo, rd_prep0_row_beats)),
+                                rd_is_first_burst.eq(1),
+                            ).Else(
+                                rd_gen_valid.eq(0),
+                                rd_row_oob_r.eq(0),
+                            ),
+                        ),
+                    ),
+                ]
+            else:
+                # Exact non-coalescing RW-2.3 pipelined AR fallback (`coalesce_contiguous_rows=False`).
+                rd_hold_valid     = Signal()
+                rd_hold_base      = Signal(calc_bits, reset_less=True)
+                rd_hold_row_limit = Signal(calc_bits, reset_less=True)
+                rd_hold_row_bytes = Signal(32, reset_less=True)
+                rd_hold_stride    = Signal(32, reset_less=True)
+                rd_hold_rows      = Signal(16, reset_less=True)
+                rd_hold_row_beats = Signal(rem_beats_bits, reset_less=True)
+
+                self.comb += [
+                    # Purely registered `rd_cmd.ready` (no comb path from `m_axi.ar.ready`).
+                    self.rd_cmd.ready.eq(~drain_active & ~rd_hold_valid),
+                    rd_cmd_idle.eq(~rd_gen_valid & ~rd_hold_valid & ~ar_valid_r),
+                ]
+
+                self.sync += [
+                    # 2D burst generator + 1-entry command hold stage.
+                    If(drain_active,
+                        rd_gen_valid.eq(0),
+                        rd_hold_valid.eq(0),
+                        rd_row_oob_r.eq(0),
+                    ).Else(
+                        If(rd_gen_push_ar & ~rd_last_in_cmd,
+                            rd_is_first_burst.eq(0),
+                            If(rd_last_in_row,
+                                rd_rows_left.eq((rd_rows_left - 1)[:16]),
+                                rd_row_addr.eq(rd_row_next),
+                                rd_cur_addr.eq(rd_row_next),
+                                rd_row_oob_r.eq((rd_row_next < min_bound_c) | (rd_row_next > rd_row_limit_r)),
+                                rd_rem_row_beats.eq(rd_row_bytes[beat_shift:]),
+                            ).Else(
+                                rd_cur_addr.eq(rd_next_inrow_addr),
+                                rd_rem_row_beats.eq(rd_next_rem_beats),
+                            ),
+                            If(rd_cmd_ok_fire,
+                                rd_hold_valid.eq(1),
+                                rd_hold_base.eq(self.rd_cmd.base),
+                                rd_hold_row_limit.eq(rd_cmd_row_limit),
+                                rd_hold_row_bytes.eq(self.rd_cmd.row_bytes),
+                                rd_hold_stride.eq(self.rd_cmd.row_stride),
+                                rd_hold_rows.eq(self.rd_cmd.num_rows),
+                                rd_hold_row_beats.eq(self.rd_cmd.row_bytes[beat_shift:]),
+                            ),
+                        ).Elif(rd_gen_becomes_free,
+                            If(rd_gen_oob_drop,
+                                rd_gen_valid.eq(0),
+                                rd_hold_valid.eq(0),
+                                rd_row_oob_r.eq(0),
+                            ).Elif(rd_hold_valid,
+                                rd_gen_valid.eq(1),
+                                rd_row_addr.eq(rd_hold_base),
+                                rd_row_limit_r.eq(rd_hold_row_limit),
+                                rd_row_oob_r.eq(0),
+                                rd_cur_addr.eq(rd_hold_base),
+                                rd_row_bytes.eq(rd_hold_row_bytes),
+                                rd_stride.eq(rd_hold_stride),
+                                rd_rows_left.eq(rd_hold_rows),
+                                rd_rem_row_beats.eq(rd_hold_row_beats),
+                                rd_is_first_burst.eq(1),
+                                rd_hold_valid.eq(0),
+                            ).Elif(rd_cmd_ok_fire,
+                                rd_gen_valid.eq(1),
+                                rd_row_addr.eq(self.rd_cmd.base),
+                                rd_row_limit_r.eq(rd_cmd_row_limit),
+                                rd_row_oob_r.eq(0),
+                                rd_cur_addr.eq(self.rd_cmd.base),
+                                rd_row_bytes.eq(self.rd_cmd.row_bytes),
+                                rd_stride.eq(self.rd_cmd.row_stride),
+                                rd_rows_left.eq(self.rd_cmd.num_rows),
+                                rd_rem_row_beats.eq(self.rd_cmd.row_bytes[beat_shift:]),
+                                rd_is_first_burst.eq(1),
+                            ).Else(
+                                rd_gen_valid.eq(0),
+                                rd_row_oob_r.eq(0),
+                            ),
+                        ).Else(
+                            If(rd_cmd_ok_fire,
+                                rd_hold_valid.eq(1),
+                                rd_hold_base.eq(self.rd_cmd.base),
+                                rd_hold_row_limit.eq(rd_cmd_row_limit),
+                                rd_hold_row_bytes.eq(self.rd_cmd.row_bytes),
+                                rd_hold_stride.eq(self.rd_cmd.row_stride),
+                                rd_hold_rows.eq(self.rd_cmd.num_rows),
+                                rd_hold_row_beats.eq(self.rd_cmd.row_bytes[beat_shift:]),
+                            ),
+                        ),
+                    ),
+                ]
+        else:
+            # Legacy single-issue FSM fallback (`pipelined_issue=False`) for A/B attribution & rollback.
+            ar_burst_beats_reg = Signal(9)
+            ar_is_last_row_reg = Signal()
+            rd_beats_to_4k     = Signal(12)
+            rd_burst_cap       = Signal(9)
+            rd_burst_beats     = Signal(9)
+            rd_last_in_row     = Signal()
+            rd_last_in_cmd     = Signal()
+            rd_can_prep_ar     = Signal()
+
+            self.comb += [
+                rd_beats_to_4k.eq(Constant(beats_4k_max, 12) - rd_cur_addr[beat_shift:12]),
+                rd_burst_cap.eq(Mux(rd_beats_to_4k > 256, Constant(256, 9), rd_beats_to_4k[:9])),
+                rd_burst_beats.eq(Mux(rd_rem_row_beats > rd_burst_cap, rd_burst_cap, rd_rem_row_beats[:9])),
+                rd_last_in_row.eq(rd_rem_row_beats == rd_burst_beats),
+                rd_last_in_cmd.eq(rd_last_in_row & (rd_rows_left == 1)),
+                rd_can_prep_ar.eq(
+                    (self.rd_meta_fifo.level < (meta_depth - 1)) &
+                    (rd_inflight_cnt <= (0xFFFF - 256))
+                ),
+            ]
+
+            self.rd_fsm = rd_fsm = FSM(reset_state="IDLE")
+            self.comb += [
+                rd_cmd_idle.eq(rd_fsm.ongoing("IDLE")),
+                rd_axi_active.eq(rd_fsm.ongoing("ISSUE_AR")),
+                rd_err_set.eq(0),
+            ]
+            if self.coalesce_contiguous_rows:
+                rd_cmd_contig_cand    = Signal()
+                rd_cmd_coal_prod      = Signal(coal_prod_bits)
+                rd_coal_prod_r        = Signal(coal_prod_bits, reset_less=True)
+                rd_coal_prod_lo       = Signal(rem_beats_bits)
+                rd_coal_prod_hi       = Signal(coal_prod_bits - rem_beats_bits)
+                rd_coal_total_bytes   = Signal(32)
+                rd_coal_end_total     = Signal(coal_end_bits)
+                self.comb += [
+                    rd_cmd_contig_cand.eq(
+                        (self.rd_cmd.num_rows > 1) &
+                        (self.rd_cmd.row_stride == self.rd_cmd.row_bytes) &
+                        (self.rd_cmd.row_bytes[:beat_shift] == 0) &
+                        (self.rd_cmd.row_bytes[coal_row_bits:] == 0)
+                    ),
+                    rd_cmd_coal_prod.eq(
+                        self.rd_cmd.num_rows * self.rd_cmd.row_bytes[beat_shift:coal_row_bits]
+                    ),
+                    rd_coal_prod_lo.eq(rd_coal_prod_r[:rem_beats_bits]),
+                    rd_coal_prod_hi.eq(rd_coal_prod_r[rem_beats_bits:]),
+                    rd_coal_total_bytes.eq(Cat(Constant(0, beat_shift), rd_coal_prod_lo)),
+                    rd_coal_end_total.eq(rd_row_addr + rd_coal_total_bytes),
+                ]
+                rd_fsm.act("IDLE",
+                    self.rd_cmd.ready.eq(~drain_active),
+                    If(self.rd_cmd.valid & ~drain_active,
+                        If(rd_cmd_bad,
+                            NextValue(rd_addr_err, 1),
+                        ).Else(
+                            NextValue(rd_row_addr,       self.rd_cmd.base),
+                            NextValue(rd_row_limit_r,    rd_cmd_row_limit),
+                            NextValue(rd_row_oob_r,      0),
+                            NextValue(rd_cur_addr,       self.rd_cmd.base),
+                            NextValue(rd_row_bytes,      self.rd_cmd.row_bytes),
+                            NextValue(rd_stride,         self.rd_cmd.row_stride),
+                            NextValue(rd_rows_left,      self.rd_cmd.num_rows),
+                            NextValue(rd_rem_row_beats,  self.rd_cmd.row_bytes[beat_shift:]),
+                            NextValue(rd_is_first_burst, 1),
+                            If(rd_cmd_contig_cand,
+                                NextValue(rd_coal_prod_r, rd_cmd_coal_prod),
+                                NextState("COALESCE_EVAL"),
+                            ).Else(
+                                NextState("PREP_BURST"),
+                            ),
+                        ),
+                    ),
+                )
+                rd_fsm.act("COALESCE_EVAL",
+                    If(drain_active,
+                        NextState("IDLE"),
+                    ).Else(
+                        If((rd_coal_prod_hi == 0) & (rd_coal_end_total <= coal_max_bound_c),
+                            NextValue(rd_rows_left,     1),
+                            NextValue(rd_rem_row_beats, rd_coal_prod_lo),
+                        ),
+                        NextState("PREP_BURST"),
+                    ),
+                )
+            else:
+                rd_fsm.act("IDLE",
+                    self.rd_cmd.ready.eq(~drain_active),
+                    If(self.rd_cmd.valid & ~drain_active,
+                        If(rd_cmd_bad,
+                            NextValue(rd_addr_err, 1),
+                        ).Else(
+                            NextValue(rd_row_addr,       self.rd_cmd.base),
+                            NextValue(rd_row_limit_r,    rd_cmd_row_limit),
+                            NextValue(rd_row_oob_r,      0),
+                            NextValue(rd_cur_addr,       self.rd_cmd.base),
+                            NextValue(rd_row_bytes,      self.rd_cmd.row_bytes),
+                            NextValue(rd_stride,         self.rd_cmd.row_stride),
+                            NextValue(rd_rows_left,      self.rd_cmd.num_rows),
+                            NextValue(rd_rem_row_beats,  self.rd_cmd.row_bytes[beat_shift:]),
+                            NextValue(rd_is_first_burst, 1),
+                            NextState("PREP_BURST"),
+                        ),
+                    ),
+                )
+            rd_fsm.act("PREP_BURST",
+                If(drain_active,
                     NextState("IDLE"),
-                ).Elif(ar_is_last_row_reg,
-                    NextValue(rd_rows_left,      rd_rows_left - 1),
-                    NextValue(rd_row_addr,       rd_row_next),
-                    NextValue(rd_cur_addr,       rd_row_next),
-                    NextValue(rd_row_oob_r,      (rd_row_next < min_bound_c) | (rd_row_next > rd_row_limit_r)),
-                    NextValue(rd_rem_row_beats,  rd_row_bytes[beat_shift:]),
-                    NextValue(rd_is_first_burst, 0),
-                    NextState("PREP_BURST"),
-                ).Else(
-                    NextValue(rd_cur_addr,       rd_cur_addr + (ar_burst_beats_reg << beat_shift)),
-                    NextValue(rd_rem_row_beats,  rd_rem_row_beats - ar_burst_beats_reg),
-                    NextValue(rd_is_first_burst, 0),
-                    NextState("PREP_BURST"),
+                ).Elif(rd_row_oob_r,
+                    NextValue(rd_addr_err, 1),
+                    NextState("IDLE"),
+                ).Elif(rd_can_prep_ar,
+                    NextValue(ar_addr_reg,        rd_cur_addr[:addr_bits]),
+                    NextValue(ar_len_reg,         (rd_burst_beats - 1)[:8]),
+                    NextValue(ar_burst_beats_reg, rd_burst_beats),
+                    NextValue(ar_is_first_reg,    rd_is_first_burst),
+                    NextValue(ar_is_last_row_reg, rd_last_in_row),
+                    NextValue(ar_is_last_cmd_reg, rd_last_in_cmd),
+                    NextState("ISSUE_AR"),
                 ),
-            ),
-        )
+            )
+            rd_fsm.act("ISSUE_AR",
+                m_axi.ar.valid.eq(1),
+                If(m_axi.ar.ready,
+                    If(drain_active | ar_is_last_cmd_reg,
+                        NextState("IDLE"),
+                    ).Elif(ar_is_last_row_reg,
+                        NextValue(rd_rows_left,      rd_rows_left - 1),
+                        NextValue(rd_row_addr,       rd_row_next),
+                        NextValue(rd_cur_addr,       rd_row_next),
+                        NextValue(rd_row_oob_r,      (rd_row_next < min_bound_c) | (rd_row_next > rd_row_limit_r)),
+                        NextValue(rd_rem_row_beats,  rd_row_bytes[beat_shift:]),
+                        NextValue(rd_is_first_burst, 0),
+                        NextState("PREP_BURST"),
+                    ).Else(
+                        NextValue(rd_cur_addr,       rd_cur_addr + (ar_burst_beats_reg << beat_shift)),
+                        NextValue(rd_rem_row_beats,  rd_rem_row_beats - ar_burst_beats_reg),
+                        NextValue(rd_is_first_burst, 0),
+                        NextState("PREP_BURST"),
+                    ),
+                ),
+            )
 
         r_first_beat = Signal(reset=1)
         r_can_accept = Signal()
@@ -1157,26 +1618,23 @@ class TensorDMAAXI(LiteXModule):
         aw_addr_reg        = Signal(m_axi.address_width)
         aw_len_reg         = Signal(8)
         aw_burst_beats_reg = Signal(9)
-        aw_is_last_row_reg = Signal()
-        aw_is_last_cmd_reg = Signal()
 
         w_to_load   = Signal(9)
         w_buf_valid = Signal()
         w_buf_data  = Signal(dw, reset_less=True)
         w_buf_strb  = Signal(bytes_per_beat, reset_less=True)
         w_buf_last  = Signal(reset_less=True)
-        can_load_w  = Signal()
 
-        wr_unaligned   = Signal()
-        wr_empty_cmd   = Signal()
-        wr_end0_byte   = Signal(calc_bits)
-        wr_oob_cmd     = Signal()
+        wr_unaligned     = Signal()
+        wr_empty_cmd     = Signal()
+        wr_end0_byte     = Signal(calc_bits)
+        wr_oob_cmd       = Signal()
+        wr_cmd_bad       = Signal()
+        wr_cmd_row_limit = Signal(calc_bits)
 
-        wr_beats_to_4k = Signal(12)
-        wr_burst_cap   = Signal(9)
-        wr_burst_beats = Signal(9)
-        wr_last_in_row = Signal()
-        wr_last_in_cmd = Signal()
+        wr_cmd_idle      = Signal()
+        wr_axi_active    = Signal()
+        wr_err_set       = Signal()
 
         self.comb += [
             self.wr_fifo.sink.valid.eq(self.wr_data.valid & ~drain_active),
@@ -1198,107 +1656,558 @@ class TensorDMAAXI(LiteXModule):
                 (wr_end0_byte > max_bound_c) |
                 ((self.wr_cmd.num_rows > 1) & (self.wr_cmd.row_stride > max_bound_c))
             ),
+            wr_cmd_bad.eq(wr_unaligned | wr_empty_cmd | wr_oob_cmd),
+            wr_cmd_row_limit.eq((max_bound_c - self.wr_cmd.row_bytes)[:calc_bits]),
             wr_row_next.eq(wr_row_addr + wr_stride),
-
-            wr_beats_to_4k.eq(Constant(beats_4k_max, 12) - wr_cur_addr[beat_shift:12]),
-            wr_burst_cap.eq(Mux(wr_beats_to_4k > 256, Constant(256, 9), wr_beats_to_4k[:9])),
-            wr_burst_beats.eq(Mux(wr_rem_row_beats > wr_burst_cap, wr_burst_cap, wr_rem_row_beats[:9])),
-            wr_last_in_row.eq(wr_rem_row_beats == wr_burst_beats),
-            wr_last_in_cmd.eq(wr_last_in_row & (wr_rows_left == 1)),
 
             m_axi.aw.addr.eq(aw_addr_reg),
             m_axi.aw.len.eq(aw_len_reg),
-
-            can_load_w.eq(~w_buf_valid | m_axi.w.ready),
-            m_axi.w.valid.eq(w_buf_valid),
             m_axi.w.data.eq(w_buf_data),
             m_axi.w.strb.eq(w_buf_strb),
             m_axi.w.last.eq(w_buf_last),
         ]
 
-        self.wr_fsm = wr_fsm = FSM(reset_state="IDLE")
-        wr_fsm.act("IDLE",
-            self.wr_cmd.ready.eq(~drain_active),
-            If(self.wr_cmd.valid & ~drain_active,
-                If(wr_unaligned | wr_empty_cmd | wr_oob_cmd,
-                    NextValue(wr_addr_err, 1),
-                ).Else(
-                    NextValue(wr_row_addr,      self.wr_cmd.base),
-                    NextValue(wr_row_limit_r,   max_bound_c - self.wr_cmd.row_bytes),
-                    NextValue(wr_row_oob_r,     0),
-                    NextValue(wr_cur_addr,      self.wr_cmd.base),
-                    NextValue(wr_row_bytes,     self.wr_cmd.row_bytes),
-                    NextValue(wr_stride,        self.wr_cmd.row_stride),
-                    NextValue(wr_rows_left,     self.wr_cmd.num_rows),
-                    NextValue(wr_rem_row_beats, self.wr_cmd.row_bytes[beat_shift:]),
-                    NextState("PREP_BURST"),
+        if self.pipelined_issue:
+            # Bubble-free pipelined AW/W issue (`wr_hold` or coalescing `wr_prep0/1` -> `wr_gen`
+            # -> registered `aw_out` + preloaded `w_buf`): overlaps burst preparation with active W
+            # transmission, preloads beat 0 during AW handshake (gated by registered `w_phase_active`
+            # so W never precedes AW), preserves strict AW-after-WLAST ordering while pipelining up
+            # to `cmd_fifo_depth` outstanding B responses, and eliminates all PREP_BURST / IDLE /
+            # W0-preload bubbles.
+            wr_burst_beats, wr_last_in_row, wr_last_in_cmd, wr_next_inrow_addr, wr_next_rem_beats = (
+                _build_burst_split(wr_cur_addr, wr_rem_row_beats, wr_rows_left)
+            )
+
+            wr_gen_valid      = Signal()
+            aw_valid_r        = Signal()
+            w_phase_active    = Signal()
+
+            wr_cmd_fire         = Signal()
+            wr_cmd_ok_fire      = Signal()
+            w_last_fire         = Signal()
+            aw_can_load         = Signal()
+            wr_can_issue_aw     = Signal()
+            wr_gen_oob_drop     = Signal()
+            wr_gen_push_aw      = Signal()
+            wr_gen_becomes_free = Signal()
+            w_can_preload       = Signal()
+            w_can_step          = Signal()
+
+            b_credit_limit = min(cmd_depth, 0xFFF0)
+
+            self.comb += [
+                wr_cmd_fire.eq(self.wr_cmd.valid & self.wr_cmd.ready),
+                wr_cmd_ok_fire.eq(wr_cmd_fire & ~wr_cmd_bad),
+
+                m_axi.aw.valid.eq(aw_valid_r),
+                m_axi.w.valid.eq(w_buf_valid & w_phase_active),
+
+                w_last_fire.eq(w_fire & w_buf_last),
+                aw_can_load.eq(~aw_valid_r & (~w_phase_active | w_last_fire)),
+                wr_can_issue_aw.eq(b_pending_cnt < b_credit_limit),
+                wr_gen_oob_drop.eq(wr_gen_valid & wr_row_oob_r & ~drain_active),
+                wr_gen_push_aw.eq(
+                    wr_gen_valid & ~wr_row_oob_r & ~drain_active & wr_can_issue_aw & aw_can_load
                 ),
-            ),
-        )
-        wr_fsm.act("PREP_BURST",
-            If(drain_active,
-                NextState("IDLE"),
-            ).Elif(wr_row_oob_r,
-                NextValue(wr_addr_err, 1),
-                NextState("IDLE"),
-            ).Elif(b_pending_cnt < 0xFFF0,
-                NextValue(aw_addr_reg,        wr_cur_addr[:addr_bits]),
-                NextValue(aw_len_reg,         (wr_burst_beats - 1)[:8]),
-                NextValue(aw_burst_beats_reg, wr_burst_beats),
-                NextValue(aw_is_last_row_reg, wr_last_in_row),
-                NextValue(aw_is_last_cmd_reg, wr_last_in_cmd),
-                NextValue(w_to_load,          wr_burst_beats),
-                NextState("ISSUE_AW"),
-            ),
-        )
-        wr_fsm.act("ISSUE_AW",
-            m_axi.aw.valid.eq(1),
-            If(m_axi.aw.ready,
-                NextState("SEND_W"),
-            ),
-        )
-        wr_fsm.act("SEND_W",
-            self.wr_fifo.source.ready.eq(~drain_active & (w_to_load != 0) & can_load_w),
-            If(w_to_load != 0,
-                If(drain_active,
-                    If(can_load_w,
-                        NextValue(w_buf_valid, 1),
-                        NextValue(w_buf_data,  0),
-                        NextValue(w_buf_strb,  0),
-                        NextValue(w_buf_last,  w_to_load == 1),
-                        NextValue(w_to_load,   w_to_load - 1),
-                    ),
-                ).Else(
-                    If(can_load_w & self.wr_fifo.source.valid,
-                        NextValue(w_buf_valid, 1),
-                        NextValue(w_buf_data,  self.wr_fifo.source.data),
-                        NextValue(w_buf_strb,  full_strb_val),
-                        NextValue(w_buf_last,  w_to_load == 1),
-                        NextValue(w_to_load,   w_to_load - 1),
-                    ).Elif(w_fire,
-                        NextValue(w_buf_valid, 0),
-                    ),
+                wr_gen_becomes_free.eq(
+                    ~wr_gen_valid | wr_gen_oob_drop | (wr_gen_push_aw & wr_last_in_cmd)
                 ),
-            ).Else(
-                If(w_fire,
-                    NextValue(w_buf_valid, 0),
-                    If(drain_active | aw_is_last_cmd_reg,
-                        NextState("IDLE"),
-                    ).Elif(aw_is_last_row_reg,
-                        NextValue(wr_rows_left,     wr_rows_left - 1),
-                        NextValue(wr_row_addr,      wr_row_next),
-                        NextValue(wr_cur_addr,      wr_row_next),
-                        NextValue(wr_row_oob_r,     (wr_row_next < min_bound_c) | (wr_row_next > wr_row_limit_r)),
-                        NextValue(wr_rem_row_beats, wr_row_bytes[beat_shift:]),
-                        NextState("PREP_BURST"),
+
+                w_can_preload.eq(aw_valid_r & ~w_buf_valid & (w_to_load != 0)),
+                w_can_step.eq(w_phase_active & (~w_buf_valid | m_axi.w.ready)),
+                self.wr_fifo.source.ready.eq(
+                    ~drain_active & (w_to_load != 0) & (w_can_preload | w_can_step)
+                ),
+
+                wr_axi_active.eq(aw_valid_r | w_phase_active),
+                wr_err_set.eq((wr_cmd_fire & wr_cmd_bad) | wr_gen_oob_drop),
+            ]
+
+            self.sync += [
+                # Mutual-exclusion AW / W phase tracker (`~(aw_valid_r & w_phase_active)`).
+                If(aw_fire,
+                    w_phase_active.eq(1),
+                ).Elif(w_last_fire,
+                    w_phase_active.eq(0),
+                ),
+
+                # Registered AXI AW output stage (strict AXI4 VALID/payload stability).
+                If(wr_gen_push_aw,
+                    aw_valid_r.eq(1),
+                    aw_addr_reg.eq(wr_cur_addr[:addr_bits]),
+                    aw_len_reg.eq((wr_burst_beats - 1)[:8]),
+                    aw_burst_beats_reg.eq(wr_burst_beats),
+                ).Elif(aw_fire,
+                    aw_valid_r.eq(0),
+                ),
+
+                # Registered W beat skid buffer with AW-overlap beat-0 preload & zero-strobe abort drain.
+                If(wr_gen_push_aw,
+                    w_buf_valid.eq(0),
+                    w_to_load.eq(wr_burst_beats),
+                ).Elif(aw_valid_r,
+                    If(aw_fire,
+                        If(drain_active,
+                            w_buf_valid.eq(1),
+                            w_buf_data.eq(0),
+                            w_buf_strb.eq(0),
+                            w_buf_last.eq(aw_burst_beats_reg == 1),
+                            w_to_load.eq((aw_burst_beats_reg - 1)[:9]),
+                        ).Elif(~w_buf_valid & (w_to_load != 0) & self.wr_fifo.source.valid,
+                            w_buf_valid.eq(1),
+                            w_buf_data.eq(self.wr_fifo.source.data),
+                            w_buf_strb.eq(full_strb_val),
+                            w_buf_last.eq(w_to_load == 1),
+                            w_to_load.eq((w_to_load - 1)[:9]),
+                        ),
                     ).Else(
-                        NextValue(wr_cur_addr,      wr_cur_addr + (aw_burst_beats_reg << beat_shift)),
-                        NextValue(wr_rem_row_beats, wr_rem_row_beats - aw_burst_beats_reg),
-                        NextState("PREP_BURST"),
+                        If(drain_active,
+                            w_buf_valid.eq(0),
+                            w_to_load.eq(aw_burst_beats_reg),
+                        ).Elif(~w_buf_valid & (w_to_load != 0) & self.wr_fifo.source.valid,
+                            w_buf_valid.eq(1),
+                            w_buf_data.eq(self.wr_fifo.source.data),
+                            w_buf_strb.eq(full_strb_val),
+                            w_buf_last.eq(w_to_load == 1),
+                            w_to_load.eq((w_to_load - 1)[:9]),
+                        ),
+                    ),
+                ).Elif(w_phase_active,
+                    If(w_to_load != 0,
+                        If(drain_active,
+                            If(w_can_step,
+                                w_buf_valid.eq(1),
+                                w_buf_data.eq(0),
+                                w_buf_strb.eq(0),
+                                w_buf_last.eq(w_to_load == 1),
+                                w_to_load.eq((w_to_load - 1)[:9]),
+                            ),
+                        ).Else(
+                            If(w_can_step & self.wr_fifo.source.valid,
+                                w_buf_valid.eq(1),
+                                w_buf_data.eq(self.wr_fifo.source.data),
+                                w_buf_strb.eq(full_strb_val),
+                                w_buf_last.eq(w_to_load == 1),
+                                w_to_load.eq((w_to_load - 1)[:9]),
+                            ).Elif(w_fire,
+                                w_buf_valid.eq(0),
+                            ),
+                        ),
+                    ).Elif(w_fire,
+                        w_buf_valid.eq(0),
                     ),
                 ),
-            ),
-        )
+            ]
+
+            if self.coalesce_contiguous_rows:
+                # 2-slot registered coalescing prep pipeline (`wr_cmd` -> `wr_prep0/1` -> `wr_gen`).
+                wr_cmd_contig_cand = Signal()
+                wr_cmd_coal_prod   = Signal(coal_prod_bits)
+
+                wr_prep0_valid       = Signal()
+                wr_prep0_base        = Signal(calc_bits, reset_less=True)
+                wr_prep0_row_limit   = Signal(calc_bits, reset_less=True)
+                wr_prep0_row_bytes   = Signal(32, reset_less=True)
+                wr_prep0_stride      = Signal(32, reset_less=True)
+                wr_prep0_rows        = Signal(16, reset_less=True)
+                wr_prep0_row_beats   = Signal(rem_beats_bits, reset_less=True)
+                wr_prep0_contig_cand = Signal(reset_less=True)
+                wr_prep0_coal_prod   = Signal(coal_prod_bits, reset_less=True)
+
+                wr_prep1_valid       = Signal()
+                wr_prep1_base        = Signal(calc_bits, reset_less=True)
+                wr_prep1_row_limit   = Signal(calc_bits, reset_less=True)
+                wr_prep1_row_bytes   = Signal(32, reset_less=True)
+                wr_prep1_stride      = Signal(32, reset_less=True)
+                wr_prep1_rows        = Signal(16, reset_less=True)
+                wr_prep1_row_beats   = Signal(rem_beats_bits, reset_less=True)
+                wr_prep1_contig_cand = Signal(reset_less=True)
+                wr_prep1_coal_prod   = Signal(coal_prod_bits, reset_less=True)
+
+                wr_prep0_prod_lo     = Signal(rem_beats_bits)
+                wr_prep0_prod_hi     = Signal(coal_prod_bits - rem_beats_bits)
+                wr_prep0_total_bytes = Signal(32)
+                wr_prep0_end_total   = Signal(coal_end_bits)
+                wr_prep0_coalesce    = Signal()
+                wr_prep_pop          = Signal()
+
+                self.comb += [
+                    # Purely registered `wr_cmd.ready` (no comb path from `aw.ready` / `w.ready`).
+                    self.wr_cmd.ready.eq(~drain_active & ~wr_prep1_valid),
+                    wr_cmd_idle.eq(
+                        ~wr_gen_valid & ~wr_prep0_valid & ~wr_prep1_valid & ~aw_valid_r & ~w_phase_active
+                    ),
+
+                    wr_cmd_contig_cand.eq(
+                        (self.wr_cmd.num_rows > 1) &
+                        (self.wr_cmd.row_stride == self.wr_cmd.row_bytes) &
+                        (self.wr_cmd.row_bytes[:beat_shift] == 0) &
+                        (self.wr_cmd.row_bytes[coal_row_bits:] == 0)
+                    ),
+                    wr_cmd_coal_prod.eq(
+                        self.wr_cmd.num_rows * self.wr_cmd.row_bytes[beat_shift:coal_row_bits]
+                    ),
+
+                    wr_prep0_prod_lo.eq(wr_prep0_coal_prod[:rem_beats_bits]),
+                    wr_prep0_prod_hi.eq(wr_prep0_coal_prod[rem_beats_bits:]),
+                    wr_prep0_total_bytes.eq(Cat(Constant(0, beat_shift), wr_prep0_prod_lo)),
+                    wr_prep0_end_total.eq(wr_prep0_base + wr_prep0_total_bytes),
+                    wr_prep0_coalesce.eq(
+                        wr_prep0_contig_cand &
+                        (wr_prep0_prod_hi == 0) &
+                        (wr_prep0_end_total <= coal_max_bound_c)
+                    ),
+                    wr_prep_pop.eq(wr_prep0_valid & wr_gen_becomes_free & ~wr_gen_oob_drop),
+                ]
+
+                def _load_wr_prep0_from_cmd():
+                    return [
+                        wr_prep0_valid.eq(1),
+                        wr_prep0_base.eq(self.wr_cmd.base),
+                        wr_prep0_row_limit.eq(wr_cmd_row_limit),
+                        wr_prep0_row_bytes.eq(self.wr_cmd.row_bytes),
+                        wr_prep0_stride.eq(self.wr_cmd.row_stride),
+                        wr_prep0_rows.eq(self.wr_cmd.num_rows),
+                        wr_prep0_row_beats.eq(self.wr_cmd.row_bytes[beat_shift:]),
+                        wr_prep0_contig_cand.eq(wr_cmd_contig_cand),
+                        wr_prep0_coal_prod.eq(wr_cmd_coal_prod),
+                    ]
+
+                def _load_wr_prep1_from_cmd():
+                    return [
+                        wr_prep1_valid.eq(1),
+                        wr_prep1_base.eq(self.wr_cmd.base),
+                        wr_prep1_row_limit.eq(wr_cmd_row_limit),
+                        wr_prep1_row_bytes.eq(self.wr_cmd.row_bytes),
+                        wr_prep1_stride.eq(self.wr_cmd.row_stride),
+                        wr_prep1_rows.eq(self.wr_cmd.num_rows),
+                        wr_prep1_row_beats.eq(self.wr_cmd.row_bytes[beat_shift:]),
+                        wr_prep1_contig_cand.eq(wr_cmd_contig_cand),
+                        wr_prep1_coal_prod.eq(wr_cmd_coal_prod),
+                    ]
+
+                self.sync += [
+                    If(drain_active,
+                        wr_gen_valid.eq(0),
+                        wr_prep0_valid.eq(0),
+                        wr_prep1_valid.eq(0),
+                        wr_row_oob_r.eq(0),
+                    ).Else(
+                        # 2-slot coalescing prep skid buffer (`wr_prep0` / `wr_prep1`).
+                        If(wr_gen_oob_drop,
+                            wr_prep0_valid.eq(0),
+                            wr_prep1_valid.eq(0),
+                        ).Elif(~wr_prep0_valid,
+                            If(wr_cmd_ok_fire, *_load_wr_prep0_from_cmd()),
+                        ).Elif(~wr_prep1_valid,
+                            If(wr_cmd_ok_fire & wr_prep_pop,
+                                *_load_wr_prep0_from_cmd(),
+                            ).Elif(wr_cmd_ok_fire & ~wr_prep_pop,
+                                *_load_wr_prep1_from_cmd(),
+                            ).Elif(~wr_cmd_ok_fire & wr_prep_pop,
+                                wr_prep0_valid.eq(0),
+                            ),
+                        ).Else(
+                            If(wr_prep_pop,
+                                wr_prep0_base.eq(wr_prep1_base),
+                                wr_prep0_row_limit.eq(wr_prep1_row_limit),
+                                wr_prep0_row_bytes.eq(wr_prep1_row_bytes),
+                                wr_prep0_stride.eq(wr_prep1_stride),
+                                wr_prep0_rows.eq(wr_prep1_rows),
+                                wr_prep0_row_beats.eq(wr_prep1_row_beats),
+                                wr_prep0_contig_cand.eq(wr_prep1_contig_cand),
+                                wr_prep0_coal_prod.eq(wr_prep1_coal_prod),
+                                wr_prep1_valid.eq(0),
+                            ),
+                        ),
+
+                        # 2D / coalesced flat write burst generator (`wr_gen`).
+                        If(wr_gen_push_aw & ~wr_last_in_cmd,
+                            If(wr_last_in_row,
+                                wr_rows_left.eq((wr_rows_left - 1)[:16]),
+                                wr_row_addr.eq(wr_row_next),
+                                wr_cur_addr.eq(wr_row_next),
+                                wr_row_oob_r.eq((wr_row_next < min_bound_c) | (wr_row_next > wr_row_limit_r)),
+                                wr_rem_row_beats.eq(wr_row_bytes[beat_shift:]),
+                            ).Else(
+                                wr_cur_addr.eq(wr_next_inrow_addr),
+                                wr_rem_row_beats.eq(wr_next_rem_beats),
+                            ),
+                        ).Elif(wr_gen_becomes_free,
+                            If(wr_gen_oob_drop,
+                                wr_gen_valid.eq(0),
+                                wr_row_oob_r.eq(0),
+                            ).Elif(wr_prep0_valid,
+                                wr_gen_valid.eq(1),
+                                wr_row_addr.eq(wr_prep0_base),
+                                wr_row_limit_r.eq(wr_prep0_row_limit),
+                                wr_row_oob_r.eq(0),
+                                wr_cur_addr.eq(wr_prep0_base),
+                                wr_row_bytes.eq(wr_prep0_row_bytes),
+                                wr_stride.eq(wr_prep0_stride),
+                                wr_rows_left.eq(Mux(wr_prep0_coalesce, Constant(1, 16), wr_prep0_rows)),
+                                wr_rem_row_beats.eq(Mux(wr_prep0_coalesce, wr_prep0_prod_lo, wr_prep0_row_beats)),
+                            ).Else(
+                                wr_gen_valid.eq(0),
+                                wr_row_oob_r.eq(0),
+                            ),
+                        ),
+                    ),
+                ]
+            else:
+                # Exact non-coalescing RW-2.3 pipelined AW fallback (`coalesce_contiguous_rows=False`).
+                wr_hold_valid     = Signal()
+                wr_hold_base      = Signal(calc_bits, reset_less=True)
+                wr_hold_row_limit = Signal(calc_bits, reset_less=True)
+                wr_hold_row_bytes = Signal(32, reset_less=True)
+                wr_hold_stride    = Signal(32, reset_less=True)
+                wr_hold_rows      = Signal(16, reset_less=True)
+                wr_hold_row_beats = Signal(rem_beats_bits, reset_less=True)
+
+                self.comb += [
+                    # Purely registered `wr_cmd.ready` (no comb path from `aw.ready` / `w.ready`).
+                    self.wr_cmd.ready.eq(~drain_active & ~wr_hold_valid),
+                    wr_cmd_idle.eq(~wr_gen_valid & ~wr_hold_valid & ~aw_valid_r & ~w_phase_active),
+                ]
+
+                self.sync += [
+                    # 2D write burst generator + 1-entry command hold stage.
+                    If(drain_active,
+                        wr_gen_valid.eq(0),
+                        wr_hold_valid.eq(0),
+                        wr_row_oob_r.eq(0),
+                    ).Else(
+                        If(wr_gen_push_aw & ~wr_last_in_cmd,
+                            If(wr_last_in_row,
+                                wr_rows_left.eq((wr_rows_left - 1)[:16]),
+                                wr_row_addr.eq(wr_row_next),
+                                wr_cur_addr.eq(wr_row_next),
+                                wr_row_oob_r.eq((wr_row_next < min_bound_c) | (wr_row_next > wr_row_limit_r)),
+                                wr_rem_row_beats.eq(wr_row_bytes[beat_shift:]),
+                            ).Else(
+                                wr_cur_addr.eq(wr_next_inrow_addr),
+                                wr_rem_row_beats.eq(wr_next_rem_beats),
+                            ),
+                            If(wr_cmd_ok_fire,
+                                wr_hold_valid.eq(1),
+                                wr_hold_base.eq(self.wr_cmd.base),
+                                wr_hold_row_limit.eq(wr_cmd_row_limit),
+                                wr_hold_row_bytes.eq(self.wr_cmd.row_bytes),
+                                wr_hold_stride.eq(self.wr_cmd.row_stride),
+                                wr_hold_rows.eq(self.wr_cmd.num_rows),
+                                wr_hold_row_beats.eq(self.wr_cmd.row_bytes[beat_shift:]),
+                            ),
+                        ).Elif(wr_gen_becomes_free,
+                            If(wr_gen_oob_drop,
+                                wr_gen_valid.eq(0),
+                                wr_hold_valid.eq(0),
+                                wr_row_oob_r.eq(0),
+                            ).Elif(wr_hold_valid,
+                                wr_gen_valid.eq(1),
+                                wr_row_addr.eq(wr_hold_base),
+                                wr_row_limit_r.eq(wr_hold_row_limit),
+                                wr_row_oob_r.eq(0),
+                                wr_cur_addr.eq(wr_hold_base),
+                                wr_row_bytes.eq(wr_hold_row_bytes),
+                                wr_stride.eq(wr_hold_stride),
+                                wr_rows_left.eq(wr_hold_rows),
+                                wr_rem_row_beats.eq(wr_hold_row_beats),
+                                wr_hold_valid.eq(0),
+                            ).Elif(wr_cmd_ok_fire,
+                                wr_gen_valid.eq(1),
+                                wr_row_addr.eq(self.wr_cmd.base),
+                                wr_row_limit_r.eq(wr_cmd_row_limit),
+                                wr_row_oob_r.eq(0),
+                                wr_cur_addr.eq(self.wr_cmd.base),
+                                wr_row_bytes.eq(self.wr_cmd.row_bytes),
+                                wr_stride.eq(self.wr_cmd.row_stride),
+                                wr_rows_left.eq(self.wr_cmd.num_rows),
+                                wr_rem_row_beats.eq(self.wr_cmd.row_bytes[beat_shift:]),
+                            ).Else(
+                                wr_gen_valid.eq(0),
+                                wr_row_oob_r.eq(0),
+                            ),
+                        ).Else(
+                            If(wr_cmd_ok_fire,
+                                wr_hold_valid.eq(1),
+                                wr_hold_base.eq(self.wr_cmd.base),
+                                wr_hold_row_limit.eq(wr_cmd_row_limit),
+                                wr_hold_row_bytes.eq(self.wr_cmd.row_bytes),
+                                wr_hold_stride.eq(self.wr_cmd.row_stride),
+                                wr_hold_rows.eq(self.wr_cmd.num_rows),
+                                wr_hold_row_beats.eq(self.wr_cmd.row_bytes[beat_shift:]),
+                            ),
+                        ),
+                    ),
+                ]
+        else:
+            # Legacy single-issue write FSM fallback (`pipelined_issue=False`).
+            aw_is_last_row_reg = Signal()
+            aw_is_last_cmd_reg = Signal()
+            can_load_w         = Signal()
+            wr_beats_to_4k     = Signal(12)
+            wr_burst_cap       = Signal(9)
+            wr_burst_beats     = Signal(9)
+            wr_last_in_row     = Signal()
+            wr_last_in_cmd     = Signal()
+
+            self.comb += [
+                wr_beats_to_4k.eq(Constant(beats_4k_max, 12) - wr_cur_addr[beat_shift:12]),
+                wr_burst_cap.eq(Mux(wr_beats_to_4k > 256, Constant(256, 9), wr_beats_to_4k[:9])),
+                wr_burst_beats.eq(Mux(wr_rem_row_beats > wr_burst_cap, wr_burst_cap, wr_rem_row_beats[:9])),
+                wr_last_in_row.eq(wr_rem_row_beats == wr_burst_beats),
+                wr_last_in_cmd.eq(wr_last_in_row & (wr_rows_left == 1)),
+
+                can_load_w.eq(~w_buf_valid | m_axi.w.ready),
+                m_axi.w.valid.eq(w_buf_valid),
+            ]
+
+            self.wr_fsm = wr_fsm = FSM(reset_state="IDLE")
+            self.comb += [
+                wr_cmd_idle.eq(wr_fsm.ongoing("IDLE")),
+                wr_axi_active.eq(wr_fsm.ongoing("ISSUE_AW") | wr_fsm.ongoing("SEND_W")),
+                wr_err_set.eq(0),
+            ]
+            if self.coalesce_contiguous_rows:
+                wr_cmd_contig_cand  = Signal()
+                wr_cmd_coal_prod    = Signal(coal_prod_bits)
+                wr_coal_prod_r      = Signal(coal_prod_bits, reset_less=True)
+                wr_coal_prod_lo     = Signal(rem_beats_bits)
+                wr_coal_prod_hi     = Signal(coal_prod_bits - rem_beats_bits)
+                wr_coal_total_bytes = Signal(32)
+                wr_coal_end_total   = Signal(coal_end_bits)
+                self.comb += [
+                    wr_cmd_contig_cand.eq(
+                        (self.wr_cmd.num_rows > 1) &
+                        (self.wr_cmd.row_stride == self.wr_cmd.row_bytes) &
+                        (self.wr_cmd.row_bytes[:beat_shift] == 0) &
+                        (self.wr_cmd.row_bytes[coal_row_bits:] == 0)
+                    ),
+                    wr_cmd_coal_prod.eq(
+                        self.wr_cmd.num_rows * self.wr_cmd.row_bytes[beat_shift:coal_row_bits]
+                    ),
+                    wr_coal_prod_lo.eq(wr_coal_prod_r[:rem_beats_bits]),
+                    wr_coal_prod_hi.eq(wr_coal_prod_r[rem_beats_bits:]),
+                    wr_coal_total_bytes.eq(Cat(Constant(0, beat_shift), wr_coal_prod_lo)),
+                    wr_coal_end_total.eq(wr_row_addr + wr_coal_total_bytes),
+                ]
+                wr_fsm.act("IDLE",
+                    self.wr_cmd.ready.eq(~drain_active),
+                    If(self.wr_cmd.valid & ~drain_active,
+                        If(wr_cmd_bad,
+                            NextValue(wr_addr_err, 1),
+                        ).Else(
+                            NextValue(wr_row_addr,      self.wr_cmd.base),
+                            NextValue(wr_row_limit_r,   wr_cmd_row_limit),
+                            NextValue(wr_row_oob_r,     0),
+                            NextValue(wr_cur_addr,      self.wr_cmd.base),
+                            NextValue(wr_row_bytes,     self.wr_cmd.row_bytes),
+                            NextValue(wr_stride,        self.wr_cmd.row_stride),
+                            NextValue(wr_rows_left,     self.wr_cmd.num_rows),
+                            NextValue(wr_rem_row_beats, self.wr_cmd.row_bytes[beat_shift:]),
+                            If(wr_cmd_contig_cand,
+                                NextValue(wr_coal_prod_r, wr_cmd_coal_prod),
+                                NextState("COALESCE_EVAL"),
+                            ).Else(
+                                NextState("PREP_BURST"),
+                            ),
+                        ),
+                    ),
+                )
+                wr_fsm.act("COALESCE_EVAL",
+                    If(drain_active,
+                        NextState("IDLE"),
+                    ).Else(
+                        If((wr_coal_prod_hi == 0) & (wr_coal_end_total <= coal_max_bound_c),
+                            NextValue(wr_rows_left,     1),
+                            NextValue(wr_rem_row_beats, wr_coal_prod_lo),
+                        ),
+                        NextState("PREP_BURST"),
+                    ),
+                )
+            else:
+                wr_fsm.act("IDLE",
+                    self.wr_cmd.ready.eq(~drain_active),
+                    If(self.wr_cmd.valid & ~drain_active,
+                        If(wr_cmd_bad,
+                            NextValue(wr_addr_err, 1),
+                        ).Else(
+                            NextValue(wr_row_addr,      self.wr_cmd.base),
+                            NextValue(wr_row_limit_r,   wr_cmd_row_limit),
+                            NextValue(wr_row_oob_r,     0),
+                            NextValue(wr_cur_addr,      self.wr_cmd.base),
+                            NextValue(wr_row_bytes,     self.wr_cmd.row_bytes),
+                            NextValue(wr_stride,        self.wr_cmd.row_stride),
+                            NextValue(wr_rows_left,     self.wr_cmd.num_rows),
+                            NextValue(wr_rem_row_beats, self.wr_cmd.row_bytes[beat_shift:]),
+                            NextState("PREP_BURST"),
+                        ),
+                    ),
+                )
+            wr_fsm.act("PREP_BURST",
+                If(drain_active,
+                    NextState("IDLE"),
+                ).Elif(wr_row_oob_r,
+                    NextValue(wr_addr_err, 1),
+                    NextState("IDLE"),
+                ).Elif(b_pending_cnt < 0xFFF0,
+                    NextValue(aw_addr_reg,        wr_cur_addr[:addr_bits]),
+                    NextValue(aw_len_reg,         (wr_burst_beats - 1)[:8]),
+                    NextValue(aw_burst_beats_reg, wr_burst_beats),
+                    NextValue(aw_is_last_row_reg, wr_last_in_row),
+                    NextValue(aw_is_last_cmd_reg, wr_last_in_cmd),
+                    NextValue(w_to_load,          wr_burst_beats),
+                    NextState("ISSUE_AW"),
+                ),
+            )
+            wr_fsm.act("ISSUE_AW",
+                m_axi.aw.valid.eq(1),
+                If(m_axi.aw.ready,
+                    NextState("SEND_W"),
+                ),
+            )
+            wr_fsm.act("SEND_W",
+                self.wr_fifo.source.ready.eq(~drain_active & (w_to_load != 0) & can_load_w),
+                If(w_to_load != 0,
+                    If(drain_active,
+                        If(can_load_w,
+                            NextValue(w_buf_valid, 1),
+                            NextValue(w_buf_data,  0),
+                            NextValue(w_buf_strb,  0),
+                            NextValue(w_buf_last,  w_to_load == 1),
+                            NextValue(w_to_load,   w_to_load - 1),
+                        ),
+                    ).Else(
+                        If(can_load_w & self.wr_fifo.source.valid,
+                            NextValue(w_buf_valid, 1),
+                            NextValue(w_buf_data,  self.wr_fifo.source.data),
+                            NextValue(w_buf_strb,  full_strb_val),
+                            NextValue(w_buf_last,  w_to_load == 1),
+                            NextValue(w_to_load,   w_to_load - 1),
+                        ).Elif(w_fire,
+                            NextValue(w_buf_valid, 0),
+                        ),
+                    ),
+                ).Else(
+                    If(w_fire,
+                        NextValue(w_buf_valid, 0),
+                        If(drain_active | aw_is_last_cmd_reg,
+                            NextState("IDLE"),
+                        ).Elif(aw_is_last_row_reg,
+                            NextValue(wr_rows_left,     wr_rows_left - 1),
+                            NextValue(wr_row_addr,      wr_row_next),
+                            NextValue(wr_cur_addr,      wr_row_next),
+                            NextValue(wr_row_oob_r,     (wr_row_next < min_bound_c) | (wr_row_next > wr_row_limit_r)),
+                            NextValue(wr_rem_row_beats, wr_row_bytes[beat_shift:]),
+                            NextState("PREP_BURST"),
+                        ).Else(
+                            NextValue(wr_cur_addr,      wr_cur_addr + (aw_burst_beats_reg << beat_shift)),
+                            NextValue(wr_rem_row_beats, wr_rem_row_beats - aw_burst_beats_reg),
+                            NextState("PREP_BURST"),
+                        ),
+                    ),
+                ),
+            )
 
         # In-Flight Beat Counters, Write-Drain Barrier, Error Latches & Watchdog -------------------
         ar_beats_add = Signal(16)
@@ -1313,28 +2222,29 @@ class TensorDMAAXI(LiteXModule):
             r_beats_sub.eq(Mux(r_fire & ((rd_inflight_cnt != 0) | ar_fire), Constant(1, 16), Constant(0, 16))),
 
             has_axi_drain.eq(
-                rd_fsm.ongoing("ISSUE_AR") |
-                wr_fsm.ongoing("ISSUE_AW") |
-                wr_fsm.ongoing("SEND_W")   |
-                w_buf_valid                |
-                (rd_inflight_cnt != 0)     |
-                (b_pending_cnt   != 0)     |
-                (self.rd_fifo.level != 0)  |
+                rd_axi_active                 |
+                wr_axi_active                 |
+                w_buf_valid                   |
+                (rd_inflight_cnt != 0)        |
+                (b_pending_cnt   != 0)        |
+                (self.rd_meta_fifo.level != 0) |
+                (self.rd_fifo.level != 0)     |
                 (self.wr_fifo.level != 0)
             ),
             self.rd_idle.eq(
-                rd_fsm.ongoing("IDLE")     &
-                (rd_inflight_cnt == 0)     &
-                (self.rd_fifo.level == 0)  &
-                ~self.rd_fifo.source.valid &
+                rd_cmd_idle                   &
+                (rd_inflight_cnt == 0)        &
+                (self.rd_meta_fifo.level == 0) &
+                (self.rd_fifo.level == 0)     &
+                ~self.rd_fifo.source.valid    &
                 ~draining_reg
             ),
             self.wr_done.eq(
-                wr_fsm.ongoing("IDLE")     &
-                ~w_buf_valid               &
-                ~self.wr_fifo.source.valid &
-                (self.wr_fifo.level == 0)  &
-                (b_pending_cnt == 0)       &
+                wr_cmd_idle                   &
+                ~w_buf_valid                  &
+                ~self.wr_fifo.source.valid    &
+                (self.wr_fifo.level == 0)     &
+                (b_pending_cnt == 0)          &
                 ~draining_reg
             ),
             self.wr_drained.eq(self.wr_done),
@@ -1380,6 +2290,12 @@ class TensorDMAAXI(LiteXModule):
             ).Else(
                 If(draining_reg & ~has_axi_drain,
                     draining_reg.eq(0),
+                ),
+                If(rd_err_set,
+                    rd_addr_err.eq(1),
+                ),
+                If(wr_err_set,
+                    wr_addr_err.eq(1),
                 ),
                 If(r_fire & ~draining_reg & (m_axi.r.resp != 0),
                     r_resp_err.eq(1),
@@ -1687,8 +2603,10 @@ class TensorDMA(LiteXModule):
         wdata_fifo_depth:      int | None = None,
         cmd_fifo_depth:        int | None = None,
         fifo_ram_style:        str | None = None,
-        scratchpad_fifo_depth: int        = 8,
-        scratchpad_ram_style:  str | None = None,
+        scratchpad_fifo_depth:    int        = 8,
+        scratchpad_ram_style:     str | None = None,
+        pipelined_issue:          bool       = True,
+        coalesce_contiguous_rows: bool       = True,
     ):
         if phys_addr_width is not None:
             phys_addr_bits = int(phys_addr_width)
@@ -1702,18 +2620,20 @@ class TensorDMA(LiteXModule):
             if rd_port is not None or wr_port is not None or wb_rd is not None or wb_wr is not None:
                 raise ValueError("Specify either AXI (`mode='axi'`/`m_axi`), `(rd_port, wr_port)`, OR `(wb_rd, wb_wr)`.")
             self.backend = backend = TensorDMAAXI(
-                m_axi            = m_axi,
-                data_width       = data_width,
-                phys_addr_width  = phys_addr_bits,
-                id_width         = axi_id_width,
-                fifo_depth       = fifo_depth,
-                vram_bytes       = vram_bytes,
-                dma_phys_offset  = dma_phys_offset,
-                small_ram_style  = small_ram_style,
-                rdata_fifo_depth = rdata_fifo_depth,
-                wdata_fifo_depth = wdata_fifo_depth,
-                cmd_fifo_depth   = cmd_fifo_depth,
-                fifo_ram_style   = fifo_ram_style,
+                m_axi                    = m_axi,
+                data_width               = data_width,
+                phys_addr_width          = phys_addr_bits,
+                id_width                 = axi_id_width,
+                fifo_depth               = fifo_depth,
+                vram_bytes               = vram_bytes,
+                dma_phys_offset          = dma_phys_offset,
+                small_ram_style          = small_ram_style,
+                rdata_fifo_depth         = rdata_fifo_depth,
+                wdata_fifo_depth         = wdata_fifo_depth,
+                cmd_fifo_depth           = cmd_fifo_depth,
+                fifo_ram_style           = fifo_ram_style,
+                pipelined_issue          = pipelined_issue,
+                coalesce_contiguous_rows = coalesce_contiguous_rows,
             )
         elif rd_port is not None or wr_port is not None or norm_mode == "native":
             if rd_port is None or wr_port is None:

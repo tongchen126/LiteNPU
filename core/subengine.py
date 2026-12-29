@@ -69,21 +69,23 @@ def act_issue_dma_cmd(
     and registered flag updates.
     """
     stride = row_bytes if row_stride is None else row_stride
-    stmts  = [
-        *drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, stride, onchip=onchip),
-        *extra_stmts,
-    ]
     if dma_err is not None:
-        stmts.append(
+        return [
             If(dma_err,
                 NextState(err_state),
-            ).Elif(cmd.ready,
-                *on_ready,
+            ).Else(
+                *drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, stride, onchip=onchip),
+                *extra_stmts,
+                If(cmd.ready,
+                    *on_ready,
+                ),
             )
-        )
-    else:
-        stmts.append(If(cmd.ready, *on_ready))
-    return stmts
+        ]
+    return [
+        *drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, stride, onchip=onchip),
+        *extra_stmts,
+        If(cmd.ready, *on_ready),
+    ]
 
 
 def mux_dma_cmd_2to1(dst_cmd, sel_a, cmd_a, cmd_b) -> list:
@@ -189,6 +191,9 @@ class DMAStreamMux(LiteXModule):
         self.sel_we   = Signal()
         self.sel_next = Signal(sel_bits)
         self.sel      = Signal(sel_bits)
+        # Immediate abort/reset gate (defaults to 0 when unconnected -> 0 LUT overhead).
+        # Halts new command/write issuance and blocks residual read beats on the abort cycle.
+        self.abort    = Signal()
 
         # Client-facing DMA stream endpoints (`0 .. n_clients - 1`).
         self.client_rd_cmds  = [
@@ -214,17 +219,52 @@ class DMAStreamMux(LiteXModule):
 
         sel_reg = Signal(sel_bits)
         sel_reg.attr.add(("max_fanout", "32"))
-        self.sync += If(self.sel_we,
-            sel_reg.eq(self.sel_next),
-        )
+        self.sync += [
+            If(self.abort,
+                sel_reg.eq(0),
+            ).Elif(self.sel_we,
+                sel_reg.eq(self.sel_next),
+            ),
+        ]
         self.comb += self.sel.eq(sel_reg)
 
         if n_clients == 1:
+            c0_rc = self.client_rd_cmds[0]
+            c0_rd = self.client_rd_datas[0]
+            c0_wc = self.client_wr_cmds[0]
+            c0_wd = self.client_wr_datas[0]
             self.comb += [
-                self.client_rd_cmds[0].connect(self.rd_cmd),
-                self.rd_data.connect(self.client_rd_datas[0]),
-                self.client_wr_cmds[0].connect(self.wr_cmd),
-                self.client_wr_datas[0].connect(self.wr_data),
+                self.rd_cmd.valid.eq(c0_rc.valid & ~self.abort),
+                self.rd_cmd.first.eq(c0_rc.first),
+                self.rd_cmd.last.eq(c0_rc.last),
+                self.rd_cmd.base.eq(c0_rc.base),
+                self.rd_cmd.row_bytes.eq(c0_rc.row_bytes),
+                self.rd_cmd.num_rows.eq(c0_rc.num_rows),
+                self.rd_cmd.row_stride.eq(c0_rc.row_stride),
+                self.rd_cmd.onchip.eq(c0_rc.onchip),
+                c0_rc.ready.eq(self.rd_cmd.ready & ~self.abort),
+
+                c0_rd.valid.eq(self.rd_data.valid & ~self.abort),
+                c0_rd.first.eq(self.rd_data.first),
+                c0_rd.last.eq(self.rd_data.last),
+                c0_rd.data.eq(self.rd_data.data),
+                self.rd_data.ready.eq(c0_rd.ready & ~self.abort),
+
+                self.wr_cmd.valid.eq(c0_wc.valid & ~self.abort),
+                self.wr_cmd.first.eq(c0_wc.first),
+                self.wr_cmd.last.eq(c0_wc.last),
+                self.wr_cmd.base.eq(c0_wc.base),
+                self.wr_cmd.row_bytes.eq(c0_wc.row_bytes),
+                self.wr_cmd.num_rows.eq(c0_wc.num_rows),
+                self.wr_cmd.row_stride.eq(c0_wc.row_stride),
+                self.wr_cmd.onchip.eq(c0_wc.onchip),
+                c0_wc.ready.eq(self.wr_cmd.ready & ~self.abort),
+
+                self.wr_data.valid.eq(c0_wd.valid & ~self.abort),
+                self.wr_data.first.eq(c0_wd.first),
+                self.wr_data.last.eq(c0_wd.last),
+                self.wr_data.data.eq(c0_wd.data),
+                c0_wd.ready.eq(self.wr_data.ready & ~self.abort),
             ]
         else:
             rd_cmd_cases  = {}
@@ -240,7 +280,7 @@ class DMAStreamMux(LiteXModule):
                 hit  = Signal(name=f"mux_sel_hit{idx}")
 
                 self.comb += [
-                    hit.eq(sel_reg == idx),
+                    hit.eq((sel_reg == idx) & ~self.abort),
                     c_rc.ready.eq(hit & self.rd_cmd.ready),
                     c_rd.valid.eq(hit & self.rd_data.valid),
                     c_rd.first.eq(self.rd_data.first),
@@ -251,7 +291,7 @@ class DMAStreamMux(LiteXModule):
                 ]
 
                 rd_cmd_cases[idx] = [
-                    self.rd_cmd.valid.eq(c_rc.valid),
+                    self.rd_cmd.valid.eq(c_rc.valid & ~self.abort),
                     self.rd_cmd.first.eq(c_rc.first),
                     self.rd_cmd.last.eq(c_rc.last),
                     self.rd_cmd.base.eq(c_rc.base),
@@ -261,10 +301,10 @@ class DMAStreamMux(LiteXModule):
                     self.rd_cmd.onchip.eq(c_rc.onchip),
                 ]
                 rd_rdy_cases[idx] = [
-                    self.rd_data.ready.eq(c_rd.ready),
+                    self.rd_data.ready.eq(c_rd.ready & ~self.abort),
                 ]
                 wr_cmd_cases[idx] = [
-                    self.wr_cmd.valid.eq(c_wc.valid),
+                    self.wr_cmd.valid.eq(c_wc.valid & ~self.abort),
                     self.wr_cmd.first.eq(c_wc.first),
                     self.wr_cmd.last.eq(c_wc.last),
                     self.wr_cmd.base.eq(c_wc.base),
@@ -274,7 +314,7 @@ class DMAStreamMux(LiteXModule):
                     self.wr_cmd.onchip.eq(c_wc.onchip),
                 ]
                 wr_data_cases[idx] = [
-                    self.wr_data.valid.eq(c_wd.valid),
+                    self.wr_data.valid.eq(c_wd.valid & ~self.abort),
                     self.wr_data.first.eq(c_wd.first),
                     self.wr_data.last.eq(c_wd.last),
                     self.wr_data.data.eq(c_wd.data),

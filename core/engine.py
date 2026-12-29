@@ -40,7 +40,11 @@ from litenpu.core.buffers import (
     EpilogueParamBuffer,
     LutTableBuffer,
     OutputWordPacker,
+    TileSlotTracker,
     WeightPingPongBuffer,
+    legacy_2slot_toggle_expr,
+    next_slot_expr,
+    validate_num_slots,
 )
 from litenpu.core.zp_comp import ZeroPointCompensator
 from litenpu.core.subengine import (
@@ -290,6 +294,546 @@ class _WrDataSkidBuffer(LiteXModule):
         ]
 
 
+def resolve_prefetch_config(
+    num_slots: int = 2,
+    prefetch_depth: int | None = None,
+    enable_k_prefetch: bool | None = None,
+) -> tuple[int, int, bool]:
+    """Validate and resolve `(num_slots, prefetch_depth, enable_k_prefetch)` for `TileEngine`.
+
+    - Default `(num_slots=2, prefetch_depth=None, enable_k_prefetch=None)` resolves to
+      `(2, 1, False)`, preserving 100% cycle-identical 2-slot legacy behavior.
+    - Passing `prefetch_depth=2` (with `enable_k_prefetch=None`) or `enable_k_prefetch=True`
+      activates the decoupled cross-K-tile dense-GEMM prefetch path (`RW-2.2a`).
+    - Passing `enable_k_prefetch=False` or `prefetch_depth=1` (with `enable_k_prefetch=None`)
+      forces the exact legacy 2-slot fallback path for A/B attribution and rollback.
+    """
+    n_slots = validate_num_slots(num_slots)
+    if enable_k_prefetch is not None and not isinstance(enable_k_prefetch, bool):
+        raise TypeError(
+            "enable_k_prefetch must be a Python bool or None, "
+            f"got {type(enable_k_prefetch).__name__}: {enable_k_prefetch!r}"
+        )
+    if prefetch_depth is not None:
+        if isinstance(prefetch_depth, bool) or not isinstance(prefetch_depth, int):
+            raise TypeError(
+                "prefetch_depth must be a Python int in [1..4] or None, "
+                f"got {type(prefetch_depth).__name__}: {prefetch_depth!r}"
+            )
+        if prefetch_depth < 1 or prefetch_depth > 4:
+            raise ValueError(f"prefetch_depth ({prefetch_depth}) must be in [1..4].")
+
+    if enable_k_prefetch is False:
+        eff_enable = False
+        eff_depth  = 1
+    elif enable_k_prefetch is True:
+        eff_enable = True
+        eff_depth  = 2 if prefetch_depth is None else int(prefetch_depth)
+    else:
+        if prefetch_depth is None:
+            eff_enable = False
+            eff_depth  = 1
+        else:
+            eff_depth  = int(prefetch_depth)
+            eff_enable = eff_depth > 1
+
+    if eff_depth > n_slots:
+        raise ValueError(
+            f"prefetch_depth ({eff_depth}) must be <= num_slots ({n_slots})."
+        )
+    return n_slots, eff_depth, eff_enable
+
+
+# Decoupled Cross-K-Tile Dense-GEMM Prefetch Loader (`RW-2.2a`) ------------------------------------
+
+class _DenseGemmKPrefetchLoader(LiteXModule):
+    """Decoupled K-tile DMA command-issue (`ld_issue_fsm`) and beat-receive (`ld_recv_fsm`) loader.
+
+    Activated exclusively for dense GEMM (`HWOpMode.GEMM` with `spatial_im2col == 0`) when
+    `TileEngine(..., prefetch_depth >= 2 / enable_k_prefetch=True)`:
+      - Keeps `P = prefetch_depth` (`1..num_slots`) K-tiles in flight across a small pure-FF
+        command/beat tag queue (`2 * P` entries, zero BRAM/LUTRAM, zero async-read RAM).
+      - Overlaps `load_cmd(k+1)` (`ACT`/`W` DMA commands) with `load_recv(k)` data reception and
+        overlaps `compute(k-1)` with `load(k)` via `TileSlotTracker`.
+      - Drives `rd_cmd.valid` and `rd_data_ready` purely from registered state (zero combinational
+        `VALID <-> READY` loops).
+      - Stops issuing immediately on `dma_err` or tag/state mismatch (`tag_err`).
+    """
+    def __init__(
+        self,
+        cfg:              HardwareConfig,
+        num_slots:        int,
+        prefetch_depth:   int,
+        has_lowbit:       bool,
+        double_k_4b:      bool,
+        lowbit_geom_ok:   bool,
+        act_addr_bits:    int,
+        act_total_words:  int,
+        w_total_words:    int,
+        beats_per_wstep:  int,
+        w_bank_addr_bits: int,
+        w_bank_sel_bits:  int,
+        grp_hdr_bytes:    int,
+        grp_hdr_beats:    int,
+    ):
+        tm        = cfg.tile_m
+        tn        = cfg.tile_n
+        tk        = cfg.tile_k
+        addr_bits = cfg.phys_addr_width
+        slot_bits = max(1, bits_for(num_slots - 1))
+        effm_bits = max(1, bits_for(tm))
+        tag_depth = 2 * prefetch_depth
+        ptr_bits  = max(1, bits_for(tag_depth - 1))
+        cnt_bits  = max(1, bits_for(tag_depth))
+        kt_bits   = max(1, bits_for(prefetch_depth))
+
+        cmd_layout = make_dma_cmd_layout(addr_bits)
+
+        # Control & latched dense-GEMM tile parameters.
+        self.reset_i       = Signal()
+        self.abort         = Signal()
+        self.start         = Signal()
+        self.dma_err       = Signal()
+        self.eff_m         = Signal(effm_bits)
+        self.act_words_eff = Signal(max(1, bits_for(act_total_words)))
+        self.k_len         = Signal(32)
+        self.in_base       = Signal(addr_bits)
+        self.weight_base   = Signal(addr_bits)
+        self.in_onchip     = Signal()
+        self.weight_onchip = Signal()
+        self.in_row_stride = Signal(32)
+        self.act_step      = Signal(32)
+        self.w_is_4b       = Signal()
+        self.grp_quant     = Signal()
+        self.grp_shift     = Signal(4)
+
+        # Slot tracker interface.
+        self.iss_slot_busy = Signal()
+        self.iss_slot_o    = Signal(slot_bits)
+        self.slot_alloc_en = Signal()
+        self.slot_ready_en = Signal()
+        self.recv_slot_o   = Signal(slot_bits)
+
+        # DMA read command / data stream interface.
+        self.rd_cmd        = stream.Endpoint(cmd_layout, name="pf_rd_cmd")
+        self.rd_data_valid = Signal()
+        self.rd_data_ready = Signal()
+
+        # Tile buffer write interface (`ActivationPingPongBuffer` & `WeightPingPongBuffer`).
+        self.act_wr_cnt    = Signal(act_addr_bits)
+        self.act_wr_en     = Signal()
+        self.w_wr_idx      = Signal(w_bank_addr_bits)
+        self.w_wr_bank     = Signal(w_bank_sel_bits)
+        self.w_wr_en       = Signal()
+        self.grp_beat_cnt  = Signal(max(1, bits_for(max(1, grp_hdr_beats - 1))))
+        self.grp_hdr_we    = Signal()
+        self.grp_copy_en   = Signal()
+
+        # Status & telemetry.
+        self.running       = Signal()
+        self.idle          = Signal()
+        self.done_pulse    = Signal()
+        self.cfg_err_pulse = Signal()
+        self.tag_err       = Signal()
+        self.rd_wait       = Signal()
+        self.inflight_kt   = Signal(kt_bits)
+        self.tag_cnt       = Signal(cnt_bits)
+
+        # # #
+
+        use_lowbit = bool(has_lowbit and lowbit_geom_ok)
+
+        # Pure flip-flop command tag FIFO (`tag_depth = 2 * prefetch_depth <= 8` entries).
+        # Tracks `(kind: 0=ACT / 1=W, slot)` for every accepted `rd_cmd` in strict DMA order.
+        tag_wr_ptr    = Signal(ptr_bits)
+        tag_rd_ptr    = Signal(ptr_bits)
+        tag_kind_regs = [Signal(name=f"pf_tag_kind_{i}", reset_less=True) for i in range(tag_depth)]
+        tag_slot_regs = [Signal(slot_bits, name=f"pf_tag_slot_{i}", reset_less=True) for i in range(tag_depth)]
+
+        tag_push      = Signal()
+        tag_push_kind = Signal()
+        tag_pop       = Signal()
+        tag_q_valid   = Signal()
+        tag_q_full    = Signal()
+        tag_head_kind = Signal()
+        tag_head_slot = Signal(slot_bits)
+
+        iss_slot        = Signal(slot_bits)
+        iss_k_rem       = Signal(32)
+        iss_act_dma_off = Signal(32)
+        iss_w_off       = Signal(32)
+        recv_slot       = Signal(slot_bits)
+        recv_k_rem      = Signal(32)
+
+        act_cmd_fire    = Signal()
+        w_recv_done     = Signal()
+        err_trap        = Signal()
+        tag_mismatch    = Signal()
+
+        self.comb += [
+            self.iss_slot_o.eq(iss_slot),
+            self.recv_slot_o.eq(recv_slot),
+            tag_q_valid.eq(self.tag_cnt != 0),
+            tag_q_full.eq(self.tag_cnt == tag_depth),
+            err_trap.eq(self.dma_err | self.abort | self.tag_err),
+            self.slot_alloc_en.eq(act_cmd_fire),
+            self.slot_ready_en.eq(w_recv_done),
+            self.idle.eq(~self.running & (self.inflight_kt == 0) & (self.tag_cnt == 0)),
+        ]
+
+        tag_rd_cases = {
+            i: [
+                tag_head_kind.eq(tag_kind_regs[i]),
+                tag_head_slot.eq(tag_slot_regs[i]),
+            ]
+            for i in range(tag_depth)
+        }
+        tag_rd_cases["default"] = [tag_head_kind.eq(0), tag_head_slot.eq(0)]
+        self.comb += Case(tag_rd_ptr, tag_rd_cases)
+
+        tag_wr_cases = {
+            i: [
+                tag_kind_regs[i].eq(tag_push_kind),
+                tag_slot_regs[i].eq(iss_slot),
+            ]
+            for i in range(tag_depth)
+        }
+
+        self.sync += [
+            If(self.reset_i | self.start,
+                tag_wr_ptr.eq(0),
+                tag_rd_ptr.eq(0),
+                self.tag_cnt.eq(0),
+                self.inflight_kt.eq(0),
+                self.tag_err.eq(0),
+            ).Else(
+                If(tag_mismatch,
+                    self.tag_err.eq(1),
+                ),
+                If(tag_push,
+                    Case(tag_wr_ptr, tag_wr_cases),
+                    tag_wr_ptr.eq(next_slot_expr(tag_wr_ptr, tag_depth)),
+                ),
+                If(tag_pop,
+                    tag_rd_ptr.eq(next_slot_expr(tag_rd_ptr, tag_depth)),
+                ),
+                If(tag_push & ~tag_pop,
+                    self.tag_cnt.eq(self.tag_cnt + 1),
+                ).Elif(~tag_push & tag_pop & (self.tag_cnt != 0),
+                    self.tag_cnt.eq(self.tag_cnt - 1),
+                ),
+                If(act_cmd_fire & ~w_recv_done,
+                    self.inflight_kt.eq(self.inflight_kt + 1),
+                ).Elif(~act_cmd_fire & w_recv_done & (self.inflight_kt != 0),
+                    self.inflight_kt.eq(self.inflight_kt - 1),
+                ),
+            ),
+            If(self.reset_i | self.abort | self.done_pulse,
+                self.running.eq(0),
+            ).Elif(self.start & ~err_trap,
+                self.running.eq(1),
+            ),
+        ]
+
+        # Weight byte count & lowbit group-header cadence (independent issue vs receive counters).
+        if use_lowbit:
+            w8_tile_bytes = tn * tk
+            w4_tile_bytes = (tn * tk) // 2
+            w4_words      = w_total_words // 2
+            w4_beats_pw   = beats_per_wstep if double_k_4b else max(1, beats_per_wstep // 2)
+            w4_max_w_idx  = (w4_words // w4_beats_pw) - 1
+
+            grp_kt_period   = Signal(6)
+            iss_grp_kt_cnt  = Signal(5)
+            iss_is_grp_head = Signal()
+            iss_cur_w_bytes = Signal(32)
+            recv_grp_kt_cnt = Signal(5)
+            recv_is_grp_hd  = Signal()
+            eff_max_w_bank  = Signal(w_bank_sel_bits)
+            eff_max_w_idx   = Signal(w_bank_addr_bits)
+
+            self.comb += [
+                grp_kt_period.eq(Constant(1, 6) << self.grp_shift[0:3]),
+                iss_is_grp_head.eq(self.grp_quant & (iss_grp_kt_cnt == 0)),
+                recv_is_grp_hd.eq(self.grp_quant & (recv_grp_kt_cnt == 0)),
+                iss_cur_w_bytes.eq(
+                    Mux(
+                        self.w_is_4b,
+                        Mux(
+                            iss_is_grp_head,
+                            Constant(grp_hdr_bytes + w4_tile_bytes, 32),
+                            Constant(w4_tile_bytes, 32),
+                        ),
+                        Constant(w8_tile_bytes, 32),
+                    )
+                ),
+                eff_max_w_bank.eq(
+                    Mux(
+                        self.w_is_4b,
+                        Constant(w4_beats_pw - 1, w_bank_sel_bits),
+                        Constant(beats_per_wstep - 1, w_bank_sel_bits),
+                    )
+                ),
+                eff_max_w_idx.eq(
+                    Mux(
+                        self.w_is_4b,
+                        Constant(w4_max_w_idx, w_bank_addr_bits),
+                        Constant((w_total_words // beats_per_wstep) - 1, w_bank_addr_bits),
+                    )
+                ),
+            ]
+        else:
+            iss_cur_w_bytes = Constant(tn * tk, 32)
+            eff_max_w_bank  = Constant(beats_per_wstep - 1, w_bank_sel_bits)
+            eff_max_w_idx   = Constant((w_total_words // beats_per_wstep) - 1, w_bank_addr_bits)
+
+        # 1. Command-Issue FSM (`ld_issue_fsm`: IDLE / ISSUE_ACT / ISSUE_W) ------------------------
+        self.ld_issue_fsm = ld_issue_fsm = ResetInserter()(FSM(reset_state="IDLE"))
+        self.comb += ld_issue_fsm.reset.eq(self.reset_i)
+
+        act_can_issue = Signal()
+        w_can_issue   = Signal()
+        self.comb += [
+            # Purely registered inputs -> zero combinational VALID <- READY loop.
+            act_can_issue.eq(
+                ~err_trap &
+                ~self.iss_slot_busy &
+                (self.inflight_kt < prefetch_depth) &
+                ~tag_q_full &
+                (iss_k_rem >= tk)
+            ),
+            w_can_issue.eq(~err_trap & ~tag_q_full),
+        ]
+
+        iss_start_stmts = [
+            NextValue(iss_slot,        0),
+            NextValue(iss_k_rem,       self.k_len),
+            NextValue(iss_act_dma_off, 0),
+            NextValue(iss_w_off,       0),
+            NextState("ISSUE_ACT"),
+        ]
+        if use_lowbit:
+            iss_start_stmts.append(NextValue(iss_grp_kt_cnt, 0))
+
+        ld_issue_fsm.act("IDLE",
+            If(self.start & ~err_trap,
+                *iss_start_stmts,
+            ),
+        )
+
+        ld_issue_fsm.act("ISSUE_ACT",
+            If(err_trap,
+                NextState("IDLE"),
+            ).Elif(iss_k_rem == 0,
+                NextState("IDLE"),
+            ).Elif(iss_k_rem < tk,
+                self.cfg_err_pulse.eq(1),
+                NextState("IDLE"),
+            ).Elif(act_can_issue,
+                *drive_dma_cmd_2d(
+                    self.rd_cmd,
+                    self.in_base + iss_act_dma_off,
+                    tk,
+                    self.eff_m,
+                    self.in_row_stride,
+                    onchip=self.in_onchip,
+                ),
+                If(self.rd_cmd.ready,
+                    act_cmd_fire.eq(1),
+                    tag_push.eq(1),
+                    tag_push_kind.eq(0),
+                    NextState("ISSUE_W"),
+                ),
+            ),
+        )
+
+        iss_w_advance = [
+            NextValue(iss_slot,        next_slot_expr(iss_slot, num_slots)),
+            NextValue(iss_k_rem,       iss_k_rem - tk),
+            NextValue(iss_act_dma_off, iss_act_dma_off + self.act_step),
+            NextValue(iss_w_off,       iss_w_off + iss_cur_w_bytes),
+        ]
+        if use_lowbit:
+            iss_w_advance.append(
+                If(self.grp_quant,
+                    If((iss_grp_kt_cnt + 1) >= grp_kt_period,
+                        NextValue(iss_grp_kt_cnt, 0),
+                    ).Else(
+                        NextValue(iss_grp_kt_cnt, iss_grp_kt_cnt + 1),
+                    ),
+                )
+            )
+
+        ld_issue_fsm.act("ISSUE_W",
+            If(err_trap,
+                NextState("IDLE"),
+            ).Elif(w_can_issue,
+                *drive_dma_cmd_1d(
+                    self.rd_cmd,
+                    self.weight_base + iss_w_off,
+                    iss_cur_w_bytes,
+                    onchip=self.weight_onchip,
+                ),
+                If(self.rd_cmd.ready,
+                    tag_push.eq(1),
+                    tag_push_kind.eq(1),
+                    *iss_w_advance,
+                    If(iss_k_rem == tk,
+                        NextState("IDLE"),
+                    ).Else(
+                        NextState("ISSUE_ACT"),
+                    ),
+                ),
+            ),
+        )
+
+        # 2. Beat-Receive FSM (`ld_recv_fsm`: IDLE / RECV_ACT / [RECV_GRP_HDR] / RECV_W) -----------
+        self.ld_recv_fsm = ld_recv_fsm = ResetInserter()(FSM(reset_state="IDLE"))
+        self.comb += ld_recv_fsm.reset.eq(self.reset_i)
+
+        act_tag_ok = Signal()
+        w_tag_ok   = Signal()
+        self.comb += [
+            act_tag_ok.eq((tag_head_kind == 0) & (tag_head_slot == recv_slot)),
+            w_tag_ok.eq((tag_head_kind == 1) & (tag_head_slot == recv_slot)),
+        ]
+
+        recv_start_stmts = [
+            NextValue(recv_slot,       0),
+            NextValue(recv_k_rem,      self.k_len),
+            NextValue(self.act_wr_cnt, 0),
+            NextState("RECV_ACT"),
+        ]
+        if use_lowbit:
+            recv_start_stmts.append(NextValue(recv_grp_kt_cnt, 0))
+
+        ld_recv_fsm.act("IDLE",
+            If(self.start & ~err_trap,
+                *recv_start_stmts,
+            ),
+        )
+
+        if use_lowbit:
+            after_act_recv = [
+                NextValue(self.w_wr_idx,     0),
+                NextValue(self.w_wr_bank,    0),
+                NextValue(self.grp_beat_cnt, 0),
+                If(recv_is_grp_hd,
+                    NextState("RECV_GRP_HDR"),
+                ).Else(
+                    If(self.grp_quant,
+                        self.grp_copy_en.eq(1),
+                    ),
+                    NextState("RECV_W"),
+                ),
+            ]
+        else:
+            after_act_recv = [
+                NextValue(self.w_wr_idx,  0),
+                NextValue(self.w_wr_bank, 0),
+                NextState("RECV_W"),
+            ]
+
+        ld_recv_fsm.act("RECV_ACT",
+            If(err_trap,
+                NextState("IDLE"),
+            ).Elif(tag_q_valid & ~act_tag_ok,
+                tag_mismatch.eq(1),
+                self.cfg_err_pulse.eq(1),
+                NextState("IDLE"),
+            ).Elif(tag_q_valid,
+                self.rd_data_ready.eq(1),
+                If(self.rd_data_valid,
+                    self.act_wr_en.eq(1),
+                    If(self.act_wr_cnt == (self.act_words_eff - 1),
+                        tag_pop.eq(1),
+                        *after_act_recv,
+                    ).Else(
+                        NextValue(self.act_wr_cnt, self.act_wr_cnt + 1),
+                    ),
+                ),
+            ),
+        )
+
+        if use_lowbit:
+            ld_recv_fsm.act("RECV_GRP_HDR",
+                If(err_trap,
+                    NextState("IDLE"),
+                ).Elif(tag_q_valid & ~w_tag_ok,
+                    tag_mismatch.eq(1),
+                    self.cfg_err_pulse.eq(1),
+                    NextState("IDLE"),
+                ).Elif(tag_q_valid,
+                    self.rd_data_ready.eq(1),
+                    If(self.rd_data_valid,
+                        self.grp_hdr_we.eq(1),
+                        If(self.grp_beat_cnt == (grp_hdr_beats - 1),
+                            NextState("RECV_W"),
+                        ).Else(
+                            NextValue(self.grp_beat_cnt, self.grp_beat_cnt + 1),
+                        ),
+                    ),
+                ),
+            )
+
+        recv_w_finish = [
+            tag_pop.eq(1),
+            w_recv_done.eq(1),
+            NextValue(recv_slot,       next_slot_expr(recv_slot, num_slots)),
+            NextValue(recv_k_rem,      recv_k_rem - tk),
+            NextValue(self.act_wr_cnt, 0),
+        ]
+        if use_lowbit:
+            recv_w_finish.append(
+                If(self.grp_quant,
+                    If((recv_grp_kt_cnt + 1) >= grp_kt_period,
+                        NextValue(recv_grp_kt_cnt, 0),
+                    ).Else(
+                        NextValue(recv_grp_kt_cnt, recv_grp_kt_cnt + 1),
+                    ),
+                )
+            )
+        recv_w_finish.append(
+            If(recv_k_rem == tk,
+                self.done_pulse.eq(1),
+                NextState("IDLE"),
+            ).Else(
+                NextState("RECV_ACT"),
+            )
+        )
+
+        ld_recv_fsm.act("RECV_W",
+            If(err_trap,
+                NextState("IDLE"),
+            ).Elif(tag_q_valid & ~w_tag_ok,
+                tag_mismatch.eq(1),
+                self.cfg_err_pulse.eq(1),
+                NextState("IDLE"),
+            ).Elif(tag_q_valid,
+                self.rd_data_ready.eq(1),
+                If(self.rd_data_valid,
+                    self.w_wr_en.eq(1),
+                    If(self.w_wr_bank == eff_max_w_bank,
+                        NextValue(self.w_wr_bank, 0),
+                        If(self.w_wr_idx == eff_max_w_idx,
+                            *recv_w_finish,
+                        ).Else(
+                            NextValue(self.w_wr_idx, self.w_wr_idx + 1),
+                        ),
+                    ).Else(
+                        NextValue(self.w_wr_bank, self.w_wr_bank + 1),
+                    ),
+                ),
+            ),
+        )
+
+        self.comb += self.rd_wait.eq(
+            ld_recv_fsm.ongoing("RECV_ACT") |
+            ld_recv_fsm.ongoing("RECV_W") |
+            (ld_recv_fsm.ongoing("RECV_GRP_HDR") if use_lowbit else 0)
+        )
+
+
 class TileEngine(LiteXModule):
     """Output-Stationary `[TM, TN]` GEMM/Conv, Spatial2D & Modular Sub-Engine Tile Engine.
 
@@ -316,10 +860,18 @@ class TileEngine(LiteXModule):
         cmdq_depth: int = 32,
         cdc_mode: bool = False,
         drain_lanes_override: int | None = None,
+        num_slots: int = 2,
+        prefetch_depth: int | None = None,
+        enable_k_prefetch: bool | None = None,
     ):
         if cfg is None:
             cfg = HardwareConfig()
         cfg.validate()
+        num_slots, prefetch_depth, enable_k_prefetch = resolve_prefetch_config(
+            num_slots         = num_slots,
+            prefetch_depth    = prefetch_depth,
+            enable_k_prefetch = enable_k_prefetch,
+        )
 
         dma_bytes = cfg.dma_bus_width // 8
         simd_bits = cfg.simd_k * 8
@@ -349,8 +901,11 @@ class TileEngine(LiteXModule):
         # `math.gcd(lanes_n, dma_bytes)` and leaves legacy odd/gcd=1 geometry untouched.
         drain_lanes = resolve_drain_lanes(cfg, drain_lanes_override)
 
-        self.cfg             = cfg
-        has_pointwise        = HWFeature.POINTWISE in cfg.features
+        self.cfg               = cfg
+        self.num_slots         = num_slots
+        self.prefetch_depth    = prefetch_depth
+        self.enable_k_prefetch = enable_k_prefetch
+        has_pointwise          = HWFeature.POINTWISE in cfg.features
         has_spatial2d        = HWFeature.SPATIAL2D in cfg.features
         has_transformer      = HWFeature.TRANSFORMER in cfg.features
         has_lowbit           = HWFeature.LOWBIT in cfg.features
@@ -445,6 +1000,7 @@ class TileEngine(LiteXModule):
             has_transformer = has_transformer,
             has_lowbit      = has_lowbit,
             double_k_4b     = double_k_4b,
+            num_slots       = num_slots,
         )
         self.w_buf = WeightPingPongBuffer(
             cfg             = cfg,
@@ -452,7 +1008,9 @@ class TileEngine(LiteXModule):
             has_lowbit      = has_lowbit,
             double_k_4b     = double_k_4b,
             lowbit_geom_ok  = lowbit_geom_ok,
+            num_slots       = num_slots,
         )
+        self.slot_tracker = TileSlotTracker(num_slots=num_slots)
         self.zp_comp = ZeroPointCompensator(
             cfg             = cfg,
             drain_lanes     = drain_lanes,
@@ -547,6 +1105,7 @@ class TileEngine(LiteXModule):
         active_dma_ops  = Signal()
         active_norm_op  = Signal()
         run_is_gemm        = Signal(reset_less=True)
+        run_is_dense_gemm  = Signal(reset_less=True)
         run_is_bmm         = Signal(reset_less=True)
         run_is_mat         = Signal(reset_less=True)
         run_is_trans       = Signal(reset_less=True)
@@ -714,11 +1273,15 @@ class TileEngine(LiteXModule):
             eff_desc_opcode.eq(eff_addr_space_cfg[28:32]),
         ]
 
-        tile_rst   = Signal()
-        abort_tile = Signal()
+        tile_rst         = Signal()
+        abort_dma_tile   = Signal()
+        abort_cfg_tile   = Signal()
+        abort_tile       = Signal()
+        abort_cmdq_fetch = Signal()
         self.comb += [
             tile_rst.eq(self.ctrl.fields.soft_reset | self.cmdq_abort_i),
             self.dma_mux.reset.eq(tile_rst | abort_tile),
+            self.dma_mux.abort.eq(tile_rst | abort_tile),
             self.dma_mux.connect_client(0, main_rd_cmd, main_rd_data, main_wr_cmd, main_wr_data),
             *mux_dma_cmd_2to1(self.rd_cmd, self.cmd_ring.fetching, self.cmd_ring.rd_cmd, self.dma_mux.rd_cmd),
             self.cmd_ring.rd_data.valid.eq(self.cmd_ring.fetching & self.rd_data.valid),
@@ -729,7 +1292,13 @@ class TileEngine(LiteXModule):
             self.dma_mux.rd_data.first.eq(self.rd_data.first),
             self.dma_mux.rd_data.last.eq(self.rd_data.last),
             self.dma_mux.rd_data.data.eq(self.rd_data.data),
-            self.rd_data.ready.eq(Mux(self.cmd_ring.fetching, self.cmd_ring.rd_data.ready, self.dma_mux.rd_data.ready)),
+            self.rd_data.ready.eq(
+                Mux(
+                    self.dma_draining,
+                    Constant(1, 1),
+                    Mux(self.cmd_ring.fetching, self.cmd_ring.rd_data.ready, self.dma_mux.rd_data.ready),
+                )
+            ),
             self.dma_mux.wr_cmd.connect(self.wr_cmd),
             self.dma_mux.wr_data.connect(self.wr_data),
         ]
@@ -794,6 +1363,7 @@ class TileEngine(LiteXModule):
 
         # Mode Decode & Sub-Engine Wiring ----------------------------------------------------------
         dma_err_r      = Signal()
+        cfg_err_r      = Signal()
         op_mode        = Signal(5)
         is_gemm        = Signal()
         is_bmm_op      = Signal()
@@ -1002,7 +1572,7 @@ class TileEngine(LiteXModule):
             *drive_readonly_cap_csrs(self, cfg, cmdq_depth=cmdq_depth),
             self.soft_reset.eq(self.ctrl.fields.soft_reset),
             self.dma_timeout_limit.eq(self.dma_timeout_cycles.storage),
-            self.dma_abort.eq(self.cmdq_abort_i | abort_tile),
+            self.dma_abort.eq(self.cmdq_abort_i | abort_tile | abort_cmdq_fetch),
             self.pe.reset.eq(tile_rst | abort_tile),
         ]
 
@@ -1263,16 +1833,13 @@ class TileEngine(LiteXModule):
         total_stall_inc = Signal()
         act_words_eff  = Signal(max(1, bits_for(act_total_words)))
 
-        buf0_ready     = Signal()
-        buf1_ready     = Signal()
-        set_buf0       = Signal()
-        set_buf1       = Signal()
-        clr_buf0       = Signal()
-        clr_buf1       = Signal()
-        sp_reduce_rdy  = Signal()
-        set_sp_reduce  = Signal()
-        trans_done_rdy = Signal()
-        set_trans_done = Signal()
+        slot_bits        = self.slot_tracker.slot_bits
+        legacy_set_buf   = Signal()
+        clr_buf          = Signal()
+        sp_reduce_rdy    = Signal()
+        set_sp_reduce    = Signal()
+        trans_done_rdy   = Signal()
+        set_trans_done   = Signal()
 
         ld_k_rem       = Signal(32)
         ld_kt_idx      = Signal(24)
@@ -1280,7 +1847,7 @@ class TileEngine(LiteXModule):
         ld_act_dma_off = Signal(32)
         ld_act_step    = Signal(32)
         ld_w_off       = Signal(32)
-        ld_buf     = Signal()
+        ld_buf     = Signal(slot_bits)
         act_wr_cnt = Signal(act_addr_bits)
         act_wr_en  = Signal()
         w_wr_idx   = Signal(w_bank_addr_bits)
@@ -1288,11 +1855,57 @@ class TileEngine(LiteXModule):
         w_wr_en    = Signal()
 
         cp_k_rem    = Signal(32)
-        cp_buf      = Signal()
+        cp_buf      = Signal(slot_bits)
         first_ktile = Signal()
         comp_ks     = Signal(ks_bits)
         comp_m      = Signal(m_bits)
         comp_ng     = Signal(ng_bits)
+
+        if enable_k_prefetch:
+            self.k_prefetch = k_prefetch = _DenseGemmKPrefetchLoader(
+                cfg              = cfg,
+                num_slots        = num_slots,
+                prefetch_depth   = prefetch_depth,
+                has_lowbit       = has_lowbit,
+                double_k_4b      = double_k_4b,
+                lowbit_geom_ok   = lowbit_geom_ok,
+                act_addr_bits    = act_addr_bits,
+                act_total_words  = act_total_words,
+                w_total_words    = w_total_words,
+                beats_per_wstep  = beats_per_wstep,
+                w_bank_addr_bits = w_bank_addr_bits,
+                w_bank_sel_bits  = w_bank_sel_bits,
+                grp_hdr_bytes    = grp_hdr_bytes,
+                grp_hdr_beats    = grp_hdr_beats,
+            )
+            pf_start      = Signal()
+            pf_running_r  = k_prefetch.running
+            legacy_rd_cmd = stream.Endpoint(cmd_layout, name="legacy_rd_cmd")
+            self.comb += [
+                k_prefetch.reset_i.eq(tile_rst | abort_tile),
+                k_prefetch.abort.eq(tile_rst | abort_tile),
+                k_prefetch.start.eq(pf_start),
+                k_prefetch.dma_err.eq(dma_err_r),
+                k_prefetch.eff_m.eq(eff_m),
+                k_prefetch.act_words_eff.eq(act_words_eff),
+                k_prefetch.k_len.eq(run_k_len),
+                k_prefetch.in_base.eq(run_in_base),
+                k_prefetch.weight_base.eq(run_weight_base),
+                k_prefetch.in_onchip.eq(run_in_onchip),
+                k_prefetch.weight_onchip.eq(run_weight_onchip),
+                k_prefetch.in_row_stride.eq(run_in_row_stride),
+                k_prefetch.act_step.eq(ld_act_step),
+                k_prefetch.w_is_4b.eq(run_w_4b),
+                k_prefetch.grp_quant.eq(run_grp_quant),
+                k_prefetch.grp_shift.eq(run_grp_shift),
+                k_prefetch.rd_data_valid.eq(main_rd_data.valid),
+                *mux_dma_cmd_2to1(ld_rd_cmd, pf_running_r, k_prefetch.rd_cmd, legacy_rd_cmd),
+            ]
+        else:
+            k_prefetch    = None
+            pf_start      = None
+            pf_running_r  = Constant(0, 1)
+            legacy_rd_cmd = ld_rd_cmd
 
         out_m     = Signal(m_bits)
         out_n_vec = Signal(nvec_bits)
@@ -1327,9 +1940,9 @@ class TileEngine(LiteXModule):
             self.epi_buf.per_channel.eq(run_per_channel),
             self.epi_buf.zp_i16.eq(run_zp_i16),
 
-            self.act_buf.ld_buf.eq(ld_buf),
-            self.act_buf.act_wr_cnt.eq(act_wr_cnt),
-            self.act_buf.act_wr_en.eq(act_wr_en),
+            self.act_buf.ld_buf.eq(Mux(pf_running_r, k_prefetch.recv_slot_o, ld_buf) if enable_k_prefetch else ld_buf),
+            self.act_buf.act_wr_cnt.eq(Mux(pf_running_r, k_prefetch.act_wr_cnt, act_wr_cnt) if enable_k_prefetch else act_wr_cnt),
+            self.act_buf.act_wr_en.eq(Mux(pf_running_r, k_prefetch.act_wr_en, act_wr_en) if enable_k_prefetch else act_wr_en),
             self.act_buf.main_rd_data.eq(main_rd_data.data),
             self.act_buf.ld_act_off.eq(ld_act_off),
             self.act_buf.in_is_u8.eq(run_in_u8),
@@ -1342,10 +1955,10 @@ class TileEngine(LiteXModule):
             self.act_buf.comp_m.eq(comp_m),
             self.act_buf.comp_ks.eq(comp_ks),
 
-            self.w_buf.ld_buf.eq(ld_buf),
-            self.w_buf.w_wr_idx.eq(w_wr_idx),
-            self.w_buf.w_wr_bank.eq(w_wr_bank),
-            self.w_buf.w_wr_en.eq(w_wr_en),
+            self.w_buf.ld_buf.eq(Mux(pf_running_r, k_prefetch.recv_slot_o, ld_buf) if enable_k_prefetch else ld_buf),
+            self.w_buf.w_wr_idx.eq(Mux(pf_running_r, k_prefetch.w_wr_idx, w_wr_idx) if enable_k_prefetch else w_wr_idx),
+            self.w_buf.w_wr_bank.eq(Mux(pf_running_r, k_prefetch.w_wr_bank, w_wr_bank) if enable_k_prefetch else w_wr_bank),
+            self.w_buf.w_wr_en.eq(Mux(pf_running_r, k_prefetch.w_wr_en, w_wr_en) if enable_k_prefetch else w_wr_en),
             self.w_buf.main_rd_data.eq(main_rd_data.data),
             self.w_buf.w_is_u8.eq(run_w_u8),
             self.w_buf.is_bmm_op.eq(run_is_bmm),
@@ -1874,6 +2487,13 @@ class TileEngine(LiteXModule):
         any_err_settled  = Signal()
         prev_err_settled = Signal()
         sub_dma_err      = self.dma_ops.err_pulse if has_pointwise else Constant(0, 1)
+        dma_err_any      = Signal()
+        ld_cfg_err_hit   = Signal()
+
+        self.comb += [
+            dma_err_any.eq(self.dma_err | self.dma_timeout_err | sub_dma_err | dma_err_r),
+            ld_cfg_err_hit.eq(busy_reg & ~active_pw_op & ~active_dma_ops & ~active_norm_op & ld_set_cfg_err),
+        ]
 
         self.sync += [
             If(
@@ -1881,8 +2501,16 @@ class TileEngine(LiteXModule):
                 start_req |
                 self.cmdq_abort_i,
                 dma_err_r.eq(0),
-            ).Elif(self.dma_err | sub_dma_err,
+            ).Elif(self.dma_err | self.dma_timeout_err | sub_dma_err,
                 dma_err_r.eq(1),
+            ),
+            If(
+                self.ctrl.fields.soft_reset |
+                start_req |
+                self.cmdq_abort_i,
+                cfg_err_r.eq(0),
+            ).Elif(ld_cfg_err_hit,
+                cfg_err_r.eq(1),
             ),
             If(self.ctrl.fields.soft_reset | self.cmdq_abort_i,
                 dma_timeout_reg.eq(0),
@@ -1905,17 +2533,20 @@ class TileEngine(LiteXModule):
 
         self.comb += [
             busy_sig.eq(busy_reg | self.dma_draining),
-            abort_tile.eq(busy_reg & dma_err_r),
+            abort_dma_tile.eq(busy_reg & dma_err_r),
+            abort_cfg_tile.eq(busy_reg & cfg_err_r & ~dma_err_r),
+            abort_tile.eq(abort_dma_tile | abort_cfg_tile),
+            abort_cmdq_fetch.eq(self.cmd_ring.fetching & dma_err_any),
             direct_start.eq(~tile_rst & ~busy_reg & ~self.dma_draining & ~self.cmd_ring.busy & self.ctrl.fields.start),
             start_req.eq(~tile_rst & ~busy_reg & ~self.dma_draining & (direct_start | self.cmd_ring.tile_start)),
-            start_tile.eq(launch_go & ~dma_err_r),
+            start_tile.eq(launch_go & ~dma_err_r & ~cfg_err_r & ~tile_rst & ~abort_tile),
             start_main.eq(start_tile & ~active_dma_ops & ~active_norm_op),
             start_dma_ops.eq(start_tile & active_dma_ops),
             start_norm_ops.eq(start_tile & active_norm_op),
             self.dma_mux.sel_we.eq(prep_start_r & prep_cfg_ok_r & ~prep_addr_ovf_r),
             self.dma_mux.sel_next.eq(prep_mux_sel_r),
             self.status.fields.busy.eq(busy_sig),
-            self.status.fields.done.eq(done_reg),
+            self.status.fields.done.eq(done_reg & ~self.dma_draining),
             self.status.fields.dma_err.eq(dma_err_reg),
             self.status.fields.cfg_err.eq(cfg_err_reg),
             self.status.fields.dma_timeout.eq(dma_timeout_reg),
@@ -1935,7 +2566,7 @@ class TileEngine(LiteXModule):
             self.cmd_ring.engine_dma_err.eq(dma_err_reg),
             self.cmd_ring.engine_cfg_err.eq(cfg_err_reg),
             self.cmd_ring.engine_stall.eq(stall_sig),
-            self.cmd_ring.dma_err_in.eq(self.dma_err | sub_dma_err | dma_err_r),
+            self.cmd_ring.dma_err_in.eq(dma_err_any),
 
             # Monotonic lifetime busy/stall increment pulses: direct single-tile increments match
             # the exact old `perf_cyc_reg`/`perf_stall_reg` increment branch; command-ring increments
@@ -1991,6 +2622,7 @@ class TileEngine(LiteXModule):
             self.comb += self.spatial2d.cache_clear.eq(
                 base_cache_inv |
                 pending_sp_cache_inv |
+                abort_tile |
                 (start_tile & (~(run_is_gemm_im2col | run_is_sp_reduce) | run_sp_cache_reset))
             )
 
@@ -2003,7 +2635,7 @@ class TileEngine(LiteXModule):
                 self.dma_ops.done_pulse,
                 Mux(active_pw_op, self.pointwise.done_pulse, done_expr),
             )
-        self.comb += op_done.eq(done_expr)
+        self.comb += op_done.eq(done_expr & ~dma_err_any & ~cfg_err_r & ~ld_cfg_err_hit)
 
         self.sync += [
             If(tile_rst | abort_tile | start_main,
@@ -2011,22 +2643,45 @@ class TileEngine(LiteXModule):
             ).Elif(clr_ld_active,
                 ld_active_reg.eq(0),
             ),
-            If(tile_rst | abort_tile | start_main,
-                buf0_ready.eq(0),
-                buf1_ready.eq(0),
-            ).Else(
-                If(set_buf0,
-                    buf0_ready.eq(1),
-                ).Elif(clr_buf0,
-                    buf0_ready.eq(0),
-                ),
-                If(set_buf1,
-                    buf1_ready.eq(1),
-                ).Elif(clr_buf1,
-                    buf1_ready.eq(0),
-                ),
-            ),
         ]
+
+        # Generic Multi-Slot Buffer Occupancy / Readiness Tracker (`RW-2.1` + `RW-2.2a`).
+        next_cp_buf = Signal(slot_bits)
+        if num_slots == 2:
+            self.comb += next_cp_buf.eq(~cp_buf)
+        elif enable_k_prefetch:
+            self.comb += next_cp_buf.eq(
+                Mux(run_is_dense_gemm, next_slot_expr(cp_buf, num_slots), legacy_2slot_toggle_expr(cp_buf))
+            )
+        else:
+            self.comb += next_cp_buf.eq(legacy_2slot_toggle_expr(cp_buf))
+
+        self.comb += [
+            self.slot_tracker.clear.eq(tile_rst | abort_tile | start_main),
+            self.slot_tracker.free_en.eq(clr_buf),
+            self.slot_tracker.free_slot.eq(cp_buf),
+            self.slot_tracker.query_ld_slot.eq(ld_buf),
+            self.slot_tracker.query_other_ld_slot.eq(legacy_2slot_toggle_expr(ld_buf)),
+            self.slot_tracker.query_cp_slot.eq(cp_buf),
+            self.slot_tracker.query_next_cp_slot.eq(next_cp_buf),
+        ]
+        if enable_k_prefetch:
+            self.comb += [
+                self.slot_tracker.alloc_en.eq(k_prefetch.slot_alloc_en),
+                self.slot_tracker.alloc_slot.eq(k_prefetch.iss_slot_o),
+                self.slot_tracker.ready_en.eq(Mux(pf_running_r, k_prefetch.slot_ready_en, legacy_set_buf)),
+                self.slot_tracker.ready_slot.eq(Mux(pf_running_r, k_prefetch.recv_slot_o, ld_buf)),
+                self.slot_tracker.query_alloc_slot.eq(k_prefetch.iss_slot_o),
+                k_prefetch.iss_slot_busy.eq(self.slot_tracker.query_alloc_busy),
+            ]
+        else:
+            self.comb += [
+                self.slot_tracker.alloc_en.eq(0),
+                self.slot_tracker.alloc_slot.eq(0),
+                self.slot_tracker.ready_en.eq(legacy_set_buf),
+                self.slot_tracker.ready_slot.eq(ld_buf),
+                self.slot_tracker.query_alloc_slot.eq(0),
+            ]
 
         if has_spatial2d:
             self.sync += [
@@ -2051,47 +2706,94 @@ class TileEngine(LiteXModule):
         ld_buf_busy       = Signal()
         other_ld_buf_busy = Signal()
         self.comb += [
-            ld_buf_busy.eq(Mux(ld_buf, buf1_ready, buf0_ready)),
-            other_ld_buf_busy.eq(Mux(ld_buf, buf0_ready, buf1_ready)),
+            ld_buf_busy.eq(self.slot_tracker.query_ld_busy),
+            other_ld_buf_busy.eq(self.slot_tracker.query_other_ld_busy),
         ]
 
-        direct_first_act = (
-            [
-                If(~run_is_gemm_im2col & (run_k_len >= tk),
-                    NextState("ISSUE_ACT_CMD"),
-                ).Else(
-                    NextState("CHECK_KTILE"),
-                )
-            ]
-            if has_spatial2d else [
-                If(run_k_len >= tk,
-                    NextState("ISSUE_ACT_CMD"),
-                ).Else(
-                    NextState("CHECK_KTILE"),
-                )
-            ]
-        )
+        if enable_k_prefetch:
+            if has_spatial2d:
+                direct_first_act = [
+                    If(run_is_dense_gemm & (run_k_len >= tk),
+                        pf_start.eq(1),
+                        NextState("PF_WAIT_DONE"),
+                    ).Elif(~run_is_gemm_im2col & (run_k_len >= tk),
+                        NextState("ISSUE_ACT_CMD"),
+                    ).Else(
+                        NextState("CHECK_KTILE"),
+                    )
+                ]
+                post_epi_lut_branch = [
+                    If(run_is_sp_reduce,
+                        self.spatial2d.reduce_start.eq(1),
+                        NextState("WAIT_SP_REDUCE"),
+                    ).Elif(run_is_dense_gemm & (ld_k_rem >= tk),
+                        pf_start.eq(1),
+                        NextState("PF_WAIT_DONE"),
+                    ).Elif(~run_is_gemm_im2col & (ld_k_rem >= tk),
+                        NextState("ISSUE_ACT_CMD"),
+                    ).Else(
+                        NextState("CHECK_KTILE"),
+                    )
+                ]
+            else:
+                direct_first_act = [
+                    If(run_is_dense_gemm & (run_k_len >= tk),
+                        pf_start.eq(1),
+                        NextState("PF_WAIT_DONE"),
+                    ).Elif(run_k_len >= tk,
+                        NextState("ISSUE_ACT_CMD"),
+                    ).Else(
+                        NextState("CHECK_KTILE"),
+                    )
+                ]
+                post_epi_lut_branch = [
+                    If(run_is_dense_gemm & (ld_k_rem >= tk),
+                        pf_start.eq(1),
+                        NextState("PF_WAIT_DONE"),
+                    ).Elif(ld_k_rem >= tk,
+                        NextState("ISSUE_ACT_CMD"),
+                    ).Else(
+                        NextState("CHECK_KTILE"),
+                    )
+                ]
+        else:
+            direct_first_act = (
+                [
+                    If(~run_is_gemm_im2col & (run_k_len >= tk),
+                        NextState("ISSUE_ACT_CMD"),
+                    ).Else(
+                        NextState("CHECK_KTILE"),
+                    )
+                ]
+                if has_spatial2d else [
+                    If(run_k_len >= tk,
+                        NextState("ISSUE_ACT_CMD"),
+                    ).Else(
+                        NextState("CHECK_KTILE"),
+                    )
+                ]
+            )
 
-        post_epi_lut_branch = (
-            [
-                If(run_is_sp_reduce,
-                    self.spatial2d.reduce_start.eq(1),
-                    NextState("WAIT_SP_REDUCE"),
-                ).Elif(~run_is_gemm_im2col & (ld_k_rem >= tk),
-                    NextState("ISSUE_ACT_CMD"),
-                ).Else(
-                    NextState("CHECK_KTILE"),
-                )
-            ]
-            if has_spatial2d else
-            [
-                If(ld_k_rem >= tk,
-                    NextState("ISSUE_ACT_CMD"),
-                ).Else(
-                    NextState("CHECK_KTILE"),
-                )
-            ]
-        )
+            post_epi_lut_branch = (
+                [
+                    If(run_is_sp_reduce,
+                        self.spatial2d.reduce_start.eq(1),
+                        NextState("WAIT_SP_REDUCE"),
+                    ).Elif(~run_is_gemm_im2col & (ld_k_rem >= tk),
+                        NextState("ISSUE_ACT_CMD"),
+                    ).Else(
+                        NextState("CHECK_KTILE"),
+                    )
+                ]
+                if has_spatial2d else
+                [
+                    If(ld_k_rem >= tk,
+                        NextState("ISSUE_ACT_CMD"),
+                    ).Else(
+                        NextState("CHECK_KTILE"),
+                    )
+                ]
+            )
 
         can_reuse_epi = Signal()
         can_reuse_lut = Signal()
@@ -2238,6 +2940,8 @@ class TileEngine(LiteXModule):
         # 1. Load Epilogue Table (`12 * TN` bytes; `16B`/`24B` aligned for `BMM`/`ELEMWISE`).
         ld_rd_data_rdy = Signal()
         main_rdy_expr  = ld_rd_data_rdy
+        if enable_k_prefetch:
+            main_rdy_expr = main_rdy_expr | k_prefetch.rd_data_ready
         if has_pointwise:
             main_rdy_expr = main_rdy_expr | self.pointwise.ld_rd_data_rdy | self.pointwise.cp_rd_data_rdy
         if has_spatial2d:
@@ -2248,7 +2952,7 @@ class TileEngine(LiteXModule):
 
         ld_fsm.act("ISSUE_EPI_CMD",
             *act_issue_dma_cmd(
-                ld_rd_cmd,
+                legacy_rd_cmd,
                 base      = run_epi_base,
                 row_bytes = self.epi_buf.cmd_bytes,
                 onchip    = run_epi_onchip,
@@ -2276,7 +2980,7 @@ class TileEngine(LiteXModule):
         if has_pointwise:
             ld_fsm.act("ISSUE_LUT_CMD",
                 *act_issue_dma_cmd(
-                    ld_rd_cmd,
+                    legacy_rd_cmd,
                     base        = lut_req_addr,
                     row_bytes   = 256,
                     onchip      = lut_req_onchip,
@@ -2304,6 +3008,20 @@ class TileEngine(LiteXModule):
                             *post_epi_lut_branch,
                         ),
                     ),
+                ),
+            )
+
+        if enable_k_prefetch:
+            ld_fsm.act("PF_WAIT_DONE",
+                If(dma_err_r,
+                    NextState("IDLE"),
+                ).Elif(k_prefetch.cfg_err_pulse | k_prefetch.tag_err,
+                    ld_set_cfg_err.eq(1),
+                    clr_ld_active.eq(1),
+                    NextState("IDLE"),
+                ).Elif(k_prefetch.done_pulse,
+                    clr_ld_active.eq(1),
+                    NextState("IDLE"),
                 ),
             )
 
@@ -2335,12 +3053,8 @@ class TileEngine(LiteXModule):
                 If(dma_err_r,
                     NextState("IDLE"),
                 ).Elif(self.transpose.bmm_done,
-                    If(ld_buf,
-                        set_buf1.eq(1),
-                    ).Else(
-                        set_buf0.eq(1),
-                    ),
-                    NextValue(ld_buf,         ~ld_buf),
+                    legacy_set_buf.eq(1),
+                    NextValue(ld_buf,         legacy_2slot_toggle_expr(ld_buf)),
                     NextValue(ld_k_rem,       ld_k_rem - tk),
                     NextValue(ld_kt_idx,      ld_kt_idx + 1),
                     NextValue(ld_act_off,     ld_act_off + tk),
@@ -2363,7 +3077,7 @@ class TileEngine(LiteXModule):
         w_cmd_prefetched = Signal()
         check_issue_act = [
             *drive_dma_cmd_2d(
-                ld_rd_cmd,
+                legacy_rd_cmd,
                 run_in_base + ld_act_dma_off,
                 tk,
                 eff_m,
@@ -2372,7 +3086,7 @@ class TileEngine(LiteXModule):
             ),
             NextValue(act_wr_cnt,       0),
             NextValue(w_cmd_prefetched, 0),
-            If(ld_rd_cmd.ready,
+            If(legacy_rd_cmd.ready,
                 NextState("LOAD_ACT"),
             ).Else(
                 NextState("ISSUE_ACT_CMD"),
@@ -2413,16 +3127,29 @@ class TileEngine(LiteXModule):
             w4_beats_pw   = beats_per_wstep if double_k_4b else max(1, beats_per_wstep // 2)
             w4_max_w_idx  = (w4_words // w4_beats_pw) - 1
 
-            ld_grp_kt_cnt  = Signal(5)
-            grp_kt_period  = Signal(6)
-            ld_is_grp_head = Signal()
-            grp_beat_cnt   = Signal(max(1, bits_for(max(1, grp_hdr_beats - 1))))
-            cur_w_bytes    = Signal(32)
-            eff_max_w_bank = Signal(w_bank_sel_bits)
-            eff_max_w_idx  = Signal(w_bank_addr_bits)
+            ld_grp_kt_cnt      = Signal(5)
+            grp_kt_period      = Signal(6)
+            ld_is_grp_head     = Signal()
+            grp_beat_cnt       = Signal(max(1, bits_for(max(1, grp_hdr_beats - 1))))
+            legacy_grp_hdr_we  = Signal()
+            legacy_grp_copy_en = Signal()
+            cur_w_bytes        = Signal(32)
+            eff_max_w_bank     = Signal(w_bank_sel_bits)
+            eff_max_w_idx      = Signal(w_bank_addr_bits)
 
             self.comb += [
-                self.w_buf.grp_beat_cnt.eq(grp_beat_cnt),
+                self.w_buf.grp_beat_cnt.eq(
+                    Mux(pf_running_r, k_prefetch.grp_beat_cnt, grp_beat_cnt)
+                    if enable_k_prefetch else grp_beat_cnt
+                ),
+                self.w_buf.grp_hdr_we.eq(
+                    Mux(pf_running_r, k_prefetch.grp_hdr_we, legacy_grp_hdr_we)
+                    if enable_k_prefetch else legacy_grp_hdr_we
+                ),
+                self.w_buf.grp_copy_en.eq(
+                    Mux(pf_running_r, k_prefetch.grp_copy_en, legacy_grp_copy_en)
+                    if enable_k_prefetch else legacy_grp_copy_en
+                ),
                 grp_kt_period.eq(Constant(1, 6) << run_grp_shift[0:3]),
                 ld_is_grp_head.eq(run_grp_quant & (ld_grp_kt_cnt == 0)),
                 cur_w_bytes.eq(
@@ -2463,7 +3190,7 @@ class TileEngine(LiteXModule):
                     NextState("LOAD_GRP_HDR"),
                 ).Else(
                     If(run_grp_quant,
-                        self.w_buf.grp_copy_en.eq(1),
+                        legacy_grp_copy_en.eq(1),
                     ),
                     NextState("LOAD_W"),
                 ),
@@ -2478,7 +3205,7 @@ class TileEngine(LiteXModule):
 
         ld_fsm.act("ISSUE_ACT_CMD",
             *act_issue_dma_cmd(
-                ld_rd_cmd,
+                legacy_rd_cmd,
                 base       = run_in_base + ld_act_dma_off,
                 row_bytes  = tk,
                 num_rows   = eff_m,
@@ -2494,7 +3221,7 @@ class TileEngine(LiteXModule):
         )
 
         gemm_after_act = [
-            If(w_cmd_prefetched | ld_rd_cmd.ready,
+            If(w_cmd_prefetched | legacy_rd_cmd.ready,
                 *enter_w_data_st,
             ).Else(
                 NextState("ISSUE_W_CMD"),
@@ -2504,8 +3231,8 @@ class TileEngine(LiteXModule):
         ld_fsm.act("LOAD_ACT",
             ld_rd_data_rdy.eq(1),
             If(~dma_err_r & run_is_gemm & ~w_cmd_prefetched,
-                *drive_dma_cmd_1d(ld_rd_cmd, run_weight_base + ld_w_off, req_w_bytes, onchip=run_weight_onchip),
-                If(ld_rd_cmd.ready,
+                *drive_dma_cmd_1d(legacy_rd_cmd, run_weight_base + ld_w_off, req_w_bytes, onchip=run_weight_onchip),
+                If(legacy_rd_cmd.ready,
                     NextValue(w_cmd_prefetched, 1),
                 ),
             ),
@@ -2550,7 +3277,7 @@ class TileEngine(LiteXModule):
         if has_lowbit and lowbit_geom_ok:
             ld_fsm.act("ISSUE_W_CMD",
                 *act_issue_dma_cmd(
-                    ld_rd_cmd,
+                    legacy_rd_cmd,
                     base      = run_weight_base + ld_w_off,
                     row_bytes = cur_w_bytes,
                     onchip    = run_weight_onchip,
@@ -2564,7 +3291,7 @@ class TileEngine(LiteXModule):
                 If(dma_err_r,
                     NextState("IDLE"),
                 ).Elif(main_rd_data.valid,
-                    self.w_buf.grp_hdr_we.eq(1),
+                    legacy_grp_hdr_we.eq(1),
                     If(grp_beat_cnt == (grp_hdr_beats - 1),
                         NextState("LOAD_W"),
                     ).Else(
@@ -2582,12 +3309,8 @@ class TileEngine(LiteXModule):
                     If(w_wr_bank == eff_max_w_bank,
                         NextValue(w_wr_bank, 0),
                         If(w_wr_idx == eff_max_w_idx,
-                            If(ld_buf,
-                                set_buf1.eq(1),
-                            ).Else(
-                                set_buf0.eq(1),
-                            ),
-                            NextValue(ld_buf,         ~ld_buf),
+                            legacy_set_buf.eq(1),
+                            NextValue(ld_buf,         legacy_2slot_toggle_expr(ld_buf)),
                             NextValue(ld_k_rem,       ld_k_rem - tk),
                             NextValue(ld_kt_idx,      ld_kt_idx + 1),
                             NextValue(ld_act_off,     ld_act_off + tk),
@@ -2612,7 +3335,7 @@ class TileEngine(LiteXModule):
         else:
             ld_fsm.act("ISSUE_W_CMD",
                 *act_issue_dma_cmd(
-                    ld_rd_cmd,
+                    legacy_rd_cmd,
                     base      = run_weight_base + ld_w_off,
                     row_bytes = tn * tk,
                     onchip    = run_weight_onchip,
@@ -2630,12 +3353,8 @@ class TileEngine(LiteXModule):
                     If(w_wr_bank == (beats_per_wstep - 1),
                         NextValue(w_wr_bank, 0),
                         If(w_wr_idx == ((w_total_words // beats_per_wstep) - 1),
-                            If(ld_buf,
-                                set_buf1.eq(1),
-                            ).Else(
-                                set_buf0.eq(1),
-                            ),
-                            NextValue(ld_buf,         ~ld_buf),
+                            legacy_set_buf.eq(1),
+                            NextValue(ld_buf,         legacy_2slot_toggle_expr(ld_buf)),
                             NextValue(ld_k_rem,       ld_k_rem - tk),
                             NextValue(ld_kt_idx,      ld_kt_idx + 1),
                             NextValue(ld_act_off,     ld_act_off + tk),
@@ -2663,8 +3382,8 @@ class TileEngine(LiteXModule):
         pe_pipe_busy    = Signal()
 
         self.comb += [
-            cp_buf_avail.eq(Mux(cp_buf, buf1_ready, buf0_ready)),
-            other_buf_avail.eq(Mux(cp_buf, buf0_ready, buf1_ready)),
+            cp_buf_avail.eq(self.slot_tracker.query_cp_avail),
+            other_buf_avail.eq(self.slot_tracker.query_next_cp_avail),
             comp_overwrite.eq(run_accum_init & first_ktile & (comp_ks == 0)),
             self.pe.ce.eq(1),
             self.pe.valid_i.eq(pe_s0_valid),
@@ -2773,12 +3492,8 @@ class TileEngine(LiteXModule):
                     If(comp_m == (eff_m - 1),
                         NextValue(comp_m, 0),
                         If(comp_ks == comp_ks_last,
-                            If(cp_buf,
-                                clr_buf1.eq(1),
-                            ).Else(
-                                clr_buf0.eq(1),
-                            ),
-                            NextValue(cp_buf,      ~cp_buf),
+                            clr_buf.eq(1),
+                            NextValue(cp_buf,      next_cp_buf),
                             NextValue(first_ktile, 0),
                             NextValue(cp_k_rem,    cp_k_rem - tk),
                             If(cp_k_rem == tk,
@@ -3014,7 +3729,7 @@ class TileEngine(LiteXModule):
         cp_fsm.act("WAIT_WR_DONE",
             If(dma_err_r,
                 NextState("IDLE"),
-            ).Elif(wr_done_safe & ~ld_active_reg,
+            ).Elif(wr_done_safe & ~ld_active_reg & ~dma_err_any,
                 cp_set_done.eq(1),
                 NextState("IDLE"),
             ),
@@ -3027,6 +3742,7 @@ class TileEngine(LiteXModule):
         wr_wait_hs      = Signal()
         rd_grp_hdr_wait = ld_fsm.ongoing("LOAD_GRP_HDR") if (has_lowbit and lowbit_geom_ok) else 0
         rd_lut_wait     = ld_fsm.ongoing("LOAD_LUT")     if has_pointwise                  else 0
+        pf_rd_wait      = k_prefetch.rd_wait             if enable_k_prefetch              else 0
         pw_rd_wait      = self.pointwise.rd_wait         if has_pointwise                  else 0
         pw_wr_wait      = self.pointwise.wr_wait         if has_pointwise                  else 0
         rd_wait_states  = (
@@ -3035,15 +3751,19 @@ class TileEngine(LiteXModule):
             ld_fsm.ongoing("LOAD_ACT") |
             ld_fsm.ongoing("LOAD_W") |
             rd_grp_hdr_wait |
+            pf_rd_wait |
             pw_rd_wait
         )
 
         sp_rd_stall = self.spatial2d.rd_stall if has_spatial2d else 0
         tr_rd_stall = self.transpose.rd_stall if has_transformer else 0
         tr_wr_stall = self.transpose.wr_stall if has_transformer else 0
+        rd_cmd_stall_mask = ld_fsm.ongoing("LOAD_ACT") | (
+            (pf_rd_wait & main_rd_data.valid) if enable_k_prefetch else 0
+        )
         self.comb += [
             main_rd_stall.eq(
-                (base_rd_cmd.valid & ~base_rd_cmd.ready & ~ld_fsm.ongoing("LOAD_ACT")) |
+                (base_rd_cmd.valid & ~base_rd_cmd.ready & ~rd_cmd_stall_mask) |
                 (rd_wait_states & ~main_rd_data.valid) |
                 sp_rd_stall |
                 tr_rd_stall
@@ -3094,13 +3814,22 @@ class TileEngine(LiteXModule):
                 dma_err_reg.eq(0),
                 cfg_err_reg.eq(0),
                 in_gemm_drain_r.eq(0),
-            ).Elif(abort_tile,
+            ).Elif(abort_dma_tile,
                 busy_reg.eq(0),
                 prep_start_r.eq(0),
                 active_pw_op.eq(0),
                 active_dma_ops.eq(0),
                 active_norm_op.eq(0),
                 dma_err_reg.eq(1),
+                done_reg.eq(1),
+                in_gemm_drain_r.eq(0),
+            ).Elif(abort_cfg_tile,
+                busy_reg.eq(0),
+                prep_start_r.eq(0),
+                active_pw_op.eq(0),
+                active_dma_ops.eq(0),
+                active_norm_op.eq(0),
+                cfg_err_reg.eq(1),
                 done_reg.eq(1),
                 in_gemm_drain_r.eq(0),
             ).Elif(start_req,
@@ -3134,6 +3863,7 @@ class TileEngine(LiteXModule):
                     active_dma_ops.eq(is_dma_op),
                     active_norm_op.eq(is_norm_op),
                     run_is_gemm.eq(is_gemm),
+                    run_is_dense_gemm.eq(is_gemm & ~is_gemm_im2col),
                     run_is_bmm.eq(is_bmm_op),
                     run_is_mat.eq(is_mat_op),
                     run_is_trans.eq(is_trans_op),

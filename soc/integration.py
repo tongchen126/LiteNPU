@@ -42,6 +42,7 @@ from litenpu.core.engine import (
     TileEngine,
     precheck_drain_lanes_override,
     resolve_drain_lanes,
+    resolve_prefetch_config,
     validate_drain_lanes_override,
 )
 from litenpu.frontend.dma import TensorDMA
@@ -1848,8 +1849,11 @@ class _NativeWriteCDCDrainTracker(LiteXModule):
 def _build_tensor_dma_extra_kwargs(
     scratchpad_fifo_depth: int | None,
     scratchpad_ram_style: str | None,
+    *,
+    pipelined_issue: bool = True,
+    coalesce_contiguous_rows: bool = True,
 ) -> dict[str, object]:
-    """Forward optional scratchpad tuning kwargs to `TensorDMA` when supported by its signature."""
+    """Forward optional DMA and scratchpad tuning kwargs to `TensorDMA` when supported."""
     extra: dict[str, object] = {}
     params = inspect.signature(TensorDMA.__init__).parameters
     has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -1857,6 +1861,10 @@ def _build_tensor_dma_extra_kwargs(
         extra["scratchpad_fifo_depth"] = scratchpad_fifo_depth
     if scratchpad_ram_style is not None and (has_var_kw or "scratchpad_ram_style" in params):
         extra["scratchpad_ram_style"] = scratchpad_ram_style
+    if has_var_kw or "pipelined_issue" in params:
+        extra["pipelined_issue"] = pipelined_issue
+    if has_var_kw or "coalesce_contiguous_rows" in params:
+        extra["coalesce_contiguous_rows"] = coalesce_contiguous_rows
     return extra
 
 
@@ -1898,14 +1906,29 @@ class LiteNPUCore(LiteXModule):
         dma_fifo_depth: int | None     = None,
         scratchpad_fifo_depth: int | None = None,
         scratchpad_ram_style: str | None  = None,
-        wr_cdc_max_inflight: int | None   = None,
+        wr_cdc_max_inflight: int | None       = None,
         wr_cdc_cmd_credit_depth: int | None   = None,
         wr_cdc_wdata_credit_depth: int | None = None,
+        engine_num_slots: int                 = 2,
+        engine_prefetch_depth: int | None     = None,
+        engine_enable_k_prefetch: bool | None = None,
+        dma_pipelined_issue: bool             = True,
+        dma_coalesce_rows: bool               = True,
     ):
         self.sys_clk_hz = coerce_clk_hz(sys_clk_hz, "sys_clk_hz")
         self.npu_clk_hz = coerce_clk_hz(npu_clk_hz, "npu_clk_hz")
         (void_irq := with_irq)  # Kept for call-site compatibility; W1C `irq_status/irq_enable` is always present.
         del void_irq
+
+        eff_num_slots, eff_prefetch_depth, eff_enable_k_prefetch = resolve_prefetch_config(
+            num_slots         = engine_num_slots,
+            prefetch_depth    = engine_prefetch_depth,
+            enable_k_prefetch = engine_enable_k_prefetch,
+        )
+        if not isinstance(dma_pipelined_issue, bool):
+            raise ValueError(f"dma_pipelined_issue must be bool, got {dma_pipelined_issue!r}.")
+        if not isinstance(dma_coalesce_rows, bool):
+            raise ValueError(f"dma_coalesce_rows must be bool, got {dma_coalesce_rows!r}.")
 
         if fifo_depth is not None and dma_fifo_depth is not None:
             fd_a = _validate_positive_int(fifo_depth, "fifo_depth", min_value=2)
@@ -1928,7 +1951,12 @@ class LiteNPUCore(LiteXModule):
             None if scratchpad_ram_style is None
             else _normalize_ram_style(scratchpad_ram_style, name="scratchpad_ram_style", allow_ultra=True)
         )
-        dma_extra_kwargs = _build_tensor_dma_extra_kwargs(eff_sp_fifo_depth, eff_sp_ram_style)
+        dma_extra_kwargs = _build_tensor_dma_extra_kwargs(
+            eff_sp_fifo_depth,
+            eff_sp_ram_style,
+            pipelined_issue          = dma_pipelined_issue,
+            coalesce_contiguous_rows = dma_coalesce_rows,
+        )
 
         norm_mode = None if mode is None else str(mode).strip().lower()
         is_axi    = (norm_mode == "axi") or (m_axi is not None)
@@ -1973,19 +2001,27 @@ class LiteNPUCore(LiteXModule):
                 cfg = replace(cfg, **overrides)
         # Fail closed before any submodule/CSR allocation for the optional build-time drain knob.
         resolve_drain_lanes(cfg, drain_lanes_override)
-        self.cfg                   = cfg
-        self.clock_domain          = clock_domain
-        self.dma_fifo_depth        = eff_fifo_depth
-        self.scratchpad_fifo_depth = eff_sp_fifo_depth
-        self.scratchpad_ram_style  = eff_sp_ram_style
-        self.autocsr_exclude       = {"npu_engine", "dma", "wr_cdc_drain"}
+        self.cfg                      = cfg
+        self.clock_domain             = clock_domain
+        self.dma_fifo_depth           = eff_fifo_depth
+        self.scratchpad_fifo_depth    = eff_sp_fifo_depth
+        self.scratchpad_ram_style     = eff_sp_ram_style
+        self.engine_num_slots         = eff_num_slots
+        self.engine_prefetch_depth    = eff_prefetch_depth
+        self.engine_enable_k_prefetch = eff_enable_k_prefetch
+        self.dma_pipelined_issue      = dma_pipelined_issue
+        self.dma_coalesce_rows        = dma_coalesce_rows
+        self.autocsr_exclude          = {"npu_engine", "dma", "wr_cdc_drain"}
 
         if clock_domain == "sys":
             # Keep `self.engine` declared first so its CSRs start at offset 0x00 of `CSR_<NAME>_BASE`.
             self.engine     = TileEngine(
                 cfg,
-                cmdq_depth=cfg.cmdq_fifo_depth,
-                drain_lanes_override=drain_lanes_override,
+                cmdq_depth           = cfg.cmdq_fifo_depth,
+                drain_lanes_override = drain_lanes_override,
+                num_slots            = eff_num_slots,
+                prefetch_depth       = eff_prefetch_depth,
+                enable_k_prefetch    = eff_enable_k_prefetch,
             )
             self.npu_engine = self.engine
             self.dma        = TensorDMA(
@@ -2013,9 +2049,12 @@ class LiteNPUCore(LiteXModule):
             self.npu_engine = ClockDomainsRenamer(clock_domain)(
                 TileEngine(
                     cfg,
-                    cmdq_depth=cfg.cmdq_fifo_depth,
-                    cdc_mode=True,
-                    drain_lanes_override=drain_lanes_override,
+                    cmdq_depth           = cfg.cmdq_fifo_depth,
+                    cdc_mode             = True,
+                    drain_lanes_override = drain_lanes_override,
+                    num_slots            = eff_num_slots,
+                    prefetch_depth       = eff_prefetch_depth,
+                    enable_k_prefetch    = eff_enable_k_prefetch,
                 )
             )
             self.dma = ClockDomainsRenamer(clock_domain)(
@@ -2250,6 +2289,11 @@ def add_litenpu(
     axi_cdc_pcie_data_depth: int | None = None,
     axi_cdc_bram_fifo: bool = True,
     axi_cdc_ram_style: str = "auto",
+    engine_num_slots: int = 2,
+    engine_prefetch_depth: int | None = None,
+    engine_enable_k_prefetch: bool | None = None,
+    dma_pipelined_issue: bool = True,
+    dma_coalesce_rows: bool = True,
 ) -> LiteNPUCore:
     """Attach a `LiteNPUCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance.
 
@@ -2308,6 +2352,16 @@ def add_litenpu(
         None if scratchpad_ram_style is None
         else _normalize_ram_style(scratchpad_ram_style, name="scratchpad_ram_style", allow_ultra=True)
     )
+
+    resolve_prefetch_config(
+        num_slots         = engine_num_slots,
+        prefetch_depth    = engine_prefetch_depth,
+        enable_k_prefetch = engine_enable_k_prefetch,
+    )
+    if not isinstance(dma_pipelined_issue, bool):
+        raise ValueError(f"dma_pipelined_issue must be bool, got {dma_pipelined_issue!r}.")
+    if not isinstance(dma_coalesce_rows, bool):
+        raise ValueError(f"dma_coalesce_rows must be bool, got {dma_coalesce_rows!r}.")
 
     cdc_cmd_depth   = _validate_async_fifo_depth(native_cdc_cmd_depth,   "native_cdc_cmd_depth")
     cdc_wdata_depth = _validate_async_fifo_depth(native_cdc_wdata_depth, "native_cdc_wdata_depth")
@@ -2453,18 +2507,23 @@ def add_litenpu(
         )
         resolve_drain_lanes(cfg, drain_lanes_override)
         core = LiteNPUCore(
-            cfg                   = cfg,
-            mode                  = "axi",
-            m_axi                 = core_m_axi,
-            fifo_depth            = eff_fifo_depth,
-            with_irq              = with_irq,
-            clock_domain          = clock_domain,
-            axi_id_width          = axi_id_width,
-            drain_lanes_override  = drain_lanes_override,
-            sys_clk_hz            = sys_hz,
-            npu_clk_hz            = eff_npu_hz,
-            scratchpad_fifo_depth = eff_sp_fifo_depth,
-            scratchpad_ram_style  = eff_sp_ram_style,
+            cfg                      = cfg,
+            mode                     = "axi",
+            m_axi                    = core_m_axi,
+            fifo_depth               = eff_fifo_depth,
+            with_irq                 = with_irq,
+            clock_domain             = clock_domain,
+            axi_id_width             = axi_id_width,
+            drain_lanes_override     = drain_lanes_override,
+            sys_clk_hz               = sys_hz,
+            npu_clk_hz               = eff_npu_hz,
+            scratchpad_fifo_depth    = eff_sp_fifo_depth,
+            scratchpad_ram_style     = eff_sp_ram_style,
+            engine_num_slots         = engine_num_slots,
+            engine_prefetch_depth    = engine_prefetch_depth,
+            engine_enable_k_prefetch = engine_enable_k_prefetch,
+            dma_pipelined_issue      = dma_pipelined_issue,
+            dma_coalesce_rows        = dma_coalesce_rows,
         )
         core.axi_cdc_config = axi_cdc_config
         if fabric_m_axi is not None:
@@ -2590,6 +2649,11 @@ def add_litenpu(
             wr_cdc_max_inflight       = wr_cdc_max_inflight,
             wr_cdc_cmd_credit_depth   = wr_cdc_cmd_cap,
             wr_cdc_wdata_credit_depth = wr_cdc_wdata_cap,
+            engine_num_slots          = engine_num_slots,
+            engine_prefetch_depth     = engine_prefetch_depth,
+            engine_enable_k_prefetch  = engine_enable_k_prefetch,
+            dma_pipelined_issue       = dma_pipelined_issue,
+            dma_coalesce_rows         = dma_coalesce_rows,
         )
         core.axi_cdc_config = axi_cdc_config
         soc.add_module(name=name, module=core)
@@ -2642,16 +2706,21 @@ def add_litenpu(
         )
         resolve_drain_lanes(cfg, drain_lanes_override)
         core = LiteNPUCore(
-            cfg                   = cfg,
-            wb_rd                 = wb_rd,
-            wb_wr                 = wb_wr,
-            fifo_depth            = eff_fifo_depth,
-            with_irq              = with_irq,
-            drain_lanes_override  = drain_lanes_override,
-            sys_clk_hz            = sys_hz,
-            npu_clk_hz            = eff_npu_hz,
-            scratchpad_fifo_depth = eff_sp_fifo_depth,
-            scratchpad_ram_style  = eff_sp_ram_style,
+            cfg                      = cfg,
+            wb_rd                    = wb_rd,
+            wb_wr                    = wb_wr,
+            fifo_depth               = eff_fifo_depth,
+            with_irq                 = with_irq,
+            drain_lanes_override     = drain_lanes_override,
+            sys_clk_hz               = sys_hz,
+            npu_clk_hz               = eff_npu_hz,
+            scratchpad_fifo_depth    = eff_sp_fifo_depth,
+            scratchpad_ram_style     = eff_sp_ram_style,
+            engine_num_slots         = engine_num_slots,
+            engine_prefetch_depth    = engine_prefetch_depth,
+            engine_enable_k_prefetch = engine_enable_k_prefetch,
+            dma_pipelined_issue      = dma_pipelined_issue,
+            dma_coalesce_rows        = dma_coalesce_rows,
         )
         core.axi_cdc_config = axi_cdc_config
         soc.bus.add_master(name=f"{name}_rd", master=wb_rd)

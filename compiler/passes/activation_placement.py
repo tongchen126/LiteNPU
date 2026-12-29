@@ -207,6 +207,27 @@ def tile_blocked_span_bytes(rows: int, width: int, tile_m: int, tile_k: int) -> 
     return (num_tiles - 1) * tm * tk + tail_m * tk
 
 
+def tile_blocked_alloc_bytes(rows: int, width: int, tile_m: int, tile_k: int) -> int:
+    """Return full padded `[ceil(M/TM), ceil(K/TK), TM, TK]` allocation bytes.
+
+    Matches ``layout_normalize._tile_blocked_bytes_for`` and the v6 descriptor
+    contract ``tile_blocked_in_span = TM * k_len`` so partial tail tiles
+    (``rows % TM != 0``) never overlap adjacent arena/ONCHIP allocations.
+    When ``rows % TM == 0`` (e.g., ``m32``), equals :func:`tile_blocked_span_bytes`.
+    """
+    rows_i = int(rows)
+    width_i = int(width)
+    tm = int(tile_m)
+    tk = int(tile_k)
+    if rows_i <= 0 or width_i <= 0 or tm <= 0 or tk <= 0:
+        return 0
+    m_tiles = (rows_i + tm - 1) // tm
+    n_tiles = (width_i + tk - 1) // tk
+    if m_tiles <= 0 or n_tiles <= 0:
+        return 0
+    return m_tiles * n_tiles * tm * tk
+
+
 def classify_layer_hw_io(
     layer: LayerIR,
     alias_parent: dict[str, str],
@@ -668,6 +689,8 @@ class ActivationPlacementPolicy:
     ddr_beat_cost_cycles: int = 2
     staging_copy_op: StagingStepOpChoice = StagingStepOpChoice.SLICE
     require_net_cycle_gain_for_m1_opt_in: bool = False
+    tile_blocked_require_aligned_m: bool = False
+    tile_blocked_require_aligned_k: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.min_reuse_factor, bool) or int(self.min_reuse_factor) < 1:
@@ -787,9 +810,24 @@ class TileBlockedRootDecision:
     descriptor_layout_kind: int = int(ps.LayoutKind.RAW)
     extra_copy_descriptors: int = 0
     span_bytes: int = 0
+    tile_m: int = 0
+    tile_n: int = 0
+    tile_k: int = 0
+    row_bytes: int = 0
+    row_stride_bytes: int = 0
 
     def __post_init__(self) -> None:
         validate_tile_blocked_decision(self)
+
+    @property
+    def is_rw32_row_contiguous(self) -> bool:
+        """Return True iff physical tile-block rows satisfy ``row_stride == row_bytes`` for RW-3.2."""
+        return bool(
+            self.eligible
+            and self.extra_copy_descriptors == 0
+            and self.row_bytes > 0
+            and self.row_stride_bytes == self.row_bytes
+        )
 
 
 @dataclass(frozen=True)
@@ -1247,6 +1285,23 @@ def validate_tile_blocked_decision(decision: TileBlockedRootDecision) -> None:
                 f"(got {decision.descriptor_layout_kind}).",
                 code="INTERNAL_TILE_BLOCKED_INVALID",
             )
+        if (decision.tile_n > 0 or decision.tile_k > 0) and (
+            decision.tile_n <= 0 or decision.tile_k <= 0 or decision.tile_n != decision.tile_k
+        ):
+            raise ActivationPlacementError(
+                f"Root '{decision.root_name}': tile-blocked root requires tile_n == tile_k > 0 "
+                f"(got tile_n={decision.tile_n}, tile_k={decision.tile_k}).",
+                code="INTERNAL_TILE_BLOCKED_INVALID",
+            )
+        if (decision.row_bytes > 0 or decision.row_stride_bytes > 0) and (
+            decision.row_bytes <= 0 or decision.row_stride_bytes != decision.row_bytes
+        ):
+            raise ActivationPlacementError(
+                f"Root '{decision.root_name}': tile-blocked root requires physically contiguous "
+                f"rows row_stride_bytes == row_bytes for RW-3.2 coalescing "
+                f"(got row_bytes={decision.row_bytes}, row_stride_bytes={decision.row_stride_bytes}).",
+                code="INTERNAL_TILE_BLOCKED_INVALID",
+            )
 
 
 def _validate_root_placement_decision(dec: RootPlacementDecision) -> None:
@@ -1521,6 +1576,8 @@ def evaluate_internal_tile_blocked_roots(
     *,
     enabled: bool = True,
     state_inout_roots: Iterable[str] = (),
+    require_aligned_m: bool = False,
+    require_aligned_k: bool = False,
 ) -> dict[str, TileBlockedRootDecision]:
     """Evaluate ``RW-3.1`` tile-blocked eligibility for every produced root (ADR-0026 §3)."""
     alias_dict = dict(alias_parent)
@@ -1611,8 +1668,20 @@ def evaluate_internal_tile_blocked_roots(
         if max(1, int(prod.group)) != 1:
             decisions[rname] = _ineligible("grouped_conv_unsupported")
             continue
+        if sample_t is None or sample_t.dtype not in (DType.INT8, DType.UINT8):
+            decisions[rname] = _ineligible("unsupported_dtype")
+            continue
+        if cols <= 0:
+            decisions[rname] = _ineligible("empty_tensor")
+            continue
         if m_rows <= 1:
             decisions[rname] = _ineligible("m_eq_1_stays_row_major")
+            continue
+        if require_aligned_m and (m_rows % tm) != 0:
+            decisions[rname] = _ineligible("unaligned_m_tile")
+            continue
+        if require_aligned_k and (cols % tn) != 0:
+            decisions[rname] = _ineligible("unaligned_k_tile")
             continue
         if not cons_list:
             decisions[rname] = _ineligible("no_consumers")
@@ -1622,7 +1691,7 @@ def evaluate_internal_tile_blocked_roots(
             continue
 
         n_pad = align_up(cols, tn)
-        tb_span = tile_blocked_span_bytes(m_rows, n_pad, tm, tk)
+        tb_span = tile_blocked_alloc_bytes(m_rows, n_pad, tm, tk)
         decisions[rname] = TileBlockedRootDecision(
             root_name=rname,
             role=ActivationRole.INTERNAL,
@@ -1637,6 +1706,11 @@ def evaluate_internal_tile_blocked_roots(
             descriptor_layout_kind=int(ps.LayoutKind.RAW),
             extra_copy_descriptors=0,
             span_bytes=tb_span,
+            tile_m=tm,
+            tile_n=tn,
+            tile_k=tk,
+            row_bytes=tn,
+            row_stride_bytes=tn,
         )
 
     return decisions
@@ -1653,6 +1727,8 @@ def select_internal_tile_blocked_roots(
     *,
     enabled: bool = True,
     state_inout_roots: Iterable[str] = (),
+    require_aligned_m: bool = False,
+    require_aligned_k: bool = False,
 ) -> set[str]:
     """Return the set of internal roots eligible for ``RW-3.1`` tile-blocked layout."""
     decisions = evaluate_internal_tile_blocked_roots(
@@ -1665,6 +1741,8 @@ def select_internal_tile_blocked_roots(
         reshaped_roots,
         enabled=enabled,
         state_inout_roots=state_inout_roots,
+        require_aligned_m=require_aligned_m,
+        require_aligned_k=require_aligned_k,
     )
     return {rname for rname, dec in decisions.items() if dec.eligible}
 
@@ -1876,6 +1954,8 @@ def plan_activation_placement(
         rsh_roots,
         enabled=pol.enable_tile_blocked_internal,
         state_inout_roots=state_root_set,
+        require_aligned_m=pol.tile_blocked_require_aligned_m,
+        require_aligned_k=pol.tile_blocked_require_aligned_k,
     )
     if tile_blocked_roots is None:
         tb_roots = {r for r, dec in tb_decisions.items() if dec.eligible}
@@ -1886,6 +1966,20 @@ def plan_activation_placement(
                 raise ActivationPlacementError(
                     f"External graph-IO or STATE_INOUT root '{rname}' cannot be tile-blocked.",
                     code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+                )
+        if tb_roots and not pol.enable_tile_blocked_internal:
+            raise ActivationPlacementError(
+                f"Caller supplied tile_blocked_roots={sorted(tb_roots)} while "
+                "policy.enable_tile_blocked_internal=False.",
+                code="INTERNAL_TILE_BLOCKED_DISABLED",
+            )
+        for rname in sorted(tb_roots):
+            dec = tb_decisions.get(rname)
+            if dec is None or not dec.eligible:
+                reason = "unknown_root" if dec is None else dec.reason
+                raise ActivationPlacementError(
+                    f"Root '{rname}' is ineligible for RW-3.1 internal tile-blocked layout ({reason}).",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
                 )
         # Keep decisions aligned with caller-supplied internal tile_blocked_roots subset.
         for rname, dec in list(tb_decisions.items()):
@@ -1974,7 +2068,7 @@ def plan_activation_placement(
 
             if not can_hw_lin:
                 if out_is_tb:
-                    out_span = tile_blocked_span_bytes(m_rows, n_pad_tot, tm, tn)
+                    out_span = tile_blocked_alloc_bytes(m_rows, n_pad_tot, tm, tn)
                 elif (out_is_strided or out_is_p64) and dst_stride > layer.out_c:
                     out_span = m_rows * dst_stride
                 else:
@@ -1995,7 +2089,7 @@ def plan_activation_placement(
                     k_pad = align_up(k_logical, tk)
 
                 if out_is_tb:
-                    out_span = tile_blocked_span_bytes(m_rows, n_pad_tot, tm, tn)
+                    out_span = tile_blocked_alloc_bytes(m_rows, n_pad_tot, tm, tn)
                 elif out_is_p64:
                     out_span = span_bytes(m_rows, dst_stride, n_pad_tot)
                 else:
@@ -2016,7 +2110,7 @@ def plan_activation_placement(
                     in_req          = align_up(in_rows * src_s, LITENPU_ALIGN_BYTES)
                     root_size[r_in] = max(root_size.get(r_in, 0), in_req)
                 elif in_is_tb:
-                    in_span         = tile_blocked_span_bytes(in_rows, k_pad, tm, tk)
+                    in_span         = tile_blocked_alloc_bytes(in_rows, k_pad, tm, tk)
                     in_req          = align_up(in_span, LITENPU_ALIGN_BYTES)
                     root_size[r_in] = max(root_size.get(r_in, 0), in_req)
                 else:
@@ -2589,6 +2683,11 @@ def plan_activation_placement(
                 descriptor_layout_kind=desc_lk,
                 extra_copy_descriptors=0,
                 span_bytes=tb_dec.span_bytes,
+                tile_m=tb_dec.tile_m,
+                tile_n=tb_dec.tile_n,
+                tile_k=tb_dec.tile_k,
+                row_bytes=tb_dec.row_bytes,
+                row_stride_bytes=tb_dec.row_stride_bytes,
             )
         else:
             final_tb_decisions[rname] = tb_dec
@@ -2840,6 +2939,7 @@ __all__ = [
     "reject_scatter_copy2d_request",
     "select_internal_tile_blocked_roots",
     "span_bytes",
+    "tile_blocked_alloc_bytes",
     "tile_blocked_span_bytes",
     "validate_external_io_view",
     "validate_placement_plan",

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Iterable, Sequence
 
-from litenpu.common import HWFeature, OpType
+from litenpu.common import HWFeature, LayerFlags, OpType
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.geometry import geometry_for_hw
 from litenpu.compiler.lowering_context import (
@@ -144,6 +144,33 @@ def validate_activation_placement_for_ir(
                 f"Root '{rname}' uses forbidden LayoutKind.TILED_BLOCKED (2).",
                 code="LAYOUT_KIND_TILED_BLOCKED_FORBIDDEN",
             )
+    io_roots = in_roots | out_roots | set(placement.state_inout_roots)
+    staged_roots = {str(spec.root_name) for spec in placement.staging_copies}
+    for rname in sorted(placement.tile_blocked_roots):
+        if rname in io_roots:
+            raise ActivationPlacementError(
+                f"External graph-IO or STATE_INOUT root '{rname}' cannot be tile-blocked.",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+            )
+        if rname in staged_roots:
+            raise ActivationPlacementError(
+                f"Internal tile-blocked root '{rname}' must not emit extra COPY_2D staging descriptors.",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
+        tb_dec = placement.tile_blocked_decisions.get(rname)
+        if (
+            tb_dec is None
+            or not tb_dec.eligible
+            or int(tb_dec.extra_copy_descriptors) != 0
+            or int(tb_dec.descriptor_layout_kind) == int(ps.LayoutKind.TILED_BLOCKED)
+            or int(tb_dec.producer_layer_flag) != int(LayerFlags.TILE_BLOCKED_OUT)
+            or int(tb_dec.consumer_layer_flag) != int(LayerFlags.TILE_BLOCKED_IN)
+            or int(tb_dec.m_rows) <= 1
+        ):
+            raise ActivationPlacementError(
+                f"Internal tile-blocked root '{rname}' violates RW-3.1 placement invariants.",
+                code="INTERNAL_TILE_BLOCKED_INVALID",
+            )
     for spec in placement.staging_copies:
         validate_staging_copy_spec(spec, dma_bytes=dma_bytes)
         if int(spec.num_rows) > _COPY2D_SINGLE_DESC_MAX_ROWS:
@@ -190,7 +217,7 @@ def prepare_activation_placement(
         alias_parent=dict(ir.alias_parent),
         strided_roots=set(ir.strided_roots),
         pad64_roots=set(ir.pad64_roots),
-        tile_blocked_roots=set(ir.tile_blocked_roots),
+        tile_blocked_roots=set(ir.tile_blocked_roots) if ir.tile_blocked_roots else None,
         reshaped_roots=set(ir.reshaped_roots),
         state_inout_roots=state_inout_roots,
         state_inout_pairs=state_inout_pairs,
