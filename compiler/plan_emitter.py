@@ -40,6 +40,7 @@ from litenpu.common import (
     DescOpcode,
     DMAOpSubMode,
     DType,
+    HWFeature,
     HWOpMode,
     HardwareConfig,
     LayerFlags,
@@ -74,6 +75,8 @@ from litenpu.compiler.layout_normalize import (
     BUFFER_SLOT_ARENA,
     BUFFER_SLOT_ARENA_DDR,
     BUFFER_SLOT_COUNT,
+    BUFFER_SLOT_INPUT,
+    BUFFER_SLOT_OUTPUT,
     BUFFER_SPACE_IDS,
     buffer_slot_space_id,
 )
@@ -552,6 +555,7 @@ class _StepEmitter:
         max_k_chunk: int = DEFAULT_MAX_K_CHUNK,
         buffer_sizes: Sequence[int] | None = None,
         ddr_arena_slot: int = BUFFER_SLOT_ARENA,
+        emit_onchip_space: bool | None = None,
     ) -> None:
         self.step = step
         self.desc = step.layer_desc
@@ -564,6 +568,11 @@ class _StepEmitter:
                 f"Invalid DDR arena slot {ddr_arena_slot}.",
                 code="BUFFER_SLOT",
             )
+        self.emit_onchip_space = (
+            True
+            if (bool(step.is_staging_copy) or emit_onchip_space is None)
+            else bool(emit_onchip_space)
+        )
         self.tm = int(hw_config.tile_m)
         self.tn = int(hw_config.tile_n)
         self.tk = int(hw_config.tile_k)
@@ -600,6 +609,23 @@ class _StepEmitter:
             raise PlanEmitterError(
                 f"Layer '{self.step.name}' {what} slot {slot} out of range.", code="BUFFER_SLOT"
             ) from exc
+
+    def _operand_space(self, slot: int, *, onchip_bit: int = 0, what: str = "operand") -> int:
+        base_space = self._space_of_slot(slot, what)
+        if (
+            self.emit_onchip_space
+            and onchip_bit != 0
+            and (int(self.desc.out_dtype) & int(onchip_bit)) != 0
+        ):
+            if int(slot) != int(BUFFER_SLOT_ARENA):
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' {what} marks ONCHIP space bit 0x{int(onchip_bit):X} "
+                    f"but uses non-ONCHIP buffer slot {slot} (expected slot {BUFFER_SLOT_ARENA}).",
+                    code="ONCHIP_SLOT_MISMATCH",
+                    details={"slot": int(slot), "onchip_bit": int(onchip_bit)},
+                )
+            return int(AddrSpaceID.ONCHIP)
+        return base_space
 
     def _input_ref(self) -> tuple[int, int]:
         if int(self.desc.op_type) in (
@@ -764,14 +790,50 @@ class _StepEmitter:
 
     # --- Dispatch ---------------------------------------------------------------------------
 
+    def _validate_external_io_not_tile_blocked(self) -> None:
+        flags = self._flags
+        in_span = (
+            self.step.input_span
+            if self.step.input_span is not None
+            else (self.step.input_spans[0] if self.step.input_spans else None)
+        )
+        if (
+            in_span is not None
+            and int(in_span.buffer_slot) == int(BUFFER_SLOT_INPUT)
+            and (flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+            and (flags & int(LayerFlags.IM2COL_NEEDED)) == 0
+        ):
+            raise PlanEmitterError(
+                f"Layer '{self.step.name}' attempts to bind external graph input "
+                f"(slot {BUFFER_SLOT_INPUT}) with TILE_BLOCKED_IN (ADR-0026 bans external "
+                "host tile-blocked IO views).",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+                details={"layer": self.step.name, "slot": int(BUFFER_SLOT_INPUT)},
+            )
+        if (
+            self.step.output_span is not None
+            and int(self.step.output_span.buffer_slot) == int(BUFFER_SLOT_OUTPUT)
+            and (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
+        ):
+            raise PlanEmitterError(
+                f"Layer '{self.step.name}' attempts to bind external graph output "
+                f"(slot {BUFFER_SLOT_OUTPUT}) with TILE_BLOCKED_OUT (ADR-0026 bans external "
+                "host tile-blocked IO views).",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+                details={"layer": self.step.name, "slot": int(BUFFER_SLOT_OUTPUT)},
+            )
+
     def emit(self) -> EmittedStepTemplates:
         if int(self.step.step_kind) != int(ps.StepKind.COMPUTE_HW):
             return EmittedStepTemplates(
                 templates=b"", relocs=(), op_type=self._op,
                 engine_id=int(self.step.engine_id), descriptor_count=0,
             )
+        self._validate_external_io_not_tile_blocked()
         op = self._op
-        if op in (int(OpType.GEMM), int(OpType.CONV2D)):
+        if bool(self.step.is_staging_copy):
+            self._emit_staging_copy_2d()
+        elif op in (int(OpType.GEMM), int(OpType.CONV2D)):
             self._emit_gemm_or_conv()
         elif op == int(OpType.DEPTHWISE_CONV2D):
             self._emit_dwconv()
@@ -1046,10 +1108,18 @@ class _StepEmitter:
         w_slot, w_base = self._weight_ref()
         epi_slot, epi_base = self._epilogue_ref()
         out_slot, out_base = self._output_ref()
-        in_space = self._space_of_slot(in_slot, "input")
+        in_space = self._operand_space(
+            in_slot,
+            onchip_bit=0 if im2col_nd else int(LAYER_SPACE_IN_ONCHIP),
+            what="input",
+        )
         w_space = self._space_of_slot(w_slot, "weight")
         epi_space = self._space_of_slot(epi_slot, "epilogue")
-        out_space = self._space_of_slot(out_slot, "output")
+        out_space = self._operand_space(
+            out_slot,
+            onchip_bit=int(LAYER_SPACE_OUT_ONCHIP),
+            what="output",
+        )
         if fused:
             epi_rec_b = (n_padded * CHANNEL_EPILOGUE_BYTES) if per_ch else CHANNEL_EPILOGUE_BYTES
             lut_slot, lut_off = self._lut_ref(epi_rec_b)
@@ -1227,10 +1297,14 @@ class _StepEmitter:
         sp_inner = n_tiles if sp_m_out else m_tiles
         out_w = int(desc.out_w) if int(desc.out_w) > 0 else 1
 
-        in_space = self._space_of_slot(in_slot, "input")
+        in_space = self._operand_space(
+            in_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="input"
+        )
         w_space = self._space_of_slot(w_slot, "weight")
         epi_space = self._space_of_slot(epi_slot, "epilogue")
-        out_space = self._space_of_slot(out_slot, "output")
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="output"
+        )
         lut_space = self._space_of_slot(lut_slot, "lut") if fused else int(AddrSpaceID.RAW)
 
         first_sp = True
@@ -1356,10 +1430,16 @@ class _StepEmitter:
             out_dtype=pre_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=in_tb, reuse_lut=False,
         )
-        in_space = self._space_of_slot(in_slot, "input")
+        in_space = self._operand_space(
+            in_slot,
+            onchip_bit=0 if im2col_nd else int(LAYER_SPACE_IN_ONCHIP),
+            what="input",
+        )
         w_space = self._space_of_slot(w_slot, "weight")
         epi_space = self._space_of_slot(epi_slot, "epilogue")
-        out_space = self._space_of_slot(out_slot, "output")
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="output"
+        )
         lut_space = self._space_of_slot(lut_slot, "lut") if fused else int(AddrSpaceID.RAW)
 
         self._invalidate_caches()
@@ -1500,10 +1580,14 @@ class _StepEmitter:
             lut_space = self._space_of_slot(lut_slot, "lut")
         else:
             lut_slot, lut_off, lut_space = epi_slot, 0, int(AddrSpaceID.RAW)
-        in_space = self._space_of_slot(in_slot, "input")
+        in_space = self._operand_space(
+            in_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="input"
+        )
         w_space = self._space_of_slot(w_slot, "weight")
         epi_space = self._space_of_slot(epi_slot, "epilogue")
-        out_space = self._space_of_slot(out_slot, "output")
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="output"
+        )
         out_w = int(desc.out_w) if int(desc.out_w) > 0 else 1
         self._invalidate_caches()
         for nt in range(n_tiles):
@@ -1634,9 +1718,13 @@ class _StepEmitter:
             lut_space = self._space_of_slot(lut_slot, "lut")
         else:
             lut_slot, lut_off, lut_space = epi_slot, 0, int(AddrSpaceID.RAW)
-        in_space = self._space_of_slot(in_slot, "input")
+        in_space = self._operand_space(
+            in_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="input"
+        )
         epi_space = self._space_of_slot(epi_slot, "epilogue")
-        out_space = self._space_of_slot(out_slot, "output")
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="output"
+        )
         out_w = int(desc.out_w) if int(desc.out_w) > 0 else 1
         self._invalidate_caches()
         for nt in range(n_tiles):
@@ -1769,10 +1857,16 @@ class _StepEmitter:
             lut_space = self._space_of_slot(lut_slot, "lut")
         else:
             lut_slot, lut_off, lut_space = epi_slot, 0, int(AddrSpaceID.RAW)
-        a_space = self._space_of_slot(a_slot, "bmm A")
-        b_space = self._space_of_slot(b_slot, "bmm B")
+        a_space = self._operand_space(
+            a_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="bmm A"
+        )
+        b_space = self._operand_space(
+            b_slot, onchip_bit=int(LAYER_SPACE_IN2_ONCHIP), what="bmm B"
+        )
         epi_space = self._space_of_slot(epi_slot, "epilogue")
-        out_space = self._space_of_slot(out_slot, "output")
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="output"
+        )
         epi_mode = 1 if per_ch else 2  # STD / BMM_SCALAR
         self._invalidate_caches()
         for bi in range(batch):
@@ -1870,8 +1964,12 @@ class _StepEmitter:
         dst_str = dl.dst_stride(desc, self.cfg)
         in_slot, in_base = self._input_ref()
         out_slot, out_base = self._output_ref()
-        in_space = self._space_of_slot(in_slot, "input")
-        out_space = self._space_of_slot(out_slot, "output")
+        in_space = self._operand_space(
+            in_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="input"
+        )
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="output"
+        )
         if subop == TRANSPOSE_SUBOP_MAT2D:
             tm, tn = self.tm, self.tn
             batch, _in_rows, _out_rows = _require_transpose_dims(desc)
@@ -2038,10 +2136,16 @@ class _StepEmitter:
         in2_slot, in2_base = self._input2_ref()
         epi_slot, epi_base = self._epilogue_ref()
         out_slot, out_base = self._output_ref()
-        in_space = self._space_of_slot(in_slot, "in1")
-        in2_space = self._space_of_slot(in2_slot, "in2")
+        in_space = self._operand_space(
+            in_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="in1"
+        )
+        in2_space = self._operand_space(
+            in2_slot, onchip_bit=int(LAYER_SPACE_IN2_ONCHIP), what="in2"
+        )
         epi_space = self._space_of_slot(epi_slot, "epilogue")
-        out_space = self._space_of_slot(out_slot, "output")
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="output"
+        )
         self._invalidate_caches()
         r0 = 0
         while r0 < num_rows:
@@ -2142,8 +2246,12 @@ class _StepEmitter:
             in_dtype=0, w_dtype=0, m_valid=0, out_dtype=0,
             fused_lut=False, asym_w_zp=False, modifier_flag=False, spatial_im2col=False,
         )
-        in_space = self._space_of_slot(in_slot, "lut input")
-        out_space = self._space_of_slot(out_slot, "lut output")
+        in_space = self._operand_space(
+            in_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="lut input"
+        )
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="lut output"
+        )
         lut_space = self._space_of_slot(lut_slot, "lut table")
         r0 = 0
         num_rows = max(1, int(num_rows))
@@ -2223,9 +2331,13 @@ class _StepEmitter:
         in_slot, in_base = self._input_ref()
         epi_slot, epi_base = self._epilogue_ref()
         out_slot, out_base = self._output_ref()
-        in_space = self._space_of_slot(in_slot, "input")
+        in_space = self._operand_space(
+            in_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="input"
+        )
         epi_space = self._space_of_slot(epi_slot, "epilogue")
-        out_space = self._space_of_slot(out_slot, "output")
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="output"
+        )
         r0 = 0
         while r0 < num_rows:
             r_chunk = min(CMD_MAX_STREAM_ROWS, num_rows - r0)
@@ -2308,9 +2420,13 @@ class _StepEmitter:
         in_slot, in_base = self._input_ref()
         epi_slot, epi_base = self._epilogue_ref()
         out_slot, out_base = self._output_ref()
-        in_space = self._space_of_slot(in_slot, "input")
+        in_space = self._operand_space(
+            in_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="input"
+        )
         epi_space = self._space_of_slot(epi_slot, "epilogue")
-        out_space = self._space_of_slot(out_slot, "output")
+        out_space = self._operand_space(
+            out_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="output"
+        )
         seq_rows_per_head = int(desc.out_w) if int(desc.out_w) > 0 else 1
 
         def emit_one(
@@ -2392,6 +2508,8 @@ class _StepEmitter:
         num_rows: int, row_bytes: int,
         src_stride: int, dst_stride: int,
         what: str,
+        src_onchip_bit: int = int(LAYER_SPACE_IN_ONCHIP),
+        dst_onchip_bit: int = int(LAYER_SPACE_OUT_ONCHIP),
     ) -> None:
         if row_bytes <= 0 or (row_bytes % self.dma_bytes) != 0:
             raise PlanEmitterError(
@@ -2407,8 +2525,8 @@ class _StepEmitter:
             in_dtype=0, w_dtype=0, m_valid=0, out_dtype=0,
             fused_lut=False, asym_w_zp=False, modifier_flag=False, spatial_im2col=False,
         )
-        in_space = self._space_of_slot(src_slot, "dma src")
-        out_space = self._space_of_slot(dst_slot, "dma dst")
+        in_space = self._operand_space(src_slot, onchip_bit=src_onchip_bit, what="dma src")
+        out_space = self._operand_space(dst_slot, onchip_bit=dst_onchip_bit, what="dma dst")
         r0 = 0
         while r0 < num_rows:
             r_chunk = min(CMD_MAX_STREAM_ROWS, num_rows - r0)
@@ -2460,7 +2578,9 @@ class _StepEmitter:
             in_dtype=0, w_dtype=0, m_valid=0, out_dtype=0,
             fused_lut=False, asym_w_zp=False, modifier_flag=False, spatial_im2col=False,
         )
-        out_space = self._space_of_slot(dst_slot, "dma fill dst")
+        out_space = self._operand_space(
+            dst_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="dma fill dst"
+        )
         r0 = 0
         while r0 < num_rows:
             r_chunk = min(CMD_MAX_STREAM_ROWS, num_rows - r0)
@@ -2518,8 +2638,12 @@ class _StepEmitter:
             in_dtype=0, w_dtype=0, m_valid=0, out_dtype=0,
             fused_lut=False, asym_w_zp=False, modifier_flag=False, spatial_im2col=False,
         )
-        in_space = self._space_of_slot(src_slot, "resize src")
-        out_space = self._space_of_slot(dst_slot, "resize dst")
+        in_space = self._operand_space(
+            src_slot, onchip_bit=int(LAYER_SPACE_IN_ONCHIP), what="resize src"
+        )
+        out_space = self._operand_space(
+            dst_slot, onchip_bit=int(LAYER_SPACE_OUT_ONCHIP), what="resize dst"
+        )
         relocs = [
             (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), src_slot, src_base),
             (int(pp.HW_TILE_DESC_OFFSET_OUT_BASE), dst_slot, dst_base),
@@ -2555,6 +2679,9 @@ class _StepEmitter:
         num_rows: int, row_bytes: int,
         src_stride: int, dst_stride: int, vocab_rows: int,
         what: str,
+        src_onchip_bit: int = 0,
+        idx_onchip_bit: int = 0,
+        dst_onchip_bit: int = int(LAYER_SPACE_OUT_ONCHIP),
     ) -> None:
         if row_bytes <= 0 or (row_bytes % self.dma_bytes) != 0:
             raise PlanEmitterError(
@@ -2574,9 +2701,9 @@ class _StepEmitter:
             in_dtype=0, w_dtype=0, m_valid=0, out_dtype=0,
             fused_lut=False, asym_w_zp=False, modifier_flag=False, spatial_im2col=False,
         )
-        in_space = self._space_of_slot(src_slot, "gather src")
-        idx_space = self._space_of_slot(indices_slot, "gather indices")
-        out_space = self._space_of_slot(dst_slot, "gather dst")
+        in_space = self._operand_space(src_slot, onchip_bit=src_onchip_bit, what="gather src")
+        idx_space = self._operand_space(indices_slot, onchip_bit=idx_onchip_bit, what="gather indices")
+        out_space = self._operand_space(dst_slot, onchip_bit=dst_onchip_bit, what="gather dst")
         r0 = 0
         while r0 < num_rows:
             r_chunk = min(max_gath_chk, num_rows - r0)
@@ -2608,6 +2735,197 @@ class _StepEmitter:
             }
             self._add_desc(fields, relocs, what=what)
             r0 += r_chunk
+
+    def _emit_staging_copy_2d(self) -> None:
+        """Emit strictly 1 contiguous row-major ``DMA_2D_OP / COPY_2D`` descriptor for ONCHIP staging."""
+        desc = self.desc
+        op = self._op
+        if op not in (int(OpType.SLICE), int(OpType.CONCAT)):
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' has invalid op_type={op}; "
+                "ADR-0026 restricts standalone COPY_2D staging to OpType.SLICE or OpType.CONCAT.",
+                code="INVALID_STAGING_COPY_OP",
+                details={"layer": self.step.name, "op_type": op},
+            )
+        direction = str(self.step.staging_direction)
+        if direction not in ("copy_in", "copy_out"):
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' has invalid staging_direction={direction!r}.",
+                code="INVALID_STAGING_DIRECTION",
+                details={"layer": self.step.name, "direction": direction},
+            )
+        is_copy_in = direction == "copy_in"
+        forbidden_flags = (
+            int(LayerFlags.FUSED_LUT)
+            | int(LayerFlags.TILE_BLOCKED_IN)
+            | int(LayerFlags.TILE_BLOCKED_OUT)
+            | int(LayerFlags.STRIDED_IN)
+            | int(LayerFlags.STRIDED_OUT)
+            | int(LayerFlags.PAD64_IN)
+            | int(LayerFlags.PAD64_OUT)
+        )
+        if (self._flags & forbidden_flags) != 0:
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' has forbidden non-contiguous/tile-blocked "
+                f"layer flags 0x{self._flags:X}.",
+                code="SCATTER_COPY2D_FORBIDDEN",
+                details={"layer": self.step.name, "flags": int(self._flags)},
+            )
+        in_slot, in_base = self._input_ref()
+        out_slot, out_base = self._output_ref()
+        expected_in_slot = int(BUFFER_SLOT_INPUT if is_copy_in else BUFFER_SLOT_ARENA)
+        expected_out_slot = int(BUFFER_SLOT_ARENA if is_copy_in else BUFFER_SLOT_OUTPUT)
+        if in_slot != expected_in_slot or out_slot != expected_out_slot:
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' ({direction}) slots "
+                f"in={in_slot}, out={out_slot} do not match expected in={expected_in_slot}, "
+                f"out={expected_out_slot}.",
+                code="STAGING_SLOT_SPACE_MISMATCH",
+                details={
+                    "layer": self.step.name,
+                    "direction": direction,
+                    "in_slot": in_slot,
+                    "out_slot": out_slot,
+                },
+            )
+        in_oc_bit = (int(desc.out_dtype) & int(LAYER_SPACE_IN_ONCHIP)) != 0
+        out_oc_bit = (int(desc.out_dtype) & int(LAYER_SPACE_OUT_ONCHIP)) != 0
+        if is_copy_in and (in_oc_bit or not out_oc_bit):
+            raise PlanEmitterError(
+                f"COPY_IN staging step '{self.step.name}' must set LAYER_SPACE_OUT_ONCHIP only.",
+                code="STAGING_SLOT_SPACE_MISMATCH",
+            )
+        if (not is_copy_in) and ((not in_oc_bit) or out_oc_bit):
+            raise PlanEmitterError(
+                f"COPY_OUT staging step '{self.step.name}' must set LAYER_SPACE_IN_ONCHIP only.",
+                code="STAGING_SLOT_SPACE_MISMATCH",
+            )
+        spec = self.step.staging_copy_spec
+        if spec is not None:
+            if int(getattr(spec, "copy_descriptors", 1)) != 1:
+                raise PlanEmitterError(
+                    f"Staging COPY_2D step '{self.step.name}' requests "
+                    f"{getattr(spec, 'copy_descriptors', None)} descriptors (strictly 1 allowed).",
+                    code="SCATTER_COPY2D_FORBIDDEN",
+                )
+            if not bool(getattr(spec, "contiguous_row_major", True)):
+                raise PlanEmitterError(
+                    f"Staging COPY_2D step '{self.step.name}' must be contiguous row-major.",
+                    code="SCATTER_COPY2D_FORBIDDEN",
+                )
+            if bool(getattr(spec, "uses_op_set_base", False)):
+                raise PlanEmitterError(
+                    f"Staging COPY_2D step '{self.step.name}' cannot use OP_SET_BASE on ONCHIP.",
+                    code="SET_BASE_ONCHIP_UNSUPPORTED",
+                )
+            if bool(getattr(spec, "requires_host_copy", False)) or bool(
+                getattr(spec, "requires_host_pointer", False)
+            ):
+                raise PlanEmitterError(
+                    f"Staging COPY_2D step '{self.step.name}' forbids host copy/pointer.",
+                    code="STAGING_HOST_COPY_FORBIDDEN",
+                )
+            if (
+                int(getattr(spec, "src_layout_kind", int(ps.LayoutKind.RAW)))
+                == int(ps.LayoutKind.TILED_BLOCKED)
+                or int(getattr(spec, "dst_layout_kind", int(ps.LayoutKind.RAW)))
+                == int(ps.LayoutKind.TILED_BLOCKED)
+            ):
+                raise PlanEmitterError(
+                    f"Staging COPY_2D step '{self.step.name}' forbids LayoutKind.TILED_BLOCKED (2).",
+                    code="LAYOUT_KIND_TILED_BLOCKED_FORBIDDEN",
+                )
+        in_rows = int(desc.in_h) * int(desc.in_w)
+        out_rows = int(desc.out_h) * int(desc.out_w)
+        if in_rows <= 0 or out_rows != in_rows:
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' invalid row geometry "
+                f"in_rows={in_rows}, out_rows={out_rows}.",
+                code="DMA_GEOMETRY",
+            )
+        if out_rows > CMD_MAX_STREAM_ROWS:
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' num_rows={out_rows} exceeds single "
+                f"descriptor cap {CMD_MAX_STREAM_ROWS} (scatter >1 COPY_2D descriptors forbidden).",
+                code="SCATTER_COPY2D_FORBIDDEN",
+                details={"layer": self.step.name, "num_rows": out_rows},
+            )
+        row_bytes = (
+            int(self.step.in_row_stride_bytes)
+            if int(self.step.in_row_stride_bytes) > 0
+            else int(desc.in_c)
+        )
+        out_stride_step = (
+            int(self.step.out_row_stride_bytes)
+            if int(self.step.out_row_stride_bytes) > 0
+            else row_bytes
+        )
+        if (
+            row_bytes <= 0
+            or int(desc.in_c) != row_bytes
+            or int(desc.out_c) != row_bytes
+            or out_stride_step != row_bytes
+            or (row_bytes % self.dma_bytes) != 0
+        ):
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' requires contiguous DMA-aligned "
+                f"row_bytes={row_bytes} (in_c={desc.in_c}, out_c={desc.out_c}, "
+                f"out_stride={out_stride_step}, dma_bytes={self.dma_bytes}).",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
+        if spec is not None:
+            if (
+                int(spec.num_rows) != out_rows
+                or int(spec.row_bytes) != row_bytes
+                or int(spec.src_row_stride_bytes) != row_bytes
+                or int(spec.dst_row_stride_bytes) != row_bytes
+            ):
+                raise PlanEmitterError(
+                    f"Staging COPY_2D step '{self.step.name}' geometry mismatches staging_copy_spec.",
+                    code="SCATTER_COPY2D_FORBIDDEN",
+                )
+        if HWFeature.POINTWISE not in self.cfg.features:
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' requires HWFeature.POINTWISE.",
+                code="MISSING_POINTWISE_FEATURE",
+            )
+        onchip_off = out_base if is_copy_in else in_base
+        total_bytes = out_rows * row_bytes
+        if int(self.cfg.onchip_arena_bytes) <= 0 or (
+            int(onchip_off) + int(total_bytes) > int(self.cfg.onchip_arena_bytes)
+        ):
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' ONCHIP range "
+                f"[{onchip_off}, {onchip_off + total_bytes}) exceeds target "
+                f"onchip_arena_bytes={int(self.cfg.onchip_arena_bytes)}.",
+                code="ONCHIP_CAPACITY_EXCEEDED",
+                details={
+                    "layer": self.step.name,
+                    "onchip_offset": int(onchip_off),
+                    "total_bytes": int(total_bytes),
+                    "onchip_arena_bytes": int(self.cfg.onchip_arena_bytes),
+                },
+            )
+        before_count = self._desc_count
+        self._emit_dma_copy_2d(
+            src_slot=in_slot,
+            src_base=in_base,
+            dst_slot=out_slot,
+            dst_base=out_base,
+            num_rows=out_rows,
+            row_bytes=row_bytes,
+            src_stride=row_bytes,
+            dst_stride=row_bytes,
+            src_onchip_bit=int(LAYER_SPACE_IN_ONCHIP),
+            dst_onchip_bit=int(LAYER_SPACE_OUT_ONCHIP),
+            what=f"{self.step.name}.staging_copy2d",
+        )
+        if self._desc_count - before_count != 1:
+            raise PlanEmitterError(
+                f"Staging COPY_2D step '{self.step.name}' emitted "
+                f"{self._desc_count - before_count} descriptors; strictly 1 required.",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
 
     def _emit_concat(self) -> None:
         desc = self.desc
@@ -2764,14 +3082,17 @@ class _StepEmitter:
             src_slot, src_base = w_slot, w_base
             src_stride = int(desc.k_padded) if int(desc.k_padded) > 0 else row_bytes
             idx_slot, idx_base = in_slot, in_base
+            src_oc_bit, idx_oc_bit = 0, int(LAYER_SPACE_IN_ONCHIP)
         elif r0 & GATHER_R0_CONST_INDICES:
             src_slot, src_base = in_slot, in_base
             src_stride = s1_str
             idx_slot, idx_base = w_slot, w_base
+            src_oc_bit, idx_oc_bit = int(LAYER_SPACE_IN_ONCHIP), 0
         else:
             src_slot, src_base = in_slot, in_base
             src_stride = s1_str
             idx_slot, idx_base = self._input2_ref()
+            src_oc_bit, idx_oc_bit = int(LAYER_SPACE_IN_ONCHIP), int(LAYER_SPACE_IN2_ONCHIP)
         self._emit_dma_gather_rows(
             src_slot=src_slot, src_base=src_base,
             indices_slot=idx_slot, indices_base=idx_base,
@@ -2779,11 +3100,89 @@ class _StepEmitter:
             num_rows=out_rows, row_bytes=row_bytes,
             src_stride=src_stride, dst_stride=hw_out_str,
             vocab_rows=vocab_rows,
+            src_onchip_bit=src_oc_bit,
+            idx_onchip_bit=idx_oc_bit,
+            dst_onchip_bit=int(LAYER_SPACE_OUT_ONCHIP),
             what=f"{self.step.name}.gather",
         )
 
 
 # Public Step / Plan Emission API ------------------------------------------------------------------
+
+def validate_normalized_plan_for_emission(normalized_plan: NormalizedPlan) -> None:
+    """Validate ADR-0026 layout/IO/staging emission invariants on a ``NormalizedPlan``."""
+    if not isinstance(normalized_plan, NormalizedPlan):
+        raise TypeError(
+            f"normalized_plan must be NormalizedPlan, got {type(normalized_plan).__name__}."
+        )
+    for t_idx, tensor in enumerate(normalized_plan.tensors):
+        if int(tensor.layout_kind) == int(ps.LayoutKind.TILED_BLOCKED):
+            tname = (
+                normalized_plan.tensor_names[t_idx]
+                if t_idx < len(normalized_plan.tensor_names)
+                else f"tensor_{t_idx}"
+            )
+            raise PlanEmitterError(
+                f"Tensor '{tname}' uses forbidden LayoutKind.TILED_BLOCKED (2); "
+                "internal tile-blocked roots must use LayerFlags.TILE_BLOCKED_OUT/IN with RAW/ONCHIP.",
+                code="LAYOUT_KIND_TILED_BLOCKED_FORBIDDEN",
+                details={"tensor_index": int(t_idx), "tensor_name": str(tname)},
+            )
+    for role, indices, expected_slot in (
+        ("input", normalized_plan.input_tensor_indices, int(BUFFER_SLOT_INPUT)),
+        ("output", normalized_plan.output_tensor_indices, int(BUFFER_SLOT_OUTPUT)),
+    ):
+        for t_idx in indices:
+            tensor = normalized_plan.tensors[int(t_idx)]
+            tname = (
+                normalized_plan.tensor_names[int(t_idx)]
+                if int(t_idx) < len(normalized_plan.tensor_names)
+                else f"tensor_{int(t_idx)}"
+            )
+            if int(tensor.layout_kind) == int(ps.LayoutKind.ONCHIP):
+                raise PlanEmitterError(
+                    f"External graph-{role} tensor '{tname}' cannot use LayoutKind.ONCHIP "
+                    f"(must remain host-visible DDR slot {expected_slot}).",
+                    code="EXTERNAL_IO_ONCHIP_FORBIDDEN",
+                    details={"tensor_index": int(t_idx), "tensor_name": str(tname)},
+                )
+            if not tensor.spans or int(tensor.spans[0].buffer_slot) != expected_slot:
+                got_slot = int(tensor.spans[0].buffer_slot) if tensor.spans else -1
+                raise PlanEmitterError(
+                    f"External graph-{role} tensor '{tname}' must reside on slot {expected_slot}, "
+                    f"got slot {got_slot}.",
+                    code="INVALID_EXTERNAL_SLOT",
+                    details={
+                        "tensor_index": int(t_idx),
+                        "tensor_name": str(tname),
+                        "slot": got_slot,
+                        "expected_slot": expected_slot,
+                    },
+                )
+    seen_staging_roots: set[tuple[str, str]] = set()
+    for s_idx, step in enumerate(normalized_plan.steps):
+        if not bool(step.is_staging_copy):
+            continue
+        if int(step.step_kind) != int(ps.StepKind.COMPUTE_HW):
+            raise PlanEmitterError(
+                f"Staging COPY_2D step {s_idx} ('{step.name}') must be StepKind.COMPUTE_HW.",
+                code="INVALID_STAGING_COPY_OP",
+            )
+        if int(step.op_type) not in (int(OpType.SLICE), int(OpType.CONCAT)):
+            raise PlanEmitterError(
+                f"Staging COPY_2D step {s_idx} ('{step.name}') op_type={step.op_type} "
+                "must be OpType.SLICE or OpType.CONCAT.",
+                code="INVALID_STAGING_COPY_OP",
+            )
+        key = (str(step.staging_direction), str(step.staging_root_name))
+        if key in seen_staging_roots:
+            raise PlanEmitterError(
+                f"Duplicate staging COPY_2D step for ({key[0]}, {key[1]!r}); "
+                "strictly 1 contiguous COPY_2D step per staged root is allowed.",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
+        seen_staging_roots.add(key)
+
 
 def emit_step_templates(
     step: NormalizedStep,
@@ -2793,6 +3192,7 @@ def emit_step_templates(
     binding_mode: str = "base_reg",
     buffer_sizes: Sequence[int] | None = None,
     ddr_arena_slot: int = BUFFER_SLOT_ARENA,
+    emit_onchip_space: bool | None = None,
 ) -> EmittedStepTemplates:
     """Emit address-free ``HWTileDesc`` templates + relocs for one normalized step.
 
@@ -2800,7 +3200,11 @@ def emit_step_templates(
     (default) emits only width-32 ``BASE_PLUS_OFFSET`` relocation entries.  With
     ``binding_mode="op_set_base"``, width-64 ``OP_SET_BASE`` pseudo-descriptors
     are inserted before the first TILE template that depends on each operand
-    address space.
+    address space.  When ``emit_onchip_space`` is ``True`` (or ``None``, the
+    default for direct calls and ADR-0026 placement plans), ONCHIP operands
+    encode ``AddrSpaceID.ONCHIP (7)`` directly in ``addr_space_cfg``; passing
+    ``emit_onchip_space=False`` preserves legacy slot-space encoding for
+    non-placement plans (staging ``COPY_2D`` steps always encode space 7).
     """
     if not isinstance(step, NormalizedStep):
         raise TypeError(f"step must be NormalizedStep, got {type(step).__name__}.")
@@ -2811,9 +3215,11 @@ def emit_step_templates(
             f"Unsupported binding_mode {binding_mode!r}; expected 'base_reg' or 'op_set_base'.",
             code="BINDING_MODE",
         )
+    if binding_mode == "op_set_base" and int(step.step_kind) == int(ps.StepKind.COMPUTE_HW):
+        _reject_op_set_base_onchip_or_mixed(step, buffer_sizes)
     emitter = _StepEmitter(
         step, hw_config, max_k_chunk=max_k_chunk, buffer_sizes=buffer_sizes,
-        ddr_arena_slot=ddr_arena_slot,
+        ddr_arena_slot=ddr_arena_slot, emit_onchip_space=emit_onchip_space,
     )
     emitted = emitter.emit()
     if binding_mode == "op_set_base" and emitted.template_count > 0:
@@ -2849,9 +3255,9 @@ def emit_plan_templates(
     binding_mode: str = "base_reg",
 ) -> tuple[EmittedStepTemplates, ...]:
     """Emit templates/relocs for all steps of a ``NormalizedPlan`` in order."""
-    if not isinstance(normalized_plan, NormalizedPlan):
-        raise TypeError(f"normalized_plan must be NormalizedPlan, got {type(normalized_plan).__name__}.")
+    validate_normalized_plan_for_emission(normalized_plan)
     buffer_sizes = tuple(int(b.size) for b in normalized_plan.buffers)
+    emit_onchip_space = getattr(normalized_plan, "activation_placement", None) is not None
     return tuple(
         emit_step_templates(
             step,
@@ -2860,6 +3266,7 @@ def emit_plan_templates(
             binding_mode=binding_mode,
             buffer_sizes=buffer_sizes,
             ddr_arena_slot=int(getattr(normalized_plan, "arena_ddr_slot", BUFFER_SLOT_ARENA)),
+            emit_onchip_space=emit_onchip_space,
         )
         for step in normalized_plan.steps
     )
@@ -2978,7 +3385,7 @@ def _reject_op_set_base_onchip_or_mixed(
     spans.extend(step.input_spans)
     spans.append(step.output_span)
     slots = {int(sp.buffer_slot) for sp in spans if sp is not None}
-    if onchip_bits != 0 or BUFFER_SLOT_ARENA_DDR in slots or any(s >= 6 for s in slots):
+    if bool(step.is_staging_copy) or onchip_bits != 0 or BUFFER_SLOT_ARENA_DDR in slots or any(s >= 6 for s in slots):
         raise PlanEmitterError(
             f"Layer '{step.name}' binding_mode='op_set_base' is unsupported for ONCHIP/mixed-slot "
             "plans (ONCHIP space 7 and slot-6/shared-ARENA-space bindings cannot be encoded by "
@@ -2988,6 +3395,7 @@ def _reject_op_set_base_onchip_or_mixed(
                 "step": str(step.name),
                 "slots": sorted(int(s) for s in slots),
                 "onchip_bits": int(onchip_bits),
+                "is_staging_copy": bool(step.is_staging_copy),
             },
         )
     if buffer_sizes is not None and len(buffer_sizes) > BUFFER_SLOT_COUNT:
@@ -3269,6 +3677,7 @@ __all__ = [
     "DEFAULT_MAX_K_CHUNK",
     "emit_step_templates",
     "emit_plan_templates",
+    "validate_normalized_plan_for_emission",
     "make_op_set_base_template",
     "emit_op_set_base_template",
     "build_op_set_base_templates",

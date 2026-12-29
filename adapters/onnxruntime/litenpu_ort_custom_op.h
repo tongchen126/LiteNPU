@@ -65,6 +65,11 @@ extern "C" {
 #define LITENPU_ORT_OUT_MAP_SLICE_AXIS 1
 #define LITENPU_ORT_OUT_MAP_TUPLE_LEN  5u
 
+/* Canonical `LiteNPUSubgraph` multi-M tier limits (G-04 contract). */
+#define LITENPU_ORT_DEFAULT_MAX_M_TIERS 4u /* Default cap including M=1 base */
+#define LITENPU_ORT_HARD_MAX_M_TIERS    8u /* Hard cap including M=1 base */
+#define LITENPU_ORT_MAX_PREFILL_TIERS   (LITENPU_ORT_HARD_MAX_M_TIERS - 1u)
+
 /* Bound on idle pooled request contexts retained per kernel (excess slots are trimmed on return). */
 #ifndef LITENPU_ORT_MAX_IDLE_SLOTS
 #define LITENPU_ORT_MAX_IDLE_SLOTS 4u
@@ -187,9 +192,12 @@ struct OrtApi {
     LITENPU_ORT_PAD(074); LITENPU_ORT_PAD(075); LITENPU_ORT_PAD(076); LITENPU_ORT_PAD(077);
     /* Slot 78 */
     OrtStatus   *(ORT_API_CALL *GetAllocatorWithDefaultOptions)(OrtAllocator **out);
-    /* Slots 79..85 */
+    /* Slots 79..84 */
     LITENPU_ORT_PAD(079); LITENPU_ORT_PAD(080); LITENPU_ORT_PAD(081); LITENPU_ORT_PAD(082);
-    LITENPU_ORT_PAD(083); LITENPU_ORT_PAD(084); LITENPU_ORT_PAD(085);
+    LITENPU_ORT_PAD(083); LITENPU_ORT_PAD(084);
+    /* Slot 85: KernelInfo float attr */
+    OrtStatus   *(ORT_API_CALL *KernelInfoGetAttribute_float)(
+        const OrtKernelInfo *info, const char *name, float *out);
     /* Slot 86: KernelInfo int64 attr */
     OrtStatus   *(ORT_API_CALL *KernelInfoGetAttribute_int64)(
         const OrtKernelInfo *info, const char *name, int64_t *out);
@@ -234,7 +242,9 @@ struct OrtApi {
     LITENPU_ORT_PAD(150); LITENPU_ORT_PAD(151); LITENPU_ORT_PAD(152); LITENPU_ORT_PAD(153);
     LITENPU_ORT_PAD(154); LITENPU_ORT_PAD(155); LITENPU_ORT_PAD(156); LITENPU_ORT_PAD(157);
     LITENPU_ORT_PAD(158); LITENPU_ORT_PAD(159); LITENPU_ORT_PAD(160); LITENPU_ORT_PAD(161);
-    LITENPU_ORT_PAD(162);
+    /* Slot 162: KernelInfo float array attr */
+    OrtStatus   *(ORT_API_CALL *KernelInfoGetAttributeArray_float)(
+        const OrtKernelInfo *info, const char *name, float *out, size_t *size);
     /* Slot 163: KernelInfo int64 array attr */
     OrtStatus   *(ORT_API_CALL *KernelInfoGetAttributeArray_int64)(
         const OrtKernelInfo *info, const char *name, int64_t *out, size_t *size);
@@ -320,6 +330,38 @@ LITENPU_API int litenpu_ort_custom_op_create(
     litenpu_fallback_policy_t  fallback_policy,
     litenpu_ort_kernel_t     **kernel_out);
 
+/*
+ * File-backed (`mmap`, `copy_pkg_blob = false`) direct C kernel creation with
+ * optional shared-weights donor (`litenpu_model_load_buffer_shared`). When
+ * `donor_kernel` is non-NULL, the borrower retains a reference on the donor's
+ * refcounted read-only file mapping so donor and borrower may be destroyed in
+ * arbitrary order without UAF or leaks.
+ */
+LITENPU_API int litenpu_ort_custom_op_create_from_file_shared(
+    const char                 *device_uri,
+    const char                 *pkg_path,
+    litenpu_fallback_policy_t   fallback_policy,
+    const litenpu_ort_kernel_t *donor_kernel,
+    litenpu_ort_kernel_t      **kernel_out);
+
+/*
+ * File-backed (`mmap`, `copy_pkg_blob = false`) multi-M tier kernel creation
+ * with lazy on-demand tier loading and shared-weights BO borrowing from the
+ * base M=1 decode package. `prefill_tier_rows` must be strictly ascending
+ * integers >= 2 (`num_prefill_tiers <= LITENPU_ORT_MAX_PREFILL_TIERS`); each
+ * `prefill_tier_paths[t]` must be a valid relative path resolved under
+ * `pkg_dir` (or `LITENPU_ORT_PKG_DIR` when `pkg_dir` is NULL/empty).
+ */
+LITENPU_API int litenpu_ort_custom_op_create_mtier_files(
+    const char                *device_uri,
+    const char                *pkg_dir,
+    const char                *base_pkg_path,
+    const int64_t             *prefill_tier_rows,
+    const char *const         *prefill_tier_paths,
+    uint32_t                   num_prefill_tiers,
+    litenpu_fallback_policy_t  fallback_policy,
+    litenpu_ort_kernel_t     **kernel_out);
+
 LITENPU_API int litenpu_ort_custom_op_compute(
     litenpu_ort_kernel_t        *kernel,
     const litenpu_tensor_view_t *inputs,
@@ -351,6 +393,19 @@ LITENPU_API uint32_t    litenpu_ort_custom_op_num_inputs(const litenpu_ort_kerne
 LITENPU_API uint32_t    litenpu_ort_custom_op_num_outputs(const litenpu_ort_kernel_t *kernel);
 /* Diagnostic accessor: current retained idle slot count (always <= LITENPU_ORT_MAX_IDLE_SLOTS). */
 LITENPU_API uint32_t    litenpu_ort_custom_op_idle_slots(const litenpu_ort_kernel_t *kernel);
+/* Diagnostic accessors for multi-M tier lazy loading and model BO accounting. */
+LITENPU_API uint32_t    litenpu_ort_custom_op_num_prefill_tiers(const litenpu_ort_kernel_t *kernel);
+LITENPU_API uint32_t    litenpu_ort_custom_op_loaded_tiers_mask(const litenpu_ort_kernel_t *kernel);
+LITENPU_API uint32_t    litenpu_ort_custom_op_tier_rows(
+    const litenpu_ort_kernel_t *kernel,
+    uint32_t                    tier_idx);
+LITENPU_API uint64_t    litenpu_ort_custom_op_model_bo_bytes(const litenpu_ort_kernel_t *kernel);
+LITENPU_API uint64_t    litenpu_ort_custom_op_tier_model_bo_bytes(
+    const litenpu_ort_kernel_t *kernel,
+    uint32_t                    tier_idx);
+LITENPU_API int         litenpu_ort_custom_op_get_device_info(
+    const litenpu_ort_kernel_t *kernel,
+    litenpu_device_info_t      *info_out);
 
 LITENPU_API const OrtCustomOp *litenpu_ort_get_custom_op_descriptor(void);
 

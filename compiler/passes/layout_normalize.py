@@ -4,24 +4,42 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Layout-normalization prepare/validate pass.
+"""Layout-normalization prepare/validate pass (Phase 4 + ADR-0026 L2.2a).
 
-Phase 4 WP2 deliberately does not implement canonical v6 layout math here (WP3 owns
-`compiler/layout_normalize.py`). This explicit pipeline stage validates the target geometry /
-feature context against the lowering IR and records deterministic preparation diagnostics so the
-later passes consume a validated snapshot.
+Phase 4 WP2 deliberately keeps canonical v6 layout math in ``compiler/layout_normalize.py``.
+This explicit pipeline stage validates the target geometry / feature context against the
+lowering IR, records deterministic preparation diagnostics, and provides ADR-0026
+:class:`ActivationPlacementPlan` preparation/validation helpers for downstream v6 layout
+normalization (``layout_normalize_full``).
 """
 
 from __future__ import annotations
 
+from typing import Iterable, Sequence
+
 from litenpu.common import HWFeature, OpType
+from litenpu.compiler import plan_schema as ps
+from litenpu.compiler.geometry import geometry_for_hw
 from litenpu.compiler.lowering_context import (
     LoweringContext,
     LoweringIR,
     PassDiagnosticRecord,
     make_pass_diagnostic,
 )
-from litenpu.compiler.geometry import geometry_for_hw
+from litenpu.compiler.passes.activation_placement import (
+    ActivationPlacementError,
+    ActivationPlacementPlan,
+    ActivationPlacementPolicy,
+    ActivationRole,
+    plan_activation_placement,
+    validate_external_io_view,
+    validate_placement_plan,
+    validate_staging_copy_spec,
+)
+from litenpu.compiler.passes.concat_slice import resolve_alias_root
+
+
+_COPY2D_SINGLE_DESC_MAX_ROWS = 32768
 
 
 def validate_layout_prepare(ir: LoweringIR, ctx: LoweringContext) -> tuple[int, tuple[str, ...]]:
@@ -64,6 +82,124 @@ def validate_layout_prepare(ir: LoweringIR, ctx: LoweringContext) -> tuple[int, 
     return missing, notes
 
 
+def validate_activation_placement_for_ir(
+    ir: LoweringIR,
+    ctx: LoweringContext,
+    placement: ActivationPlacementPlan,
+) -> tuple[str, ...]:
+    """Validate an :class:`ActivationPlacementPlan` against ``LoweringIR`` and ``LoweringContext``."""
+    if not isinstance(ir, LoweringIR):
+        raise TypeError(f"validate_activation_placement_for_ir expects LoweringIR, got {type(ir).__name__}.")
+    if not isinstance(ctx, LoweringContext):
+        raise TypeError(
+            f"validate_activation_placement_for_ir expects LoweringContext, got {type(ctx).__name__}."
+        )
+    if not isinstance(placement, ActivationPlacementPlan):
+        raise TypeError(
+            f"validate_activation_placement_for_ir expects ActivationPlacementPlan, "
+            f"got {type(placement).__name__}."
+        )
+
+    validate_placement_plan(placement)
+    hw_config = ctx.hw_config
+    if int(placement.total_onchip_bytes) > int(hw_config.onchip_arena_bytes):
+        raise ActivationPlacementError(
+            f"ActivationPlacementPlan total_onchip_bytes={placement.total_onchip_bytes} exceeds "
+            f"target onchip_arena_bytes={hw_config.onchip_arena_bytes}.",
+            code="ONCHIP_CAPACITY_EXCEEDED",
+        )
+
+    alias_dict = dict(ir.alias_parent)
+    dma_bytes = max(1, int(hw_config.dma_bus_width) // 8)
+    in_roots = {resolve_alias_root(alias_dict, n) for n in ir.input_names}
+    out_roots = {resolve_alias_root(alias_dict, n) for n in ir.output_names}
+
+    for rname in sorted(in_roots):
+        dec = placement.root_decision(rname)
+        if dec is not None:
+            validate_external_io_view(
+                name=rname,
+                role=dec.role if dec.role == ActivationRole.STATE_INOUT else ActivationRole.GRAPH_INPUT,
+                buffer_slot=dec.buffer_slot,
+                space_id=dec.space_id,
+                layout_kind=dec.layout_kind,
+                tile_blocked=dec.is_tile_blocked,
+                host_visible=dec.host_visible,
+            )
+    for rname in sorted(out_roots - in_roots):
+        dec = placement.root_decision(rname)
+        if dec is not None:
+            validate_external_io_view(
+                name=rname,
+                role=dec.role if dec.role == ActivationRole.STATE_INOUT else ActivationRole.GRAPH_OUTPUT,
+                buffer_slot=dec.buffer_slot,
+                space_id=dec.space_id,
+                layout_kind=dec.layout_kind,
+                tile_blocked=dec.is_tile_blocked,
+                host_visible=dec.host_visible,
+            )
+    for rname, dec in sorted(placement.roots.items()):
+        if int(dec.layout_kind) == int(ps.LayoutKind.TILED_BLOCKED):
+            raise ActivationPlacementError(
+                f"Root '{rname}' uses forbidden LayoutKind.TILED_BLOCKED (2).",
+                code="LAYOUT_KIND_TILED_BLOCKED_FORBIDDEN",
+            )
+    for spec in placement.staging_copies:
+        validate_staging_copy_spec(spec, dma_bytes=dma_bytes)
+        if int(spec.num_rows) > _COPY2D_SINGLE_DESC_MAX_ROWS:
+            raise ActivationPlacementError(
+                f"Staging COPY_2D for '{spec.root_name}' num_rows={spec.num_rows} exceeds single "
+                f"descriptor cap {_COPY2D_SINGLE_DESC_MAX_ROWS}.",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
+        if HWFeature.POINTWISE not in hw_config.features:
+            raise ActivationPlacementError(
+                f"Staging COPY_2D for '{spec.root_name}' requires HWFeature.POINTWISE.",
+                code="MISSING_POINTWISE_FEATURE",
+            )
+
+    return (
+        f"placement_onchip_bytes={placement.total_onchip_bytes}",
+        f"placement_slot_count={placement.slot_count}",
+        f"placement_staging_copies={len(placement.staging_copies)}",
+        f"placement_tile_blocked_roots={len(placement.tile_blocked_roots)}",
+    )
+
+
+def prepare_activation_placement(
+    ir: LoweringIR,
+    ctx: LoweringContext,
+    *,
+    policy: ActivationPlacementPolicy | None = None,
+    state_inout_roots: Iterable[str] = (),
+    state_inout_pairs: Sequence[tuple[str, str]] = (),
+) -> ActivationPlacementPlan:
+    """Build and validate an :class:`ActivationPlacementPlan` from ``LoweringIR`` and ``LoweringContext``."""
+    validate_layout_prepare(ir, ctx)
+    pol = (
+        ActivationPlacementPolicy(enable_tile_blocked_internal=bool(ctx.allow_tile_blocked))
+        if policy is None
+        else policy
+    )
+    placement = plan_activation_placement(
+        list(ir.layers),
+        ir.tensor_copy(),
+        ir.input_names,
+        ir.output_names,
+        ctx.hw_config,
+        alias_parent=dict(ir.alias_parent),
+        strided_roots=set(ir.strided_roots),
+        pad64_roots=set(ir.pad64_roots),
+        tile_blocked_roots=set(ir.tile_blocked_roots),
+        reshaped_roots=set(ir.reshaped_roots),
+        state_inout_roots=state_inout_roots,
+        state_inout_pairs=state_inout_pairs,
+        policy=pol,
+    )
+    validate_activation_placement_for_ir(ir, ctx, placement)
+    return placement
+
+
 def apply(ir: LoweringIR, ctx: LoweringContext) -> tuple[LoweringIR, PassDiagnosticRecord]:
     """Validate/prepare lowering IR layout context without owning v6 layout normalization."""
     _missing, notes = validate_layout_prepare(ir, ctx)
@@ -87,4 +223,10 @@ def apply(ir: LoweringIR, ctx: LoweringContext) -> tuple[LoweringIR, PassDiagnos
 run = apply
 
 
-__all__ = ["apply", "run", "validate_layout_prepare"]
+__all__ = [
+    "apply",
+    "prepare_activation_placement",
+    "run",
+    "validate_activation_placement_for_ir",
+    "validate_layout_prepare",
+]

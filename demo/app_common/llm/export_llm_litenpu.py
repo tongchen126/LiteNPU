@@ -44,7 +44,7 @@ from pathlib import Path
 import struct
 import sys
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import onnx
@@ -68,22 +68,280 @@ from litenpu.adapters import (
     LITENPU_CUSTOM_OP_NAME,
 )
 from litenpu.adapters.parallel_policy import resolve_parallel_profile
-from litenpu.common import HardwareConfig, get_build_dir, load_hw_config_from_dir
+from litenpu.common import (
+    HardwareConfig,
+    LOWBIT_GROUP_SIZES,
+    get_build_dir,
+    load_hw_config_from_dir,
+)
 from litenpu.demo.app_common.llm.llm_common import (
     CALIBRATION_PROMPTS as _CALIBRATION_PROMPTS,
     DEFAULT_HF_ENDPOINT,
     LlmConfig,
     UNIT_INPUT_SCALE,
+    WRAPPER_FUSION_VERSION,
     build_genai_config_dict,
     build_prepacked_w4_island_onnx,
     compile_planned_w4_islands_batch,
     dequant_w4_group_asym as _dequant_w4_group_asym,
     download_hub_file as _download_file,
+    fuse_litenpu_island_wrappers,
     load_hf_tokenizer,
     make_llm_policy_signal_model,
+    parse_prefill_m_tiers,
     quantize_w4_group_asym,
     unit_output_scale as _unit_output_scale,
 )
+
+
+# --------------------------------------------------------------------------- #
+# Vectorized W4 Group-Size Validation, Quantization & Calibration (L2.6/RW3.3)#
+# --------------------------------------------------------------------------- #
+
+SUPPORTED_W4_SCHEMES: tuple[str, ...] = ("asym", "sym")
+SUPPORTED_W4_CALIB_MODES: tuple[str, ...] = ("auto", "minmax", "mse", "awq_mse")
+
+
+def validate_w4_block_size(
+    block_size: int,
+    hw_cfg: HardwareConfig | None = None,
+    *,
+    k_dim: int | None = None,
+    label: str | None = None,
+) -> int:
+    """Validate W4A8 group `block_size` against `LOWBIT_GROUP_SIZES`, `hw_cfg.tile_k`, and `K`."""
+    if isinstance(block_size, bool) or not isinstance(block_size, (int, np.integer)):
+        raise ValueError(f"block_size must be an integer, got {block_size!r}.")
+    bs = int(block_size)
+    if bs <= 0 or bs not in LOWBIT_GROUP_SIZES:
+        raise ValueError(
+            f"Unsupported block_size={bs}; expected one of {LOWBIT_GROUP_SIZES}."
+        )
+    if hw_cfg is not None:
+        tk = int(hw_cfg.tile_k)
+        if tk <= 0 or bs < tk or (bs % tk) != 0:
+            supported_for_hw = tuple(g for g in LOWBIT_GROUP_SIZES if g >= tk and (g % tk) == 0)
+            raise ValueError(
+                f"block_size={bs} is incompatible with hardware tile_k={tk}; "
+                f"expected one of {supported_for_hw}."
+            )
+    if k_dim is not None:
+        kd = int(k_dim)
+        if kd <= 0 or (kd % bs) != 0:
+            ctx_s = f" for '{label}'" if label else ""
+            raise ValueError(
+                f"Weight K={kd}{ctx_s} is not divisible by block_size={bs}."
+            )
+    return bs
+
+
+def resolve_w4_calib_mode(
+    calib: str,
+    block_size: int,
+    *,
+    has_act_rms: bool = False,
+) -> str:
+    """Resolve `calib='auto'` into a concrete mode (`minmax` for <=32, `awq_mse`/`mse` for >=64)."""
+    mode = str(calib).strip().lower()
+    if mode not in SUPPORTED_W4_CALIB_MODES:
+        raise ValueError(
+            f"Unsupported w4_calib={calib!r}; expected one of {SUPPORTED_W4_CALIB_MODES}."
+        )
+    if mode == "auto":
+        if int(block_size) <= 32:
+            return "minmax"
+        return "awq_mse" if has_act_rms else "mse"
+    if mode == "awq_mse" and not has_act_rms:
+        return "mse"
+    return mode
+
+
+def quantize_w4_group_calibrated(
+    w_nk: np.ndarray,
+    block_size: int = 32,
+    *,
+    scheme: str = "asym",
+    calib: str = "auto",
+    act_rms: np.ndarray | None = None,
+    clip_steps: int = 10,
+    clip_min_ratio: float = 0.55,
+    row_chunk: int = 256,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pure-NumPy vectorized per-group W4 quantization with MSE / AWQ-MSE clipping.
+
+    Returns `(b_pack_u8 [N, n_blocks, block_size // 2], scales_f32 [N * n_blocks], zp_u8 [N * n_blocks])`
+    compatible with ONNX `MatMulNBits` (`bits=4`) and LiteNPU hardware `UINT4` `GROUP_QUANT`.
+    When `scheme='asym'` and `calib` resolves to `'minmax'` (the default for `block_size=32`),
+    delegates directly to `quantize_w4_group_asym` for 100% bit-exact legacy parity.
+    """
+    w_arr = np.asarray(w_nk, dtype=np.float32)
+    if w_arr.ndim != 2:
+        raise ValueError(f"Expected 2D [N, K] weight matrix, got shape {w_arr.shape}.")
+    n_dim, k_dim = int(w_arr.shape[0]), int(w_arr.shape[1])
+    bs = validate_w4_block_size(block_size, k_dim=k_dim)
+    sch = str(scheme).strip().lower()
+    if sch not in SUPPORTED_W4_SCHEMES:
+        raise ValueError(
+            f"Unsupported w4_scheme={scheme!r}; expected one of {SUPPORTED_W4_SCHEMES}."
+        )
+
+    act_w_grp: np.ndarray | None = None
+    if act_rms is not None:
+        act_v = np.asarray(act_rms, dtype=np.float32).reshape(-1)
+        if act_v.size != k_dim:
+            raise ValueError(f"act_rms length {act_v.size} != weight K={k_dim}.")
+        act_abs = np.abs(act_v)
+        floor = max(float(np.mean(act_abs)) * 1e-3, 1e-6)
+        act_w_grp = np.maximum(act_abs, np.float32(floor)).reshape(1, k_dim // bs, bs)
+
+    eff_calib = resolve_w4_calib_mode(calib, bs, has_act_rms=(act_w_grp is not None))
+    if sch == "asym" and eff_calib == "minmax":
+        return quantize_w4_group_asym(w_arr, block_size=bs)
+
+    n_blocks = k_dim // bs
+    if eff_calib == "minmax":
+        # Symmetric UINT4 (`zp = 8`, effective signed range `[-7..+7]` around zero).
+        w_grp = w_arr.reshape(n_dim, n_blocks, bs)
+        amax = np.max(np.abs(w_grp), axis=2)
+        scales = np.maximum(amax / np.float32(7.0), np.float32(1e-6)).astype(np.float32)
+        q = np.clip(
+            np.round(w_grp / scales[:, :, None]) + np.float32(8.0), 0.0, 15.0
+        ).astype(np.uint8)
+        pairs = q.reshape(n_dim, k_dim // 2, 2)
+        packed = (pairs[:, :, 0] | (pairs[:, :, 1] << 4)).astype(np.uint8)
+        zp = np.full((n_dim * n_blocks,), 8, dtype=np.uint8)
+        return packed.reshape(n_dim, n_blocks, bs // 2), scales.reshape(-1), zp
+
+    # Vectorized MSE / activation-weighted MSE clipping grid search over bounded row chunks.
+    n_steps = max(2, int(clip_steps))
+    min_r = float(clip_min_ratio)
+    if not (0.2 <= min_r < 1.0):
+        raise ValueError(f"clip_min_ratio must be in [0.2, 1.0), got {clip_min_ratio!r}.")
+    # Start at r=1.0 so ties strictly preserve the unclipped baseline.
+    ratios = np.linspace(1.0, min_r, num=n_steps, dtype=np.float32)
+    chunk_n = max(1, int(row_chunk))
+
+    out_packed = np.empty((n_dim, n_blocks, bs // 2), dtype=np.uint8)
+    out_scales = np.empty((n_dim, n_blocks), dtype=np.float32)
+    out_zp = np.empty((n_dim, n_blocks), dtype=np.uint8)
+    use_act_w = (eff_calib == "awq_mse") and (act_w_grp is not None)
+
+    for r0 in range(0, n_dim, chunk_n):
+        r1 = min(n_dim, r0 + chunk_n)
+        rows = r1 - r0
+        w_c = w_arr[r0:r1].reshape(rows, n_blocks, bs)
+        best_err = np.full((rows, n_blocks), np.inf, dtype=np.float32)
+        best_sc = np.empty((rows, n_blocks), dtype=np.float32)
+        best_zp = np.empty((rows, n_blocks), dtype=np.uint8)
+        best_q = np.empty((rows, n_blocks, bs), dtype=np.uint8)
+
+        if sch == "asym":
+            w_min = np.min(w_c, axis=2)
+            w_max = np.max(w_c, axis=2)
+            mid = np.float32(0.5) * (w_max + w_min)
+            half = np.float32(0.5) * (w_max - w_min)
+            for ratio in ratios:
+                # Keep 0.0 inside [lo, hi] so UINT4 affine (q - zp) * s with zp in [0..15]
+                # represents the full clipped dynamic range without one-sided saturation.
+                lo = np.minimum(mid - ratio * half, np.float32(0.0))
+                hi = np.maximum(mid + ratio * half, np.float32(0.0))
+                span = np.maximum(hi - lo, np.float32(1e-6))
+                sc = (span / np.float32(15.0)).astype(np.float32)
+                zp_f = np.clip(np.round(-lo / sc), 0.0, 15.0).astype(np.float32)
+                q_f = np.clip(np.round(w_c / sc[:, :, None]) + zp_f[:, :, None], 0.0, 15.0)
+                diff = w_c - (q_f - zp_f[:, :, None]) * sc[:, :, None]
+                if use_act_w:
+                    assert act_w_grp is not None
+                    diff = diff * act_w_grp
+                err = np.mean(diff * diff, axis=2)
+                better = err < best_err
+                if np.any(better):
+                    best_err = np.where(better, err, best_err)
+                    best_sc = np.where(better, sc, best_sc)
+                    best_zp = np.where(better, zp_f.astype(np.uint8), best_zp)
+                    best_q = np.where(better[:, :, None], q_f.astype(np.uint8), best_q)
+        else:
+            amax = np.max(np.abs(w_c), axis=2)
+            for ratio in ratios:
+                sc = np.maximum((ratio * amax) / np.float32(7.0), np.float32(1e-6)).astype(np.float32)
+                q_f = np.clip(np.round(w_c / sc[:, :, None]) + np.float32(8.0), 0.0, 15.0)
+                diff = w_c - (q_f - np.float32(8.0)) * sc[:, :, None]
+                if use_act_w:
+                    assert act_w_grp is not None
+                    diff = diff * act_w_grp
+                err = np.mean(diff * diff, axis=2)
+                better = err < best_err
+                if np.any(better):
+                    best_err = np.where(better, err, best_err)
+                    best_sc = np.where(better, sc, best_sc)
+                    best_q = np.where(better[:, :, None], q_f.astype(np.uint8), best_q)
+            best_zp.fill(np.uint8(8))
+
+        pairs = best_q.reshape(rows, k_dim // 2, 2)
+        out_packed[r0:r1] = (pairs[:, :, 0] | (pairs[:, :, 1] << 4)).reshape(rows, n_blocks, bs // 2)
+        out_scales[r0:r1] = best_sc
+        out_zp[r0:r1] = best_zp
+
+    return out_packed, out_scales.reshape(-1), out_zp.reshape(-1)
+
+
+def evaluate_w4_quant_accuracy(
+    w_ref_nk: np.ndarray,
+    b_pack: np.ndarray,
+    scales: np.ndarray,
+    zp: np.ndarray,
+    block_size: int,
+    *,
+    x_samples: np.ndarray | None = None,
+) -> dict[str, float]:
+    """Compute vectorized weight (and optional activation-output) cosine similarity & rel-RMSE."""
+    w_ref = np.asarray(w_ref_nk, dtype=np.float32)
+    n_dim, k_dim = int(w_ref.shape[0]), int(w_ref.shape[1])
+    w_hat = _dequant_w4_group_asym(b_pack, scales, zp, n_dim, k_dim, int(block_size))
+    r64 = w_ref.astype(np.float64, copy=False).reshape(-1)
+    h64 = w_hat.astype(np.float64, copy=False).reshape(-1)
+    rn = float(np.linalg.norm(r64))
+    hn = float(np.linalg.norm(h64))
+    diff_n = float(np.linalg.norm(r64 - h64))
+    out: dict[str, float] = {
+        "weight_cos_sim": float(np.dot(r64, h64) / (rn * hn + 1e-12)),
+        "weight_rel_rmse": float(diff_n / (rn + 1e-12)),
+    }
+    if x_samples is not None:
+        x32 = np.asarray(x_samples, dtype=np.float32).reshape(-1, k_dim)
+        y_ref = (x32 @ w_ref.T).astype(np.float64).reshape(-1)
+        y_hat = (x32 @ w_hat.T).astype(np.float64).reshape(-1)
+        yrn = float(np.linalg.norm(y_ref))
+        yhn = float(np.linalg.norm(y_hat))
+        out["output_cos_sim"] = float(np.dot(y_ref, y_hat) / (yrn * yhn + 1e-12))
+        out["output_rel_rmse"] = float(np.linalg.norm(y_ref - y_hat) / (yrn + 1e-12))
+    return out
+
+
+def summarize_w4_accuracy_records(
+    records: Sequence[dict[str, float]],
+    *,
+    block_size: int,
+    scheme: str,
+    calib_requested: str,
+    calib_effective: str,
+) -> dict[str, Any]:
+    """Aggregate per-projection W4 quantization accuracy metrics for manifest reporting."""
+    summary: dict[str, Any] = {
+        "block_size": int(block_size),
+        "scheme": str(scheme),
+        "calib_requested": str(calib_requested),
+        "calib_effective": str(calib_effective),
+        "quantized_projections": len(records),
+    }
+    if records:
+        w_cos = [float(r["weight_cos_sim"]) for r in records]
+        w_rmse = [float(r["weight_rel_rmse"]) for r in records]
+        summary["min_weight_cos_sim"] = round(min(w_cos), 6)
+        summary["mean_weight_cos_sim"] = round(sum(w_cos) / len(w_cos), 6)
+        summary["max_weight_rel_rmse"] = round(max(w_rmse), 6)
+        summary["mean_weight_rel_rmse"] = round(sum(w_rmse) / len(w_rmse), 6)
+    return summary
 
 
 # --------------------------------------------------------------------------- #
@@ -253,12 +511,20 @@ def _unit_normalize_rows(x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return (x / alpha).astype(np.float32), alpha.astype(np.float32)
 
 
+def _channel_rms(x: np.ndarray) -> np.ndarray:
+    """Vectorized per-input-channel RMS across `[M, K]` activation rows."""
+    x2d = np.asarray(x, dtype=np.float32).reshape(-1, int(x.shape[-1]))
+    return np.sqrt(np.mean(x2d * x2d, axis=0, dtype=np.float64) + 1e-12).astype(np.float32)
+
+
 @dataclass
 class LayerCalibData:
     out_scales: dict[str, float]
     pre_smooth: np.ndarray
     post_smooth: np.ndarray
     lm_head_out_scale: float | None = None
+    act_rms: dict[str, np.ndarray] | None = None
+    lm_head_act_rms: np.ndarray | None = None
 
 
 def _tokenize_calibration_prompts(
@@ -290,8 +556,11 @@ def calibrate_llm_layers(
     smooth_alpha: float = 0.5,
     block_size: int = 32,
     calibrate_lm_head: bool = False,
+    w4_scheme: str = "asym",
+    w4_calib: str = "auto",
 ) -> list[LayerCalibData]:
     """Stream layer-by-layer SmoothQuant + unit-input output scale calibration."""
+    eff_bs = validate_w4_block_size(block_size)
     seqs = _tokenize_calibration_prompts(model_dir, cfg)
     embed = store.get_f32("model.embed_tokens.weight")
     hiddens = [embed[ids] for ids in seqs]
@@ -337,11 +606,31 @@ def calibrate_llm_layers(
         else:
             pre_smooth = np.ones((cfg.hidden_size,), dtype=np.float32)
 
-        wq_q = _dequant_w4_group_asym(*quantize_w4_group_asym(wq * pre_smooth[None, :], block_size), *wq.shape, block_size)
-        wk_q = _dequant_w4_group_asym(*quantize_w4_group_asym(wk * pre_smooth[None, :], block_size), *wk.shape, block_size)
-        wv_q = _dequant_w4_group_asym(*quantize_w4_group_asym(wv * pre_smooth[None, :], block_size), *wv.shape, block_size)
+        rms1_sm = rms1_cat / pre_smooth[None, :]
+        qkv_rms = _channel_rms(rms1_sm)
+        wq_q = _dequant_w4_group_asym(
+            *quantize_w4_group_calibrated(
+                wq * pre_smooth[None, :], eff_bs, scheme=w4_scheme, calib=w4_calib, act_rms=qkv_rms
+            ),
+            *wq.shape,
+            eff_bs,
+        )
+        wk_q = _dequant_w4_group_asym(
+            *quantize_w4_group_calibrated(
+                wk * pre_smooth[None, :], eff_bs, scheme=w4_scheme, calib=w4_calib, act_rms=qkv_rms
+            ),
+            *wk.shape,
+            eff_bs,
+        )
+        wv_q = _dequant_w4_group_asym(
+            *quantize_w4_group_calibrated(
+                wv * pre_smooth[None, :], eff_bs, scheme=w4_scheme, calib=w4_calib, act_rms=qkv_rms
+            ),
+            *wv.shape,
+            eff_bs,
+        )
 
-        u1_cat, _ = _unit_normalize_rows(rms1_cat / pre_smooth[None, :])
+        u1_cat, _ = _unit_normalize_rows(rms1_sm)
         s_q = _unit_output_scale(u1_cat @ wq_q.T)
         s_k = _unit_output_scale(u1_cat @ wk_q.T)
         s_v = _unit_output_scale(u1_cat @ wv_q.T)
@@ -377,7 +666,12 @@ def calibrate_llm_layers(
             attn_list.append(ctx)
 
         attn_cat = np.concatenate(attn_list, axis=0)
-        wo_q = _dequant_w4_group_asym(*quantize_w4_group_asym(wo, block_size), *wo.shape, block_size)
+        o_rms = _channel_rms(attn_cat)
+        wo_q = _dequant_w4_group_asym(
+            *quantize_w4_group_calibrated(wo, eff_bs, scheme=w4_scheme, calib=w4_calib, act_rms=o_rms),
+            *wo.shape,
+            eff_bs,
+        )
         u2_cat, a2_cat = _unit_normalize_rows(attn_cat)
         o_u_cat = u2_cat @ wo_q.T
         s_o = _unit_output_scale(o_u_cat)
@@ -396,11 +690,24 @@ def calibrate_llm_layers(
         else:
             post_smooth = np.ones((cfg.hidden_size,), dtype=np.float32)
 
-        wgate_q = _dequant_w4_group_asym(*quantize_w4_group_asym(wgate * post_smooth[None, :], block_size), *wgate.shape, block_size)
-        wup_q = _dequant_w4_group_asym(*quantize_w4_group_asym(wup * post_smooth[None, :], block_size), *wup.shape, block_size)
-        wdown_q = _dequant_w4_group_asym(*quantize_w4_group_asym(wdown, block_size), *wdown.shape, block_size)
+        h1_rms_sm = h1_rms_cat / post_smooth[None, :]
+        gate_up_rms = _channel_rms(h1_rms_sm)
+        wgate_q = _dequant_w4_group_asym(
+            *quantize_w4_group_calibrated(
+                wgate * post_smooth[None, :], eff_bs, scheme=w4_scheme, calib=w4_calib, act_rms=gate_up_rms
+            ),
+            *wgate.shape,
+            eff_bs,
+        )
+        wup_q = _dequant_w4_group_asym(
+            *quantize_w4_group_calibrated(
+                wup * post_smooth[None, :], eff_bs, scheme=w4_scheme, calib=w4_calib, act_rms=gate_up_rms
+            ),
+            *wup.shape,
+            eff_bs,
+        )
 
-        u3_cat, a3_cat = _unit_normalize_rows(h1_rms_cat / post_smooth[None, :])
+        u3_cat, a3_cat = _unit_normalize_rows(h1_rms_sm)
         gate_u_cat = u3_cat @ wgate_q.T
         up_u_cat = u3_cat @ wup_q.T
         s_gate = _unit_output_scale(gate_u_cat)
@@ -409,6 +716,12 @@ def calibrate_llm_layers(
         gate_cat = gate_u_cat * a3_cat
         up_cat = up_u_cat * a3_cat
         sw_cat = (gate_cat / (1.0 + np.exp(-np.clip(gate_cat, -30.0, 30.0)))) * up_cat
+        down_rms = _channel_rms(sw_cat)
+        wdown_q = _dequant_w4_group_asym(
+            *quantize_w4_group_calibrated(wdown, eff_bs, scheme=w4_scheme, calib=w4_calib, act_rms=down_rms),
+            *wdown.shape,
+            eff_bs,
+        )
         u4_cat, a4_cat = _unit_normalize_rows(sw_cat)
         down_u_cat = u4_cat @ wdown_q.T
         s_down = _unit_output_scale(down_u_cat)
@@ -423,7 +736,20 @@ def calibrate_llm_layers(
             "up": s_up,
             "down": s_down,
         }
-        calib_list.append(LayerCalibData(out_scales=out_scales, pre_smooth=pre_smooth, post_smooth=post_smooth))
+        act_rms_map = {
+            "qkv": qkv_rms,
+            "o": o_rms,
+            "gate_up": gate_up_rms,
+            "down": down_rms,
+        }
+        calib_list.append(
+            LayerCalibData(
+                out_scales=out_scales,
+                pre_smooth=pre_smooth,
+                post_smooth=post_smooth,
+                act_rms=act_rms_map,
+            )
+        )
 
         next_hiddens: list[np.ndarray] = []
         off = 0
@@ -446,9 +772,12 @@ def calibrate_llm_layers(
         else:
             z_sel = z_cat
         h_norm = _rmsnorm_np(z_sel, final_norm_w, cfg.rms_norm_eps)
+        lm_rms = _channel_rms(h_norm)
         u_lm, _ = _unit_normalize_rows(h_norm)
         lm_w_q = _dequant_w4_group_asym(
-            *quantize_w4_group_asym(lm_w, block_size), *lm_w.shape, block_size
+            *quantize_w4_group_calibrated(lm_w, eff_bs, scheme=w4_scheme, calib=w4_calib, act_rms=lm_rms),
+            *lm_w.shape,
+            eff_bs,
         )
         lm_scale = float(_unit_output_scale(u_lm @ lm_w_q.T))
         last = calib_list[-1]
@@ -457,6 +786,8 @@ def calibrate_llm_layers(
             pre_smooth=last.pre_smooth,
             post_smooth=last.post_smooth,
             lm_head_out_scale=lm_scale,
+            act_rms=last.act_rms,
+            lm_head_act_rms=lm_rms,
         )
         del lm_w, lm_w_q
     if calibrate_lm_head:
@@ -476,12 +807,16 @@ def build_linear_w4_island_onnx(
     *,
     graph_name: str = "linear_w4",
     block_size: int = 32,
+    w4_scheme: str = "asym",
+    w4_calib: str = "auto",
+    act_rms: np.ndarray | None = None,
 ) -> onnx.ModelProto:
     """Build a pure-linear 1-homogeneous W4A8 `MatMulNBits` island (`in_scale = 1/127`).
 
     Each entry in `projections` is `(output_name, w_nk [N, K], out_scale_f32)`.
     All outputs share the single unit-normalized input `u [m_rows, in_dim]`.
     """
+    eff_bs = validate_w4_block_size(block_size, k_dim=in_dim, label=graph_name)
     nodes: list[onnx.NodeProto] = []
     inits: list[onnx.TensorProto] = [
         numpy_helper.from_array(np.array(UNIT_INPUT_SCALE, dtype=np.float32), "u_in_sc"),
@@ -495,7 +830,13 @@ def build_linear_w4_island_onnx(
         n_dim, k_dim = int(w_nk.shape[0]), int(w_nk.shape[1])
         if k_dim != int(in_dim):
             raise ValueError(f"Projection '{out_name}' K={k_dim} != in_dim={in_dim}.")
-        b_pack, scales, zp = quantize_w4_group_asym(w_nk, block_size=block_size)
+        b_pack, scales, zp = quantize_w4_group_calibrated(
+            w_nk,
+            block_size=eff_bs,
+            scheme=w4_scheme,
+            calib=w4_calib,
+            act_rms=act_rms,
+        )
         inits.extend([
             numpy_helper.from_array(b_pack, f"{out_name}_B"),
             numpy_helper.from_array(scales, f"{out_name}_S"),
@@ -513,7 +854,7 @@ def build_linear_w4_island_onnx(
                 K=k_dim,
                 N=n_dim,
                 bits=4,
-                block_size=int(block_size),
+                block_size=eff_bs,
             )
         )
         nodes.append(
@@ -894,7 +1235,12 @@ def export_llm_bundle(
     out_dir: Path,
     *,
     prefill_m: int = 32,
+    prefill_m_tiers: str | Sequence[int] | None = None,
+    allow_more_tiers: bool = False,
+    enable_wrapper_fusion: bool = False,
     block_size: int = 32,
+    w4_calib: str = "auto",
+    w4_scheme: str = "asym",
     smooth_alpha: float = 0.5,
     max_layers: int | None = None,
     max_seq_len: int = 2048,
@@ -908,13 +1254,33 @@ def export_llm_bundle(
 ) -> dict[str, Any]:
     """Export a HuggingFace safetensors LLM directory into a LiteNPU ORT bundle."""
     t0 = time.monotonic()
+    eff_bs = validate_w4_block_size(block_size, hw_cfg)
+    eff_scheme = str(w4_scheme).strip().lower()
+    if eff_scheme not in SUPPORTED_W4_SCHEMES:
+        raise ValueError(
+            f"Unsupported w4_scheme={w4_scheme!r}; expected one of {SUPPORTED_W4_SCHEMES}."
+        )
+    eff_calib_mode = resolve_w4_calib_mode(w4_calib, eff_bs, has_act_rms=True)
+    record_calib_meta = (
+        eff_bs != 32
+        or eff_scheme != "asym"
+        or str(w4_calib).strip().lower() != "auto"
+    )
+    resolved_tiers = parse_prefill_m_tiers(prefill_m_tiers, allow_more_tiers=allow_more_tiers)
+    eff_prefill_m = int(resolved_tiers[-1]) if resolved_tiers is not None else int(prefill_m)
     model_dir = Path(model_dir)
     out_dir = Path(out_dir)
-    pkgs_dir = out_dir / "pkgs"
-    pkgs_dir.mkdir(parents=True, exist_ok=True)
 
     cfg_raw = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     cfg = LlmConfig.from_hf_dict(cfg_raw, max_layers=max_layers)
+    # Fail fast before calibration if any linear projection K is incompatible with block_size.
+    q_dim_cfg = int(cfg.num_attention_heads) * int(cfg.head_dim)
+    validate_w4_block_size(eff_bs, hw_cfg, k_dim=cfg.hidden_size, label="hidden_size")
+    validate_w4_block_size(eff_bs, hw_cfg, k_dim=q_dim_cfg, label="o_proj")
+    validate_w4_block_size(eff_bs, hw_cfg, k_dim=cfg.intermediate_size, label="down_proj")
+
+    pkgs_dir = out_dir / "pkgs"
+    pkgs_dir.mkdir(parents=True, exist_ok=True)
     par_prof = resolve_parallel_profile(
         parallel_profile,
         model=make_llm_policy_signal_model(),
@@ -926,16 +1292,25 @@ def export_llm_bundle(
     eff_cores = par_prof.num_cores
     shard_target = par_prof.tensor_shard_max_shards if par_prof.tensor_shard_enabled else 1
 
+    tiers_desc = f" prefill_m_tiers={list(resolved_tiers)}" if resolved_tiers is not None else ""
+    wf_desc = " wrapper_fusion=on" if enable_wrapper_fusion else ""
+    bs_desc = (
+        f" block_size={eff_bs} w4={eff_scheme}/{eff_calib_mode}"
+        if record_calib_meta
+        else f" block_size={eff_bs}"
+    )
     print(
         f"[export] model={repo_id or model_dir.name} layers={cfg.num_hidden_layers} "
         f"D={cfg.hidden_size} FFN={cfg.intermediate_size} H={cfg.num_attention_heads}/{cfg.num_key_value_heads} "
-        f"V={cfg.vocab_size} prefill_m={prefill_m} parallel={par_prof.name} (cores={eff_cores}, max_shards={shard_target})",
+        f"V={cfg.vocab_size} prefill_m={eff_prefill_m}{tiers_desc}{wf_desc}{bs_desc} "
+        f"parallel={par_prof.name} (cores={eff_cores}, max_shards={shard_target})",
         flush=True,
     )
 
     lm_head_compiled: dict[str, Any] | None = None
     lm_head_manifest: dict[str, Any] | None = None
     lm_head_out_scale: float | None = None
+    quant_acc_records: list[dict[str, float]] = []
 
     with SafeTensorsStore(model_dir) as store:
         t_cal0 = time.monotonic()
@@ -944,8 +1319,10 @@ def export_llm_bundle(
             cfg,
             model_dir,
             smooth_alpha=smooth_alpha,
-            block_size=block_size,
+            block_size=eff_bs,
             calibrate_lm_head=(lm_head_dtype == "w4"),
+            w4_scheme=eff_scheme,
+            w4_calib=w4_calib,
         )
         t_cal = time.monotonic() - t_cal0
         print(f"[export] Per-token SmoothQuant calibration done in {t_cal:.1f}s", flush=True)
@@ -964,6 +1341,7 @@ def export_llm_bundle(
                 sm1 = calibs[i].pre_smooth
                 sm2 = calibs[i].post_smooth
                 sc = calibs[i].out_scales
+                rms_map = calibs[i].act_rms or {}
 
                 wq = store.get_f32(f"{pfx}.self_attn.q_proj.weight") * sm1[None, :]
                 wk = store.get_f32(f"{pfx}.self_attn.k_proj.weight") * sm1[None, :]
@@ -984,10 +1362,22 @@ def export_llm_bundle(
                 layer_batch: list[tuple[str, str, int, list[Any]]] = []
                 for iname, in_d, projs in island_specs:
                     projs_packed = []
+                    isl_rms = rms_map.get(iname)
                     for o_name, w_nk, osc in projs:
                         n_d, k_d = int(w_nk.shape[0]), int(w_nk.shape[1])
-                        bp, scales, zp = quantize_w4_group_asym(w_nk, block_size=block_size)
-                        projs_packed.append((o_name, bp, scales, zp, n_d, k_d, int(block_size), float(osc)))
+                        validate_w4_block_size(eff_bs, hw_cfg, k_dim=k_d, label=f"layer_{i:02d}_{o_name}")
+                        bp, scales, zp = quantize_w4_group_calibrated(
+                            w_nk,
+                            block_size=eff_bs,
+                            scheme=eff_scheme,
+                            calib=w4_calib,
+                            act_rms=isl_rms,
+                        )
+                        if record_calib_meta:
+                            quant_acc_records.append(
+                                evaluate_w4_quant_accuracy(w_nk, bp, scales, zp, eff_bs)
+                            )
+                        projs_packed.append((o_name, bp, scales, zp, n_d, k_d, eff_bs, float(osc)))
                     layer_batch.append((iname, f"layer_{i:02d}_{iname}", in_d, projs_packed))
 
                 compiled_islands = compile_planned_w4_islands_batch(
@@ -995,18 +1385,23 @@ def export_llm_bundle(
                     pkgs_dir=pkgs_dir,
                     hw_cfg=hw_cfg,
                     par_prof=par_prof,
-                    prefill_m=prefill_m,
+                    prefill_m=eff_prefill_m,
                     pool=pool,
+                    prefill_m_tiers=resolved_tiers,
+                    allow_more_tiers=allow_more_tiers,
                 )
 
                 m1_stats: dict[str, dict[str, int]] = {}
                 layer_shards_meta: dict[str, list[dict[str, Any]]] = {}
+                layer_tiers_meta: dict[str, list[str]] = {}
                 for rec_i in compiled_islands:
                     iname = str(rec_i["key"])
                     layer_rel[f"{iname}_attrs"] = rec_i["attrs"]
                     if rec_i["num_shards"] == 1:
                         layer_rel[f"{iname}_m1"] = rec_i["m1_file"]
                         layer_rel[f"{iname}_m32"] = rec_i["prefill_file"]
+                        if resolved_tiers is not None:
+                            layer_tiers_meta[iname] = list(rec_i["tier_files"])
                     else:
                         sharded_island_count += 1
                         layer_shards_meta[iname] = rec_i["shards_manifest"]
@@ -1020,6 +1415,8 @@ def export_llm_bundle(
                     "islands_m1": m1_stats,
                     "out_scales": sc,
                 }
+                if layer_tiers_meta:
+                    layer_rec["islands_tiers"] = layer_tiers_meta
                 if layer_shards_meta:
                     layer_rec["islands_shards"] = layer_shards_meta
                 layer_stats.append(layer_rec)
@@ -1038,7 +1435,18 @@ def export_llm_bundle(
                     lm_w = store.get_f32("lm_head.weight")
                 else:
                     lm_w = store.get_f32("model.embed_tokens.weight")
-                lm_b, lm_s, lm_z = quantize_w4_group_asym(lm_w, block_size=block_size)
+                lm_rms = calibs[-1].lm_head_act_rms if calibs else None
+                lm_b, lm_s, lm_z = quantize_w4_group_calibrated(
+                    lm_w,
+                    block_size=eff_bs,
+                    scheme=eff_scheme,
+                    calib=w4_calib,
+                    act_rms=lm_rms,
+                )
+                if record_calib_meta:
+                    quant_acc_records.append(
+                        evaluate_w4_quant_accuracy(lm_w, lm_b, lm_s, lm_z, eff_bs)
+                    )
                 lm_projs_packed = [(
                     "o0",
                     lm_b,
@@ -1046,7 +1454,7 @@ def export_llm_bundle(
                     lm_z,
                     int(cfg.vocab_size),
                     int(cfg.hidden_size),
-                    int(block_size),
+                    eff_bs,
                     float(lm_head_out_scale),
                 )]
                 compiled_lm = compile_planned_w4_islands_batch(
@@ -1054,8 +1462,10 @@ def export_llm_bundle(
                     pkgs_dir=pkgs_dir,
                     hw_cfg=hw_cfg,
                     par_prof=par_prof,
-                    prefill_m=prefill_m,
+                    prefill_m=eff_prefill_m,
                     pool=pool,
+                    prefill_m_tiers=resolved_tiers,
+                    allow_more_tiers=allow_more_tiers,
                 )[0]
                 lm_head_compiled = {
                     "attrs": compiled_lm["attrs"],
@@ -1079,10 +1489,12 @@ def export_llm_bundle(
                         "name": "o0",
                         "out_dim": int(cfg.vocab_size),
                         "out_scale": float(lm_head_out_scale),
-                        "block_size": int(block_size),
+                        "block_size": eff_bs,
                     }],
                     "m1_stats": compiled_lm["m1_stats"],
                 }
+                if int(compiled_lm["num_shards"]) == 1 and resolved_tiers is not None:
+                    lm_head_manifest["tier_pkg_paths"] = list(compiled_lm["tier_files"])
                 if int(compiled_lm["num_shards"]) > 1:
                     lm_head_manifest["shards"] = compiled_lm["shards_manifest"]
                 del lm_w, lm_b, lm_s, lm_z, lm_projs_packed
@@ -1102,10 +1514,14 @@ def export_llm_bundle(
             pkg_rel_paths,
             max_seq_len=max_seq_len,
             lm_head_dtype=lm_head_dtype,
-            block_size=block_size,
+            block_size=eff_bs,
             lm_head_pkg=lm_head_compiled,
             lm_head_out_scale=lm_head_out_scale,
         )
+
+    wrapper_fusion_stats: dict[str, int] | None = None
+    if enable_wrapper_fusion:
+        wrapper_fusion_stats = fuse_litenpu_island_wrappers(top_model)
 
     onnx_path = out_dir / "model.onnx"
     ext_data = out_dir / "model.onnx.data"
@@ -1135,8 +1551,8 @@ def export_llm_bundle(
         "repo_id": repo_id or model_dir.name,
         "llm_config": asdict(cfg),
         "max_seq_len": eff_max_seq_len,
-        "prefill_m": int(prefill_m),
-        "block_size": int(block_size),
+        "prefill_m": int(eff_prefill_m),
+        "block_size": eff_bs,
         "smooth_alpha": float(smooth_alpha),
         "lm_head_dtype": lm_head_dtype,
         "lm_head_offloaded": bool(lm_head_manifest is not None),
@@ -1161,6 +1577,20 @@ def export_llm_bundle(
         "export_elapsed_s": round(time.monotonic() - t0, 2),
         "layers": layer_stats,
     }
+    if resolved_tiers is not None:
+        manifest["prefill_m_tiers"] = [int(m) for m in resolved_tiers]
+    if enable_wrapper_fusion and wrapper_fusion_stats is not None:
+        manifest["wrapper_fusion_enabled"] = True
+        manifest["wrapper_fusion_version"] = int(WRAPPER_FUSION_VERSION)
+        manifest["wrapper_fusion_stats"] = wrapper_fusion_stats
+    if record_calib_meta:
+        manifest["w4_quant_calibration"] = summarize_w4_accuracy_records(
+            quant_acc_records,
+            block_size=eff_bs,
+            scheme=eff_scheme,
+            calib_requested=str(w4_calib).strip().lower(),
+            calib_effective=eff_calib_mode,
+        )
     if lm_head_manifest is not None:
         manifest["lm_head_island"] = lm_head_manifest
     (out_dir / "llm_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -1190,7 +1620,55 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--tokenizer-dir", type=Path, default=None, help="Optional tokenizer/config dir when using --onnx-model.")
     p.add_argument("--hf-endpoint", type=str, default=None, help="Model hub URL (default: $HF_ENDPOINT or https://modelscope.cn/models).")
     p.add_argument("--prefill-m", type=int, default=32, help="Prefill strip token count M (default: 32; 1 disables prefill sibling).")
-    p.add_argument("--block-size", type=int, default=32, help="W4A8 group size (default: 32).")
+    p.add_argument(
+        "--prefill-m-tiers",
+        type=str,
+        default=None,
+        help=(
+            "Opt-in comma-separated sorted prefill M tiers (e.g. 8,16,32; default cap <=4 total tiers "
+            "including M=1; unset preserves legacy single --prefill-m export)."
+        ),
+    )
+    p.add_argument(
+        "--allow-more-tiers",
+        action="store_true",
+        default=False,
+        help="Allow >4 total M-tiers with --prefill-m-tiers (up to hard limit 8).",
+    )
+    p.add_argument(
+        "--enable-wrapper-fusion",
+        action="store_true",
+        default=False,
+        help="Opt-in adapter-local per-island wrapper fusion attribute emission (default: off).",
+    )
+    p.add_argument(
+        "--block-size",
+        type=int,
+        choices=LOWBIT_GROUP_SIZES,
+        default=32,
+        help="W4A8 group size in {16, 32, 64, 128} (must be a multiple of hardware tile_k; default: 32).",
+    )
+    p.add_argument(
+        "--w4-calib",
+        choices=SUPPORTED_W4_CALIB_MODES,
+        default="auto",
+        help=(
+            "Vectorized W4 weight calibration mode: auto (minmax for <=32, awq_mse/mse for >=64), "
+            "minmax, mse, or awq_mse (default: auto)."
+        ),
+    )
+    p.add_argument(
+        "--w4-scheme",
+        choices=SUPPORTED_W4_SCHEMES,
+        default="asym",
+        help="W4 per-group quantization scheme: asym (UINT4 per-group zp) or sym (zp=8) (default: asym).",
+    )
+    p.add_argument(
+        "--reblock-nbits",
+        action="store_true",
+        default=False,
+        help="When rewriting pre-quantized ONNX MatMulNBits models, force re-quantization to --block-size even if source block_size differs at 32.",
+    )
     p.add_argument("--smooth-alpha", type=float, default=0.5, help="SmoothQuant migration alpha in [0, 1] (default: 0.5).")
     p.add_argument(
         "--lm-head-dtype",
@@ -1249,7 +1727,13 @@ def main(argv: list[str] | None = None) -> int:
             hw_cfg=hw_cfg,
             out_dir=out_dir,
             prefill_m=args.prefill_m,
+            prefill_m_tiers=args.prefill_m_tiers,
+            allow_more_tiers=args.allow_more_tiers,
+            enable_wrapper_fusion=args.enable_wrapper_fusion,
             block_size=args.block_size,
+            w4_calib=args.w4_calib,
+            w4_scheme=args.w4_scheme,
+            reblock_nbits=args.reblock_nbits,
             lm_head_dtype=lm_mode,
             tokenizer_dir=tok_dir,
             workers=args.workers,
@@ -1274,7 +1758,12 @@ def main(argv: list[str] | None = None) -> int:
         hw_cfg=hw_cfg,
         out_dir=out_dir,
         prefill_m=args.prefill_m,
+        prefill_m_tiers=args.prefill_m_tiers,
+        allow_more_tiers=args.allow_more_tiers,
+        enable_wrapper_fusion=args.enable_wrapper_fusion,
         block_size=args.block_size,
+        w4_calib=args.w4_calib,
+        w4_scheme=args.w4_scheme,
         smooth_alpha=args.smooth_alpha,
         max_layers=args.max_layers,
         max_seq_len=args.max_seq_len,

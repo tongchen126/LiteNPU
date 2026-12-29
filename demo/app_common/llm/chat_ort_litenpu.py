@@ -20,14 +20,20 @@ the standalone `onnxruntime-genai` multi-turn chat demo).
 
 from __future__ import annotations
 
+import argparse
+from collections.abc import Set as AbstractSet
+import contextlib
 import importlib.util
 from dataclasses import dataclass
+import math
+import os
 from pathlib import Path
 import sys
 import time
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import numpy as np
+import onnxruntime as ort
 
 _LLM_DIR = Path(__file__).resolve().parent
 _LITENPU_ROOT = _LLM_DIR.parents[2]
@@ -46,9 +52,11 @@ from litenpu.demo.app_common.llm.chat_common import (
     BaseChatSession,
     ChatConfig,
     ChatImageRecord,
+    OrtExecutionOptions,
     build_chat_arg_parser,
     clean_prefix_token_count,
     image_unsupported_hint,
+    parse_cpu_affinity_spec,
     run_chat_cli,
     stream_holdback_chars,
     trim_stop_strings,
@@ -63,31 +71,203 @@ from litenpu.demo.app_common.llm.qwen35_vision import (
 from litenpu.demo.app_common.llm.run_ort_llm_litenpu import LitenpuOrtRunner
 
 
+def _is_greedy_sampling(cfg: ChatConfig, *, do_sample: bool | None = None) -> bool:
+    if do_sample is False:
+        return True
+    if float(cfg.temperature) <= 1e-6:
+        return True
+    if int(cfg.top_k) == 1:
+        return True
+    return False
+
+
+def _apply_logit_transforms_f64(
+    logits: np.ndarray,
+    recent_ids: Sequence[int],
+    cfg: ChatConfig,
+    *,
+    banned_token_ids: Sequence[int] | AbstractSet[int] | None = None,
+    logit_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    vec = np.asarray(logits, dtype=np.float64).reshape(-1).copy()
+    if cfg.repetition_penalty > 1.0 and recent_ids:
+        pen = float(cfg.repetition_penalty)
+        for tid in set(recent_ids[-128:]):
+            itid = int(tid)
+            if 0 <= itid < vec.size:
+                if vec[itid] > 0.0:
+                    vec[itid] /= pen
+                else:
+                    vec[itid] *= pen
+    if logit_mask is not None:
+        mask_arr = np.asarray(logit_mask).reshape(-1)
+        if mask_arr.size != vec.size:
+            raise ValueError(
+                f"logit_mask size {mask_arr.size} != logits size {vec.size}."
+            )
+        if mask_arr.dtype == np.bool_:
+            vec[~mask_arr] = -np.inf
+        else:
+            vec += mask_arr.astype(np.float64, copy=False)
+    if banned_token_ids:
+        for tid in banned_token_ids:
+            itid = int(tid)
+            if 0 <= itid < vec.size:
+                vec[itid] = -np.inf
+    return vec
+
+
+def _sample_token_greedy_fast(
+    logits: np.ndarray,
+    recent_ids: Sequence[int],
+    cfg: ChatConfig,
+    *,
+    banned_token_ids: Sequence[int] | AbstractSet[int] | None = None,
+    logit_mask: np.ndarray | None = None,
+) -> int:
+    """Direct argmax greedy fastpath with exact tie-breaking & transform parity."""
+    arr = np.asarray(logits)
+    if arr.ndim != 1:
+        arr = arr.reshape(-1)
+    size = int(arr.size)
+    if size <= 0:
+        raise ValueError("logits must be non-empty.")
+
+    is_float = bool(np.issubdtype(arr.dtype, np.floating))
+    has_rep = bool(cfg.repetition_penalty > 1.0 and recent_ids)
+    recent_set: set[int] = (
+        {int(tid) for tid in recent_ids[-128:] if 0 <= int(tid) < size}
+        if has_rep
+        else set()
+    )
+    banned_set: set[int] = (
+        {int(tid) for tid in banned_token_ids if 0 <= int(tid) < size}
+        if banned_token_ids
+        else set()
+    )
+
+    if logit_mask is not None:
+        mask_arr = np.asarray(logit_mask).reshape(-1)
+        if mask_arr.size != size:
+            raise ValueError(f"logit_mask size {mask_arr.size} != logits size {size}.")
+        if mask_arr.dtype != np.bool_ or not is_float:
+            vec = _apply_logit_transforms_f64(
+                arr,
+                recent_ids,
+                cfg,
+                banned_token_ids=banned_set or None,
+                logit_mask=mask_arr,
+            )
+            return int(np.argmax(vec))
+        tmp = np.array(arr, copy=True)
+        tmp[~mask_arr] = -np.inf
+        if banned_set:
+            tmp[np.fromiter(banned_set, dtype=np.intp, count=len(banned_set))] = -np.inf
+        recent_active = {tid for tid in recent_set if mask_arr[tid] and tid not in banned_set}
+        if not recent_active:
+            return int(np.argmax(tmp))
+    else:
+        # Fastest zero-copy path: direct argmax in native dtype (no float64 copy).
+        raw_idx = int(np.argmax(arr))
+        if not recent_set and not banned_set:
+            return raw_idx
+        raw_is_nan = bool(is_float and np.isnan(arr[raw_idx]))
+        if not raw_is_nan and raw_idx not in banned_set and raw_idx not in recent_set:
+            # No NaNs exist anywhere, raw_idx is neither banned nor penalized,
+            # every banned token drops to -inf, and penalty (pen > 1) never
+            # increases any recent token's logit -> raw_idx is mathematically exact.
+            return raw_idx
+        if raw_is_nan and raw_idx not in banned_set:
+            # First NaN survives repetition penalty unchanged.
+            return raw_idx
+        if not is_float:
+            vec = _apply_logit_transforms_f64(
+                arr,
+                recent_ids,
+                cfg,
+                banned_token_ids=banned_set or None,
+            )
+            return int(np.argmax(vec))
+        tmp = np.array(arr, copy=True)
+        if banned_set:
+            tmp[np.fromiter(banned_set, dtype=np.intp, count=len(banned_set))] = -np.inf
+        recent_active = recent_set - banned_set
+        if not recent_active:
+            return int(np.argmax(tmp))
+
+    # Native-dtype max outside recent_active, combined with exact float64
+    # penalized values on the <=128 active recent tokens.
+    pen = float(cfg.repetition_penalty)
+    tmp[np.fromiter(recent_active, dtype=np.intp, count=len(recent_active))] = -np.inf
+    other_idx = int(np.argmax(tmp))
+    other_val_raw = tmp[other_idx]
+    sorted_recent = sorted(recent_active)
+    if np.isnan(other_val_raw):
+        for tid in sorted_recent:
+            if math.isnan(float(arr[tid])) and tid < other_idx:
+                return int(tid)
+        return other_idx
+
+    if other_val_raw == -np.inf:
+        # Every non-recent, non-banned entry is -inf (or none exist); if all
+        # recent entries also evaluate to -inf, np.argmax on all -inf picks 0.
+        best_idx = 0
+        best_val = -math.inf
+    else:
+        best_idx = other_idx
+        best_val = float(arr[other_idx])
+
+    for tid in sorted_recent:
+        v = float(arr[tid])
+        if math.isnan(v):
+            return int(tid)
+        v = (v / pen) if v > 0.0 else (v * pen)
+        if v > best_val or (v == best_val and tid < best_idx):
+            best_idx = tid
+            best_val = v
+    return int(best_idx)
+
+
 def sample_token_ort(
     logits: np.ndarray,
     recent_ids: list[int],
     cfg: ChatConfig,
     rng: np.random.Generator,
+    *,
+    do_sample: bool | None = None,
+    banned_token_ids: Sequence[int] | AbstractSet[int] | None = None,
+    logit_mask: np.ndarray | None = None,
 ) -> int:
-    vec = logits.astype(np.float64).copy()
-    if cfg.repetition_penalty > 1.0 and recent_ids:
-        for tid in set(recent_ids[-128:]):
-            if 0 <= tid < vec.size:
-                if vec[tid] > 0.0:
-                    vec[tid] /= cfg.repetition_penalty
-                else:
-                    vec[tid] *= cfg.repetition_penalty
-    if cfg.temperature <= 1e-6:
-        return int(np.argmax(vec))
+    if _is_greedy_sampling(cfg, do_sample=do_sample):
+        return _sample_token_greedy_fast(
+            logits,
+            recent_ids,
+            cfg,
+            banned_token_ids=banned_token_ids,
+            logit_mask=logit_mask,
+        )
+    vec = _apply_logit_transforms_f64(
+        logits,
+        recent_ids,
+        cfg,
+        banned_token_ids=banned_token_ids,
+        logit_mask=logit_mask,
+    )
     vec /= float(cfg.temperature)
     if cfg.top_k > 0 and cfg.top_k < vec.size:
         kth = np.argpartition(vec, -cfg.top_k)[-cfg.top_k :]
         mask = np.ones(vec.size, dtype=bool)
         mask[kth] = False
         vec[mask] = -1e30
-    vec -= np.max(vec)
+    max_v = float(np.max(vec))
+    if not math.isfinite(max_v):
+        return int(np.argmax(vec))
+    vec -= max_v
     probs = np.exp(vec)
-    probs /= np.sum(probs)
+    prob_sum = float(np.sum(probs))
+    if not math.isfinite(prob_sum) or prob_sum <= 0.0:
+        return int(np.argmax(vec))
+    probs /= prob_sum
     order = np.argsort(probs)[::-1]
     sorted_p = probs[order]
     cdf = np.cumsum(sorted_p)
@@ -96,6 +276,160 @@ def sample_token_ort(
     top_probs = probs[top_idx]
     top_probs /= np.sum(top_probs)
     return int(rng.choice(top_idx, p=top_probs))
+
+
+def apply_process_cpu_affinity(
+    cpus: Sequence[int] | None,
+) -> tuple[set[int] | None, dict[str, Any]]:
+    """Best-effort apply 0-based process CPU affinity; never raises on OS/CPU limits.
+
+    Returns `(previous_affinity_to_restore, status_dict)`.
+    """
+    if cpus is None:
+        return None, {"requested": None, "applied": False, "warning": None}
+    req = tuple(sorted(set(int(c) for c in cpus)))
+    if not req:
+        return None, {"requested": [], "applied": False, "warning": None}
+    get_aff = getattr(os, "sched_getaffinity", None)
+    set_aff = getattr(os, "sched_setaffinity", None)
+    if not callable(get_aff) or not callable(set_aff):
+        return None, {
+            "requested": list(req),
+            "applied": False,
+            "warning": "os.sched_setaffinity unavailable on this platform",
+        }
+    try:
+        prev = set(get_aff(0))
+    except OSError as exc:
+        return None, {
+            "requested": list(req),
+            "applied": False,
+            "warning": f"sched_getaffinity failed: {exc}",
+        }
+    valid = tuple(c for c in req if c in prev)
+    if not valid:
+        return None, {
+            "requested": list(req),
+            "applied": False,
+            "warning": f"requested CPUs {list(req)} unavailable in allowed set {sorted(prev)}",
+        }
+    try:
+        set_aff(0, set(valid))
+    except OSError as exc:
+        return None, {
+            "requested": list(req),
+            "applied": False,
+            "warning": f"sched_setaffinity failed: {exc}",
+        }
+    warn = None
+    if len(valid) < len(req):
+        dropped = [c for c in req if c not in prev]
+        warn = f"dropped unavailable CPUs {dropped}; pinned to {list(valid)}"
+    return prev, {
+        "requested": list(req),
+        "applied": True,
+        "applied_cpus": list(valid),
+        "warning": warn,
+    }
+
+
+def _format_ort_thread_affinities(
+    cpus: Sequence[int],
+    intra_threads: int,
+) -> str | None:
+    """Format 1-based ORT `session.intra_op_thread_affinities` for `intra_threads - 1` workers."""
+    n_workers = int(intra_threads) - 1
+    if n_workers <= 0 or not cpus:
+        return None
+    ordered = [int(c) for c in cpus if int(c) >= 0]
+    if not ordered:
+        return None
+    worker_ids = [
+        str(ordered[(i + 1) % len(ordered)] + 1) for i in range(n_workers)
+    ]
+    return ";".join(worker_ids)
+
+
+def apply_ort_session_options(
+    so: Any,
+    opts: OrtExecutionOptions | None,
+    *,
+    effective_intra_threads: int | None = None,
+    allowed_cpus: AbstractSet[int] | None = None,
+) -> dict[str, Any]:
+    """Apply explicit `OrtExecutionOptions` onto `so` gracefully (no-op when default)."""
+    status: dict[str, Any] = {
+        "is_default": bool(opts is None or opts.is_default),
+        "intra_op_num_threads": getattr(so, "intra_op_num_threads", None),
+        "inter_op_num_threads": getattr(so, "inter_op_num_threads", None),
+        "allow_spinning": None,
+        "intra_op_thread_affinities": None,
+        "warnings": [],
+    }
+    if opts is None or opts.is_default:
+        return status
+
+    if opts.intra_op_num_threads is not None:
+        so.intra_op_num_threads = max(1, int(opts.intra_op_num_threads))
+        status["intra_op_num_threads"] = int(so.intra_op_num_threads)
+    if opts.inter_op_num_threads is not None:
+        so.inter_op_num_threads = max(1, int(opts.inter_op_num_threads))
+        status["inter_op_num_threads"] = int(so.inter_op_num_threads)
+
+    add_cfg = getattr(so, "add_session_config_entry", None)
+    if opts.allow_spinning is not None:
+        spin_val = "1" if opts.allow_spinning else "0"
+        if callable(add_cfg):
+            applied_spin = True
+            for key in ("session.intra_op.allow_spinning", "session.inter_op.allow_spinning"):
+                try:
+                    add_cfg(key, spin_val)
+                except Exception as exc:
+                    applied_spin = False
+                    status["warnings"].append(f"{key} unsupported: {exc}")
+            if applied_spin:
+                status["allow_spinning"] = bool(opts.allow_spinning)
+        else:
+            status["warnings"].append("SessionOptions.add_session_config_entry unavailable")
+
+    if opts.cpu_affinity is not None:
+        if allowed_cpus is None:
+            get_aff = getattr(os, "sched_getaffinity", None)
+            if callable(get_aff):
+                try:
+                    avail: AbstractSet[int] = set(get_aff(0))
+                except OSError:
+                    avail = set(range(os.cpu_count() or 1))
+            else:
+                avail = set(range(os.cpu_count() or 1))
+        else:
+            avail = {int(c) for c in allowed_cpus}
+        valid_cpus = tuple(c for c in opts.cpu_affinity if c in avail)
+        if not valid_cpus:
+            status["warnings"].append(
+                f"cpu_affinity {list(opts.cpu_affinity)} unavailable on host; skipping ORT thread affinity"
+            )
+        else:
+            intra_n = (
+                int(effective_intra_threads)
+                if effective_intra_threads is not None
+                else int(getattr(so, "intra_op_num_threads", 1) or 1)
+            )
+            aff_str = _format_ort_thread_affinities(valid_cpus, intra_n)
+            if aff_str is not None:
+                if callable(add_cfg):
+                    try:
+                        add_cfg("session.intra_op_thread_affinities", aff_str)
+                        status["intra_op_thread_affinities"] = aff_str
+                    except Exception as exc:
+                        status["warnings"].append(
+                            f"session.intra_op_thread_affinities unsupported: {exc}"
+                        )
+                else:
+                    status["warnings"].append(
+                        "SessionOptions.add_session_config_entry unavailable"
+                    )
+    return status
 
 
 @dataclass
@@ -151,11 +485,53 @@ class OrtMultiTurnBackend:
         cfg: ChatConfig,
         *,
         intra_op_num_threads: int | None = None,
+        inter_op_num_threads: int | None = None,
+        allow_spinning: bool | None = None,
+        cpu_affinity: str | Sequence[int] | None = None,
+        ort_exec_options: OrtExecutionOptions | None = None,
+        merge_pending_token: bool | None = None,
     ) -> None:
         self.engine = "ort"
         self.bundle_dir = Path(bundle_dir)
+        base_opts = ort_exec_options if ort_exec_options is not None else OrtExecutionOptions()
+        resolved_affinity = (
+            parse_cpu_affinity_spec(cpu_affinity)
+            if cpu_affinity is not None
+            else base_opts.cpu_affinity
+        )
+        self.ort_exec_options = OrtExecutionOptions(
+            intra_op_num_threads=(
+                intra_op_num_threads
+                if intra_op_num_threads is not None
+                else base_opts.intra_op_num_threads
+            ),
+            inter_op_num_threads=(
+                inter_op_num_threads
+                if inter_op_num_threads is not None
+                else base_opts.inter_op_num_threads
+            ),
+            allow_spinning=(
+                allow_spinning
+                if allow_spinning is not None
+                else base_opts.allow_spinning
+            ),
+            cpu_affinity=resolved_affinity,
+        )
+        self._merge_pending_token_override: bool | None = (
+            None if merge_pending_token is None else bool(merge_pending_token)
+        )
+        self._prev_cpu_affinity: set[int] | None = None
+        self.ort_exec_status: dict[str, Any] = {
+            "options": self.ort_exec_options.to_dict(),
+            "is_default": self.ort_exec_options.is_default,
+            "process_affinity": None,
+            "sessions": [],
+        }
         self.runner = LitenpuOrtRunner(
-            bundle_dir, plugin_so, uri, intra_op_num_threads=intra_op_num_threads
+            bundle_dir,
+            plugin_so,
+            uri,
+            intra_op_num_threads=self.ort_exec_options.intra_op_num_threads,
         )
         self.cfg = cfg
         self.rng = np.random.default_rng(cfg.seed)
@@ -175,9 +551,70 @@ class OrtMultiTurnBackend:
         self._image_metrics_by_key: dict[str, dict[str, float]] = {}
         self._merge_size_cache: int | None = None
 
+    @property
+    def merge_pending_token(self) -> bool:
+        if self._merge_pending_token_override is not None:
+            return bool(self._merge_pending_token_override)
+        return bool(self.cfg.merge_pending_token)
+
+    def execution_options_info(self) -> dict[str, Any]:
+        return {
+            "options": self.ort_exec_options.to_dict(),
+            "is_default": bool(self.ort_exec_options.is_default),
+            "effective_intra_op_num_threads": int(self.runner.intra_op_num_threads),
+            "process_affinity": self.ort_exec_status.get("process_affinity"),
+            "sessions": list(self.ort_exec_status.get("sessions", [])),
+        }
+
+    def _restore_cpu_affinity(self) -> None:
+        if self._prev_cpu_affinity is not None:
+            prev = self._prev_cpu_affinity
+            self._prev_cpu_affinity = None
+            set_aff = getattr(os, "sched_setaffinity", None)
+            if callable(set_aff):
+                try:
+                    set_aff(0, prev)
+                except OSError:
+                    pass
+
+    @contextlib.contextmanager
+    def _ort_session_override_ctx(self) -> Iterator[None]:
+        if not self.ort_exec_options.has_session_overrides:
+            yield
+            return
+        orig_ctor = ort.InferenceSession
+        opts = self.ort_exec_options
+        sessions_log = self.ort_exec_status["sessions"]
+
+        def _wrapped_inference_session(*args: Any, **kwargs: Any) -> Any:
+            so = kwargs.get("sess_options")
+            if so is None and len(args) >= 2:
+                so = args[1]
+            if so is not None:
+                st = apply_ort_session_options(so, opts)
+                sessions_log.append(st)
+            return orig_ctor(*args, **kwargs)
+
+        ort.InferenceSession = _wrapped_inference_session  # type: ignore[misc]
+        try:
+            yield
+        finally:
+            ort.InferenceSession = orig_ctor  # type: ignore[misc]
+
     def __enter__(self) -> OrtMultiTurnBackend:
-        self.runner.__enter__()
-        self.reset()
+        if self.ort_exec_options.cpu_affinity is not None:
+            prev_aff, aff_status = apply_process_cpu_affinity(
+                self.ort_exec_options.cpu_affinity
+            )
+            self._prev_cpu_affinity = prev_aff
+            self.ort_exec_status["process_affinity"] = aff_status
+        try:
+            with self._ort_session_override_ctx():
+                self.runner.__enter__()
+            self.reset()
+        except Exception:
+            self._restore_cpu_affinity()
+            raise
         return self
 
     def close(self) -> None:
@@ -190,7 +627,10 @@ class OrtMultiTurnBackend:
         self._image_features_by_key.clear()
         self._image_records_by_key.clear()
         self._image_metrics_by_key.clear()
-        self.runner.close()
+        try:
+            self.runner.close()
+        finally:
+            self._restore_cpu_affinity()
 
     def __exit__(self, *args: object) -> None:
         self.close()
@@ -333,9 +773,10 @@ class OrtMultiTurnBackend:
                     f"Unsupported image input type {type(item).__name__}; expected path or ChatImageRecord."
                 )
         if pending_paths:
-            encoded, _cfg, _cap, pre_s, enc_s = self.runner.encode_image_paths(
-                pending_paths, max_pixels=requested
-            )
+            with self._ort_session_override_ctx():
+                encoded, _cfg, _cap, pre_s, enc_s = self.runner.encode_image_paths(
+                    pending_paths, max_pixels=requested
+                )
             first_metric = True
             for slot, p, (pre, feat) in zip(pending_slots, pending_paths, encoded):
                 key = self._make_feature_key(str(p), pre)
@@ -859,37 +1300,64 @@ class OrtMultiTurnBackend:
         images: Sequence[ChatImageRecord] | None = None,
     ) -> dict[str, Any]:
         assert self.runner.sess is not None
+        pre_turn_snap = self.snapshot()
         t_pre0 = time.monotonic()
+        try:
+            return self._prefill_and_decode_impl(
+                delta_ids,
+                stop_strings=stop_strings,
+                stream=stream,
+                images=images,
+                t_pre0=t_pre0,
+            )
+        except Exception:
+            self.rollback(pre_turn_snap)
+            raise
+
+    def _prefill_and_decode_impl(
+        self,
+        delta_ids: list[int],
+        *,
+        stop_strings: tuple[str, ...],
+        stream: bool,
+        images: Sequence[ChatImageRecord] | None = None,
+        t_pre0: float,
+    ) -> dict[str, Any]:
         turn_records = list(images) if images else []
         if turn_records:
             turn_records = self._ensure_record_features(turn_records)
         had_multimodal_before = bool(self.cached_grids) or any(
             int(t) == 1 for t in self.mm_token_type_ids
         )
+        merge_pending = bool(self.merge_pending_token)
+        merged_pend_ids: list[int] = []
         if self.pending_ids:
-            pend_len = len(self.cached_ids)
-            if had_multimodal_before:
-                pend_pos = (
-                    np.arange(pend_len, pend_len + len(self.pending_ids), dtype=np.int64)
-                    + int(self.rope_delta)
-                )
-                pos3d = np.broadcast_to(
-                    pend_pos.reshape(1, 1, -1),
-                    (3, 1, len(self.pending_ids)),
-                ).copy()
-                _, self.past_kv = self.runner.run_step(
-                    self.pending_ids,
-                    pend_len,
-                    self.past_kv,
-                    position_ids=pos3d,
-                )
+            if merge_pending:
+                merged_pend_ids = [int(x) for x in self.pending_ids]
             else:
-                _, self.past_kv = self.runner.run_step(
-                    self.pending_ids, pend_len, self.past_kv
-                )
-            self.cached_ids.extend(self.pending_ids)
-            self.mm_token_type_ids.extend([0] * len(self.pending_ids))
-            self.pending_ids = []
+                pend_len = len(self.cached_ids)
+                if had_multimodal_before:
+                    pend_pos = (
+                        np.arange(pend_len, pend_len + len(self.pending_ids), dtype=np.int64)
+                        + int(self.rope_delta)
+                    )
+                    pos3d = np.broadcast_to(
+                        pend_pos.reshape(1, 1, -1),
+                        (3, 1, len(self.pending_ids)),
+                    ).copy()
+                    _, self.past_kv = self.runner.run_step(
+                        self.pending_ids,
+                        pend_len,
+                        self.past_kv,
+                        position_ids=pos3d,
+                    )
+                else:
+                    _, self.past_kv = self.runner.run_step(
+                        self.pending_ids, pend_len, self.past_kv
+                    )
+                self.cached_ids.extend(self.pending_ids)
+                self.mm_token_type_ids.extend([0] * len(self.pending_ids))
+                self.pending_ids = []
 
         expanded = None
         delta_grids: list[tuple[int, int, int]] = []
@@ -899,23 +1367,32 @@ class OrtMultiTurnBackend:
             expanded, grids_np, delta_feats, cfg, turn_records = self._expand_with_records(
                 delta_ids, turn_records
             )
-            step_in = [int(x) for x in expanded.input_ids.tolist()]
+            delta_step_in = [int(x) for x in expanded.input_ids.tolist()]
             delta_mm = [int(x) for x in expanded.mm_token_type_ids.tolist()]
             delta_grids = [tuple(int(x) for x in r.grid_thw) for r in turn_records]
             spec = self.runner.vision_token_spec()
             merge_size = int(cfg.merge_size)
         else:
-            step_in = [int(x) for x in delta_ids]
-            delta_mm = [0] * len(step_in)
+            delta_step_in = [int(x) for x in delta_ids]
+            delta_mm = [0] * len(delta_step_in)
             merge_size = self._vision_merge_size()
 
-        kv_reused = len(self.cached_ids)
-        prefill_new = len(step_in)
+        past_len_actual = len(self.cached_ids)
+        merged_pend_len = len(merged_pend_ids)
+        if merged_pend_len > 0:
+            step_in = merged_pend_ids + delta_step_in
+            step_mm = [0] * merged_pend_len + delta_mm
+        else:
+            step_in = delta_step_in
+            step_mm = delta_mm
+
+        kv_reused = past_len_actual + merged_pend_len
+        prefill_new = len(delta_step_in)
         multimodal_after = had_multimodal_before or bool(turn_records)
 
         if turn_records:
             full_ids = self.cached_ids + step_in
-            full_mm = self.mm_token_type_ids + delta_mm
+            full_mm = self.mm_token_type_ids + step_mm
             all_grids = list(self.cached_grids) + delta_grids
             all_grids_np = np.asarray(all_grids, dtype=np.int64).reshape(-1, 3)
             pos_full, new_rope_delta = build_mrope_position_ids(
@@ -924,52 +1401,66 @@ class OrtMultiTurnBackend:
                 all_grids_np,
                 spatial_merge_size=merge_size,
             )
-            delta_pos = pos_full[:, kv_reused : kv_reused + len(step_in)]
+            delta_pos = pos_full[:, past_len_actual : past_len_actual + len(step_in)]
             assert spec is not None
             token_embeds = self.runner.embed_token_ids(step_in)
-            merged = merge_image_embeddings(
-                token_embeds,
-                delta_feats,
-                step_in,
-                image_token_id=spec.image_token_id,
-            )
-            logits, self.past_kv = self.runner.run_step(
+            if merged_pend_len > 0:
+                delta_merged = merge_image_embeddings(
+                    token_embeds[:, merged_pend_len:, :],
+                    delta_feats,
+                    delta_step_in,
+                    image_token_id=spec.image_token_id,
+                )
+                merged = np.ascontiguousarray(
+                    np.concatenate([token_embeds[:, :merged_pend_len, :], delta_merged], axis=1)
+                )
+            else:
+                merged = merge_image_embeddings(
+                    token_embeds,
+                    delta_feats,
+                    step_in,
+                    image_token_id=spec.image_token_id,
+                )
+            logits, next_kv = self.runner.run_step(
                 None,
-                kv_reused,
+                past_len_actual,
                 self.past_kv,
                 inputs_embeds=merged,
                 position_ids=delta_pos[:, None, :],
-                attention_mask=np.ones((1, kv_reused + len(step_in)), dtype=np.int64),
+                attention_mask=np.ones((1, past_len_actual + len(step_in)), dtype=np.int64),
             )
+            self.past_kv = next_kv
             self.cached_ids.extend(step_in)
-            self.mm_token_type_ids.extend(delta_mm)
+            self.mm_token_type_ids.extend(step_mm)
             self.cached_grids.extend(delta_grids)
             self.cached_image_features.extend(delta_feats)
             self.rope_delta = int(new_rope_delta)
         elif had_multimodal_before:
             delta_len = len(step_in)
             base_pos = (
-                np.arange(kv_reused, kv_reused + delta_len, dtype=np.int64)
+                np.arange(past_len_actual, past_len_actual + delta_len, dtype=np.int64)
                 + int(self.rope_delta)
             )
             delta_pos = np.broadcast_to(
                 base_pos.reshape(1, 1, delta_len),
                 (3, 1, delta_len),
             ).copy()
-            logits, self.past_kv = self.runner.run_step(
+            logits, next_kv = self.runner.run_step(
                 step_in,
-                kv_reused,
+                past_len_actual,
                 self.past_kv,
                 position_ids=delta_pos,
             )
+            self.past_kv = next_kv
             self.cached_ids.extend(step_in)
-            self.mm_token_type_ids.extend(delta_mm)
+            self.mm_token_type_ids.extend(step_mm)
         else:
-            logits, self.past_kv = self.runner.run_step(
-                step_in, kv_reused, self.past_kv
+            logits, next_kv = self.runner.run_step(
+                step_in, past_len_actual, self.past_kv
             )
+            self.past_kv = next_kv
             self.cached_ids.extend(step_in)
-            self.mm_token_type_ids.extend(delta_mm)
+            self.mm_token_type_ids.extend(step_mm)
 
         ttft_s = time.monotonic() - t_pre0
         self.pending_ids = []
@@ -1081,6 +1572,8 @@ class OrtMultiTurnBackend:
                 result["vision_model"] = self.runner.vision_encoder.model_path.name
         if multimodal_after:
             result["rope_delta"] = int(self.rope_delta)
+        if merge_pending:
+            result["merged_pending_tokens"] = int(merged_pend_len)
         return result
 
 
@@ -1095,32 +1588,59 @@ class LitenpuOrtChatSession(BaseChatSession):
         *,
         config: ChatConfig | None = None,
         intra_op_num_threads: int | None = None,
+        inter_op_num_threads: int | None = None,
+        allow_spinning: bool | None = None,
+        cpu_affinity: str | Sequence[int] | None = None,
+        ort_exec_options: OrtExecutionOptions | None = None,
+        merge_pending_token: bool | None = None,
+        hw_dir: Path | None = None,
     ) -> None:
         cfg = config if config is not None else ChatConfig()
+        if config is None and merge_pending_token is not None:
+            cfg.merge_pending_token = bool(merge_pending_token)
         backend = OrtMultiTurnBackend(
-            bundle_dir, plugin_so, uri, cfg, intra_op_num_threads=intra_op_num_threads
+            bundle_dir,
+            plugin_so,
+            uri,
+            cfg,
+            intra_op_num_threads=intra_op_num_threads,
+            inter_op_num_threads=inter_op_num_threads,
+            allow_spinning=allow_spinning,
+            cpu_affinity=cpu_affinity,
+            ort_exec_options=ort_exec_options,
+            merge_pending_token=merge_pending_token,
         )
-        super().__init__(bundle_dir, plugin_so, uri, engine="ort", backend=backend, config=cfg)
+        super().__init__(
+            bundle_dir,
+            plugin_so,
+            uri,
+            engine="ort",
+            backend=backend,
+            config=cfg,
+            hw_dir=hw_dir,
+        )
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_chat_arg_parser(
+def build_ort_chat_arg_parser() -> argparse.ArgumentParser:
+    return build_chat_arg_parser(
         "ort",
         "Interactive & scripted multi-turn LLM chat demo on LiteNPU (pure onnxruntime).",
     )
-    parser.add_argument(
-        "--intra-threads",
-        type=int,
-        default=None,
-        help="ORT intra-op CPU thread cap (default: min(4, cpu_count)).",
-    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_ort_chat_arg_parser()
     return run_chat_cli(
         lambda args, cfg: LitenpuOrtChatSession(
             args.bundle_dir,
             args.plugin,
             args.uri,
             config=cfg,
-            intra_op_num_threads=args.intra_threads,
+            intra_op_num_threads=args.ort_intra_threads,
+            inter_op_num_threads=args.ort_inter_threads,
+            allow_spinning=args.ort_spin,
+            cpu_affinity=args.cpu_affinity,
+            hw_dir=getattr(args, "hw_dir", None),
         ),
         parser,
         argv,

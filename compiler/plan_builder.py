@@ -67,11 +67,16 @@ from litenpu.compiler.layout_normalize import (
     layout_normalize_full,
 )
 from litenpu.compiler.lowering import LoweredProgram, lower_graph_ir
+from litenpu.compiler.passes.activation_placement import (
+    ActivationPlacementPlan,
+    ActivationPlacementPolicy,
+)
 from litenpu.compiler.plan_emitter import (
     DEFAULT_MAX_K_CHUNK,
     EmittedStepTemplates,
     PlanEmitterError,
     emit_step_templates,
+    validate_normalized_plan_for_emission,
 )
 
 
@@ -351,6 +356,49 @@ def compute_wait_derivation_stats(steps: Sequence[Any]) -> dict[str, int]:
     }
 
 
+# Placement Policy Resolution Helpers --------------------------------------------------------------
+
+def placement_policy_for_staging_mode(mode: str | None) -> ActivationPlacementPolicy | None:
+    """Map an ADR-0026 ``onchip_io_staging`` mode to an ``ActivationPlacementPolicy`` (or None)."""
+    norm = pp.parse_onchip_io_staging_mode(mode)
+    if norm == "off":
+        return None
+    if norm == "auto":
+        return ActivationPlacementPolicy(
+            enable_graph_io_staging=True,
+            allow_m1_io_staging=False,
+        )
+    if norm == "force_m1":
+        return ActivationPlacementPolicy(
+            enable_graph_io_staging=True,
+            allow_m1_io_staging=True,
+            require_net_cycle_gain_for_m1_opt_in=False,
+        )
+    raise ValueError(f"Unsupported onchip_io_staging mode {mode!r}.")
+
+
+def resolve_placement_inputs(
+    *,
+    activation_placement: ActivationPlacementPlan | None = None,
+    placement_policy: ActivationPlacementPolicy | None = None,
+    onchip_io_staging: str | None = None,
+) -> tuple[ActivationPlacementPlan | None, ActivationPlacementPolicy | None]:
+    """Validate and resolve explicit placement / policy / staging-mode arguments."""
+    norm_mode = pp.parse_onchip_io_staging_mode(onchip_io_staging)
+    if activation_placement is not None and placement_policy is not None:
+        raise ValueError(
+            "Pass either activation_placement or placement_policy, not both."
+        )
+    if norm_mode != "off" and (activation_placement is not None or placement_policy is not None):
+        raise ValueError(
+            f"onchip_io_staging={norm_mode!r} cannot be combined with explicit "
+            "activation_placement or placement_policy."
+        )
+    if norm_mode != "off":
+        return None, placement_policy_for_staging_mode(norm_mode)
+    return activation_placement, placement_policy
+
+
 # Public Plan Builder ------------------------------------------------------------------------------
 
 def build_v6_plan_from_graph_ir(
@@ -360,6 +408,9 @@ def build_v6_plan_from_graph_ir(
     padded_row_align_bytes: int | None = None,
     max_k_chunk: int = DEFAULT_MAX_K_CHUNK,
     binding_mode: str = "base_reg",
+    activation_placement: ActivationPlacementPlan | None = None,
+    placement_policy: ActivationPlacementPolicy | None = None,
+    onchip_io_staging: str | None = None,
 ) -> BuiltV6Plan:
     """Build a deterministic validated full v6 ``Plan`` from ``GraphIR`` + ``LoweredProgram``.
 
@@ -377,11 +428,19 @@ def build_v6_plan_from_graph_ir(
         raise TypeError("lowered program must carry an explicit HardwareConfig.")
     hw_config.validate()
 
+    resolved_placement, resolved_policy = resolve_placement_inputs(
+        activation_placement=activation_placement,
+        placement_policy=placement_policy,
+        onchip_io_staging=onchip_io_staging,
+    )
     normalized = layout_normalize_full(
         graph_ir,
         lowered,
         padded_row_align_bytes=padded_row_align_bytes,
+        activation_placement=resolved_placement,
+        placement_policy=resolved_policy,
     )
+    validate_normalized_plan_for_emission(normalized)
     n_buffers = len(normalized.buffers)
     if n_buffers not in (BUFFER_SLOT_COUNT, BUFFER_SLOT_COUNT + 1):
         raise ValueError(
@@ -399,7 +458,7 @@ def build_v6_plan_from_graph_ir(
             int(t.layout_kind) == int(ps.LayoutKind.ONCHIP)
             for t in normalized.tensors
         )
-        if has_onchip or n_buffers > BUFFER_SLOT_COUNT:
+        if has_onchip or n_buffers > BUFFER_SLOT_COUNT or bool(normalized.staging_step_indices):
             raise PlanEmitterError(
                 "binding_mode='op_set_base' is unsupported for ONCHIP/mixed-slot plans "
                 "(ONCHIP uses raw space 7 and the mixed DDR arena sibling slot shares ARENA "
@@ -408,10 +467,12 @@ def build_v6_plan_from_graph_ir(
                 details={
                     "buffer_count": int(n_buffers),
                     "has_onchip": bool(has_onchip),
+                    "staging_steps": len(normalized.staging_step_indices),
                 },
             )
     buffer_sizes = tuple(int(b.size) for b in normalized.buffers)
     constants = bytearray(normalized.constants)
+    emit_onchip_space = getattr(normalized, "activation_placement", None) is not None
 
     templates = bytearray()
     relocs: list[ps.Reloc] = []
@@ -432,7 +493,14 @@ def build_v6_plan_from_graph_ir(
             binding_mode=binding_mode,
             buffer_sizes=buffer_sizes,
             ddr_arena_slot=int(getattr(normalized, "arena_ddr_slot", BUFFER_SLOT_ARENA)),
+            emit_onchip_space=emit_onchip_space,
         )
+        if bool(nstep.is_staging_copy) and emitted.template_count != 1:
+            raise PlanEmitterError(
+                f"Staging COPY_2D step {step_index} ('{nstep.name}') emitted "
+                f"{emitted.template_count} templates; strictly 1 required.",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
         is_active_hw = int(nstep.step_kind) == int(ps.StepKind.COMPUTE_HW)
         step_kind = int(nstep.step_kind)
         engine_id = int(nstep.engine_id)
@@ -562,6 +630,9 @@ def build_v6_plan_from_compiled(
     padded_row_align_bytes: int | None = None,
     max_k_chunk: int = DEFAULT_MAX_K_CHUNK,
     binding_mode: str = "base_reg",
+    activation_placement: ActivationPlacementPlan | None = None,
+    placement_policy: ActivationPlacementPolicy | None = None,
+    onchip_io_staging: str | None = None,
 ) -> BuiltV6Plan:
     """Build a v6 ``Plan`` from a ``CompiledPackage``-like object (GraphIR + LoweredProgram)."""
     graph_ir = getattr(compiled, "graph_ir", None)
@@ -577,6 +648,9 @@ def build_v6_plan_from_compiled(
         padded_row_align_bytes=padded_row_align_bytes,
         max_k_chunk=max_k_chunk,
         binding_mode=binding_mode,
+        activation_placement=activation_placement,
+        placement_policy=placement_policy,
+        onchip_io_staging=onchip_io_staging,
     )
 
 
@@ -673,6 +747,16 @@ def _build_metadata(
         "op_records": (int(hdr.op_records_offset), int(hdr.op_records_size)),
         "io_records": (int(hdr.io_records_offset), int(hdr.io_records_size)),
     }
+    slot4_onchip = bool(
+        getattr(nl, "activation_placement", None) is not None
+        and int(nl.total_onchip_bytes) > 0
+        and any(
+            int(t.layout_kind) == int(ps.LayoutKind.ONCHIP)
+            and t.spans
+            and int(t.spans[0].buffer_slot) == int(BUFFER_SLOT_ARENA)
+            for t in nl.tensors
+        )
+    )
     buffers_meta: list[dict[str, Any]] = []
     for role, buf in zip(nl.buffer_roles, nl.buffers):
         c_off, c_size = role_to_constants.get(role, (None, None))
@@ -681,7 +765,11 @@ def _build_metadata(
             c_size = int(hdr.params_size)
         elif role in ("input", "output", "arena", "arena_ddr"):
             c_off, c_size = None, None
-        space_id = int(buffer_slot_space_id(int(buf.slot)))
+        space_id = (
+            int(AddrSpaceID.ONCHIP)
+            if (slot4_onchip and int(buf.slot) == int(BUFFER_SLOT_ARENA))
+            else int(buffer_slot_space_id(int(buf.slot)))
+        )
         buffers_meta.append({
             "slot": int(buf.slot),
             "role": str(role),
@@ -764,6 +852,9 @@ def _build_metadata(
             "access_count": int(len(step.access)),
             "flags": int(step.flags),
             "is_gemm_payload": bool(nstep.is_gemm_payload),
+            "is_staging_copy": bool(nstep.is_staging_copy),
+            "staging_direction": str(nstep.staging_direction),
+            "staging_root_name": str(nstep.staging_root_name),
             "input_tensor_indices": [int(x) for x in nstep.input_tensor_indices],
             "input2_tensor_index": (
                 None if nstep.input2_tensor_index is None else int(nstep.input2_tensor_index)
@@ -786,7 +877,26 @@ def _build_metadata(
             "op_record_offset": int(hdr.op_records_offset) + int(sidx) * int(pp.OP_RECORD_BYTES),
         })
     source_kind = "onnx_path" if source_path is not None else "onnx_model_or_graph_ir"
-    slot_bindings = buffer_space_bindings(len(parsed.buffers))
+    slot_bindings = list(buffer_space_bindings(len(parsed.buffers)))
+    if slot4_onchip and len(slot_bindings) > int(BUFFER_SLOT_ARENA):
+        slot_bindings[int(BUFFER_SLOT_ARENA)] = {
+            **slot_bindings[int(BUFFER_SLOT_ARENA)],
+            "space_id": int(AddrSpaceID.ONCHIP),
+            "space_name": AddrSpaceID.ONCHIP.name,
+        }
+    staging_specs = tuple(getattr(nl, "staging_copy_specs", ()) or ())
+    staging_indices = tuple(getattr(nl, "staging_step_indices", ()) or ())
+    onchip_staging_meta = {
+        "enabled": bool(getattr(nl, "activation_placement", None) is not None),
+        "slot4_onchip": bool(slot4_onchip),
+        "staging_step_count": len(staging_indices),
+        "staging_step_indices": [int(x) for x in staging_indices],
+        "copy_in_count": sum(1 for s in staging_specs if str(s.direction.value) == "copy_in"),
+        "copy_out_count": sum(1 for s in staging_specs if str(s.direction.value) == "copy_out"),
+        "staged_roots": [str(s.root_name) for s in staging_specs],
+        "total_onchip_bytes": int(nl.total_onchip_bytes),
+        "arena_ddr_slot": int(getattr(nl, "arena_ddr_slot", BUFFER_SLOT_ARENA)),
+    }
     metadata: dict[str, Any] = {
         "schema": "litenpu_v6_plan_metadata_v1",
         "source": {
@@ -860,6 +970,7 @@ def _build_metadata(
         "steps": steps_meta,
         "layout_warnings": list(nl.layout_warnings),
         "tile_blocked_tensor_names": list(nl.tile_blocked_tensor_names),
+        "onchip_staging": onchip_staging_meta,
         "template_fallback_steps": [int(x) for x in built.template_fallback_steps],
         "wait_derivation": stats.wait_derivation_stats,
         "wait_derivation_stats": stats.wait_derivation_stats,
@@ -929,6 +1040,9 @@ def compile_onnx_to_v6_package(
     padded_row_align_bytes: int | None = None,
     max_k_chunk: int = DEFAULT_MAX_K_CHUNK,
     binding_mode: str = "base_reg",
+    activation_placement: ActivationPlacementPlan | None = None,
+    placement_policy: ActivationPlacementPolicy | None = None,
+    onchip_io_staging: str | None = None,
 ) -> V6CompileResult:
     """Compile an ONNX QDQ model into a deterministic validated full v6 package.
 
@@ -947,6 +1061,9 @@ def compile_onnx_to_v6_package(
         padded_row_align_bytes=padded_row_align_bytes,
         max_k_chunk=max_k_chunk,
         binding_mode=binding_mode,
+        activation_placement=activation_placement,
+        placement_policy=placement_policy,
+        onchip_io_staging=onchip_io_staging,
     )
     source_path = str(onnx_path_or_model) if isinstance(onnx_path_or_model, (str, os.PathLike)) else None
     result = serialize_v6_plan(built, source_path=source_path)
@@ -1113,6 +1230,8 @@ __all__ = [
     "V6CompileResult",
     "build_v6_plan_from_graph_ir",
     "build_v6_plan_from_compiled",
+    "placement_policy_for_staging_mode",
+    "resolve_placement_inputs",
     "serialize_v6_plan",
     "compile_onnx_to_v6_package",
     "build_v6_package_from_onnx",

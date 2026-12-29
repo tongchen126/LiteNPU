@@ -24,7 +24,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 import urllib.error
 import urllib.request
 
@@ -62,6 +62,25 @@ from litenpu.demo.app_common.llm.chat_common import (
 
 DEFAULT_HF_ENDPOINT = "https://modelscope.cn/models"
 UNIT_INPUT_SCALE = float(1.0 / 127.0)
+
+# --------------------------------------------------------------------------- #
+# G-04 Frozen Multi-M Tier & Per-Island Wrapper Fusion Contract Constants     #
+# --------------------------------------------------------------------------- #
+G04_ATTRS_CONTRACT_VERSION = 1
+DEFAULT_MAX_M_TIERS = 4  # Total tiers including base decode M=1 (e.g. {1, 8, 16, 32}).
+HARD_MAX_M_TIERS = 8     # Hard cap even when --allow-more-tiers is explicitly passed.
+
+WRAPPER_FUSION_VERSION = 1
+WRAPPER_NORM_NONE = 0
+WRAPPER_NORM_PER_TOKEN_ABSMAX = 1
+WRAPPER_DENORM_NONE = 0
+WRAPPER_DENORM_PER_TOKEN_ALPHA = 1
+WRAPPER_BIAS_ORDER_NONE = 0
+WRAPPER_BIAS_ORDER_BEFORE_CAST = 1
+WRAPPER_BIAS_ORDER_AFTER_CAST = 2
+WRAPPER_CAST_NONE = 0
+WRAPPER_CAST_MIXED = -1
+WRAPPER_SUPPORTED_CAST_DTYPES: tuple[int, ...] = (int(onnx.TensorProto.FLOAT16),)
 
 SPECIAL_STOP_TOKENS: tuple[str, ...] = (
     "<|im_end|>",
@@ -713,31 +732,152 @@ def make_llm_policy_signal_model() -> onnx.ModelProto:
     return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)])
 
 
+def validate_relative_pkg_path(rel_path: str) -> str:
+    """Validate that a `.pkg.bin` path attribute/manifest entry is strictly relative."""
+    if not isinstance(rel_path, str):
+        raise ValueError(f"Package path must be str, got {type(rel_path).__name__}.")
+    text = rel_path.strip()
+    if not text:
+        raise ValueError("Package path must not be empty.")
+    if text.startswith("/") or "\\" in text or (len(text) >= 2 and text[1] == ":"):
+        raise ValueError(f"Package path must be relative (zero absolute paths): {rel_path!r}")
+    if any(part == ".." for part in Path(text).parts):
+        raise ValueError(f"Package path must not contain '..' traversal: {rel_path!r}")
+    return text
+
+
+def parse_prefill_m_tiers(
+    raw: str | Sequence[int] | None,
+    *,
+    allow_more_tiers: bool = False,
+) -> tuple[int, ...] | None:
+    """Parse & validate opt-in `--prefill-m-tiers` (strictly sorted positive unique ints).
+
+    Base decode `M=1` is always exported as `litenpu_pkg_path`; if `1` is supplied
+    as the first entry (e.g. `1,8,16,32`), it is normalized away from the returned
+    prefill-only tier tuple `(8, 16, 32)` while still counting toward the total
+    tier cap (`total_tiers = 1 + len(prefill_tiers)`).
+
+    Default cap enforces `total_tiers <= 4` (e.g. `{1, 8, 16, 32}`) unless
+    `allow_more_tiers=True` (still hard-capped at `HARD_MAX_M_TIERS = 8`).
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            raise ValueError("prefill_m_tiers must not be empty.")
+        vals: list[int] = []
+        for tok in (t.strip() for t in stripped.split(",")):
+            if not tok:
+                raise ValueError(f"Empty tier entry in prefill_m_tiers={raw!r}.")
+            try:
+                vals.append(int(tok, 10))
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid integer {tok!r} in prefill_m_tiers={raw!r}."
+                ) from exc
+    else:
+        if isinstance(raw, (bytes, bytearray)):
+            raise ValueError("prefill_m_tiers must be a comma-separated string or sequence of ints.")
+        vals = []
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+                raise ValueError(f"Invalid tier entry {item!r}; expected positive int.")
+            vals.append(int(item))
+        if not vals:
+            raise ValueError("prefill_m_tiers must not be empty.")
+
+    for v in vals:
+        if v <= 0:
+            raise ValueError(f"prefill_m_tiers entries must be positive ints, got {vals!r}.")
+    for a, b in zip(vals, vals[1:]):
+        if a >= b:
+            raise ValueError(
+                f"prefill_m_tiers must be strictly sorted unique ascending ints, got {vals!r}."
+            )
+
+    prefill_only = tuple(v for v in vals if v > 1)
+    if not prefill_only:
+        raise ValueError(
+            "prefill_m_tiers must include at least one prefill tier M >= 2 "
+            "(use --prefill-m 1 for decode-only export)."
+        )
+
+    total_tiers = 1 + len(prefill_only)  # Decode M=1 + prefill tiers M >= 2.
+    if total_tiers > HARD_MAX_M_TIERS:
+        raise ValueError(
+            f"Requested {total_tiers} total M-tiers ({(1, *prefill_only)}) exceeds hard limit "
+            f"{HARD_MAX_M_TIERS}."
+        )
+    if not allow_more_tiers and total_tiers > DEFAULT_MAX_M_TIERS:
+        raise ValueError(
+            f"Requested {total_tiers} total M-tiers ({(1, *prefill_only)}) exceeds default cap "
+            f"<= {DEFAULT_MAX_M_TIERS} tiers (e.g. 8,16,32 -> {{1, 8, 16, 32}}); "
+            f"pass --allow-more-tiers to override (up to {HARD_MAX_M_TIERS})."
+        )
+    return prefill_only
+
+
 def build_llm_island_subgraph_attrs(
     shard_files: Sequence[tuple[str, str]],
     shard_bindings: Sequence[Sequence[ShardOutputBinding]],
     *,
     strip_batch_enable: bool = True,
     batch_split_max_chunk: int = MAX_BATCH_SUBMIT_ITEMS_HARD_LIMIT,
+    prefill_m_tiers: Sequence[int] | None = None,
+    shard_tier_files: Sequence[Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     """Build canonical `LiteNPUSubgraph` node attributes for a 1-shard or N-shard W4A8 island."""
+    tiers_list: list[int] | None = None
+    norm_shard_tiers: list[list[str]] | None = None
+    if prefill_m_tiers is not None:
+        tiers_list = [int(m) for m in prefill_m_tiers]
+        if not tiers_list or any(m < 2 for m in tiers_list):
+            raise ValueError(f"prefill_m_tiers must be non-empty ints >= 2, got {tiers_list!r}.")
+        for a, b in zip(tiers_list, tiers_list[1:]):
+            if a >= b:
+                raise ValueError(f"prefill_m_tiers must be strictly ascending, got {tiers_list!r}.")
+        if shard_tier_files is None or len(shard_tier_files) != len(shard_files):
+            raise ValueError(
+                "shard_tier_files must match shard_files length when prefill_m_tiers is set."
+            )
+        norm_shard_tiers = []
+        for s_i, t_files in enumerate(shard_tier_files):
+            if len(t_files) != len(tiers_list):
+                raise ValueError(
+                    f"shard {s_i} tier path count {len(t_files)} != len(prefill_m_tiers) {len(tiers_list)}."
+                )
+            norm_shard_tiers.append([validate_relative_pkg_path(str(p)) for p in t_files])
+
     if len(shard_files) == 1:
         m1_file, mp_file = shard_files[0]
         attrs: dict[str, Any] = {
             "fallback_policy": "disabled",
-            "litenpu_pkg_path": str(m1_file),
+            "litenpu_pkg_path": validate_relative_pkg_path(str(m1_file)) if tiers_list is not None else str(m1_file),
             "strip_batch_enable": 1 if strip_batch_enable else 0,
             "batch_split_max_chunk": int(batch_split_max_chunk),
         }
         if mp_file:
-            attrs["litenpu_pkg_prefill_path"] = str(mp_file)
+            attrs["litenpu_pkg_prefill_path"] = (
+                validate_relative_pkg_path(str(mp_file)) if tiers_list is not None else str(mp_file)
+            )
+        if tiers_list is not None and norm_shard_tiers is not None:
+            attrs["prefill_m_tiers"] = list(tiers_list)
+            attrs["litenpu_pkg_tier_paths"] = list(norm_shard_tiers[0])
+            for t_i, t_path in enumerate(norm_shard_tiers[0]):
+                attrs[f"litenpu_pkg_tier_{t_i}_path"] = t_path
         return attrs
 
     attrs = {"fallback_policy": "disabled"}
     for s_i, (m1_file, mp_file) in enumerate(shard_files):
-        attrs[f"shard_{s_i}_pkg_path"] = str(m1_file)
+        attrs[f"shard_{s_i}_pkg_path"] = (
+            validate_relative_pkg_path(str(m1_file)) if tiers_list is not None else str(m1_file)
+        )
         if mp_file:
-            attrs[f"shard_{s_i}_prefill_path"] = str(mp_file)
+            attrs[f"shard_{s_i}_prefill_path"] = (
+                validate_relative_pkg_path(str(mp_file)) if tiers_list is not None else str(mp_file)
+            )
     attrs.update(
         encode_sharded_subgraph_attrs(
             PARALLEL_MODE_TENSOR_SHARD,
@@ -748,6 +888,12 @@ def build_llm_island_subgraph_attrs(
             strip_batch_enable=strip_batch_enable,
         )
     )
+    if tiers_list is not None and norm_shard_tiers is not None:
+        attrs["prefill_m_tiers"] = list(tiers_list)
+        for s_i, t_paths in enumerate(norm_shard_tiers):
+            attrs[f"shard_{s_i}_tier_paths"] = list(t_paths)
+            for t_i, t_path in enumerate(t_paths):
+                attrs[f"shard_{s_i}_tier_{t_i}_path"] = t_path
     return attrs
 
 
@@ -790,12 +936,15 @@ def compile_planned_w4_islands_batch(
     par_prof: Any,
     prefill_m: int,
     pool: Any = None,
+    prefill_m_tiers: str | Sequence[int] | None = None,
+    allow_more_tiers: bool = False,
 ) -> list[dict[str, Any]]:
-    """Plan shards, compile `{M=1, M=prefill_m}` v6 packages, and assemble attrs/manifests.
+    """Plan shards, compile `{M=1, M=prefill_m}` (or multi-M tier) v6 packages, and assemble attrs/manifests.
 
     Each entry in `islands` is `(island_key, file_stem, in_dim, projs_packed)`.
     Shared by both `export_llm_litenpu.py` and `rewrite_onnx_llm_litenpu.py`.
     """
+    resolved_tiers = parse_prefill_m_tiers(prefill_m_tiers, allow_more_tiers=allow_more_tiers)
     shard_target = par_prof.tensor_shard_max_shards if par_prof.tensor_shard_enabled else 1
     max_shards = min(
         MAX_PARALLEL_SHARDS_HARD_LIMIT,
@@ -804,7 +953,7 @@ def compile_planned_w4_islands_batch(
     strip_batch_enable = bool(par_prof.row_strip_enabled and par_prof.row_strip_batch_across_cores)
 
     raw_jobs: list[tuple[bytes, HardwareConfig, str, str]] = []
-    planned: list[tuple[str, list[tuple[str, str, list[ShardOutputBinding], int]]]] = []
+    planned: list[tuple[str, list[tuple[str, str, list[str], list[ShardOutputBinding], int]]]] = []
     for island_key, file_stem, in_d, projs_packed in islands:
         min_shards = _w4_island_min_shards(projs_packed, tile_n=hw_cfg.tile_n)
         eff_num_shards = max(1, int(shard_target), int(min_shards))
@@ -823,34 +972,56 @@ def compile_planned_w4_islands_batch(
             prefer_sibling_split=par_prof.tensor_shard_prefer_sibling_split,
             min_required_shards=min_shards,
         )
-        shard_entries: list[tuple[str, str, list[ShardOutputBinding], int]] = []
+        shard_entries: list[tuple[str, str, list[str], list[ShardOutputBinding], int]] = []
         if len(shard_specs) == 1:
             m1_file = f"{file_stem}_m1.pkg.bin"
-            mp_file = f"{file_stem}_m{prefill_m}.pkg.bin" if prefill_m > 1 else ""
             m1_idx = len(raw_jobs)
             m1_onnx = build_prepacked_w4_island_onnx(1, in_d, shard_specs[0][0], graph_name=f"{file_stem}_m1")
             raw_jobs.append((m1_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / m1_file), m1_file))
-            if prefill_m > 1:
-                mp_onnx = build_prepacked_w4_island_onnx(
-                    prefill_m, in_d, shard_specs[0][0], graph_name=f"{file_stem}_m{prefill_m}"
-                )
-                raw_jobs.append((mp_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / mp_file), mp_file))
-            shard_entries.append((m1_file, mp_file, shard_specs[0][1], m1_idx))
+            tier_files: list[str] = []
+            if resolved_tiers is not None:
+                for m_val in resolved_tiers:
+                    t_file = f"{file_stem}_m{m_val}.pkg.bin"
+                    t_onnx = build_prepacked_w4_island_onnx(
+                        m_val, in_d, shard_specs[0][0], graph_name=f"{file_stem}_m{m_val}"
+                    )
+                    raw_jobs.append((t_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / t_file), t_file))
+                    tier_files.append(t_file)
+                mp_file = tier_files[-1]
+            else:
+                mp_file = f"{file_stem}_m{prefill_m}.pkg.bin" if prefill_m > 1 else ""
+                if prefill_m > 1:
+                    mp_onnx = build_prepacked_w4_island_onnx(
+                        prefill_m, in_d, shard_specs[0][0], graph_name=f"{file_stem}_m{prefill_m}"
+                    )
+                    raw_jobs.append((mp_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / mp_file), mp_file))
+            shard_entries.append((m1_file, mp_file, tier_files, shard_specs[0][1], m1_idx))
         else:
             for s_i, (s_projs, s_binds) in enumerate(shard_specs):
                 m1_file = f"{file_stem}_s{s_i}_m1.pkg.bin"
-                mp_file = f"{file_stem}_s{s_i}_m{prefill_m}.pkg.bin" if prefill_m > 1 else ""
                 m1_idx = len(raw_jobs)
                 m1_onnx = build_prepacked_w4_island_onnx(
                     1, in_d, s_projs, graph_name=f"{file_stem}_s{s_i}_m1"
                 )
                 raw_jobs.append((m1_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / m1_file), m1_file))
-                if prefill_m > 1:
-                    mp_onnx = build_prepacked_w4_island_onnx(
-                        prefill_m, in_d, s_projs, graph_name=f"{file_stem}_s{s_i}_m{prefill_m}"
-                    )
-                    raw_jobs.append((mp_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / mp_file), mp_file))
-                shard_entries.append((m1_file, mp_file, s_binds, m1_idx))
+                tier_files = []
+                if resolved_tiers is not None:
+                    for m_val in resolved_tiers:
+                        t_file = f"{file_stem}_s{s_i}_m{m_val}.pkg.bin"
+                        t_onnx = build_prepacked_w4_island_onnx(
+                            m_val, in_d, s_projs, graph_name=f"{file_stem}_s{s_i}_m{m_val}"
+                        )
+                        raw_jobs.append((t_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / t_file), t_file))
+                        tier_files.append(t_file)
+                    mp_file = tier_files[-1]
+                else:
+                    mp_file = f"{file_stem}_s{s_i}_m{prefill_m}.pkg.bin" if prefill_m > 1 else ""
+                    if prefill_m > 1:
+                        mp_onnx = build_prepacked_w4_island_onnx(
+                            prefill_m, in_d, s_projs, graph_name=f"{file_stem}_s{s_i}_m{prefill_m}"
+                        )
+                        raw_jobs.append((mp_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / mp_file), mp_file))
+                shard_entries.append((m1_file, mp_file, tier_files, s_binds, m1_idx))
         planned.append((island_key, shard_entries))
 
     if pool is not None:
@@ -867,18 +1038,25 @@ def compile_planned_w4_islands_batch(
 
     compiled_out: list[dict[str, Any]] = []
     for island_key, shard_entries in planned:
-        shard_files = [(m1_f, mp_f) for m1_f, mp_f, _b, _idx in shard_entries]
-        shard_binds = [s_b for _m1, _mp, s_b, _idx in shard_entries]
+        shard_files = [(m1_f, mp_f) for m1_f, mp_f, _tf, _b, _idx in shard_entries]
+        shard_binds = [s_b for _m1, _mp, _tf, s_b, _idx in shard_entries]
+        shard_tier_files = (
+            [t_f for _m1, _mp, t_f, _b, _idx in shard_entries]
+            if resolved_tiers is not None
+            else None
+        )
         attrs = build_llm_island_subgraph_attrs(
             shard_files,
             shard_binds,
             strip_batch_enable=strip_batch_enable,
             batch_split_max_chunk=int(par_prof.batch_split_max_chunk),
+            prefill_m_tiers=resolved_tiers,
+            shard_tier_files=shard_tier_files,
         )
         if len(shard_entries) == 1:
-            m1_file, mp_file, _binds, m1_idx = shard_entries[0]
+            m1_file, mp_file, tier_files, _binds, m1_idx = shard_entries[0]
             st_m1 = res_list[m1_idx]
-            compiled_out.append({
+            entry_out: dict[str, Any] = {
                 "key": island_key,
                 "attrs": attrs,
                 "m1_file": m1_file,
@@ -888,16 +1066,20 @@ def compile_planned_w4_islands_batch(
                 "num_shards": 1,
                 "vram_1x_bytes": int(st_m1["vram_1x_bytes"]),
                 "steps": int(st_m1["steps"]),
-            })
+            }
+            if resolved_tiers is not None:
+                entry_out["prefill_m_tiers"] = list(resolved_tiers)
+                entry_out["tier_files"] = list(tier_files)
+            compiled_out.append(entry_out)
         else:
             shards_manifest: list[dict[str, Any]] = []
             isl_vram = 0
             isl_steps = 0
-            for s_i, (m1_file, mp_file, s_binds, m1_idx) in enumerate(shard_entries):
+            for s_i, (m1_file, mp_file, tier_files, s_binds, m1_idx) in enumerate(shard_entries):
                 st_m1 = res_list[m1_idx]
                 isl_vram += int(st_m1["vram_1x_bytes"])
                 isl_steps += int(st_m1["steps"])
-                shards_manifest.append({
+                shard_rec: dict[str, Any] = {
                     "shard": s_i,
                     "m1_pkg": m1_file,
                     "prefill_pkg": mp_file,
@@ -912,8 +1094,11 @@ def compile_planned_w4_islands_batch(
                         for b in s_binds
                     ],
                     "m1_stats": st_m1,
-                })
-            compiled_out.append({
+                }
+                if resolved_tiers is not None:
+                    shard_rec["tier_pkg_paths"] = list(tier_files)
+                shards_manifest.append(shard_rec)
+            entry_out = {
                 "key": island_key,
                 "attrs": attrs,
                 "m1_file": "",
@@ -923,8 +1108,1022 @@ def compile_planned_w4_islands_batch(
                 "num_shards": len(shard_entries),
                 "vram_1x_bytes": isl_vram,
                 "steps": isl_steps,
-            })
+            }
+            if resolved_tiers is not None:
+                entry_out["prefill_m_tiers"] = list(resolved_tiers)
+            compiled_out.append(entry_out)
     return compiled_out
+
+
+# --------------------------------------------------------------------------- #
+# A4.1a: Default-Off Adapter-Local Per-Island Wrapper Fusion Pass             #
+# --------------------------------------------------------------------------- #
+
+def _node_int_attr(node: onnx.NodeProto, name: str, default: int = 0) -> int:
+    for a in node.attribute:
+        if a.name == name:
+            return int(a.i)
+    return int(default)
+
+
+def _node_ints_attr(node: onnx.NodeProto, name: str) -> list[int] | None:
+    for a in node.attribute:
+        if a.name == name:
+            return [int(v) for v in a.ints]
+    return None
+
+
+def _node_has_attr(node: onnx.NodeProto, name: str) -> bool:
+    return any(a.name == name for a in node.attribute)
+
+
+def _load_const_tensor(
+    name: str,
+    init_map: Mapping[str, onnx.TensorProto],
+    const_node_map: Mapping[str, tuple[int, onnx.NodeProto]],
+    base_dir: Path | None,
+) -> tuple[np.ndarray, int] | None:
+    """Load a constant ONNX initializer or `Constant` node output as `(ndarray, elem_type)`."""
+    from onnx import TensorProto, external_data_helper, numpy_helper
+
+    tp = init_map.get(name)
+    if tp is not None:
+        cp = onnx.TensorProto()
+        cp.CopyFrom(tp)
+        if cp.data_location == TensorProto.EXTERNAL:
+            if base_dir is None:
+                return None
+            external_data_helper.load_external_data_for_tensor(cp, str(base_dir))
+        if cp.data_type == TensorProto.BFLOAT16:
+            return None
+        return np.asarray(numpy_helper.to_array(cp)), int(cp.data_type)
+
+    c_entry = const_node_map.get(name)
+    if c_entry is not None:
+        _c_idx, c_nd = c_entry
+        for a in c_nd.attribute:
+            if a.name == "value" and a.type == onnx.AttributeProto.TENSOR:
+                if a.t.data_type == TensorProto.BFLOAT16:
+                    return None
+                return np.asarray(numpy_helper.to_array(a.t)), int(a.t.data_type)
+            if a.name == "value_float" and a.type == onnx.AttributeProto.FLOAT:
+                return np.asarray(float(a.f), dtype=np.float32), int(TensorProto.FLOAT)
+            if a.name == "value_int" and a.type == onnx.AttributeProto.INT:
+                return np.asarray(int(a.i), dtype=np.int64), int(TensorProto.INT64)
+            if a.name == "value_ints" and a.type == onnx.AttributeProto.INTS:
+                return np.asarray([int(v) for v in a.ints], dtype=np.int64), int(TensorProto.INT64)
+    return None
+
+
+def _const_scalar_f32(
+    name: str,
+    init_map: Mapping[str, onnx.TensorProto],
+    const_node_map: Mapping[str, tuple[int, onnx.NodeProto]],
+    base_dir: Path | None,
+) -> float | None:
+    """Return finite FP32 scalar value if `name` is a 1-element `FLOAT` constant."""
+    from onnx import TensorProto
+
+    loaded = _load_const_tensor(name, init_map, const_node_map, base_dir)
+    if loaded is None:
+        return None
+    arr, dt = loaded
+    if dt != int(TensorProto.FLOAT) or arr.size != 1:
+        return None
+    val = float(arr.reshape(-1)[0])
+    if not np.isfinite(val):
+        return None
+    return val
+
+
+def _const_bias_1d(
+    name: str,
+    init_map: Mapping[str, onnx.TensorProto],
+    const_node_map: Mapping[str, tuple[int, onnx.NodeProto]],
+    base_dir: Path | None,
+    *,
+    allowed_dtypes: tuple[int, ...],
+) -> tuple[np.ndarray, int] | None:
+    """Return contiguous 1D finite bias array `(arr_1d, elem_type)` for constant 1D/scalar bias."""
+    loaded = _load_const_tensor(name, init_map, const_node_map, base_dir)
+    if loaded is None:
+        return None
+    arr, dt = loaded
+    if dt not in allowed_dtypes or arr.size == 0:
+        return None
+    # Accept scalar (), 1D (N,), or singleton-prefixed broadcastable (1, ..., 1, N).
+    if arr.ndim > 1 and not all(int(d) == 1 for d in arr.shape[:-1]):
+        return None
+    if not bool(np.isfinite(arr.astype(np.float32)).all()):
+        return None
+    return np.ascontiguousarray(arr.reshape(-1)), dt
+
+
+def _is_reduce_max_last_axis(
+    node: onnx.NodeProto,
+    init_map: Mapping[str, onnx.TensorProto],
+    const_node_map: Mapping[str, tuple[int, onnx.NodeProto]],
+    base_dir: Path | None,
+) -> bool:
+    """Check whether `node` is `ReduceMax(..., axes=[-1], keepdims=1)` (opset <18 or >=18)."""
+    if node.op_type != "ReduceMax" or len(node.input) not in (1, 2):
+        return False
+    if _node_int_attr(node, "keepdims", 1) == 0:
+        return False
+    if len(node.input) == 1:
+        axes = _node_ints_attr(node, "axes")
+        return axes == [-1]
+    loaded = _load_const_tensor(node.input[1], init_map, const_node_map, base_dir)
+    if loaded is None:
+        return False
+    arr, _dt = loaded
+    return arr.size == 1 and int(arr.reshape(-1)[0]) == -1
+
+
+def fuse_litenpu_island_wrappers(
+    model_proto: onnx.ModelProto,
+    *,
+    base_dir: Path | None = None,
+    tensor_elem_types: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """Fuse safe, bit-exact per-island wrapper ops into `LiteNPUSubgraph` G-04 attributes.
+
+    Strictly opt-in (only invoked when `--enable-wrapper-fusion` is active).
+    Fuses ONLY safe adapter-local wrappers directly surrounding single-input
+    `com.litenpu::LiteNPUSubgraph` nodes:
+      * Dynamic per-token absmax unit-norm (`[Cast(FP16->FP32)] -> Abs ->
+        ReduceMax(axes=-1, keepdims=1) -> Add(eps) -> Div`) paired with
+        per-output `Mul(alpha)` + optional constant 1D `Add(bias)` + optional
+        `Cast(FP32->FP16)`.
+      * Static scalar/cast/bias wrappers (`[Cast(FP16->FP32)] -> [Mul(scalar)]
+        -> [Add(const_bias)]` and per-output `[Mul(scalar)] -> [Add(const_bias)]
+        -> [Cast(FP32->FP16)] -> [Add(const_bias)]`).
+
+    NEVER touches FFN/SwiGLU (`Sigmoid`/`Silu`/dynamic `Mul`), residual dynamic
+    `Add`, non-scalar `Mul` (e.g. RMSNorm weights), BF16/integer casts, multi-
+    consumer intermediate tensors, or graph I/O names/types.
+    """
+    from onnx import TensorProto, helper, numpy_helper
+
+    graph = model_proto.graph
+    init_map: dict[str, onnx.TensorProto] = {t.name: t for t in graph.initializer}
+    const_node_map: dict[str, tuple[int, onnx.NodeProto]] = {}
+    prod_map: dict[str, tuple[int, onnx.NodeProto]] = {}
+    cons_map: dict[str, list[tuple[int, onnx.NodeProto]]] = {}
+
+    for idx, nd in enumerate(graph.node):
+        for o in nd.output:
+            if o:
+                prod_map[o] = (idx, nd)
+                if nd.op_type == "Constant":
+                    const_node_map[o] = (idx, nd)
+        for inp in nd.input:
+            if inp:
+                cons_map.setdefault(inp, []).append((idx, nd))
+
+    graph_out_names = {o.name for o in graph.output if o.name}
+
+    elem_types: dict[str, int] = {}
+    for vi in list(graph.input) + list(graph.output) + list(graph.value_info):
+        if vi.name and vi.type.HasField("tensor_type") and vi.type.tensor_type.elem_type:
+            elem_types[vi.name] = int(vi.type.tensor_type.elem_type)
+    for t in graph.initializer:
+        if t.name and t.data_type:
+            elem_types.setdefault(t.name, int(t.data_type))
+    for nd in graph.node:
+        if nd.op_type == "Cast" and nd.output and nd.output[0]:
+            to_dt = _node_int_attr(nd, "to", 0)
+            if to_dt:
+                elem_types.setdefault(nd.output[0], to_dt)
+    if tensor_elem_types is not None:
+        for k, v in tensor_elem_types.items():
+            elem_types[str(k)] = int(v)
+
+    def _single_consumer(t_name: str, expected_idx: int) -> bool:
+        if not t_name or t_name in graph_out_names:
+            return False
+        cs = cons_map.get(t_name, ())
+        return len(cs) == 1 and cs[0][0] == expected_idx
+
+    stats: dict[str, int] = {
+        "fused_islands": 0,
+        "removed_nodes": 0,
+        "fused_in_casts": 0,
+        "fused_in_norms": 0,
+        "fused_in_scales": 0,
+        "fused_in_biases": 0,
+        "fused_out_denorms": 0,
+        "fused_out_scales": 0,
+        "fused_out_biases": 0,
+        "fused_out_casts": 0,
+    }
+
+    removed_node_indices: set[int] = set()
+    removed_const_inputs: set[str] = set()
+    fused_output_vi_updates: dict[str, tuple[str, int]] = {}  # new_out_name -> (old_yu_name, elem_type)
+
+    def _match_output_post_ops(
+        cur_t: str,
+        local_removed: list[int],
+        local_consts: list[str],
+    ) -> tuple[str, int, int, str | None, np.ndarray | None]:
+        """Match optional `[Add(bias_f32)] -> [Cast(FP16)]` or `[Cast(FP16)] -> [Add(bias_f16)]`."""
+        out_cast = WRAPPER_CAST_NONE
+        bias_order = WRAPPER_BIAS_ORDER_NONE
+        bias_name: str | None = None
+        bias_arr: np.ndarray | None = None
+
+        def _next_single(t_name: str) -> tuple[int, onnx.NodeProto] | None:
+            if not t_name or t_name in graph_out_names:
+                return None
+            cs = cons_map.get(t_name, ())
+            if len(cs) != 1:
+                return None
+            c_idx, c_nd = cs[0]
+            if c_idx in removed_node_indices or c_idx in local_removed:
+                return None
+            return c_idx, c_nd
+
+        # Check Add(f32 bias) before Cast.
+        nxt = _next_single(cur_t)
+        if nxt is not None and nxt[1].op_type == "Add" and len(nxt[1].input) == 2 and nxt[1].output:
+            a_idx, a_nd = nxt
+            other = a_nd.input[1] if a_nd.input[0] == cur_t else a_nd.input[0]
+            b_res = _const_bias_1d(
+                other, init_map, const_node_map, base_dir, allowed_dtypes=(int(TensorProto.FLOAT),)
+            )
+            if b_res is not None:
+                bias_arr = b_res[0]
+                bias_name = other
+                bias_order = WRAPPER_BIAS_ORDER_BEFORE_CAST
+                local_removed.append(a_idx)
+                local_consts.append(other)
+                cur_t = a_nd.output[0]
+
+        # Check Cast(FP32 -> FP16).
+        nxt = _next_single(cur_t)
+        if nxt is not None and nxt[1].op_type == "Cast" and len(nxt[1].input) == 1 and nxt[1].output:
+            c_idx, c_nd = nxt
+            to_dt = _node_int_attr(c_nd, "to", 0)
+            if to_dt in WRAPPER_SUPPORTED_CAST_DTYPES:
+                out_cast = to_dt
+                local_removed.append(c_idx)
+                cur_t = c_nd.output[0]
+
+        # If Cast(FP16) matched and no bias yet, check Add(fp16 bias) after Cast.
+        if out_cast != WRAPPER_CAST_NONE and bias_order == WRAPPER_BIAS_ORDER_NONE:
+            nxt = _next_single(cur_t)
+            if nxt is not None and nxt[1].op_type == "Add" and len(nxt[1].input) == 2 and nxt[1].output:
+                a_idx, a_nd = nxt
+                other = a_nd.input[1] if a_nd.input[0] == cur_t else a_nd.input[0]
+                b_res = _const_bias_1d(
+                    other, init_map, const_node_map, base_dir, allowed_dtypes=(out_cast,)
+                )
+                if b_res is not None:
+                    bias_arr = b_res[0]
+                    bias_name = other
+                    bias_order = WRAPPER_BIAS_ORDER_AFTER_CAST
+                    local_removed.append(a_idx)
+                    local_consts.append(other)
+                    cur_t = a_nd.output[0]
+
+        return cur_t, out_cast, bias_order, bias_name, bias_arr
+
+    for npu_idx, npu_nd in enumerate(graph.node):
+        if (
+            npu_nd.domain != LITENPU_CUSTOM_OP_DOMAIN
+            or npu_nd.op_type != LITENPU_CUSTOM_OP_NAME
+            or len(npu_nd.input) != 1
+            or len(npu_nd.output) < 1
+            or _node_has_attr(npu_nd, "wrapper_fusion_version")
+        ):
+            continue
+
+        num_outs = len(npu_nd.output)
+        local_removed: list[int] = []
+        local_consts: list[str] = []
+
+        new_in_name = npu_nd.input[0]
+        new_out_names = list(npu_nd.output)
+
+        in_cast = WRAPPER_CAST_NONE
+        in_norm_mode = WRAPPER_NORM_NONE
+        in_norm_eps: float | None = None
+        in_scale: float | None = None
+        in_bias_name: str | None = None
+        in_bias_arr: np.ndarray | None = None
+
+        out_denorm_mode = WRAPPER_DENORM_NONE
+        out_scales: list[float | None] = [None] * num_outs
+        out_casts: list[int] = [WRAPPER_CAST_NONE] * num_outs
+        out_bias_orders: list[int] = [WRAPPER_BIAS_ORDER_NONE] * num_outs
+        out_bias_names: list[str | None] = [None] * num_outs
+        out_bias_arrs: list[np.ndarray | None] = [None] * num_outs
+
+        # ------------------------------------------------------------------ #
+        # Pattern 1: Dynamic per-token absmax unit-norm + per-output alpha   #
+        # ------------------------------------------------------------------ #
+        matched_dyn_norm = False
+        u_name = npu_nd.input[0]
+        div_prod = prod_map.get(u_name)
+        if (
+            div_prod is not None
+            and div_prod[1].op_type == "Div"
+            and len(div_prod[1].input) == 2
+            and div_prod[0] not in removed_node_indices
+            and _single_consumer(u_name, npu_idx)
+        ):
+            div_idx, div_nd = div_prod
+            x_f32_cand, alpha_cand = div_nd.input[0], div_nd.input[1]
+            add_prod = prod_map.get(alpha_cand)
+            if (
+                add_prod is not None
+                and add_prod[1].op_type == "Add"
+                and len(add_prod[1].input) == 2
+                and add_prod[0] not in removed_node_indices
+                and alpha_cand not in graph_out_names
+            ):
+                add_idx, add_nd = add_prod
+                eps_val: float | None = None
+                rmax_cand: str | None = None
+                eps_name: str | None = None
+                for i_a, i_b in ((0, 1), (1, 0)):
+                    ev = _const_scalar_f32(add_nd.input[i_b], init_map, const_node_map, base_dir)
+                    if ev is not None and ev > 0.0:
+                        eps_val = ev
+                        rmax_cand = add_nd.input[i_a]
+                        eps_name = add_nd.input[i_b]
+                        break
+                rmax_prod = prod_map.get(rmax_cand) if rmax_cand else None
+                if (
+                    eps_val is not None
+                    and rmax_cand is not None
+                    and eps_name is not None
+                    and rmax_prod is not None
+                    and rmax_prod[0] not in removed_node_indices
+                    and _single_consumer(rmax_cand, add_idx)
+                    and _is_reduce_max_last_axis(rmax_prod[1], init_map, const_node_map, base_dir)
+                ):
+                    rmax_idx, rmax_nd = rmax_prod
+                    abs_cand = rmax_nd.input[0]
+                    abs_prod = prod_map.get(abs_cand)
+                    if (
+                        abs_prod is not None
+                        and abs_prod[1].op_type == "Abs"
+                        and len(abs_prod[1].input) == 1
+                        and abs_prod[1].input[0] == x_f32_cand
+                        and abs_prod[0] not in removed_node_indices
+                        and _single_consumer(abs_cand, rmax_idx)
+                    ):
+                        abs_idx, _abs_nd = abs_prod
+                        # Verify every NPU output is exclusively consumed by Mul(yu_j, alpha_cand)
+                        # and alpha_cand has zero external consumers.
+                        out_mul_nodes: list[tuple[int, onnx.NodeProto]] = []
+                        all_outs_ok = True
+                        for yu_j in npu_nd.output:
+                            if yu_j in graph_out_names:
+                                all_outs_ok = False
+                                break
+                            cs = cons_map.get(yu_j, ())
+                            if len(cs) != 1:
+                                all_outs_ok = False
+                                break
+                            m_idx, m_nd = cs[0]
+                            if (
+                                m_idx in removed_node_indices
+                                or m_nd.op_type != "Mul"
+                                or len(m_nd.input) != 2
+                                or not m_nd.output
+                                or set(m_nd.input) != {yu_j, alpha_cand}
+                            ):
+                                all_outs_ok = False
+                                break
+                            out_mul_nodes.append((m_idx, m_nd))
+                        alpha_cons = cons_map.get(alpha_cand, ())
+                        expected_alpha_cons = {div_idx, *(m_idx for m_idx, _ in out_mul_nodes)}
+                        if (
+                            all_outs_ok
+                            and len(alpha_cons) == len(expected_alpha_cons)
+                            and {c_idx for c_idx, _ in alpha_cons} == expected_alpha_cons
+                        ):
+                            matched_dyn_norm = True
+                            in_norm_mode = WRAPPER_NORM_PER_TOKEN_ABSMAX
+                            in_norm_eps = eps_val
+                            out_denorm_mode = WRAPPER_DENORM_PER_TOKEN_ALPHA
+                            local_removed.extend([abs_idx, rmax_idx, add_idx, div_idx])
+                            local_consts.append(eps_name)
+                            if len(rmax_nd.input) == 2:
+                                local_consts.append(rmax_nd.input[1])
+
+                            # Optional preceding Cast(FP16 -> FP32) feeding only Abs & Div.
+                            new_in_name = x_f32_cand
+                            cast_prod = prod_map.get(x_f32_cand)
+                            if (
+                                cast_prod is not None
+                                and cast_prod[1].op_type == "Cast"
+                                and len(cast_prod[1].input) == 1
+                                and cast_prod[0] not in removed_node_indices
+                                and x_f32_cand not in graph_out_names
+                                and _node_int_attr(cast_prod[1], "to", 0) == int(TensorProto.FLOAT)
+                            ):
+                                x_src = cast_prod[1].input[0]
+                                x_f32_cons = cons_map.get(x_f32_cand, ())
+                                if (
+                                    elem_types.get(x_src) in WRAPPER_SUPPORTED_CAST_DTYPES
+                                    and len(x_f32_cons) == 2
+                                    and {c_idx for c_idx, _ in x_f32_cons} == {abs_idx, div_idx}
+                                ):
+                                    in_cast = int(elem_types[x_src])
+                                    new_in_name = x_src
+                                    local_removed.append(cast_prod[0])
+
+                            # Match each output's Mul(alpha) + optional Add(bias) / Cast(FP16).
+                            for j, (m_idx, m_nd) in enumerate(out_mul_nodes):
+                                local_removed.append(m_idx)
+                                fin_t, oc, bo, bn, ba = _match_output_post_ops(
+                                    m_nd.output[0], local_removed, local_consts
+                                )
+                                new_out_names[j] = fin_t
+                                out_casts[j] = oc
+                                out_bias_orders[j] = bo
+                                out_bias_names[j] = bn
+                                out_bias_arrs[j] = ba
+
+        # ------------------------------------------------------------------ #
+        # Pattern 2: Static scalar / cast / bias wrappers                    #
+        # ------------------------------------------------------------------ #
+        if not matched_dyn_norm:
+            # Walk backward on input: [Add(bias_f32)] <- [Mul(scalar_f32)] <- [Cast(FP16->FP32)].
+            cur_in = npu_nd.input[0]
+            downstream_idx = npu_idx
+
+            # 2a. Optional input Add(const 1D/scalar FP32 bias).
+            p_add = prod_map.get(cur_in)
+            if (
+                p_add is not None
+                and p_add[1].op_type == "Add"
+                and len(p_add[1].input) == 2
+                and p_add[0] not in removed_node_indices
+                and _single_consumer(cur_in, downstream_idx)
+            ):
+                for i_x, i_b in ((0, 1), (1, 0)):
+                    b_res = _const_bias_1d(
+                        p_add[1].input[i_b],
+                        init_map,
+                        const_node_map,
+                        base_dir,
+                        allowed_dtypes=(int(TensorProto.FLOAT),),
+                    )
+                    if b_res is not None and p_add[1].input[i_x] not in init_map:
+                        in_bias_arr = b_res[0]
+                        in_bias_name = p_add[1].input[i_b]
+                        local_removed.append(p_add[0])
+                        local_consts.append(in_bias_name)
+                        cur_in = p_add[1].input[i_x]
+                        downstream_idx = p_add[0]
+                        break
+
+            # 2b. Optional input Mul(const scalar FP32 scale).
+            p_mul = prod_map.get(cur_in)
+            if (
+                p_mul is not None
+                and p_mul[1].op_type == "Mul"
+                and len(p_mul[1].input) == 2
+                and p_mul[0] not in removed_node_indices
+                and _single_consumer(cur_in, downstream_idx)
+            ):
+                for i_x, i_s in ((0, 1), (1, 0)):
+                    sv = _const_scalar_f32(p_mul[1].input[i_s], init_map, const_node_map, base_dir)
+                    if sv is not None and p_mul[1].input[i_x] not in init_map:
+                        in_scale = sv
+                        local_removed.append(p_mul[0])
+                        local_consts.append(p_mul[1].input[i_s])
+                        cur_in = p_mul[1].input[i_x]
+                        downstream_idx = p_mul[0]
+                        break
+
+            # 2c. Optional input Cast(FP16 -> FP32).
+            p_cast = prod_map.get(cur_in)
+            if (
+                p_cast is not None
+                and p_cast[1].op_type == "Cast"
+                and len(p_cast[1].input) == 1
+                and p_cast[0] not in removed_node_indices
+                and _single_consumer(cur_in, downstream_idx)
+                and _node_int_attr(p_cast[1], "to", 0) == int(TensorProto.FLOAT)
+            ):
+                x_src = p_cast[1].input[0]
+                if elem_types.get(x_src) in WRAPPER_SUPPORTED_CAST_DTYPES:
+                    in_cast = int(elem_types[x_src])
+                    local_removed.append(p_cast[0])
+                    cur_in = x_src
+
+            new_in_name = cur_in
+
+            # Walk forward on each output: [Mul(scalar_f32)] -> [Add(bias)] / [Cast(FP16)].
+            for j, yu_j in enumerate(npu_nd.output):
+                cur_out = yu_j
+                if cur_out not in graph_out_names:
+                    cs = cons_map.get(cur_out, ())
+                    if len(cs) == 1:
+                        m_idx, m_nd = cs[0]
+                        if (
+                            m_idx not in removed_node_indices
+                            and m_idx not in local_removed
+                            and m_nd.op_type == "Mul"
+                            and len(m_nd.input) == 2
+                            and m_nd.output
+                        ):
+                            other = m_nd.input[1] if m_nd.input[0] == cur_out else m_nd.input[0]
+                            sv = _const_scalar_f32(other, init_map, const_node_map, base_dir)
+                            if sv is not None:
+                                out_scales[j] = sv
+                                local_removed.append(m_idx)
+                                local_consts.append(other)
+                                cur_out = m_nd.output[0]
+
+                fin_t, oc, bo, bn, ba = _match_output_post_ops(cur_out, local_removed, local_consts)
+                new_out_names[j] = fin_t
+                out_casts[j] = oc
+                out_bias_orders[j] = bo
+                out_bias_names[j] = bn
+                out_bias_arrs[j] = ba
+
+        if not local_removed:
+            continue
+
+        # Rewire node I/O and emit frozen G-04 wrapper attributes.
+        old_outs = list(npu_nd.output)
+        npu_nd.input[0] = new_in_name
+        for j, fin_t in enumerate(new_out_names):
+            npu_nd.output[j] = fin_t
+            if fin_t != old_outs[j] and fin_t not in graph_out_names:
+                out_dt = out_casts[j] if out_casts[j] != WRAPPER_CAST_NONE else int(TensorProto.FLOAT)
+                fused_output_vi_updates[fin_t] = (old_outs[j], out_dt)
+
+        w_attrs: list[onnx.AttributeProto] = [
+            helper.make_attribute("wrapper_fusion_version", int(WRAPPER_FUSION_VERSION)),
+            helper.make_attribute("wrapper_in_cast", int(in_cast)),
+        ]
+        if in_norm_mode != WRAPPER_NORM_NONE:
+            assert in_norm_eps is not None
+            w_attrs.append(helper.make_attribute("wrapper_in_norm_mode", int(in_norm_mode)))
+            w_attrs.append(helper.make_attribute("wrapper_in_norm_eps", float(in_norm_eps)))
+            w_attrs.append(helper.make_attribute("wrapper_out_denorm_mode", int(out_denorm_mode)))
+        if in_scale is not None:
+            w_attrs.append(helper.make_attribute("wrapper_in_scale", float(in_scale)))
+        if in_bias_name is not None and in_bias_arr is not None:
+            w_attrs.append(helper.make_attribute("wrapper_in_bias_init", str(in_bias_name)))
+            w_attrs.append(
+                helper.make_attribute(
+                    "wrapper_in_bias_tensor",
+                    numpy_helper.from_array(in_bias_arr, name=str(in_bias_name)),
+                )
+            )
+
+        if any(s is not None for s in out_scales):
+            eff_scales = [1.0 if s is None else float(s) for s in out_scales]
+            if len(eff_scales) == 1 or all(s == eff_scales[0] for s in eff_scales):
+                w_attrs.append(helper.make_attribute("wrapper_out_scale", float(eff_scales[0])))
+            w_attrs.append(helper.make_attribute("wrapper_out_scales", eff_scales))
+
+        uniform_out_cast = out_casts[0] if all(c == out_casts[0] for c in out_casts) else WRAPPER_CAST_MIXED
+        w_attrs.append(helper.make_attribute("wrapper_out_cast", int(uniform_out_cast)))
+        if any(c != WRAPPER_CAST_NONE for c in out_casts):
+            w_attrs.append(helper.make_attribute("wrapper_out_casts", [int(c) for c in out_casts]))
+
+        if any(o != WRAPPER_BIAS_ORDER_NONE for o in out_bias_orders):
+            w_attrs.append(helper.make_attribute("wrapper_out_bias_order", [int(o) for o in out_bias_orders]))
+            if out_bias_orders[0] != WRAPPER_BIAS_ORDER_NONE and out_bias_names[0] is not None:
+                w_attrs.append(helper.make_attribute("wrapper_out_bias_init", str(out_bias_names[0])))
+            for j in range(num_outs):
+                if out_bias_orders[j] != WRAPPER_BIAS_ORDER_NONE:
+                    assert out_bias_names[j] is not None and out_bias_arrs[j] is not None
+                    w_attrs.append(
+                        helper.make_attribute(f"wrapper_out_bias_{j}_init", str(out_bias_names[j]))
+                    )
+                    w_attrs.append(
+                        helper.make_attribute(
+                            f"wrapper_out_bias_{j}_tensor",
+                            numpy_helper.from_array(out_bias_arrs[j], name=str(out_bias_names[j])),
+                        )
+                    )
+
+        npu_nd.attribute.extend(w_attrs)
+        removed_node_indices.update(local_removed)
+        removed_const_inputs.update(local_consts)
+
+        stats["fused_islands"] += 1
+        stats["removed_nodes"] += len(local_removed)
+        if in_cast != WRAPPER_CAST_NONE:
+            stats["fused_in_casts"] += 1
+        if in_norm_mode != WRAPPER_NORM_NONE:
+            stats["fused_in_norms"] += 1
+            stats["fused_out_denorms"] += num_outs
+        if in_scale is not None:
+            stats["fused_in_scales"] += 1
+        if in_bias_name is not None:
+            stats["fused_in_biases"] += 1
+        stats["fused_out_scales"] += sum(1 for s in out_scales if s is not None)
+        stats["fused_out_biases"] += sum(1 for o in out_bias_orders if o != WRAPPER_BIAS_ORDER_NONE)
+        stats["fused_out_casts"] += sum(1 for c in out_casts if c != WRAPPER_CAST_NONE)
+
+    if not removed_node_indices:
+        return stats
+
+    # Drop fused wrapper nodes, then drop any `Constant` nodes made dead exclusively by fusion.
+    kept_nodes = [nd for idx, nd in enumerate(graph.node) if idx not in removed_node_indices]
+    used_after = set(graph_out_names)
+    for nd in kept_nodes:
+        for inp in nd.input:
+            if inp:
+                used_after.add(inp)
+    final_nodes: list[onnx.NodeProto] = []
+    for nd in kept_nodes:
+        if (
+            nd.op_type == "Constant"
+            and nd.output
+            and all(o in removed_const_inputs and o not in used_after for o in nd.output if o)
+        ):
+            stats["removed_nodes"] += 1
+            continue
+        final_nodes.append(nd)
+    graph.ClearField("node")
+    graph.node.extend(final_nodes)
+
+    # Prune ONLY initializers referenced by removed wrapper nodes that now have zero consumers.
+    used_inits_after = set(graph_out_names)
+    for nd in graph.node:
+        for inp in nd.input:
+            if inp:
+                used_inits_after.add(inp)
+    kept_inits = [
+        t for t in graph.initializer
+        if (t.name not in removed_const_inputs) or (t.name in used_inits_after)
+    ]
+    graph.ClearField("initializer")
+    graph.initializer.extend(kept_inits)
+
+    # Keep value_info consistent: drop removed intermediates, update fused output dtypes.
+    old_vi_map = {vi.name: vi for vi in graph.value_info if vi.name}
+    live_outputs = {o for nd in graph.node for o in nd.output if o}
+    new_vis: list[onnx.ValueInfoProto] = []
+    seen_vis: set[str] = set()
+    for vi in graph.value_info:
+        if vi.name in live_outputs and vi.name not in graph_out_names and vi.name not in seen_vis:
+            new_vis.append(vi)
+            seen_vis.add(vi.name)
+    for fin_t, (old_yu, out_dt) in fused_output_vi_updates.items():
+        if fin_t in seen_vis or fin_t in graph_out_names or fin_t not in live_outputs:
+            continue
+        src_vi = old_vi_map.get(old_yu)
+        if src_vi is not None and src_vi.type.HasField("tensor_type"):
+            dims_list: list[str | int] = []
+            for d in src_vi.type.tensor_type.shape.dim:
+                if d.dim_param:
+                    dims_list.append(d.dim_param)
+                elif d.dim_value > 0:
+                    dims_list.append(int(d.dim_value))
+                else:
+                    dims_list.append(0)
+            new_vis.append(helper.make_tensor_value_info(fin_t, out_dt, dims_list))
+            seen_vis.add(fin_t)
+    graph.ClearField("value_info")
+    graph.value_info.extend(new_vis)
+
+    return stats
+
+
+def build_g04_llm_attrs_contract() -> dict[str, Any]:
+    """Return the frozen G-04 Multi-M Tier & Wrapper Fusion CustomOp/Manifest contract."""
+    return {
+        "schema_version": G04_ATTRS_CONTRACT_VERSION,
+        "contract_id": "G-04",
+        "contract_name": "litenpu_llm_mtier_and_wrapper_fusion_attrs_contract",
+        "status": "FROZEN",
+        "applies_to_op": {
+            "domain": LITENPU_CUSTOM_OP_DOMAIN,
+            "op_type": LITENPU_CUSTOM_OP_NAME,
+        },
+        "producers": [
+            "demo/app_common/llm/llm_common.py",
+            "demo/app_common/llm/rewrite_onnx_llm_litenpu.py",
+            "demo/app_common/llm/export_llm_litenpu.py",
+        ],
+        "consumers": [
+            "adapters/onnxruntime/litenpu_ort_custom_op.c",
+            "adapters/onnxruntime/ep_context.py",
+            "spec/ep_context.json",
+        ],
+        "compatibility_policy": {
+            "default_mode_byte_identical": True,
+            "legacy_attrs_preserved": [
+                "fallback_policy",
+                "litenpu_pkg_path",
+                "litenpu_pkg_prefill_path",
+                "strip_batch_enable",
+                "batch_split_max_chunk",
+                "num_shards",
+                "parallel_mode",
+                "shard_in_offsets",
+                "shard_in_indices",
+                "shard_out_offsets",
+                "shard_out_map",
+                "shard_{s}_pkg_path",
+                "shard_{s}_prefill_path",
+            ],
+            "legacy_manifest_fields_preserved": [
+                "schema_version",
+                "prefill_m",
+                "lm_head_dtype",
+                "islands[*].m1_pkg",
+                "islands[*].prefill_pkg",
+                "islands[*].shards[*].m1_pkg",
+                "islands[*].shards[*].prefill_pkg",
+                "layers[*].islands_m1",
+                "lm_head_island.m1_pkg",
+                "lm_head_island.prefill_pkg",
+            ],
+            "relative_paths_only": True,
+            "zero_public_runtime_llm_fields": True,
+            "frozen_cpu_fallback_untouched": True,
+            "spec_ops_json_untouched": True,
+            "deferred_scope": [
+                "A4.2_FFN_SwiGLU_full_fusion",
+                "L2.7_A3.3_package_family_disk_dedup",
+            ],
+        },
+        "multi_m_tier_contract": {
+            "wp": "A3.1+L2.5a / A3.2+L2.5b",
+            "cli_flag": "--prefill-m-tiers",
+            "cli_default": None,
+            "override_flag": "--allow-more-tiers",
+            "default_max_total_tiers": DEFAULT_MAX_M_TIERS,
+            "hard_max_total_tiers": HARD_MAX_M_TIERS,
+            "default_preset_example": [1, 8, 16, 32],
+            "shared_weight_bo_contract": {
+                "runtime_api": "litenpu_model_load_buffer_shared",
+                "shared_v6_slots": [1, 2],
+                "shared_v6_slot_names": ["WEIGHTS", "EPILOGUE"],
+                "extra_weight_bo_allowed": 0,
+                "vram_multiplier": 1,
+                "host_rss_rule": (
+                    "A3.2+L2.5b MUST load tier .pkg.bin files via read-only mmap with "
+                    "copy_pkg_blob=false, refcounted mmap lifetime spanning donor+borrowers, "
+                    "and lazy on-demand tier loading."
+                ),
+            },
+            "legacy_compatibility": {
+                "decode_attr": "litenpu_pkg_path (1-shard) / shard_{s}_pkg_path (N-shard) -> M=1",
+                "prefill_attr": "litenpu_pkg_prefill_path (1-shard) / shard_{s}_prefill_path (N-shard) -> max(prefill_m_tiers)",
+                "manifest_prefill_m": "max(prefill_m_tiers)",
+            },
+            "custom_op_attributes": [
+                {
+                    "name": "prefill_m_tiers",
+                    "onnx_type": "INTS",
+                    "ort_c_getter": "KernelInfoGetAttributeArray_int64",
+                    "scope": "single_shard_and_multi_shard",
+                    "presence": "optional_only_when_mtier_active",
+                    "semantics": "Strictly ascending unique positive prefill M values >= 2 (e.g. [8, 16, 32]).",
+                },
+                {
+                    "name": "litenpu_pkg_tier_paths",
+                    "onnx_type": "STRINGS",
+                    "ort_c_getter": None,
+                    "ort_c_note": (
+                        "Canonical ONNX/Python/EPContext relative path list matching prefill_m_tiers; "
+                        "ORT C API v17-v21 lacks KernelInfoGetAttributeArray_string so C adapters read "
+                        "litenpu_pkg_tier_{t}_path."
+                    ),
+                    "scope": "single_shard",
+                    "presence": "optional_only_when_mtier_active",
+                    "semantics": "Relative .pkg.bin filenames matching prefill_m_tiers (zero absolute paths).",
+                },
+                {
+                    "name": "litenpu_pkg_tier_{t}_path",
+                    "onnx_type": "STRING",
+                    "ort_c_getter": "KernelInfoGetAttribute_string",
+                    "scope": "single_shard",
+                    "presence": "optional_only_when_mtier_active",
+                    "semantics": "Indexed companion relative .pkg.bin filename for tier t in 0..len(prefill_m_tiers)-1.",
+                },
+                {
+                    "name": "shard_{s}_tier_paths",
+                    "onnx_type": "STRINGS",
+                    "ort_c_getter": None,
+                    "scope": "multi_shard",
+                    "presence": "optional_only_when_mtier_active",
+                    "semantics": "Canonical relative .pkg.bin path list for shard s matching prefill_m_tiers.",
+                },
+                {
+                    "name": "shard_{s}_tier_{t}_path",
+                    "onnx_type": "STRING",
+                    "ort_c_getter": "KernelInfoGetAttribute_string",
+                    "scope": "multi_shard",
+                    "presence": "optional_only_when_mtier_active",
+                    "semantics": "Indexed companion relative .pkg.bin filename for shard s, tier t.",
+                },
+            ],
+            "manifest_fields": {
+                "top_level": ["prefill_m_tiers"],
+                "rewrite_single_shard_island": ["tier_pkg_paths"],
+                "sharded_island_shard_entry": ["tier_pkg_paths"],
+                "export_layer_unsharded": ["islands_tiers"],
+                "export_lm_head_unsharded": ["tier_pkg_paths"],
+            },
+            "rejection_boundaries": [
+                "Empty prefill_m_tiers or any entry <= 0",
+                "Unsorted or duplicate prefill_m_tiers entries",
+                "No prefill tier M >= 2 (use --prefill-m 1 for decode-only)",
+                "Total tiers (1 + len(prefill_m_tiers)) > 4 without --allow-more-tiers",
+                "Total tiers (1 + len(prefill_m_tiers)) > 8 even with --allow-more-tiers",
+                "Mismatch between len(tier_paths) and len(prefill_m_tiers)",
+                "Absolute path, drive prefix, backslash, or '..' traversal in any tier path",
+                "In A3.2+L2.5b: cross-device donor, uninitialized/destroyed donor, or non-identical WEIGHTS/EPILOGUE bytes must never borrow donor BO",
+            ],
+        },
+        "wrapper_fusion_contract": {
+            "wp": "A4.1a / A4.1b",
+            "cli_flag": "--enable-wrapper-fusion",
+            "cli_default": False,
+            "version": WRAPPER_FUSION_VERSION,
+            "bit_exact_requirement": "0-ULP FP32 evaluation order across FP32/FP16/multi-output/bias boundaries",
+            "supported_cast_dtypes": {
+                "FLOAT16": int(onnx.TensorProto.FLOAT16),
+            },
+            "enum_codes": {
+                "wrapper_in_norm_mode": {
+                    "NONE": WRAPPER_NORM_NONE,
+                    "PER_TOKEN_ABSMAX_UNIT": WRAPPER_NORM_PER_TOKEN_ABSMAX,
+                },
+                "wrapper_out_denorm_mode": {
+                    "NONE": WRAPPER_DENORM_NONE,
+                    "PER_TOKEN_ALPHA_MUL": WRAPPER_DENORM_PER_TOKEN_ALPHA,
+                },
+                "wrapper_cast": {
+                    "MIXED": WRAPPER_CAST_MIXED,
+                    "NONE": WRAPPER_CAST_NONE,
+                    "FLOAT16": int(onnx.TensorProto.FLOAT16),
+                },
+                "wrapper_out_bias_order": {
+                    "NONE": WRAPPER_BIAS_ORDER_NONE,
+                    "BEFORE_CAST_F32": WRAPPER_BIAS_ORDER_BEFORE_CAST,
+                    "AFTER_CAST_NATIVE": WRAPPER_BIAS_ORDER_AFTER_CAST,
+                },
+            },
+            "custom_op_attributes": [
+                {
+                    "name": "wrapper_fusion_version",
+                    "onnx_type": "INT",
+                    "ort_c_getter": "KernelInfoGetAttribute_int64",
+                    "presence": "required_when_fused",
+                    "semantics": "Contract version (1). Absent when wrapper fusion is disabled or 0 ops fused on node.",
+                },
+                {
+                    "name": "wrapper_in_cast",
+                    "onnx_type": "INT",
+                    "ort_c_getter": "KernelInfoGetAttribute_int64",
+                    "presence": "required_when_fused",
+                    "semantics": "Input source TensorProto dtype cast to FP32 before norm/scale: 0=none, 10=FLOAT16.",
+                },
+                {
+                    "name": "wrapper_in_norm_mode",
+                    "onnx_type": "INT",
+                    "ort_c_getter": "KernelInfoGetAttribute_int64",
+                    "presence": "optional_when_dynamic_norm_fused",
+                    "semantics": "0=none/static (default if absent), 1=PER_TOKEN_ABSMAX_UNIT.",
+                },
+                {
+                    "name": "wrapper_in_norm_eps",
+                    "onnx_type": "FLOAT",
+                    "ort_c_getter": "KernelInfoGetAttribute_float",
+                    "presence": "required_when_in_norm_mode_1",
+                    "semantics": "Positive finite FP32 epsilon added to row absmax before division (e.g. 1e-6).",
+                },
+                {
+                    "name": "wrapper_in_scale",
+                    "onnx_type": "FLOAT",
+                    "ort_c_getter": "KernelInfoGetAttribute_float",
+                    "presence": "optional_when_static_in_scale_fused",
+                    "semantics": "Finite FP32 scalar multiplier applied to input after wrapper_in_cast.",
+                },
+                {
+                    "name": "wrapper_in_bias_init",
+                    "onnx_type": "STRING",
+                    "ort_c_getter": "KernelInfoGetAttribute_string",
+                    "presence": "optional_when_static_in_bias_fused",
+                    "semantics": "Metadata name of fused input bias initializer (paired with wrapper_in_bias_tensor).",
+                },
+                {
+                    "name": "wrapper_in_bias_tensor",
+                    "onnx_type": "TENSOR",
+                    "ort_c_getter": "KernelInfoGetAttribute_tensor",
+                    "presence": "required_when_in_bias_init_present",
+                    "semantics": "Contiguous 1D/scalar FLOAT bias tensor payload.",
+                },
+                {
+                    "name": "wrapper_out_denorm_mode",
+                    "onnx_type": "INT",
+                    "ort_c_getter": "KernelInfoGetAttribute_int64",
+                    "presence": "required_when_in_norm_mode_1",
+                    "semantics": "0=none/static (default if absent), 1=PER_TOKEN_ALPHA_MUL (multiply every output by row alpha in FP32).",
+                },
+                {
+                    "name": "wrapper_out_scale",
+                    "onnx_type": "FLOAT",
+                    "ort_c_getter": "KernelInfoGetAttribute_float",
+                    "presence": "optional_when_uniform_static_out_scale_fused",
+                    "semantics": "Finite FP32 scalar output multiplier when single-output or uniform across outputs.",
+                },
+                {
+                    "name": "wrapper_out_scales",
+                    "onnx_type": "FLOATS",
+                    "ort_c_getter": "KernelInfoGetAttributeArray_float",
+                    "presence": "optional_when_any_static_out_scale_fused",
+                    "semantics": "Per-output finite FP32 scalar multipliers (length == num_outputs; 1.0 if none).",
+                },
+                {
+                    "name": "wrapper_out_cast",
+                    "onnx_type": "INT",
+                    "ort_c_getter": "KernelInfoGetAttribute_int64",
+                    "presence": "required_when_fused",
+                    "semantics": "Uniform output cast target dtype (0=none, 10=FLOAT16) or -1=MIXED (read wrapper_out_casts).",
+                },
+                {
+                    "name": "wrapper_out_casts",
+                    "onnx_type": "INTS",
+                    "ort_c_getter": "KernelInfoGetAttributeArray_int64",
+                    "presence": "optional_when_any_out_cast_fused",
+                    "semantics": "Per-output target cast dtype array (length == num_outputs; each in {0, 10}).",
+                },
+                {
+                    "name": "wrapper_out_bias_order",
+                    "onnx_type": "INTS",
+                    "ort_c_getter": "KernelInfoGetAttributeArray_int64",
+                    "presence": "optional_when_any_out_bias_fused",
+                    "semantics": "Per-output bias order (length == num_outputs): 0=none, 1=add FP32 before cast, 2=cast then add native bias.",
+                },
+                {
+                    "name": "wrapper_out_bias_init",
+                    "onnx_type": "STRING",
+                    "ort_c_getter": "KernelInfoGetAttribute_string",
+                    "presence": "optional_when_output_0_bias_fused",
+                    "semantics": "Alias metadata name for output 0 fused bias initializer (equals wrapper_out_bias_0_init).",
+                },
+                {
+                    "name": "wrapper_out_bias_{j}_init",
+                    "onnx_type": "STRING",
+                    "ort_c_getter": "KernelInfoGetAttribute_string",
+                    "presence": "required_for_each_j_with_bias_order_nonzero",
+                    "semantics": "Metadata name of fused bias initializer for output index j.",
+                },
+                {
+                    "name": "wrapper_out_bias_{j}_tensor",
+                    "onnx_type": "TENSOR",
+                    "ort_c_getter": "KernelInfoGetAttribute_tensor",
+                    "presence": "required_for_each_j_with_bias_order_nonzero",
+                    "semantics": "Contiguous 1D/scalar FLOAT (order=1) or FLOAT16 (order=2) bias tensor payload for output j.",
+                },
+            ],
+            "manifest_fields": {
+                "top_level": [
+                    "wrapper_fusion_enabled",
+                    "wrapper_fusion_version",
+                    "wrapper_fusion_stats",
+                ],
+            },
+            "non_eligible_ops_never_fused": [
+                "Sigmoid",
+                "Silu",
+                "SwiGLU",
+                "Softmax",
+                "RMSNorm",
+                "LayerNormalization",
+                "SkipSimplifiedLayerNormalization",
+                "MatMul",
+                "MatMulNBits",
+                "Gemm",
+                "Conv",
+                "dynamic_Mul",
+                "non_scalar_Mul",
+                "dynamic_residual_Add",
+                "Cast_BFLOAT16",
+                "Cast_INT",
+            ],
+            "rejection_boundaries": [
+                "wrapper_fusion_version != 1",
+                "wrapper_in_cast not in {0, 10}",
+                "wrapper_out_cast not in {-1, 0, 10}, or wrapper_out_casts length != num_outputs or element not in {0, 10}",
+                "wrapper_in_norm_mode not in {0, 1} or wrapper_out_denorm_mode != wrapper_in_norm_mode",
+                "wrapper_in_norm_mode == 1 with missing, non-finite, or <= 0 wrapper_in_norm_eps",
+                "Non-finite wrapper_in_scale or wrapper_out_scales[j], or len(wrapper_out_scales) != num_outputs",
+                "len(wrapper_out_bias_order) != num_outputs or element not in {0, 1, 2}",
+                "wrapper_out_bias_order[j] == 2 when output j cast is 0 (no cast)",
+                "wrapper_out_bias_order[j] != 0 with missing/wrong-dtype/wrong-length wrapper_out_bias_{j}_tensor",
+            ],
+        },
+    }
 
 
 # --------------------------------------------------------------------------- #

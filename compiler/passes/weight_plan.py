@@ -39,6 +39,7 @@ from litenpu.compiler.lowering_context import (
     as_name_tuple,
     make_pass_diagnostic,
 )
+from litenpu.compiler.passes.activation_placement import select_internal_tile_blocked_roots
 from litenpu.compiler.passes.concat_slice import resolve_alias_root
 
 
@@ -111,49 +112,21 @@ def compute_tile_blocked_roots(
     reshaped_roots: set[str],
     enabled: bool = True,
 ) -> set[str]:
-    """Identify intermediate tensor roots eligible for `[ceil(M/TM), ceil(K/TK), TM, TK]` 256B tile-blocking."""
-    if not enabled or hw_config.tile_n != hw_config.tile_k:
-        return set()
+    """Identify intermediate tensor roots eligible for `[ceil(M/TM), ceil(K/TK), TM, TK]` 256B tile-blocking.
 
-    io_roots = {
-        resolve_alias_root(alias_parent, n)
-        for n in (*as_name_tuple(input_name), *as_name_tuple(output_name))
-    }
-    has_lowbit = HWFeature.LOWBIT in hw_config.features
-    has_pw     = HWFeature.POINTWISE in hw_config.features
-
-    producers_by_root: dict[str, list[LayerIR]] = {}
-    consumers_by_root: dict[str, list[tuple[LayerIR, int]]] = {}
-    for ly in layers:
-        if ly.op_type == OpType.FLATTEN_RESHAPE:
-            continue
-        producers_by_root.setdefault(resolve_alias_root(alias_parent, ly.output), []).append(ly)
-        for port_idx, inp in enumerate(ly.inputs):
-            consumers_by_root.setdefault(resolve_alias_root(alias_parent, inp), []).append((ly, port_idx))
-
-    tile_blocked_roots: set[str] = set()
-    for rname, prods in producers_by_root.items():
-        if rname in io_roots or rname in reshaped_roots or len(prods) != 1:
-            continue
-        prod = prods[0]
-        if prod.op_type not in (OpType.GEMM, OpType.CONV2D):
-            continue
-        if prod.w_dtype in (DType.INT4, DType.UINT4) and not has_lowbit:
-            continue
-        if linear_needs_pointwise(prod) and not has_pw:
-            continue
-        if max(1, int(prod.group)) != 1:
-            continue
-        h, w, _ = tensors[prod.output].shape_nhwc
-        if (h * w) <= 1:
-            continue
-        cons_list = consumers_by_root.get(rname, [])
-        if not cons_list:
-            continue
-        if all(port_idx == 0 and is_direct_hw_gemm_consumer(cons, hw_config) for cons, port_idx in cons_list):
-            tile_blocked_roots.add(rname)
-
-    return tile_blocked_roots
+    Delegates to :func:`litenpu.compiler.passes.activation_placement.select_internal_tile_blocked_roots`
+    so ``RW-3.1`` internal producer->consumer tile-blocked eligibility has a single source of truth.
+    """
+    return select_internal_tile_blocked_roots(
+        layers,
+        tensors,
+        input_name,
+        output_name,
+        hw_config,
+        alias_parent,
+        reshaped_roots,
+        enabled=enabled,
+    )
 
 
 def compute_pad64_roots(

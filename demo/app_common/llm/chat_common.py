@@ -1267,6 +1267,146 @@ def detect_chat_template(bundle_dir: Path) -> ChatTemplateSpec:
 # Sampling Configuration & Streaming Stop-String Helpers                      #
 # --------------------------------------------------------------------------- #
 
+
+def parse_ort_spin_flag(value: Any) -> bool:
+    """Parse an explicit ORT thread-pool spinning toggle (`on|off|true|false|1|0`)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        tok = value.strip().lower()
+        if tok in ("1", "true", "on", "yes"):
+            return True
+        if tok in ("0", "false", "off", "no"):
+            return False
+    raise ValueError(
+        f"ort allow_spinning must be one of on, off, true, false, 1, 0 (got {value!r})."
+    )
+
+
+def _argparse_ort_spin_flag(value: str) -> bool:
+    try:
+        return parse_ort_spin_flag(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def parse_cpu_affinity_spec(
+    spec: str | Sequence[int] | None,
+) -> tuple[int, ...] | None:
+    """Parse a Linux-style 0-based CPU list/range spec (e.g. '0-3,6') into sorted CPU IDs.
+
+    Returns `None` when omitted/empty (preserving the default process/ORT affinity).
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        text = spec.strip()
+        if not text:
+            return None
+        cpus: set[int] = set()
+        for raw_part in text.split(","):
+            part = raw_part.strip()
+            if not part:
+                raise ValueError(f"Empty token in cpu_affinity spec {spec!r}.")
+            if "-" in part:
+                bounds = part.split("-")
+                if len(bounds) != 2 or not bounds[0].strip() or not bounds[1].strip():
+                    raise ValueError(f"Invalid CPU range {part!r} in cpu_affinity spec {spec!r}.")
+                try:
+                    start = int(bounds[0].strip(), 10)
+                    end = int(bounds[1].strip(), 10)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid CPU range {part!r} in cpu_affinity spec {spec!r}."
+                    ) from exc
+                if start < 0 or end < start:
+                    raise ValueError(
+                        f"CPU range must satisfy 0 <= start <= end; got {part!r}."
+                    )
+                cpus.update(range(start, end + 1))
+            else:
+                try:
+                    cid = int(part, 10)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid CPU id {part!r} in cpu_affinity spec {spec!r}."
+                    ) from exc
+                if cid < 0:
+                    raise ValueError(f"CPU id must be >= 0; got {cid}.")
+                cpus.add(cid)
+        if not cpus:
+            raise ValueError(f"cpu_affinity spec {spec!r} selected no CPUs.")
+        return tuple(sorted(cpus))
+
+    cpus_seq: set[int] = set()
+    for item in spec:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(f"CPU id must be a non-negative int; got {item!r}.")
+        if item < 0:
+            raise ValueError(f"CPU id must be >= 0; got {item}.")
+        cpus_seq.add(int(item))
+    if not cpus_seq:
+        return None
+    return tuple(sorted(cpus_seq))
+
+
+@dataclass(frozen=True)
+class OrtExecutionOptions:
+    """Optional ORT host execution tuning knobs (all None = preserve exact legacy defaults)."""
+
+    intra_op_num_threads: int | None = None
+    inter_op_num_threads: int | None = None
+    allow_spinning: bool | None = None
+    cpu_affinity: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.intra_op_num_threads is not None:
+            if isinstance(self.intra_op_num_threads, bool) or int(self.intra_op_num_threads) <= 0:
+                raise ValueError(
+                    f"intra_op_num_threads must be a positive int, got {self.intra_op_num_threads!r}."
+                )
+            object.__setattr__(self, "intra_op_num_threads", int(self.intra_op_num_threads))
+        if self.inter_op_num_threads is not None:
+            if isinstance(self.inter_op_num_threads, bool) or int(self.inter_op_num_threads) <= 0:
+                raise ValueError(
+                    f"inter_op_num_threads must be a positive int, got {self.inter_op_num_threads!r}."
+                )
+            object.__setattr__(self, "inter_op_num_threads", int(self.inter_op_num_threads))
+        if self.allow_spinning is not None:
+            object.__setattr__(self, "allow_spinning", parse_ort_spin_flag(self.allow_spinning))
+        if self.cpu_affinity is not None:
+            object.__setattr__(self, "cpu_affinity", parse_cpu_affinity_spec(self.cpu_affinity))
+
+    @property
+    def is_default(self) -> bool:
+        return (
+            self.intra_op_num_threads is None
+            and self.inter_op_num_threads is None
+            and self.allow_spinning is None
+            and self.cpu_affinity is None
+        )
+
+    @property
+    def has_session_overrides(self) -> bool:
+        return (
+            self.inter_op_num_threads is not None
+            or self.allow_spinning is not None
+            or self.cpu_affinity is not None
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "intra_op_num_threads": self.intra_op_num_threads,
+            "inter_op_num_threads": self.inter_op_num_threads,
+            "allow_spinning": self.allow_spinning,
+            "cpu_affinity": (
+                list(self.cpu_affinity) if self.cpu_affinity is not None else None
+            ),
+        }
+
+
 @dataclass
 class ChatConfig:
     system_prompt: str = "You are a helpful, concise assistant."
@@ -1281,9 +1421,11 @@ class ChatConfig:
     thinking: bool = False
     reasoning_effort: str | None = None
     image_max_pixels: int | None = None
+    merge_pending_token: bool = False
 
     def __post_init__(self) -> None:
         self.thinking = bool(self.thinking)
+        self.merge_pending_token = bool(self.merge_pending_token)
         # Single normalization/validation path shared by CLI, REPL, stats, and
         # formatters; invalid values raise ValueError consistently.
         self.reasoning_effort = normalize_reasoning_effort(self.reasoning_effort)
@@ -2166,17 +2308,22 @@ class BaseChatSession:
         }
         if prefill_images:
             prefill_kwargs["images"] = prefill_images
-        if stream:
-            real_stdout = sys.stdout
-            stream_filter = _ThinkingStreamFilter(real_stdout, prefix_open=prefix_open)
-            sys.stdout = stream_filter
-            try:
+        try:
+            if stream:
+                real_stdout = sys.stdout
+                stream_filter = _ThinkingStreamFilter(real_stdout, prefix_open=prefix_open)
+                sys.stdout = stream_filter
+                try:
+                    raw = self.backend.prefill_and_decode(delta_ids, **prefill_kwargs)
+                finally:
+                    sys.stdout = real_stdout
+                    stream_filter.close()
+            else:
                 raw = self.backend.prefill_and_decode(delta_ids, **prefill_kwargs)
-            finally:
-                sys.stdout = real_stdout
-                stream_filter.close()
-        else:
-            raw = self.backend.prefill_and_decode(delta_ids, **prefill_kwargs)
+        except Exception:
+            if images is None and turn_images:
+                self.pending_images = turn_images + list(self.pending_images)
+            raise
         raw_response = str(raw["response"])
         # With an open `<think>` assistant prefix, a truncated/unclosed response
         # has no tag of its own but is still reasoning (not final answer).
@@ -2229,6 +2376,8 @@ class BaseChatSession:
             "decode_ms_per_tok": round((dec_s * 1000.0) / max(dec_steps, 1), 2),
             "decode_tok_s": round(dec_steps / max(dec_s, 1e-6), 2) if dec_steps > 0 else 0.0,
         }
+        if "merged_pending_tokens" in raw:
+            res["merged_pending_tokens"] = int(raw["merged_pending_tokens"])
         if turn_images:
             res.update(
                 {
@@ -2355,9 +2504,20 @@ class BaseChatSession:
             "top_k": self.cfg.top_k,
             "repetition_penalty": self.cfg.repetition_penalty,
             "max_new_tokens": self.cfg.max_new_tokens,
+            "merge_pending_token": bool(
+                getattr(self.backend, "merge_pending_token", self.cfg.merge_pending_token)
+            ),
             "session_load_s": round(self.backend.load_s, 3),
             **kv_st,
         }
+        exec_info_fn = getattr(self.backend, "execution_options_info", None)
+        if callable(exec_info_fn):
+            try:
+                exec_info = exec_info_fn()
+            except Exception:
+                exec_info = None
+            if isinstance(exec_info, dict):
+                info["ort_execution"] = exec_info
         if image_st.get("vision_model"):
             info["vision_model"] = image_st["vision_model"]
         if image_st.get("cached_image_grids"):
@@ -2775,6 +2935,41 @@ def handle_chat_command(
     return True
 
 
+def add_ort_execution_args(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    """Attach optional pure-ORT execution-tuning CLI knobs (all default None = unchanged)."""
+    p.add_argument(
+        "--ort-intra-threads",
+        "--intra-threads",
+        dest="ort_intra_threads",
+        type=int,
+        default=None,
+        help="ORT intra-op CPU thread cap (default: unset -> min(4, cpu_count)).",
+    )
+    p.add_argument(
+        "--ort-inter-threads",
+        dest="ort_inter_threads",
+        type=int,
+        default=None,
+        help="ORT inter-op CPU thread cap (default: unset -> 1).",
+    )
+    p.add_argument(
+        "--ort-spin",
+        dest="ort_spin",
+        type=_argparse_ort_spin_flag,
+        default=None,
+        metavar="{on,off,1,0}",
+        help="Optional ORT intra/inter thread-pool allow_spinning toggle (default: unset / ORT default).",
+    )
+    p.add_argument(
+        "--cpu-affinity",
+        dest="cpu_affinity",
+        type=str,
+        default=None,
+        help="Optional 0-based CPU core list/ranges (e.g. '0-3' or '0,2,4'; default: unset).",
+    )
+    return p
+
+
 def build_chat_arg_parser(engine_label: str, description: str) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=description)
     p.add_argument("--bundle-dir", type=Path, required=True, help="Exported/rewritten LiteNPU LLM bundle directory.")
@@ -2831,6 +3026,22 @@ def build_chat_arg_parser(engine_label: str, description: str) -> argparse.Argum
         default=None,
         help="Max pixels per image for smart_resize (default: vision processor cap / 262144).",
     )
+    merge_group = p.add_mutually_exclusive_group()
+    merge_group.add_argument(
+        "--merge-pending-token",
+        dest="merge_pending_token",
+        action="store_true",
+        default=False,
+        help="Experimental: fold the prior turn's trailing pending token into the next turn's prefill (default: off).",
+    )
+    merge_group.add_argument(
+        "--no-merge-pending-token",
+        dest="merge_pending_token",
+        action="store_false",
+        help="Keep the legacy standalone pending-token forward between turns (default).",
+    )
+    if engine_label == "ort":
+        add_ort_execution_args(p)
     p.add_argument("--hw-dir", type=Path, default=None, help="Optional HW build directory for hardware fingerprint telemetry.")
     p.add_argument("--quiet-metrics", action="store_true", help="Hide per-turn KV-cache and FPGA metric lines.")
     p.add_argument("--json-out", type=Path, default=None, help="Optional path to save multi-turn session JSON report.")
@@ -2863,6 +3074,15 @@ def run_chat_cli(
         print(hint, flush=True)
     if getattr(args, "image_max_pixels", None) is not None and int(args.image_max_pixels) <= 0:
         parser.error("--image-max-pixels must be positive")
+    if getattr(args, "ort_intra_threads", None) is not None and int(args.ort_intra_threads) <= 0:
+        parser.error("--ort-intra-threads must be positive")
+    if getattr(args, "ort_inter_threads", None) is not None and int(args.ort_inter_threads) <= 0:
+        parser.error("--ort-inter-threads must be positive")
+    if getattr(args, "cpu_affinity", None) is not None:
+        try:
+            parse_cpu_affinity_spec(args.cpu_affinity)
+        except ValueError as exc:
+            parser.error(f"invalid --cpu-affinity: {exc}")
     try:
         cfg = ChatConfig(
             system_prompt=args.system,
@@ -2876,6 +3096,7 @@ def run_chat_cli(
             thinking=eff_thinking,
             reasoning_effort=eff_effort,
             image_max_pixels=getattr(args, "image_max_pixels", None),
+            merge_pending_token=bool(getattr(args, "merge_pending_token", False)),
         )
     except ValueError as exc:
         parser.error(str(exc))

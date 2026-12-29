@@ -88,6 +88,7 @@ from litenpu.common import (
     ChannelEpilogue,
     D2S_FLAG_CRD,
     D2S_FLAG_S2D,
+    DMAOpSubMode,
     DescOpcode,
     DType,
     GATHER_R0_CONST_INDICES,
@@ -133,6 +134,8 @@ from litenpu.common import (
     unpack_weights_w4_from_tiles,
     w4_ntile_weight_bytes,
 )
+from litenpu.compiler import _hw_desc_contract_gen as hwd
+from litenpu.compiler import _plan_contract_gen as pg
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.onnx_frontend.utils import (
@@ -149,9 +152,23 @@ from litenpu.compiler.layout_normalize import BUFFER_SPACE_IDS
 class MockPlanRuntimeError(ValueError):
     """Raised for invalid/unsupported plan execution requests."""
 
+    def __init__(self, message: str, *, code: int | None = None, details: Mapping[str, Any] | None = None) -> None:
+        super().__init__(str(message))
+        self.code = int(code) if code is not None else None
+        self.details = dict(details) if details is not None else {}
+
 
 class MockPlanUnsupportedError(MockPlanRuntimeError):
     """Raised when a plan uses features outside the v6 mechanical mock runtime scope."""
+
+
+class MockPlanExecutionFault(MockPlanRuntimeError):
+    """Raised on injected/simulated execution abort, error, or timeout faults."""
+
+    def __init__(self, fault_kind: str, message: str, *, code: int, step_index: int = 0) -> None:
+        super().__init__(message, code=code, details={"fault_kind": str(fault_kind), "step_index": int(step_index)})
+        self.fault_kind = str(fault_kind)
+        self.step_index = int(step_index)
 
 
 @dataclass(frozen=True)
@@ -226,6 +243,8 @@ class _PreparedStep:
     input_tensor:            Any = None
     input2_tensor:           Any = None
     output_tensor:           Any = None
+    is_copy2d_staging:       bool = False
+    copy2d_spec:             dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -612,6 +631,442 @@ def _validate_lcp2_package(parsed: ps.ParsedPackage) -> _Lcp2Info:
     )
 
 
+_SLOT_INPUT = 0
+_SLOT_ARENA = 4
+_SLOT_OUTPUT = 5
+_SLOT_ARENA_DDR = 6
+_COPY2D_MAX_STREAM_ROWS = 32768
+
+
+def _decode_hwd_descriptor(raw: bytes) -> dict[str, int]:
+    """Decode one 64-byte HWTileDesc using generated contract helpers."""
+    desc = pp.unpack_hw_tile_desc(raw)
+    flags_bf = hwd.unpack_field_word("flags", int(desc.flags))
+    quant_bf = hwd.unpack_field_word("quant_cfg", int(desc.quant_cfg))
+    spatial_bf = hwd.unpack_field_word("spatial_cfg", int(desc.spatial_cfg))
+    window_bf = hwd.unpack_field_word("window_cfg", int(desc.window_cfg))
+    as_bf = hwd.unpack_field_word("addr_space_cfg", int(desc.addr_space_cfg))
+    return {
+        "in_base": int(desc.in_base),
+        "weight_base": int(desc.weight_base),
+        "epi_base": int(desc.epi_base),
+        "out_base": int(desc.out_base),
+        "in_row_stride": int(desc.in_row_stride),
+        "out_row_stride": int(desc.out_row_stride),
+        "k_len": int(desc.k_len),
+        "opcode": int(as_bf["opcode"]),
+        "op_space_id": int(as_bf["op_space_id"]),
+        "op_mode": int(flags_bf["op_mode"]),
+        "dma_submode": int(window_bf["aux"]),
+        "stream_rows": int(spatial_bf["lo16"]),
+        "in_space": int(as_bf["in_space"]),
+        "out_space": int(as_bf["out_space"]),
+        "in2_space": int(as_bf["in2_space"]),
+        "lut_space": int(as_bf["lut_space"]),
+        "tile_blocked_in": int(quant_bf["tile_blocked_in"]),
+    }
+
+
+def _effective_onchip_cap(parsed: ps.ParsedPackage, hw_config: HardwareConfig | None) -> int:
+    if hw_config is not None:
+        return int(hw_config.onchip_arena_bytes)
+    return max(0, int(parsed.hw_geometry.onchip_arena_bytes))
+
+
+def _validate_adr0026_contracts(
+    parsed: ps.ParsedPackage,
+    lcp2: _Lcp2Info,
+    *,
+    hw_config: HardwareConfig | None = None,
+) -> dict[str, Any]:
+    """Validate ADR-0026 ONCHIP capacity, slot 4/6 single-space, external IO, and COPY_2D invariants."""
+    onchip_cap = _effective_onchip_cap(parsed, hw_config)
+    req_onchip = int(parsed.plan_header.total_onchip_bytes)
+    if req_onchip > onchip_cap:
+        _fail_plan(
+            ps.LP_ERR_ARENA_TOO_SMALL,
+            f"plan requires {req_onchip} B ONCHIP scratchpad, exceeding capacity {onchip_cap} B",
+            required_onchip_bytes=req_onchip,
+            available_onchip_bytes=onchip_cap,
+        )
+
+    input_slots = {
+        int(b.slot) for b in parsed.buffers
+        if int(b.owner_class) == int(ps.BufferOwner.INPUT)
+    }
+    output_slots = {
+        int(b.slot) for b in parsed.buffers
+        if int(b.owner_class) == int(ps.BufferOwner.OUTPUT)
+    }
+    slot_layout_kinds: dict[int, set[int]] = {}
+    for t_idx, t in enumerate(parsed.tensors):
+        lk = int(t.layout_kind)
+        if lk == int(ps.LayoutKind.TILED_BLOCKED):
+            _fail_plan(
+                ps.LP_ERR_UNSUPPORTED_OP,
+                f"tensor {t_idx} uses forbidden LayoutKind.TILED_BLOCKED (2)",
+                tensor=t_idx,
+                layout_kind=lk,
+            )
+        for sp in t.spans:
+            s_i = int(sp.buffer_slot)
+            off_i = int(sp.byte_offset)
+            len_i = int(sp.byte_len)
+            slot_layout_kinds.setdefault(s_i, set()).add(lk)
+            if lk == int(ps.LayoutKind.ONCHIP):
+                if s_i in input_slots or s_i in output_slots:
+                    _fail_plan(
+                        ps.LP_ERR_BAD_PLAN,
+                        f"external IO tensor {t_idx} cannot bind directly to ONCHIP space (slot {s_i})",
+                        tensor=t_idx,
+                        slot=s_i,
+                    )
+                if s_i != _SLOT_ARENA:
+                    _fail_plan(
+                        ps.LP_ERR_BAD_PLAN,
+                        f"ONCHIP tensor {t_idx} must bind to slot 4, got slot {s_i}",
+                        tensor=t_idx,
+                        slot=s_i,
+                    )
+                if onchip_cap <= 0 or off_i + len_i > onchip_cap:
+                    _fail_plan(
+                        ps.LP_ERR_ARENA_TOO_SMALL,
+                        f"ONCHIP tensor {t_idx} span [{off_i},{off_i + len_i}) exceeds "
+                        f"onchip_arena_bytes={onchip_cap}",
+                        tensor=t_idx,
+                        required_onchip_bytes=off_i + len_i,
+                        available_onchip_bytes=onchip_cap,
+                    )
+
+    for s_i, kinds in sorted(slot_layout_kinds.items()):
+        if int(ps.LayoutKind.ONCHIP) in kinds and len(kinds) > 1:
+            _fail_plan(
+                ps.LP_ERR_BAD_PLAN,
+                f"buffer slot {s_i} mixes ONCHIP and non-ONCHIP tensor layouts {sorted(kinds)}",
+                slot=s_i,
+            )
+
+    op_views = tuple(_OpLayer(rec) for rec in lcp2.op_records)
+    any_op_onchip = any(
+        (ov.in_onchip or ov.in2_onchip or ov.out_onchip)
+        for ov in op_views
+        if int(ov.op_type) != int(OpType.NOP)
+    )
+    slot4_is_onchip = bool(
+        int(ps.LayoutKind.ONCHIP) in slot_layout_kinds.get(_SLOT_ARENA, set())
+        or any_op_onchip
+        or req_onchip > 0
+    )
+    if slot4_is_onchip:
+        if onchip_cap <= 0:
+            _fail_plan(
+                ps.LP_ERR_ARENA_TOO_SMALL,
+                "plan uses ONCHIP scratchpad but target onchip_arena_bytes == 0",
+                available_onchip_bytes=0,
+            )
+        if len(parsed.buffers) > _SLOT_ARENA and int(parsed.buffers[_SLOT_ARENA].size) > onchip_cap:
+            _fail_plan(
+                ps.LP_ERR_ARENA_TOO_SMALL,
+                f"ONCHIP buffer slot 4 size {int(parsed.buffers[_SLOT_ARENA].size)} exceeds "
+                f"onchip_arena_bytes={onchip_cap}",
+                required_onchip_bytes=int(parsed.buffers[_SLOT_ARENA].size),
+                available_onchip_bytes=onchip_cap,
+            )
+
+    relocs_by_desc: dict[int, list[ps.Reloc]] = {}
+    for rel in parsed.relocs:
+        d_start = (int(rel.template_byte_offset) // _TEMPLATE_BYTES) * _TEMPLATE_BYTES
+        relocs_by_desc.setdefault(d_start, []).append(rel)
+
+    state_lo = int(lcp2.state_inout["arena_offset"]) if lcp2.state_inout is not None else -1
+    state_hi = (
+        state_lo + int(lcp2.state_inout["byte_size"])
+        if lcp2.state_inout is not None else -1
+    )
+
+    copy2d_specs: dict[int, dict[str, Any]] = {}
+    for step_idx, (step, ov) in enumerate(zip(parsed.steps, op_views)):
+        if int(ov.op_type) == int(OpType.NOP):
+            continue
+        if int(ov.input_slot) in input_slots:
+            if ov.in_onchip:
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"step {step_idx} binds external INPUT slot {ov.input_slot} to ONCHIP space",
+                    step=step_idx,
+                    slot=int(ov.input_slot),
+                )
+            if (int(ov.flags) & int(LayerFlags.TILE_BLOCKED_IN)) != 0:
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"step {step_idx} binds external INPUT slot {ov.input_slot} as tile-blocked view",
+                    step=step_idx,
+                    slot=int(ov.input_slot),
+                )
+        if int(ov.input2_slot) != _SLOT_NONE and int(ov.input2_slot) in input_slots:
+            if ov.in2_onchip:
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"step {step_idx} binds external INPUT2 slot {ov.input2_slot} to ONCHIP space",
+                    step=step_idx,
+                    slot=int(ov.input2_slot),
+                )
+        if int(ov.output_slot) in output_slots:
+            if ov.out_onchip:
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"step {step_idx} binds external OUTPUT slot {ov.output_slot} to ONCHIP space",
+                    step=step_idx,
+                    slot=int(ov.output_slot),
+                )
+            if (int(ov.flags) & int(LayerFlags.TILE_BLOCKED_OUT)) != 0:
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"step {step_idx} binds external OUTPUT slot {ov.output_slot} as tile-blocked view",
+                    step=step_idx,
+                    slot=int(ov.output_slot),
+                )
+
+        for slot_val, is_oc, role in (
+            (int(ov.input_slot), ov.in_onchip, "in"),
+            (int(ov.input2_slot), ov.in2_onchip, "in2"),
+            (int(ov.output_slot), ov.out_onchip, "out"),
+        ):
+            if slot_val == _SLOT_NONE:
+                continue
+            if is_oc and slot_val != _SLOT_ARENA:
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"step {step_idx} {role} marks ONCHIP on non-ONCHIP slot {slot_val}",
+                    step=step_idx,
+                    slot=slot_val,
+                )
+            if slot4_is_onchip and slot_val == _SLOT_ARENA and not is_oc:
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"step {step_idx} {role} accesses ONCHIP slot 4 without ONCHIP space flag",
+                    step=step_idx,
+                    slot=slot_val,
+                )
+
+        step_descs: list[tuple[int, dict[str, int], dict[int, ps.Reloc]]] = []
+        if int(step.template_size) > 0:
+            num_d = int(step.template_size) // _TEMPLATE_BYTES
+            for di in range(num_d):
+                d_off = int(step.template_offset) + di * _TEMPLATE_BYTES
+                info = _decode_hwd_descriptor(parsed.templates[d_off : d_off + _TEMPLATE_BYTES])
+                d_rels = {
+                    int(r.template_byte_offset) - d_off: r
+                    for r in relocs_by_desc.get(d_off, ())
+                }
+                opcode = int(info["opcode"])
+                if opcode == int(DescOpcode.OP_SET_BASE):
+                    if int(info["op_space_id"]) == int(AddrSpaceID.ONCHIP):
+                        _fail_plan(
+                            ps.LP_ERR_BAD_PACKAGE,
+                            f"step {step_idx} desc {di} uses forbidden OP_SET_BASE on ONCHIP space 7",
+                            step=step_idx,
+                            desc=di,
+                        )
+                elif opcode == int(DescOpcode.TILE):
+                    if int(info["in_space"]) == int(AddrSpaceID.INPUT) and int(info["tile_blocked_in"]) != 0:
+                        _fail_plan(
+                            ps.LP_ERR_BAD_PLAN,
+                            f"step {step_idx} desc {di} binds external INPUT space as tile-blocked",
+                            step=step_idx,
+                            desc=di,
+                        )
+                    for f_off, sp_key in (
+                        (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), "in_space"),
+                        (int(pp.HW_TILE_DESC_OFFSET_OUT_BASE), "out_space"),
+                        (int(pp.HW_TILE_DESC_OFFSET_IN2_BASE), "in2_space"),
+                    ):
+                        sp_val = int(info[sp_key])
+                        rel = d_rels.get(f_off)
+                        if sp_val == int(AddrSpaceID.ONCHIP):
+                            if onchip_cap <= 0:
+                                _fail_plan(
+                                    ps.LP_ERR_ARENA_TOO_SMALL,
+                                    f"step {step_idx} desc {di} accesses ONCHIP when onchip_arena_bytes == 0",
+                                    step=step_idx,
+                                    desc=di,
+                                )
+                            if rel is not None and int(rel.bo_slot) != _SLOT_ARENA:
+                                _fail_plan(
+                                    ps.LP_ERR_BAD_PLAN,
+                                    f"step {step_idx} desc {di} binds {sp_key}=ONCHIP to non-ONCHIP slot {int(rel.bo_slot)}",
+                                    step=step_idx,
+                                    desc=di,
+                                    slot=int(rel.bo_slot),
+                                )
+                        elif (
+                            slot4_is_onchip
+                            and rel is not None
+                            and int(rel.bo_slot) == _SLOT_ARENA
+                            and sp_val != int(AddrSpaceID.ARENA)
+                        ):
+                            _fail_plan(
+                                ps.LP_ERR_BAD_PLAN,
+                                f"step {step_idx} desc {di} binds ONCHIP slot 4 to non-arena {sp_key}={sp_val}",
+                                step=step_idx,
+                                desc=di,
+                                space=sp_val,
+                            )
+                    if (
+                        int(info["op_mode"]) == int(HWOpMode.DMA_2D_OP)
+                        and int(info["dma_submode"]) == int(DMAOpSubMode.COPY_2D)
+                        and (
+                            int(info["in_space"]) == int(AddrSpaceID.ONCHIP)
+                            or int(info["out_space"]) == int(AddrSpaceID.ONCHIP)
+                        )
+                    ):
+                        rows = int(info["stream_rows"])
+                        k_len = int(info["k_len"])
+                        if int(info["in_space"]) == int(AddrSpaceID.ONCHIP):
+                            in_rel = d_rels.get(int(pp.HW_TILE_DESC_OFFSET_IN_BASE))
+                            oc_off = int(in_rel.bo_byte_offset) if in_rel is not None else int(info["in_base"])
+                            oc_stride = int(info["in_row_stride"]) if rows > 1 else k_len
+                            oc_end = oc_off + (max(0, rows - 1) * oc_stride) + k_len
+                            if oc_end > onchip_cap:
+                                _fail_plan(
+                                    ps.LP_ERR_ARENA_TOO_SMALL,
+                                    f"step {step_idx} COPY_2D ONCHIP read [{oc_off},{oc_end}) exceeds {onchip_cap}",
+                                    step=step_idx,
+                                    required_onchip_bytes=oc_end,
+                                    available_onchip_bytes=onchip_cap,
+                                )
+                        if int(info["out_space"]) == int(AddrSpaceID.ONCHIP):
+                            out_rel = d_rels.get(int(pp.HW_TILE_DESC_OFFSET_OUT_BASE))
+                            oc_off = int(out_rel.bo_byte_offset) if out_rel is not None else int(info["out_base"])
+                            oc_stride = int(info["out_row_stride"]) if rows > 1 else k_len
+                            oc_end = oc_off + (max(0, rows - 1) * oc_stride) + k_len
+                            if oc_end > onchip_cap:
+                                _fail_plan(
+                                    ps.LP_ERR_ARENA_TOO_SMALL,
+                                    f"step {step_idx} COPY_2D ONCHIP write [{oc_off},{oc_end}) exceeds {onchip_cap}",
+                                    step=step_idx,
+                                    required_onchip_bytes=oc_end,
+                                    available_onchip_bytes=onchip_cap,
+                                )
+                step_descs.append((d_off, info, d_rels))
+
+        is_staging_candidate = (
+            int(step.kind) == int(ps.StepKind.COMPUTE_HW)
+            and int(step.engine_id) == int(ps.EngineId.DMA2D)
+            and int(ov.op_type) in (int(OpType.SLICE), int(OpType.CONCAT))
+            and (int(ov.flags) & int(LayerFlags.HW_ACCELERATED)) != 0
+            and (int(ov.flags) & int(LayerFlags.FUSED_LUT)) == 0
+            and (bool(ov.in_onchip) ^ bool(ov.out_onchip))
+            and (
+                (int(ov.input_slot) == _SLOT_INPUT and int(ov.output_slot) == _SLOT_ARENA)
+                or (int(ov.input_slot) == _SLOT_ARENA and int(ov.output_slot) == _SLOT_OUTPUT)
+            )
+            and (int(ov.in_h) * int(ov.in_w)) == (int(ov.out_h) * int(ov.out_w))
+            and int(ov.in_c) == int(ov.out_c)
+            and int(ov.pads_packed) == 0
+            and int(ov.aux_u16) == 0
+        )
+        if is_staging_candidate:
+            if len(step_descs) != 1:
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"standalone COPY_2D ONCHIP staging step {step_idx} must contain strictly 1 "
+                    f"descriptor, found {len(step_descs)} (scatter COPY_2D forbidden)",
+                    step=step_idx,
+                    descriptor_count=len(step_descs),
+                )
+            _d_off, info, d_rels = step_descs[0]
+            if (
+                int(info["opcode"]) != int(DescOpcode.TILE)
+                or int(info["op_mode"]) != int(HWOpMode.DMA_2D_OP)
+                or int(info["dma_submode"]) != int(DMAOpSubMode.COPY_2D)
+            ):
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"staging step {step_idx} template is not a DMA_2D_OP/COPY_2D TILE descriptor",
+                    step=step_idx,
+                )
+            is_copy_in = bool(ov.out_onchip and not ov.in_onchip)
+            exp_in_sp = int(AddrSpaceID.INPUT) if is_copy_in else int(AddrSpaceID.ONCHIP)
+            exp_out_sp = int(AddrSpaceID.ONCHIP) if is_copy_in else int(AddrSpaceID.OUTPUT)
+            if int(info["in_space"]) != exp_in_sp or int(info["out_space"]) != exp_out_sp:
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"staging COPY_2D step {step_idx} space mismatch: "
+                    f"got ({info['in_space']}->{info['out_space']}), expected ({exp_in_sp}->{exp_out_sp})",
+                    step=step_idx,
+                )
+            rows = int(info["stream_rows"])
+            row_bytes = int(info["k_len"])
+            in_stride = int(info["in_row_stride"])
+            out_stride = int(info["out_row_stride"])
+            if (
+                rows <= 0
+                or rows > _COPY2D_MAX_STREAM_ROWS
+                or row_bytes <= 0
+                or in_stride != row_bytes
+                or out_stride != row_bytes
+            ):
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"staging COPY_2D step {step_idx} must be contiguous row-major "
+                    f"(rows={rows}, k_len={row_bytes}, strides=({in_stride},{out_stride}))",
+                    step=step_idx,
+                )
+            if hw_config is not None and HWFeature.POINTWISE not in hw_config.features:
+                _fail_plan(
+                    ps.LP_ERR_HW_CAPS_MISMATCH,
+                    f"staging COPY_2D step {step_idx} requires HWFeature.POINTWISE",
+                    step=step_idx,
+                )
+            in_rel = d_rels.get(int(pp.HW_TILE_DESC_OFFSET_IN_BASE))
+            out_rel = d_rels.get(int(pp.HW_TILE_DESC_OFFSET_OUT_BASE))
+            in_slot = int(in_rel.bo_slot) if in_rel is not None else int(ov.input_slot)
+            out_slot = int(out_rel.bo_slot) if out_rel is not None else int(ov.output_slot)
+            in_off = int(in_rel.bo_byte_offset) if in_rel is not None else int(ov.in_arena_off)
+            out_off = int(out_rel.bo_byte_offset) if out_rel is not None else int(ov.out_arena_off)
+            if in_slot != int(ov.input_slot) or out_slot != int(ov.output_slot):
+                _fail_plan(
+                    ps.LP_ERR_BAD_PLAN,
+                    f"staging COPY_2D step {step_idx} reloc slots ({in_slot}->{out_slot}) "
+                    f"disagree with OpRecord ({ov.input_slot}->{ov.output_slot})",
+                    step=step_idx,
+                )
+            total_bytes = rows * row_bytes
+            if state_lo >= 0:
+                ext_off = in_off if is_copy_in else out_off
+                ext_end = ext_off + total_bytes
+                if not (ext_end <= state_lo or ext_off >= state_hi):
+                    _fail_plan(
+                        ps.LP_ERR_BAD_PLAN,
+                        f"staging COPY_2D step {step_idx} cannot stage STATE_INOUT buffer into ONCHIP",
+                        step=step_idx,
+                    )
+            copy2d_specs[step_idx] = {
+                "direction": "copy_in" if is_copy_in else "copy_out",
+                "in_slot": in_slot,
+                "out_slot": out_slot,
+                "in_off": in_off,
+                "out_off": out_off,
+                "in_onchip": not is_copy_in,
+                "out_onchip": is_copy_in,
+                "in_space": int(info["in_space"]),
+                "out_space": int(info["out_space"]),
+                "rows": rows,
+                "row_bytes": row_bytes,
+                "in_stride": in_stride,
+                "out_stride": out_stride,
+                "total_bytes": total_bytes,
+            }
+
+    return {
+        "onchip_cap": int(onchip_cap),
+        "slot4_is_onchip": bool(slot4_is_onchip),
+        "has_slot6_ddr_sibling": bool(len(parsed.buffers) > _SLOT_ARENA_DDR),
+        "copy2d_specs": copy2d_specs,
+    }
+
+
 # Package Loading / Validation --------------------------------------------------------------------
 
 def load_v6_package(
@@ -646,7 +1101,8 @@ def load_v6_package(
             ps.validate_hw_geometry(parsed, expected_geom)
         if avail_features is not None:
             ps.validate_required_features(parsed, int(avail_features))
-        _validate_lcp2_package(parsed)
+        lcp2 = _validate_lcp2_package(parsed)
+        _validate_adr0026_contracts(parsed, lcp2, hw_config=hw_config)
         return parsed
 
     if isinstance(package, (bytes, bytearray, memoryview)):
@@ -681,7 +1137,8 @@ def load_v6_package(
         allow_pipelined=bool(allow_pipelined),
         abi_capabilities=int(abi_capabilities),
     )
-    _validate_lcp2_package(parsed)
+    lcp2 = _validate_lcp2_package(parsed)
+    _validate_adr0026_contracts(parsed, lcp2, hw_config=hw_config)
     return parsed
 
 
@@ -3601,6 +4058,8 @@ def _prepare_step(
     idx: int,
     step: ps.Step,
     op_rec: pp.OpRecord,
+    *,
+    copy2d_spec: dict[str, Any] | None = None,
 ) -> _PreparedStep:
     op_view = _OpLayer(op_rec)
     is_compute_hw = int(step.kind) == int(ps.StepKind.COMPUTE_HW)
@@ -3729,18 +4188,33 @@ def _prepare_step(
         input_tensor=input_tensor,
         input2_tensor=input2_tensor,
         output_tensor=output_tensor,
+        is_copy2d_staging=bool(copy2d_spec is not None),
+        copy2d_spec=copy2d_spec,
     )
 
 
-def _prepare_plan(parsed: ps.ParsedPackage) -> tuple[tuple[_PreparedStep, ...], _Lcp2Info]:
+def _prepare_plan(
+    parsed: ps.ParsedPackage,
+    *,
+    hw_config: HardwareConfig | None = None,
+) -> tuple[tuple[_PreparedStep, ...], _Lcp2Info, dict[str, Any]]:
     lcp2 = _validate_lcp2_package(parsed)
+    adr_info = _validate_adr0026_contracts(parsed, lcp2, hw_config=hw_config)
     if not parsed.steps:
         raise MockPlanRuntimeError("Plan contains no steps to execute.")
+    copy2d_specs = adr_info["copy2d_specs"]
     prepared = tuple(
-        _prepare_step(parsed, lcp2, idx, step, lcp2.op_records[idx])
+        _prepare_step(
+            parsed,
+            lcp2,
+            idx,
+            step,
+            lcp2.op_records[idx],
+            copy2d_spec=copy2d_specs.get(idx),
+        )
         for idx, step in enumerate(parsed.steps)
     )
-    return prepared, lcp2
+    return prepared, lcp2, adr_info
 
 
 # R1 / Simple GEMM Tile Path ----------------------------------------------------------------------
@@ -3957,6 +4431,71 @@ def _execute_gemm_tile(
     )
 
 
+def _execute_copy2d_staging_step(
+    prepared: _PreparedStep,
+    buffers: Sequence[bytearray],
+    patched_templates: bytes,
+    bo_bases: Sequence[int],
+    onchip_cap: int,
+) -> dict[str, Any]:
+    """Mechanically execute one relocated 64B `DMA_2D_OP / COPY_2D` ONCHIP staging descriptor."""
+    spec = prepared.copy2d_spec
+    assert spec is not None
+    step = prepared.step
+    tpl_off = int(step.template_offset)
+    info = _decode_hwd_descriptor(patched_templates[tpl_off : tpl_off + _TEMPLATE_BYTES])
+    if (
+        int(info["opcode"]) != int(DescOpcode.TILE)
+        or int(info["op_mode"]) != int(HWOpMode.DMA_2D_OP)
+        or int(info["dma_submode"]) != int(DMAOpSubMode.COPY_2D)
+    ):
+        raise MockPlanRuntimeError(
+            f"step[{prepared.index}] relocated template is not DMA_2D_OP/COPY_2D.",
+            code=ps.LP_ERR_BAD_PLAN,
+        )
+    in_slot = int(spec["in_slot"])
+    out_slot = int(spec["out_slot"])
+    in_base = int(info["in_base"]) - int(bo_bases[in_slot])
+    out_base = int(info["out_base"]) - int(bo_bases[out_slot])
+    rows = int(info["stream_rows"])
+    row_bytes = int(info["k_len"])
+    in_stride = int(info["in_row_stride"])
+    out_stride = int(info["out_row_stride"])
+    total_bytes = rows * row_bytes
+    if in_stride != row_bytes or out_stride != row_bytes or rows <= 0 or row_bytes <= 0:
+        raise MockPlanRuntimeError(
+            f"step[{prepared.index}] COPY_2D descriptor is not contiguous row-major.",
+            code=ps.LP_ERR_BAD_PLAN,
+        )
+    in_oc = int(info["in_space"]) == int(AddrSpaceID.ONCHIP)
+    out_oc = int(info["out_space"]) == int(AddrSpaceID.ONCHIP)
+    if in_oc:
+        if in_slot != _SLOT_ARENA or onchip_cap <= 0 or in_base < 0 or in_base + total_bytes > onchip_cap:
+            raise MockPlanRuntimeError(
+                f"step[{prepared.index}] COPY_2D ONCHIP read [{in_base},{in_base + total_bytes}) "
+                f"exceeds onchip_arena_bytes={onchip_cap}.",
+                code=ps.LP_ERR_ARENA_TOO_SMALL,
+            )
+    if out_oc:
+        if out_slot != _SLOT_ARENA or onchip_cap <= 0 or out_base < 0 or out_base + total_bytes > onchip_cap:
+            raise MockPlanRuntimeError(
+                f"step[{prepared.index}] COPY_2D ONCHIP write [{out_base},{out_base + total_bytes}) "
+                f"exceeds onchip_arena_bytes={onchip_cap}.",
+                code=ps.LP_ERR_ARENA_TOO_SMALL,
+            )
+    payload = _read_blob_slot(buffers, in_slot, in_base, total_bytes, where=f"step[{prepared.index}].copy2d.in")
+    _write_blob_slot(buffers, out_slot, out_base, payload, where=f"step[{prepared.index}].copy2d.out")
+    return {
+        "copy2d_descriptors_executed": 1,
+        "copy2d_direction": str(spec["direction"]),
+        "copy2d_in_space": int(info["in_space"]),
+        "copy2d_out_space": int(info["out_space"]),
+        "copy2d_rows": int(rows),
+        "copy2d_row_bytes": int(row_bytes),
+        "copy2d_bytes": int(total_bytes),
+    }
+
+
 def _execute_step(
     parsed: ps.ParsedPackage,
     prepared: _PreparedStep,
@@ -3964,8 +4503,9 @@ def _execute_step(
     buffers: Sequence[bytearray],
     patched_templates: bytes,
     bo_bases: Sequence[int],
+    *,
+    onchip_cap: int = 0,
 ) -> dict[str, Any]:
-    del patched_templates, bo_bases
     idx = prepared.index
     if prepared.is_compute_hw and prepared.tile_count > 0:
         events = tile_stage_events(tile_count=prepared.tile_count, stages=prepared.stages)
@@ -3975,7 +4515,20 @@ def _execute_step(
     non_tile_events = 0
     executed_tiles: list[int] = []
     layer_executions = 0
-    if prepared.use_gemm_tile_path and not prepared.implicit_whole_matrix:
+    copy2d_meta: dict[str, Any] = {"copy2d_descriptors_executed": 0}
+    if prepared.is_copy2d_staging:
+        copy2d_meta = _execute_copy2d_staging_step(
+            prepared, buffers, patched_templates, bo_bases, onchip_cap
+        )
+        layer_executions = 1
+        for _cycle, _stage_idx, engine_id, target_tile in events:
+            if int(engine_id) != int(ps.EngineId.TILE):
+                non_tile_events += 1
+                continue
+            tile_executions += 1
+            executed_tiles.append(int(target_tile))
+        math_mode = "copy2d_staging_template"
+    elif prepared.use_gemm_tile_path and not prepared.implicit_whole_matrix:
         for _cycle, _stage_idx, engine_id, target_tile in events:
             if int(engine_id) != int(ps.EngineId.TILE):
                 non_tile_events += 1
@@ -4006,7 +4559,7 @@ def _execute_step(
         op_name = OpType(int(prepared.op_record.op_type)).name
     except ValueError:
         op_name = str(int(prepared.op_record.op_type))
-    return {
+    res_dict: dict[str, Any] = {
         "step_index": int(idx),
         "op_type": op_name,
         "step_kind": int(step.kind),
@@ -4024,6 +4577,8 @@ def _execute_step(
         "executed_tile_indices": executed_tiles,
         "unique_tiles_executed": int(len(set(executed_tiles))),
     }
+    res_dict.update(copy2d_meta)
+    return res_dict
 
 
 # Buffer Setup & Input/Output Binding -------------------------------------------------------------
@@ -4208,10 +4763,11 @@ def _read_flat_tensor(
     if int(tensor.layout_kind) not in (
         int(ps.LayoutKind.RAW),
         int(ps.LayoutKind.PADDED_ROW),
-        int(ps.LayoutKind.ONCHIP),
     ):
         raise MockPlanUnsupportedError(
-            f"output tensor {tensor_idx} layout_kind {tensor.layout_kind} unsupported."
+            f"output tensor {tensor_idx} layout_kind {tensor.layout_kind} unsupported "
+            "(external outputs must be HOST_VISIBLE RAW or PADDED_ROW).",
+            code=ps.LP_ERR_BAD_PLAN,
         )
     span = tensor.spans[0]
     slot = int(span.buffer_slot)
@@ -4253,31 +4809,43 @@ def _compute_overlap_potential_ratio(parsed: ps.ParsedPackage) -> float:
     return float(overlappable) / float(total_pairs)
 
 
-def run_mock_plan(
-    package: Any,
-    inputs: Any = None,
+def _scrub_buffers(buffers: Sequence[bytearray]) -> None:
+    for buf in buffers:
+        if len(buf) > 0:
+            buf[:] = bytes(len(buf))
+
+
+def _execute_prepared_plan(
+    parsed: ps.ParsedPackage,
+    prepared: Sequence[_PreparedStep],
+    lcp2: _Lcp2Info,
+    adr_info: Mapping[str, Any],
+    inputs: Any,
     *,
     hw_config: HardwareConfig | None = None,
-    hw_geometry: Any = None,
-    feature_mask: int | None = None,
     bo_bases: Mapping[int, int] | Sequence[int] | None = None,
     force_serial: bool = False,
     dispatch_mode: str = "waves",
     allow_pipelined: bool = False,
     abi_capabilities: int = 0,
+    runtime_owner: "MockPlanRuntime | None" = None,
 ) -> MockPlanResult:
-    """Execute a v6 package mechanically and return a `MockPlanResult`."""
-    parsed = load_v6_package(
-        package,
-        hw_config=hw_config,
-        hw_geometry=hw_geometry,
-        feature_mask=feature_mask,
-        allow_pipelined=allow_pipelined,
-        abi_capabilities=abi_capabilities,
-    )
-    prepared, lcp2 = _prepare_plan(parsed)
+    onchip_cap = int(adr_info["onchip_cap"])
+    slot4_is_onchip = bool(adr_info["slot4_is_onchip"])
+    has_slot6_ddr = bool(adr_info["has_slot6_ddr_sibling"])
     patched_templates, bases = relocate_templates(parsed, bo_bases)
-    buffers = [bytearray(int(buf.size)) for buf in parsed.buffers]
+    buffers: list[bytearray] = []
+    for buf in parsed.buffers:
+        if slot4_is_onchip and int(buf.slot) == _SLOT_ARENA:
+            if int(buf.size) > onchip_cap:
+                raise MockPlanRuntimeError(
+                    f"ONCHIP buffer slot 4 size {int(buf.size)} exceeds onchip_arena_bytes={onchip_cap}.",
+                    code=ps.LP_ERR_ARENA_TOO_SMALL,
+                )
+            buffers.append(bytearray(int(onchip_cap)))
+        else:
+            buffers.append(bytearray(int(buf.size)))
+
     _populate_constant_backed_buffers(parsed, lcp2, buffers)
     if inputs is None:
         raise MockPlanRuntimeError("inputs are required to execute a plan.")
@@ -4292,32 +4860,61 @@ def run_mock_plan(
     executor = _OpRecordExecutor(parsed, lcp2, hw_config)
     completed: set[int] = set()
     step_stats: list[dict[str, Any]] = []
-    for wave in waves:
-        for step_idx in wave:
-            for dep in deps[step_idx]:
-                if int(dep) not in completed:
-                    raise MockPlanRuntimeError(
-                        f"internal dispatch error: step[{step_idx}] dependency {dep} not complete."
-                    )
-            stats = _execute_step(
-                parsed,
-                prepared[step_idx],
-                executor,
-                buffers,
-                patched_templates,
-                bases,
-            )
-            step_stats.append(stats)
-            completed.add(int(step_idx))
-    if len(completed) != len(parsed.steps):
-        raise MockPlanRuntimeError("Not all plan steps were executed.")
 
-    output_indices = plan_output_tensor_indices(parsed)
-    if not output_indices:
-        raise MockPlanRuntimeError("Plan has no tensors backed by BufferOwner.OUTPUT.")
-    out_arrays = tuple(_read_flat_tensor(parsed, buffers, idx) for idx in output_indices)
-    output_by_tensor = {int(idx): arr for idx, arr in zip(output_indices, out_arrays)}
+    if runtime_owner is not None:
+        runtime_owner._begin_run(len(buffers), order)
 
+    try:
+        for wave in waves:
+            for step_idx in wave:
+                for dep in deps[step_idx]:
+                    if int(dep) not in completed:
+                        raise MockPlanRuntimeError(
+                            f"internal dispatch error: step[{step_idx}] dependency {dep} not complete."
+                        )
+                if runtime_owner is not None:
+                    runtime_owner._before_step(int(step_idx))
+                stats = _execute_step(
+                    parsed,
+                    prepared[step_idx],
+                    executor,
+                    buffers,
+                    patched_templates,
+                    bases,
+                    onchip_cap=onchip_cap,
+                )
+                step_stats.append(stats)
+                completed.add(int(step_idx))
+                if runtime_owner is not None:
+                    runtime_owner._after_step(int(step_idx))
+        if len(completed) != len(parsed.steps):
+            raise MockPlanRuntimeError("Not all plan steps were executed.")
+
+        output_indices = plan_output_tensor_indices(parsed)
+        if not output_indices:
+            raise MockPlanRuntimeError("Plan has no tensors backed by BufferOwner.OUTPUT.")
+        out_arrays = tuple(_read_flat_tensor(parsed, buffers, idx) for idx in output_indices)
+        output_by_tensor = {int(idx): arr for idx, arr in zip(output_indices, out_arrays)}
+    except Exception as exc:
+        _scrub_buffers(buffers)
+        if runtime_owner is not None:
+            onchip_len = len(buffers[_SLOT_ARENA]) if (slot4_is_onchip and len(buffers) > _SLOT_ARENA) else 0
+            runtime_owner._abort_run(exc, onchip_len=onchip_len)
+        raise
+
+    if runtime_owner is not None:
+        oc_snapshot = (
+            bytearray(buffers[_SLOT_ARENA])
+            if (slot4_is_onchip and len(buffers) > _SLOT_ARENA)
+            else bytearray()
+        )
+        runtime_owner._finish_run(oc_snapshot)
+
+    copy2d_exec_count = int(sum(int(s.get("copy2d_descriptors_executed", 0)) for s in step_stats))
+    copy2d_steps = [
+        int(s["step_index"]) for s in step_stats
+        if int(s.get("copy2d_descriptors_executed", 0)) > 0
+    ]
     overlap_potential_ratio = _compute_overlap_potential_ratio(parsed)
     metadata: dict[str, Any] = {
         "step_count": len(parsed.steps),
@@ -4347,6 +4944,12 @@ def run_mock_plan(
         "tile_executions": int(sum(s["tile_executions"] for s in step_stats)),
         "stage_events": int(sum(s["stage_events"] for s in step_stats)),
         "tile_count_total": int(sum(s["tile_count"] for s in step_stats)),
+        "total_onchip_bytes": int(parsed.plan_header.total_onchip_bytes),
+        "onchip_capacity_bytes": int(onchip_cap),
+        "slot4_is_onchip": bool(slot4_is_onchip),
+        "has_slot6_ddr_sibling": bool(has_slot6_ddr),
+        "copy2d_descriptors_executed": int(copy2d_exec_count),
+        "copy2d_staging_steps": copy2d_steps,
         "required_features": int(parsed.required_features),
         "hw_geometry_hash": f"0x{int(parsed.hw_geometry.hash):016X}",
         "allow_pipelined": bool(allow_pipelined or ((int(abi_capabilities) & int(ps.PLAN_CAP_PIPELINED_TILE_LOOP)) != 0)),
@@ -4372,6 +4975,44 @@ def run_mock_plan(
         dispatch_order=order,
         step_stats=tuple(step_stats),
         metadata=metadata,
+    )
+
+
+def run_mock_plan(
+    package: Any,
+    inputs: Any = None,
+    *,
+    hw_config: HardwareConfig | None = None,
+    hw_geometry: Any = None,
+    feature_mask: int | None = None,
+    bo_bases: Mapping[int, int] | Sequence[int] | None = None,
+    force_serial: bool = False,
+    dispatch_mode: str = "waves",
+    allow_pipelined: bool = False,
+    abi_capabilities: int = 0,
+) -> MockPlanResult:
+    """Execute a v6 package mechanically and return a `MockPlanResult`."""
+    parsed = load_v6_package(
+        package,
+        hw_config=hw_config,
+        hw_geometry=hw_geometry,
+        feature_mask=feature_mask,
+        allow_pipelined=allow_pipelined,
+        abi_capabilities=abi_capabilities,
+    )
+    prepared, lcp2, adr_info = _prepare_plan(parsed, hw_config=hw_config)
+    return _execute_prepared_plan(
+        parsed,
+        prepared,
+        lcp2,
+        adr_info,
+        inputs,
+        hw_config=hw_config,
+        bo_bases=bo_bases,
+        force_serial=force_serial,
+        dispatch_mode=dispatch_mode,
+        allow_pipelined=allow_pipelined,
+        abi_capabilities=abi_capabilities,
     )
 
 
@@ -4432,6 +5073,7 @@ class MockPlanRuntime:
         self.package = package
         self.allow_pipelined = bool(allow_pipelined)
         self.abi_capabilities = int(abi_capabilities)
+        self.hw_config = hw_config
         self.parsed = load_v6_package(
             package,
             hw_config=hw_config,
@@ -4440,9 +5082,137 @@ class MockPlanRuntime:
             allow_pipelined=allow_pipelined,
             abi_capabilities=abi_capabilities,
         )
-        self._lcp2 = _validate_lcp2_package(self.parsed)
-        self._prepared, _ = _prepare_plan(self.parsed)
-        self.hw_config = hw_config
+        self._prepared, self._lcp2, self._adr_info = _prepare_plan(
+            self.parsed, hw_config=hw_config
+        )
+        self._in_flight: bool = False
+        self._active_slots: set[int] = set()
+        self._pending_commands: list[int] = []
+        self._last_onchip_buffer: bytearray = bytearray()
+        self._aborted: bool = False
+        self._last_error_code: int = int(ps.LP_ERR_OK)
+        self._last_error_message: str = ""
+        self._fault_hook: dict[str, Any] | None = None
+        self._reset_count: int = 0
+
+    @property
+    def in_flight(self) -> bool:
+        return bool(self._in_flight)
+
+    @property
+    def active_slots(self) -> tuple[int, ...]:
+        return tuple(sorted(self._active_slots))
+
+    @property
+    def pending_commands(self) -> tuple[int, ...]:
+        return tuple(self._pending_commands)
+
+    @property
+    def last_onchip_buffer(self) -> bytes:
+        return bytes(self._last_onchip_buffer)
+
+    @property
+    def aborted(self) -> bool:
+        return bool(self._aborted)
+
+    @property
+    def last_error_code(self) -> int:
+        return int(self._last_error_code)
+
+    @property
+    def last_error_message(self) -> str:
+        return str(self._last_error_message)
+
+    @property
+    def reset_count(self) -> int:
+        return int(self._reset_count)
+
+    def inject_fault(self, kind: str = "abort", *, at_step: int = 0) -> None:
+        """Arm a one-shot abort/error/timeout fault at `at_step` for recovery testing."""
+        norm = str(kind).strip().lower()
+        if norm not in ("abort", "error", "timeout"):
+            raise ValueError(f"Unsupported fault kind {kind!r}; expected 'abort', 'error', or 'timeout'.")
+        self._fault_hook = {"kind": norm, "at_step": int(at_step)}
+
+    def soft_reset(self) -> None:
+        """Drain command queue, release pinned slots, scrub ONCHIP state, and clear fault status."""
+        if len(self._last_onchip_buffer) > 0:
+            self._last_onchip_buffer[:] = bytes(len(self._last_onchip_buffer))
+        self._last_onchip_buffer = bytearray()
+        self._active_slots.clear()
+        self._pending_commands.clear()
+        self._in_flight = False
+        self._aborted = False
+        self._last_error_code = int(ps.LP_ERR_OK)
+        self._last_error_message = ""
+        self._fault_hook = None
+        self._reset_count += 1
+
+    reset = soft_reset
+
+    def _begin_run(self, buffer_count: int, order: Sequence[int]) -> None:
+        if self._in_flight:
+            raise MockPlanRuntimeError(
+                "MockPlanRuntime is already executing a job (re-entrant run rejected).",
+                code=pg.LITENPU_ERR_BUSY,
+            )
+        self._in_flight = True
+        self._aborted = False
+        self._last_error_code = int(ps.LP_ERR_OK)
+        self._last_error_message = ""
+        self._active_slots = set(range(int(buffer_count)))
+        self._pending_commands = [int(s) for s in order]
+
+    def _before_step(self, step_idx: int) -> None:
+        hook = self._fault_hook
+        if hook is None or int(hook["at_step"]) != int(step_idx):
+            return
+        kind = str(hook["kind"])
+        self._fault_hook = None
+        if kind == "timeout":
+            raise MockPlanExecutionFault(
+                kind,
+                f"Injected execution timeout at step {step_idx}",
+                code=pg.LITENPU_ERR_HAL_TIMEOUT,
+                step_index=int(step_idx),
+            )
+        if kind == "error":
+            raise MockPlanExecutionFault(
+                kind,
+                f"Injected execution DMA error at step {step_idx}",
+                code=pg.LITENPU_ERR_HAL_DMA,
+                step_index=int(step_idx),
+            )
+        raise MockPlanExecutionFault(
+            kind,
+            f"Injected execution abort at step {step_idx}",
+            code=pg.LITENPU_ERR_CORE_RESET,
+            step_index=int(step_idx),
+        )
+
+    def _after_step(self, step_idx: int) -> None:
+        if step_idx in self._pending_commands:
+            self._pending_commands.remove(step_idx)
+
+    def _abort_run(self, exc: Exception, *, onchip_len: int) -> None:
+        self._active_slots.clear()
+        self._pending_commands.clear()
+        self._in_flight = False
+        self._last_onchip_buffer = bytearray(int(onchip_len))
+        self._aborted = True
+        code = getattr(exc, "code", None)
+        self._last_error_code = int(code) if code is not None else int(pg.LITENPU_ERR_CORE_RESET)
+        self._last_error_message = str(exc)
+        self._fault_hook = None
+
+    def _finish_run(self, onchip_snapshot: bytearray) -> None:
+        self._active_slots.clear()
+        self._pending_commands.clear()
+        self._in_flight = False
+        self._last_onchip_buffer = onchip_snapshot
+        self._aborted = False
+        self._last_error_code = int(ps.LP_ERR_OK)
+        self._last_error_message = ""
 
     @classmethod
     def from_package(cls, package: Any, **kwargs: Any) -> "MockPlanRuntime":
@@ -4474,8 +5244,11 @@ class MockPlanRuntime:
         force_serial: bool = False,
         dispatch_mode: str = "waves",
     ) -> MockPlanResult:
-        return run_mock_plan(
-            self.package,
+        return _execute_prepared_plan(
+            self.parsed,
+            self._prepared,
+            self._lcp2,
+            self._adr_info,
             inputs,
             hw_config=self.hw_config,
             bo_bases=bo_bases,
@@ -4483,6 +5256,7 @@ class MockPlanRuntime:
             dispatch_mode=dispatch_mode,
             allow_pipelined=self.allow_pipelined,
             abi_capabilities=self.abi_capabilities,
+            runtime_owner=self,
         )
 
     def execute(
@@ -5583,6 +6357,7 @@ __all__ = [
     "DEFAULT_BO_BASE",
     "MockPlanRuntimeError",
     "MockPlanUnsupportedError",
+    "MockPlanExecutionFault",
     "MockPlanResult",
     "SyntheticGemmPackage",
     "load_v6_package",

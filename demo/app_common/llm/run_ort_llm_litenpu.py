@@ -443,6 +443,7 @@ class LitenpuOrtRunner:
         hw_dir: Path | None = None,
         enable_ort_profile: bool = False,
         ort_profile_dir: Path | None = None,
+        use_host_iobinding: bool = False,
     ) -> None:
         self.bundle_dir = Path(bundle_dir)
         self.plugin_so = Path(plugin_so)
@@ -452,6 +453,12 @@ class LitenpuOrtRunner:
         self.ort_profile_dir: Path | None = (
             Path(ort_profile_dir) if ort_profile_dir is not None else None
         )
+        # Opt-in A2.4 experiment (default OFF): HOST CPU IoBinding only (NOT
+        # device zero-copy; device-resident IoBinding belongs strictly to Stage
+        # 3B ORT >= 1.23 Plugin EP).
+        self.use_host_iobinding: bool = bool(use_host_iobinding)
+        self._host_iobinding: Any = None
+        self._host_iobinding_inputs: dict[str, np.ndarray] = {}
         self._resolved_ort_profile_dir: Path | None = None
         self._ort_profile_active: bool = False
         self.ort_profile_path: Path | None = None
@@ -649,6 +656,11 @@ class LitenpuOrtRunner:
     def close(self) -> None:
         if self.enable_ort_profile and self.ort_profile_summary is None:
             self.end_ort_profiling()
+        iob_inputs = getattr(self, "_host_iobinding_inputs", None)
+        if isinstance(iob_inputs, dict):
+            iob_inputs.clear()
+        if hasattr(self, "_host_iobinding"):
+            self._host_iobinding = None
         self.sess = None
         self.embed_sess = None
         if self.vision_encoder is not None:
@@ -954,6 +966,59 @@ class LitenpuOrtRunner:
             )
         return feeds
 
+    def _run_session_step(self, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
+        """Run one decoder step via legacy `session.run()` or opt-in HOST CPU IoBinding.
+
+        When `use_host_iobinding=False` (default), runs the legacy `self.sess.run()`
+        path unchanged. When `use_host_iobinding=True`, uses ORT **HOST CPU**
+        `session.io_binding()` with pre-bound contiguous host NumPy input buffers
+        (`bind_cpu_input`) and CPU output binding (`bind_output(..., device_type="cpu")`).
+        This is HOST CPU IoBinding only (NOT device zero-copy; device-resident
+        IoBinding belongs strictly to Stage 3B ORT >= 1.23 Plugin EP).
+        """
+        assert self.sess is not None, "LitenpuOrtRunner must be entered via 'with'"
+        if not getattr(self, "use_host_iobinding", False):
+            return list(self.sess.run(self.out_names, feeds))
+
+        iob = getattr(self, "_host_iobinding", None)
+        inputs_cache = getattr(self, "_host_iobinding_inputs", None)
+        if inputs_cache is None:
+            inputs_cache = {}
+            self._host_iobinding_inputs = inputs_cache
+        if iob is None:
+            iob = self.sess.io_binding()
+            self._host_iobinding = iob
+            inputs_cache.clear()
+        elif inputs_cache and set(inputs_cache.keys()) != set(feeds.keys()):
+            if hasattr(iob, "clear_binding_inputs"):
+                iob.clear_binding_inputs()
+            inputs_cache.clear()
+        for name, raw_val in feeds.items():
+            arr = (
+                np.ascontiguousarray(raw_val)
+                if isinstance(raw_val, np.ndarray)
+                else np.ascontiguousarray(np.asarray(raw_val))
+            )
+            buf = inputs_cache.get(name)
+            if (
+                buf is not None
+                and buf.shape == arr.shape
+                and buf.dtype == arr.dtype
+                and buf.flags["C_CONTIGUOUS"]
+            ):
+                np.copyto(buf, arr)
+            else:
+                buf = np.empty(arr.shape, dtype=arr.dtype, order="C")
+                np.copyto(buf, arr)
+                inputs_cache[name] = buf
+                iob.bind_cpu_input(name, buf)
+        if hasattr(iob, "clear_binding_outputs"):
+            iob.clear_binding_outputs()
+        for out_name in self.out_names:
+            iob.bind_output(out_name, device_type="cpu")
+        self.sess.run_with_iobinding(iob)
+        return [np.asarray(out) for out in iob.copy_outputs_to_cpu()]
+
     def run_step(
         self,
         token_ids: Sequence[int] | None,
@@ -975,7 +1040,7 @@ class LitenpuOrtRunner:
             attention_mask=attention_mask,
             num_logits_to_keep=num_logits_to_keep,
         )
-        outs = self.sess.run(self.out_names, feeds)
+        outs = self._run_session_step(feeds)
         logits = self.extract_logits(outs)
         next_states = self.apply_state_outputs(states, outs)
         return logits, next_states
@@ -1556,6 +1621,7 @@ def generate_text(
     hw_dir: Path | None = None,
     enable_ort_profile: bool = False,
     ort_profile_dir: Path | None = None,
+    use_host_iobinding: bool = False,
 ) -> dict[str, Any]:
     """Convenience single-prompt wrapper around `LitenpuOrtRunner`."""
     with LitenpuOrtRunner(
@@ -1565,6 +1631,7 @@ def generate_text(
         hw_dir=hw_dir,
         enable_ort_profile=enable_ort_profile,
         ort_profile_dir=ort_profile_dir,
+        use_host_iobinding=use_host_iobinding,
     ) as runner:
         return runner.generate(
             prompt,
@@ -1717,6 +1784,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional directory for ORT profile trace JSON files when --ort-profile is enabled.",
     )
     p.add_argument(
+        "--host-iobinding",
+        action="store_true",
+        default=False,
+        help=(
+            "Experimental opt-in (default: off): run ORT decoder steps via HOST CPU "
+            "io_binding() with pre-bound contiguous host input buffers (NOT device zero-copy; "
+            "device IoBinding belongs strictly to Stage 3B ORT >= 1.23 Plugin EP)."
+        ),
+    )
+    p.add_argument(
         "--json-out",
         "--metrics-json",
         dest="json_out",
@@ -1785,6 +1862,7 @@ def main(argv: list[str] | None = None) -> int:
         hw_dir=args.hw_dir,
         enable_ort_profile=bool(args.ort_profile),
         ort_profile_dir=eff_profile_dir,
+        use_host_iobinding=bool(args.host_iobinding),
     ) as runner:
         if args.image:
             if template_spec.family != "chatml":
@@ -1859,6 +1937,8 @@ def main(argv: list[str] | None = None) -> int:
             vram_total_mib=runner.vram_total_mib,
             ort_profile_enabled=bool(args.ort_profile),
         )
+        if args.host_iobinding:
+            report["host_iobinding"] = True
         if args.ort_profile:
             ort_prof = runner.end_ort_profiling()
             if ort_prof is not None:

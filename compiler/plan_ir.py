@@ -76,6 +76,13 @@ class NormalizedStep:
     epilogue_hw_offset: int
     epilogue_hw_bytes: int
 
+    # Additive in-memory metadata for ADR-0026 standalone pure-HW COPY_2D ONCHIP staging
+    # steps (zero v6 wire/schema byte changes).
+    is_staging_copy: bool = False
+    staging_direction: str = ""
+    staging_root_name: str = ""
+    staging_copy_spec: Any = None
+
     @property
     def is_hw(self) -> bool:
         return int(self.step_kind) == int(ps.StepKind.COMPUTE_HW)
@@ -83,6 +90,14 @@ class NormalizedStep:
     @property
     def has_input2(self) -> bool:
         return self.input2_tensor_index is not None
+
+    @property
+    def is_staging_copy_in(self) -> bool:
+        return bool(self.is_staging_copy and self.staging_direction == "copy_in")
+
+    @property
+    def is_staging_copy_out(self) -> bool:
+        return bool(self.is_staging_copy and self.staging_direction == "copy_out")
 
 
 @dataclass(frozen=True)
@@ -122,6 +137,10 @@ class NormalizedPlan:
     tile_blocked_tensor_names: tuple[str, ...] = ()
     # DDR arena buffer slot (`4` canonical, `6` optional sibling when slot 4 is ONCHIP).
     arena_ddr_slot: int = 4
+    # Additive ADR-0026 placement & standalone COPY_2D staging metadata (in-memory only).
+    activation_placement: Any = None
+    staging_copy_specs: tuple[Any, ...] = ()
+    staging_step_indices: tuple[int, ...] = ()
 
     @property
     def step_count(self) -> int:
@@ -142,6 +161,18 @@ class NormalizedPlan:
     @property
     def gemm_steps(self) -> tuple[NormalizedStep, ...]:
         return tuple(s for s in self.steps if s.is_gemm_payload)
+
+    @property
+    def staging_steps(self) -> tuple[NormalizedStep, ...]:
+        return tuple(self.steps[idx] for idx in self.staging_step_indices)
+
+    @property
+    def staging_copy_in_steps(self) -> tuple[NormalizedStep, ...]:
+        return tuple(s for s in self.staging_steps if s.is_staging_copy_in)
+
+    @property
+    def staging_copy_out_steps(self) -> tuple[NormalizedStep, ...]:
+        return tuple(s for s in self.staging_steps if s.is_staging_copy_out)
 
     def tensor_by_name(self, name: str) -> tuple[int, ps.TensorDesc]:
         idx = self.tensor_names.index(str(name))

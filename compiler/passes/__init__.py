@@ -14,6 +14,11 @@ from litenpu.compiler.lowering_context import (
     PassDiagnosticRecord,
     PassDiagnostics,
 )
+from litenpu.compiler.passes.activation_placement import (
+    ActivationPlacementPlan,
+    ActivationPlacementPolicy,
+    plan_activation_placement,
+)
 from litenpu.compiler.passes.pipeline import (
     LOWERING_PASS_ORDER,
     PASS_ORDER,
@@ -25,6 +30,8 @@ from litenpu.compiler.passes.pipeline import (
 )
 
 __all__ = [
+    "ActivationPlacementPlan",
+    "ActivationPlacementPolicy",
     "LOWERING_PASS_ORDER",
     "PASS_ORDER",
     "LoweringContext",
@@ -33,6 +40,7 @@ __all__ = [
     "PassDiagnostics",
     "get_lowering_pipeline",
     "get_pipeline",
+    "plan_activation_placement",
     "run_lowering_pipeline",
     "run_pass",
     "run_pipeline",

@@ -679,11 +679,21 @@ class OrtModel:
         device_uri: str | None = DEFAULT_DEVICE_URI,
         fallback_policy: str = DEFAULT_FALLBACK_POLICY,
         require_custom_ops: bool = True,
+        use_host_iobinding: bool = False,
     ) -> None:
         self._fallback_executor: ThreadPoolExecutor | None = None
         self._fallback_executor_lock = threading.Lock()
         self._native_async_disabled = False
         self._native_async_disabled_reason = ""
+        # Opt-in A2.4 experiment (default OFF): HOST CPU IoBinding only
+        # (pre-bound contiguous host NumPy input buffers via bind_cpu_input and
+        # CPU output binding via bind_output(..., device_type="cpu")). This is
+        # NOT device zero-copy; device-resident IoBinding belongs strictly to
+        # Stage 3B ORT >= 1.23 Plugin EP.
+        self.use_host_iobinding: bool = bool(use_host_iobinding)
+        self._host_iobinding_lock = threading.Lock()
+        self._host_iobinding_inputs: dict[str, np.ndarray] = {}
+        self._host_iobinding: Any = None
         self.model_path = Path(partitioned_model_path).expanduser().resolve()
         if not self.model_path.is_file():
             raise FileNotFoundError(f"Partitioned ONNX model not found: {self.model_path}")
@@ -700,15 +710,26 @@ class OrtModel:
             )
 
         # Resolve plugin: explicit path, env var, or <hw_dir>/liblitenpu_ort.so.
+        # Pure-CPU models opened with require_custom_ops=False and no explicit
+        # plugin/hw_dir/env may skip custom-op plugin registration.
         resolved_hw_dir: Path | None = None
         if hw_dir is not None:
             resolved_hw_dir = resolve_hw_dir(hw_dir)
         elif csr_csv is not None:
             resolved_hw_dir = resolve_hw_dir(csr_csv)
-        if plugin is not None or os.environ.get("LITENPU_ORT_PLUGIN", "").strip() or resolved_hw_dir is not None:
-            self.plugin_path = resolve_plugin_path(plugin, resolved_hw_dir)
+        has_plugin_source = (
+            plugin is not None
+            or bool(os.environ.get("LITENPU_ORT_PLUGIN", "").strip())
+            or resolved_hw_dir is not None
+        )
+        self.plugin_path: Path | None
+        if require_custom_ops or self.custom_ops > 0 or has_plugin_source:
+            if has_plugin_source:
+                self.plugin_path = resolve_plugin_path(plugin, resolved_hw_dir)
+            else:
+                self.plugin_path = resolve_plugin_path(None, None)
         else:
-            self.plugin_path = resolve_plugin_path(None, None)
+            self.plugin_path = None
 
         # Determine and export the effective device URI before creating the ORT session.
         embedded_uris = list(self.partition_info.get("device_uris", []))
@@ -724,12 +745,13 @@ class OrtModel:
         self.device_uri: str = effective_uri or os.environ.get("LITENPU_DEVICE_URI", "")
         self.fallback_policy: str = str(fallback_policy)
 
-        if not self.plugin_path.is_file():
+        if self.plugin_path is not None and not self.plugin_path.is_file():
             raise _plugin_missing_error(self.plugin_path, resolved_hw_dir, "resolved plugin")
 
         sess_options = ort.SessionOptions()
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-        sess_options.register_custom_ops_library(str(self.plugin_path))
+        if self.plugin_path is not None:
+            sess_options.register_custom_ops_library(str(self.plugin_path))
         try:
             self.session = ort.InferenceSession(
                 str(self.model_path),
@@ -778,6 +800,7 @@ class OrtModel:
         output_format: str = DEFAULT_OUTPUT_FORMAT,
         verbose: bool = True,
         refresh: bool = False,
+        use_host_iobinding: bool = False,
     ) -> "OrtModel":
         """Partition ``onnx_path`` (with caching) and return an :class:`OrtModel`."""
         resolved_hw_dir: Path | None = None
@@ -814,6 +837,7 @@ class OrtModel:
             hw_dir=resolved_hw_dir,
             device_uri=device_uri,
             fallback_policy=fallback_policy,
+            use_host_iobinding=bool(use_host_iobinding),
         )
         model.hw_config = cfg
         return model
@@ -848,10 +872,65 @@ class OrtModel:
             raise RuntimeError("OrtModel is closed.")
         return session
 
+    def _run_feed_host_iobinding(
+        self, session: Any, ort_feed: Mapping[str, Any]
+    ) -> list[np.ndarray]:
+        """Run one forward pass via ORT **HOST CPU** ``IOBinding`` (opt-in A2.4).
+
+        Binds pre-allocated contiguous host CPU NumPy input buffers
+        (``bind_cpu_input``) and host CPU outputs (``bind_output(...,
+        device_type="cpu")``). This is **HOST CPU IoBinding only** — NOT device
+        zero-copy; device-resident IoBinding belongs strictly to Stage 3B ORT
+        ``>= 1.23`` Plugin EP.
+        """
+        lock = getattr(self, "_host_iobinding_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._host_iobinding_lock = lock
+        with lock:
+            iob = getattr(self, "_host_iobinding", None)
+            inputs_cache = getattr(self, "_host_iobinding_inputs", None)
+            if inputs_cache is None:
+                inputs_cache = {}
+                self._host_iobinding_inputs = inputs_cache
+            if iob is None:
+                iob = session.io_binding()
+                self._host_iobinding = iob
+                inputs_cache.clear()
+            for name in self.input_names:
+                raw_val = ort_feed[name]
+                arr = (
+                    np.ascontiguousarray(raw_val)
+                    if isinstance(raw_val, np.ndarray)
+                    else np.ascontiguousarray(np.asarray(raw_val))
+                )
+                buf = inputs_cache.get(name)
+                if (
+                    buf is not None
+                    and buf.shape == arr.shape
+                    and buf.dtype == arr.dtype
+                    and buf.flags["C_CONTIGUOUS"]
+                ):
+                    np.copyto(buf, arr)
+                else:
+                    buf = np.empty(arr.shape, dtype=arr.dtype, order="C")
+                    np.copyto(buf, arr)
+                    inputs_cache[name] = buf
+                    iob.bind_cpu_input(name, buf)
+            if hasattr(iob, "clear_binding_outputs"):
+                iob.clear_binding_outputs()
+            for out_name in self.output_names:
+                iob.bind_output(out_name, device_type="cpu")
+            session.run_with_iobinding(iob)
+            outputs = iob.copy_outputs_to_cpu()
+            return [np.asarray(out) for out in outputs]
+
     def run_feed(self, feed: Mapping[str, Any]) -> list[np.ndarray]:
         """Run the session with an explicit input feed dict and return all outputs."""
         ort_feed = self._prepare_feed(feed)
         session = self._session_for_run()
+        if getattr(self, "use_host_iobinding", False):
+            return self._run_feed_host_iobinding(session, ort_feed)
         outputs = session.run(self.output_names, ort_feed)
         return [np.asarray(out) for out in outputs]
 
@@ -959,6 +1038,11 @@ class OrtModel:
 
     def close(self) -> None:
         """Release the underlying ONNX Runtime session reference (idempotent)."""
+        iob_inputs = getattr(self, "_host_iobinding_inputs", None)
+        if isinstance(iob_inputs, dict):
+            iob_inputs.clear()
+        if hasattr(self, "_host_iobinding"):
+            self._host_iobinding = None
         session = getattr(self, "session", None)
         if session is not None:
             try:

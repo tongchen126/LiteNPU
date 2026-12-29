@@ -80,12 +80,18 @@ from litenpu.compiler.emulator_math import (
 # Wire contract constants come only from the generated pure-constants module
 # `compiler/_plan_contract_gen.py` (no compiler plan/payload/schema module or shared math import).
 
+LITENPU_OK = plan_gen.LITENPU_OK
 LITENPU_ERR_BAD_MAGIC = plan_gen.LITENPU_ERR_BAD_MAGIC
 LITENPU_ERR_BAD_ABI = plan_gen.LITENPU_ERR_BAD_ABI
 LITENPU_ERR_PKG_TRUNCATED = plan_gen.LITENPU_ERR_PKG_TRUNCATED
 LITENPU_ERR_CRC_MISMATCH = plan_gen.LITENPU_ERR_CRC_MISMATCH
+LITENPU_ERR_ARENA_TOO_SMALL = plan_gen.LITENPU_ERR_ARENA_TOO_SMALL
+LITENPU_ERR_HW_CAPS_MISMATCH = plan_gen.LITENPU_ERR_HW_CAPS_MISMATCH
 LITENPU_ERR_UNSUPPORTED_OP = plan_gen.LITENPU_ERR_UNSUPPORTED_OP
+LITENPU_ERR_HAL_DMA = plan_gen.LITENPU_ERR_HAL_DMA
+LITENPU_ERR_HAL_TIMEOUT = plan_gen.LITENPU_ERR_HAL_TIMEOUT
 LITENPU_ERR_BOUNDS = plan_gen.LITENPU_ERR_BOUNDS
+LITENPU_ERR_CORE_RESET = plan_gen.LITENPU_ERR_CORE_RESET
 LITENPU_ERR_BAD_PACKAGE = plan_gen.LITENPU_ERR_BAD_PACKAGE
 LITENPU_ERR_BAD_PLAN = plan_gen.LITENPU_ERR_BAD_PLAN
 LITENPU_ERR_PLAN_COUNT = plan_gen.LITENPU_ERR_PLAN_COUNT
@@ -241,6 +247,72 @@ _V6_VALID_BUFFER_OWNERS = frozenset({
 })
 _V6_RELOC32_OFFSETS = frozenset(plan_gen.LP_HW_TILE_DESC_RELOC32_OFFSETS)
 _V6_RELOC32_FIELD_OFFSETS = _V6_RELOC32_OFFSETS
+
+# Clean-room 64-byte hardware tile descriptor wire bitfield constants (matches RTL / v6 wire spec).
+_V6_HWD_FMT = "<16I"
+_V6_HWD_OP_MODE_SHIFT = 3
+_V6_HWD_OP_MODE_MASK = 0x1F
+_V6_HWD_OP_MODE_DMA_2D_OP = 7
+_V6_HWD_DMA_SUBMODE_SHIFT = 0
+_V6_HWD_DMA_SUBMODE_MASK = 0xFF
+_V6_HWD_DMA_SUBMODE_COPY_2D = 0
+_V6_HWD_SPATIAL_ROWS_MASK = 0xFFFF
+_V6_HWD_SPACE_MASK = 0x7
+_V6_HWD_SPACE_ARENA = 2
+_V6_HWD_SPACE_INPUT = 3
+_V6_HWD_SPACE_OUTPUT = 4
+_V6_HWD_SPACE_ONCHIP = 7
+_V6_HWD_IN_SPACE_SHIFT = 0
+_V6_HWD_OUT_SPACE_SHIFT = 9
+_V6_HWD_IN2_SPACE_SHIFT = 12
+_V6_HWD_LUT_SPACE_SHIFT = 15
+_V6_HWD_QUANT_TILE_BLOCKED_IN_BIT = 1 << 26
+_V6_HWD_MAX_STREAM_ROWS = 32768
+_V6_SLOT_INPUT = 0
+_V6_SLOT_ARENA = 4
+_V6_SLOT_OUTPUT = 5
+_V6_SLOT_ARENA_DDR = 6
+
+
+def _v6_decode_hwd_desc(raw: bytes) -> dict[str, int]:
+    """Decode one 64-byte hardware tile descriptor word-by-word without external helpers."""
+    words = struct.unpack(_V6_HWD_FMT, raw)
+    flags_w = int(words[0])
+    quant_w = int(words[8])
+    spatial_w = int(words[11])
+    window_w = int(words[12])
+    addr_w = int(words[15])
+    return {
+        "flags": flags_w,
+        "in_base": int(words[1]),
+        "weight_base": int(words[2]),
+        "epi_base": int(words[3]),
+        "out_base": int(words[4]),
+        "in_row_stride": int(words[5]),
+        "out_row_stride": int(words[6]),
+        "k_len": int(words[7]),
+        "quant_cfg": quant_w,
+        "in2_base": int(words[9]),
+        "in2_stride": int(words[10]),
+        "spatial_cfg": spatial_w,
+        "window_cfg": window_w,
+        "pad_zp_cfg": int(words[13]),
+        "tile_coord": int(words[14]),
+        "addr_space_cfg": addr_w,
+        "opcode": (addr_w >> plan_gen.LP_HW_TILE_DESC_OPCODE_SHIFT) & plan_gen.LP_HW_TILE_DESC_OPCODE_MASK,
+        "op_space_id": (
+            (addr_w >> plan_gen.LP_HW_TILE_DESC_OP_SPACE_ID_SHIFT)
+            & plan_gen.LP_HW_TILE_DESC_OP_SPACE_ID_MASK
+        ),
+        "op_mode": (flags_w >> _V6_HWD_OP_MODE_SHIFT) & _V6_HWD_OP_MODE_MASK,
+        "dma_submode": (window_w >> _V6_HWD_DMA_SUBMODE_SHIFT) & _V6_HWD_DMA_SUBMODE_MASK,
+        "stream_rows": spatial_w & _V6_HWD_SPATIAL_ROWS_MASK,
+        "in_space": (addr_w >> _V6_HWD_IN_SPACE_SHIFT) & _V6_HWD_SPACE_MASK,
+        "out_space": (addr_w >> _V6_HWD_OUT_SPACE_SHIFT) & _V6_HWD_SPACE_MASK,
+        "in2_space": (addr_w >> _V6_HWD_IN2_SPACE_SHIFT) & _V6_HWD_SPACE_MASK,
+        "lut_space": (addr_w >> _V6_HWD_LUT_SPACE_SHIFT) & _V6_HWD_SPACE_MASK,
+        "tile_blocked_in": 1 if (quant_w & _V6_HWD_QUANT_TILE_BLOCKED_IN_BIT) else 0,
+    }
 
 
 class V6PackageError(ValueError):
@@ -1357,6 +1429,13 @@ def _v6_parse_tensors(
                 f"tensor {idx} has unknown layout_kind {int(layout_kind)}",
                 index=idx,
             )
+        if int(layout_kind) == plan_gen.LP_LAYOUT_KIND_TILED_BLOCKED:
+            _v6_fail(
+                LITENPU_ERR_UNSUPPORTED_OP,
+                f"tensor {idx} uses forbidden LayoutKind.TILED_BLOCKED (2)",
+                index=idx,
+                layout_kind=int(layout_kind),
+            )
         if int(dtype) not in _V6_VALID_DTYPE_CODES:
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} has unknown dtype {int(dtype)}", index=idx)
         if int(span_count) > _V6_MAX_SPANS:
@@ -2374,7 +2453,7 @@ def _unpack_weights_from_tiles(
 
 class _DualArena:
     """Pairs simulated DDR Arena (`ddr`) with On-Chip Block-RAM Scratchpad (`onchip`)
-    and optional isolated IO slot buffers (`input_ddr`, `output_ddr`) for `STATE_INOUT`."""
+    and optional isolated slot buffers (`input_ddr`, `output_ddr`, `arena_ddr`)."""
 
     def __init__(
         self,
@@ -2383,11 +2462,29 @@ class _DualArena:
         *,
         input_bytes: int | None = None,
         output_bytes: int | None = None,
+        arena_ddr_bytes: int | None = None,
     ):
-        self.ddr        = bytearray(max(64, int(ddr_bytes)))
+        eff_ddr_bytes = max(
+            64,
+            int(ddr_bytes),
+            int(arena_ddr_bytes) if arena_ddr_bytes is not None else 0,
+        )
+        self.ddr        = bytearray(eff_ddr_bytes)
         self.onchip     = bytearray(int(onchip_bytes)) if int(onchip_bytes) > 0 else bytearray()
         self.input_ddr  = bytearray(max(64, int(input_bytes))) if input_bytes is not None else self.ddr
         self.output_ddr = bytearray(max(64, int(output_bytes))) if output_bytes is not None else self.ddr
+        self.arena_ddr  = self.ddr
+
+    def clear(self) -> None:
+        """Zero all DDR and ONCHIP scratchpad buffers in place (clean abort/reset)."""
+        seen: set[int] = set()
+        for buf in (self.ddr, self.onchip, self.input_ddr, self.output_ddr, self.arena_ddr):
+            bid = id(buf)
+            if bid in seen:
+                continue
+            seen.add(bid)
+            if len(buf) > 0:
+                buf[:] = bytes(len(buf))
 
     def __bytes__(self) -> bytes:
         return bytes(self.ddr)
@@ -2404,14 +2501,26 @@ def _arena_target(
     if isinstance(arena, _DualArena):
         if onchip:
             if len(arena.onchip) == 0:
-                raise ValueError("On-chip arena accessed when onchip_arena_bytes == 0.")
+                _v6_fail(
+                    LITENPU_ERR_ARENA_TOO_SMALL,
+                    "On-chip arena accessed when onchip_arena_bytes == 0.",
+                    available_onchip_bytes=0,
+                )
             return arena.onchip
-        if slot == 0:
+        if slot == _V6_SLOT_INPUT:
             return arena.input_ddr
-        if slot == 5:
+        if slot == _V6_SLOT_OUTPUT:
             return arena.output_ddr
+        if slot == _V6_SLOT_ARENA_DDR:
+            return arena.arena_ddr
         return arena.ddr
     return arena
+
+
+def _oob_fail(is_onchip: bool, message: str, **details) -> None:
+    if is_onchip:
+        _v6_fail(LITENPU_ERR_ARENA_TOO_SMALL, message, **details)
+    raise ValueError(message)
 
 
 def _resolve_mem(arena: bytearray | _DualArena, offset: int, onchip: bool = False) -> tuple[bytearray, int]:
@@ -2421,17 +2530,41 @@ def _resolve_mem(arena: bytearray | _DualArena, offset: int, onchip: bool = Fals
     return _arena_target(arena, onchip), off
 
 
-def _write_blob(arena: bytearray | _DualArena, offset: int, data: bytes) -> None:
+def _write_blob(
+    arena: bytearray | _DualArena,
+    offset: int,
+    data: bytes,
+    *,
+    is_onchip: bool = False,
+) -> None:
     buf, off = _resolve_mem(arena, offset)
     if off + len(data) > len(buf):
-        raise ValueError(f"Arena write out of bounds: off=0x{off:x}, len={len(data)}, cap={len(buf)}.")
+        _oob_fail(
+            is_onchip,
+            f"Arena write out of bounds: off=0x{off:x}, len={len(data)}, cap={len(buf)}.",
+            offset=off,
+            length=len(data),
+            capacity=len(buf),
+        )
     buf[off : off + len(data)] = data
 
 
-def _read_blob(arena: bytearray | _DualArena, offset: int, nbytes: int) -> bytes:
+def _read_blob(
+    arena: bytearray | _DualArena,
+    offset: int,
+    nbytes: int,
+    *,
+    is_onchip: bool = False,
+) -> bytes:
     buf, off = _resolve_mem(arena, offset)
     if off + nbytes > len(buf):
-        raise ValueError(f"Arena read out of bounds: off=0x{off:x}, len={nbytes}, cap={len(buf)}.")
+        _oob_fail(
+            is_onchip,
+            f"Arena read out of bounds: off=0x{off:x}, len={nbytes}, cap={len(buf)}.",
+            offset=off,
+            length=nbytes,
+            capacity=len(buf),
+        )
     return bytes(buf[off : off + nbytes])
 
 
@@ -2577,6 +2710,8 @@ def _read_gemm_act_tile(
     tile_m: int,
     tile_k: int,
     tile_blocked: bool,
+    *,
+    is_onchip: bool = False,
 ) -> np.ndarray:
     """Read `[tile_m, k_padded]` activation rows in either row-major or `[M/TM, K/TK, TM, TK]` layout."""
     buf, base_off = _resolve_mem(arena, act_base)
@@ -2587,11 +2722,28 @@ def _read_gemm_act_tile(
         mt_base   = base_off + mt * k_tiles * tile_step
         for kt in range(k_tiles):
             k_off = mt_base + kt * tile_step
-            blk   = np.frombuffer(buf, dtype=np.int8, count=eff_m * tile_k, offset=k_off).reshape(eff_m, tile_k)
+            need = eff_m * tile_k
+            if k_off + need > len(buf):
+                _oob_fail(
+                    is_onchip,
+                    f"Tile-blocked activation read out of bounds: off=0x{k_off:x}, len={need}, cap={len(buf)}.",
+                    offset=k_off,
+                    length=need,
+                    capacity=len(buf),
+                )
+            blk   = np.frombuffer(buf, dtype=np.int8, count=need, offset=k_off).reshape(eff_m, tile_k)
             act_rows[:eff_m, kt * tile_k : (kt + 1) * tile_k] = blk
     else:
         for r in range(eff_m):
             roff = base_off + (mt * tile_m + r) * act_stride
+            if roff + k_padded > len(buf):
+                _oob_fail(
+                    is_onchip,
+                    f"Activation row read out of bounds: off=0x{roff:x}, len={k_padded}, cap={len(buf)}.",
+                    offset=roff,
+                    length=k_padded,
+                    capacity=len(buf),
+                )
             act_rows[r] = np.frombuffer(buf, dtype=np.int8, count=k_padded, offset=roff)
     return act_rows
 
@@ -2676,6 +2828,7 @@ def materialize_hw_input_buffer(
     group_idx: int = 0,
     num_groups: int = 1,
     dst_offset: int | None = None,
+    dst_slot: int | None = None,
 ) -> None:
     """Materialize `[m_padded, k_padded]` activation scratch buffer.
 
@@ -2700,7 +2853,7 @@ def materialize_hw_input_buffer(
 
     in_rows = layer.in_h * layer.in_w
     in_mem  = _arena_target(arena, layer.in_onchip, slot=layer.input_slot)
-    ddr_mem = _arena_target(arena, False)
+    ddr_mem = _arena_target(arena, False, slot=dst_slot)
     x_2d = _read_rows_2d(in_mem, layer.in_arena_off, in_rows, layer.in_c, s1_str, in_np_dt)
     x_nhwc = x_2d.reshape(layer.in_h, layer.in_w, layer.in_c)
 
@@ -2930,9 +3083,15 @@ class GoldenTileEmulator:
         self.weights_mv = parsed.weights_mv
         self.epilogue_mv = parsed.epilogue_mv
         self.io_bindings = list(parsed.io_bindings)
-        self.layers = [
-            ly for ly in parsed.op_record_views if ly.op_type != int(OpType.NOP)
+        self._layer_step_indices: list[int] = [
+            i for i, ly in enumerate(parsed.op_record_views) if ly.op_type != int(OpType.NOP)
         ]
+        self.layers = [
+            parsed.op_record_views[i] for i in self._layer_step_indices
+        ]
+        self._layer_id_to_step_idx: dict[int, int] = {
+            id(ly): step_i for step_i, ly in zip(self._layer_step_indices, self.layers)
+        }
 
         geom = parsed.hw_geometry
         ph = parsed.plan_header
@@ -3082,6 +3241,15 @@ class GoldenTileEmulator:
         self.last_hw_cycles: int = 0
         self.layer_hw_cycles: list[int] = []
         self.last_onchip_arena: bytearray = bytearray()
+        self.last_copy2d_count: int = 0
+        self.last_copy2d_ops: list[dict[str, object]] = []
+        self.aborted: bool = False
+        self.last_error_code: int = LITENPU_OK
+        self.last_error_message: str = ""
+        self._fault_hook: dict[str, object] | None = None
+        self._slot4_is_onchip: bool = False
+        self._isolate_ddr_slots: bool = False
+        self._copy2d_staging_steps: dict[int, dict[str, int | str | bool]] = {}
 
         if hw_config is not None:
             req = int(self.header.flags) & 0xFF
@@ -3092,9 +3260,12 @@ class GoldenTileEmulator:
                     f"(0x{hw_config.feature_mask:04x})."
                 )
             if self.header.required_onchip_bytes > hw_config.onchip_arena_bytes:
-                raise ValueError(
+                _v6_fail(
+                    LITENPU_ERR_ARENA_TOO_SMALL,
                     f"Package requires {self.header.required_onchip_kb} KiB on-chip scratchpad, "
-                    f"exceeding target {hw_config.onchip_arena_kb} KiB."
+                    f"exceeding target {hw_config.onchip_arena_kb} KiB.",
+                    required_onchip_bytes=int(self.header.required_onchip_bytes),
+                    available_onchip_bytes=int(hw_config.onchip_arena_bytes),
                 )
             for idx_l, ly in enumerate(self.layers):
                 if not (ly.flags & int(LayerFlags.HW_ACCELERATED)):
@@ -3152,6 +3323,525 @@ class GoldenTileEmulator:
                         )
 
         self._init_state_inout_contract()
+        self._validate_onchip_and_copy2d_contracts()
+
+    def _validate_onchip_and_copy2d_contracts(self) -> None:
+        """Enforce clean-room ONCHIP capacity, single-space slot, external IO, and COPY_2D staging invariants."""
+        onchip_cap = self._effective_onchip_bytes()
+        if int(self.header.required_onchip_bytes) > onchip_cap:
+            _v6_fail(
+                LITENPU_ERR_ARENA_TOO_SMALL,
+                f"Package requires {int(self.header.required_onchip_bytes)} B on-chip scratchpad, "
+                f"exceeding capacity {onchip_cap} B.",
+                required_onchip_bytes=int(self.header.required_onchip_bytes),
+                available_onchip_bytes=int(onchip_cap),
+            )
+
+        input_slots = {
+            int(b.slot) for b in self.buffers
+            if int(b.owner_class) == int(plan_gen.LP_BUFFER_OWNER_INPUT)
+        }
+        output_slots = {
+            int(b.slot) for b in self.buffers
+            if int(b.owner_class) == int(plan_gen.LP_BUFFER_OWNER_OUTPUT)
+        }
+        slot_layout_kinds: dict[int, set[int]] = {}
+        ddr_slot_ranges: dict[int, list[tuple[int, int]]] = {}
+
+        for t_idx, t in enumerate(self.tensors):
+            lk = int(t.layout_kind)
+            if lk == int(plan_gen.LP_LAYOUT_KIND_TILED_BLOCKED):
+                _v6_fail(
+                    LITENPU_ERR_UNSUPPORTED_OP,
+                    f"tensor {t_idx} uses forbidden LayoutKind.TILED_BLOCKED (2)",
+                    tensor=t_idx,
+                )
+            for sp_slot, _sp_flags, sp_off, sp_len, _sp_res in t.spans:
+                s_i = int(sp_slot)
+                off_i = int(sp_off)
+                len_i = int(sp_len)
+                slot_layout_kinds.setdefault(s_i, set()).add(lk)
+                if lk == int(plan_gen.LP_LAYOUT_KIND_ONCHIP):
+                    if s_i in input_slots or s_i in output_slots:
+                        _v6_fail(
+                            LITENPU_ERR_BAD_PLAN,
+                            f"External IO tensor {t_idx} cannot bind directly to ONCHIP space (slot {s_i})",
+                            tensor=t_idx,
+                            slot=s_i,
+                        )
+                    if s_i != _V6_SLOT_ARENA:
+                        _v6_fail(
+                            LITENPU_ERR_BAD_PLAN,
+                            f"ONCHIP tensor {t_idx} must bind to slot 4, got slot {s_i}",
+                            tensor=t_idx,
+                            slot=s_i,
+                        )
+                    if onchip_cap <= 0 or off_i + len_i > onchip_cap:
+                        _v6_fail(
+                            LITENPU_ERR_ARENA_TOO_SMALL,
+                            f"ONCHIP tensor {t_idx} span [{off_i},{off_i + len_i}) exceeds "
+                            f"onchip_arena_bytes={onchip_cap}",
+                            tensor=t_idx,
+                            required_onchip_bytes=off_i + len_i,
+                            available_onchip_bytes=onchip_cap,
+                        )
+                elif s_i in (_V6_SLOT_INPUT, _V6_SLOT_ARENA, _V6_SLOT_OUTPUT, _V6_SLOT_ARENA_DDR) and len_i > 0:
+                    ddr_slot_ranges.setdefault(s_i, []).append((off_i, off_i + len_i))
+
+        for s_i, kinds in sorted(slot_layout_kinds.items()):
+            if int(plan_gen.LP_LAYOUT_KIND_ONCHIP) in kinds and len(kinds) > 1:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"Buffer slot {s_i} mixes ONCHIP and non-ONCHIP tensor layouts {sorted(kinds)}",
+                    slot=s_i,
+                )
+
+        any_op_onchip = any(
+            (ly.in_onchip or ly.in2_onchip or ly.out_onchip)
+            for ly in self.parsed_v6.op_record_views
+            if ly.op_type != int(OpType.NOP)
+        )
+        self._slot4_is_onchip = bool(
+            int(plan_gen.LP_LAYOUT_KIND_ONCHIP) in slot_layout_kinds.get(_V6_SLOT_ARENA, set())
+            or any_op_onchip
+            or int(self.header.required_onchip_bytes) > 0
+        )
+        if self._slot4_is_onchip:
+            if onchip_cap <= 0:
+                _v6_fail(
+                    LITENPU_ERR_ARENA_TOO_SMALL,
+                    "Package uses ONCHIP scratchpad but target onchip_arena_bytes == 0.",
+                    available_onchip_bytes=0,
+                )
+            if len(self.buffers) > _V6_SLOT_ARENA and int(self.buffers[_V6_SLOT_ARENA].size) > onchip_cap:
+                _v6_fail(
+                    LITENPU_ERR_ARENA_TOO_SMALL,
+                    f"ONCHIP buffer slot 4 size {int(self.buffers[_V6_SLOT_ARENA].size)} exceeds "
+                    f"onchip_arena_bytes={onchip_cap}",
+                    required_onchip_bytes=int(self.buffers[_V6_SLOT_ARENA].size),
+                    available_onchip_bytes=onchip_cap,
+                )
+
+        valid_io_layouts = frozenset({
+            int(plan_gen.LP_IO_LAYOUT_RAW),
+            int(plan_gen.LP_IO_LAYOUT_NCHW),
+            int(plan_gen.LP_IO_LAYOUT_NCL),
+            int(plan_gen.LP_IO_LAYOUT_NHWC),
+            int(plan_gen.LP_IO_LAYOUT_LOGICAL),
+        })
+        for io_i, io_rec in enumerate(self.io_bindings):
+            if int(io_rec.layout) not in valid_io_layouts:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"External V6IoRecord[{io_i}] has unsupported layout {int(io_rec.layout)}",
+                    io_index=io_i,
+                    layout=int(io_rec.layout),
+                )
+
+        # Index relocs by descriptor start byte offset for O(1) lookup.
+        relocs_by_desc: dict[int, list[_RelocView]] = {}
+        for rel in self.relocs:
+            d_start = (int(rel.template_byte_offset) // _V6_HW_TILE_DESC_BYTES) * _V6_HW_TILE_DESC_BYTES
+            relocs_by_desc.setdefault(d_start, []).append(rel)
+
+        state_lo = int(self.state_inout_record.arena_offset) if (self.has_state_inout and self.state_inout_record is not None) else -1
+        state_hi = (
+            state_lo + int(self.state_inout_record.byte_size)
+            if (self.has_state_inout and self.state_inout_record is not None)
+            else -1
+        )
+
+        self._copy2d_staging_steps = {}
+        for step_idx, (step, ly) in enumerate(zip(self.steps, self.parsed_v6.op_record_views)):
+            if ly.op_type == int(OpType.NOP):
+                continue
+            # External host IO cannot be ONCHIP or tile-blocked views.
+            if ly.input_slot in input_slots:
+                if ly.in_onchip:
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Step {step_idx} binds external INPUT slot {ly.input_slot} to ONCHIP space",
+                        step=step_idx,
+                        slot=ly.input_slot,
+                    )
+                if (ly.flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0:
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Step {step_idx} binds external INPUT slot {ly.input_slot} as tile-blocked view",
+                        step=step_idx,
+                        slot=ly.input_slot,
+                    )
+            if ly.input2_slot != _V6_OP_RECORD_SLOT_NONE and ly.input2_slot in input_slots:
+                if ly.in2_onchip:
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Step {step_idx} binds external INPUT2 slot {ly.input2_slot} to ONCHIP space",
+                        step=step_idx,
+                        slot=ly.input2_slot,
+                    )
+            if ly.output_slot in output_slots:
+                if ly.out_onchip:
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Step {step_idx} binds external OUTPUT slot {ly.output_slot} to ONCHIP space",
+                        step=step_idx,
+                        slot=ly.output_slot,
+                    )
+                if (ly.flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0:
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Step {step_idx} binds external OUTPUT slot {ly.output_slot} as tile-blocked view",
+                        step=step_idx,
+                        slot=ly.output_slot,
+                    )
+
+            # Enforce single-space slot 4 ONCHIP vs slot 6 DDR sibling on OpRecords.
+            for slot_val, is_oc, role in (
+                (ly.input_slot, ly.in_onchip, "in"),
+                (ly.input2_slot, ly.in2_onchip, "in2"),
+                (ly.output_slot, ly.out_onchip, "out"),
+            ):
+                if slot_val == _V6_OP_RECORD_SLOT_NONE:
+                    continue
+                if is_oc and slot_val != _V6_SLOT_ARENA:
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Step {step_idx} {role} marks ONCHIP on non-ONCHIP slot {slot_val}",
+                        step=step_idx,
+                        slot=slot_val,
+                    )
+                if self._slot4_is_onchip and slot_val == _V6_SLOT_ARENA and not is_oc:
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Step {step_idx} {role} accesses ONCHIP slot 4 without ONCHIP space flag",
+                        step=step_idx,
+                        slot=slot_val,
+                    )
+
+            # Inspect 64-byte hardware tile templates for this step.
+            step_descs: list[tuple[int, dict[str, int], dict[int, _RelocView]]] = []
+            if int(step.template_size) > 0:
+                num_d = int(step.template_size) // _V6_HW_TILE_DESC_BYTES
+                for di in range(num_d):
+                    d_off = int(step.template_offset) + di * _V6_HW_TILE_DESC_BYTES
+                    info = _v6_decode_hwd_desc(self.templates[d_off : d_off + _V6_HW_TILE_DESC_BYTES])
+                    d_rels = {
+                        int(r.template_byte_offset) - d_off: r
+                        for r in relocs_by_desc.get(d_off, ())
+                    }
+                    opcode = int(info["opcode"])
+                    if opcode == int(plan_gen.LP_HW_TILE_DESC_OP_SET_BASE):
+                        if int(info["op_space_id"]) == _V6_HWD_SPACE_ONCHIP:
+                            _v6_fail(
+                                LITENPU_ERR_BAD_PACKAGE,
+                                f"Step {step_idx} descriptor {di} uses forbidden OP_SET_BASE on ONCHIP space 7",
+                                step=step_idx,
+                                desc=di,
+                            )
+                    elif opcode == int(plan_gen.LP_HW_TILE_DESC_OP_TILE):
+                        if int(info["in_space"]) == _V6_HWD_SPACE_INPUT and int(info["tile_blocked_in"]) != 0:
+                            _v6_fail(
+                                LITENPU_ERR_BAD_PLAN,
+                                f"Step {step_idx} descriptor {di} binds external INPUT space as tile-blocked",
+                                step=step_idx,
+                                desc=di,
+                            )
+                        for f_off, sp_key in (
+                            (int(plan_gen.LP_HW_TILE_DESC_RELOC32_IN_BASE_OFFSET), "in_space"),
+                            (int(plan_gen.LP_HW_TILE_DESC_RELOC32_OUT_BASE_OFFSET), "out_space"),
+                            (int(plan_gen.LP_HW_TILE_DESC_RELOC32_IN2_BASE_OFFSET), "in2_space"),
+                        ):
+                            sp_val = int(info[sp_key])
+                            rel = d_rels.get(f_off)
+                            if sp_val == _V6_HWD_SPACE_ONCHIP:
+                                if onchip_cap <= 0:
+                                    _v6_fail(
+                                        LITENPU_ERR_ARENA_TOO_SMALL,
+                                        f"Step {step_idx} descriptor {di} accesses ONCHIP when onchip_arena_bytes == 0",
+                                        step=step_idx,
+                                        desc=di,
+                                    )
+                                if rel is not None and int(rel.bo_slot) != _V6_SLOT_ARENA:
+                                    _v6_fail(
+                                        LITENPU_ERR_BAD_PLAN,
+                                        f"Step {step_idx} descriptor {di} binds {sp_key}=ONCHIP to non-ONCHIP slot {int(rel.bo_slot)}",
+                                        step=step_idx,
+                                        desc=di,
+                                        slot=int(rel.bo_slot),
+                                    )
+                            elif (
+                                self._slot4_is_onchip
+                                and rel is not None
+                                and int(rel.bo_slot) == _V6_SLOT_ARENA
+                                and sp_val != _V6_HWD_SPACE_ARENA
+                            ):
+                                _v6_fail(
+                                    LITENPU_ERR_BAD_PLAN,
+                                    f"Step {step_idx} descriptor {di} binds ONCHIP slot 4 to non-arena {sp_key}={sp_val}",
+                                    step=step_idx,
+                                    desc=di,
+                                    space=sp_val,
+                                )
+                        if (
+                            int(info["op_mode"]) == _V6_HWD_OP_MODE_DMA_2D_OP
+                            and int(info["dma_submode"]) == _V6_HWD_DMA_SUBMODE_COPY_2D
+                            and (
+                                int(info["in_space"]) == _V6_HWD_SPACE_ONCHIP
+                                or int(info["out_space"]) == _V6_HWD_SPACE_ONCHIP
+                            )
+                        ):
+                            rows = int(info["stream_rows"])
+                            k_len = int(info["k_len"])
+                            if int(info["in_space"]) == _V6_HWD_SPACE_ONCHIP:
+                                in_rel = d_rels.get(int(plan_gen.LP_HW_TILE_DESC_RELOC32_IN_BASE_OFFSET))
+                                oc_off = int(in_rel.bo_byte_offset) if in_rel is not None else int(info["in_base"])
+                                oc_stride = int(info["in_row_stride"]) if rows > 1 else k_len
+                                oc_end = oc_off + (max(0, rows - 1) * oc_stride) + k_len
+                                if oc_end > onchip_cap:
+                                    _v6_fail(
+                                        LITENPU_ERR_ARENA_TOO_SMALL,
+                                        f"Step {step_idx} COPY_2D ONCHIP read [{oc_off},{oc_end}) exceeds {onchip_cap}",
+                                        step=step_idx,
+                                        required_onchip_bytes=oc_end,
+                                        available_onchip_bytes=onchip_cap,
+                                    )
+                            if int(info["out_space"]) == _V6_HWD_SPACE_ONCHIP:
+                                out_rel = d_rels.get(int(plan_gen.LP_HW_TILE_DESC_RELOC32_OUT_BASE_OFFSET))
+                                oc_off = int(out_rel.bo_byte_offset) if out_rel is not None else int(info["out_base"])
+                                oc_stride = int(info["out_row_stride"]) if rows > 1 else k_len
+                                oc_end = oc_off + (max(0, rows - 1) * oc_stride) + k_len
+                                if oc_end > onchip_cap:
+                                    _v6_fail(
+                                        LITENPU_ERR_ARENA_TOO_SMALL,
+                                        f"Step {step_idx} COPY_2D ONCHIP write [{oc_off},{oc_end}) exceeds {onchip_cap}",
+                                        step=step_idx,
+                                        required_onchip_bytes=oc_end,
+                                        available_onchip_bytes=onchip_cap,
+                                    )
+                    step_descs.append((d_off, info, d_rels))
+
+            # Identify standalone pure-HW COPY_2D ONCHIP staging step (ADR-0026 RW-4.1).
+            is_staging_candidate = (
+                int(step.kind) == int(plan_gen.LP_STEP_KIND_COMPUTE_HW)
+                and int(step.engine_id) == int(plan_gen.LP_ENGINE_ID_DMA2D)
+                and ly.op_type in (int(OpType.SLICE), int(OpType.CONCAT))
+                and (ly.flags & int(LayerFlags.HW_ACCELERATED)) != 0
+                and (ly.flags & int(LayerFlags.FUSED_LUT)) == 0
+                and (bool(ly.in_onchip) ^ bool(ly.out_onchip))
+                and (
+                    (ly.input_slot == _V6_SLOT_INPUT and ly.output_slot == _V6_SLOT_ARENA)
+                    or (ly.input_slot == _V6_SLOT_ARENA and ly.output_slot == _V6_SLOT_OUTPUT)
+                )
+                and (ly.in_h * ly.in_w) == (ly.out_h * ly.out_w)
+                and ly.in_c == ly.out_c
+                and ly.pads_packed == 0
+                and ly.aux_u16 == 0
+            )
+            if is_staging_candidate:
+                if len(step_descs) != 1:
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Standalone COPY_2D ONCHIP staging step {step_idx} must contain strictly 1 "
+                        f"descriptor, found {len(step_descs)} (scatter COPY_2D forbidden)",
+                        step=step_idx,
+                        descriptor_count=len(step_descs),
+                    )
+                _d_off, info, d_rels = step_descs[0]
+                if (
+                    int(info["opcode"]) != int(plan_gen.LP_HW_TILE_DESC_OP_TILE)
+                    or int(info["op_mode"]) != _V6_HWD_OP_MODE_DMA_2D_OP
+                    or int(info["dma_submode"]) != _V6_HWD_DMA_SUBMODE_COPY_2D
+                ):
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Staging step {step_idx} template is not a DMA_2D_OP/COPY_2D TILE descriptor",
+                        step=step_idx,
+                    )
+                is_copy_in = bool(ly.out_onchip and not ly.in_onchip)
+                exp_in_sp = _V6_HWD_SPACE_INPUT if is_copy_in else _V6_HWD_SPACE_ONCHIP
+                exp_out_sp = _V6_HWD_SPACE_ONCHIP if is_copy_in else _V6_HWD_SPACE_OUTPUT
+                if int(info["in_space"]) != exp_in_sp or int(info["out_space"]) != exp_out_sp:
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Staging COPY_2D step {step_idx} space mismatch: "
+                        f"got ({info['in_space']}->{info['out_space']}), expected ({exp_in_sp}->{exp_out_sp})",
+                        step=step_idx,
+                    )
+                rows = int(info["stream_rows"])
+                row_bytes = int(info["k_len"])
+                in_stride = int(info["in_row_stride"])
+                out_stride = int(info["out_row_stride"])
+                if (
+                    rows <= 0
+                    or rows > _V6_HWD_MAX_STREAM_ROWS
+                    or row_bytes <= 0
+                    or in_stride != row_bytes
+                    or out_stride != row_bytes
+                ):
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Staging COPY_2D step {step_idx} must be contiguous row-major "
+                        f"(rows={rows}, k_len={row_bytes}, strides=({in_stride},{out_stride}))",
+                        step=step_idx,
+                    )
+                if self.hw_config is not None and HWFeature.POINTWISE not in self.hw_config.features:
+                    _v6_fail(
+                        LITENPU_ERR_HW_CAPS_MISMATCH,
+                        f"Staging COPY_2D step {step_idx} requires HWFeature.POINTWISE",
+                        step=step_idx,
+                    )
+                in_rel = d_rels.get(int(plan_gen.LP_HW_TILE_DESC_RELOC32_IN_BASE_OFFSET))
+                out_rel = d_rels.get(int(plan_gen.LP_HW_TILE_DESC_RELOC32_OUT_BASE_OFFSET))
+                in_slot = int(in_rel.bo_slot) if in_rel is not None else int(ly.input_slot)
+                out_slot = int(out_rel.bo_slot) if out_rel is not None else int(ly.output_slot)
+                in_off = int(in_rel.bo_byte_offset) if in_rel is not None else int(ly.in_arena_off)
+                out_off = int(out_rel.bo_byte_offset) if out_rel is not None else int(ly.out_arena_off)
+                if in_slot != int(ly.input_slot) or out_slot != int(ly.output_slot):
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Staging COPY_2D step {step_idx} reloc slots ({in_slot}->{out_slot}) "
+                        f"disagree with OpRecord ({ly.input_slot}->{ly.output_slot})",
+                        step=step_idx,
+                    )
+                total_bytes = rows * row_bytes
+                if self.has_state_inout and state_lo >= 0:
+                    ext_off = in_off if is_copy_in else out_off
+                    ext_end = ext_off + total_bytes
+                    if not (ext_end <= state_lo or ext_off >= state_hi):
+                        _v6_fail(
+                            LITENPU_ERR_BAD_PLAN,
+                            f"Staging COPY_2D step {step_idx} cannot stage STATE_INOUT buffer into ONCHIP",
+                            step=step_idx,
+                        )
+                self._copy2d_staging_steps[step_idx] = {
+                    "direction": "copy_in" if is_copy_in else "copy_out",
+                    "in_slot": in_slot,
+                    "out_slot": out_slot,
+                    "in_off": in_off,
+                    "out_off": out_off,
+                    "in_onchip": not is_copy_in,
+                    "out_onchip": is_copy_in,
+                    "in_space": int(info["in_space"]),
+                    "out_space": int(info["out_space"]),
+                    "rows": rows,
+                    "row_bytes": row_bytes,
+                    "in_stride": in_stride,
+                    "out_stride": out_stride,
+                    "total_bytes": total_bytes,
+                }
+
+        # Isolate DDR slot buffers whenever STATE_INOUT, slot 6 DDR sibling, slot 4 ONCHIP,
+        # or overlapping offset ranges across distinct DDR slots exist.
+        ddr_overlap = False
+        ddr_slots = sorted(ddr_slot_ranges)
+        for i_a in range(len(ddr_slots)):
+            for i_b in range(i_a + 1, len(ddr_slots)):
+                for lo_a, hi_a in ddr_slot_ranges[ddr_slots[i_a]]:
+                    for lo_b, hi_b in ddr_slot_ranges[ddr_slots[i_b]]:
+                        if lo_a < hi_b and lo_b < hi_a:
+                            ddr_overlap = True
+                            break
+                    if ddr_overlap:
+                        break
+                if ddr_overlap:
+                    break
+            if ddr_overlap:
+                break
+        self._isolate_ddr_slots = bool(
+            self.has_state_inout
+            or len(self.buffers) > 6
+            or self._slot4_is_onchip
+            or ddr_overlap
+        )
+
+    def reset(self) -> None:
+        """Reset all mutable execution state and zero any residual ONCHIP scratchpad bytes."""
+        if len(self.last_onchip_arena) > 0:
+            self.last_onchip_arena[:] = bytes(len(self.last_onchip_arena))
+        self.last_onchip_arena = bytearray()
+        self.last_hw_cycles = 0
+        self.layer_hw_cycles = []
+        self.last_copy2d_count = 0
+        self.last_copy2d_ops = []
+        self.aborted = False
+        self.last_error_code = LITENPU_OK
+        self.last_error_message = ""
+        self._fault_hook = None
+
+    soft_reset = reset
+
+    def inject_fault(self, kind: str = "abort", *, at_layer: int = 0) -> None:
+        """Arm a one-shot abort/error/timeout fault at `at_layer` for recovery testing."""
+        norm = str(kind).strip().lower()
+        if norm not in ("abort", "error", "timeout"):
+            raise ValueError(f"Unsupported fault kind {kind!r}; expected 'abort', 'error', or 'timeout'.")
+        self._fault_hook = {"kind": norm, "at_layer": int(at_layer)}
+
+    def _trigger_fault_if_armed(self, layer_idx: int) -> None:
+        hook = self._fault_hook
+        if hook is None or int(hook["at_layer"]) != int(layer_idx):
+            return
+        kind = str(hook["kind"])
+        self._fault_hook = None
+        if kind == "timeout":
+            _v6_fail(
+                LITENPU_ERR_HAL_TIMEOUT,
+                f"Injected execution timeout at layer {layer_idx}",
+                layer=int(layer_idx),
+                fault_kind=kind,
+            )
+        if kind == "error":
+            _v6_fail(
+                LITENPU_ERR_HAL_DMA,
+                f"Injected execution DMA error at layer {layer_idx}",
+                layer=int(layer_idx),
+                fault_kind=kind,
+            )
+        _v6_fail(
+            LITENPU_ERR_CORE_RESET,
+            f"Injected execution abort at layer {layer_idx}",
+            layer=int(layer_idx),
+            fault_kind=kind,
+        )
+
+    def _execute_copy2d_staging(
+        self,
+        arena: bytearray | _DualArena,
+        layer: _LayerView,
+        step_idx: int,
+        spec: dict[str, int | str | bool],
+    ) -> None:
+        """Execute one standalone pure-HW contiguous row-major `COPY_2D` ONCHIP staging descriptor."""
+        in_oc = bool(spec["in_onchip"])
+        out_oc = bool(spec["out_onchip"])
+        in_slot = int(spec["in_slot"])
+        out_slot = int(spec["out_slot"])
+        in_off = int(spec["in_off"])
+        out_off = int(spec["out_off"])
+        rows = int(spec["rows"])
+        row_bytes = int(spec["row_bytes"])
+        total_bytes = int(spec["total_bytes"])
+        src_mem = _arena_target(arena, in_oc, slot=in_slot)
+        dst_mem = _arena_target(arena, out_oc, slot=out_slot)
+        payload = _read_blob(src_mem, in_off, total_bytes, is_onchip=in_oc)
+        _write_blob(dst_mem, out_off, payload, is_onchip=out_oc)
+        dma_bytes = max(1, int(self._effective_hw_config().dma_bus_width) // 8)
+        self.last_hw_cycles += max(1, (total_bytes + dma_bytes - 1) // dma_bytes)
+        self.last_copy2d_count += 1
+        self.last_copy2d_ops.append({
+            "step_index": int(step_idx),
+            "op_type": OpType(int(layer.op_type)).name,
+            "direction": str(spec["direction"]),
+            "in_space": int(spec["in_space"]),
+            "out_space": int(spec["out_space"]),
+            "in_slot": in_slot,
+            "out_slot": out_slot,
+            "in_offset": in_off,
+            "out_offset": out_off,
+            "rows": rows,
+            "row_bytes": row_bytes,
+            "bytes": total_bytes,
+        })
 
     def _init_state_inout_contract(self) -> None:
         """Validate v0 STATE_INOUT invariants and resolve shared-offset IN=OUT names."""
@@ -3327,21 +4017,51 @@ class GoldenTileEmulator:
         }
 
     def _make_dual_arena(self) -> _DualArena:
-        if not self.has_state_inout:
-            return _DualArena(self.header.arena_bytes, self._effective_onchip_bytes())
+        onchip_cap = self._effective_onchip_bytes()
+        if not self._isolate_ddr_slots:
+            return _DualArena(self.header.arena_bytes, onchip_cap)
+        in_io_end = max(
+            (
+                int(b.arena_offset) + (
+                    int(io_binding_storage_bytes(b))
+                    if io_binding_requires_prepack(b) else int(b.byte_size)
+                )
+                for b in self.io_bindings
+                if int(b.direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+            ),
+            default=0,
+        )
+        out_io_end = max(
+            (
+                int(b.arena_offset) + int(b.byte_size)
+                for b in self.io_bindings
+                if int(b.direction) in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)
+            ),
+            default=0,
+        )
         in_cap = max(
             int(self.header.arena_bytes),
-            int(self.buffers[0].size) if len(self.buffers) > 0 else 0,
+            int(self.buffers[_V6_SLOT_INPUT].size) if len(self.buffers) > _V6_SLOT_INPUT else 0,
+            int(self.header.input_offset) + int(self.header.input_bytes),
+            in_io_end,
         )
         out_cap = max(
             int(self.header.arena_bytes),
-            int(self.buffers[5].size) if len(self.buffers) > 5 else 0,
+            int(self.buffers[_V6_SLOT_OUTPUT].size) if len(self.buffers) > _V6_SLOT_OUTPUT else 0,
+            int(self.header.output_offset) + int(self.header.output_bytes),
+            out_io_end,
+        )
+        arena_ddr_cap = (
+            max(int(self.header.arena_bytes), int(self.buffers[_V6_SLOT_ARENA_DDR].size))
+            if len(self.buffers) > _V6_SLOT_ARENA_DDR
+            else None
         )
         return _DualArena(
             self.header.arena_bytes,
-            self._effective_onchip_bytes(),
+            onchip_cap,
             input_bytes=in_cap,
             output_bytes=out_cap,
+            arena_ddr_bytes=arena_ddr_cap,
         )
 
     def _validate_state_input_array(self, arr_in: object, binding: _IoView) -> np.ndarray:
@@ -3398,11 +4118,7 @@ class GoldenTileEmulator:
     def _effective_onchip_bytes(self) -> int:
         if self.hw_config is not None:
             return int(self.hw_config.onchip_arena_bytes)
-        return max(
-            int(self.header.required_onchip_bytes),
-            int(self.hw_geometry.onchip_arena_bytes),
-            0,
-        )
+        return max(0, int(self.hw_geometry.onchip_arena_bytes))
 
     def _primary_input_binding(self) -> _IoView | None:
         return next(
@@ -3455,12 +4171,26 @@ class GoldenTileEmulator:
         if max_k_chunk is not None:
             self.max_k_chunk = max(0, int(max_k_chunk))
         try:
+            self.aborted = False
+            self.last_error_code = LITENPU_OK
+            self.last_error_message = ""
             self.last_hw_cycles = 0
             self.layer_hw_cycles = []
-            for layer in self.layers:
+            self.last_copy2d_count = 0
+            self.last_copy2d_ops = []
+            for layer_idx, (step_idx, layer) in enumerate(zip(self._layer_step_indices, self.layers)):
+                self._trigger_fault_if_armed(layer_idx)
                 cyc_before = self.last_hw_cycles
-                self._execute_layer(dual_arena, layer)
+                self._execute_layer(dual_arena, layer, step_idx=step_idx)
                 self.layer_hw_cycles.append(self.last_hw_cycles - cyc_before)
+        except Exception as exc:
+            dual_arena.clear()
+            self.last_onchip_arena = bytearray(len(dual_arena.onchip))
+            self.aborted = True
+            self.last_error_code = int(exc.code) if isinstance(exc, V6PackageError) else LITENPU_ERR_CORE_RESET
+            self.last_error_message = str(exc)
+            self._fault_hook = None
+            raise
         finally:
             self.max_k_chunk = prev_k_chunk
 
@@ -3588,12 +4318,26 @@ class GoldenTileEmulator:
         if max_k_chunk is not None:
             self.max_k_chunk = max(0, int(max_k_chunk))
         try:
+            self.aborted = False
+            self.last_error_code = LITENPU_OK
+            self.last_error_message = ""
             self.last_hw_cycles = 0
             self.layer_hw_cycles = []
-            for layer in self.layers:
+            self.last_copy2d_count = 0
+            self.last_copy2d_ops = []
+            for layer_idx, (step_idx, layer) in enumerate(zip(self._layer_step_indices, self.layers)):
+                self._trigger_fault_if_armed(layer_idx)
                 cyc_before = self.last_hw_cycles
-                self._execute_layer(dual_arena, layer)
+                self._execute_layer(dual_arena, layer, step_idx=step_idx)
                 self.layer_hw_cycles.append(self.last_hw_cycles - cyc_before)
+        except Exception as exc:
+            dual_arena.clear()
+            self.last_onchip_arena = bytearray(len(dual_arena.onchip))
+            self.aborted = True
+            self.last_error_code = int(exc.code) if isinstance(exc, V6PackageError) else LITENPU_ERR_CORE_RESET
+            self.last_error_message = str(exc)
+            self._fault_hook = None
+            raise
         finally:
             self.max_k_chunk = prev_k_chunk
 
@@ -3657,10 +4401,20 @@ class GoldenTileEmulator:
             return outputs, dual_arena.ddr
         return outputs
 
-    def _execute_layer(self, arena: bytearray | _DualArena, layer: _LayerView) -> None:
+    def _execute_layer(
+        self,
+        arena: bytearray | _DualArena,
+        layer: _LayerView,
+        *,
+        step_idx: int | None = None,
+    ) -> None:
         flags = LayerFlags(layer.flags)
         op = OpType(layer.op_type)
         if op == OpType.NOP:
+            return
+        eff_step_idx = step_idx if step_idx is not None else self._layer_id_to_step_idx.get(id(layer))
+        if eff_step_idx is not None and eff_step_idx in self._copy2d_staging_steps:
+            self._execute_copy2d_staging(arena, layer, eff_step_idx, self._copy2d_staging_steps[eff_step_idx])
             return
         tn = self.tile_n
         s1_str = _src1_stride(layer, tn)
@@ -3670,7 +4424,8 @@ class GoldenTileEmulator:
         in_mem  = _arena_target(arena, layer.in_onchip, slot=layer.input_slot)
         in2_mem = _arena_target(arena, layer.in2_onchip, slot=layer.input2_slot)
         out_mem = _arena_target(arena, layer.out_onchip, slot=layer.output_slot)
-        ddr_mem = _arena_target(arena, False)
+        ddr_slot = _V6_SLOT_ARENA_DDR if len(self.buffers) > _V6_SLOT_ARENA_DDR else None
+        ddr_mem = _arena_target(arena, False, slot=ddr_slot)
 
         if op in (OpType.GEMM, OpType.CONV2D) and (LayerFlags.HW_ACCELERATED in flags):
             tm, tk, sk = self.tile_m, self.tile_k, self.simd_k
@@ -3730,6 +4485,7 @@ class GoldenTileEmulator:
                         group_idx=g,
                         num_groups=groups,
                         dst_offset=act_base,
+                        dst_slot=ddr_slot,
                     )
                     act_mem = ddr_mem
                     act_stride = k_padded
@@ -3782,6 +4538,7 @@ class GoldenTileEmulator:
                             act_rows = _read_gemm_act_tile(
                                 act_mem, act_base, act_stride, mt, eff_m, k_padded, tm, tk,
                                 tile_blocked=in_tile_blocked,
+                                is_onchip=(layer.in_onchip and (LayerFlags.IM2COL_NEEDED not in flags)),
                             )
 
                         if self.max_k_chunk > 0 and (LayerFlags.SPATIAL_IM2COL not in flags):
@@ -3852,7 +4609,12 @@ class GoldenTileEmulator:
                         out_mat[mt * tm:mt * tm + eff_m, col0:col0 + tn] = out_tile[:eff_m]
                         if out_tile_blocked:
                             tb_off = layer.out_arena_off + (mt * (layer.n_padded // tn) + (g * n_tiles_g + nt)) * (tm * tn)
-                            _write_blob(out_mem, tb_off, np.ascontiguousarray(out_tile[:eff_m]).tobytes())
+                            _write_blob(
+                                out_mem,
+                                tb_off,
+                                np.ascontiguousarray(out_tile[:eff_m]).tobytes(),
+                                is_onchip=layer.out_onchip,
+                            )
                         tile_cyc = (
                             ((k_steps // 2) * eff_m * n_groups_lanes)
                             if double_k
@@ -3873,9 +4635,14 @@ class GoldenTileEmulator:
                 _write_rows_2d(out_mem, layer.out_arena_off, out_mat[:m_logical, :layer.n_padded], dst_str)
             elif (LayerFlags.STRIDED_OUT not in flags) and layer.n_padded > layer.out_c and m_logical > 1:
                 compacted = np.ascontiguousarray(out_mat[:m_logical, :layer.out_c])
-                _write_blob(out_mem, layer.out_arena_off, compacted.tobytes())
+                _write_blob(out_mem, layer.out_arena_off, compacted.tobytes(), is_onchip=layer.out_onchip)
             else:
-                _write_blob(out_mem, layer.out_arena_off, np.ascontiguousarray(out_mat[:m_logical]).tobytes())
+                _write_blob(
+                    out_mem,
+                    layer.out_arena_off,
+                    np.ascontiguousarray(out_mat[:m_logical]).tobytes(),
+                    is_onchip=layer.out_onchip,
+                )
 
         elif op in (OpType.GEMM, OpType.CONV2D):
             # CPU fallback path (`HW_ACCELERATED == 0`), matching `litenpu_gemm_ex` / `litenpu_conv2d_nhwc_ex`.
@@ -5218,11 +5985,11 @@ def export_golden_tile_vectors(
         raise ValueError(f"layer_idx {layer_idx} out of range [0, {len(emu.layers) - 1}].")
 
     in_arena, in_off = emu._prepack_primary_input(input_i8)
-    arena = _DualArena(emu.header.arena_bytes, emu._effective_onchip_bytes())
-    _write_blob(arena, in_off, in_arena)
+    arena = emu._make_dual_arena()
+    _write_blob(_arena_target(arena, False, slot=_V6_SLOT_INPUT), in_off, in_arena)
 
     for idx in range(layer_idx):
-        emu._execute_layer(arena, emu.layers[idx])
+        emu._execute_layer(arena, emu.layers[idx], step_idx=emu._layer_step_indices[idx])
 
     layer = emu.layers[layer_idx]
     flags = LayerFlags(layer.flags)
@@ -5257,6 +6024,7 @@ def export_golden_tile_vectors(
     nt_in_g = n_tile % n_tiles_g
 
     in_mem = _arena_target(arena, layer.in_onchip, slot=layer.input_slot)
+    ddr_slot = _V6_SLOT_ARENA_DDR if len(emu.buffers) > _V6_SLOT_ARENA_DDR else None
     if LayerFlags.IM2COL_NEEDED in flags:
         group_scratch_bytes = int(layer.m_padded) * int(layer.k_padded)
         for gi in range(groups):
@@ -5267,8 +6035,9 @@ def export_golden_tile_vectors(
                 group_idx=gi,
                 num_groups=groups,
                 dst_offset=layer.in2_arena_off + gi * group_scratch_bytes,
+                dst_slot=ddr_slot,
             )
-        act_mem = _arena_target(arena, False)
+        act_mem = _arena_target(arena, False, slot=ddr_slot)
         act_base = layer.in2_arena_off + g * group_scratch_bytes
         act_stride = k_padded
     else:

@@ -47,7 +47,7 @@ from pathlib import Path
 import shutil
 import sys
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import onnx
@@ -78,16 +78,28 @@ from litenpu.common import (
     get_build_dir,
     load_hw_config_from_dir,
 )
+from litenpu.demo.app_common.llm.export_llm_litenpu import (
+    SUPPORTED_W4_CALIB_MODES,
+    SUPPORTED_W4_SCHEMES,
+    evaluate_w4_quant_accuracy,
+    quantize_w4_group_calibrated,
+    resolve_w4_calib_mode,
+    summarize_w4_accuracy_records,
+    validate_w4_block_size,
+)
 from litenpu.demo.app_common.llm.llm_common import (
     CALIBRATION_PROMPTS,
     DEFAULT_HF_ENDPOINT,
     LlmConfig,
     UNIT_INPUT_SCALE,
+    WRAPPER_FUSION_VERSION,
     build_genai_config_dict,
     compile_planned_w4_islands_batch,
     dequant_w4_group_asym,
     download_hub_file,
+    fuse_litenpu_island_wrappers,
     load_hf_tokenizer,
+    parse_prefill_m_tiers,
     quantize_w4_group_asym,
     resolve_text_config,
 )
@@ -337,13 +349,81 @@ def _eval_dense_weight_nk(
     return np.ascontiguousarray(arr if cand.dense_trans_b else arr.T, dtype=np.float32)
 
 
+def _dequant_nbits_weight_nk(
+    b_arr: np.ndarray,
+    s_arr: np.ndarray,
+    z_arr: np.ndarray | None,
+    n_dim: int,
+    k_dim: int,
+    src_block_size: int,
+) -> np.ndarray:
+    """Vectorized dequantization of ONNX `MatMulNBits` (`bits=4`) back to float32 `[N, K]`."""
+    n_blocks = (k_dim + src_block_size - 1) // src_block_size
+    blob_bytes = src_block_size // 2
+    if z_arr is None:
+        zp_2d = np.full((n_dim, n_blocks), 8, dtype=np.uint8)
+    elif z_arr.size == n_dim * ((n_blocks + 1) // 2):
+        zp_p = z_arr.reshape(n_dim, (n_blocks + 1) // 2)
+        lo = (zp_p & 0x0F).astype(np.uint8)
+        hi = ((zp_p >> 4) & 0x0F).astype(np.uint8)
+        zp_2d = np.stack([lo, hi], axis=-1).reshape(n_dim, -1)[:, :n_blocks]
+    else:
+        zp_2d = z_arr.reshape(n_dim, n_blocks).astype(np.uint8)
+
+    k_pad = n_blocks * src_block_size
+    if k_pad == k_dim:
+        return dequant_w4_group_asym(
+            b_arr, s_arr, zp_2d.reshape(-1), n_dim, k_dim, src_block_size
+        )
+    raw = b_arr.reshape(n_dim, n_blocks * blob_bytes)
+    lo_q = (raw & 0x0F).astype(np.float32)
+    hi_q = ((raw >> 4) & 0x0F).astype(np.float32)
+    q = np.stack([lo_q, hi_q], axis=2).reshape(n_dim, n_blocks, src_block_size)
+    sc = s_arr.reshape(n_dim, n_blocks, 1).astype(np.float32)
+    zv = zp_2d.reshape(n_dim, n_blocks, 1).astype(np.float32)
+    return np.ascontiguousarray(((q - zv) * sc).reshape(n_dim, k_pad)[:, :k_dim], dtype=np.float32)
+
+
+def _cand_needs_reblock(
+    cand: _LinearCandidate,
+    target_block_size: int,
+    *,
+    hw_tile_k: int | None = None,
+    reblock_nbits: bool = False,
+) -> bool:
+    """Return True when a candidate must be (re-)quantized to `target_block_size`."""
+    if not cand.is_nbits:
+        return True
+    src_hw_valid = (
+        cand.block_size in LOWBIT_GROUP_SIZES
+        and (cand.k_dim % cand.block_size) == 0
+        and (
+            hw_tile_k is None
+            or (cand.block_size >= int(hw_tile_k) and (cand.block_size % int(hw_tile_k)) == 0)
+        )
+    )
+    if not src_hw_valid:
+        return True
+    if reblock_nbits:
+        return True
+    return target_block_size != 32 and cand.block_size != target_block_size
+
+
 def _extract_prepacked_w4(
     cand: _LinearCandidate,
     init_map: dict[str, onnx.TensorProto],
     base_dir: Path,
     default_block_size: int = 32,
+    *,
+    reblock_nbits: bool = False,
+    w4_scheme: str = "asym",
+    w4_calib: str = "auto",
+    act_rms: np.ndarray | None = None,
+    hw_tile_k: int | None = None,
+    acc_out: list[dict[str, float]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, int]:
     """Return `(b_pack_u8, scales_f32, zp_or_None, block_size)` for one candidate node."""
+    target_bs = validate_w4_block_size(default_block_size)
     if cand.is_nbits:
         assert cand.nbits_b_name is not None and cand.nbits_s_name is not None
         b_arr = np.asarray(_load_init_array(init_map[cand.nbits_b_name], base_dir), dtype=np.uint8)
@@ -356,7 +436,9 @@ def _extract_prepacked_w4(
             else:
                 z_arr = np.asarray(z_raw, dtype=np.uint8)
 
-        if cand.block_size in LOWBIT_GROUP_SIZES and cand.k_dim % cand.block_size == 0:
+        if not _cand_needs_reblock(
+            cand, target_bs, hw_tile_k=hw_tile_k, reblock_nbits=reblock_nbits
+        ):
             # ORT's symmetric MatMulNBitsQuantizer emits negative scales on ~50% of blocks
             # (`s < 0`, `zp = 8`). Convert strictly zero-loss to non-negative hardware scales via:
             #   (q - z) * s == ((15 - q) - (15 - z)) * (-s)
@@ -380,24 +462,34 @@ def _extract_prepacked_w4(
                 return b_3d, s_2d.reshape(-1), zp_2d.reshape(-1), cand.block_size
             return b_arr, s_arr, z_arr, cand.block_size
 
-        # Re-quantize unsupported block_size (e.g. 256) into hardware-native group size.
-        n_blocks = (cand.k_dim + cand.block_size - 1) // cand.block_size
-        if z_arr is None:
-            zp_unp = np.full((cand.n_dim * n_blocks,), 8, dtype=np.uint8)
-        elif z_arr.size == cand.n_dim * ((n_blocks + 1) // 2):
-            zp_2d = z_arr.reshape(cand.n_dim, (n_blocks + 1) // 2)
-            lo = (zp_2d & 0x0F).astype(np.uint8)
-            hi = ((zp_2d >> 4) & 0x0F).astype(np.uint8)
-            zp_unp = np.stack([lo, hi], axis=-1).reshape(cand.n_dim, -1)[:, :n_blocks].reshape(-1)
-        else:
-            zp_unp = z_arr.reshape(cand.n_dim * n_blocks).astype(np.uint8)
-        w_nk = dequant_w4_group_asym(b_arr, s_arr, zp_unp, cand.n_dim, cand.k_dim, cand.block_size)
-        bp, sc, zp = quantize_w4_group_asym(w_nk, block_size=default_block_size)
-        return bp, sc, zp, default_block_size
+        # Vectorized re-block-size quantization (e.g. 32 -> 64/128 or unsupported 256 -> 32/64/128).
+        validate_w4_block_size(target_bs, k_dim=cand.k_dim, label=cand.node_name)
+        w_nk = _dequant_nbits_weight_nk(
+            b_arr, s_arr, z_arr, cand.n_dim, cand.k_dim, cand.block_size
+        )
+        bp, sc, zp = quantize_w4_group_calibrated(
+            w_nk,
+            block_size=target_bs,
+            scheme=w4_scheme,
+            calib=w4_calib,
+            act_rms=act_rms,
+        )
+        if acc_out is not None:
+            acc_out.append(evaluate_w4_quant_accuracy(w_nk, bp, sc, zp, target_bs))
+        return bp, sc, zp, target_bs
 
+    validate_w4_block_size(target_bs, k_dim=cand.k_dim, label=cand.node_name)
     w_nk = _eval_dense_weight_nk(cand, init_map, base_dir)
-    bp, sc, zp = quantize_w4_group_asym(w_nk, block_size=default_block_size)
-    return bp, sc, zp, default_block_size
+    bp, sc, zp = quantize_w4_group_calibrated(
+        w_nk,
+        block_size=target_bs,
+        scheme=w4_scheme,
+        calib=w4_calib,
+        act_rms=act_rms,
+    )
+    if acc_out is not None:
+        acc_out.append(evaluate_w4_quant_accuracy(w_nk, bp, sc, zp, target_bs))
+    return bp, sc, zp, target_bs
 
 
 def _find_lm_head_output_names(graph: onnx.GraphProto) -> set[str]:
@@ -449,11 +541,6 @@ def _parse_linear_candidate(
             return None
         if k_dim < 32 or n_dim < 16:
             return None
-        if bs in LOWBIT_GROUP_SIZES:
-            if k_dim % bs != 0:
-                return None
-        elif k_dim % default_block_size != 0:
-            return None
         z_name = nd.input[3] if (len(nd.input) > 3 and nd.input[3]) else None
         if z_name is not None and z_name not in init_map:
             return None
@@ -504,7 +591,7 @@ def _parse_linear_candidate(
                     r_dim, c_dim = c_dim, r_dim
         trans_b = (nd.op_type == "Gemm" and _get_int_attr(nd, "transB", 0) != 0)
         n_dim, k_dim = (r_dim, c_dim) if trans_b else (c_dim, r_dim)
-        if k_dim < 32 or n_dim < 16 or (k_dim % default_block_size) != 0:
+        if k_dim < 32 or n_dim < 16:
             return None
         bias_name = nd.input[2] if (nd.op_type == "Gemm" and len(nd.input) > 2 and nd.input[2]) else None
         return _LinearCandidate(
@@ -987,6 +1074,7 @@ def _calibrate_via_ort_taps(
     max_calib_prompts: int = 6,
     max_calib_tokens: int = 64,
     extra_tap_names: list[str] | None = None,
+    act_rms_out: dict[str, np.ndarray] | None = None,
 ) -> tuple[dict[str, float], dict[str, int]]:
     """Tap every target linear input/output in ORT to measure unit-input output scales & dtypes."""
     tap_proto = onnx.ModelProto()
@@ -1071,6 +1159,8 @@ def _calibrate_via_ort_taps(
         # Accumulate streaming max(|yu|) and per-prompt p99.95(|yu|) to bound host RAM.
         ymax_map: dict[str, float] = {c.y_out: 0.0 for c in candidates}
         p9995_map: dict[str, float] = {c.y_out: 0.0 for c in candidates}
+        act_sq_sum: dict[str, np.ndarray] = {}
+        act_row_cnt: dict[str, int] = {}
         sess_inputs = sess_cal.get_inputs()
 
         inputs_embeds_inp = next((inp for inp in sess_inputs if inp.name == "inputs_embeds"), None)
@@ -1153,8 +1243,18 @@ def _calibrate_via_ort_taps(
                     raise ValueError(f"Unsupported calibration graph input '{nm}' ({inp.type}, shape={inp.shape}).")
 
             vals = sess_cal.run(None, feeds)
+            seen_x_this_prompt: set[str] = set()
             for c in candidates:
                 x_val = vals[out_idx[c.x_in]].astype(np.float32).reshape(-1, c.k_dim)
+                if act_rms_out is not None and c.x_in not in seen_x_this_prompt:
+                    seen_x_this_prompt.add(c.x_in)
+                    sq = np.sum(x_val.astype(np.float64) * x_val.astype(np.float64), axis=0)
+                    if c.x_in in act_sq_sum:
+                        act_sq_sum[c.x_in] += sq
+                        act_row_cnt[c.x_in] += int(x_val.shape[0])
+                    else:
+                        act_sq_sum[c.x_in] = sq
+                        act_row_cnt[c.x_in] = int(x_val.shape[0])
                 y_val = vals[out_idx[c.y_out]].astype(np.float32).reshape(-1, c.n_dim)
                 if c.y_out in bias_arrays:
                     y_val = y_val - bias_arrays[c.y_out]
@@ -1166,6 +1266,11 @@ def _calibrate_via_ort_taps(
                     ymax_map[c.y_out] = cur_max
                 if cur_p99 > p9995_map[c.y_out]:
                     p9995_map[c.y_out] = cur_p99
+
+        if act_rms_out is not None:
+            for x_name, sq in act_sq_sum.items():
+                cnt = max(1, act_row_cnt.get(x_name, 1))
+                act_rms_out[x_name] = np.sqrt(sq / float(cnt) + 1e-12).astype(np.float32)
 
         del sess_cal
     finally:
@@ -1300,7 +1405,13 @@ def rewrite_onnx_llm_bundle(
     out_dir: Path,
     *,
     prefill_m: int = 32,
+    prefill_m_tiers: str | Sequence[int] | None = None,
+    allow_more_tiers: bool = False,
+    enable_wrapper_fusion: bool = False,
     block_size: int = 32,
+    w4_calib: str = "auto",
+    w4_scheme: str = "asym",
+    reblock_nbits: bool = False,
     lm_head_dtype: str = "keep",
     max_offload_out_features: int = 65536,
     max_calib_prompts: int = 6,
@@ -1315,10 +1426,23 @@ def rewrite_onnx_llm_bundle(
 ) -> dict[str, Any]:
     """Rewrite an existing ONNX LLM into a LiteNPU W4A8 + ORT bundle."""
     t0 = time.monotonic()
+    eff_target_bs = validate_w4_block_size(block_size, hw_cfg)
+    eff_scheme = str(w4_scheme).strip().lower()
+    if eff_scheme not in SUPPORTED_W4_SCHEMES:
+        raise ValueError(
+            f"Unsupported w4_scheme={w4_scheme!r}; expected one of {SUPPORTED_W4_SCHEMES}."
+        )
+    eff_calib_mode = resolve_w4_calib_mode(w4_calib, eff_target_bs, has_act_rms=True)
+    record_calib_meta = (
+        eff_target_bs != 32
+        or eff_scheme != "asym"
+        or str(w4_calib).strip().lower() != "auto"
+        or bool(reblock_nbits)
+    )
+    resolved_tiers = parse_prefill_m_tiers(prefill_m_tiers, allow_more_tiers=allow_more_tiers)
+    eff_prefill_m = int(resolved_tiers[-1]) if resolved_tiers is not None else int(prefill_m)
     onnx_path = Path(onnx_path)
     out_dir = Path(out_dir)
-    pkgs_dir = out_dir / "pkgs"
-    pkgs_dir.mkdir(parents=True, exist_ok=True)
 
     search_dirs: list[Path] = []
     if tokenizer_dir is not None:
@@ -1347,7 +1471,7 @@ def rewrite_onnx_llm_bundle(
         init_map,
         onnx_path.parent,
         max_offload_out_features=max_offload_out_features,
-        default_block_size=block_size,
+        default_block_size=eff_target_bs,
     )
     lm_head_cand: _LinearCandidate | None = None
     if lm_head_dtype == "w4":
@@ -1369,6 +1493,22 @@ def rewrite_onnx_llm_bundle(
             f"No eligible decoder MatMulNBits/MatMul/Gemm linear projections found in {onnx_path}."
         )
 
+    # Validate K divisibility against target (or preserved native) block_size before ORT calibration.
+    calib_candidates = list(candidates)
+    if lm_head_cand is not None:
+        calib_candidates.append(lm_head_cand)
+    hw_tk = int(hw_cfg.tile_k)
+    for c in calib_candidates:
+        if _cand_needs_reblock(
+            c, eff_target_bs, hw_tile_k=hw_tk, reblock_nbits=reblock_nbits
+        ):
+            validate_w4_block_size(eff_target_bs, hw_cfg, k_dim=c.k_dim, label=c.node_name)
+        else:
+            validate_w4_block_size(c.block_size, hw_cfg, k_dim=c.k_dim, label=c.node_name)
+
+    pkgs_dir = out_dir / "pkgs"
+    pkgs_dir.mkdir(parents=True, exist_ok=True)
+
     # Group sibling decoder linear projections sharing the exact same (x_in, K) into one island.
     groups: list[list[_LinearCandidate]] = []
     group_key_to_idx: dict[tuple[str, int], int] = {}
@@ -1386,19 +1526,28 @@ def rewrite_onnx_llm_bundle(
         lm_head_group_idx = len(groups)
         groups.append([lm_head_cand])
 
+    tiers_desc = f" prefill_m_tiers={list(resolved_tiers)}" if resolved_tiers is not None else ""
+    wf_desc = " wrapper_fusion=on" if enable_wrapper_fusion else ""
+    bs_desc = (
+        f" block_size={eff_target_bs} w4={eff_scheme}/{eff_calib_mode}"
+        if record_calib_meta
+        else f" block_size={eff_target_bs}"
+    )
     print(
         f"[rewrite] src={onnx_path.name} projections={len(candidates)} fused_islands={len(groups)} "
         f"lm_head={'npu:w4' if lm_head_cand is not None else 'host:keep'} "
-        f"layers={llm_cfg.num_hidden_layers} prefill_m={prefill_m} "
+        f"layers={llm_cfg.num_hidden_layers} prefill_m={eff_prefill_m}{tiers_desc}{wf_desc}{bs_desc} "
         f"parallel={par_prof.name} (cores={eff_cores}, max_shards={shard_target})",
         flush=True,
     )
 
-    # 1. Calibrate per-token unit output scales & discover exact runtime tensor element types.
+    # 1. Calibrate per-token unit output scales, activation RMS (when needed), & tensor element types.
     t_cal0 = time.monotonic()
-    calib_candidates = list(candidates)
-    if lm_head_cand is not None:
-        calib_candidates.append(lm_head_cand)
+    need_act_rms = (eff_calib_mode == "awq_mse") and any(
+        _cand_needs_reblock(c, eff_target_bs, hw_tile_k=hw_tk, reblock_nbits=reblock_nbits)
+        for c in calib_candidates
+    )
+    act_rms_map: dict[str, np.ndarray] | None = {} if need_act_rms else None
     out_scales, elem_types = _calibrate_via_ort_taps(
         model_proto,
         onnx_path,
@@ -1409,12 +1558,14 @@ def rewrite_onnx_llm_bundle(
         search_dirs,
         max_calib_prompts=max_calib_prompts,
         max_calib_tokens=max_calib_tokens,
+        act_rms_out=act_rms_map,
     )
     print(f"[rewrite] ORT tap calibration done in {time.monotonic() - t_cal0:.1f}s", flush=True)
 
     # 2. Build & compile {M=1, M=prefill_m} v6 `.pkg.bin` islands (or shards) in parallel.
     island_records: list[dict[str, Any]] = []
     island_attrs_list: list[dict[str, Any]] = []
+    quant_acc_records: list[dict[str, float]] = []
     total_vram_1x = 0
     total_hw_steps = 0
     sharded_island_count = 0
@@ -1434,7 +1585,16 @@ def rewrite_onnx_llm_bundle(
                 outs_meta: list[dict[str, Any]] = []
                 for j, cand in enumerate(grp):
                     b_pack, scales, zp_opt, eff_bs = _extract_prepacked_w4(
-                        cand, init_map, onnx_path.parent, default_block_size=block_size
+                        cand,
+                        init_map,
+                        onnx_path.parent,
+                        default_block_size=eff_target_bs,
+                        reblock_nbits=reblock_nbits,
+                        w4_scheme=eff_scheme,
+                        w4_calib=w4_calib,
+                        act_rms=(act_rms_map.get(cand.x_in) if act_rms_map is not None else None),
+                        hw_tile_k=hw_tk,
+                        acc_out=(quant_acc_records if record_calib_meta else None),
                     )
                     osc = out_scales[cand.y_out]
                     o_tag = f"o{j}"
@@ -1455,15 +1615,17 @@ def rewrite_onnx_llm_bundle(
                 pkgs_dir=pkgs_dir,
                 hw_cfg=hw_cfg,
                 par_prof=par_prof,
-                prefill_m=prefill_m,
+                prefill_m=eff_prefill_m,
                 pool=pool,
+                prefill_m_tiers=resolved_tiers,
+                allow_more_tiers=allow_more_tiers,
             )
             for (g_idx, iname, outs_meta, in_d), rec_i in zip(batch_extra, compiled_batch):
                 total_vram_1x += int(rec_i["vram_1x_bytes"])
                 total_hw_steps += int(rec_i["steps"])
                 island_attrs_list.append(rec_i["attrs"])
                 if rec_i["num_shards"] == 1:
-                    island_records.append({
+                    isl_rec: dict[str, Any] = {
                         "index": g_idx,
                         "name": iname,
                         "num_shards": 1,
@@ -1472,7 +1634,10 @@ def rewrite_onnx_llm_bundle(
                         "in_dim": in_d,
                         "outputs": outs_meta,
                         "m1_stats": rec_i["m1_stats"],
-                    })
+                    }
+                    if resolved_tiers is not None:
+                        isl_rec["tier_pkg_paths"] = list(rec_i["tier_files"])
+                    island_records.append(isl_rec)
                 else:
                     sharded_island_count += 1
                     island_records.append({
@@ -1662,6 +1827,14 @@ def rewrite_onnx_llm_bundle(
     model_proto.graph.ClearField("value_info")
     model_proto.graph.value_info.extend(new_value_infos)
 
+    wrapper_fusion_stats: dict[str, int] | None = None
+    if enable_wrapper_fusion:
+        wrapper_fusion_stats = fuse_litenpu_island_wrappers(
+            model_proto,
+            base_dir=onnx_path.parent,
+            tensor_elem_types=elem_types,
+        )
+
     # 4. Garbage-collect offloaded weight initializers & dead constant Cast/Transpose helpers.
     rm_nodes, rm_inits = _prune_dead_const_nodes_and_inits(model_proto.graph)
 
@@ -1746,8 +1919,8 @@ def rewrite_onnx_llm_bundle(
         "repo_id": repo_id or onnx_path.stem,
         "source_onnx_name": onnx_path.name,
         "llm_config": asdict(llm_cfg),
-        "prefill_m": int(prefill_m),
-        "block_size": int(block_size),
+        "prefill_m": int(eff_prefill_m),
+        "block_size": eff_target_bs,
         "lm_head_dtype": lm_head_dtype,
         "lm_head_offloaded": bool(lm_head_cand is not None),
         "parallel_profile": par_prof.name,
@@ -1775,6 +1948,20 @@ def rewrite_onnx_llm_bundle(
         "export_elapsed_s": round(time.monotonic() - t0, 2),
         "islands": island_records,
     }
+    if resolved_tiers is not None:
+        manifest["prefill_m_tiers"] = [int(m) for m in resolved_tiers]
+    if enable_wrapper_fusion and wrapper_fusion_stats is not None:
+        manifest["wrapper_fusion_enabled"] = True
+        manifest["wrapper_fusion_version"] = int(WRAPPER_FUSION_VERSION)
+        manifest["wrapper_fusion_stats"] = wrapper_fusion_stats
+    if record_calib_meta:
+        manifest["w4_quant_calibration"] = summarize_w4_accuracy_records(
+            quant_acc_records,
+            block_size=eff_target_bs,
+            scheme=eff_scheme,
+            calib_requested=str(w4_calib).strip().lower(),
+            calib_effective=eff_calib_mode,
+        )
     if embed_tokens_model is not None:
         manifest["embed_tokens_model"] = embed_tokens_model
     if vision_encoder_model is not None:
@@ -1815,7 +2002,58 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--tokenizer-dir", type=Path, default=None, help="Optional directory containing tokenizer.json / config.json.")
     p.add_argument("--hf-endpoint", type=str, default=None, help="Model hub URL (default: $HF_ENDPOINT or ModelScope mirror).")
     p.add_argument("--prefill-m", type=int, default=32, help="Prefill strip token count M (default: 32; 1 disables prefill sibling).")
-    p.add_argument("--block-size", type=int, default=32, help="Default W4A8 group size when quantizing dense weights (default: 32).")
+    p.add_argument(
+        "--prefill-m-tiers",
+        type=str,
+        default=None,
+        help=(
+            "Opt-in comma-separated sorted prefill M tiers (e.g. 8,16,32; default cap <=4 total tiers "
+            "including M=1; unset preserves legacy single --prefill-m export)."
+        ),
+    )
+    p.add_argument(
+        "--allow-more-tiers",
+        action="store_true",
+        default=False,
+        help="Allow >4 total M-tiers with --prefill-m-tiers (up to hard limit 8).",
+    )
+    p.add_argument(
+        "--enable-wrapper-fusion",
+        action="store_true",
+        default=False,
+        help="Opt-in adapter-local per-island wrapper fusion attribute emission (default: off).",
+    )
+    p.add_argument(
+        "--block-size",
+        type=int,
+        choices=LOWBIT_GROUP_SIZES,
+        default=32,
+        help=(
+            "Target W4A8 group size in {16, 32, 64, 128} (must be a multiple of hardware tile_k; "
+            "default: 32; passing 64 or 128 re-quantizes MatMulNBits and dense weights to that block_size)."
+        ),
+    )
+    p.add_argument(
+        "--w4-calib",
+        choices=SUPPORTED_W4_CALIB_MODES,
+        default="auto",
+        help=(
+            "Vectorized W4 weight calibration mode: auto (minmax for <=32, awq_mse/mse for >=64), "
+            "minmax, mse, or awq_mse (default: auto)."
+        ),
+    )
+    p.add_argument(
+        "--w4-scheme",
+        choices=SUPPORTED_W4_SCHEMES,
+        default="asym",
+        help="W4 per-group quantization scheme: asym (UINT4 per-group zp) or sym (zp=8) (default: asym).",
+    )
+    p.add_argument(
+        "--reblock-nbits",
+        action="store_true",
+        default=False,
+        help="Force re-quantization of pre-quantized ONNX MatMulNBits nodes to --block-size even when --block-size is 32.",
+    )
     p.add_argument(
         "--lm-head-dtype",
         choices=("keep", "w4"),
@@ -1866,7 +2104,13 @@ def main(argv: list[str] | None = None) -> int:
         hw_cfg=hw_cfg,
         out_dir=out_dir,
         prefill_m=args.prefill_m,
+        prefill_m_tiers=args.prefill_m_tiers,
+        allow_more_tiers=args.allow_more_tiers,
+        enable_wrapper_fusion=args.enable_wrapper_fusion,
         block_size=args.block_size,
+        w4_calib=args.w4_calib,
+        w4_scheme=args.w4_scheme,
+        reblock_nbits=args.reblock_nbits,
         lm_head_dtype=args.lm_head_dtype,
         max_offload_out_features=args.max_offload_out_features,
         max_calib_prompts=args.calib_prompts,

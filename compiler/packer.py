@@ -56,8 +56,12 @@ from litenpu.compiler.compiler_diagnostics import (
 from litenpu.compiler.frontend_onnx import extract_onnx_qdq_graph
 from litenpu.compiler.geometry import validate_geometry
 from litenpu.compiler.ir import GraphIR
-from litenpu.compiler.layout_normalize import buffer_slot_space_id
+from litenpu.compiler.layout_normalize import BUFFER_SLOT_ARENA, buffer_slot_space_id
 from litenpu.compiler.lowering import LoweredProgram, lower_graph_ir_with_diagnostics
+from litenpu.compiler.passes.activation_placement import (
+    ActivationPlacementPlan,
+    ActivationPlacementPolicy,
+)
 from litenpu.compiler.plan_builder import (
     DEFAULT_MAX_K_CHUNK,
     BuiltV6Plan,
@@ -66,6 +70,7 @@ from litenpu.compiler.plan_builder import (
     buffer_space_bindings,
     compute_plan_stats,
     plan_budget_breakdown,
+    resolve_placement_inputs,
 )
 
 
@@ -846,6 +851,9 @@ def _steps_metadata(
         }
         if nstep is not None:
             entry.update({
+                "is_staging_copy": bool(nstep.is_staging_copy),
+                "staging_direction": str(nstep.staging_direction),
+                "staging_root_name": str(nstep.staging_root_name),
                 "input_tensor_indices": [int(x) for x in nstep.input_tensor_indices],
                 "input2_tensor_index": (
                     None if nstep.input2_tensor_index is None else int(nstep.input2_tensor_index)
@@ -907,17 +915,39 @@ def _tensors_metadata(
     return out
 
 
+def _slot4_uses_onchip_space(
+    parsed: ps.ParsedPackage,
+    normalized_layout: Any | None,
+) -> bool:
+    if normalized_layout is None:
+        return False
+    if getattr(normalized_layout, "activation_placement", None) is None:
+        return False
+    if int(parsed.plan_header.total_onchip_bytes) <= 0:
+        return False
+    return any(
+        int(t.layout_kind) == int(ps.LayoutKind.ONCHIP)
+        and t.spans
+        and int(t.spans[0].buffer_slot) == int(BUFFER_SLOT_ARENA)
+        for t in parsed.tensors
+    )
+
+
 def _buffers_metadata(parsed: ps.ParsedPackage, *, normalized_layout: Any | None) -> list[dict[str, Any]]:
     space_bindings = {
         int(e["slot"]): e for e in buffer_space_bindings(len(parsed.buffers))
     }
+    slot4_onchip = _slot4_uses_onchip_space(parsed, normalized_layout)
     roles = tuple(getattr(normalized_layout, "buffer_roles", ()) or ())
     out: list[dict[str, Any]] = []
     for idx, buf in enumerate(parsed.buffers):
         slot = int(buf.slot)
         binding = space_bindings.get(slot, {})
         role = str(roles[idx]) if idx < len(roles) else str(binding.get("role", ""))
-        if binding:
+        if slot4_onchip and slot == int(BUFFER_SLOT_ARENA):
+            space_id = int(AddrSpaceID.ONCHIP)
+            space_name = AddrSpaceID.ONCHIP.name
+        elif binding:
             space_id = int(binding.get("space_id", 0))
             space_name = str(binding.get("space_name", "RAW"))
         else:
@@ -1074,8 +1104,11 @@ def _build_metadata_payload(
     else:
         ops_info = compute_layer_ops(_layer_descs_from_parsed(parsed), tile_m=int(geom.tile_m))
 
+    slot4_onchip = _slot4_uses_onchip_space(parsed, normalized)
     normalized_info: dict[str, Any] = {}
     if normalized is not None:
+        staging_specs = tuple(getattr(normalized, "staging_copy_specs", ()) or ())
+        staging_indices = tuple(getattr(normalized, "staging_step_indices", ()) or ())
         normalized_info = {
             "layout_warnings": [str(x) for x in getattr(normalized, "layout_warnings", ())],
             "tile_blocked_tensor_names": [
@@ -1087,6 +1120,21 @@ def _build_metadata_payload(
             "output_tensor_indices": [
                 int(x) for x in getattr(normalized, "output_tensor_indices", ())
             ],
+            "onchip_staging": {
+                "enabled": bool(getattr(normalized, "activation_placement", None) is not None),
+                "slot4_onchip": bool(slot4_onchip),
+                "staging_step_count": len(staging_indices),
+                "staging_step_indices": [int(x) for x in staging_indices],
+                "copy_in_count": sum(
+                    1 for s in staging_specs if str(s.direction.value) == "copy_in"
+                ),
+                "copy_out_count": sum(
+                    1 for s in staging_specs if str(s.direction.value) == "copy_out"
+                ),
+                "staged_roots": [str(s.root_name) for s in staging_specs],
+                "total_onchip_bytes": int(getattr(normalized, "total_onchip_bytes", 0)),
+                "arena_ddr_slot": int(getattr(normalized, "arena_ddr_slot", BUFFER_SLOT_ARENA)),
+            },
         }
     else:
         normalized_info = {
@@ -1094,6 +1142,24 @@ def _build_metadata_payload(
             "tile_blocked_tensor_names": [],
             "input_tensor_indices": [],
             "output_tensor_indices": [],
+            "onchip_staging": {
+                "enabled": False,
+                "slot4_onchip": False,
+                "staging_step_count": 0,
+                "staging_step_indices": [],
+                "copy_in_count": 0,
+                "copy_out_count": 0,
+                "staged_roots": [],
+                "total_onchip_bytes": int(required_onchip_bytes),
+                "arena_ddr_slot": int(BUFFER_SLOT_ARENA),
+            },
+        }
+    slot_bindings_meta = list(buffer_space_bindings(len(parsed.buffers)))
+    if slot4_onchip and len(slot_bindings_meta) > int(BUFFER_SLOT_ARENA):
+        slot_bindings_meta[int(BUFFER_SLOT_ARENA)] = {
+            **slot_bindings_meta[int(BUFFER_SLOT_ARENA)],
+            "space_id": int(AddrSpaceID.ONCHIP),
+            "space_name": AddrSpaceID.ONCHIP.name,
         }
     template_fallback_steps = (
         [int(x) for x in getattr(built, "template_fallback_steps", ())]
@@ -1223,11 +1289,11 @@ def _build_metadata_payload(
         "op_records": [rec.to_dict() for rec in op_records],
         "op_record_count": len(op_records),
         "buffer_space_ids": [
-            int(e["space_id"]) for e in buffer_space_bindings(len(parsed.buffers))
+            int(e["space_id"]) for e in slot_bindings_meta
         ],
         "buffer_role_space_ids": {
             str(e["role"]): int(e["space_id"])
-            for e in buffer_space_bindings(len(parsed.buffers))
+            for e in slot_bindings_meta
         },
         "template_format": {
             "kind": "HWTileDesc",
@@ -1650,6 +1716,9 @@ def compile_onnx_to_package(
     strict_hw: bool = False,
     source_path: str | None = None,
     state_inout: str | tuple[str, str] | Sequence[str | tuple[str, str]] | None = None,
+    activation_placement: ActivationPlacementPlan | None = None,
+    placement_policy: ActivationPlacementPolicy | None = None,
+    onchip_io_staging: str | None = None,
 ) -> CompiledPackage:
     """End-to-end v6 compiler entry: ONNX QDQ -> GraphIR -> lower -> v6 plan -> v6 package.
 
@@ -1660,12 +1729,20 @@ def compile_onnx_to_package(
     lowering; no silent geometry fallback). ``include_io_bindings`` is accepted for call
     compatibility only: v6 packages always carry their IO records in the LCP2 CONSTANTS
     io_records region. Optional ``state_inout`` enables v0 single-pair ``STATE_INOUT``
-    emission (``"IN=OUT"`` or ``(in_name, out_name)``; ADR-0018).
+    emission (``"IN=OUT"`` or ``(in_name, out_name)``; ADR-0018). Optional
+    ``activation_placement``, ``placement_policy``, or ``onchip_io_staging``
+    (``"off"``, ``"auto"``, ``"force_m1"``) enables ADR-0026 ONCHIP activation placement
+    and standalone pure-HW ``COPY_2D`` graph-IO staging.
     """
     if not isinstance(hw_config, HardwareConfig):
         raise TypeError(f"hw_config must be HardwareConfig, got {type(hw_config).__name__}.")
     validate_geometry(hw_config)
     state_pair = pp.parse_state_inout_spec(state_inout)
+    resolved_placement, resolved_policy = resolve_placement_inputs(
+        activation_placement=activation_placement,
+        placement_policy=placement_policy,
+        onchip_io_staging=onchip_io_staging,
+    )
     graph_ir = extract_onnx_qdq_graph(onnx_path)
     lowered, _pass_diagnostics = lower_graph_ir_with_diagnostics(
         graph_ir,
@@ -1680,6 +1757,8 @@ def compile_onnx_to_package(
         padded_row_align_bytes=padded_row_align_bytes,
         max_k_chunk=max_k_chunk,
         binding_mode=binding_mode,
+        activation_placement=resolved_placement,
+        placement_policy=resolved_policy,
     )
     if built.hw_geometry != ps.hw_geometry_from_hw_config(hw_config):
         raise ValueError(

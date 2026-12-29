@@ -30,6 +30,9 @@ from litenpu.common import (
     IO_LAYOUT_NCL,
     IO_LAYOUT_RAW,
     IO_PREPACK_NONE,
+    LAYER_SPACE_IN2_ONCHIP,
+    LAYER_SPACE_IN_ONCHIP,
+    LAYER_SPACE_OUT_ONCHIP,
     R0_PAD64_IN2,
     SUBFLAG_AXIS_H,
     SUBFLAG_AXIS_W,
@@ -37,8 +40,12 @@ from litenpu.common import (
     SUBFLAG_STRIDED_IN2,
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
+    ActType,
+    AddrSpaceID,
     DType,
+    HWFeature,
     HardwareConfig,
+    LayerDesc,
     LayerFlags,
     OpType,
     align_up,
@@ -51,6 +58,19 @@ from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.geometry import geometry_for_hw
 from litenpu.compiler.ir import GraphIR, LayerIR, TensorIR
 from litenpu.compiler.lowering import LoweredProgram
+from litenpu.compiler.passes.activation_placement import (
+    ActivationPlacementError,
+    ActivationPlacementPlan,
+    ActivationPlacementPolicy,
+    ActivationRole,
+    StagingCopySpec,
+    StagingDirection,
+    plan_activation_placement,
+    validate_external_io_view,
+    validate_placement_plan,
+    validate_staging_copy_spec,
+)
+from litenpu.compiler.passes.concat_slice import build_alias_map, resolve_alias_root
 from litenpu.compiler.plan_ir import NormalizedPlan, NormalizedStep
 
 
@@ -92,10 +112,15 @@ _WHERE_Y_SCALAR_FLAG = 1 << 1
 
 COMPUTE_PAYLOAD_BYTES = int(ps.LP_COMPUTE_PAYLOAD_BYTES) if hasattr(ps, "LP_COMPUTE_PAYLOAD_BYTES") else 32
 PARAMS_BLOCK_BYTES = align_up(COMPUTE_PAYLOAD_BYTES + pp.GEMM_PARAMS_BYTES, BUFFER_ALIGNMENT_BYTES)
+_COPY2D_SINGLE_DESC_MAX_ROWS = 32768
 
 
 class LayoutNormalizeError(ValueError):
     """Raised when layout normalization encounters unsupported layouts/operators."""
+
+    def __init__(self, message: str, *, code: str = "") -> None:
+        super().__init__(str(message))
+        self.code = str(code)
 
 
 # Internal Helpers ---------------------------------------------------------------------------------
@@ -881,25 +906,537 @@ def _choose_shared_state_offset(
     return int(cand)
 
 
+def _reconstruct_placement_for_lowered(
+    *,
+    graph_ir: GraphIR,
+    layers: Sequence[LayerIR],
+    layer_infos: Sequence[dict[str, Any]],
+    input_names: tuple[str, ...],
+    output_names: tuple[str, ...],
+    hw_config: HardwareConfig,
+    state_ctx: dict[str, Any] | None,
+    policy: ActivationPlacementPolicy,
+) -> ActivationPlacementPlan:
+    """Build an :class:`ActivationPlacementPlan` deterministically from a ``LoweredProgram``."""
+    layer_list = list(layers)
+    alias_parent, reshaped_roots = build_alias_map(layer_list)
+    tensors_map: dict[str, TensorIR] = dict(graph_ir.tensors)
+    for info in layer_infos:
+        desc = info["desc"]
+        layer = info["layer"]
+        out_nm = str(info["output_name"])
+        if out_nm not in tensors_map:
+            out_dt = _dtype_code_or_fail(int(desc.out_dtype) & 0xFF, f"layer[{layer.name}].out_dtype")
+            tensors_map[out_nm] = TensorIR(
+                name=out_nm,
+                shape_nhwc=(max(1, int(desc.out_h)), max(1, int(desc.out_w)), max(1, int(desc.out_c))),
+                dtype=DType(out_dt),
+                scale=np.asarray([float(getattr(layer, "out_scale", 1.0))], dtype=np.float32),
+                zero_point=int(getattr(layer, "out_zp", int(desc.out_zp))),
+            )
+        for port, in_nm in enumerate(info["input_names"]):
+            in_s = str(in_nm)
+            if in_s in tensors_map:
+                continue
+            if port == 0:
+                in_dt = _dtype_code_or_fail(int(desc.in_dtype), f"layer[{layer.name}].in_dtype")
+                in_sc = float(getattr(layer, "in1_scale", 1.0))
+                in_zp = int(getattr(layer, "in_zp", int(desc.in_zp)))
+            else:
+                in_dt = _dtype_code_or_fail(
+                    int(getattr(layer, "in2_dtype", layer.in_dtype)),
+                    f"layer[{layer.name}].in2_dtype",
+                )
+                in_sc = float(getattr(layer, "in2_scale", 1.0))
+                in_zp = int(getattr(layer, "in2_zp", 0))
+            tensors_map[in_s] = TensorIR(
+                name=in_s,
+                shape_nhwc=(max(1, int(desc.in_h)), max(1, int(desc.in_w)), max(1, int(desc.in_c))),
+                dtype=DType(in_dt),
+                scale=np.asarray([in_sc], dtype=np.float32),
+                zero_point=in_zp,
+            )
+
+    strided_roots: set[str] = set()
+    pad64_roots: set[str] = set()
+    tile_blocked_roots: set[str] = set()
+    for info in layer_infos:
+        desc = info["desc"]
+        fl = int(info["flags"])
+        op_i = info["op"]
+        in_nms = info["input_names"]
+        out_nm = str(info["output_name"])
+        if in_nms:
+            r0 = resolve_alias_root(alias_parent, str(in_nms[0]))
+            if fl & int(LayerFlags.STRIDED_IN):
+                strided_roots.add(r0)
+            if fl & int(LayerFlags.PAD64_IN):
+                pad64_roots.add(r0)
+            if fl & int(LayerFlags.TILE_BLOCKED_IN):
+                tile_blocked_roots.add(r0)
+        if len(in_nms) >= 2 and op_i != OpType.WHERE_SELECT:
+            r1 = resolve_alias_root(alias_parent, str(in_nms[1]))
+            if int(desc.reserved5) & int(SUBFLAG_STRIDED_IN2):
+                strided_roots.add(r1)
+            if int(desc.reserved0) & int(R0_PAD64_IN2):
+                pad64_roots.add(r1)
+        ro = resolve_alias_root(alias_parent, out_nm)
+        if fl & int(LayerFlags.STRIDED_OUT):
+            strided_roots.add(ro)
+        if fl & int(LayerFlags.PAD64_OUT):
+            pad64_roots.add(ro)
+        if fl & int(LayerFlags.TILE_BLOCKED_OUT):
+            tile_blocked_roots.add(ro)
+
+    state_pairs = (
+        ((str(state_ctx["in_ir"]), str(state_ctx["out_ir"])),)
+        if state_ctx is not None
+        else ()
+    )
+    try:
+        return plan_activation_placement(
+            layer_list,
+            tensors_map,
+            input_names,
+            output_names,
+            hw_config,
+            alias_parent=alias_parent,
+            strided_roots=strided_roots,
+            pad64_roots=pad64_roots,
+            tile_blocked_roots=tile_blocked_roots,
+            reshaped_roots=reshaped_roots,
+            state_inout_pairs=state_pairs,
+            policy=policy,
+        )
+    except ActivationPlacementError as exc:
+        raise LayoutNormalizeError(str(exc), code=exc.code) from exc
+
+
+def _validate_and_bind_activation_placement(
+    *,
+    placement: ActivationPlacementPlan,
+    layers: Sequence[LayerIR],
+    layer_infos: Sequence[dict[str, Any]],
+    activation_specs: Sequence[dict[str, Any]],
+    io_activation_indices: Sequence[int],
+    input_names: tuple[str, ...],
+    output_names: tuple[str, ...],
+    hw_config: HardwareConfig,
+    state_ctx: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Validate ADR-0026 invariants on ``placement`` and bind staging copies to lowered layers."""
+    try:
+        validate_placement_plan(placement)
+    except ActivationPlacementError as exc:
+        raise LayoutNormalizeError(str(exc), code=exc.code) from exc
+
+    if int(placement.total_onchip_bytes) > int(hw_config.onchip_arena_bytes):
+        raise LayoutNormalizeError(
+            f"ActivationPlacementPlan total_onchip_bytes={placement.total_onchip_bytes} exceeds "
+            f"target onchip_arena_bytes={hw_config.onchip_arena_bytes}.",
+            code="ONCHIP_CAPACITY_EXCEEDED",
+        )
+
+    alias_parent, _reshaped = build_alias_map(list(layers))
+    in_roots = {resolve_alias_root(alias_parent, n) for n in input_names}
+    out_roots = {resolve_alias_root(alias_parent, n) for n in output_names}
+    state_io_roots = {resolve_alias_root(alias_parent, n) for n in placement.state_inout_roots}
+    if state_ctx is not None:
+        state_io_roots.add(resolve_alias_root(alias_parent, str(state_ctx["in_ir"])))
+        state_io_roots.add(resolve_alias_root(alias_parent, str(state_ctx["out_ir"])))
+
+    for rname, dec in sorted(placement.roots.items()):
+        if int(dec.layout_kind) == int(ps.LayoutKind.TILED_BLOCKED):
+            raise LayoutNormalizeError(
+                f"Placement root '{rname}' uses forbidden LayoutKind.TILED_BLOCKED (2).",
+                code="LAYOUT_KIND_TILED_BLOCKED_FORBIDDEN",
+            )
+
+    io_ext_in_by_root: dict[str, int] = {}
+    io_ext_out_by_root: dict[str, int] = {}
+    for act_idx in io_activation_indices:
+        ext_spec = activation_specs[int(act_idx)]
+        ext_ir = str(ext_spec["ir_name"])
+        ext_root = resolve_alias_root(alias_parent, ext_ir)
+        ext_role_str = str(ext_spec["role"])
+        if int(ext_spec["layout_kind"]) == int(ps.LayoutKind.TILED_BLOCKED):
+            raise LayoutNormalizeError(
+                f"External graph-{ext_role_str} tensor '{ext_spec['display_name']}' uses "
+                "forbidden LayoutKind.TILED_BLOCKED (2).",
+                code="LAYOUT_KIND_TILED_BLOCKED_FORBIDDEN",
+            )
+        if bool(ext_spec["tile_blocked"]):
+            raise LayoutNormalizeError(
+                f"External graph-{ext_role_str} tensor '{ext_spec['display_name']}' cannot use "
+                "a tile-blocked view (ADR-0026 restricts tile-blocked roots to internal pure-HW roots).",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+            )
+        if int(ext_spec["layout_kind"]) == int(ps.LayoutKind.ONCHIP):
+            code = (
+                "STATE_INOUT_ONCHIP_FORBIDDEN"
+                if ext_root in state_io_roots
+                else "EXTERNAL_IO_ONCHIP_FORBIDDEN"
+            )
+            raise LayoutNormalizeError(
+                f"External graph-{ext_role_str} tensor '{ext_spec['display_name']}' must remain "
+                "DDR host-visible (slot 0 / slot 5), never ONCHIP.",
+                code=code,
+            )
+        act_role = (
+            ActivationRole.STATE_INOUT
+            if ext_root in state_io_roots
+            else (
+                ActivationRole.GRAPH_INPUT
+                if ext_role_str == "input"
+                else ActivationRole.GRAPH_OUTPUT
+            )
+        )
+        dec = placement.root_decision(ext_root)
+        if dec is not None:
+            try:
+                validate_external_io_view(
+                    name=ext_root,
+                    role=act_role,
+                    buffer_slot=dec.buffer_slot,
+                    space_id=dec.space_id,
+                    layout_kind=dec.layout_kind,
+                    tile_blocked=dec.is_tile_blocked,
+                    host_visible=dec.host_visible,
+                )
+            except ActivationPlacementError as exc:
+                raise LayoutNormalizeError(str(exc), code=exc.code) from exc
+        if ext_role_str == "input":
+            io_ext_in_by_root.setdefault(ext_root, int(act_idx))
+        elif ext_role_str == "output":
+            io_ext_out_by_root.setdefault(ext_root, int(act_idx))
+
+    for rname in sorted(placement.tile_blocked_roots):
+        if rname in in_roots or rname in out_roots or rname in state_io_roots:
+            raise LayoutNormalizeError(
+                f"External graph-IO or STATE_INOUT root '{rname}' cannot be tile-blocked.",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+            )
+
+    dma_bytes = max(1, int(hw_config.dma_bus_width) // 8)
+    consumers_by_root: dict[str, list[dict[str, Any]]] = {}
+    producers_by_root: dict[str, list[dict[str, Any]]] = {}
+    for info in layer_infos:
+        out_r = resolve_alias_root(alias_parent, str(info["output_name"]))
+        producers_by_root.setdefault(out_r, []).append(info)
+        seen_in_r: set[str] = set()
+        for nm in info["input_names"]:
+            in_r = resolve_alias_root(alias_parent, str(nm))
+            if in_r not in seen_in_r:
+                seen_in_r.add(in_r)
+                consumers_by_root.setdefault(in_r, []).append(info)
+
+    copy_in_items: list[dict[str, Any]] = []
+    copy_out_items: list[dict[str, Any]] = []
+    effective_specs: list[StagingCopySpec] = []
+    seen_roots: set[str] = set()
+
+    for spec in placement.staging_copies:
+        try:
+            validate_staging_copy_spec(spec, dma_bytes=dma_bytes)
+        except ActivationPlacementError as exc:
+            raise LayoutNormalizeError(str(exc), code=exc.code) from exc
+        if int(spec.num_rows) > _COPY2D_SINGLE_DESC_MAX_ROWS:
+            raise LayoutNormalizeError(
+                f"Staging COPY_2D for '{spec.root_name}' num_rows={spec.num_rows} exceeds single "
+                f"descriptor cap {_COPY2D_SINGLE_DESC_MAX_ROWS} (would emit >1 COPY_2D descriptor).",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
+        if HWFeature.POINTWISE not in hw_config.features:
+            raise LayoutNormalizeError(
+                f"Staging COPY_2D for '{spec.root_name}' requires HWFeature.POINTWISE.",
+                code="MISSING_POINTWISE_FEATURE",
+            )
+        rname = resolve_alias_root(alias_parent, str(spec.root_name))
+        if rname in state_io_roots:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT root '{rname}' cannot be staged to ONCHIP.",
+                code="STATE_INOUT_ONCHIP_FORBIDDEN",
+            )
+        if rname in in_roots and rname in out_roots:
+            raise LayoutNormalizeError(
+                f"Passthrough graph-IO root '{rname}' cannot be staged via COPY_2D.",
+                code="INVALID_PLACEMENT",
+            )
+        if rname in seen_roots:
+            raise LayoutNormalizeError(
+                f"Duplicate staging COPY_2D for root '{rname}'; strictly 1 contiguous COPY_2D "
+                "per staged root is allowed.",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
+        seen_roots.add(rname)
+
+        if spec.direction == StagingDirection.COPY_IN:
+            ext_idx = io_ext_in_by_root.get(rname)
+            if ext_idx is None:
+                raise LayoutNormalizeError(
+                    f"COPY_IN staging root '{rname}' does not match any external graph input.",
+                    code="INVALID_PLACEMENT",
+                )
+        elif spec.direction == StagingDirection.COPY_OUT:
+            ext_idx = io_ext_out_by_root.get(rname)
+            if ext_idx is None:
+                raise LayoutNormalizeError(
+                    f"COPY_OUT staging root '{rname}' does not match any external graph output.",
+                    code="INVALID_PLACEMENT",
+                )
+        else:
+            raise LayoutNormalizeError(
+                f"Unknown staging direction {spec.direction!r}.",
+                code="INVALID_PLACEMENT",
+            )
+
+        ext_spec = activation_specs[ext_idx]
+        ext_dtype = int(ext_spec["dtype"])
+        if ext_dtype not in (int(DType.INT8), int(DType.UINT8)):
+            raise LayoutNormalizeError(
+                f"Staging COPY_2D for '{rname}' requires 8-bit activation dtype, got {ext_dtype}.",
+                code="INVALID_PLACEMENT",
+            )
+        if bool(ext_spec["is_prepack"]):
+            raise LayoutNormalizeError(
+                f"Prepacked graph input '{rname}' cannot be staged with raw COPY_2D.",
+                code="INVALID_PLACEMENT",
+            )
+        if int(ext_spec["layout_kind"]) != int(ps.LayoutKind.RAW):
+            raise LayoutNormalizeError(
+                f"External graph-IO root '{rname}' must be row-major LayoutKind.RAW for COPY_2D staging.",
+                code="INVALID_EXTERNAL_LAYOUT",
+            )
+        ext_eb = max(1, dtype_element_bytes(ext_dtype))
+        ext_row_bytes = int(ext_spec["cols"]) * ext_eb
+        if (
+            int(ext_spec["rows"]) != int(spec.num_rows)
+            or int(ext_spec["row_stride_bytes"]) != int(spec.row_bytes)
+            or ext_row_bytes != int(spec.row_bytes)
+        ):
+            raise LayoutNormalizeError(
+                f"Staging COPY_2D geometry for '{rname}' "
+                f"(rows={spec.num_rows}, row_bytes={spec.row_bytes}) does not match contiguous "
+                f"row-major external tensor (rows={ext_spec['rows']}, row_bytes={ext_row_bytes}, "
+                f"stride={ext_spec['row_stride_bytes']}).",
+                code="SCATTER_COPY2D_FORBIDDEN",
+            )
+
+        cons_infos = consumers_by_root.get(rname, [])
+        prod_infos = producers_by_root.get(rname, [])
+
+        def _is_pure_hw_layer(layer_info: dict[str, Any]) -> bool:
+            return bool(layer_info["is_hw"]) and (
+                int(layer_info["flags"]) & int(LayerFlags.IM2COL_NEEDED)
+            ) == 0
+
+        if spec.direction == StagingDirection.COPY_IN:
+            if not cons_infos:
+                raise LayoutNormalizeError(
+                    f"COPY_IN staging root '{rname}' has no lowered consumer layers.",
+                    code="INVALID_STAGING_CONSUMERS",
+                )
+            for c_info in cons_infos:
+                if not _is_pure_hw_layer(c_info):
+                    raise LayoutNormalizeError(
+                        f"COPY_IN staging root '{rname}' has non-pure-HW consumer layer "
+                        f"'{c_info['layer'].name}' (CPU fallback / IM2COL cannot read ONCHIP).",
+                        code="HYBRID_CPU_CONSUMER_FORBIDDEN",
+                    )
+            anchor_orig_i = min(int(c_info["layer_index"]) for c_info in cons_infos)
+        else:
+            if len(prod_infos) != 1:
+                raise LayoutNormalizeError(
+                    f"COPY_OUT staging root '{rname}' must have exactly 1 producer layer "
+                    f"(found {len(prod_infos)}).",
+                    code="INVALID_STAGING_PRODUCER",
+                )
+            prod_info = prod_infos[0]
+            if not _is_pure_hw_layer(prod_info):
+                raise LayoutNormalizeError(
+                    f"COPY_OUT staging root '{rname}' producer layer '{prod_info['layer'].name}' "
+                    "is not pure-HW.",
+                    code="HYBRID_CPU_CONSUMER_FORBIDDEN",
+                )
+            if spec.producer_layer_name and str(prod_info["layer"].name) != str(spec.producer_layer_name):
+                raise LayoutNormalizeError(
+                    f"COPY_OUT staging root '{rname}' producer mismatch: "
+                    f"spec={spec.producer_layer_name!r}, lowered={prod_info['layer'].name!r}.",
+                    code="INVALID_STAGING_PRODUCER",
+                )
+            for c_info in cons_infos:
+                if not _is_pure_hw_layer(c_info):
+                    raise LayoutNormalizeError(
+                        f"COPY_OUT staging root '{rname}' has non-pure-HW consumer layer "
+                        f"'{c_info['layer'].name}'.",
+                        code="HYBRID_CPU_CONSUMER_FORBIDDEN",
+                    )
+            anchor_orig_i = int(prod_info["layer_index"])
+
+        try:
+            eff_spec = spec.with_external_offset(int(ext_spec["offset"]))
+            validate_staging_copy_spec(eff_spec, dma_bytes=dma_bytes)
+        except ActivationPlacementError as exc:
+            raise LayoutNormalizeError(str(exc), code=exc.code) from exc
+
+        item = {
+            "spec": eff_spec,
+            "root_name": rname,
+            "ext_idx": int(ext_idx),
+            "anchor_orig_i": int(anchor_orig_i),
+        }
+        effective_specs.append(eff_spec)
+        if eff_spec.direction == StagingDirection.COPY_IN:
+            copy_in_items.append(item)
+        else:
+            copy_out_items.append(item)
+
+    return {
+        "alias_parent": alias_parent,
+        "copy_in_items": copy_in_items,
+        "copy_out_items": copy_out_items,
+        "effective_specs": tuple(effective_specs),
+    }
+
+
+def _make_empty_const_tensor_spec(
+    *,
+    kind: str,
+    display_name: str,
+    slot: int,
+    name_ref: int,
+    step_index: int,
+) -> dict[str, Any]:
+    """Build a canonical zero-span weight/epilogue TensorDesc spec for a non-parameterized step."""
+    return {
+        "kind": str(kind),
+        "display_name": str(display_name),
+        "role": str(kind),
+        "layer_index": int(step_index),
+        "slot": int(slot),
+        "offset": 0,
+        "span_len": 0,
+        "rows": 1,
+        "cols": 1,
+        "dtype": int(DType.INT8),
+        "packed4": False,
+        "layout_kind": int(ps.LayoutKind.RAW),
+        "row_stride_bytes": 1,
+        "elem_strides": (1, 1),
+        "byte_strides": (1, 1),
+        "valid_m": 0,
+        "valid_n": 0,
+        "valid_k": 0,
+        "zp": 0,
+        "scale_value": 1.0,
+        "scale_rel": None,
+        "quant_mode": int(ps.QuantMode.NONE),
+        "quant_zero_point": 0,
+        "scale_values": None,
+        "scale_count": 0,
+        "zp_bytes": b"",
+        "group_size": 0,
+        "zp_rel": None,
+        "source_op_index": NORMALIZE_SOURCE_NONE,
+        "name_ref": int(name_ref),
+        "tile_blocked": False,
+        "is_prepack": False,
+    }
+
+
+def _build_staging_copy_layer_desc(
+    spec: StagingCopySpec,
+    *,
+    src_tensor: ps.TensorDesc,
+    dst_tensor: ps.TensorDesc,
+) -> LayerDesc:
+    """Build a canonical pure-HW single-descriptor contiguous row-major ``COPY_2D`` ``LayerDesc``."""
+    is_copy_in = spec.direction == StagingDirection.COPY_IN
+    dtype_code = int(src_tensor.dtype)
+    zp_val = int(src_tensor.quant.zero_point)
+    out_dtype_field = (dtype_code & 0xFF) | (
+        int(LAYER_SPACE_OUT_ONCHIP) if is_copy_in else int(LAYER_SPACE_IN_ONCHIP)
+    )
+    num_rows = int(spec.num_rows)
+    cols = int(src_tensor.dims[1])
+    row_bytes = int(spec.row_bytes)
+    clamp_min = -128 if dtype_code == int(DType.INT8) else 0
+    clamp_max = 127 if dtype_code == int(DType.INT8) else 255
+    return LayerDesc(
+        op_type=int(spec.step_op_type),
+        act_type=int(ActType.NONE),
+        in_dtype=int(dtype_code),
+        w_dtype=int(DType.INT8),
+        out_dtype=int(out_dtype_field),
+        flags=int(LayerFlags.HW_ACCELERATED),
+        in_h=int(num_rows),
+        in_w=1,
+        in_c=int(cols),
+        out_h=int(num_rows),
+        out_w=1,
+        out_c=int(cols),
+        m_padded=int(num_rows),
+        n_padded=int(row_bytes),
+        k_padded=int(row_bytes),
+        kernel_packed=0,
+        in_arena_off=int(src_tensor.spans[0].byte_offset),
+        in2_arena_off=0,
+        out_arena_off=int(dst_tensor.spans[0].byte_offset),
+        weight_pkg_off=0,
+        epilogue_pkg_off=0,
+        pads_packed=0,
+        clamp_min=int(clamp_min),
+        clamp_max=int(clamp_max),
+        in_zp=int(zp_val),
+        out_zp=int(zp_val),
+        reserved0=0,
+        reserved1=0,
+        reserved2=0,
+        reserved3=0,
+        reserved4=0,
+        reserved5=0,
+    )
+
+
 def layout_normalize_full(
     graph_ir: GraphIR,
     lowered: LoweredProgram,
     *,
     padded_row_align_bytes: int | None = None,
     state_inout: str | tuple[str, str] | Sequence[str | tuple[str, str]] | None = None,
+    activation_placement: ActivationPlacementPlan | None = None,
+    placement_policy: ActivationPlacementPolicy | None = None,
 ) -> NormalizedPlan:
     """Full canonical v6 layout/quant/constants normalization for every lowered layer.
 
     Consumes WP2 ``LoweredProgram`` metadata (``effective_layers``, tensor input/output names,
-    source-op provenance, weight/epilogue blob ranges, entry prepack specs) and returns a
-    ``NormalizedPlan`` with all 6 v6 buffers, canonical tensors (IO/activation/weight/epilogue),
-    one ``NormalizedStep`` per lowered layer with closed step kind/engine/payload mapping and
+    source-op provenance, weight/epilogue blob ranges, entry prepack specs) and optionally an
+    ADR-0026 :class:`ActivationPlacementPlan` (or :class:`ActivationPlacementPolicy`).  Returns a
+    ``NormalizedPlan`` with canonical v6 buffers (6 slots, or 7 when slot 4 is ONCHIP and slot 6
+    is the DDR arena sibling), canonical tensors (IO/activation/staged ONCHIP shadows/weight/
+    epilogue), strict 1:1 ``NormalizedStep <-> OpRecord`` entries including any standalone pure-HW
+    single-descriptor ``COPY_2D`` staging steps (reusing ``OpType.SLICE``/``OpType.CONCAT``), and
     LCP2 ``CONSTANTS`` (weights, epilogue, params, aux, op_records, io_records).
     """
     if not isinstance(graph_ir, GraphIR):
         raise TypeError(f"graph_ir must be GraphIR, got {type(graph_ir).__name__}.")
     if not isinstance(lowered, LoweredProgram):
         raise TypeError(f"lowered must be LoweredProgram, got {type(lowered).__name__}.")
+    if activation_placement is not None and placement_policy is not None:
+        raise LayoutNormalizeError(
+            "Pass either activation_placement or placement_policy to layout_normalize_full, not both.",
+            code="INVALID_PLACEMENT",
+        )
+    if activation_placement is not None and not isinstance(activation_placement, ActivationPlacementPlan):
+        raise LayoutNormalizeError(
+            f"activation_placement must be ActivationPlacementPlan, got {type(activation_placement).__name__}.",
+            code="INVALID_PLACEMENT",
+        )
+    if placement_policy is not None and not isinstance(placement_policy, ActivationPlacementPolicy):
+        raise LayoutNormalizeError(
+            f"placement_policy must be ActivationPlacementPolicy, got {type(placement_policy).__name__}.",
+            code="INVALID_POLICY",
+        )
     hw_config = lowered.hw_config
     if not isinstance(hw_config, HardwareConfig):
         raise LayoutNormalizeError("Lowered program does not carry an explicit HardwareConfig.")
@@ -1793,6 +2330,53 @@ def layout_normalize_full(
             "io_records": tuple(ordered_io_records),
         }
 
+    # Optional ADR-0026 ActivationPlacementPlan integration (explicit opt-in via
+    # `activation_placement` or `placement_policy` so legacy callers stay bit-exact).
+    resolved_placement: ActivationPlacementPlan | None = None
+    placement_binding: dict[str, Any] | None = None
+    placement_alias_parent: dict[str, str] = {}
+    if placement_policy is not None:
+        resolved_placement = _reconstruct_placement_for_lowered(
+            graph_ir=graph_ir,
+            layers=layers,
+            layer_infos=layer_infos,
+            input_names=input_names,
+            output_names=output_names,
+            hw_config=hw_config,
+            state_ctx=state_ctx,
+            policy=placement_policy,
+        )
+    elif activation_placement is not None:
+        resolved_placement = activation_placement
+
+    if resolved_placement is not None:
+        placement_binding = _validate_and_bind_activation_placement(
+            placement=resolved_placement,
+            layers=layers,
+            layer_infos=layer_infos,
+            activation_specs=activation_specs,
+            io_activation_indices=io_activation_indices,
+            input_names=input_names,
+            output_names=output_names,
+            hw_config=hw_config,
+            state_ctx=state_ctx,
+        )
+        placement_alias_parent = dict(placement_binding["alias_parent"])
+        if placement_binding["effective_specs"]:
+            required_features |= int(HWFeature.POINTWISE)
+            if (required_features & ~int(hw_config.feature_mask)) != 0:
+                raise LayoutNormalizeError(
+                    f"Standalone COPY_2D staging requires HWFeature.POINTWISE outside target mask "
+                    f"0x{int(hw_config.feature_mask):X}.",
+                    code="MISSING_POINTWISE_FEATURE",
+                )
+        # Synchronize internal arena allocations from ActivationPlacementPlan so ONCHIP
+        # offsets, DDR slot 6 fallback, and capacity limits come from a single truth source.
+        synced_arena_plan = dict(arena_plan)
+        for tname, p_alloc in resolved_placement.tensor_allocations.items():
+            synced_arena_plan[str(tname)] = p_alloc
+        arena_plan = synced_arena_plan
+
     for info in layer_infos:
         for nm in info["input_names"]:
             if nm not in act_index_by_name:
@@ -1826,6 +2410,92 @@ def layout_normalize_full(
             act_index_by_name[out_nm] = len(activation_specs)
             activation_specs.append(spec)
 
+    # Create one ONCHIP slot-4 shadow activation tensor per staged graph-IO root.
+    staged_root_to_shadow_idx: dict[str, int] = {}
+    staged_root_to_spec: dict[str, StagingCopySpec] = {}
+    copy_in_by_orig_layer: dict[int, list[dict[str, Any]]] = {}
+    copy_out_by_orig_layer: dict[int, list[dict[str, Any]]] = {}
+    effective_staging_specs: tuple[StagingCopySpec, ...] = ()
+    if placement_binding is not None:
+        effective_staging_specs = tuple(placement_binding["effective_specs"])
+        for group_key, bucket in (
+            ("copy_in_items", copy_in_by_orig_layer),
+            ("copy_out_items", copy_out_by_orig_layer),
+        ):
+            for item in placement_binding[group_key]:
+                eff_spec: StagingCopySpec = item["spec"]
+                rname = str(item["root_name"])
+                ext_idx = int(item["ext_idx"])
+                ext_spec = activation_specs[ext_idx]
+                shadow_name = str(eff_spec.staged_tensor_name)
+                if shadow_name in act_index_by_name:
+                    raise LayoutNormalizeError(
+                        f"Staged ONCHIP shadow tensor name '{shadow_name}' collides with an existing tensor.",
+                        code="INVALID_PLACEMENT",
+                    )
+                ext_dtype = int(ext_spec["dtype"])
+                ext_eb = max(1, dtype_element_bytes(ext_dtype))
+                shadow_cols = int(ext_spec["cols"])
+                shadow_rows = int(eff_spec.num_rows)
+                shadow_stride = int(eff_spec.row_bytes)
+                shadow_span_len = max(int(eff_spec.aligned_bytes), int(eff_spec.total_bytes))
+                shadow_name_ref = name_table.add(
+                    shadow_name,
+                    f"onchip_stage_{len(activation_specs)}",
+                )
+                shadow_spec = {
+                    "kind": "activation",
+                    "ir_name": shadow_name,
+                    "display_name": shadow_name,
+                    "role": "activation",
+                    "slot": BUFFER_SLOT_ARENA,
+                    "offset": int(eff_spec.onchip_offset_bytes),
+                    "span_len": int(shadow_span_len),
+                    "rows": int(shadow_rows),
+                    "cols": int(shadow_cols),
+                    "dtype": int(ext_dtype),
+                    "packed4": False,
+                    "layout_kind": int(ps.LayoutKind.ONCHIP),
+                    "row_stride_bytes": int(shadow_stride),
+                    "elem_strides": (int(shadow_cols), 1),
+                    "byte_strides": (int(shadow_stride), int(ext_eb)),
+                    "valid_m": int(shadow_rows),
+                    "valid_n": int(shadow_cols),
+                    "valid_k": int(shadow_cols),
+                    "zp": int(ext_spec["zp"]),
+                    "scale_value": float(ext_spec["scale_value"]),
+                    "scale_rel": None,
+                    "quant_mode": int(ext_spec["quant_mode"]),
+                    "source_op_index": NORMALIZE_SOURCE_NONE,
+                    "name_ref": int(shadow_name_ref),
+                    "tile_blocked": False,
+                    "is_prepack": False,
+                    "hw_phys_span": int(eff_spec.total_bytes),
+                    "binding_index": None,
+                    "quant": None,
+                }
+                shadow_idx = len(activation_specs)
+                activation_specs.append(shadow_spec)
+                act_index_by_name[shadow_name] = shadow_idx
+                staged_root_to_shadow_idx[rname] = shadow_idx
+                staged_root_to_spec[rname] = eff_spec
+                stage_entry = {
+                    "kind": "stage",
+                    "spec": eff_spec,
+                    "root_name": rname,
+                    "ext_idx": int(ext_idx),
+                    "shadow_idx": int(shadow_idx),
+                }
+                bucket.setdefault(int(item["anchor_orig_i"]), []).append(stage_entry)
+        for anchor in copy_in_by_orig_layer:
+            copy_in_by_orig_layer[anchor].sort(
+                key=lambda e: (str(e["root_name"]), str(e["spec"].staged_tensor_name))
+            )
+        for anchor in copy_out_by_orig_layer:
+            copy_out_by_orig_layer[anchor].sort(
+                key=lambda e: (str(e["root_name"]), str(e["spec"].staged_tensor_name))
+            )
+
     # Intermediate activation placement: homogeneous graphs keep the canonical 6-slot plan
     # (slot 4 exclusively ONCHIP or exclusively DDR).  When the graph mixes pure-HW ONCHIP
     # roots with non-pure / CPU-fallback / capacity-excluded / host-scratch roots, slot 4
@@ -1842,10 +2512,23 @@ def layout_normalize_full(
         int(spec["layout_kind"]) != int(ps.LayoutKind.ONCHIP)
         for spec in arena_activation_specs
     )
-    lowered_scratch_bytes = int(getattr(lowered, "scratch_bytes", 0) or 0)
+    lowered_scratch_bytes = int(
+        resolved_placement.scratch_bytes
+        if resolved_placement is not None
+        else (getattr(lowered, "scratch_bytes", 0) or 0)
+    )
     used_arena_ddr_slot = bool(
         has_onchip_arena and (has_ddr_arena or lowered_scratch_bytes > 0)
     )
+    if (
+        resolved_placement is not None
+        and used_arena_ddr_slot
+        and not resolved_placement.policy.allow_slot6_ddr_sibling
+    ):
+        raise LayoutNormalizeError(
+            "Mixed ONCHIP slot 4 + DDR arena requires slot 6 sibling, which is disabled by policy.",
+            code="INVALID_BUFFER_SLOT",
+        )
     if used_arena_ddr_slot:
         for spec in arena_activation_specs:
             if int(spec["layout_kind"]) == int(ps.LayoutKind.ONCHIP):
@@ -2280,6 +2963,97 @@ def layout_normalize_full(
     if len(aux_image) != aux_size:
         raise LayoutNormalizeError("Internal aux image sizing failure.")
 
+    # Build ordered step schedule interleaving standalone COPY_2D staging steps around
+    # original lowered layers: COPY_IN immediately before first consumer, COPY_OUT
+    # immediately after producer.
+    scheduled_entries: list[dict[str, Any]] = []
+    used_step_names: set[str] = {str(ly.name) for ly in layers}
+    for orig_i in range(n_layers):
+        for st_item in copy_in_by_orig_layer.get(orig_i, ()):
+            eff_spec = st_item["spec"]
+            base_nm = f"__litenpu_copy2d_in_{eff_spec.root_name}"
+            step_nm = base_nm
+            suffix = 1
+            while step_nm in used_step_names:
+                step_nm = f"{base_nm}_{suffix}"
+                suffix += 1
+            used_step_names.add(step_nm)
+            step_idx = len(scheduled_entries)
+            s_nref = name_table.add(step_nm, f"stage_copy_{step_idx}")
+            sw_nref = name_table.add(f"{step_nm}.weight", f"stage_copy_{step_idx}.weight")
+            se_nref = name_table.add(f"{step_nm}.epilogue", f"stage_copy_{step_idx}.epilogue")
+            scheduled_entries.append({
+                "kind": "stage",
+                "spec": eff_spec,
+                "root_name": str(st_item["root_name"]),
+                "ext_idx": int(st_item["ext_idx"]),
+                "shadow_idx": int(st_item["shadow_idx"]),
+                "step_name": step_nm,
+                "name_ref": int(s_nref),
+                "weight_spec": _make_empty_const_tensor_spec(
+                    kind="weight",
+                    display_name=f"{step_nm}.weight",
+                    slot=BUFFER_SLOT_WEIGHTS,
+                    name_ref=int(sw_nref),
+                    step_index=step_idx,
+                ),
+                "epilogue_spec": _make_empty_const_tensor_spec(
+                    kind="epilogue",
+                    display_name=f"{step_nm}.epilogue",
+                    slot=BUFFER_SLOT_EPILOGUE,
+                    name_ref=int(se_nref),
+                    step_index=step_idx,
+                ),
+            })
+        scheduled_entries.append({
+            "kind": "orig",
+            "orig_i": int(orig_i),
+            "weight_spec": weight_specs[orig_i],
+            "epilogue_spec": epilogue_specs[orig_i],
+        })
+        for st_item in copy_out_by_orig_layer.get(orig_i, ()):
+            eff_spec = st_item["spec"]
+            base_nm = f"__litenpu_copy2d_out_{eff_spec.root_name}"
+            step_nm = base_nm
+            suffix = 1
+            while step_nm in used_step_names:
+                step_nm = f"{base_nm}_{suffix}"
+                suffix += 1
+            used_step_names.add(step_nm)
+            step_idx = len(scheduled_entries)
+            s_nref = name_table.add(step_nm, f"stage_copy_{step_idx}")
+            sw_nref = name_table.add(f"{step_nm}.weight", f"stage_copy_{step_idx}.weight")
+            se_nref = name_table.add(f"{step_nm}.epilogue", f"stage_copy_{step_idx}.epilogue")
+            scheduled_entries.append({
+                "kind": "stage",
+                "spec": eff_spec,
+                "root_name": str(st_item["root_name"]),
+                "ext_idx": int(st_item["ext_idx"]),
+                "shadow_idx": int(st_item["shadow_idx"]),
+                "step_name": step_nm,
+                "name_ref": int(s_nref),
+                "weight_spec": _make_empty_const_tensor_spec(
+                    kind="weight",
+                    display_name=f"{step_nm}.weight",
+                    slot=BUFFER_SLOT_WEIGHTS,
+                    name_ref=int(sw_nref),
+                    step_index=step_idx,
+                ),
+                "epilogue_spec": _make_empty_const_tensor_spec(
+                    kind="epilogue",
+                    display_name=f"{step_nm}.epilogue",
+                    slot=BUFFER_SLOT_EPILOGUE,
+                    name_ref=int(se_nref),
+                    step_index=step_idx,
+                ),
+            })
+
+    n_total_steps = len(scheduled_entries)
+    if n_total_steps > int(ps.LP_MAX_STEPS):
+        raise LayoutNormalizeError(
+            f"Total normalized steps {n_total_steps} exceeds LP_MAX_STEPS ({int(ps.LP_MAX_STEPS)})."
+        )
+
     # Region offsets (deterministic LCP2 canonical order, all 64B aligned).
     gemm_infos = [info for info in layer_infos if info["is_gemm_payload"]]
     for block_idx, info in enumerate(gemm_infos):
@@ -2287,7 +3061,7 @@ def layout_normalize_full(
     params_size = len(gemm_infos) * NORMALIZE_PARAMS_BLOCK_BYTES
     weights_region_size = dl.align_up_bytes(len(weights_blob), BUFFER_ALIGNMENT_BYTES)
     epilogue_region_size = dl.align_up_bytes(len(epilogue_blob), BUFFER_ALIGNMENT_BYTES)
-    op_records_size = n_layers * pp.OP_RECORD_BYTES
+    op_records_size = n_total_steps * pp.OP_RECORD_BYTES
     io_record_count = len(state_ctx["io_records"]) if state_ctx is not None else len(io_bindings)
     io_records_size = io_record_count * pp.V6_IO_RECORD_BYTES
     cursor = pp.CONSTANTS_HEADER_BYTES
@@ -2311,13 +3085,13 @@ def layout_normalize_full(
 
     # Build final TensorDesc objects in deterministic order.
     full_specs: list[dict[str, Any]] = list(activation_specs)
-    weight_tensor_indices: list[int] = []
-    epilogue_tensor_indices: list[int] = []
-    for i in range(n_layers):
-        weight_tensor_indices.append(len(full_specs))
-        full_specs.append(weight_specs[i])
-        epilogue_tensor_indices.append(len(full_specs))
-        full_specs.append(epilogue_specs[i])
+    step_weight_tensor_indices: list[int] = []
+    step_epilogue_tensor_indices: list[int] = []
+    for entry in scheduled_entries:
+        step_weight_tensor_indices.append(len(full_specs))
+        full_specs.append(entry["weight_spec"])
+        step_epilogue_tensor_indices.append(len(full_specs))
+        full_specs.append(entry["epilogue_spec"])
     if len(full_specs) > int(ps.LP_MAX_TENSORS):
         raise LayoutNormalizeError(
             f"Tensor count {len(full_specs)} exceeds LP_MAX_TENSORS ({int(ps.LP_MAX_TENSORS)})."
@@ -2438,6 +3212,7 @@ def layout_normalize_full(
 
     # Build normalized steps, GEMM payload blocks, OpRecords, and IO records.
     steps: list[NormalizedStep] = []
+    staging_step_indices_list: list[int] = []
     params_bytes = bytearray(params_size)
     io_records = (
         state_ctx["io_records"]
@@ -2449,21 +3224,165 @@ def layout_normalize_full(
         BUFFER_SLOT_ARENA_DDR if used_arena_ddr_slot else BUFFER_SLOT_ARENA
     )
 
-    for i, info in enumerate(layer_infos):
+    for step_idx, entry in enumerate(scheduled_entries):
+        w_idx = int(step_weight_tensor_indices[step_idx])
+        e_idx = int(step_epilogue_tensor_indices[step_idx])
+        w_span = tensors[w_idx].spans[0]
+        e_span = tensors[e_idx].spans[0]
+
+        if entry["kind"] == "stage":
+            eff_spec = entry["spec"]
+            is_copy_in = eff_spec.direction == StagingDirection.COPY_IN
+            src_idx = int(entry["ext_idx"]) if is_copy_in else int(entry["shadow_idx"])
+            dst_idx = int(entry["shadow_idx"]) if is_copy_in else int(entry["ext_idx"])
+            src_tensor = tensors[src_idx]
+            dst_tensor = tensors[dst_idx]
+            src_span = src_tensor.spans[0]
+            dst_span = dst_tensor.spans[0]
+            stage_desc = _build_staging_copy_layer_desc(
+                eff_spec,
+                src_tensor=src_tensor,
+                dst_tensor=dst_tensor,
+            )
+            try:
+                stage_op_record = pp.OpRecord.from_layer_desc(
+                    stage_desc,
+                    input_slot=int(src_span.buffer_slot),
+                    input2_slot=int(pp.OP_RECORD_SLOT_NONE),
+                    output_slot=int(dst_span.buffer_slot),
+                    weight_slot=BUFFER_SLOT_WEIGHTS,
+                    epilogue_slot=BUFFER_SLOT_EPILOGUE,
+                    reserved_slot=0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise LayoutNormalizeError(
+                    f"Staging COPY_2D step '{entry['step_name']}' cannot be encoded as OpRecord: {exc}",
+                    code="INVALID_PLACEMENT",
+                ) from exc
+            payload_offset = int(op_records_offset + step_idx * pp.OP_RECORD_BYTES)
+            payload_size = int(pp.OP_RECORD_BYTES)
+            payload_span = ps.MemorySpan(
+                buffer_slot=BUFFER_SLOT_PARAMS,
+                flags=0,
+                byte_offset=int(payload_offset),
+                byte_len=int(pp.OP_RECORD_BYTES),
+                reserved=0,
+            )
+            stage_accesses: list[ps.Access] = []
+            seen_stage_acc: set[tuple[int, int, int, int]] = set()
+
+            def _add_stage_access(slot: int, mode: int, off: int, length: int) -> None:
+                key = (int(slot), int(mode), int(off), int(length))
+                if key in seen_stage_acc:
+                    return
+                seen_stage_acc.add(key)
+                stage_accesses.append(ps.Access(
+                    buffer_slot=int(slot),
+                    mode=int(mode),
+                    flags=0,
+                    byte_offset=int(off),
+                    byte_len=int(length),
+                    reserved=0,
+                ))
+
+            for sp in src_tensor.spans:
+                _add_stage_access(sp.buffer_slot, int(ps.AccessMode.READ), sp.byte_offset, sp.byte_len)
+            for sp in tensors[w_idx].spans:
+                _add_stage_access(sp.buffer_slot, int(ps.AccessMode.READ), sp.byte_offset, sp.byte_len)
+            for sp in tensors[e_idx].spans:
+                _add_stage_access(sp.buffer_slot, int(ps.AccessMode.READ), sp.byte_offset, sp.byte_len)
+            _add_stage_access(
+                payload_span.buffer_slot,
+                int(ps.AccessMode.READ),
+                payload_span.byte_offset,
+                payload_span.byte_len,
+            )
+            for sp in dst_tensor.spans:
+                _add_stage_access(sp.buffer_slot, int(ps.AccessMode.WRITE), sp.byte_offset, sp.byte_len)
+
+            staging_step_indices_list.append(int(step_idx))
+            steps.append(NormalizedStep(
+                layer_index=int(step_idx),
+                source_op_index=NORMALIZE_SOURCE_NONE,
+                name=str(entry["step_name"]),
+                name_ref=int(entry["name_ref"]),
+                op_type=int(eff_spec.step_op_type),
+                step_kind=int(ps.StepKind.COMPUTE_HW),
+                engine_id=_engine_for_hw_op(eff_spec.step_op_type),
+                payload_kind=int(ps.PayloadKind.NONE),
+                payload_offset=int(payload_offset),
+                payload_size=int(payload_size),
+                op_record=stage_op_record,
+                layer_desc=stage_desc,
+                input_tensor_indices=(int(src_idx),),
+                input_spans=(src_span,),
+                input2_tensor_index=None,
+                output_tensor_index=int(dst_idx),
+                weight_tensor_index=int(w_idx),
+                epilogue_tensor_index=int(e_idx),
+                in_row_stride_bytes=int(src_tensor.row_stride_bytes),
+                out_row_stride_bytes=int(dst_tensor.row_stride_bytes),
+                in2_row_stride_bytes=0,
+                in_arena_offset=int(stage_desc.in_arena_off),
+                in2_arena_offset=0,
+                out_arena_offset=int(stage_desc.out_arena_off),
+                input_span=src_span,
+                input2_span=None,
+                output_span=dst_span,
+                weight_span=w_span,
+                epilogue_span=e_span,
+                payload_span=payload_span,
+                accesses=tuple(stage_accesses),
+                is_gemm_payload=False,
+                gemm_params=None,
+                gemm_payload_offset=0,
+                gemm_params_offset=0,
+                gemm_canonical_weight_offset=0,
+                gemm_canonical_weight_bytes=0,
+                gemm_canonical_epilogue_offset=0,
+                gemm_canonical_epilogue_count=0,
+                weight_hw_offset=0,
+                weight_hw_bytes=0,
+                epilogue_hw_offset=0,
+                epilogue_hw_bytes=0,
+                is_staging_copy=True,
+                staging_direction=str(eff_spec.direction.value),
+                staging_root_name=str(eff_spec.root_name),
+                staging_copy_spec=eff_spec,
+            ))
+            continue
+
+        i = int(entry["orig_i"])
+        info = layer_infos[i]
         layer = info["layer"]
         desc = info["desc"]
         op = info["op"]
         flags = int(info["flags"])
         is_hw = bool(info["is_hw"])
         in_names = info["input_names"]
-        in_idxs = tuple(int(act_index_by_name[nm]) for nm in in_names)
+        if staged_root_to_shadow_idx:
+            in_idxs = tuple(
+                int(staged_root_to_shadow_idx.get(
+                    resolve_alias_root(placement_alias_parent, nm),
+                    act_index_by_name[nm],
+                ))
+                for nm in in_names
+            )
+            out_root = resolve_alias_root(placement_alias_parent, info["output_name"])
+            out_stage_spec = staged_root_to_spec.get(out_root)
+            if out_stage_spec is not None and out_stage_spec.direction == StagingDirection.COPY_OUT:
+                out_idx = int(staged_root_to_shadow_idx[out_root])
+            else:
+                out_idx = int(act_index_by_name[info["output_name"]])
+        else:
+            in_idxs = tuple(int(act_index_by_name[nm]) for nm in in_names)
+            out_idx = int(act_index_by_name[info["output_name"]])
         if not in_idxs:
             raise LayoutNormalizeError(
                 f"Layer '{layer.name}' has no lowered input tensors."
             )
         primary_idx = int(in_idxs[0])
         input2_idx = int(in_idxs[1]) if len(in_idxs) >= 2 else None
-        out_idx = int(act_index_by_name[info["output_name"]])
         if op == OpType.FLATTEN_RESHAPE:
             # Recompute IN_PLACE_ALIAS against the final canonical tensor descriptors so
             # only byte-identical physical views skip the copy; padded-row/stride
@@ -2486,8 +3405,6 @@ def layout_normalize_full(
                 info["flags"] = int(new_flags)
                 flags = int(new_flags)
                 is_hw = bool(flags & int(LayerFlags.HW_ACCELERATED))
-        w_idx = int(weight_tensor_indices[i])
-        e_idx = int(epilogue_tensor_indices[i])
         in_spans = tuple(tensors[idx].spans[0] for idx in in_idxs)
         in_span = in_spans[0]
         in2_span = tensors[input2_idx].spans[0] if input2_idx is not None else None
@@ -2510,8 +3427,50 @@ def layout_normalize_full(
             if desc_updates:
                 desc = replace(desc, **desc_updates)
                 info["desc"] = desc
-        w_span = tensors[w_idx].spans[0]
-        e_span = tensors[e_idx].spans[0]
+        if resolved_placement is not None:
+            p_updates: dict[str, int] = {}
+            if int(desc.in_arena_off) != int(in_span.byte_offset):
+                p_updates["in_arena_off"] = int(in_span.byte_offset)
+            if (flags & int(LayerFlags.IM2COL_NEEDED)) != 0:
+                if int(desc.in2_arena_off) != int(resolved_placement.scratch_offset_bytes):
+                    p_updates["in2_arena_off"] = int(resolved_placement.scratch_offset_bytes)
+            elif input2_idx is not None and in2_span is not None:
+                if int(desc.in2_arena_off) != int(in2_span.byte_offset):
+                    p_updates["in2_arena_off"] = int(in2_span.byte_offset)
+            if int(desc.out_arena_off) != int(out_span.byte_offset):
+                p_updates["out_arena_off"] = int(out_span.byte_offset)
+            if (
+                op == OpType.WHERE_SELECT
+                and (int(desc.reserved0) & _WHERE_Y_SCALAR_FLAG) == 0
+                and len(in_idxs) >= 2
+            ):
+                y_off_val = int(tensors[in_idxs[-1]].spans[0].byte_offset) & 0xFFFFFFFF
+                if int(desc.pads_packed) != y_off_val:
+                    p_updates["pads_packed"] = y_off_val
+            onchip_space_mask = (
+                int(LAYER_SPACE_IN_ONCHIP)
+                | int(LAYER_SPACE_IN2_ONCHIP)
+                | int(LAYER_SPACE_OUT_ONCHIP)
+            )
+            new_out_dt = int(desc.out_dtype) & ~onchip_space_mask
+            if (
+                int(tensors[primary_idx].layout_kind) == int(ps.LayoutKind.ONCHIP)
+                and (flags & int(LayerFlags.IM2COL_NEEDED)) == 0
+            ):
+                new_out_dt |= int(LAYER_SPACE_IN_ONCHIP)
+            if (
+                input2_idx is not None
+                and (flags & int(LayerFlags.IM2COL_NEEDED)) == 0
+                and int(tensors[input2_idx].layout_kind) == int(ps.LayoutKind.ONCHIP)
+            ):
+                new_out_dt |= int(LAYER_SPACE_IN2_ONCHIP)
+            if int(tensors[out_idx].layout_kind) == int(ps.LayoutKind.ONCHIP):
+                new_out_dt |= int(LAYER_SPACE_OUT_ONCHIP)
+            if int(desc.out_dtype) != new_out_dt:
+                p_updates["out_dtype"] = int(new_out_dt)
+            if p_updates:
+                desc = replace(desc, **p_updates)
+                info["desc"] = desc
 
         if is_hw:
             step_kind = int(ps.StepKind.COMPUTE_HW)
@@ -2676,7 +3635,7 @@ def layout_normalize_full(
             gemm_canonical_epilogue_count = int(gparams.epilogue_count)
             gemm_params_offset_field = int(gemm_params_offset)
         else:
-            payload_offset = int(op_records_offset + i * pp.OP_RECORD_BYTES)
+            payload_offset = int(op_records_offset + step_idx * pp.OP_RECORD_BYTES)
             payload_size = int(pp.OP_RECORD_BYTES)
             gemm_payload_offset = 0
             gemm_params_offset = 0
@@ -2749,7 +3708,7 @@ def layout_normalize_full(
             )
 
         steps.append(NormalizedStep(
-            layer_index=int(i),
+            layer_index=int(step_idx),
             source_op_index=int(source_indices[i]),
             name=str(layer.name),
             name_ref=int(layer_name_refs[i]),
@@ -2844,6 +3803,17 @@ def layout_normalize_full(
                 if alloc_end > slot_max[slot]:
                     slot_max[slot] = alloc_end
     intermediate_end = 0
+    io_max_end = (
+        max((int(rec.arena_offset) + int(rec.byte_size) for rec in io_records), default=0)
+        if resolved_placement is not None
+        else 0
+    )
+    placement_arena_req = (
+        int(resolved_placement.total_arena_ddr_bytes)
+        if resolved_placement is not None
+        else 0
+    )
+    onchip_end = 0
     if used_arena_ddr_slot or has_onchip_arena:
         for spec in activation_specs:
             spec_slot = int(spec["slot"])
@@ -2853,7 +3823,7 @@ def layout_normalize_full(
             ):
                 intermediate_end = max(intermediate_end, int(spec["offset"]) + int(spec["span_len"]))
         arena_size = dl.align_up_bytes(
-            max(int(lowered.arena_bytes), int(intermediate_end)),
+            max(int(lowered.arena_bytes), int(placement_arena_req), int(intermediate_end), int(io_max_end)),
             BUFFER_ALIGNMENT_BYTES,
         )
         if arena_size < int(intermediate_end):
@@ -2865,14 +3835,17 @@ def layout_normalize_full(
                 f"arena_bytes expanded from lowered.arena_bytes={int(lowered.arena_bytes)} "
                 f"to {arena_size} to bound normalized DDR tensor spans."
             )
-        onchip_end = 0
         for spec in activation_specs:
             if (
                 int(spec["slot"]) == BUFFER_SLOT_ARENA and
                 int(spec["layout_kind"]) == int(ps.LayoutKind.ONCHIP)
             ):
                 onchip_end = max(onchip_end, int(spec["offset"]) + int(spec["span_len"]))
-        total_onchip_req = int(getattr(lowered, "onchip_bytes_used", 0) or 0)
+        total_onchip_req = (
+            int(resolved_placement.total_onchip_bytes)
+            if resolved_placement is not None
+            else int(getattr(lowered, "onchip_bytes_used", 0) or 0)
+        )
         arena_slot_size = dl.align_up_bytes(
             max(int(onchip_end), int(total_onchip_req), BUFFER_ALIGNMENT_BYTES),
             BUFFER_ALIGNMENT_BYTES,
@@ -2881,12 +3854,21 @@ def layout_normalize_full(
             raise LayoutNormalizeError(
                 f"ONCHIP slot size {arena_slot_size} cannot contain tensor span end {onchip_end}."
             )
+        if (
+            resolved_placement is not None
+            and arena_slot_size > int(hw_config.onchip_arena_bytes)
+        ):
+            raise LayoutNormalizeError(
+                f"ONCHIP slot 4 size {arena_slot_size} exceeds target onchip_arena_bytes="
+                f"{int(hw_config.onchip_arena_bytes)}.",
+                code="ONCHIP_CAPACITY_EXCEEDED",
+            )
     else:
         for spec in activation_specs:
             if int(spec["slot"]) == BUFFER_SLOT_ARENA:
                 intermediate_end = max(intermediate_end, int(spec["offset"]) + int(spec["span_len"]))
         arena_size = dl.align_up_bytes(
-            max(int(lowered.arena_bytes), int(intermediate_end)),
+            max(int(lowered.arena_bytes), int(placement_arena_req), int(intermediate_end), int(io_max_end)),
             BUFFER_ALIGNMENT_BYTES,
         )
         if arena_size < int(intermediate_end):
@@ -3035,8 +4017,12 @@ def layout_normalize_full(
         for step in steps_tuple
         if step.gemm_params is not None
     )
-    workspace_bytes = int(getattr(lowered, "scratch_bytes", 0) or 0)
-    total_onchip_bytes = int(getattr(lowered, "onchip_bytes_used", 0) or 0)
+    if resolved_placement is not None:
+        workspace_bytes = int(resolved_placement.scratch_bytes)
+        total_onchip_bytes = int(arena_slot_size) if has_onchip_arena else 0
+    else:
+        workspace_bytes = int(getattr(lowered, "scratch_bytes", 0) or 0)
+        total_onchip_bytes = int(getattr(lowered, "onchip_bytes_used", 0) or 0)
     return NormalizedPlan(
         graph_name=str(graph_ir.name or lowered.graph_name),
         hw_config=hw_config,
@@ -3064,6 +4050,9 @@ def layout_normalize_full(
         layout_warnings=tuple(layout_warnings),
         tile_blocked_tensor_names=tuple(dict.fromkeys(tile_blocked_names)),
         arena_ddr_slot=int(BUFFER_SLOT_ARENA_DDR if used_arena_ddr_slot else BUFFER_SLOT_ARENA),
+        activation_placement=resolved_placement,
+        staging_copy_specs=effective_staging_specs,
+        staging_step_indices=tuple(staging_step_indices_list),
     )
 
 

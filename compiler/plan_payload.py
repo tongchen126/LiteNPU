@@ -928,6 +928,31 @@ def parse_state_inout_spec(
     )
 
 
+ONCHIP_IO_STAGING_MODES: tuple[str, ...] = ("off", "auto", "force_m1")
+
+
+def parse_onchip_io_staging_mode(mode: str | None) -> str:
+    """Parse and validate an ADR-0026 ``--onchip-io-staging`` mode string.
+
+    Accepts ``None`` (normalized to ``"off"``) or one of ``"off"``, ``"auto"``,
+    ``"force_m1"`` (case-insensitive, surrounding whitespace ignored).
+    """
+    if mode is None:
+        return "off"
+    if not isinstance(mode, str):
+        raise ValueError(
+            f"onchip_io_staging must be one of {ONCHIP_IO_STAGING_MODES} or None, "
+            f"got {type(mode).__name__}."
+        )
+    norm = mode.strip().lower()
+    if norm not in ONCHIP_IO_STAGING_MODES:
+        raise ValueError(
+            f"Unsupported onchip_io_staging mode {mode!r}; expected one of "
+            f"{ONCHIP_IO_STAGING_MODES}."
+        )
+    return norm
+
+
 def validate_v6_io_records_state_inout(
     io_records: Sequence[V6IoRecord],
 ) -> V6IoRecord | None:
@@ -1526,6 +1551,8 @@ __all__ = [
     "unpack_io_records",
     "io_record_from_binding",
     "parse_state_inout_spec",
+    "ONCHIP_IO_STAGING_MODES",
+    "parse_onchip_io_staging_mode",
     "validate_v6_io_records_state_inout",
     "PAYLOAD_OP_KIND_GEMM",
     "PAYLOAD_FLAG_PER_CHANNEL",

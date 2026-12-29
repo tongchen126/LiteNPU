@@ -30,6 +30,7 @@ if importlib.util.find_spec("litenpu") is None:
 from litenpu.common import HWFeature, HardwareConfig, load_hw_config_from_dir
 from litenpu.compiler import capabilities as _capabilities
 from litenpu.compiler import geometry as _geometry
+from litenpu.compiler import plan_payload as _plan_payload
 from litenpu.compiler.packer import (
     build_metadata_dict,
     compile_onnx_to_package,
@@ -118,6 +119,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lanes-n",       default=None, type=int,      help="Hardware parallel output channel lanes (LANES_N).")
     parser.add_argument("--dma-bus-width", default=None, type=int, choices=[32, 64, 128, 256], help="DMA data bus width in bits.")
     parser.add_argument("--num-engines",   default=None, type=int,      help="Number of hardware tile engine instances.")
+    parser.add_argument("--onchip-arena-kb", default=None, type=int,    help="Optional per-core on-chip BRAM scratchpad size override in KiB (0 disables ONCHIP).")
+    parser.add_argument("--onchip-io-staging", default="off", choices=list(_plan_payload.ONCHIP_IO_STAGING_MODES), help="ADR-0026 graph-IO ONCHIP staging mode: 'off' (legacy default), 'auto' (M>1 single COPY_2D staging; M==1 gated to DDR), or 'force_m1' (opt-in M==1 staging).")
     parser.add_argument("--state-inout",   action="append", default=None, metavar="IN=OUT", help="Optional v0 STATE_INOUT pair mapping an ONNX input tensor to an ONNX output tensor (`IN=OUT`; at most one pair).")
     parser.add_argument("--quiet",         action="store_true",         help="Suppress JSON summary on stdout.")
     return parser
@@ -144,6 +147,12 @@ def main(argv: list[str] | None = None) -> int:
             overrides["dma_bus_width"] = args.dma_bus_width
         if args.num_engines is not None:
             overrides["num_engines"] = args.num_engines
+        if args.onchip_arena_kb is not None:
+            if args.onchip_arena_kb < 0:
+                raise ValueError(
+                    f"--onchip-arena-kb must be >= 0, got {args.onchip_arena_kb}."
+                )
+            overrides["onchip_arena_bytes"] = int(args.onchip_arena_kb) * 1024
         if args.features is not None:
             overrides["features"] = HWFeature.parse(args.features)
             overrides["supported_dtypes"] = None
@@ -170,6 +179,7 @@ def main(argv: list[str] | None = None) -> int:
             c_symbol_name         = args.c_symbol,
             strict_hw             = bool(args.strict_hw),
             state_inout           = args.state_inout,
+            onchip_io_staging     = args.onchip_io_staging,
         )
     except StrictHWError as exc:
         if args.diagnostics_json:
