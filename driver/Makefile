@@ -73,21 +73,45 @@ DIAG_SRC   := $(HERE)/tools/litenpu_diag.c
 DIAG_OBJ   := $(OBJ_DIR)/tool_litenpu_diag.o
 DIAG_BIN   := $(OUT_DIR)/litenpu_diag
 
-ORT_PLUGIN_SRC := $(REPO_ROOT)/adapters/onnxruntime/litenpu_ort_custom_op.c
+ORT_ADAPTER_DIR := $(REPO_ROOT)/adapters/onnxruntime
+
+ORT_PLUGIN_SRC := $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.c
 ORT_PLUGIN_OBJ := $(OBJ_DIR)/adapter_litenpu_ort_custom_op.o
 ORT_PLUGIN_SO  := $(OUT_DIR)/liblitenpu_ort.so
+
+ORT_PLUGIN_EP_CUSTOM_OBJ   := $(OBJ_DIR)/adapter_ep_litenpu_ort_custom_op.o
+ORT_PLUGIN_EP_EPC_OBJ      := $(OBJ_DIR)/adapter_ep_litenpu_ort_ep_context.o
+ORT_PLUGIN_EP_ALLOC_OBJ    := $(OBJ_DIR)/adapter_ep_litenpu_ort_ep_alloc.o
+ORT_PLUGIN_EP_TRANSFER_OBJ := $(OBJ_DIR)/adapter_ep_litenpu_ort_ep_transfer.o
+ORT_PLUGIN_EP_MAIN_OBJ     := $(OBJ_DIR)/adapter_ep_litenpu_ort_ep.o
+ORT_PLUGIN_EP_OBJS         := $(ORT_PLUGIN_EP_CUSTOM_OBJ) \
+                              $(ORT_PLUGIN_EP_EPC_OBJ) \
+                              $(ORT_PLUGIN_EP_ALLOC_OBJ) \
+                              $(ORT_PLUGIN_EP_TRANSFER_OBJ) \
+                              $(ORT_PLUGIN_EP_MAIN_OBJ)
+ORT_PLUGIN_EP_SO           := $(OUT_DIR)/liblitenpu_ort_ep.so
 
 ET_BACKEND_SRC := $(REPO_ROOT)/adapters/executorch/litenpu_et_backend.cpp
 ET_BACKEND_OBJ := $(OBJ_DIR)/adapter_litenpu_et_backend.o
 ET_BACKEND_LIB := $(OUT_DIR)/liblitenpu_et.a
 
-.PHONY: all tools ort_plugin et_backend adapters clean FORCE
+.PHONY: all tools ort_plugin ort_plugin_ep et_backend adapters clean FORCE
 
 all: $(LIB_STATIC) $(LIB_SHARED) $(DIAG_BIN)
 
 tools: $(DIAG_BIN)
 
 ort_plugin: $(ORT_PLUGIN_SO)
+
+ifeq ($(strip $(HAS_ORT_EP_API)),)
+ort_plugin_ep:
+	@printf '%s\n' \
+		"ERROR: ort_plugin_ep requires ONNX Runtime >= 1.23.0 C Plugin EP headers (onnxruntime_ep_c_api.h)." \
+		"       Set ORT_INCLUDE_DIR to an ORT >= 1.23.0 SDK include directory (or run 'source env.sh')." >&2
+	@exit 1
+else
+ort_plugin_ep: $(ORT_PLUGIN_EP_SO)
+endif
 
 et_backend: $(ET_BACKEND_LIB)
 
@@ -125,13 +149,32 @@ $(DIAG_OBJ): $(DIAG_SRC) | $(OBJ_DIR)
 $(DIAG_BIN): $(DIAG_OBJ) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) -O2 -o $@ $(DIAG_OBJ) -L$(OUT_DIR) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib' -llitenpu -pthread -lm $(EXTRA_LDFLAGS)
 
-$(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) $(REPO_ROOT)/adapters/onnxruntime/litenpu_ort_custom_op.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
-	$(CC) $(ADAPTER_CFLAGS) $(ORT_CFLAGS) -I$(REPO_ROOT)/adapters/onnxruntime -c $< -o $@
+$(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.h $(ORT_ADAPTER_DIR)/litenpu_ort_shared_core.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
+	$(CC) $(ADAPTER_CFLAGS) $(ORT_CFLAGS) -I$(ORT_ADAPTER_DIR) -c $< -o $@
 
 # `-z nodelete`: the plugin hands ORT pointers into its own `.data`/`.text` (`OrtCustomOp` descriptor, kernel
 # callbacks), so a host `dlclose()` must never unmap it while ORT (or its sessions) may still call back.
 $(ORT_PLUGIN_SO): $(ORT_PLUGIN_OBJ) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) $(LDFLAGS_SHARED) -Wl,-z,nodelete -Wl,-rpath,'$$ORIGIN' -o $@ $(ORT_PLUGIN_OBJ) -L$(OUT_DIR) -llitenpu
+
+$(ORT_PLUGIN_EP_CUSTOM_OBJ): $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.c $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.h $(ORT_ADAPTER_DIR)/litenpu_ort_shared_core.h $(ORT_ADAPTER_DIR)/litenpu_ort_ep_context.h $(ORT_ADAPTER_DIR)/_ep_context_gen.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
+	$(CC) $(ADAPTER_CFLAGS) $(ORT_CFLAGS) -DLITENPU_ORT_BUILD_PLUGIN_EP=1 -I$(ORT_ADAPTER_DIR) -c $< -o $@
+
+$(ORT_PLUGIN_EP_EPC_OBJ): $(ORT_ADAPTER_DIR)/litenpu_ort_ep_context.c $(ORT_ADAPTER_DIR)/litenpu_ort_ep_context.h $(ORT_ADAPTER_DIR)/_ep_context_gen.h $(HERE)/include/litenpu.h $(HERE)/include/litenpu_hw_info.h | $(OBJ_DIR)
+	$(CC) $(ADAPTER_CFLAGS) -fvisibility=hidden -I$(ORT_ADAPTER_DIR) -c $< -o $@
+
+$(ORT_PLUGIN_EP_ALLOC_OBJ): $(ORT_ADAPTER_DIR)/litenpu_ort_ep_alloc.c $(ORT_ADAPTER_DIR)/litenpu_ort_ep_alloc.h $(ORT_ADAPTER_DIR)/litenpu_ort_shared_core.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
+	$(CC) $(ADAPTER_CFLAGS) -fvisibility=hidden $(ORT_CFLAGS) -DLITENPU_ORT_BUILD_PLUGIN_EP=1 -I$(ORT_ADAPTER_DIR) -c $< -o $@
+
+$(ORT_PLUGIN_EP_TRANSFER_OBJ): $(ORT_ADAPTER_DIR)/litenpu_ort_ep_transfer.c $(ORT_ADAPTER_DIR)/litenpu_ort_ep_transfer.h $(ORT_ADAPTER_DIR)/litenpu_ort_shared_core.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
+	$(CC) $(ADAPTER_CFLAGS) -fvisibility=hidden $(ORT_CFLAGS) -DLITENPU_ORT_BUILD_PLUGIN_EP=1 -I$(ORT_ADAPTER_DIR) -c $< -o $@
+
+$(ORT_PLUGIN_EP_MAIN_OBJ): $(ORT_ADAPTER_DIR)/litenpu_ort_ep.c $(ORT_ADAPTER_DIR)/litenpu_ort_ep.h $(ORT_ADAPTER_DIR)/litenpu_ort_ep_alloc.h $(ORT_ADAPTER_DIR)/litenpu_ort_ep_transfer.h $(ORT_ADAPTER_DIR)/litenpu_ort_shared_core.h $(ORT_ADAPTER_DIR)/litenpu_ort_ep_context.h $(ORT_ADAPTER_DIR)/_ep_context_gen.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
+	$(CC) $(ADAPTER_CFLAGS) -fvisibility=hidden $(ORT_CFLAGS) -DLITENPU_ORT_BUILD_PLUGIN_EP=1 -I$(ORT_ADAPTER_DIR) -c $< -o $@
+
+# Never link `-lonnxruntime`: Plugin EP obtains OrtApi/OrtEpApi dynamically from CreateEpFactories(ort_api_base).
+$(ORT_PLUGIN_EP_SO): $(ORT_PLUGIN_EP_OBJS) $(LIB_SHARED) | $(OUT_DIR)
+	$(CC) $(LDFLAGS_SHARED) -Wl,-z,nodelete -Wl,-rpath,'$$ORIGIN' -o $@ $(ORT_PLUGIN_EP_OBJS) -L$(OUT_DIR) -llitenpu
 
 $(ET_BACKEND_OBJ): $(ET_BACKEND_SRC) | $(OBJ_DIR)
 	$(CXX) $(ADAPTER_CXXFLAGS) -c $< -o $@
@@ -140,4 +183,4 @@ $(ET_BACKEND_LIB): $(ET_BACKEND_OBJ) | $(OUT_DIR)
 	$(AR) rcs $@ $(ET_BACKEND_OBJ)
 
 clean:
-	$(RM) -rf $(ALL_OBJ_DIRS) $(MODE_STAMP) $(LIB_STATIC) $(LIB_SHARED) $(DIAG_BIN) $(ORT_PLUGIN_SO) $(ET_BACKEND_LIB)
+	$(RM) -rf $(ALL_OBJ_DIRS) $(MODE_STAMP) $(LIB_STATIC) $(LIB_SHARED) $(DIAG_BIN) $(ORT_PLUGIN_SO) $(ORT_PLUGIN_EP_SO) $(ET_BACKEND_LIB)

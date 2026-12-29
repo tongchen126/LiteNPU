@@ -77,6 +77,116 @@ from litenpu.demo.app_common.llm.qwen35_vision import (
     VisionTokenIds,
 )
 
+EXECUTION_PROVIDERS: tuple[str, ...] = ("custom_op", "plugin_ep")
+DEFAULT_EXECUTION_PROVIDER: str = "custom_op"
+LITENPU_EP_NAME: str = "LiteNPUExecutionProvider"
+
+try:
+    from litenpu.adapters.onnxruntime.run_ort_litenpu import (
+        create_litenpu_ort_session as _shared_create_litenpu_ort_session,
+        ensure_plugin_ep_registered as _shared_ensure_plugin_ep_registered,
+        resolve_ep_plugin_path as _shared_resolve_ep_plugin_path,
+    )
+except ImportError:
+    _shared_create_litenpu_ort_session = None  # type: ignore[assignment]
+    _shared_ensure_plugin_ep_registered = None  # type: ignore[assignment]
+    _shared_resolve_ep_plugin_path = None  # type: ignore[assignment]
+
+
+def _resolve_ep_plugin_path(
+    ep_plugin_so: Path | str | None = None,
+    *,
+    plugin_path: Path | str | None = None,
+    search_dirs: Sequence[Path | str] = (),
+) -> Path:
+    if _shared_resolve_ep_plugin_path is not None:
+        return _shared_resolve_ep_plugin_path(
+            ep_plugin_so, plugin_path=plugin_path, search_dirs=search_dirs
+        )
+    if ep_plugin_so is not None:
+        p = Path(ep_plugin_so)
+        if not p.is_file():
+            raise FileNotFoundError(f"ORT Plugin EP library not found: {p}")
+        return p
+    cands: list[Path] = []
+    if plugin_path is not None:
+        pp = Path(plugin_path)
+        if pp.name == "liblitenpu_ort_ep.so":
+            cands.append(pp)
+        cands.append(pp.parent / "liblitenpu_ort_ep.so")
+    for d in search_dirs:
+        if d is not None:
+            cands.append(Path(d) / "liblitenpu_ort_ep.so")
+    from litenpu.common import get_build_dir
+
+    cands.extend(
+        (
+            get_build_dir("stage3b_drv_x86", "liblitenpu_ort_ep.so"),
+            get_build_dir("driver", "liblitenpu_ort_ep.so"),
+            get_build_dir("ort_adapter", "liblitenpu_ort_ep.so"),
+            get_build_dir("demo_pcie_linux", "liblitenpu_ort_ep.so"),
+            get_build_dir("stage3b_mock", "liblitenpu_ort_ep.so"),
+        )
+    )
+    for cand in cands:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        "liblitenpu_ort_ep.so not found; pass --ep-plugin or build with `make -C driver ort_plugin_ep`."
+    )
+
+
+def _ensure_plugin_ep_registered(
+    ep_plugin_so: Path | str,
+    *,
+    provider_name: str = LITENPU_EP_NAME,
+) -> Any:
+    if _shared_ensure_plugin_ep_registered is not None:
+        return _shared_ensure_plugin_ep_registered(ep_plugin_so, provider_name=provider_name)
+    existing = [d for d in ort.get_ep_devices() if d.ep_name == provider_name]
+    if existing:
+        return existing[0]
+    p = Path(ep_plugin_so)
+    if not p.is_file():
+        raise FileNotFoundError(f"ORT Plugin EP library not found: {p}")
+    ort.register_execution_provider_library(provider_name, str(p.resolve()))
+    existing = [d for d in ort.get_ep_devices() if d.ep_name == provider_name]
+    if not existing:
+        raise RuntimeError(f"Registered '{provider_name}' but ort.get_ep_devices() found no device.")
+    return existing[0]
+
+
+def _create_plugin_ep_session(
+    model_path: Path,
+    *,
+    ep_plugin_so: Path,
+    ep_dev: Any,
+    device_uri: str,
+    engine_mask: int | str | None,
+    fallback_policy: str | None,
+    base_dir: Path,
+    sess_options: ort.SessionOptions,
+) -> ort.InferenceSession:
+    if _shared_create_litenpu_ort_session is not None:
+        return _shared_create_litenpu_ort_session(
+            model_path,
+            execution_provider="plugin_ep",
+            ep_plugin_path=ep_plugin_so,
+            ep_dev=ep_dev,
+            device_uri=device_uri,
+            engine_mask=engine_mask,
+            fallback_policy=fallback_policy,
+            base_dir=base_dir,
+            sess_options=sess_options,
+        )
+    opts: dict[str, str] = {"device_uri": str(device_uri), "base_dir": str(base_dir.resolve())}
+    if engine_mask is not None and str(engine_mask).strip():
+        opts["engine_mask"] = hex(engine_mask) if isinstance(engine_mask, int) else str(engine_mask).strip()
+    if fallback_policy is not None and str(fallback_policy).strip():
+        opts["fallback_policy"] = str(fallback_policy).strip()
+    sess_options.add_provider_for_devices([ep_dev], opts)
+    return ort.InferenceSession(str(model_path), sess_options=sess_options)
+
 
 # --------------------------------------------------------------------------- #
 # Token Sampling                                                              #
@@ -436,7 +546,7 @@ class LitenpuOrtRunner:
     def __init__(
         self,
         bundle_dir: Path,
-        plugin_so: Path,
+        plugin_so: Path | None,
         uri: str,
         *,
         intra_op_num_threads: int | None = None,
@@ -444,9 +554,37 @@ class LitenpuOrtRunner:
         enable_ort_profile: bool = False,
         ort_profile_dir: Path | None = None,
         use_host_iobinding: bool = False,
+        execution_provider: str = DEFAULT_EXECUTION_PROVIDER,
+        ep_plugin_so: Path | None = None,
+        engine_mask: int | str | None = None,
+        fallback_policy: str | None = None,
     ) -> None:
+        if execution_provider not in EXECUTION_PROVIDERS:
+            raise ValueError(
+                f"Unsupported execution_provider={execution_provider!r}; expected one of {EXECUTION_PROVIDERS}."
+            )
         self.bundle_dir = Path(bundle_dir)
-        self.plugin_so = Path(plugin_so)
+        self.execution_provider: str = str(execution_provider)
+        self.engine_mask: int | str | None = engine_mask
+        self.fallback_policy: str | None = fallback_policy
+        self.ep_dev: Any = None
+        if self.execution_provider == "custom_op":
+            if plugin_so is None:
+                raise ValueError("plugin_so is required when execution_provider='custom_op'.")
+            self.plugin_so: Path | None = Path(plugin_so)
+            self.ep_plugin_so: Path | None = None
+            self.lib_so = self.plugin_so.parent / "liblitenpu.so"
+        else:
+            self.plugin_so = Path(plugin_so) if plugin_so is not None else None
+            self.ep_plugin_so = _resolve_ep_plugin_path(
+                ep_plugin_so,
+                plugin_path=self.plugin_so,
+                search_dirs=(self.bundle_dir,),
+            )
+            cand_lib = self.ep_plugin_so.parent / "liblitenpu.so"
+            if not cand_lib.is_file() and self.plugin_so is not None:
+                cand_lib = self.plugin_so.parent / "liblitenpu.so"
+            self.lib_so = cand_lib
         self.uri = uri
         self.hw_dir: Path | None = Path(hw_dir) if hw_dir is not None else None
         self.enable_ort_profile: bool = bool(enable_ort_profile)
@@ -470,7 +608,6 @@ class LitenpuOrtRunner:
             if intra_op_num_threads is not None
             else min(4, os.cpu_count() or 1)
         )
-        self.lib_so = self.plugin_so.parent / "liblitenpu.so"
         self.manifest = json.loads((self.bundle_dir / "llm_manifest.json").read_text(encoding="utf-8"))
         self.lcfg = self.manifest["llm_config"]
         self.n_layers = int(self.lcfg["num_hidden_layers"])
@@ -514,8 +651,9 @@ class LitenpuOrtRunner:
         tele_before = query_device_telemetry(self.lib_so, self.uri)
         self._prev_uri = os.environ.get("LITENPU_DEVICE_URI")
         self._prev_pkg_dir = os.environ.get("LITENPU_ORT_PKG_DIR")
-        os.environ["LITENPU_DEVICE_URI"] = self.uri
-        os.environ["LITENPU_ORT_PKG_DIR"] = str(self.bundle_dir / "pkgs")
+        if self.execution_provider == "custom_op":
+            os.environ["LITENPU_DEVICE_URI"] = self.uri
+            os.environ["LITENPU_ORT_PKG_DIR"] = str(self.bundle_dir / "pkgs")
         try:
             return self._enter_open(tele_before)
         except Exception:
@@ -606,12 +744,28 @@ class LitenpuOrtRunner:
         so.inter_op_num_threads = 1
         if self.enable_ort_profile:
             self._configure_ort_profiling(so)
-        so.register_custom_ops_library(str(self.plugin_so))
-        self.sess = ort.InferenceSession(
-            str(self.bundle_dir / "model.onnx"),
-            sess_options=so,
-            providers=["CPUExecutionProvider"],
-        )
+        model_path = self.bundle_dir / "model.onnx"
+        if self.execution_provider == "plugin_ep":
+            assert self.ep_plugin_so is not None
+            resolved_model_path = model_path.resolve()
+            self.ep_dev = _ensure_plugin_ep_registered(self.ep_plugin_so)
+            self.sess = _create_plugin_ep_session(
+                resolved_model_path,
+                ep_plugin_so=self.ep_plugin_so,
+                ep_dev=self.ep_dev,
+                device_uri=self.uri,
+                engine_mask=self.engine_mask,
+                fallback_policy=self.fallback_policy,
+                base_dir=resolved_model_path.parent,
+                sess_options=so,
+            )
+        else:
+            so.register_custom_ops_library(str(self.plugin_so))
+            self.sess = ort.InferenceSession(
+                str(model_path),
+                sess_options=so,
+                providers=["CPUExecutionProvider"],
+            )
         self.load_s = time.monotonic() - t0
         self.out_names = [o.name for o in self.sess.get_outputs()]
         out_name_to_idx = {nm: idx for idx, nm in enumerate(self.out_names)}
@@ -1433,6 +1587,8 @@ class LitenpuOrtRunner:
                 self.manifest.get("estimated_vram_1x_bytes", 0) / (1024 * 1024), 2
             ),
         }
+        if self.execution_provider == "plugin_ep":
+            result["execution_provider"] = "plugin_ep"
         if self.vision_encoder is not None:
             result["vision_model"] = self.vision_encoder.model_path.name
             result["vision_model_load_s"] = round(self.vision_encoder.load_s, 3)
@@ -1583,6 +1739,8 @@ class LitenpuOrtRunner:
                 self.manifest.get("estimated_vram_1x_bytes", 0) / (1024 * 1024), 2
             ),
         }
+        if self.execution_provider == "plugin_ep":
+            result["execution_provider"] = "plugin_ep"
         if self.hw_fingerprint is not None:
             result["hw_fingerprint"] = self.hw_fingerprint
         hw_tele = summarize_hw_telemetry_delta(
@@ -1603,7 +1761,7 @@ LitenpuLlmRunner = LitenpuOrtRunner
 
 def generate_text(
     bundle_dir: Path,
-    plugin_so: Path,
+    plugin_so: Path | None,
     uri: str,
     prompt: str,
     *,
@@ -1622,6 +1780,10 @@ def generate_text(
     enable_ort_profile: bool = False,
     ort_profile_dir: Path | None = None,
     use_host_iobinding: bool = False,
+    execution_provider: str = DEFAULT_EXECUTION_PROVIDER,
+    ep_plugin_so: Path | None = None,
+    engine_mask: int | str | None = None,
+    fallback_policy: str | None = None,
 ) -> dict[str, Any]:
     """Convenience single-prompt wrapper around `LitenpuOrtRunner`."""
     with LitenpuOrtRunner(
@@ -1632,6 +1794,10 @@ def generate_text(
         enable_ort_profile=enable_ort_profile,
         ort_profile_dir=ort_profile_dir,
         use_host_iobinding=use_host_iobinding,
+        execution_provider=execution_provider,
+        ep_plugin_so=ep_plugin_so,
+        engine_mask=engine_mask,
+        fallback_policy=fallback_policy,
     ) as runner:
         return runner.generate(
             prompt,
@@ -1720,7 +1886,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Run exported/rewritten LiteNPU W4A8 LLM bundle via pure ONNX Runtime."
     )
     p.add_argument("--bundle-dir", type=Path, required=True, help="Exported bundle directory (model.onnx, pkgs/, llm_manifest.json).")
-    p.add_argument("--plugin", type=Path, required=True, help="Path to liblitenpu_ort.so.")
+    p.add_argument(
+        "--execution-provider",
+        choices=EXECUTION_PROVIDERS,
+        default=DEFAULT_EXECUTION_PROVIDER,
+        help="Execution backend: custom_op (default, liblitenpu_ort.so) or plugin_ep (LiteNPUExecutionProvider, liblitenpu_ort_ep.so).",
+    )
+    p.add_argument("--plugin", type=Path, default=None, help="Path to liblitenpu_ort.so (required when --execution-provider=custom_op).")
+    p.add_argument(
+        "--ep-plugin",
+        type=Path,
+        default=None,
+        help="Path to liblitenpu_ort_ep.so (when --execution-provider=plugin_ep; auto-resolves sibling/bundle/build dir if omitted).",
+    )
+    p.add_argument(
+        "--engine-mask",
+        type=str,
+        default=None,
+        help="Optional engine bitmask forwarded to LiteNPUExecutionProvider (e.g. 0x1, 0x3).",
+    )
+    p.add_argument(
+        "--fallback-policy",
+        choices=("disabled", "auto_cpu", "force_cpu", "inherit"),
+        default=None,
+        help="Optional fallback policy forwarded to LiteNPUExecutionProvider.",
+    )
     p.add_argument("--hw-dir", type=Path, default=None, help="Optional HW build directory for --verify-hw-parity.")
     p.add_argument("--uri", type=str, default="npu://", help="LiteNPU device URI (default: npu://).")
     p.add_argument("--prompt", type=str, action="append", default=None, help="Prompt string (repeatable).")
@@ -1802,6 +1992,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional path to save benchmark JSON metrics & hardware fingerprint report.",
     )
     args = p.parse_args(argv)
+    if args.execution_provider == "custom_op" and args.plugin is None:
+        p.error("--plugin is required when --execution-provider=custom_op.")
     if args.image and args.raw_prompt:
         p.error("--image cannot be combined with --raw-prompt.")
     if args.image_max_pixels is not None and int(args.image_max_pixels) <= 0:
@@ -1818,6 +2010,8 @@ def main(argv: list[str] | None = None) -> int:
         "uri": args.uri,
         "runs": [],
     }
+    if args.execution_provider == "plugin_ep":
+        report["execution_provider"] = "plugin_ep"
     if args.image:
         report["image_paths"] = [sanitize_telemetry_path(p) for p in args.image]
         for raw_image in args.image:
@@ -1831,9 +2025,18 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
 
     if args.verify_hw_parity:
+        parity_plugin = (
+            args.plugin
+            if args.plugin is not None
+            else _resolve_ep_plugin_path(
+                args.ep_plugin,
+                plugin_path=args.plugin,
+                search_dirs=(args.bundle_dir,),
+            )
+        )
         print(f"[parity] Checking 0-ULP hardware parity on {args.uri}...", flush=True)
         parity = verify_bundle_hw_parity(
-            args.bundle_dir, args.plugin, args.hw_dir, args.uri, max_layers_check=args.parity_layers
+            args.bundle_dir, parity_plugin, args.hw_dir, args.uri, max_layers_check=args.parity_layers
         )
         report["hw_parity"] = parity
         print(f"[parity] {parity}", flush=True)
@@ -1863,6 +2066,10 @@ def main(argv: list[str] | None = None) -> int:
         enable_ort_profile=bool(args.ort_profile),
         ort_profile_dir=eff_profile_dir,
         use_host_iobinding=bool(args.host_iobinding),
+        execution_provider=args.execution_provider,
+        ep_plugin_so=args.ep_plugin,
+        engine_mask=args.engine_mask,
+        fallback_policy=args.fallback_policy,
     ) as runner:
         if args.image:
             if template_spec.family != "chatml":

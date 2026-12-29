@@ -7,15 +7,17 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 
-"""Partition a quantized ONNX model and execute via real ONNX Runtime + `liblitenpu_ort.so`."""
+"""Partition a quantized ONNX model and execute via real ONNX Runtime (`custom_op` or `plugin_ep`)."""
 
 from __future__ import annotations
 
 import argparse
 from copy import deepcopy
 import importlib.util
+import os
 from pathlib import Path
 import sys
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import onnx
@@ -78,6 +80,24 @@ def _resolve_hw_config(csr_csv: Path | None) -> HardwareConfig:
     return HardwareConfig(features=HWFeature.CNN, onchip_arena_bytes=65536)
 
 
+EXECUTION_PROVIDERS: tuple[str, ...] = ("custom_op", "plugin_ep")
+DEFAULT_EXECUTION_PROVIDER: str = "custom_op"
+LITENPU_EP_NAME: str = _ep_context.epc.EPC_SOURCE_CANONICAL
+
+_ORT_TYPE_STR_TO_NP: dict[str, type[np.generic]] = {
+    "tensor(float)": np.float32,
+    "tensor(float16)": np.float16,
+    "tensor(double)": np.float64,
+    "tensor(int8)": np.int8,
+    "tensor(uint8)": np.uint8,
+    "tensor(int16)": np.int16,
+    "tensor(uint16)": np.uint16,
+    "tensor(int32)": np.int32,
+    "tensor(int64)": np.int64,
+    "tensor(bool)": np.bool_,
+}
+
+
 def _resolve_plugin_path(plugin_arg: Path | None) -> Path:
     if plugin_arg is not None:
         if not plugin_arg.is_file():
@@ -88,6 +108,7 @@ def _resolve_plugin_path(plugin_arg: Path | None) -> Path:
         get_build_dir("ort_adapter", "liblitenpu_ort.so"),
         get_build_dir("driver", "liblitenpu_ort.so"),
         get_build_dir("demo_pcie_linux", "liblitenpu_ort.so"),
+        get_build_dir("stage3b_mock", "liblitenpu_ort.so"),
     )
     for cand in candidates:
         if cand.is_file():
@@ -95,6 +116,232 @@ def _resolve_plugin_path(plugin_arg: Path | None) -> Path:
     raise FileNotFoundError(
         "liblitenpu_ort.so not found; pass --plugin or build with `make -C driver ort_plugin`."
     )
+
+
+def resolve_ep_plugin_path(
+    ep_plugin_arg: Path | str | None = None,
+    *,
+    plugin_path: Path | str | None = None,
+    search_dirs: Sequence[Path | str] = (),
+) -> Path:
+    """Resolve `liblitenpu_ort_ep.so` explicitly, as a sibling of `--plugin`, or under build dirs."""
+    if ep_plugin_arg is not None:
+        p = Path(ep_plugin_arg)
+        if not p.is_file():
+            raise FileNotFoundError(f"ORT Plugin EP library not found: {p}")
+        return p
+
+    candidates: list[Path] = []
+    if plugin_path is not None:
+        pp = Path(plugin_path)
+        if pp.name == "liblitenpu_ort_ep.so":
+            candidates.append(pp)
+        candidates.append(pp.parent / "liblitenpu_ort_ep.so")
+    for raw_dir in search_dirs:
+        if raw_dir is not None:
+            candidates.append(Path(raw_dir) / "liblitenpu_ort_ep.so")
+    candidates.extend(
+        (
+            get_build_dir("stage3b_drv_x86", "liblitenpu_ort_ep.so"),
+            get_build_dir("driver", "liblitenpu_ort_ep.so"),
+            get_build_dir("ort_adapter", "liblitenpu_ort_ep.so"),
+            get_build_dir("demo_pcie_linux", "liblitenpu_ort_ep.so"),
+            get_build_dir("stage3b_mock", "liblitenpu_ort_ep.so"),
+        )
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        "liblitenpu_ort_ep.so not found; pass --ep-plugin or build with `make -C driver ort_plugin_ep`."
+    )
+
+
+def ensure_plugin_ep_registered(
+    ep_plugin_path: Path | str,
+    *,
+    provider_name: str = LITENPU_EP_NAME,
+) -> Any:
+    """Idempotently register `liblitenpu_ort_ep.so` in ORT >= 1.23 and return its `OrtEpDevice`."""
+    if not hasattr(ort, "get_ep_devices") or not hasattr(ort, "register_execution_provider_library"):
+        raise RuntimeError(
+            f"ONNX Runtime {getattr(ort, '__version__', 'unknown')} does not expose Plugin EP APIs "
+            "(get_ep_devices / register_execution_provider_library); ORT >= 1.23.0 is required."
+        )
+    existing = [d for d in ort.get_ep_devices() if d.ep_name == provider_name]
+    if existing:
+        return existing[0]
+
+    ep_path = Path(ep_plugin_path)
+    if not ep_path.is_file():
+        raise FileNotFoundError(f"ORT Plugin EP library not found: {ep_path}")
+    ort.register_execution_provider_library(provider_name, str(ep_path.resolve()))
+    existing = [d for d in ort.get_ep_devices() if d.ep_name == provider_name]
+    if not existing:
+        raise RuntimeError(
+            f"Registered Plugin EP library '{ep_path.name}' as '{provider_name}', "
+            "but ort.get_ep_devices() returned no matching OrtEpDevice."
+        )
+    return existing[0]
+
+
+def build_plugin_ep_provider_options(
+    *,
+    device_uri: str | None = None,
+    engine_mask: int | str | None = None,
+    fallback_policy: str | None = None,
+    base_dir: Path | str | None = None,
+) -> dict[str, str]:
+    """Build canonical provider-option dictionary accepted by `litenpu_ort_ep.c`."""
+    opts: dict[str, str] = {}
+    if device_uri is not None and str(device_uri).strip():
+        opts["device_uri"] = str(device_uri).strip()
+    if engine_mask is not None:
+        if isinstance(engine_mask, bool):
+            raise ValueError("engine_mask must be an int or string, not bool.")
+        if isinstance(engine_mask, int):
+            opts["engine_mask"] = hex(engine_mask)
+        elif str(engine_mask).strip():
+            opts["engine_mask"] = str(engine_mask).strip()
+    if fallback_policy is not None and str(fallback_policy).strip():
+        opts["fallback_policy"] = str(fallback_policy).strip()
+    if base_dir is not None and str(base_dir).strip():
+        opts["base_dir"] = str(Path(base_dir).resolve())
+    return opts
+
+
+def create_litenpu_ort_session(
+    model_or_bytes: Path | str | bytes,
+    *,
+    execution_provider: str = DEFAULT_EXECUTION_PROVIDER,
+    plugin_path: Path | str | None = None,
+    ep_plugin_path: Path | str | None = None,
+    ep_dev: Any = None,
+    device_uri: str | None = None,
+    engine_mask: int | str | None = None,
+    fallback_policy: str | None = None,
+    base_dir: Path | str | None = None,
+    sess_options: ort.SessionOptions | None = None,
+    graph_optimization_level: Any = None,
+    provider_name: str = LITENPU_EP_NAME,
+    search_dirs: Sequence[Path | str] = (),
+) -> ort.InferenceSession:
+    """Create an `ort.InferenceSession` configured for LiteNPU `custom_op` or `plugin_ep`."""
+    if execution_provider not in EXECUTION_PROVIDERS:
+        raise ValueError(
+            f"Unsupported execution_provider={execution_provider!r}; expected one of {EXECUTION_PROVIDERS}."
+        )
+
+    so = sess_options if sess_options is not None else ort.SessionOptions()
+    if graph_optimization_level is not None:
+        so.graph_optimization_level = graph_optimization_level
+    elif sess_options is None:
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+
+    src: str | bytes = str(model_or_bytes) if isinstance(model_or_bytes, Path) else model_or_bytes
+
+    if execution_provider == "custom_op":
+        plug = _resolve_plugin_path(Path(plugin_path) if plugin_path is not None else None)
+        so.register_custom_ops_library(str(plug))
+        prev_uri = os.environ.get("LITENPU_DEVICE_URI")
+        if device_uri is not None:
+            os.environ["LITENPU_DEVICE_URI"] = str(device_uri)
+        try:
+            return ort.InferenceSession(src, sess_options=so, providers=["CPUExecutionProvider"])
+        finally:
+            if device_uri is not None:
+                if prev_uri is None:
+                    os.environ.pop("LITENPU_DEVICE_URI", None)
+                else:
+                    os.environ["LITENPU_DEVICE_URI"] = prev_uri
+
+    # Plugin EP mode (`LiteNPUExecutionProvider`)
+    resolved_dev = ep_dev
+    if resolved_dev is None:
+        ep_so = resolve_ep_plugin_path(
+            ep_plugin_path,
+            plugin_path=plugin_path,
+            search_dirs=search_dirs,
+        )
+        resolved_dev = ensure_plugin_ep_registered(ep_so, provider_name=provider_name)
+
+    eff_base_dir: Path | str | None = base_dir
+    if eff_base_dir is None and isinstance(model_or_bytes, (Path, str)):
+        eff_base_dir = Path(model_or_bytes).resolve().parent
+
+    eff_uri = device_uri if device_uri is not None else os.environ.get("LITENPU_DEVICE_URI")
+    provider_opts = build_plugin_ep_provider_options(
+        device_uri=eff_uri,
+        engine_mask=engine_mask,
+        fallback_policy=fallback_policy,
+        base_dir=eff_base_dir,
+    )
+    so.add_provider_for_devices([resolved_dev], provider_opts)
+    return ort.InferenceSession(src, sess_options=so)
+
+
+def run_session_with_device_iobinding(
+    sess: ort.InferenceSession,
+    ep_dev: Any,
+    out_names: Sequence[str],
+    feeds: Mapping[str, np.ndarray],
+    *,
+    expected_out_shapes: Mapping[str, Sequence[int]] | None = None,
+) -> list[np.ndarray]:
+    """Execute a Plugin EP session using canonical ORT >= 1.23 Device `IoBinding`."""
+    mi = ep_dev.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
+    iob = sess.io_binding()
+
+    kept_in_refs: list[tuple[Any, Any]] = []
+    for name, raw_arr in feeds.items():
+        arr = np.ascontiguousarray(raw_arr)
+        ov_cpu = ort.OrtValue.ortvalue_from_numpy(arr)
+        ov_in = ort.OrtValue.ortvalue_from_shape_and_type(
+            list(arr.shape), arr.dtype, memory_info=mi
+        )
+        ort.copy_tensors([ov_cpu], [ov_in])
+        iob.bind_ortvalue_input(name, ov_in)
+        kept_in_refs.append((ov_cpu, ov_in))
+
+    out_meta_map = {o.name: o for o in sess.get_outputs()}
+    bound_outputs: list[tuple[str, Any | None]] = []
+    has_cpu_fallback_out = False
+    for out_name in out_names:
+        om = out_meta_map[out_name]
+        out_dtype = _ORT_TYPE_STR_TO_NP.get(str(om.type), np.float32)
+        concrete_shape: list[int] | None = None
+        if expected_out_shapes is not None and out_name in expected_out_shapes:
+            concrete_shape = [int(d) for d in expected_out_shapes[out_name]]
+        else:
+            raw_dims = list(getattr(om, "shape", None) or ())
+            if raw_dims and all(
+                isinstance(d, (int, np.integer)) and not isinstance(d, bool) and int(d) > 0
+                for d in raw_dims
+            ):
+                concrete_shape = [int(d) for d in raw_dims]
+        if concrete_shape is not None:
+            ov_out = ort.OrtValue.ortvalue_from_shape_and_type(
+                concrete_shape, out_dtype, memory_info=mi
+            )
+            iob.bind_ortvalue_output(out_name, ov_out)
+            bound_outputs.append((out_name, ov_out))
+        else:
+            iob.bind_output(out_name, device_type="cpu")
+            bound_outputs.append((out_name, None))
+            has_cpu_fallback_out = True
+
+    sess.run_with_iobinding(iob)
+
+    cpu_copies = list(iob.copy_outputs_to_cpu()) if has_cpu_fallback_out else []
+    results: list[np.ndarray] = []
+    for idx, (_out_name, ov_out) in enumerate(bound_outputs):
+        if ov_out is not None:
+            results.append(np.asarray(ov_out.numpy()))
+        else:
+            results.append(np.asarray(cpu_copies[idx]))
+    # Keep input OrtValues alive until after run_with_iobinding + readback complete.
+    del kept_in_refs
+    return results
 
 
 def _build_mixed_cnn_prelu_ort_compat() -> tuple[onnx.ModelProto, np.ndarray]:
@@ -363,6 +610,15 @@ def _emulate_subgraph_node_fp32(
         return [arr for arr in out_slots if arr is not None]
 
     pkg_bytes = _extract_pkg_bytes(node)
+    return _emulate_single_pkg_with_row_strip(pkg_bytes, in_arrays, hw_cfg, output_dtypes=output_dtypes)
+
+
+def _emulate_single_pkg_with_row_strip(
+    pkg_bytes: bytes,
+    in_arrays: list[np.ndarray],
+    hw_cfg: HardwareConfig,
+    output_dtypes: list[int] | None = None,
+) -> list[np.ndarray]:
     # Handle ROW_STRIP 2D/3D dynamic rows across single or multiple row-aligned inputs
     # (package compiled with M=1, runtime inputs have matching M>1 leading rows).
     emu_probe = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
@@ -412,12 +668,113 @@ def _emulate_subgraph_node_fp32(
     return _emulate_subgraph_fp32(pkg_bytes, in_arrays, hw_cfg, output_dtypes=output_dtypes)
 
 
+def _emulate_ep_context_node_fp32(
+    node: onnx.NodeProto,
+    in_arrays: list[np.ndarray],
+    hw_cfg: HardwareConfig,
+    output_dtypes: list[int] | None = None,
+    *,
+    model_dir: Path | None = None,
+) -> list[np.ndarray]:
+    parsed = _ep_context.load_ep_context_from_node(
+        node,
+        expected_hw_config=hw_cfg,
+        model_dir=model_dir,
+        verify_external_sidecars=(model_dir is not None),
+    )
+    vt = parsed.variant_table
+    blobs_by_idx = {b.blob_index: b.pkg_bytes for b in parsed.blobs}
+
+    def _variant_pkg(v: Any) -> bytes:
+        if v.pkg_bytes is not None:
+            return bytes(v.pkg_bytes)
+        if v.blob_index in blobs_by_idx:
+            return bytes(blobs_by_idx[v.blob_index])
+        if model_dir is not None and v.sidecar_path:
+            return (Path(model_dir).resolve() / v.sidecar_path).read_bytes()
+        raise ValueError(f"Unable to resolve v6 package bytes for EPContext node {node.name!r}")
+
+    if vt.num_shards >= 2:
+        n_node_outs = len(node.output)
+        out_slots: list[np.ndarray | None] = [None] * n_node_outs
+        sliced_parts: dict[int, list[tuple[int, int, int, np.ndarray]]] = {}
+        by_shard: dict[int, list[Any]] = {}
+        for v in vt.variants:
+            by_shard.setdefault(int(v.shard_index), []).append(v)
+        for s_idx in range(int(vt.num_shards)):
+            s_vars = by_shard.get(s_idx, [])
+            if not s_vars:
+                raise ValueError(f"Missing variant for shard {s_idx} on EPContext node {node.name!r}")
+            s_bytes = _variant_pkg(s_vars[0])
+            i0, i1 = int(vt.shard_in_offsets[s_idx]), int(vt.shard_in_offsets[s_idx + 1])
+            s_ins = [in_arrays[int(idx)] for idx in vt.shard_in_indices[i0:i1]]
+            o0, o1 = int(vt.shard_out_offsets[s_idx]), int(vt.shard_out_offsets[s_idx + 1])
+            s_out_dtypes = [
+                output_dtypes[int(vt.out_map[k].out_idx)]
+                if (output_dtypes is not None and int(vt.out_map[k].out_idx) < len(output_dtypes))
+                else int(TensorProto.FLOAT)
+                for k in range(o0, o1)
+            ]
+            s_outs = _emulate_single_pkg_with_row_strip(s_bytes, s_ins, hw_cfg, output_dtypes=s_out_dtypes)
+            for local_j, k in enumerate(range(o0, o1)):
+                om = vt.out_map[k]
+                if int(om.mode) == OUT_MAP_WHOLE:
+                    out_slots[int(om.out_idx)] = s_outs[local_j]
+                else:
+                    sliced_parts.setdefault(int(om.out_idx), []).append(
+                        (int(om.slice_offset), int(om.slice_length), int(om.axis), s_outs[local_j])
+                    )
+        for node_out_idx, parts in sliced_parts.items():
+            parts.sort(key=lambda t: t[0])
+            axis = parts[0][2]
+            out_slots[node_out_idx] = np.ascontiguousarray(np.concatenate([p[3] for p in parts], axis=axis))
+        return [arr for arr in out_slots if arr is not None]
+
+    chosen = vt.variants[0]
+    if len(vt.variants) > 1 and in_arrays:
+        in0 = np.asarray(in_arrays[0])
+        if in0.ndim in (2, 3):
+            in_rows = int(in0.shape[0]) if in0.ndim == 2 else int(in0.shape[0] * in0.shape[1])
+            exact = [v for v in vt.variants if int(v.m_val) == in_rows]
+            if exact:
+                chosen = exact[0]
+            else:
+                dec = [v for v in vt.variants if int(v.m_val) == 1]
+                if dec:
+                    chosen = dec[0]
+    return _emulate_single_pkg_with_row_strip(_variant_pkg(chosen), in_arrays, hw_cfg, output_dtypes=output_dtypes)
+
+
+def _is_litenpu_emulatable_node(node: onnx.NodeProto) -> bool:
+    return (
+        (node.domain == LITENPU_CUSTOM_OP_DOMAIN and node.op_type == LITENPU_CUSTOM_OP_NAME)
+        or _ep_context.is_litenpu_ep_context_node(node)
+    )
+
+
+def _emulate_litenpu_node_fp32(
+    node: onnx.NodeProto,
+    in_arrays: list[np.ndarray],
+    hw_cfg: HardwareConfig,
+    output_dtypes: list[int] | None = None,
+    *,
+    model_dir: Path | None = None,
+) -> list[np.ndarray]:
+    if _ep_context.is_litenpu_ep_context_node(node):
+        return _emulate_ep_context_node_fp32(
+            node, in_arrays, hw_cfg, output_dtypes=output_dtypes, model_dir=model_dir
+        )
+    return _emulate_subgraph_node_fp32(node, in_arrays, hw_cfg, output_dtypes=output_dtypes)
+
+
 def emulate_partitioned_model_reference(
     part_model: onnx.ModelProto,
     feeds: dict[str, np.ndarray],
     hw_cfg: HardwareConfig,
+    *,
+    model_dir: Path | None = None,
 ) -> list[np.ndarray]:
-    """Compute exact 0-ULP reference by emulating `LiteNPUSubgraph` nodes + ORT CPU EP for remaining nodes."""
+    """Compute exact 0-ULP reference by emulating LiteNPU CustomOp/EPContext nodes + ORT CPU EP for remaining nodes."""
     vi_map = {
         vi.name: deepcopy(vi)
         for vi in (
@@ -458,19 +815,17 @@ def emulate_partitioned_model_reference(
                 raise KeyError(f"Graph output {o.name!r} is not produced by any node, input, or initializer.")
         return outs_
 
-    custom_nodes = [
-        n
-        for n in part_model.graph.node
-        if n.domain == LITENPU_CUSTOM_OP_DOMAIN and n.op_type == LITENPU_CUSTOM_OP_NAME
-    ]
-    if len(part_model.graph.node) == 1 and len(custom_nodes) == 1:
-        cn = custom_nodes[0]
+    litenpu_nodes = [n for n in part_model.graph.node if _is_litenpu_emulatable_node(n)]
+    if len(part_model.graph.node) == 1 and len(litenpu_nodes) == 1:
+        cn = litenpu_nodes[0]
         cn_inputs = [
             env_tensors[name] if name in env_tensors else numpy_helper.to_array(init_map[name])
             for name in cn.input
         ]
         out_dtypes = [_vi_elem_type(o) for o in cn.output]
-        outs = _emulate_subgraph_node_fp32(cn, cn_inputs, hw_cfg, output_dtypes=out_dtypes)
+        outs = _emulate_litenpu_node_fp32(
+            cn, cn_inputs, hw_cfg, output_dtypes=out_dtypes, model_dir=model_dir
+        )
         for oname, arr in zip(cn.output, outs):
             env_tensors[oname] = arr
         return _collect_graph_outputs()
@@ -550,7 +905,7 @@ def emulate_partitioned_model_reference(
     nodes = list(part_model.graph.node)
     pending_cpu: list[onnx.NodeProto] = []
     for idx, node in enumerate(nodes):
-        if node.domain == LITENPU_CUSTOM_OP_DOMAIN and node.op_type == LITENPU_CUSTOM_OP_NAME:
+        if _is_litenpu_emulatable_node(node):
             if pending_cpu:
                 chunk_outs = _chunk_needed_outputs(pending_cpu, nodes[idx:])
                 _run_cpu_chunk(pending_cpu, chunk_outs)
@@ -560,7 +915,9 @@ def emulate_partitioned_model_reference(
                 for n in node.input
             ]
             out_dtypes = [_vi_elem_type(o) for o in node.output]
-            sub_outs = _emulate_subgraph_node_fp32(node, in_arrs, hw_cfg, output_dtypes=out_dtypes)
+            sub_outs = _emulate_litenpu_node_fp32(
+                node, in_arrs, hw_cfg, output_dtypes=out_dtypes, model_dir=model_dir
+            )
             for oname, arr in zip(node.output, sub_outs):
                 env_tensors[oname] = arr
                 _ensure_vi(oname, arr)
@@ -578,9 +935,21 @@ def emulate_partitioned_model_reference(
 _emulate_partitioned_model_reference = emulate_partitioned_model_reference
 
 
+class _ExplicitOutputFormatAction(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_output_format_explicit", True)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Partition an ONNX QDQ model and execute it via ONNX Runtime + liblitenpu_ort.so."
+        description="Partition an ONNX QDQ model and execute it via ONNX Runtime (`custom_op` or `plugin_ep`)."
     )
     src = p.add_mutually_exclusive_group()
     src.add_argument("--mixed", action="store_true", help="Run built-in mixed Conv+Relu+Flatten+Gemm + CPU PRelu model.")
@@ -597,7 +966,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override fallback policy (default: disabled for --mixed/--model, auto_cpu for --default-mnist).",
     )
+    p.add_argument(
+        "--execution-provider",
+        choices=EXECUTION_PROVIDERS,
+        default=DEFAULT_EXECUTION_PROVIDER,
+        help="Execution backend: custom_op (default, liblitenpu_ort.so) or plugin_ep (LiteNPUExecutionProvider, liblitenpu_ort_ep.so).",
+    )
     p.add_argument("--plugin", type=Path, default=None, help="Path to liblitenpu_ort.so.")
+    p.add_argument(
+        "--ep-plugin",
+        type=Path,
+        default=None,
+        help="Path to liblitenpu_ort_ep.so (when --execution-provider=plugin_ep; auto-resolves sibling/build dir if omitted).",
+    )
+    p.add_argument(
+        "--engine-mask",
+        type=str,
+        default=None,
+        help="Optional engine bitmask forwarded to LiteNPUExecutionProvider (e.g. 0x1, 0x3).",
+    )
+    p.add_argument(
+        "--device-iobinding",
+        action="store_true",
+        default=False,
+        help="With --execution-provider=plugin_ep, execute via ORT >= 1.23 Device IoBinding (DEVICE_ONLY BOs).",
+    )
     p.add_argument("--csr-csv", type=Path, default=None, help="Path to SoC csr.csv or build dir.")
     p.add_argument("--samples", type=int, default=8, help="Number of samples for --default-mnist (default: 8).")
     p.add_argument("--embed-uri", action="store_true", help="Embed device_uri attribute directly on LiteNPUSubgraph.")
@@ -619,6 +1012,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--output-format",
         choices=_ep_context.OUTPUT_FORMATS,
         default=_ep_context.DEFAULT_OUTPUT_FORMAT,
+        action=_ExplicitOutputFormatAction,
         help="Partitioned subgraph output format: custom_op (default) or epcontext (standard com.microsoft::EPContext).",
     )
     p.add_argument(
@@ -633,12 +1027,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    import os
-
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
     hw_cfg = _resolve_hw_config(args.csr_csv)
+    execution_provider = str(args.execution_provider)
     output_format = _ep_context.normalize_output_format(args.output_format)
+    output_format_explicit = bool(getattr(args, "_output_format_explicit", False))
     ep_embed_mode = _ep_context.validate_embed_mode(args.ep_embed_mode)
+
+    if execution_provider == "custom_op" and args.device_iobinding:
+        parser.error("--device-iobinding requires --execution-provider plugin_ep.")
+    if execution_provider == "plugin_ep":
+        if output_format_explicit and output_format == "custom_op":
+            parser.error(
+                "--execution-provider plugin_ep cannot be combined with --output-format custom_op; "
+                "omit --output-format or pass --output-format epcontext."
+            )
+        output_format = "epcontext"
 
     if args.model is not None:
         base_model = onnx.load(str(args.model))
@@ -654,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
         policy = args.fallback_policy or "disabled"
         mode = "mixed"
 
-    if output_format == "epcontext":
+    if execution_provider == "custom_op" and output_format == "epcontext":
         ep_sidecar_dir: Path | None = None
         if ep_embed_mode == 0:
             ep_sidecar_dir = (
@@ -695,40 +1100,107 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    plugin_path = _resolve_plugin_path(args.plugin)
-    part_model = partition_onnx_for_litenpu(
-        base_model,
-        hw_config=hw_cfg,
-        fallback_policy=policy,
-        device_uri=args.uri if args.embed_uri else None,
-        parallel_profile=args.parallel_profile,
-        num_cores=args.num_cores,
-        hw_dir=args.csr_csv,
-    )
-    custom_nodes = [
-        n
-        for n in part_model.graph.node
-        if n.domain == LITENPU_CUSTOM_OP_DOMAIN and n.op_type == LITENPU_CUSTOM_OP_NAME
-    ]
-    if not custom_nodes:
-        print(f"Error: no {LITENPU_CUSTOM_OP_NAME} nodes partitioned (fallback_policy={policy}).", file=sys.stderr)
-        return 1
+    ep_dev: Any = None
+    ep_sidecar_dir = None
+    if execution_provider == "plugin_ep":
+        existing_ep_nodes = [n for n in base_model.graph.node if _ep_context.is_litenpu_ep_context_node(n)]
+        if existing_ep_nodes:
+            part_model = base_model
+            ep_nodes = existing_ep_nodes
+            ep_sidecar_dir = args.model.resolve().parent if args.model is not None else args.work_dir
+        else:
+            if ep_embed_mode == 0:
+                ep_sidecar_dir = (
+                    args.save_partitioned.parent
+                    if args.save_partitioned is not None
+                    else args.work_dir
+                )
+                ep_sidecar_dir.mkdir(parents=True, exist_ok=True)
+            part_model = partition_onnx_for_litenpu(
+                base_model,
+                hw_config=hw_cfg,
+                fallback_policy=policy,
+                parallel_profile=args.parallel_profile,
+                num_cores=args.num_cores,
+                hw_dir=args.csr_csv,
+                output_format="epcontext",
+                ep_embed_mode=ep_embed_mode,
+                ep_sidecar_dir=ep_sidecar_dir,
+            )
+            ep_nodes = [n for n in part_model.graph.node if _ep_context.is_litenpu_ep_context_node(n)]
+        if not ep_nodes:
+            print(f"Error: no EPContext nodes partitioned (fallback_policy={policy}).", file=sys.stderr)
+            return 1
+        for ep_nd in ep_nodes:
+            _ep_context.load_ep_context_from_node(
+                ep_nd,
+                expected_hw_config=hw_cfg,
+                model_dir=ep_sidecar_dir,
+                verify_external_sidecars=(ep_sidecar_dir is not None),
+            )
+        if args.save_partitioned is not None:
+            args.save_partitioned.parent.mkdir(parents=True, exist_ok=True)
+            onnx.save(part_model, str(args.save_partitioned))
 
-    if args.save_partitioned is not None:
-        args.save_partitioned.parent.mkdir(parents=True, exist_ok=True)
-        onnx.save(part_model, str(args.save_partitioned))
+        ep_plugin_path = resolve_ep_plugin_path(args.ep_plugin, plugin_path=args.plugin)
+        ep_dev = ensure_plugin_ep_registered(ep_plugin_path)
+        uri_label = args.uri or os.environ.get("LITENPU_DEVICE_URI") or "auto"
+        model_src: Path | bytes = (
+            args.save_partitioned if args.save_partitioned is not None else part_model.SerializeToString()
+        )
+        sess = create_litenpu_ort_session(
+            model_src,
+            execution_provider="plugin_ep",
+            ep_plugin_path=ep_plugin_path,
+            ep_dev=ep_dev,
+            device_uri=args.uri,
+            engine_mask=args.engine_mask,
+            fallback_policy=policy,
+            base_dir=ep_sidecar_dir,
+            graph_optimization_level=ort.GraphOptimizationLevel.ORT_DISABLE_ALL,
+        )
+        active_nodes = ep_nodes
+    else:
+        plugin_path = _resolve_plugin_path(args.plugin)
+        part_model = partition_onnx_for_litenpu(
+            base_model,
+            hw_config=hw_cfg,
+            fallback_policy=policy,
+            device_uri=args.uri if args.embed_uri else None,
+            parallel_profile=args.parallel_profile,
+            num_cores=args.num_cores,
+            hw_dir=args.csr_csv,
+        )
+        custom_nodes = [
+            n
+            for n in part_model.graph.node
+            if n.domain == LITENPU_CUSTOM_OP_DOMAIN and n.op_type == LITENPU_CUSTOM_OP_NAME
+        ]
+        if not custom_nodes:
+            print(f"Error: no {LITENPU_CUSTOM_OP_NAME} nodes partitioned (fallback_policy={policy}).", file=sys.stderr)
+            return 1
 
-    if args.uri is not None:
-        os.environ["LITENPU_DEVICE_URI"] = args.uri
-    uri_label = args.uri or os.environ.get("LITENPU_DEVICE_URI") or "auto"
-    sess_opts = ort.SessionOptions()
-    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    sess_opts.register_custom_ops_library(str(plugin_path))
-    sess = ort.InferenceSession(
-        part_model.SerializeToString(),
-        sess_options=sess_opts,
-        providers=["CPUExecutionProvider"],
-    )
+        if args.save_partitioned is not None:
+            args.save_partitioned.parent.mkdir(parents=True, exist_ok=True)
+            onnx.save(part_model, str(args.save_partitioned))
+
+        if args.uri is not None:
+            os.environ["LITENPU_DEVICE_URI"] = args.uri
+        uri_label = args.uri or os.environ.get("LITENPU_DEVICE_URI") or "auto"
+        sess_opts = ort.SessionOptions()
+        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        sess_opts.register_custom_ops_library(str(plugin_path))
+        sess = ort.InferenceSession(
+            part_model.SerializeToString(),
+            sess_options=sess_opts,
+            providers=["CPUExecutionProvider"],
+        )
+        active_nodes = custom_nodes
+
+    def _run_sess(out_names_: Sequence[str], feeds_: Mapping[str, np.ndarray]) -> list[np.ndarray]:
+        if execution_provider == "plugin_ep" and args.device_iobinding:
+            return run_session_with_device_iobinding(sess, ep_dev, out_names_, feeds_)
+        return [np.asarray(v) for v in sess.run(list(out_names_), dict(feeds_))]
 
     if mode == "mnist":
         with np.load(golden_npz) as gz:
@@ -742,8 +1214,10 @@ def main(argv: list[str] | None = None) -> int:
         agree_qdq = 0
         for idx in range(xs.shape[0]):
             x_one = np.ascontiguousarray(xs[idx : idx + 1], dtype=np.float32)
-            got = np.asarray(sess.run([out_name], {in_name: x_one})[0], dtype=np.float32)
-            ref = emulate_partitioned_model_reference(part_model, {in_name: x_one}, hw_cfg)[0]
+            got = np.asarray(_run_sess([out_name], {in_name: x_one})[0], dtype=np.float32)
+            ref = emulate_partitioned_model_reference(
+                part_model, {in_name: x_one}, hw_cfg, model_dir=ep_sidecar_dir
+            )[0]
             try:
                 diff = _max_abs_diff_checked(got, ref)
             except ValueError as exc:
@@ -759,11 +1233,19 @@ def main(argv: list[str] | None = None) -> int:
                 args.save_io_dir.mkdir(parents=True, exist_ok=True)
                 (args.save_io_dir / "in_0.bin").write_bytes(x_one.tobytes())
                 (args.save_io_dir / "ref_0.bin").write_bytes(np.ascontiguousarray(ref, dtype=np.float32).tobytes())
-        print(
-            f"[run_ort_litenpu] mode=mnist uri={uri_label} samples={xs.shape[0]} "
-            f"acc={correct}/{xs.shape[0]} qdq_agree={agree_qdq}/{xs.shape[0]} "
-            f"max_abs_diff={max_diff:.9g}"
-        )
+        if execution_provider == "plugin_ep":
+            print(
+                f"[run_ort_litenpu] mode=mnist execution_provider=plugin_ep "
+                f"iobinding={'device' if args.device_iobinding else 'cpu'} uri={uri_label} "
+                f"samples={xs.shape[0]} acc={correct}/{xs.shape[0]} qdq_agree={agree_qdq}/{xs.shape[0]} "
+                f"max_abs_diff={max_diff:.9g}"
+            )
+        else:
+            print(
+                f"[run_ort_litenpu] mode=mnist uri={uri_label} samples={xs.shape[0]} "
+                f"acc={correct}/{xs.shape[0]} qdq_agree={agree_qdq}/{xs.shape[0]} "
+                f"max_abs_diff={max_diff:.9g}"
+            )
         return 0 if max_diff == 0.0 else 2
 
     if mode == "mixed":
@@ -792,8 +1274,8 @@ def main(argv: list[str] | None = None) -> int:
                 feeds[vi.name] = rng.uniform(-1.0, 1.0, size=dims).astype(np.float32)
 
     out_names = [o.name for o in part_model.graph.output]
-    got_list = sess.run(out_names, feeds)
-    ref_list = emulate_partitioned_model_reference(part_model, feeds, hw_cfg)
+    got_list = _run_sess(out_names, feeds)
+    ref_list = emulate_partitioned_model_reference(part_model, feeds, hw_cfg, model_dir=ep_sidecar_dir)
 
     max_diff = 0.0
     for out_idx, (got, ref) in enumerate(zip(got_list, ref_list)):
@@ -811,11 +1293,19 @@ def main(argv: list[str] | None = None) -> int:
         for i, ref in enumerate(ref_list):
             (args.save_io_dir / f"ref_{i}.bin").write_bytes(np.ascontiguousarray(ref).tobytes())
 
-    cpu_nodes = [n.op_type for n in part_model.graph.node if n.domain != LITENPU_CUSTOM_OP_DOMAIN]
-    print(
-        f"[run_ort_litenpu] mode={mode} uri={uri_label} custom_ops={len(custom_nodes)} "
-        f"cpu_ops={cpu_nodes} max_abs_diff={max_diff:.9g}"
-    )
+    if execution_provider == "plugin_ep":
+        cpu_nodes = [n.op_type for n in part_model.graph.node if not _ep_context.is_litenpu_ep_context_node(n)]
+        print(
+            f"[run_ort_litenpu] mode={mode} execution_provider=plugin_ep "
+            f"iobinding={'device' if args.device_iobinding else 'cpu'} uri={uri_label} "
+            f"ep_context_nodes={len(active_nodes)} cpu_ops={cpu_nodes} max_abs_diff={max_diff:.9g}"
+        )
+    else:
+        cpu_nodes = [n.op_type for n in part_model.graph.node if n.domain != LITENPU_CUSTOM_OP_DOMAIN]
+        print(
+            f"[run_ort_litenpu] mode={mode} uri={uri_label} custom_ops={len(active_nodes)} "
+            f"cpu_ops={cpu_nodes} max_abs_diff={max_diff:.9g}"
+        )
     return 0 if max_diff == 0.0 else 2
 
 

@@ -68,3 +68,34 @@ HAS_ORT_CXX := $(shell printf '%s\n' \
   '#else' \
   '#error missing' \
   '#endif' | $(CXX) $(ORT_CXXFLAGS) -E -x c++ - >/dev/null 2>&1 && echo 1)
+
+HAS_ORT_EP_API := $(shell printf '%s\n' \
+  '#include <stdbool.h>' \
+  '#include <stddef.h>' \
+  '#include <stdint.h>' \
+  '#if defined(__has_include)' \
+  '#  if __has_include(<onnxruntime_ep_c_api.h>) && __has_include(<onnxruntime_c_api.h>)' \
+  '#    include <onnxruntime_c_api.h>' \
+  '#  elif __has_include(<onnxruntime/onnxruntime_ep_c_api.h>) && __has_include(<onnxruntime/onnxruntime_c_api.h>)' \
+  '#    include <onnxruntime/onnxruntime_c_api.h>' \
+  '#  else' \
+  '#    error missing onnxruntime_ep_c_api.h' \
+  '#  endif' \
+  '#else' \
+  '#  include <onnxruntime_c_api.h>' \
+  '#endif' \
+  '#if !defined(ORT_API_VERSION) || (ORT_API_VERSION < 23)' \
+  '#  error ORT_API_VERSION < 23' \
+  '#endif' \
+  'static void _litenpu_ort_ep_probe(const OrtApiBase *b) {' \
+  '  const OrtApi *a = b->GetApi(ORT_API_VERSION);' \
+  '  const OrtEpApi *e = a->GetEpApi();' \
+  '  CreateEpApiFactoriesFn cf = (CreateEpApiFactoriesFn)0;' \
+  '  ReleaseEpApiFactoryFn rf = (ReleaseEpApiFactoryFn)0;' \
+  '  OrtEpFactory f; OrtEp ep; OrtDataTransferImpl dt; OrtNodeComputeInfo nci;' \
+  '  f.ort_version_supported = ORT_API_VERSION; f.CreateAllocator = 0; f.ReleaseAllocator = 0; f.CreateDataTransfer = 0;' \
+  '  ep.ort_version_supported = ORT_API_VERSION; ep.GetCapability = 0; ep.Compile = 0; ep.CreateAllocator = 0;' \
+  '  dt.ort_version_supported = ORT_API_VERSION; dt.CanCopy = 0; dt.CopyTensors = 0;' \
+  '  nci.ort_version_supported = ORT_API_VERSION; nci.CreateState = 0; nci.Compute = 0; nci.ReleaseState = 0;' \
+  '  (void)e; (void)cf; (void)rf; (void)f; (void)ep; (void)dt; (void)nci;' \
+  '}' | $(CC) $(ORT_CFLAGS) -std=gnu99 -fsyntax-only -x c - >/dev/null 2>&1 && echo 1)

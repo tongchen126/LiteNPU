@@ -59,7 +59,7 @@ RUNNER_C    := $(OUT_DIR)/ort_plugin_runner_c
 RUNNER_CPP  := $(OUT_DIR)/ort_runner
 EPC_OBJ     := $(OBJ_DIR)/litenpu_ort_ep_context.o
 
-.PHONY: all plugin runner_c runner_cpp ep_context_validator clean
+.PHONY: all plugin plugin_ep runner_c runner_cpp ep_context_validator clean
 
 all: plugin runner_c $(if $(HAS_ORT_CXX),runner_cpp)
 
@@ -70,6 +70,11 @@ plugin:
 	$(MAKE) -C $(REPO_ROOT)/driver OUT_DIR="$(DRV_DIR)" CC="$(CC)" AR="$(AR)" \
 		ORT_INCLUDE_DIR="$(ORT_INCLUDE_DIR)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" \
 		EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all ort_plugin
+
+plugin_ep:
+	$(MAKE) -C $(REPO_ROOT)/driver OUT_DIR="$(DRV_DIR)" CC="$(CC)" AR="$(AR)" \
+		ORT_INCLUDE_DIR="$(ORT_INCLUDE_DIR)" EXTRA_CFLAGS="$(EXTRA_CFLAGS)" \
+		EXTRA_LDFLAGS="$(EXTRA_LDFLAGS)" all ort_plugin_ep
 
 runner_c: $(RUNNER_C)
 

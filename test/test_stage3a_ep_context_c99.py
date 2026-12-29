@@ -2257,20 +2257,54 @@ class TestStage3AEpContextC99(unittest.TestCase):
         doc = json.loads(raw_text)
 
         self.assertEqual(doc["stage"], "stage3b")
-        self.assertEqual(doc["status"], "BLOCKED/DEFERRED")
-        self.assertIs(doc["sdk_gate_satisfied"], False)
         self.assertEqual(doc["required_min_ort_version"], "1.23.0")
         self.assertIs(doc["uncompilable_skeleton_written"], False)
-        self.assertIs(doc["claims_3b_verified"], False)
+        self.assertIsInstance(doc["claims_3b_verified"], bool)
 
-        c_probe = doc["host_c_sdk_probe"]
-        self.assertEqual(c_probe["ort_api_version"], 21)
-        self.assertIs(c_probe["onnxruntime_ep_c_api_h_present"], False)
-        for sym in ("OrtEpFactory", "CreateEpFactories", "OrtEp", "OrtDataTransferImpl"):
-            self.assertEqual(c_probe["symbol_probe_results"][sym], "MISSING")
+        status = doc["status"]
+        self.assertIn(status, ("BLOCKED/DEFERRED", "UNBLOCKED"))
 
-        py_probe = doc["python_ort_wheel_probe"]
-        self.assertIs(py_probe["has_c_headers"], False)
+        if status == "BLOCKED/DEFERRED":
+            self.assertIs(doc["sdk_gate_satisfied"], False)
+            self.assertIs(doc["claims_3b_verified"], False)
+
+            c_probe = doc["host_c_sdk_probe"]
+            self.assertEqual(c_probe["ort_api_version"], 21)
+            self.assertIs(c_probe["onnxruntime_ep_c_api_h_present"], False)
+            for sym in ("OrtEpFactory", "CreateEpFactories", "OrtEp", "OrtDataTransferImpl"):
+                self.assertEqual(c_probe["symbol_probe_results"][sym], "MISSING")
+
+            py_probe = doc["python_ort_wheel_probe"]
+            self.assertIs(py_probe["has_c_headers"], False)
+        else:
+            # Post-3B UNBLOCKED record: strict schema & compile-probe validation.
+            self.assertIs(doc["sdk_gate_satisfied"], True)
+            self.assertGreaterEqual(int(doc["ort_api_version"]), 23)
+            self.assertEqual(int(doc["compile_probe_rc"]), 0)
+
+            c_probe = doc.get("provisioned_c_sdk_probe") or doc.get("host_c_sdk_probe")
+            self.assertIsInstance(c_probe, dict, "UNBLOCKED record must include C SDK probe details")
+            self.assertGreaterEqual(int(c_probe["ort_api_version"]), 23)
+            self.assertIs(c_probe["onnxruntime_c_api_h_present"], True)
+            self.assertIs(c_probe["onnxruntime_ep_c_api_h_present"], True)
+            self.assertEqual(int(c_probe["compile_probe_rc"]), 0)
+            for sym in (
+                "OrtEpFactory",
+                "CreateEpFactories",
+                "ReleaseEpFactory",
+                "OrtEp",
+                "OrtDataTransferImpl",
+            ):
+                self.assertEqual(c_probe["symbol_probe_results"][sym], "VERIFIED")
+
+            py_probe = doc["python_ort_wheel_probe"]
+            self.assertIs(py_probe["has_plugin_ep_python_apis"], True)
+            for api_name in (
+                "register_execution_provider_library",
+                "get_ep_devices",
+                "SessionOptions.add_provider_for_devices",
+            ):
+                self.assertIn(api_name, py_probe["plugin_ep_apis"])
 
         # Zero hardcoded absolute filesystem paths in the JSON record.
         from litenpu.tools import check_layers
