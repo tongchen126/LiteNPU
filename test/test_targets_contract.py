@@ -23,6 +23,7 @@ Adding a board target (`targets/<board>_litenpu_*.py`) automatically puts it und
 
 from __future__ import annotations
 
+import ast
 import csv
 import importlib.util
 import os
@@ -100,6 +101,122 @@ _DRIVER_DMA_OFFSETS = (
 )
 
 _PCIE_REQUIRED_BANKS = ("ctrl", "litenpu", "pcie_dma0", "pcie_msi", "pcie_phy", "vram_dma")
+_CANONICAL_PCIE_TARGETS = (
+    "rk_xcku5p_litenpu_mig_pcie",
+    "rk_xcku5p_litenpu_pcie",
+    "xc7k70t_litenpu_pcie",
+)
+_MIG_MEM_STATUS_SLOT = 23
+_MIG_RT1_CLI_DEFAULTS = {
+    "--dma-fifo-depth":             (64, None),
+    "--scratchpad-fifo-depth":      (32, None),
+    "--scratchpad-ram-style":       ("ultra", ["auto", "block", "ultra"]),
+    "--pcie-bridge-fifo-depth":     (64, None),
+    "--axi-cdc-data-depth":         (64, None),
+    "--axi-cdc-cmd-depth":          (16, None),
+    "--mig-burst-quantum":          (8, None),
+    "--mig-max-outstanding-reads":  (4, None),
+    "--mig-max-outstanding-writes": (4, None),
+}
+
+
+def _parse_target_cli_args(target_path: Path) -> dict[str, dict[str, object]]:
+    """Extract `parser.add_target_argument(...)` options/defaults/choices via AST (zero import)."""
+    tree = ast.parse(target_path.read_text(encoding="utf-8"), filename=str(target_path))
+    parsed: dict[str, dict[str, object]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr not in ("add_target_argument", "add_argument"):
+            continue
+        if not node.args or not isinstance(node.args[0], ast.Constant) or not isinstance(node.args[0].value, str):
+            continue
+        opt = node.args[0].value
+        entry: dict[str, object] = {}
+        for kw in node.keywords:
+            if kw.arg in ("default", "choices"):
+                entry[kw.arg] = ast.literal_eval(kw.value)
+        parsed[opt] = entry
+    return parsed
+
+
+def _audit_verilog_ram_style_sync_reads(verilog_text: str) -> dict[str, list[dict[str, object]]]:
+    """Audit all `(* ram_style = "block"|"ultra" *)` arrays in elaborated Verilog for 0 async reads."""
+    lines = verilog_text.splitlines()
+    decl_re = re.compile(
+        r"reg\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*([A-Za-z_][A-Za-z0-9_$]*)\s*\[\s*0\s*:\s*(\d+)\s*\]\s*;"
+    )
+    style_re = re.compile(r'ram_style\s*=\s*"([A-Za-z0-9_]+)"')
+    tagged: dict[str, dict[str, object]] = {}
+    for idx, line in enumerate(lines):
+        m = decl_re.search(line)
+        if m is None:
+            continue
+        style = None
+        for k in range(max(0, idx - 2), idx + 1):
+            ms = style_re.search(lines[k])
+            if ms is not None:
+                style = ms.group(1).lower()
+        if style not in ("block", "ultra"):
+            continue
+        hi, lo, name, max_idx = int(m.group(1)), int(m.group(2)), m.group(3), int(m.group(4))
+        tagged[name] = {
+            "name": name,
+            "ram_style": style,
+            "width": abs(hi - lo) + 1,
+            "depth": max_idx + 1,
+            "decl_line": idx + 1,
+            "clocked_reads": 0,
+            "clocked_writes": 0,
+            "async_reads": [],
+        }
+
+    in_always: str | None = None
+    block_depth = 0
+    for lineno, raw in enumerate(lines, 1):
+        code = re.sub(r"//.*$", "", raw).strip()
+        if not code:
+            continue
+        if in_always is None:
+            if re.match(r"^always\s*@\s*\(\s*(?:posedge|negedge)\b", code):
+                in_always = "clocked"
+                block_depth = len(re.findall(r"\bbegin\b", code)) - len(re.findall(r"\bend\b", code))
+                if block_depth <= 0:
+                    block_depth = 0
+                continue
+            if re.match(r"^always\s*@\s*\(\s*\*\s*\)", code):
+                in_always = "comb"
+                block_depth = len(re.findall(r"\bbegin\b", code)) - len(re.findall(r"\bend\b", code))
+                if block_depth <= 0:
+                    block_depth = 0
+                continue
+        else:
+            block_depth += len(re.findall(r"\bbegin\b", code))
+            block_depth -= len(re.findall(r"\bend\b", code))
+
+        if "[" in code:
+            for mm in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_$]*)\s*\[", code):
+                mname = mm.group(1)
+                if mname not in tagged:
+                    continue
+                info = tagged[mname]
+                if lineno == info["decl_line"]:
+                    continue
+                if code.startswith("assign ") or in_always != "clocked":
+                    info["async_reads"].append((lineno, code))
+                elif re.match(rf"^{re.escape(mname)}\s*\[[^\]]*\](?:\s*\[[^\]]*\])*\s*<=", code):
+                    info["clocked_writes"] = int(info["clocked_writes"]) + 1
+                else:
+                    info["clocked_reads"] = int(info["clocked_reads"]) + 1
+
+        if in_always is not None and block_depth <= 0:
+            in_always = None
+            block_depth = 0
+
+    grouped: dict[str, list[dict[str, object]]] = {"block": [], "ultra": []}
+    for info in tagged.values():
+        grouped[str(info["ram_style"])].append(info)
+    return grouped
 
 
 # Helpers ------------------------------------------------------------------------------------------
@@ -565,6 +682,143 @@ class TestTargetsContract(unittest.TestCase):
                         depth, 256,
                         f"{target.stem}: LitePCIeDMA {direction} table_depth={depth} < 256",
                     )
+
+    def test_05c_pcie_targets_canonical_set_and_mig_rt1_contract(self) -> None:
+        pcie_stems = {t.stem for t in _TARGETS if _is_pcie(t)}
+        for expected in _CANONICAL_PCIE_TARGETS:
+            self.assertIn(expected, pcie_stems, f"Missing canonical PCIe target `{expected}.py`")
+
+        mig_stem = "rk_xcku5p_litenpu_mig_pcie"
+        if mig_stem in self.skipped:
+            self.skipTest(f"{mig_stem} skipped: {self.skipped[mig_stem]}")
+        self.assertIn(mig_stem, self.out, f"{mig_stem} failed elaboration: {self.failures.get(mig_stem)}")
+        out = self.out[mig_stem]
+        gateware = out / "gateware"
+
+        # 1. CSR / mem_status pinned at exact slot 23 (BAR0 offset 0xB800).
+        csr = _CsrCsv(out / "csr.csv")
+        self.assertIn("mem_status", csr.bases, f"{mig_stem}: missing `mem_status` CSR bank")
+        expected_mem_status_off = _MIG_MEM_STATUS_SLOT * LITENPU_PCIE_CSR_PAGE_BYTES
+        self.assertEqual(csr.bank_offset("mem_status"), expected_mem_status_off)
+        self.assertEqual(csr.reg_offset("mem_status_ready"), expected_mem_status_off)
+
+        # 2. MIG IP Tcl contract: AxiIDWidth=1, AxiNarrowBurst=true, 256-bit data, 31-bit address.
+        tcl_text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(gateware.glob("*.tcl")))
+        for key, value in (
+            ("C0.DDR4_AxiIDWidth",      "1"),
+            ("C0.DDR4_AxiNarrowBurst",  "true"),
+            ("C0.DDR4_AxiDataWidth",    "256"),
+            ("C0.DDR4_AxiAddressWidth", "31"),
+        ):
+            self.assertRegex(
+                tcl_text,
+                rf"CONFIG\.{re.escape(key)}\s*\{{\s*{re.escape(value)}\s*\}}",
+                f"{mig_stem}: expected CONFIG.{key} {{{value}}} in generated Tcl",
+            )
+
+        # 3. MIGFairAXIInterconnect + MIGAXIAdapter multi-outstanding wiring in elaborated Verilog.
+        vlog_text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(gateware.glob("*.v")))
+        for sym in (
+            "axi_fabric_rd_burst_cnt_0",
+            "axi_fabric_rd_yield_0",
+            "axi_fabric_wr_burst_cnt_0",
+            "axi_fabric_wr_yield_0",
+            "mig_r_order_q_smallregqueue0",
+            "mig_r_order_q_smallregqueue3",
+            "mig_ar_issue_q_smallregqueue0",
+            "mig_ar_issue_q_smallregqueue3",
+        ):
+            self.assertIn(sym, vlog_text, f"{mig_stem}: expected RW-1.1 symbol `{sym}` in elaborated Verilog")
+
+        # 4. Synchronous-read BRAM & URAM288 scratchpad contract (0 async reads on all tagged RAMs).
+        ram_audit = _audit_verilog_ram_style_sync_reads(vlog_text)
+        self.assertGreater(len(ram_audit["block"]), 0, f"{mig_stem}: expected ram_style='block' arrays")
+        for style in ("block", "ultra"):
+            for item in ram_audit[style]:
+                self.assertEqual(
+                    item["async_reads"], [],
+                    f"{mig_stem}: async read on ram_style={style!r} array {item['name']}: {item['async_reads']}",
+                )
+        ultra_names = [str(item["name"]) for item in ram_audit["ultra"]]
+        self.assertTrue(
+            any("onchip_scratchpad_mem" in nm for nm in ultra_names),
+            f"{mig_stem}: expected OnChipArenaScratchpad locked to ram_style='ultra', got {ultra_names}",
+        )
+        block_dims = {(int(item["depth"]), int(item["width"])) for item in ram_audit["block"]}
+        # Expect 64x293 (AXI CDC W), 64x263 (AXI CDC R), 64x130 (128-bit VRAMDMAAXIBridge), 32x258 (scratchpad FIFO).
+        for dim in ((64, 293), (64, 263), (64, 130), (32, 258)):
+            self.assertIn(dim, block_dims, f"{mig_stem}: expected BRAM FIFO geometry {dim} in {sorted(block_dims)}")
+
+        # 5. Generated XDC covers AsyncFIFOBuffered Gray pointers & avoids same-clock BRAM set_max_delay.
+        xdc_text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(gateware.glob("*.xdc")))
+        for pat in (
+            "cpu_mem_axi_cdc_w_cdc_cdc_graycounter0_q_reg*",
+            "cpu_mem_axi_cdc_r_cdc_cdc_graycounter1_q_reg*",
+            "vram_dma_axi_cdc_w_cdc_cdc_graycounter0_q_reg*",
+            "vram_dma_axi_cdc_r_cdc_cdc_graycounter1_q_reg*",
+        ):
+            self.assertIn(pat, xdc_text, f"{mig_stem}: missing CDC XDC Gray-pointer constraint for `{pat}`")
+        self.assertIn("BRAM/URAM async-FIFO", xdc_text)
+
+    def test_05d_mig_pcie_rt1_cli_defaults_and_bounds(self) -> None:
+        mig_target = _TARGETS_DIR / "rk_xcku5p_litenpu_mig_pcie.py"
+        cli_args = _parse_target_cli_args(mig_target)
+        for opt, (exp_default, exp_choices) in _MIG_RT1_CLI_DEFAULTS.items():
+            with self.subTest(option=opt):
+                self.assertIn(opt, cli_args, f"Missing CLI argument {opt} in {mig_target.name}")
+                self.assertEqual(cli_args[opt].get("default"), exp_default, f"Default mismatch for {opt}")
+                if exp_choices is not None:
+                    self.assertEqual(cli_args[opt].get("choices"), exp_choices, f"Choices mismatch for {opt}")
+
+        if mig_target.stem in self.skipped:
+            self.skipTest(f"{mig_target.stem} skipped: {self.skipped[mig_target.stem]}")
+
+        # Valid fallback & max-outstanding=8 configurations construct LiteNPUPCIeSoC cleanly (no --build).
+        for extra_args in (
+            [
+                "--mig-burst-quantum", "0",
+                "--mig-max-outstanding-reads", "1",
+                "--mig-max-outstanding-writes", "1",
+                "--scratchpad-fifo-depth", "8",
+                "--scratchpad-ram-style", "block",
+            ],
+            [
+                "--mig-burst-quantum", "16",
+                "--mig-max-outstanding-reads", "8",
+                "--mig-max-outstanding-writes", "8",
+            ],
+        ):
+            with self.subTest(valid_cli=extra_args):
+                proc = subprocess.run(
+                    [sys.executable, str(mig_target), "--no-compile", *extra_args],
+                    cwd=_REPO_ROOT, env=get_tool_env(), capture_output=True, text=True,
+                    timeout=180, check=False,
+                )
+                self.assertEqual(
+                    proc.returncode, 0,
+                    f"Valid CLI {extra_args} failed:\n{proc.stdout[-1500:]}\n{proc.stderr[-1500:]}",
+                )
+
+        # Out-of-bounds RT1 parameters fail deterministically.
+        for bad_args in (
+            ["--mig-burst-quantum", "17"],
+            ["--mig-max-outstanding-reads", "0"],
+            ["--mig-max-outstanding-writes", "17"],
+            ["--axi-cdc-data-depth", "24"],
+            ["--axi-cdc-cmd-depth", "2"],
+            ["--pcie-bridge-fifo-depth", "1"],
+            ["--scratchpad-ram-style", "distributed"],
+        ):
+            with self.subTest(invalid_cli=bad_args):
+                proc = subprocess.run(
+                    [sys.executable, str(mig_target), "--no-compile", *bad_args],
+                    cwd=_REPO_ROOT, env=get_tool_env(), capture_output=True, text=True,
+                    timeout=180, check=False,
+                )
+                self.assertNotEqual(
+                    proc.returncode, 0,
+                    f"Expected invalid CLI {bad_args} to fail, got rc=0",
+                )
 
     # Helper API (no elaboration) ------------------------------------------------------------------
 

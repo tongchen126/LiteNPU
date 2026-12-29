@@ -570,7 +570,7 @@ def _parse_async_fifo_memories(
                 f"LiteNPU CDC: unhandled dual-clock {pair_name} memory {name} in {v_file}"
             )
         mdecl = re.search(
-            rf"^\s*reg\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*{re.escape(name)}\s*"
+            rf"^\s*(?:\(\*[^\n]*?\*\)\s*)*reg\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*{re.escape(name)}\s*"
             rf"\[\s*0\s*:\s*(\d+)\s*\]\s*;",
             btxt,
             re.M,
@@ -579,9 +579,16 @@ def _parse_async_fifo_memories(
             raise RuntimeError(f"LiteNPU CDC: cannot parse declaration for memory {name} in {v_file}")
         if abs(int(mdecl.group(1)) - int(mdecl.group(2))) + 1 != width or int(mdecl.group(3)) + 1 != depth:
             raise RuntimeError(f"LiteNPU CDC: memory {name} declaration/header mismatch in {v_file}")
+        mram = re.search(
+            rf'\(\*[^\n]*?\bram_style\s*=\s*"([A-Za-z_][A-Za-z0-9_]*)"[^\n]*?\*\)\s*(?:\r?\n\s*|\s+)'
+            rf'(?:\(\*[^\n]*?\*\)\s*(?:\r?\n\s*|\s+))*reg\s*\[\s*\d+\s*:\s*\d+\s*\]\s*{re.escape(name)}\s*\[',
+            btxt,
+            re.M,
+        )
+        ram_style = mram.group(1).lower() if mram is not None else None
         for suffix in ("_dat0", "_dat1"):
             md = re.search(
-                rf"^\s*reg\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*{re.escape(name)}{suffix}\s*;",
+                rf"^\s*(?:\(\*[^\n]*?\*\)\s*)*reg\s*\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*{re.escape(name)}{suffix}\s*;",
                 btxt,
                 re.M,
             )
@@ -635,6 +642,7 @@ def _parse_async_fifo_memories(
             "dat1": f"{name}_dat1",
             "width": width,
             "depth": depth,
+            "ram_style": ram_style,
         })
     expected_roles = {"cmd": 2 * core_count, "rdata": core_count, "wdata": core_count}
     if not extended:
@@ -692,7 +700,7 @@ def _parse_generated_cdc_cells(
         text = f.read()
     widths = {}
     for m in re.finditer(
-        r"(?m)^\s*reg\s*(?:\[\s*(\d+)\s*:\s*(\d+)\s*\]\s+)?([A-Za-z_][A-Za-z0-9_$]*)\s*(?:=|;)",
+        r"(?m)^\s*(?:\(\*[^\n]*?\*\)\s*)*reg\s*(?:\[\s*(\d+)\s*:\s*(\d+)\s*\]\s+)?([A-Za-z_][A-Za-z0-9_$]*)\s*(?:=|;)",
         text,
     ):
         hi = int(m.group(1)) if m.group(1) is not None else 0
@@ -969,7 +977,7 @@ def _parse_generated_cdc_cells(
 
         core_gray = []
         for src, dst, src_dom, dst_dom in gray_pairs:
-            m = re.match(r"^(.*?)graycounter\d+_q$", src)
+            m = re.match(r"^(.*?)(?:wr_cdc_drain_)?graycounter\d+_q$", src)
             if m is not None and m.group(1) == prefix:
                 core_gray.append((src, dst, src_dom, dst_dom))
         if extended:
@@ -1125,6 +1133,20 @@ def _build_npu_cdc_xdc_lines(
         else:
             lines.append("# LiteNPU async-FIFO dual-clock memory crossings (data bus, max_delay only)")
         for mem in cells["async_fifo_memories"]:
+            if mem.get("ram_style") in ("block", "ultra"):
+                # Dual-clock synchronous-read BRAM/URAM async-FIFO (`AsyncFIFOBuffered` with
+                # `ram_style="block"/"ultra"`) synthesizes to `RAMB36E2`/`RAMB18E2` whose read
+                # output is clocked purely by the read clock (`CLKARDCLK`), with no write->read
+                # STA arc. Applying `set_max_delay -datapath_only` to `storage -> dout` would
+                # either match 0 absorbed cells or over-constrain a same-clock BRAM->FF path;
+                # CDC safety is governed by the Gray-pointer synchronizer constraints below.
+                lines.append(
+                    f"# LiteNPU dual-clock BRAM/URAM async-FIFO {mem['name']} "
+                    f"({mem['role']}, {mem.get('write_domain')}->{mem.get('read_domain')}, "
+                    f"ram_style={mem['ram_style']}): isolated in synchronous dual-clock RAM; "
+                    "CDC constrained via Gray-pointer synchronizers"
+                )
+                continue
             q_from = _cell_query([mem["name"]])
             q_to = _cell_query(mem["dest_names"])
             write_domain = mem.get("write_domain")

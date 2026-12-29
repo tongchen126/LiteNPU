@@ -7,12 +7,14 @@
 """LiteX SoC integration wrapper (`LiteNPUCore` and `add_litenpu`) for LiteNPU (Unit U7, v4 Phase 1B)."""
 
 from dataclasses import replace
+import inspect
 
 from migen import *
+from migen.genlib import fifo as _migen_fifo
 from migen.genlib.cdc import GrayCounter, MultiReg, PulseSynchronizer
 
 from litex.gen import *
-from litex.soc.interconnect import wishbone
+from litex.soc.interconnect import stream, wishbone
 from litex.soc.interconnect.axi.axi_full import AXIInterface
 from litex.soc.interconnect.csr import *
 
@@ -1050,21 +1052,726 @@ class _EngineCDCBridge(LiteXModule):
         ]
 
 
-class _NativeWriteCDCDrainTracker(LiteXModule):
-    """Gray-coded write-commit tracker ensuring `cd_npu` `wr_done` waits for `wr_cdc -> sys` drain."""
+# Synchronous-Read BRAM FIFO & AXI/Native CDC Depth Helpers (RW-1.2b) ------------------------------
 
-    def __init__(self, npu_wr_port, sys_wr_port, npu_cd: str):
-        self.drained_npu = Signal()
+DEFAULT_NATIVE_WR_CDC_MAX_INFLIGHT = 64
+DEFAULT_NATIVE_CDC_CMD_DEPTH       = 16
+DEFAULT_NATIVE_CDC_WDATA_DEPTH     = 32
+DEFAULT_NATIVE_CDC_RDATA_DEPTH     = 32
 
-        self.npu_cmd_cnt = ClockDomainsRenamer(npu_cd)(GrayCounter(16))
-        self.sys_cmd_cnt = ClockDomainsRenamer("sys")(GrayCounter(16))
-        self.npu_dat_cnt = ClockDomainsRenamer(npu_cd)(GrayCounter(16))
-        self.sys_dat_cnt = ClockDomainsRenamer("sys")(GrayCounter(16))
+# Generic role-indexed default AXI4 CDC depths (`cpu`, `core`, `pcie`).
+AXI_CDC_ROLE_DEFAULTS: dict[str, dict[str, int]] = {
+    "cpu":  {"cmd_depth": 16, "data_depth": 16, "resp_depth": 16},
+    "core": {"cmd_depth": 16, "data_depth": 32, "resp_depth": 16},
+    "pcie": {"cmd_depth": 16, "data_depth": 32, "resp_depth": 16},
+}
+
+_VALID_RAM_STYLES = frozenset({"auto", "block", "distributed"})
+_VALID_SCRATCHPAD_RAM_STYLES = frozenset({"auto", "block", "distributed", "ultra"})
+_NATIVE_PORT_CDC_CLS = None
+
+
+def _validate_positive_int(value, name: str, *, min_value: int = 1) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer >= {min_value}, got {value!r}.")
+    if value < min_value:
+        raise ValueError(f"{name} ({value}) must be >= {min_value}.")
+    return int(value)
+
+
+def _validate_async_fifo_depth(value, name: str) -> int:
+    depth = _validate_positive_int(value, name, min_value=4)
+    if (depth & (depth - 1)) != 0:
+        raise ValueError(f"{name} ({depth}) must be a power of 2 >= 4 for AsyncFIFO.")
+    return depth
+
+
+def _normalize_ram_style(value, *, name: str = "ram_style", allow_ultra: bool = False) -> str:
+    if value is None:
+        return "auto"
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string or None, got {value!r}.")
+    norm = value.strip().lower()
+    allowed = _VALID_SCRATCHPAD_RAM_STYLES if allow_ultra else _VALID_RAM_STYLES
+    if norm not in allowed:
+        raise ValueError(f"Unsupported {name}={value!r}; expected one of {sorted(allowed)}.")
+    return norm
+
+
+def _set_memory_ram_style(mem: Memory, style: str) -> Memory:
+    if not hasattr(mem, "attr"):
+        mem.attr = set()
+    mem.attr = {
+        a for a in mem.attr
+        if not (isinstance(a, tuple) and len(a) == 2 and a[0] == "ram_style")
+    }
+    mem.attr.add(("ram_style", style))
+    return mem
+
+
+def _collect_fifo_memories(obj) -> list[tuple[Memory, tuple[object, ...]]]:
+    """Collect every `Memory` reachable from `obj` along with its ancestor module chain."""
+    if isinstance(obj, Memory):
+        return [(obj, ())]
+
+    results: list[tuple[Memory, tuple[object, ...]]] = []
+    seen_mods: set[int] = set()
+    seen_mems: set[int] = set()
+    stack: list[tuple[object, tuple[object, ...]]] = [(obj, ())]
+
+    while stack:
+        cur, ancestors = stack.pop()
+        if cur is None:
+            continue
+        if isinstance(cur, Memory):
+            if id(cur) not in seen_mems:
+                seen_mems.add(id(cur))
+                results.append((cur, ancestors))
+            continue
+        if not isinstance(cur, Module) or id(cur) in seen_mods:
+            continue
+        seen_mods.add(id(cur))
+        chain = ancestors + (cur,)
+
+        frag = getattr(cur, "_fragment", None)
+        if frag is not None:
+            for spec in sorted(getattr(frag, "specials", ()), key=lambda s: getattr(s, "duid", id(s))):
+                if isinstance(spec, Memory) and id(spec) not in seen_mems:
+                    seen_mems.add(id(spec))
+                    results.append((spec, chain))
+
+        children: list[object] = []
+        for _, sub in getattr(cur, "_submodules", ()):
+            children.append(sub)
+        for val in getattr(cur, "__dict__", {}).values():
+            if isinstance(val, (Memory, Module)):
+                children.append(val)
+        for child in reversed(children):
+            stack.append((child, chain))
+
+    return results
+
+
+def apply_sync_read_fifo_ram_style(
+    obj,
+    ram_style: str = "block",
+    *,
+    require_buffered_fifo: bool = True,
+    allow_ultra: bool = False,
+) -> list[Memory]:
+    """Verify synchronous-read BRAM safety and attach `ram_style` to every `Memory` in `obj`.
+
+    Hard RTL guard against LUTRAM degradation:
+      - When `ram_style` is `'block'` (or `'ultra'` with `allow_ultra=True`), EVERY port of
+        EVERY tagged `Memory` MUST have `async_read == False` (raises `ValueError` otherwise).
+      - When `require_buffered_fifo=True`, unbuffered `migen.genlib.fifo.AsyncFIFO` (not wrapped
+        by `AsyncFIFOBuffered`) and unbuffered `migen.genlib.fifo.SyncFIFO` (not wrapped by
+        `SyncFIFOBuffered`) are rejected with `ValueError`.
+      - Multi-clock BRAM memories have all ports normalized to `READ_FIRST` so both Migen and
+        LiteX Verilog emitters generate purely clocked `always @(posedge ...)` reads with zero
+        combinational `assign ... = <mem>[...]` references.
+    """
+    style = _normalize_ram_style(ram_style, name="ram_style", allow_ultra=allow_ultra)
+    if style == "auto":
+        return []
+
+    found = _collect_fifo_memories(obj)
+    tagged: list[Memory] = []
+
+    for mem, ancestors in found:
+        if style in ("block", "ultra"):
+            for port_idx, port in enumerate(getattr(mem, "ports", ())):
+                if getattr(port, "async_read", False):
+                    raise ValueError(
+                        f"Refusing to apply ram_style={style!r} to Memory {mem.name_override!r} "
+                        f"(width={mem.width}, depth={mem.depth}): port {port_idx} has async_read=True; "
+                        "use a synchronous-read buffered FIFO (SyncFIFOBuffered / AsyncFIFOBuffered)."
+                    )
+            if require_buffered_fifo:
+                has_async_fifo = any(isinstance(a, _migen_fifo.AsyncFIFO) for a in ancestors)
+                has_async_buf  = any(isinstance(a, _migen_fifo.AsyncFIFOBuffered) for a in ancestors)
+                if has_async_fifo and not has_async_buf:
+                    raise ValueError(
+                        f"Refusing to apply ram_style={style!r} to unbuffered AsyncFIFO; "
+                        "use stream.AsyncFIFO(..., buffered=True) / AsyncFIFOBuffered."
+                    )
+                has_sync_fifo = any(isinstance(a, _migen_fifo.SyncFIFO) for a in ancestors)
+                has_sync_buf  = any(isinstance(a, _migen_fifo.SyncFIFOBuffered) for a in ancestors)
+                if has_sync_fifo and not has_sync_buf:
+                    raise ValueError(
+                        f"Refusing to apply ram_style={style!r} to unbuffered SyncFIFO; "
+                        "use stream.SyncFIFO(..., buffered=True) / SyncFIFOBuffered."
+                    )
+            ports = getattr(mem, "ports", ())
+            if len(ports) >= 2:
+                clock_ids = {getattr(p.clock, "cd", id(p.clock)) for p in ports}
+                if len(clock_ids) > 1:
+                    for port in ports:
+                        port.mode = READ_FIRST
+        _set_memory_ram_style(mem, style)
+        tagged.append(mem)
+
+    return tagged
+
+
+def make_sync_bram_fifo(
+    layout,
+    depth: int,
+    *,
+    ram_style: str = "block",
+    buffered: bool = True,
+) -> stream.SyncFIFO:
+    """Create a single-clock `stream.SyncFIFO` with verified sync-read BRAM mapping."""
+    depth_i = _validate_positive_int(depth, "depth", min_value=2)
+    style   = _normalize_ram_style(ram_style, name="ram_style")
+    if style == "block" and not buffered:
+        raise ValueError(
+            "Single-clock BRAM FIFO (ram_style='block') requires buffered=True (SyncFIFOBuffered)."
+        )
+    fifo_mod = stream.SyncFIFO(layout, depth=depth_i, buffered=bool(buffered))
+    if style != "auto":
+        tagged = apply_sync_read_fifo_ram_style(fifo_mod, style, require_buffered_fifo=True)
+        if style == "block" and not tagged:
+            raise ValueError("Expected at least one synchronous-read Memory inside SyncFIFOBuffered.")
+    return fifo_mod
+
+
+def make_async_bram_cdc_fifo(
+    layout,
+    cd_from: str,
+    cd_to: str,
+    depth: int,
+    *,
+    ram_style: str = "block",
+    buffered: bool = True,
+    with_common_rst: bool = False,
+) -> stream.ClockDomainCrossing:
+    """Create a cross-clock `stream.ClockDomainCrossing` with verified sync-read BRAM mapping."""
+    depth_i = _validate_async_fifo_depth(depth, "depth")
+    style   = _normalize_ram_style(ram_style, name="ram_style")
+    if style == "block" and not buffered:
+        raise ValueError(
+            "Cross-clock BRAM CDC FIFO (ram_style='block') requires buffered=True (AsyncFIFOBuffered)."
+        )
+    cdc_mod = stream.ClockDomainCrossing(
+        layout          = layout,
+        cd_from         = cd_from,
+        cd_to           = cd_to,
+        depth           = depth_i,
+        buffered        = bool(buffered),
+        with_common_rst = bool(with_common_rst),
+    )
+    if cd_from != cd_to and style != "auto":
+        tagged = apply_sync_read_fifo_ram_style(cdc_mod, style, require_buffered_fifo=True)
+        if style == "block" and not tagged:
+            raise ValueError("Expected at least one synchronous-read Memory inside AsyncFIFOBuffered.")
+    return cdc_mod
+
+
+def resolve_axi_cdc_depths(
+    *,
+    cmd_depth: int | None = None,
+    data_depth: int | None = None,
+    resp_depth: int | None = None,
+    cpu_cmd_depth: int | None = None,
+    cpu_data_depth: int | None = None,
+    core_cmd_depth: int | None = None,
+    core_data_depth: int | None = None,
+    pcie_cmd_depth: int | None = None,
+    pcie_data_depth: int | None = None,
+    bram_fifo: bool = True,
+    ram_style: str = "auto",
+) -> dict[str, dict[str, object]]:
+    """Resolve and validate explicit AXI4 CDC depth/BRAM profiles for `cpu`, `core`, and `pcie` roles."""
+    norm_style = _normalize_ram_style(ram_style, name="axi_cdc_ram_style")
+    if not isinstance(bram_fifo, bool):
+        raise ValueError(f"axi_cdc_bram_fifo must be a bool, got {bram_fifo!r}.")
+
+    role_overrides = {
+        "cpu":  (cpu_cmd_depth,  cpu_data_depth),
+        "core": (core_cmd_depth, core_data_depth),
+        "pcie": (pcie_cmd_depth, pcie_data_depth),
+    }
+    resolved: dict[str, dict[str, object]] = {}
+    for role_name, defaults in AXI_CDC_ROLE_DEFAULTS.items():
+        r_cmd, r_data = role_overrides[role_name]
+        eff_cmd = _validate_async_fifo_depth(
+            r_cmd if r_cmd is not None else (cmd_depth if cmd_depth is not None else defaults["cmd_depth"]),
+            f"axi_cdc_{role_name}_cmd_depth",
+        )
+        eff_data = _validate_async_fifo_depth(
+            r_data if r_data is not None else (data_depth if data_depth is not None else defaults["data_depth"]),
+            f"axi_cdc_{role_name}_data_depth",
+        )
+        eff_resp = _validate_async_fifo_depth(
+            resp_depth if resp_depth is not None else (r_cmd if r_cmd is not None else (cmd_depth if cmd_depth is not None else defaults["resp_depth"])),
+            f"axi_cdc_{role_name}_resp_depth",
+        )
+        resolved[role_name] = {
+            "cmd_depth":  eff_cmd,
+            "data_depth": eff_data,
+            "resp_depth": eff_resp,
+            "bram_fifo":  bram_fifo,
+            "ram_style":  norm_style,
+        }
+    return resolved
+
+
+class LiteNPUAXIClockDomainCrossing(LiteXModule):
+    """Generic AXI4 CDC bridge with per-channel depths, verified sync-read BRAM data FIFOs, and drain tracking.
+
+    For widened data channels (`data_width >= bram_min_data_width`, default `128`, covering 128-bit
+    and 256-bit AXI4 buses) with `bram_fifo=True` (default) or explicit `data_ram_style='block'`,
+    both `w_cdc` and `r_cdc` use `stream.AsyncFIFO(..., buffered=True)` (`AsyncFIFOBuffered`,
+    `async_read=False`) tagged with `("ram_style", "block")` via `apply_sync_read_fifo_ram_style()`.
+
+    Submodule names (`aw_cdc`, `w_cdc`, `b_cdc`, `ar_cdc`, `r_cdc`) match LiteX
+    `AXIClockDomainCrossing` for clean CDC XDC discovery. Master-domain transaction counters track
+    in-flight reads (`AR` beats vs `R` beats) and writes (`AW`/`WLAST` vs `B`) so `drained` never
+    asserts while a beat sits inside an `AsyncFIFOBuffered` 1-cycle read-domain output stage.
+    """
+
+    def __init__(
+        self,
+        master,
+        slave,
+        cd_from: str = "sys",
+        cd_to:   str = "sys",
+        *,
+        role:                str | None  = None,
+        depth:               int | None  = None,
+        cmd_depth:           int | None  = None,
+        data_depth:          int | None  = None,
+        resp_depth:          int | None  = None,
+        aw_depth:            int | None  = None,
+        w_depth:             int | None  = None,
+        b_depth:             int | None  = None,
+        ar_depth:            int | None  = None,
+        r_depth:             int | None  = None,
+        buffered:            bool | None = None,
+        data_buffered:       bool | None = None,
+        cmd_buffered:        bool | None = None,
+        bram_fifo:           bool        = True,
+        data_ram_style:      str         = "auto",
+        cmd_ram_style:       str         = "auto",
+        bram_min_data_width: int         = 128,
+        with_drain_tracker:  bool        = True,
+    ):
+        if int(master.data_width) != int(slave.data_width):
+            raise ValueError(
+                f"AXI CDC data_width mismatch: master={master.data_width} != slave={slave.data_width}."
+            )
+        if int(master.address_width) != int(slave.address_width):
+            raise ValueError(
+                f"AXI CDC address_width mismatch: master={master.address_width} != slave={slave.address_width}."
+            )
+        if int(master.id_width) != int(slave.id_width):
+            raise ValueError(
+                f"AXI CDC id_width mismatch: master={master.id_width} != slave={slave.id_width}."
+            )
+        if role is not None and role not in AXI_CDC_ROLE_DEFAULTS:
+            raise ValueError(
+                f"Unsupported AXI CDC role={role!r}; expected one of {sorted(AXI_CDC_ROLE_DEFAULTS)} or None."
+            )
+        if not isinstance(bram_fifo, bool):
+            raise ValueError(f"bram_fifo must be a bool, got {bram_fifo!r}.")
+        bram_min_dw = _validate_positive_int(bram_min_data_width, "bram_min_data_width", min_value=8)
+
+        role_defs = AXI_CDC_ROLE_DEFAULTS[role] if role is not None else {"cmd_depth": 16, "data_depth": 32, "resp_depth": 16}
+        base_cmd  = cmd_depth  if cmd_depth  is not None else (depth if depth is not None else role_defs["cmd_depth"])
+        base_data = data_depth if data_depth is not None else (depth if depth is not None else role_defs["data_depth"])
+        base_resp = resp_depth if resp_depth is not None else (
+            cmd_depth if cmd_depth is not None else (depth if depth is not None else role_defs["resp_depth"])
+        )
+
+        self.data_width    = int(master.data_width)
+        self.address_width = int(master.address_width)
+        self.id_width      = int(master.id_width)
+        self.cd_from       = cd_from
+        self.cd_to         = cd_to
+        self.role          = role
+        self.aw_depth      = _validate_async_fifo_depth(base_cmd  if aw_depth is None else aw_depth, "aw_depth")
+        self.w_depth       = _validate_async_fifo_depth(base_data if w_depth  is None else w_depth,  "w_depth")
+        self.b_depth       = _validate_async_fifo_depth(base_resp if b_depth  is None else b_depth,  "b_depth")
+        self.ar_depth      = _validate_async_fifo_depth(base_cmd  if ar_depth is None else ar_depth, "ar_depth")
+        self.r_depth       = _validate_async_fifo_depth(base_data if r_depth  is None else r_depth,  "r_depth")
+
+        norm_data_style = _normalize_ram_style(data_ram_style, name="data_ram_style")
+        norm_cmd_style  = _normalize_ram_style(cmd_ram_style,  name="cmd_ram_style")
+
+        if norm_data_style == "auto":
+            eff_data_style = "block" if (bram_fifo and self.data_width >= bram_min_dw) else "auto"
+        else:
+            eff_data_style = norm_data_style
+        eff_cmd_style = norm_cmd_style
+
+        if data_buffered is not None:
+            eff_data_buffered = bool(data_buffered)
+        elif buffered is not None:
+            eff_data_buffered = bool(buffered)
+        else:
+            eff_data_buffered = (eff_data_style == "block") or bram_fifo
+
+        if cmd_buffered is not None:
+            eff_cmd_buffered = bool(cmd_buffered)
+        elif buffered is not None:
+            eff_cmd_buffered = bool(buffered)
+        else:
+            eff_cmd_buffered = (eff_cmd_style == "block")
+
+        if eff_data_style == "block" and not eff_data_buffered:
+            raise ValueError(
+                "AXI CDC BRAM data FIFOs (data_ram_style='block') require data_buffered=True "
+                "(AsyncFIFOBuffered) to guarantee synchronous-read BRAM inference."
+            )
+        if eff_cmd_style == "block" and not eff_cmd_buffered:
+            raise ValueError(
+                "AXI CDC BRAM command/response FIFOs (cmd_ram_style='block') require "
+                "cmd_buffered=True (AsyncFIFOBuffered)."
+            )
+
+        self.data_ram_style = eff_data_style
+        self.cmd_ram_style  = eff_cmd_style
+        self.data_buffered  = eff_data_buffered
+        self.cmd_buffered   = eff_cmd_buffered
 
         # # #
 
-        sys_cmd_q_npu = Signal(16)
-        sys_dat_q_npu = Signal(16)
+        if cd_from == cd_to:
+            if buffered:
+                for ch_name, master_to_slave in (("aw", True), ("w", True), ("b", False), ("ar", True), ("r", False)):
+                    m_ep = getattr(master, ch_name)
+                    s_ep = getattr(slave,  ch_name)
+                    src, dst = (m_ep, s_ep) if master_to_slave else (s_ep, m_ep)
+                    buf = ClockDomainsRenamer(cd_from)(stream.Buffer(src.description))
+                    setattr(self, f"{ch_name}_buf", buf)
+                    self.comb += [src.connect(buf.sink), buf.source.connect(dst)]
+            else:
+                self.comb += [
+                    master.aw.connect(slave.aw),
+                    master.w.connect(slave.w),
+                    slave.b.connect(master.b),
+                    master.ar.connect(slave.ar),
+                    slave.r.connect(master.r),
+                ]
+        else:
+            self.aw_cdc = make_async_bram_cdc_fifo(
+                master.aw.description, cd_from, cd_to, self.aw_depth,
+                ram_style=eff_cmd_style, buffered=eff_cmd_buffered,
+            )
+            self.w_cdc = make_async_bram_cdc_fifo(
+                master.w.description, cd_from, cd_to, self.w_depth,
+                ram_style=eff_data_style, buffered=eff_data_buffered,
+            )
+            self.b_cdc = make_async_bram_cdc_fifo(
+                master.b.description, cd_to, cd_from, self.b_depth,
+                ram_style=eff_cmd_style, buffered=eff_cmd_buffered,
+            )
+            self.ar_cdc = make_async_bram_cdc_fifo(
+                master.ar.description, cd_from, cd_to, self.ar_depth,
+                ram_style=eff_cmd_style, buffered=eff_cmd_buffered,
+            )
+            self.r_cdc = make_async_bram_cdc_fifo(
+                master.r.description, cd_to, cd_from, self.r_depth,
+                ram_style=eff_data_style, buffered=eff_data_buffered,
+            )
+            self.comb += [
+                master.aw.connect(self.aw_cdc.sink),
+                self.aw_cdc.source.connect(slave.aw),
+                master.w.connect(self.w_cdc.sink),
+                self.w_cdc.source.connect(slave.w),
+                slave.b.connect(self.b_cdc.sink),
+                self.b_cdc.source.connect(master.b),
+                master.ar.connect(self.ar_cdc.sink),
+                self.ar_cdc.source.connect(slave.ar),
+                slave.r.connect(self.r_cdc.sink),
+                self.r_cdc.source.connect(master.r),
+            ]
+
+        if with_drain_tracker:
+            self.rd_beats_inflight = Signal(16)
+            self.aw_tx_inflight    = Signal(16)
+            self.w_last_inflight   = Signal(16)
+            self.rd_drained        = Signal()
+            self.wr_drained        = Signal()
+            self.drained           = Signal()
+            self.rd_drain_err      = Signal()
+            self.wr_drain_err      = Signal()
+
+            ar_fire_m    = Signal()
+            r_fire_m     = Signal()
+            aw_fire_m    = Signal()
+            w_fire_m     = Signal()
+            wlast_fire_m = Signal()
+            b_fire_m     = Signal()
+            w_in_burst_m = Signal()
+            ar_add_m     = Signal(9)
+            r_sub_m      = Signal()
+            aw_sub_m     = Signal()
+            wl_sub_m     = Signal()
+            ar_beats     = (master.ar.len + 1) if hasattr(master.ar, "len") else Constant(1, 1)
+
+            self.comb += [
+                ar_fire_m.eq(master.ar.valid & master.ar.ready),
+                r_fire_m.eq(master.r.valid & master.r.ready),
+                aw_fire_m.eq(master.aw.valid & master.aw.ready),
+                w_fire_m.eq(master.w.valid & master.w.ready),
+                wlast_fire_m.eq(w_fire_m & master.w.last),
+                b_fire_m.eq(master.b.valid & master.b.ready),
+                ar_add_m.eq(Mux(ar_fire_m, ar_beats, 0)),
+                r_sub_m.eq(r_fire_m & ((self.rd_beats_inflight != 0) | ar_fire_m)),
+                aw_sub_m.eq(b_fire_m & ((self.aw_tx_inflight != 0) | aw_fire_m)),
+                wl_sub_m.eq(b_fire_m & ((self.w_last_inflight != 0) | wlast_fire_m)),
+                self.rd_drained.eq(self.rd_beats_inflight == 0),
+                self.wr_drained.eq(
+                    (self.aw_tx_inflight == 0) &
+                    (self.w_last_inflight == 0) &
+                    ~w_in_burst_m
+                ),
+                self.drained.eq(self.rd_drained & self.wr_drained),
+            ]
+            sync_from = getattr(self.sync, cd_from)
+            sync_from += [
+                self.rd_beats_inflight.eq(self.rd_beats_inflight + ar_add_m - r_sub_m),
+                self.aw_tx_inflight.eq(self.aw_tx_inflight + aw_fire_m - aw_sub_m),
+                self.w_last_inflight.eq(self.w_last_inflight + wlast_fire_m - wl_sub_m),
+                If(w_fire_m,
+                    w_in_burst_m.eq(~master.w.last),
+                ),
+                If(r_fire_m & (self.rd_beats_inflight == 0) & ~ar_fire_m,
+                    self.rd_drain_err.eq(1),
+                ),
+                If(b_fire_m & (((self.aw_tx_inflight == 0) & ~aw_fire_m) | ((self.w_last_inflight == 0) & ~wlast_fire_m)),
+                    self.wr_drain_err.eq(1),
+                ),
+            ]
+
+
+def _get_native_port_cdc_cls():
+    """Return a cached `LiteDRAMNativePortCDC` subclass supporting buffered sync-read BRAM FIFOs."""
+    global _NATIVE_PORT_CDC_CLS
+    if _NATIVE_PORT_CDC_CLS is not None:
+        return _NATIVE_PORT_CDC_CLS
+
+    from litedram.frontend.adapter import LiteDRAMNativePortCDC
+
+    class _LiteNPUNativePortCDC(LiteDRAMNativePortCDC):
+        """NativePort CDC with explicit depths and verified sync-read BRAM data FIFOs."""
+
+        def __init__(
+            self,
+            port_from,
+            port_to,
+            cmd_depth:      int  = DEFAULT_NATIVE_CDC_CMD_DEPTH,
+            wdata_depth:    int  = DEFAULT_NATIVE_CDC_WDATA_DEPTH,
+            rdata_depth:    int  = DEFAULT_NATIVE_CDC_RDATA_DEPTH,
+            data_buffered:  bool = True,
+            cmd_buffered:   bool = False,
+            data_ram_style: str  = "auto",
+            cmd_ram_style:  str  = "auto",
+        ):
+            Module.__init__(self)
+            assert port_from.address_width == port_to.address_width
+            assert port_from.data_width    == port_to.data_width
+            assert port_from.mode          == port_to.mode
+
+            address_width = int(port_from.address_width)
+            data_width    = int(port_from.data_width)
+            mode          = port_from.mode
+
+            cmd_d   = _validate_async_fifo_depth(cmd_depth,   "native_cdc_cmd_depth")
+            wdata_d = _validate_async_fifo_depth(wdata_depth, "native_cdc_wdata_depth")
+            rdata_d = _validate_async_fifo_depth(rdata_depth, "native_cdc_rdata_depth")
+            d_style = _normalize_ram_style(data_ram_style, name="native_cdc_ram_style")
+            c_style = _normalize_ram_style(cmd_ram_style,  name="native_cdc_cmd_ram_style")
+            if d_style == "block" and not data_buffered:
+                raise ValueError(
+                    "NativePort CDC BRAM data FIFOs (ram_style='block') require data_buffered=True "
+                    "(AsyncFIFOBuffered)."
+                )
+            if c_style == "block" and not cmd_buffered:
+                raise ValueError(
+                    "NativePort CDC BRAM command FIFOs (ram_style='block') require cmd_buffered=True "
+                    "(AsyncFIFOBuffered)."
+                )
+
+            self.cmd_depth      = cmd_d
+            self.wdata_depth    = wdata_d
+            self.rdata_depth    = rdata_d
+            self.data_buffered  = bool(data_buffered)
+            self.cmd_buffered   = bool(cmd_buffered)
+            self.data_ram_style = d_style
+            self.cmd_ram_style  = c_style
+            # Upper bound on simultaneously tracked in-flight beats across FIFO + buffered output stage
+            # + 1-beat asynchronous MultiReg arrival skew between internal consume & external drain tracker.
+            self.cmd_capacity   = cmd_d   + (2 if self.cmd_buffered  else 1)
+            self.wdata_capacity = wdata_d + (2 if self.data_buffered else 1)
+
+            # # #
+
+            cmd_stall = Signal()
+            cmd_cdc = make_async_bram_cdc_fifo(
+                layout          = [("we", 1), ("addr", address_width)],
+                cd_from         = port_from.clock_domain,
+                cd_to           = port_to.clock_domain,
+                depth           = cmd_d,
+                ram_style       = c_style,
+                buffered        = self.cmd_buffered,
+                with_common_rst = False,
+            )
+            self.submodules.cmd_cdc = cmd_cdc
+            self.comb += [
+                port_from.cmd.connect(cmd_cdc.sink, omit={"valid", "ready"}),
+                cmd_cdc.sink.valid.eq(port_from.cmd.valid & ~cmd_stall),
+                port_from.cmd.ready.eq(cmd_cdc.sink.ready & ~cmd_stall),
+                cmd_cdc.source.connect(port_to.cmd),
+            ]
+
+            if mode in ["write", "both"]:
+                wdata_cdc = make_async_bram_cdc_fifo(
+                    layout          = [("data", data_width), ("we", data_width // 8)],
+                    cd_from         = port_from.clock_domain,
+                    cd_to           = port_to.clock_domain,
+                    depth           = wdata_d,
+                    ram_style       = d_style,
+                    buffered        = self.data_buffered,
+                    with_common_rst = False,
+                )
+                self.submodules.wdata_cdc = wdata_cdc
+                self.submodules += stream.Pipeline(port_from.wdata, wdata_cdc, port_to.wdata)
+
+            if mode in ["read", "both"]:
+                rdata_cdc = make_async_bram_cdc_fifo(
+                    layout          = [("data", data_width)],
+                    cd_from         = port_to.clock_domain,
+                    cd_to           = port_from.clock_domain,
+                    depth           = rdata_d,
+                    ram_style       = d_style,
+                    buffered        = self.data_buffered,
+                    with_common_rst = False,
+                )
+                self.submodules.rdata_cdc = rdata_cdc
+                self.submodules += stream.Pipeline(port_to.rdata, rdata_cdc, port_from.rdata)
+
+                if port_from.clock_domain != port_to.clock_domain:
+                    rdata_inflight = Signal(max=rdata_d + 1)
+                    rdata_cmd      = Signal()
+                    rdata_ack      = Signal()
+                    self.comb += [
+                        rdata_cmd.eq(port_from.cmd.valid & port_from.cmd.ready & ~port_from.cmd.we),
+                        rdata_ack.eq(port_from.rdata.valid & port_from.rdata.ready),
+                        cmd_stall.eq(~port_from.cmd.we & (rdata_inflight == rdata_d)),
+                    ]
+                    sync_from = getattr(self.sync, port_from.clock_domain)
+                    sync_from += [
+                        If(rdata_cmd & ~rdata_ack,
+                            rdata_inflight.eq(rdata_inflight + 1)
+                        ).Elif(~rdata_cmd & rdata_ack,
+                            rdata_inflight.eq(rdata_inflight - 1)
+                        )
+                    ]
+
+    _NATIVE_PORT_CDC_CLS = _LiteNPUNativePortCDC
+    return _NATIVE_PORT_CDC_CLS
+
+
+class _NativeWriteCDCDrainTracker(LiteXModule):
+    """Gray-coded write-commit & credit tracker ensuring `cd_npu` `wr_done` waits for `wr_cdc -> sys` drain.
+
+    Tracks command and write-data transfers across `npu_cd -> sys` using synchronized Gray counters
+    (default 16-bit width, auto-expanded only when `max_inflight >= 32768`). Because `sys_cmd_cnt`
+    and `sys_dat_cnt` increment only after beats exit the read-domain output of `wr_cdc` (including
+    any 1-cycle `AsyncFIFOBuffered` output register), `drained_npu` never asserts prematurely while
+    a beat remains inside the FIFO array or its output stage.
+    """
+
+    def __init__(
+        self,
+        npu_wr_port,
+        sys_wr_port,
+        npu_cd: str,
+        *,
+        max_inflight:       int | None = None,
+        credit_depth:       int | None = None,
+        cmd_credit_depth:   int | None = None,
+        wdata_credit_depth: int | None = None,
+        counter_width:      int | None = None,
+    ):
+        if max_inflight is not None and credit_depth is not None:
+            mi = _validate_positive_int(max_inflight, "max_inflight", min_value=1)
+            cd = _validate_positive_int(credit_depth, "credit_depth", min_value=1)
+            if mi != cd:
+                raise ValueError(
+                    f"Conflicting max_inflight ({mi}) and credit_depth ({cd}) for _NativeWriteCDCDrainTracker."
+                )
+            eff_default = mi
+        elif max_inflight is not None:
+            eff_default = _validate_positive_int(max_inflight, "max_inflight", min_value=1)
+        elif credit_depth is not None:
+            eff_default = _validate_positive_int(credit_depth, "credit_depth", min_value=1)
+        else:
+            eff_default = DEFAULT_NATIVE_WR_CDC_MAX_INFLIGHT
+
+        eff_cmd_depth = (
+            eff_default if cmd_credit_depth is None
+            else _validate_positive_int(cmd_credit_depth, "cmd_credit_depth", min_value=1)
+        )
+        eff_wdata_depth = (
+            eff_default if wdata_credit_depth is None
+            else _validate_positive_int(wdata_credit_depth, "wdata_credit_depth", min_value=1)
+        )
+        max_depth = max(eff_cmd_depth, eff_wdata_depth)
+        min_cw    = bits_for(max_depth) + 1
+        if counter_width is None:
+            cw = max(16, min_cw)
+        else:
+            cw = _validate_positive_int(counter_width, "counter_width", min_value=2)
+            if max_depth >= (1 << (cw - 1)):
+                raise ValueError(
+                    f"counter_width ({cw}) is too narrow for max credit depth ({max_depth}); "
+                    f"requires at least {min_cw} bits so MSB cleanly detects underflow."
+                )
+
+        self.max_inflight       = max_depth if (max_inflight is None and credit_depth is None) else eff_default
+        self.credit_depth       = self.max_inflight
+        self.cmd_credit_depth   = eff_cmd_depth
+        self.wdata_credit_depth = eff_wdata_depth
+        self.counter_width      = cw
+
+        self.drained_npu       = Signal()
+        self.cmd_inflight      = Signal(cw)
+        self.dat_inflight      = Signal(cw)
+        self.cmd_credits_avail = Signal(cw)
+        self.dat_credits_avail = Signal(cw)
+        self.cmd_credit_ok     = Signal()
+        self.dat_credit_ok     = Signal()
+        self.has_credit        = Signal()
+        self.clear_errors      = Signal()
+        self.cmd_overflow      = Signal()
+        self.dat_overflow      = Signal()
+        self.overflow_err      = Signal()
+        self.cmd_underflow     = Signal()
+        self.dat_underflow     = Signal()
+        self.underflow_err     = Signal()
+
+        self.npu_cmd_cnt = ClockDomainsRenamer(npu_cd)(GrayCounter(cw))
+        self.sys_cmd_cnt = ClockDomainsRenamer("sys")(GrayCounter(cw))
+        self.npu_dat_cnt = ClockDomainsRenamer(npu_cd)(GrayCounter(cw))
+        self.sys_dat_cnt = ClockDomainsRenamer("sys")(GrayCounter(cw))
+
+        # # #
+
+        sys_cmd_q_npu   = Signal(cw)
+        sys_dat_q_npu   = Signal(cw)
+        sys_cmd_bin_npu = Signal(cw)
+        sys_dat_bin_npu = Signal(cw)
+        npu_cmd_fire    = Signal()
+        npu_dat_fire    = Signal()
+        cmd_ovf_now     = Signal()
+        dat_ovf_now     = Signal()
+        cmd_udf_now     = Signal()
+        dat_udf_now     = Signal()
+
         self.sys_cmd_cnt.q.attr.add("no_retiming")
         self.sys_dat_cnt.q.attr.add("no_retiming")
         self.specials += [
@@ -1072,16 +1779,85 @@ class _NativeWriteCDCDrainTracker(LiteXModule):
             MultiReg(self.sys_dat_cnt.q, sys_dat_q_npu, odomain=npu_cd),
         ]
 
+        # Pure combinational Gray-to-binary decode in `npu_cd` (zero extra latency vs `sys_*_q_npu`).
+        gray_decode_stmts = [
+            sys_cmd_bin_npu[cw - 1].eq(sys_cmd_q_npu[cw - 1]),
+            sys_dat_bin_npu[cw - 1].eq(sys_dat_q_npu[cw - 1]),
+        ]
+        for bit_i in reversed(range(cw - 1)):
+            gray_decode_stmts.append(sys_cmd_bin_npu[bit_i].eq(sys_cmd_bin_npu[bit_i + 1] ^ sys_cmd_q_npu[bit_i]))
+            gray_decode_stmts.append(sys_dat_bin_npu[bit_i].eq(sys_dat_bin_npu[bit_i + 1] ^ sys_dat_q_npu[bit_i]))
+
         self.comb += [
-            self.npu_cmd_cnt.ce.eq(npu_wr_port.cmd.valid & npu_wr_port.cmd.ready & npu_wr_port.cmd.we),
+            *gray_decode_stmts,
+            npu_cmd_fire.eq(npu_wr_port.cmd.valid & npu_wr_port.cmd.ready & npu_wr_port.cmd.we),
+            npu_dat_fire.eq(npu_wr_port.wdata.valid & npu_wr_port.wdata.ready),
+            self.npu_cmd_cnt.ce.eq(npu_cmd_fire),
             self.sys_cmd_cnt.ce.eq(sys_wr_port.cmd.valid & sys_wr_port.cmd.ready & sys_wr_port.cmd.we),
-            self.npu_dat_cnt.ce.eq(npu_wr_port.wdata.valid & npu_wr_port.wdata.ready),
+            self.npu_dat_cnt.ce.eq(npu_dat_fire),
             self.sys_dat_cnt.ce.eq(sys_wr_port.wdata.valid & sys_wr_port.wdata.ready),
+            self.cmd_inflight.eq((self.npu_cmd_cnt.q_binary - sys_cmd_bin_npu)[:cw]),
+            self.dat_inflight.eq((self.npu_dat_cnt.q_binary - sys_dat_bin_npu)[:cw]),
             self.drained_npu.eq(
                 (self.npu_cmd_cnt.q == sys_cmd_q_npu) &
                 (self.npu_dat_cnt.q == sys_dat_q_npu)
             ),
+            cmd_udf_now.eq(self.cmd_inflight[cw - 1]),
+            dat_udf_now.eq(self.dat_inflight[cw - 1]),
+            cmd_ovf_now.eq(
+                ~cmd_udf_now & (
+                    (self.cmd_inflight > eff_cmd_depth) |
+                    ((self.cmd_inflight == eff_cmd_depth) & npu_cmd_fire)
+                )
+            ),
+            dat_ovf_now.eq(
+                ~dat_udf_now & (
+                    (self.dat_inflight > eff_wdata_depth) |
+                    ((self.dat_inflight == eff_wdata_depth) & npu_dat_fire)
+                )
+            ),
+            self.cmd_credit_ok.eq(~cmd_udf_now & (self.cmd_inflight < eff_cmd_depth)),
+            self.dat_credit_ok.eq(~dat_udf_now & (self.dat_inflight < eff_wdata_depth)),
+            self.has_credit.eq(self.cmd_credit_ok & self.dat_credit_ok),
+            self.cmd_credits_avail.eq(
+                Mux(self.cmd_credit_ok, eff_cmd_depth - self.cmd_inflight, Constant(0, cw))
+            ),
+            self.dat_credits_avail.eq(
+                Mux(self.dat_credit_ok, eff_wdata_depth - self.dat_inflight, Constant(0, cw))
+            ),
+            self.overflow_err.eq(self.cmd_overflow | self.dat_overflow),
+            self.underflow_err.eq(self.cmd_underflow | self.dat_underflow),
         ]
+
+        sync_npu = getattr(self.sync, npu_cd)
+        sync_npu += [
+            If(self.clear_errors,
+                self.cmd_overflow.eq(0),
+                self.dat_overflow.eq(0),
+                self.cmd_underflow.eq(0),
+                self.dat_underflow.eq(0),
+            ).Else(
+                If(cmd_ovf_now, self.cmd_overflow.eq(1)),
+                If(dat_ovf_now, self.dat_overflow.eq(1)),
+                If(cmd_udf_now, self.cmd_underflow.eq(1)),
+                If(dat_udf_now, self.dat_underflow.eq(1)),
+            ),
+        ]
+
+
+def _build_tensor_dma_extra_kwargs(
+    scratchpad_fifo_depth: int | None,
+    scratchpad_ram_style: str | None,
+) -> dict[str, object]:
+    """Forward optional scratchpad tuning kwargs to `TensorDMA` when supported by its signature."""
+    extra: dict[str, object] = {}
+    params = inspect.signature(TensorDMA.__init__).parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if scratchpad_fifo_depth is not None and (has_var_kw or "scratchpad_fifo_depth" in params):
+        extra["scratchpad_fifo_depth"] = scratchpad_fifo_depth
+    if scratchpad_ram_style is not None and (has_var_kw or "scratchpad_ram_style" in params):
+        extra["scratchpad_ram_style"] = scratchpad_ram_style
+    return extra
 
 
 # LiteNPU SoC Core Wrapper -------------------------------------------------------------------------
@@ -1119,11 +1895,41 @@ class LiteNPUCore(LiteXModule):
         drain_lanes_override: int | None = None,
         sys_clk_hz: int                = 0,
         npu_clk_hz: int                = 0,
+        dma_fifo_depth: int | None     = None,
+        scratchpad_fifo_depth: int | None = None,
+        scratchpad_ram_style: str | None  = None,
+        wr_cdc_max_inflight: int | None   = None,
+        wr_cdc_cmd_credit_depth: int | None   = None,
+        wr_cdc_wdata_credit_depth: int | None = None,
     ):
         self.sys_clk_hz = coerce_clk_hz(sys_clk_hz, "sys_clk_hz")
         self.npu_clk_hz = coerce_clk_hz(npu_clk_hz, "npu_clk_hz")
         (void_irq := with_irq)  # Kept for call-site compatibility; W1C `irq_status/irq_enable` is always present.
         del void_irq
+
+        if fifo_depth is not None and dma_fifo_depth is not None:
+            fd_a = _validate_positive_int(fifo_depth, "fifo_depth", min_value=2)
+            fd_b = _validate_positive_int(dma_fifo_depth, "dma_fifo_depth", min_value=2)
+            if fd_a != fd_b:
+                raise ValueError(f"Conflicting fifo_depth ({fd_a}) and dma_fifo_depth ({fd_b}).")
+            eff_fifo_depth = fd_a
+        elif dma_fifo_depth is not None:
+            eff_fifo_depth = _validate_positive_int(dma_fifo_depth, "dma_fifo_depth", min_value=2)
+        elif fifo_depth is not None:
+            eff_fifo_depth = _validate_positive_int(fifo_depth, "fifo_depth", min_value=2)
+        else:
+            eff_fifo_depth = None
+
+        eff_sp_fifo_depth = (
+            None if scratchpad_fifo_depth is None
+            else _validate_positive_int(scratchpad_fifo_depth, "scratchpad_fifo_depth", min_value=4)
+        )
+        eff_sp_ram_style = (
+            None if scratchpad_ram_style is None
+            else _normalize_ram_style(scratchpad_ram_style, name="scratchpad_ram_style", allow_ultra=True)
+        )
+        dma_extra_kwargs = _build_tensor_dma_extra_kwargs(eff_sp_fifo_depth, eff_sp_ram_style)
+
         norm_mode = None if mode is None else str(mode).strip().lower()
         is_axi    = (norm_mode == "axi") or (m_axi is not None)
         eff_dw    = int(m_axi.data_width) if m_axi is not None else dma_bus_width
@@ -1167,9 +1973,12 @@ class LiteNPUCore(LiteXModule):
                 cfg = replace(cfg, **overrides)
         # Fail closed before any submodule/CSR allocation for the optional build-time drain knob.
         resolve_drain_lanes(cfg, drain_lanes_override)
-        self.cfg             = cfg
-        self.clock_domain    = clock_domain
-        self.autocsr_exclude = {"npu_engine", "dma", "wr_cdc_drain"}
+        self.cfg                   = cfg
+        self.clock_domain          = clock_domain
+        self.dma_fifo_depth        = eff_fifo_depth
+        self.scratchpad_fifo_depth = eff_sp_fifo_depth
+        self.scratchpad_ram_style  = eff_sp_ram_style
+        self.autocsr_exclude       = {"npu_engine", "dma", "wr_cdc_drain"}
 
         if clock_domain == "sys":
             # Keep `self.engine` declared first so its CSRs start at offset 0x00 of `CSR_<NAME>_BASE`.
@@ -1184,7 +1993,7 @@ class LiteNPUCore(LiteXModule):
                 wr_port            = wr_port,
                 wb_rd              = wb_rd,
                 wb_wr              = wb_wr,
-                fifo_depth         = fifo_depth,
+                fifo_depth         = eff_fifo_depth,
                 onchip_arena_bytes = cfg.onchip_arena_bytes,
                 phys_addr_bits     = cfg.phys_addr_width,
                 small_ram_style    = cfg.small_ram_style,
@@ -1194,6 +2003,7 @@ class LiteNPUCore(LiteXModule):
                 axi_id_width       = axi_id_width,
                 vram_bytes         = cfg.vram_bytes,
                 dma_phys_offset    = cfg.dma_phys_offset,
+                **dma_extra_kwargs,
             )
         else:
             if wb_rd is not None or wb_wr is not None or norm_mode == "wishbone":
@@ -1212,7 +2022,7 @@ class LiteNPUCore(LiteXModule):
                 TensorDMA(
                     rd_port            = rd_port,
                     wr_port            = wr_port,
-                    fifo_depth         = fifo_depth,
+                    fifo_depth         = eff_fifo_depth,
                     onchip_arena_bytes = cfg.onchip_arena_bytes,
                     phys_addr_bits     = cfg.phys_addr_width,
                     small_ram_style    = cfg.small_ram_style,
@@ -1222,13 +2032,34 @@ class LiteNPUCore(LiteXModule):
                     axi_id_width       = axi_id_width,
                     vram_bytes         = cfg.vram_bytes,
                     dma_phys_offset    = cfg.dma_phys_offset,
+                    **dma_extra_kwargs,
                 )
             )
             if sys_wr_port is not None and wr_port is not None:
-                self.wr_cdc_drain = _NativeWriteCDCDrainTracker(wr_port, sys_wr_port, npu_cd=clock_domain)
+                self.wr_cdc_drain = _NativeWriteCDCDrainTracker(
+                    wr_port,
+                    sys_wr_port,
+                    npu_cd             = clock_domain,
+                    max_inflight       = wr_cdc_max_inflight,
+                    cmd_credit_depth   = wr_cdc_cmd_credit_depth,
+                    wdata_credit_depth = wr_cdc_wdata_credit_depth,
+                )
                 self.comb += self.dma.ext_wr_drained.eq(self.wr_cdc_drain.drained_npu)
             # Declare `self.engine` first among AutoCSR children so `0x00..0xD8` CSR offsets match 1:1.
             self.engine = _EngineCDCBridge(cfg, self.npu_engine, clock_domain=clock_domain)
+
+        if (
+            eff_sp_ram_style not in (None, "auto")
+            and "scratchpad_ram_style" not in dma_extra_kwargs
+            and hasattr(self.dma, "scratchpad")
+            and hasattr(self.dma.scratchpad, "mem")
+        ):
+            apply_sync_read_fifo_ram_style(
+                self.dma.scratchpad.mem,
+                eff_sp_ram_style,
+                require_buffered_fifo=False,
+                allow_ultra=True,
+            )
 
         self.m_axi = self.dma.m_axi
         self.irq   = Signal()
@@ -1397,6 +2228,28 @@ def add_litenpu(
     drain_lanes_override: int | None = None,
     sys_clk_hz: int = 0,
     npu_clk_hz: int = 0,
+    dma_fifo_depth: int | None = None,
+    scratchpad_fifo_depth: int | None = None,
+    scratchpad_ram_style: str | None = None,
+    native_cdc_cmd_depth: int = DEFAULT_NATIVE_CDC_CMD_DEPTH,
+    native_cdc_wdata_depth: int = DEFAULT_NATIVE_CDC_WDATA_DEPTH,
+    native_cdc_rdata_depth: int = DEFAULT_NATIVE_CDC_RDATA_DEPTH,
+    native_cdc_bram_fifo: bool | None = None,
+    native_cdc_ram_style: str = "auto",
+    wr_cdc_max_inflight: int | None = None,
+    axi_cdc_clock_domain: str | None = None,
+    axi_cdc_role: str = "core",
+    axi_cdc_cmd_depth: int | None = None,
+    axi_cdc_data_depth: int | None = None,
+    axi_cdc_resp_depth: int | None = None,
+    axi_cdc_cpu_cmd_depth: int | None = None,
+    axi_cdc_cpu_data_depth: int | None = None,
+    axi_cdc_core_cmd_depth: int | None = None,
+    axi_cdc_core_data_depth: int | None = None,
+    axi_cdc_pcie_cmd_depth: int | None = None,
+    axi_cdc_pcie_data_depth: int | None = None,
+    axi_cdc_bram_fifo: bool = True,
+    axi_cdc_ram_style: str = "auto",
 ) -> LiteNPUCore:
     """Attach a `LiteNPUCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance.
 
@@ -1404,6 +2257,9 @@ def add_litenpu(
     `m_axi.address_width` in AXI mode, or defaults to `PHYS_ADDR_BITS` (48) otherwise.
     `sys_clk_hz`/`npu_clk_hz` report clocks to the info CSRs (derived from `soc.sys_clk_freq` and
     `npu_clk_freq`; an explicit non-zero `sys_clk_hz` must match `soc.sys_clk_freq`).
+    Optional RW-1.2b arguments parameterize DMA/scratchpad FIFOs, NativePort CDC depths/credits,
+    and verified synchronous-read BRAM AXI4 CDC depths (`cpu`, `core`, `pcie`) while preserving
+    100% backward compatibility with existing callers.
     """
     csr_handler = getattr(soc, "csr", None)
     csr_dw = getattr(csr_handler, "data_width", None)
@@ -1437,6 +2293,55 @@ def add_litenpu(
         raise ValueError(f"onchip_arena_kb ({onchip_arena_kb}) must be >= 0.")
     onchip_arena_bytes = int(onchip_arena_kb) * 1024
 
+    eff_fifo_depth = _validate_positive_int(fifo_depth, "fifo_depth", min_value=2)
+    if dma_fifo_depth is not None:
+        dma_fd = _validate_positive_int(dma_fifo_depth, "dma_fifo_depth", min_value=2)
+        if eff_fifo_depth != 32 and dma_fd != eff_fifo_depth:
+            raise ValueError(f"Conflicting fifo_depth ({eff_fifo_depth}) and dma_fifo_depth ({dma_fd}).")
+        eff_fifo_depth = dma_fd
+
+    eff_sp_fifo_depth = (
+        None if scratchpad_fifo_depth is None
+        else _validate_positive_int(scratchpad_fifo_depth, "scratchpad_fifo_depth", min_value=4)
+    )
+    eff_sp_ram_style = (
+        None if scratchpad_ram_style is None
+        else _normalize_ram_style(scratchpad_ram_style, name="scratchpad_ram_style", allow_ultra=True)
+    )
+
+    cdc_cmd_depth   = _validate_async_fifo_depth(native_cdc_cmd_depth,   "native_cdc_cmd_depth")
+    cdc_wdata_depth = _validate_async_fifo_depth(native_cdc_wdata_depth, "native_cdc_wdata_depth")
+    cdc_rdata_depth = _validate_async_fifo_depth(native_cdc_rdata_depth, "native_cdc_rdata_depth")
+    norm_native_style = _normalize_ram_style(native_cdc_ram_style, name="native_cdc_ram_style")
+    if native_cdc_bram_fifo is not None and not isinstance(native_cdc_bram_fifo, bool):
+        raise ValueError(f"native_cdc_bram_fifo must be bool or None, got {native_cdc_bram_fifo!r}.")
+    if native_cdc_bram_fifo is False and norm_native_style == "block":
+        raise ValueError(
+            "native_cdc_ram_style='block' requires native_cdc_bram_fifo=True (AsyncFIFOBuffered)."
+        )
+    if wr_cdc_max_inflight is not None:
+        wr_cdc_max_inflight = _validate_positive_int(wr_cdc_max_inflight, "wr_cdc_max_inflight", min_value=1)
+
+    if axi_cdc_role not in AXI_CDC_ROLE_DEFAULTS:
+        raise ValueError(
+            f"Unsupported axi_cdc_role={axi_cdc_role!r}; expected one of {sorted(AXI_CDC_ROLE_DEFAULTS)}."
+        )
+    axi_cdc_config = resolve_axi_cdc_depths(
+        cmd_depth       = axi_cdc_cmd_depth,
+        data_depth      = axi_cdc_data_depth,
+        resp_depth      = axi_cdc_resp_depth,
+        cpu_cmd_depth   = axi_cdc_cpu_cmd_depth,
+        cpu_data_depth  = axi_cdc_cpu_data_depth,
+        core_cmd_depth  = axi_cdc_core_cmd_depth,
+        core_data_depth = axi_cdc_core_data_depth,
+        pcie_cmd_depth  = axi_cdc_pcie_cmd_depth,
+        pcie_data_depth = axi_cdc_pcie_data_depth,
+        bram_fifo       = axi_cdc_bram_fifo,
+        ram_style       = axi_cdc_ram_style,
+    )
+    if axi_cdc_clock_domain is not None and resolved_mode != "axi":
+        raise ValueError("axi_cdc_clock_domain is only supported when mode='axi'.")
+
     soc.check_if_exists(name)
     parsed_features = HWFeature.parse(features)
 
@@ -1460,22 +2365,65 @@ def add_litenpu(
     eff_phys_width = PHYS_ADDR_BITS if phys_addr_width is None else int(phys_addr_width)
 
     if resolved_mode == "axi":
-        if m_axi is None:
-            eff_dw = 128 if dma_bus_width is None else int(dma_bus_width)
-            m_axi = AXIInterface(
+        axi_cdc = None
+        fabric_m_axi = None
+        if axi_cdc_clock_domain is not None and axi_cdc_clock_domain != clock_domain:
+            if m_axi is None:
+                eff_dw = 128 if dma_bus_width is None else int(dma_bus_width)
+                fabric_m_axi = AXIInterface(
+                    data_width    = eff_dw,
+                    address_width = eff_phys_width,
+                    addressing    = "byte",
+                    id_width      = int(axi_id_width),
+                    version       = "axi4",
+                    clock_domain  = axi_cdc_clock_domain,
+                )
+            else:
+                if not isinstance(m_axi, AXIInterface):
+                    raise TypeError("LiteNPU mode='axi' requires an AXIInterface instance for m_axi.")
+                if phys_addr_width is None:
+                    eff_phys_width = int(m_axi.address_width)
+                eff_dw = int(m_axi.data_width)
+                fabric_m_axi = m_axi
+            core_m_axi = AXIInterface(
                 data_width    = eff_dw,
-                address_width = eff_phys_width,
-                addressing    = "byte",
-                id_width      = int(axi_id_width),
-                version       = "axi4",
+                address_width = int(fabric_m_axi.address_width),
+                addressing    = fabric_m_axi.addressing,
+                id_width      = int(fabric_m_axi.id_width),
+                version       = fabric_m_axi.version,
                 clock_domain  = clock_domain,
             )
+            role_cfg = axi_cdc_config[axi_cdc_role]
+            axi_cdc = LiteNPUAXIClockDomainCrossing(
+                master         = core_m_axi,
+                slave          = fabric_m_axi,
+                cd_from        = clock_domain,
+                cd_to          = axi_cdc_clock_domain,
+                role           = axi_cdc_role,
+                cmd_depth      = int(role_cfg["cmd_depth"]),
+                data_depth     = int(role_cfg["data_depth"]),
+                resp_depth     = int(role_cfg["resp_depth"]),
+                bram_fifo      = bool(role_cfg["bram_fifo"]),
+                data_ram_style = str(role_cfg["ram_style"]),
+            )
         else:
-            if not isinstance(m_axi, AXIInterface):
-                raise TypeError("LiteNPU mode='axi' requires an AXIInterface instance for m_axi.")
-            if phys_addr_width is None:
-                eff_phys_width = int(m_axi.address_width)
-            eff_dw = int(m_axi.data_width)
+            if m_axi is None:
+                eff_dw = 128 if dma_bus_width is None else int(dma_bus_width)
+                core_m_axi = AXIInterface(
+                    data_width    = eff_dw,
+                    address_width = eff_phys_width,
+                    addressing    = "byte",
+                    id_width      = int(axi_id_width),
+                    version       = "axi4",
+                    clock_domain  = clock_domain,
+                )
+            else:
+                if not isinstance(m_axi, AXIInterface):
+                    raise TypeError("LiteNPU mode='axi' requires an AXIInterface instance for m_axi.")
+                if phys_addr_width is None:
+                    eff_phys_width = int(m_axi.address_width)
+                eff_dw = int(m_axi.data_width)
+                core_m_axi = m_axi
         eff_simd_k       = min(simd_k, eff_dw // 8)
         eff_vram_bytes   = _infer_soc_vram_bytes(soc, resolved_mode, explicit_vram_bytes=vram_bytes)
         eff_dma_phys_off = _infer_soc_dma_phys_offset(
@@ -1505,22 +2453,31 @@ def add_litenpu(
         )
         resolve_drain_lanes(cfg, drain_lanes_override)
         core = LiteNPUCore(
-            cfg                  = cfg,
-            mode                 = "axi",
-            m_axi                = m_axi,
-            fifo_depth           = fifo_depth,
-            with_irq             = with_irq,
-            clock_domain         = clock_domain,
-            axi_id_width         = axi_id_width,
-            drain_lanes_override = drain_lanes_override,
-            sys_clk_hz           = sys_hz,
-            npu_clk_hz           = eff_npu_hz,
+            cfg                   = cfg,
+            mode                  = "axi",
+            m_axi                 = core_m_axi,
+            fifo_depth            = eff_fifo_depth,
+            with_irq              = with_irq,
+            clock_domain          = clock_domain,
+            axi_id_width          = axi_id_width,
+            drain_lanes_override  = drain_lanes_override,
+            sys_clk_hz            = sys_hz,
+            npu_clk_hz            = eff_npu_hz,
+            scratchpad_fifo_depth = eff_sp_fifo_depth,
+            scratchpad_ram_style  = eff_sp_ram_style,
         )
+        core.axi_cdc_config = axi_cdc_config
+        if fabric_m_axi is not None:
+            core.m_axi_fabric = fabric_m_axi
         soc.add_module(name=name, module=core)
+        if axi_cdc is not None:
+            setattr(soc.submodules, f"{name}_axi_cdc", axi_cdc)
         soc.add_constant(f"{name.upper()}_DMA_AXI")
     elif resolved_mode == "native":
         if not hasattr(soc, "sdram"):
             raise ValueError("LiteNPU mode='native' requires `soc.sdram` (LiteDRAM crossbar).")
+        wr_cdc_cmd_cap   = None
+        wr_cdc_wdata_cap = None
         if clock_domain == "sys":
             rd_port     = soc.sdram.crossbar.get_port(mode="read",  clock_domain="sys")
             wr_port     = soc.sdram.crossbar.get_port(mode="write", clock_domain="sys")
@@ -1529,13 +2486,30 @@ def add_litenpu(
             wr_cdc      = None
         else:
             from litedram.common import LiteDRAMNativePort
-            from litedram.frontend.adapter import LiteDRAMNativePortCDC
 
-            sys_rd_port     = soc.sdram.crossbar.get_port(mode="read",  clock_domain="sys")
-            sys_wr_port     = soc.sdram.crossbar.get_port(mode="write", clock_domain="sys")
-            cdc_cmd_depth   = 16
-            cdc_wdata_depth = 32
-            cdc_rdata_depth = 32
+            native_cdc_cls = _get_native_port_cdc_cls()
+            sys_rd_port    = soc.sdram.crossbar.get_port(mode="read",  clock_domain="sys")
+            sys_wr_port    = soc.sdram.crossbar.get_port(mode="write", clock_domain="sys")
+
+            if norm_native_style == "auto":
+                eff_native_style = (
+                    "block"
+                    if (
+                        native_cdc_bram_fifo is True
+                        or (
+                            native_cdc_bram_fifo is None
+                            and (
+                                str(small_ram_style).strip().lower() == "block"
+                                or int(sys_rd_port.data_width) >= 256
+                            )
+                        )
+                    )
+                    else "auto"
+                )
+            else:
+                eff_native_style = norm_native_style
+            eff_native_data_buffered = (eff_native_style == "block") or (native_cdc_bram_fifo is not False)
+
             rd_port = LiteDRAMNativePort(
                 mode          = "read",
                 address_width = sys_rd_port.address_width,
@@ -1550,20 +2524,27 @@ def add_litenpu(
                 clock_domain  = clock_domain,
                 id            = sys_wr_port.id,
             )
-            rd_cdc = LiteDRAMNativePortCDC(
+            rd_cdc = native_cdc_cls(
                 rd_port,
                 sys_rd_port,
-                cmd_depth   = cdc_cmd_depth,
-                wdata_depth = cdc_wdata_depth,
-                rdata_depth = cdc_rdata_depth,
+                cmd_depth      = cdc_cmd_depth,
+                wdata_depth    = cdc_wdata_depth,
+                rdata_depth    = cdc_rdata_depth,
+                data_buffered  = eff_native_data_buffered,
+                data_ram_style = eff_native_style,
             )
-            wr_cdc = LiteDRAMNativePortCDC(
+            wr_cdc = native_cdc_cls(
                 wr_port,
                 sys_wr_port,
-                cmd_depth   = cdc_cmd_depth,
-                wdata_depth = cdc_wdata_depth,
-                rdata_depth = cdc_rdata_depth,
+                cmd_depth      = cdc_cmd_depth,
+                wdata_depth    = cdc_wdata_depth,
+                rdata_depth    = cdc_rdata_depth,
+                data_buffered  = eff_native_data_buffered,
+                data_ram_style = eff_native_style,
             )
+            if wr_cdc_max_inflight is None:
+                wr_cdc_cmd_cap   = wr_cdc.cmd_capacity
+                wr_cdc_wdata_cap = wr_cdc.wdata_capacity
         dma_bus_width    = rd_port.data_width
         eff_simd_k       = min(simd_k, dma_bus_width // 8)
         eff_vram_bytes   = _infer_soc_vram_bytes(soc, resolved_mode, rd_port=rd_port, explicit_vram_bytes=vram_bytes)
@@ -1594,17 +2575,23 @@ def add_litenpu(
         )
         resolve_drain_lanes(cfg, drain_lanes_override)
         core = LiteNPUCore(
-            cfg                  = cfg,
-            rd_port              = rd_port,
-            wr_port              = wr_port,
-            sys_wr_port          = sys_wr_port,
-            fifo_depth           = fifo_depth,
-            with_irq             = with_irq,
-            clock_domain         = clock_domain,
-            drain_lanes_override = drain_lanes_override,
-            sys_clk_hz           = sys_hz,
-            npu_clk_hz           = eff_npu_hz,
+            cfg                       = cfg,
+            rd_port                   = rd_port,
+            wr_port                   = wr_port,
+            sys_wr_port               = sys_wr_port,
+            fifo_depth                = eff_fifo_depth,
+            with_irq                  = with_irq,
+            clock_domain              = clock_domain,
+            drain_lanes_override      = drain_lanes_override,
+            sys_clk_hz                = sys_hz,
+            npu_clk_hz                = eff_npu_hz,
+            scratchpad_fifo_depth     = eff_sp_fifo_depth,
+            scratchpad_ram_style      = eff_sp_ram_style,
+            wr_cdc_max_inflight       = wr_cdc_max_inflight,
+            wr_cdc_cmd_credit_depth   = wr_cdc_cmd_cap,
+            wr_cdc_wdata_credit_depth = wr_cdc_wdata_cap,
         )
+        core.axi_cdc_config = axi_cdc_config
         soc.add_module(name=name, module=core)
         if rd_cdc is not None and wr_cdc is not None:
             setattr(soc.submodules, f"{name}_rd_cdc", rd_cdc)
@@ -1655,15 +2642,18 @@ def add_litenpu(
         )
         resolve_drain_lanes(cfg, drain_lanes_override)
         core = LiteNPUCore(
-            cfg                  = cfg,
-            wb_rd                = wb_rd,
-            wb_wr                = wb_wr,
-            fifo_depth           = fifo_depth,
-            with_irq             = with_irq,
-            drain_lanes_override = drain_lanes_override,
-            sys_clk_hz           = sys_hz,
-            npu_clk_hz           = eff_npu_hz,
+            cfg                   = cfg,
+            wb_rd                 = wb_rd,
+            wb_wr                 = wb_wr,
+            fifo_depth            = eff_fifo_depth,
+            with_irq              = with_irq,
+            drain_lanes_override  = drain_lanes_override,
+            sys_clk_hz            = sys_hz,
+            npu_clk_hz            = eff_npu_hz,
+            scratchpad_fifo_depth = eff_sp_fifo_depth,
+            scratchpad_ram_style  = eff_sp_ram_style,
         )
+        core.axi_cdc_config = axi_cdc_config
         soc.bus.add_master(name=f"{name}_rd", master=wb_rd)
         soc.bus.add_master(name=f"{name}_wr", master=wb_wr)
         soc.add_module(name=name, module=core)

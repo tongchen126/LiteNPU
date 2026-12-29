@@ -7,6 +7,7 @@
 """64-bit PCIe <-> LiteDRAM NativePort DMA Bridge and Level-to-MSI Pulse Re-Arm Adapter (Phase 1D-2.1)."""
 
 from migen import *
+from migen.genlib import fifo as migen_fifo
 
 from litex.gen import *
 from litex.soc.interconnect import stream
@@ -19,12 +20,183 @@ from litedram.frontend.dma import LiteDRAMDMAReader, LiteDRAMDMAWriter
 
 # Helpers ------------------------------------------------------------------------------------------
 
+_BRAM_FIFO_AUTO_MIN_DEPTH = 32
+_VALID_FIFO_RAM_STYLES = ("auto", "block", "distributed")
+
+
 def _dma_stream_layout(data_width: int):
     return stream.EndpointDescription([("data", int(data_width))])
 
 
 def _is_power_of_two(val: int) -> bool:
     return val > 0 and (val & (val - 1)) == 0
+
+
+def _normalize_fifo_ram_style(fifo_ram_style: str) -> str:
+    if not isinstance(fifo_ram_style, str):
+        raise ValueError(
+            f"fifo_ram_style must be a string in {_VALID_FIFO_RAM_STYLES}, got {fifo_ram_style!r}."
+        )
+    style = fifo_ram_style.strip().lower()
+    if style not in _VALID_FIFO_RAM_STYLES:
+        raise ValueError(
+            f"Unsupported fifo_ram_style {fifo_ram_style!r}; expected one of {_VALID_FIFO_RAM_STYLES}."
+        )
+    return style
+
+
+def _collect_module_memories(obj) -> list[Memory]:
+    """Collect all unique Migen `Memory` specials reachable under a module or FIFO hierarchy."""
+    seen: set[int] = set()
+    memories: list[Memory] = []
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, Memory):
+            memories.append(cur)
+            continue
+        if isinstance(cur, Module):
+            frag = getattr(cur, "_fragment", None)
+            if frag is not None:
+                for sp in getattr(frag, "specials", ()):
+                    stack.append(sp)
+            for item in getattr(cur, "_submodules", ()):
+                sm = item[1] if isinstance(item, tuple) else item
+                stack.append(sm)
+            for val in getattr(cur, "__dict__", {}).values():
+                if isinstance(val, (Module, Memory)):
+                    stack.append(val)
+    return memories
+
+
+def _assert_sync_read_bram_fifo(obj, memories: list[Memory] | None = None) -> list[Memory]:
+    """Verify a FIFO/Memory object satisfies the synchronous-read BRAM rule before tagging.
+
+    Enforces:
+      1. Unbuffered `stream.SyncFIFO(..., buffered=False)` (for `depth >= 2`) and unbuffered
+         `stream.AsyncFIFO(..., buffered=False)` / `migen.genlib.fifo.AsyncFIFO` (not wrapped in
+         `AsyncFIFOBuffered`) are rejected with `ValueError`.
+      2. Every read port (`dat_r is not None`) of every reachable `Memory` MUST have
+         `async_read == False` (raises `ValueError` otherwise).
+      3. At least one `Memory` must be reachable so `ram_style="block"` never silently no-ops.
+    """
+    seen_mods: set[int] = set()
+    stack: list[tuple[object, bool]] = [(obj, False)]
+    while stack:
+        cur, inside_async_buffered = stack.pop()
+        if cur is None or not isinstance(cur, Module) or id(cur) in seen_mods:
+            continue
+        seen_mods.add(id(cur))
+
+        if isinstance(cur, stream.SyncFIFO):
+            inner = getattr(cur, "fifo", None)
+            if getattr(cur, "depth", 0) >= 2 and not isinstance(inner, migen_fifo.SyncFIFOBuffered):
+                raise ValueError(
+                    "Cannot attach ram_style='block' to unbuffered stream.SyncFIFO "
+                    f"(inner={type(inner).__name__}); use stream.SyncFIFO(..., buffered=True)."
+                )
+        elif isinstance(cur, stream.AsyncFIFO):
+            inner = getattr(cur, "fifo", None)
+            if not isinstance(inner, migen_fifo.AsyncFIFOBuffered):
+                raise ValueError(
+                    "Cannot attach ram_style='block' to unbuffered stream.AsyncFIFO "
+                    f"(inner={type(inner).__name__}); use stream.AsyncFIFO(..., buffered=True)."
+                )
+        elif isinstance(cur, migen_fifo.AsyncFIFO) and not isinstance(cur, migen_fifo.AsyncFIFOBuffered):
+            if not inside_async_buffered:
+                raise ValueError(
+                    "Cannot attach ram_style='block' to unbuffered migen.genlib.fifo.AsyncFIFO; "
+                    "use AsyncFIFOBuffered."
+                )
+
+        next_async_buf = inside_async_buffered or isinstance(cur, migen_fifo.AsyncFIFOBuffered)
+        for item in getattr(cur, "_submodules", ()):
+            sm = item[1] if isinstance(item, tuple) else item
+            if isinstance(sm, Module):
+                stack.append((sm, next_async_buf))
+        for val in getattr(cur, "__dict__", {}).values():
+            if isinstance(val, Module):
+                stack.append((val, next_async_buf))
+
+    mems = _collect_module_memories(obj) if memories is None else list(memories)
+    if not mems:
+        raise ValueError(
+            f"Cannot attach ram_style='block' to {type(obj).__name__}: no Migen Memory storage found."
+        )
+
+    for mem in mems:
+        for port_idx, port in enumerate(getattr(mem, "ports", ())):
+            if getattr(port, "dat_r", None) is not None and bool(getattr(port, "async_read", False)):
+                raise ValueError(
+                    f"Refusing to attach ram_style='block' to Memory {mem!r}: "
+                    f"read port {port_idx} has async_read=True (would degrade to LUTRAM)."
+                )
+    return mems
+
+
+def _apply_fifo_ram_style(obj, ram_style: str) -> list[Memory]:
+    """Attach validated `ram_style` synthesis attribute to FIFO/Memory storage arrays.
+
+    When `ram_style == "block"`, programmatically enforces `_assert_sync_read_bram_fifo()` so
+    `("ram_style", "block")` can never be attached to an `async_read=True` unbuffered SyncFIFO
+    or unbuffered AsyncFIFO.
+    """
+    style = _normalize_fifo_ram_style(ram_style)
+    if style == "auto":
+        return []
+    if style == "block":
+        mems = _assert_sync_read_bram_fifo(obj)
+    else:
+        mems = _collect_module_memories(obj)
+
+    for mem in mems:
+        if not hasattr(mem, "attr"):
+            mem.attr = set()
+        mem.attr.add(("ram_style", style))
+    return mems
+
+
+def _build_sync_stream_fifo(layout, depth: int, fifo_ram_style: str = "auto"):
+    """Build a `ResetInserter()(stream.SyncFIFO(...))` obeying the synchronous-read BRAM rule.
+
+    Returns `(fifo_module, buffered, resolved_style)`:
+      - `fifo_ram_style="auto"`: selects synchronous-read `buffered=True` + `(* ram_style = "block" *)`
+        when `depth >= 32`, else `buffered=False` with no forced `ram_style`.
+      - `fifo_ram_style="block"`: requires `depth >= 2`, forces `buffered=True`, verifies
+        `async_read == False` on every read port, and attaches `("ram_style", "block")`.
+      - `fifo_ram_style="distributed"`: uses `buffered=False` and attaches
+        `("ram_style", "distributed")` when `depth >= 2`.
+    """
+    if isinstance(depth, bool) or int(depth) <= 0:
+        raise ValueError(f"fifo_depth ({depth}) must be a positive integer.")
+    depth = int(depth)
+    style = _normalize_fifo_ram_style(fifo_ram_style)
+
+    if style == "block":
+        if depth < 2:
+            raise ValueError(
+                f"fifo_ram_style='block' requires fifo_depth >= 2 (got {depth})."
+            )
+        buffered = True
+        resolved_style = "block"
+    elif style == "auto":
+        if depth >= _BRAM_FIFO_AUTO_MIN_DEPTH:
+            buffered = True
+            resolved_style = "block"
+        else:
+            buffered = False
+            resolved_style = "auto"
+    else:  # "distributed"
+        buffered = False
+        resolved_style = "distributed"
+
+    fifo_mod = ResetInserter()(stream.SyncFIFO(layout, depth=depth, buffered=buffered))
+    if resolved_style in ("block", "distributed"):
+        _apply_fifo_ram_style(fifo_mod, resolved_style)
+    return fifo_mod, buffered, resolved_style
 
 
 # 64-Bit PCIe <-> LiteDRAM NativePort Bridge (`VRAMDMABridge`) -------------------------------------
@@ -492,12 +664,19 @@ class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
       - Every burst is `INCR`, full-width (`size = 4`), `<= 256` beats, and independently split on
         4 KiB boundaries of the VRAM/AXI byte address (even when the host PCIe batch spans multiple
         VRAM pages).
-      - H2C buffers host stream beats in a `fifo_depth` FIFO and issues AW/W concurrently (robust
-        against slaves accepting AW or W first); `done` asserts only after every W beat is accepted
-        and every B response has completed.
-      - C2H issues AR bursts with bounded outstanding beats, backpressures R through a `fifo_depth`
-        FIFO, streams `first`/`last`-framed data to the PCIe sink, and completes only after all R
-        beats are consumed/sent and no reads remain in flight.
+      - H2C buffers host stream beats in a parameterized `h2c_fifo_depth` (default `fifo_depth`)
+        FIFO and issues AW/W concurrently (robust against slaves accepting AW or W first); `done`
+        asserts only after every W beat is accepted, the FIFO is empty, and every B response has
+        completed.
+      - C2H issues AR bursts with bounded outstanding beats, backpressures R through a parameterized
+        `c2h_fifo_depth` (default `fifo_depth`) FIFO, streams `first`/`last`-framed data to the
+        PCIe sink, and completes only after all R beats are consumed/sent and no reads remain in
+        flight.
+      - Synchronous-read BRAM FIFO mapping (`fifo_ram_style="auto"` default): when `fifo_ram_style`
+        is `"auto"` and depth `>= 32`, or whenever `fifo_ram_style="block"`, each 128-bit stream
+        FIFO uses `SyncFIFO(..., buffered=True)` (`SyncFIFOBuffered`, synchronous `async_read=False`
+        read port) tagged with `(* ram_style = "block" *)` so synthesis maps to BRAM without
+        degrading to distributed LUTRAM.
       - Abort stops new AW/AR/W bursts, safely terminates an already-committed write burst using
         zero-strobe beats, and drains all in-flight B/R responses before clearing `busy`.
       - Non-zero `RRESP`/`BRESP` latches `status.err`.
@@ -505,18 +684,21 @@ class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
 
     def __init__(
         self,
-        m_axi           = None,
-        pcie_dma        = None,
+        m_axi                      = None,
+        pcie_dma                   = None,
         *,
-        data_width: int = 128,
-        address_width: int | None = None,
-        id_width: int = 1,
-        pcie_source     = None,
-        pcie_sink       = None,
-        fifo_depth: int = 32,
-        vram_bytes: int = 0,
+        data_width: int            = 128,
+        address_width: int | None  = None,
+        id_width: int              = 1,
+        pcie_source                = None,
+        pcie_sink                  = None,
+        fifo_depth: int            = 32,
+        h2c_fifo_depth: int | None = None,
+        c2h_fifo_depth: int | None = None,
+        fifo_ram_style: str        = "auto",
+        vram_bytes: int            = 0,
     ):
-        if int(data_width) != 128:
+        if isinstance(data_width, bool) or int(data_width) != 128:
             raise ValueError(
                 f"VRAMDMAAXIBridge data_width ({data_width}) must be 128 (16-byte PCIe alignment contract)."
             )
@@ -524,6 +706,8 @@ class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
             addr_limit_bits = 48 if address_width is None else int(address_width)
             if addr_limit_bits < 12 or addr_limit_bits > 64:
                 raise ValueError(f"VRAMDMAAXIBridge address_width ({addr_limit_bits}) must be in [12..64].")
+            if isinstance(id_width, bool) or int(id_width) < 1:
+                raise ValueError(f"VRAMDMAAXIBridge id_width ({id_width}) must be >= 1.")
             m_axi = AXIInterface(
                 data_width    = int(data_width),
                 address_width = addr_limit_bits,
@@ -552,9 +736,16 @@ class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
                     raise ValueError(
                         f"m_axi.address_width ({m_axi.address_width}) < address_width ({addr_limit_bits})."
                     )
-        if int(fifo_depth) <= 0:
+        if isinstance(fifo_depth, bool) or int(fifo_depth) <= 0:
             raise ValueError(f"fifo_depth ({fifo_depth}) must be > 0.")
-        if int(vram_bytes) < 0:
+        h2c_depth = int(fifo_depth) if h2c_fifo_depth is None else h2c_fifo_depth
+        c2h_depth = int(fifo_depth) if c2h_fifo_depth is None else c2h_fifo_depth
+        if isinstance(h2c_depth, bool) or int(h2c_depth) <= 0:
+            raise ValueError(f"h2c_fifo_depth ({h2c_depth}) must be > 0.")
+        if isinstance(c2h_depth, bool) or int(c2h_depth) <= 0:
+            raise ValueError(f"c2h_fifo_depth ({c2h_depth}) must be > 0.")
+        norm_fifo_ram_style = _normalize_fifo_ram_style(fifo_ram_style)
+        if isinstance(vram_bytes, bool) or int(vram_bytes) < 0:
             raise ValueError(f"vram_bytes ({vram_bytes}) must be >= 0.")
 
         dw            = int(m_axi.data_width)
@@ -562,6 +753,8 @@ class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
         beat_bytes    = dw // 8
         beat_shift    = log2_int(beat_bytes)
         fifo_depth    = int(fifo_depth)
+        h2c_depth     = int(h2c_depth)
+        c2h_depth     = int(c2h_depth)
         vram_bytes    = int(vram_bytes)
 
         if pcie_dma is not None:
@@ -579,12 +772,17 @@ class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
         if pcie_sink is not None and len(pcie_sink.data) != dw:
             raise ValueError(f"pcie_sink data width ({len(pcie_sink.data)}) != AXI data_width ({dw}).")
 
-        self.m_axi          = m_axi
-        self.data_width     = dw
-        self.beat_bytes     = beat_bytes
-        self.vram_bytes     = vram_bytes
-        self.address_width  = phys_aw
+        self.m_axi           = m_axi
+        self.data_width      = dw
+        self.beat_bytes      = beat_bytes
+        self.vram_bytes      = vram_bytes
+        self.address_width   = phys_aw
         self.addr_limit_bits = addr_limit_bits
+        self.id_width        = int(m_axi.id_width)
+        self.fifo_depth      = fifo_depth
+        self.h2c_fifo_depth  = h2c_depth
+        self.c2h_fifo_depth  = c2h_depth
+        self.fifo_ram_style  = norm_fifo_ram_style
 
         # Internal stream endpoints (`h2c_sink`: PCIe -> VRAM, `c2h_source`: VRAM -> PCIe).
         self.h2c_sink   = stream.Endpoint(_dma_stream_layout(dw))
@@ -734,8 +932,8 @@ class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
         ]
 
         # H2C Datapath & Strict Write-Drain FSM ----------------------------------------------------
-        self.h2c_fifo = ResetInserter()(
-            stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=False)
+        self.h2c_fifo, self.h2c_fifo_buffered, self.h2c_fifo_ram_style = _build_sync_stream_fifo(
+            [("data", dw)], depth=h2c_depth, fifo_ram_style=norm_fifo_ram_style,
         )
         h2c_fifo = self.h2c_fifo
 
@@ -936,7 +1134,7 @@ class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
                 NextValue(h2c_aborting, 1),
                 NextValue(h2c_done_reg, 0),
                 NextState("ABORT_DRAIN"),
-            ).Elif(h2c_b_pending == 0,
+            ).Elif((h2c_b_pending == 0) & ~h2c_fifo.source.valid & (h2c_fifo.level == 0),
                 NextValue(h2c_done_reg, 1),
                 NextState("IDLE"),
             ),
@@ -951,8 +1149,8 @@ class VRAMDMAAXIBridge(LiteXModule, AutoCSR):
         )
 
         # C2H Datapath & Bounded-Outstanding Read/Drain FSM ---------------------------------------
-        self.c2h_fifo = ResetInserter()(
-            stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=False)
+        self.c2h_fifo, self.c2h_fifo_buffered, self.c2h_fifo_ram_style = _build_sync_stream_fifo(
+            [("data", dw)], depth=c2h_depth, fifo_ram_style=norm_fifo_ram_style,
         )
         c2h_fifo = self.c2h_fifo
 

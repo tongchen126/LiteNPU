@@ -23,9 +23,10 @@
 #     Wishbone -> 32-bit AXI -> 256-bit AXI up-converter), PCIe host DMA (`VRAMDMAAXIBridge`: 128-bit
 #     AXI4 -> 256-bit AXI up-converter) and every LiteNPU core (256-bit AXI4 in `npu`/`sys`) are all
 #     normalised to 256-bit AXI4 / 48-bit byte addresses / ID width 1 and crossed into `ui` through
-#     explicit `AXIClockDomainCrossing` async FIFOs and registered AXI4 slices.
-#     `AXIInterconnectShared` (non-interleave)
-#     arbitrates all masters onto the MIG AXI slave. No LiteDRAM `add_sdram`/`USPDDRPHY` is used.
+#     `LiteNPUAXIClockDomainCrossing` (synchronous-read BRAM `AsyncFIFOBuffered` data channels) and
+#     registered AXI4 slices. `MIGFairAXIInterconnect` (burst-quantum fair non-interleave wrapper)
+#     arbitrates all masters onto the multi-outstanding `MIGAXIAdapter`/MIG AXI slave. No LiteDRAM
+#     `add_sdram`/`USPDDRPHY` is used.
 #   - Minimal Cacheless Boot Micro-Core (`VexRiscv_Min`, `l2_size=0`, serial UART 115200): Executes
 #     auto-compiled `software/pcie_boot_rom/` from BRAM `integrated_rom`. The ROM polls the generic
 #     `mem_status.ready` CSR (slot 23 / BAR0 offset 0xB800) until MIG calibration completes and the UI
@@ -66,9 +67,7 @@ from litex.soc.cores.dna import USDNA
 
 from litex.soc.interconnect import stream, wishbone
 from litex.soc.interconnect.axi import (
-    AXIClockDomainCrossing,
     AXIInterface,
-    AXIInterconnectShared,
     AXIUpConverter,
 )
 
@@ -82,6 +81,7 @@ from litenpu.soc import (
     add_litenpu_jtag_cable,
     litenpu_pcie_csr_map,
 )
+from litenpu.soc.integration import LiteNPUAXIClockDomainCrossing
 from litenpu.targets.rk_xcku5p_litenpu_baremetal import (
     _JTAG_CABLE,
     _add_board_io,
@@ -91,9 +91,13 @@ from litenpu.targets.rk_xcku5p_litenpu_baremetal import (
 from litenpu.targets._rk_xcku5p_mig import (
     CPUAXIMemoryBridge,
     MIGCRG,
+    MIGFairAXIInterconnect,
     RKXCKU5PMIG,
     RK_XCKU5P_MAIN_RAM_BASE,
     RK_XCKU5P_MAIN_RAM_SIZE,
+    RK_XCKU5P_MIG_DEFAULT_BURST_QUANTUM,
+    RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_READS,
+    RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_WRITES,
 )
 
 # Constants ----------------------------------------------------------------------------------------
@@ -163,19 +167,27 @@ class LiteNPUPCIeSoC(SoCCore):
         tile_k               = 32,
         simd_k               = 16,
         lanes_n              = 16,
-        dma_fifo_depth       = 64,
-        onchip_arena_kb      = 128,
-        phys_addr_width      = 48,
-        w4_dsp_lanes           = 16,
-        small_ram_style        = "block",
-        norm_max_row_bytes     = 4096,
-        resize_max_pixel_bytes = 1024,
-        with_standard_bios     = False,
-        with_dna             = False,
-        with_xadc            = True,
-        with_led_chaser      = True,
-        with_buttons         = False,
-        with_spi_flash       = False,
+        dma_fifo_depth             = 64,
+        scratchpad_fifo_depth      = 32,
+        scratchpad_ram_style       = "ultra",
+        pcie_bridge_fifo_depth     = 64,
+        axi_cdc_data_depth         = 64,
+        axi_cdc_cmd_depth          = 16,
+        mig_burst_quantum          = RK_XCKU5P_MIG_DEFAULT_BURST_QUANTUM,
+        mig_max_outstanding_reads  = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_READS,
+        mig_max_outstanding_writes = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_WRITES,
+        onchip_arena_kb            = 128,
+        phys_addr_width            = 48,
+        w4_dsp_lanes               = 16,
+        small_ram_style            = "block",
+        norm_max_row_bytes         = 4096,
+        resize_max_pixel_bytes     = 1024,
+        with_standard_bios         = False,
+        with_dna                   = False,
+        with_xadc                  = True,
+        with_led_chaser            = True,
+        with_buttons               = False,
+        with_spi_flash             = False,
         **kwargs,
     ):
         if pcie_speed not in ("gen2", "gen3"):
@@ -184,7 +196,16 @@ class LiteNPUPCIeSoC(SoCCore):
             raise ValueError(f"Unsupported pcie_dma_addr_width={pcie_dma_addr_width}; expected 32 or 64.")
         if isinstance(num_cores, bool) or not (1 <= int(num_cores) <= 8):
             raise ValueError(f"Unsupported num_cores={num_cores}; expected integer in 1..8.")
+        if scratchpad_ram_style not in ("auto", "block", "ultra"):
+            raise ValueError(
+                f"Unsupported scratchpad_ram_style={scratchpad_ram_style!r}; expected 'auto', 'block', or 'ultra'."
+            )
+        if isinstance(pcie_bridge_fifo_depth, bool) or int(pcie_bridge_fifo_depth) < 2:
+            raise ValueError(
+                f"Unsupported pcie_bridge_fifo_depth={pcie_bridge_fifo_depth}; expected integer >= 2."
+            )
         num_cores = int(num_cores)
+        pcie_bridge_fifo_depth = int(pcie_bridge_fifo_depth)
 
         platform = aliexpress_rk_xcku5p.Platform(toolchain=toolchain)
         self.with_std_bios = bool(with_standard_bios)
@@ -243,10 +264,12 @@ class LiteNPUPCIeSoC(SoCCore):
         # Vivado MIG DDR4-2666 (2 GiB Device-Local VRAM, 256-bit AXI4 slave in `ui` domain) --------
         self.mig = RKXCKU5PMIG(
             platform,
-            clk200_i             = self.crg.mig_clk200_i,
-            sys_rst              = self.crg.mig_sys_rst,
-            fabric_address_width = 48,
-            mig_address_width    = 31,
+            clk200_i               = self.crg.mig_clk200_i,
+            sys_rst                = self.crg.mig_sys_rst,
+            fabric_address_width   = 48,
+            mig_address_width      = 31,
+            max_outstanding_reads  = mig_max_outstanding_reads,
+            max_outstanding_writes = mig_max_outstanding_writes,
         )
         # Top-level attribute name defines the CSR bank `mem_status` (slot 23 / BAR0 0xB800).
         self.mem_status = self.mig.make_mem_status(clock_domain="sys")
@@ -297,12 +320,15 @@ class LiteNPUPCIeSoC(SoCCore):
             version       = "axi4",
             clock_domain  = "ui",
         )
-        self.cpu_mem_axi_cdc = AXIClockDomainCrossing(
-            master  = cpu_axi_sys,
-            slave   = cpu_axi_ui_fifo,
-            cd_from = "sys",
-            cd_to   = "ui",
-            depth   = 16,
+        self.cpu_mem_axi_cdc = LiteNPUAXIClockDomainCrossing(
+            master     = cpu_axi_sys,
+            slave      = cpu_axi_ui_fifo,
+            cd_from    = "sys",
+            cd_to      = "ui",
+            role       = "cpu",
+            cmd_depth  = axi_cdc_cmd_depth,
+            data_depth = axi_cdc_data_depth,
+            bram_fifo  = True,
         )
         self.cpu_mem_axi_slice = _AXIRegisterSlice(
             master       = cpu_axi_ui_fifo,
@@ -339,8 +365,10 @@ class LiteNPUPCIeSoC(SoCCore):
                 tile_k              = tile_k,
                 simd_k              = simd_k,
                 lanes_n             = lanes_n,
-                fifo_depth          = dma_fifo_depth,
-                onchip_arena_kb     = onchip_arena_kb,
+                fifo_depth             = dma_fifo_depth,
+                scratchpad_fifo_depth  = scratchpad_fifo_depth,
+                scratchpad_ram_style   = scratchpad_ram_style,
+                onchip_arena_kb        = onchip_arena_kb,
                 clock_domain        = npu_cd,
                 npu_clk_freq        = eff_npu_freq,
                 with_irq            = False,
@@ -372,12 +400,15 @@ class LiteNPUPCIeSoC(SoCCore):
                 version       = "axi4",
                 clock_domain  = "ui",
             )
-            setattr(self, f"{core_name}_axi_cdc", AXIClockDomainCrossing(
-                master  = core_axi_cdc_in,
-                slave   = core_axi_ui_fifo,
-                cd_from = npu_cd,
-                cd_to   = "ui",
-                depth   = 32,
+            setattr(self, f"{core_name}_axi_cdc", LiteNPUAXIClockDomainCrossing(
+                master     = core_axi_cdc_in,
+                slave      = core_axi_ui_fifo,
+                cd_from    = npu_cd,
+                cd_to      = "ui",
+                role       = "core",
+                cmd_depth  = axi_cdc_cmd_depth,
+                data_depth = axi_cdc_data_depth,
+                bram_fifo  = True,
             ))
             core_axi_ui = AXIInterface(
                 data_width    = 256,
@@ -447,10 +478,11 @@ class LiteNPUPCIeSoC(SoCCore):
             clock_domain  = "sys",
         )
         self.vram_dma = VRAMDMAAXIBridge(
-            m_axi      = vram_axi_sys,
-            pcie_dma   = self.pcie_dma0,
-            fifo_depth = dma_fifo_depth,
-            vram_bytes = _VRAM_BYTES,
+            m_axi          = vram_axi_sys,
+            pcie_dma       = self.pcie_dma0,
+            fifo_depth     = pcie_bridge_fifo_depth,
+            fifo_ram_style = small_ram_style,
+            vram_bytes     = _VRAM_BYTES,
         )
         vram_axi_up_sys = AXIInterface(
             data_width    = 256,
@@ -481,12 +513,15 @@ class LiteNPUPCIeSoC(SoCCore):
             version       = "axi4",
             clock_domain  = "ui",
         )
-        self.vram_dma_axi_cdc = AXIClockDomainCrossing(
-            master  = vram_axi_up_sys,
-            slave   = vram_axi_ui_fifo,
-            cd_from = "sys",
-            cd_to   = "ui",
-            depth   = 32,
+        self.vram_dma_axi_cdc = LiteNPUAXIClockDomainCrossing(
+            master     = vram_axi_up_sys,
+            slave      = vram_axi_ui_fifo,
+            cd_from    = "sys",
+            cd_to      = "ui",
+            role       = "pcie",
+            cmd_depth  = axi_cdc_cmd_depth,
+            data_depth = axi_cdc_data_depth,
+            bram_fifo  = True,
         )
         self.vram_dma_axi_slice = _AXIRegisterSlice(
             master       = vram_axi_ui_fifo,
@@ -496,14 +531,14 @@ class LiteNPUPCIeSoC(SoCCore):
         axi_masters.append(vram_axi_ui)
 
         # Flat AXI4 Fabric (`ui` domain, 256-bit, 48-bit byte address, ID width 1) ------------------
-        # Non-interleave shared interconnect (single outstanding master at a time per channel pair;
-        # prevents cross-master ID interleaving hazards; all masters share the same width/address).
-        self.axi_fabric = ClockDomainsRenamer("ui")(
-            AXIInterconnectShared(
-                masters  = axi_masters,
-                slaves   = [(lambda _addr: 1, self.mig.axi)],
-                timeout_cycles = 1_000_000,
-            )
+        # Burst-quantum fair non-interleave shared interconnect preventing drain-all multi-master
+        # starvation while preserving strict same-ID ordering onto `MIGAXIAdapter`.
+        self.axi_fabric = MIGFairAXIInterconnect(
+            masters        = axi_masters,
+            slaves         = [(lambda _addr: 1, self.mig.axi)],
+            burst_quantum  = mig_burst_quantum,
+            timeout_cycles = 1_000_000,
+            clock_domain   = "ui",
         )
 
         self.add_constant("LITENPU_PCIE_LANES",      4)
@@ -564,35 +599,43 @@ class LiteNPUPCIeSoC(SoCCore):
 def main():
     from litex.build.parser import LiteXArgumentParser
     parser = LiteXArgumentParser(platform=aliexpress_rk_xcku5p.Platform, description="LiteNPU MIG DDR4 PCIe Accelerator SoC on RK-XCKU5P.")
-    parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency in Hz.")
-    parser.add_target_argument("--npu-clk-freq",           default=125e6, type=float,                                   help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
-    parser.add_target_argument("--no-cdc-xdc",             action="store_false", dest="with_cdc_xdc",                   help="Disable Phase 1 CDC XDC constraints (Vivado, async NPU clock; enabled by default).")
-    parser.add_target_argument("--pcie-speed",             default="gen3", choices=["gen2", "gen3"],                    help="PCIe link speed (x4 lanes).")
-    parser.add_target_argument("--pcie-dma-addr-width",    default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64; 32 requires loading litenpu_npu.ko with dma_addr_bits=32).")
-    parser.add_target_argument("--dma-buffering-depth",    default=4096, type=int,                                      help="LitePCIeDMA stream buffering FIFO size in bytes.")
-    parser.add_target_argument("--max-pending-requests",   default=8, type=int,                                         help="Maximum in-flight PCIe non-posted read requests.")
-    parser.add_target_argument("--msi-rearm-cycles",       default=100000, type=int,                                    help="MSIPulseRearmAdapter fallback re-arm timeout in sys_clk cycles.")
-    parser.add_target_argument("--num-cores",              default=1, type=int,                                         help="Number of independent LiteNPU cores (1..8).")
-    parser.add_target_argument("--features",               default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
-    parser.add_target_argument("--tile-m",                 default=32, type=int,                                        help="TileEngine output-stationary M tile height.")
-    parser.add_target_argument("--tile-n",                 default=32, type=int,                                        help="TileEngine output-stationary N tile width (multiple of 32 in AXI mode).")
-    parser.add_target_argument("--tile-k",                 default=32, type=int,                                        help="TileEngine reduction K sub-tile depth (multiple of 32 in AXI mode).")
-    parser.add_target_argument("--simd-k",                 default=16, type=int,                                        help="SIMD INT8 dot-product width per PE lane.")
-    parser.add_target_argument("--lanes-n",                default=16, type=int,                                        help="Number of parallel output-channel PE lanes.")
-    parser.add_target_argument("--dma-fifo-depth",         default=64, type=int,                                        help="TensorDMA and VRAMDMAAXIBridge stream FIFO depth.")
-    parser.add_target_argument("--onchip-arena-kb",        default=128, type=int,                                       help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
-    parser.add_target_argument("--phys-addr-width",        default=48, type=int,                                        help="Physical DMA byte address width in bits (32..48 for MIG AXI fabric).")
-    parser.add_target_argument("--w4-dsp-lanes",           default="16", type=str,                                      help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
-    parser.add_target_argument("--small-ram-style",        default="block", choices=["auto", "block", "distributed"],   help="Synthesis ram_style for small <=2-port synchronous RAMs.")
-    parser.add_target_argument("--norm-max-row-bytes",     default=4096, type=int,                                      help="NormReduceEngine maximum row buffer size in bytes.")
-    parser.add_target_argument("--resize-max-pixel-bytes", default=1024, type=int,                                      help="DMA2DOpEngine RESIZE_NN maximum pixel buffer size in bytes.")
-    parser.add_target_argument("--with-standard-bios",     action="store_true",                                         help="Embed standard LiteX interactive BIOS instead of pcie_boot_rom.")
-    parser.add_target_argument("--driver",                 action="store_true",                                         help="Generate LitePCIe kernel/user software headers in <output-dir>/driver.")
-    parser.add_target_argument("--with-dna",               action="store_true",                                         help="Enable UltraScale+ DNA.")
-    parser.add_target_argument("--with-xadc",              action="store_true",                                         help="Enable UltraScale+ SYSMONE4 (enabled by default).")
-    parser.add_target_argument("--without-xadc",           action="store_true",                                         help="Disable UltraScale+ SYSMONE4.")
-    parser.add_target_argument("--with-buttons",           action="store_true",                                         help="Enable user buttons as GPIO inputs.")
-    parser.add_target_argument("--with-spi-flash",         action="store_true",                                         help="Enable memory-mapped SPI Flash (MX25U51245G).")
+    parser.add_target_argument("--sys-clk-freq",               default=100e6, type=float,                                   help="System clock frequency in Hz.")
+    parser.add_target_argument("--npu-clk-freq",               default=125e6, type=float,                                   help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
+    parser.add_target_argument("--no-cdc-xdc",                 action="store_false", dest="with_cdc_xdc",                   help="Disable Phase 1 CDC XDC constraints (Vivado, async NPU clock; enabled by default).")
+    parser.add_target_argument("--pcie-speed",                 default="gen3", choices=["gen2", "gen3"],                    help="PCIe link speed (x4 lanes).")
+    parser.add_target_argument("--pcie-dma-addr-width",        default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64; 32 requires loading litenpu_npu.ko with dma_addr_bits=32).")
+    parser.add_target_argument("--dma-buffering-depth",        default=4096, type=int,                                      help="LitePCIeDMA stream buffering FIFO size in bytes.")
+    parser.add_target_argument("--max-pending-requests",       default=8, type=int,                                         help="Maximum in-flight PCIe non-posted read requests.")
+    parser.add_target_argument("--msi-rearm-cycles",           default=100000, type=int,                                    help="MSIPulseRearmAdapter fallback re-arm timeout in sys_clk cycles.")
+    parser.add_target_argument("--num-cores",                  default=1, type=int,                                         help="Number of independent LiteNPU cores (1..8).")
+    parser.add_target_argument("--features",                   default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
+    parser.add_target_argument("--tile-m",                     default=32, type=int,                                        help="TileEngine output-stationary M tile height.")
+    parser.add_target_argument("--tile-n",                     default=32, type=int,                                        help="TileEngine output-stationary N tile width (multiple of 32 in AXI mode).")
+    parser.add_target_argument("--tile-k",                     default=32, type=int,                                        help="TileEngine reduction K sub-tile depth (multiple of 32 in AXI mode).")
+    parser.add_target_argument("--simd-k",                     default=16, type=int,                                        help="SIMD INT8 dot-product width per PE lane.")
+    parser.add_target_argument("--lanes-n",                    default=16, type=int,                                        help="Number of parallel output-channel PE lanes.")
+    parser.add_target_argument("--dma-fifo-depth",             default=64, type=int,                                        help="TensorDMA stream FIFO depth.")
+    parser.add_target_argument("--scratchpad-fifo-depth",      default=32, type=int,                                        help="OnChipArenaScratchpad read/write FIFO depth (default 32, fallback 8).")
+    parser.add_target_argument("--scratchpad-ram-style",       default="ultra", choices=["auto", "block", "ultra"],         help="Synthesis ram_style for OnChipArenaScratchpad backing RAM.")
+    parser.add_target_argument("--pcie-bridge-fifo-depth",     default=64, type=int,                                        help="VRAMDMAAXIBridge H2C/C2H stream FIFO depth.")
+    parser.add_target_argument("--axi-cdc-data-depth",         default=64, type=int,                                        help="AXI4 CDC W/R data-channel AsyncFIFOBuffered depth (power of 2 >= 4).")
+    parser.add_target_argument("--axi-cdc-cmd-depth",          default=16, type=int,                                        help="AXI4 CDC AW/B/AR command/response-channel FIFO depth (power of 2 >= 4).")
+    parser.add_target_argument("--mig-burst-quantum",          default=8, type=int,                                         help="MIGFairAXIInterconnect per-master burst quantum (0=disabled, 1..16).")
+    parser.add_target_argument("--mig-max-outstanding-reads",  default=4, type=int,                                         help="MIGAXIAdapter max in-flight same-ID reads (1..16; e.g. 1, 4, 8).")
+    parser.add_target_argument("--mig-max-outstanding-writes", default=4, type=int,                                         help="MIGAXIAdapter max in-flight same-ID writes (1..16; e.g. 1, 4, 8).")
+    parser.add_target_argument("--onchip-arena-kb",            default=128, type=int,                                       help="LiteNPU on-chip activation scratchpad in KiB.")
+    parser.add_target_argument("--phys-addr-width",            default=48, type=int,                                        help="Physical DMA byte address width in bits (32..48 for MIG AXI fabric).")
+    parser.add_target_argument("--w4-dsp-lanes",               default="16", type=str,                                      help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
+    parser.add_target_argument("--small-ram-style",            default="block", choices=["auto", "block", "distributed"],   help="Synthesis ram_style for small <=2-port synchronous RAMs.")
+    parser.add_target_argument("--norm-max-row-bytes",         default=4096, type=int,                                      help="NormReduceEngine maximum row buffer size in bytes.")
+    parser.add_target_argument("--resize-max-pixel-bytes",     default=1024, type=int,                                      help="DMA2DOpEngine RESIZE_NN maximum pixel buffer size in bytes.")
+    parser.add_target_argument("--with-standard-bios",         action="store_true",                                         help="Embed standard LiteX interactive BIOS instead of pcie_boot_rom.")
+    parser.add_target_argument("--driver",                     action="store_true",                                         help="Generate LitePCIe kernel/user software headers in <output-dir>/driver.")
+    parser.add_target_argument("--with-dna",                   action="store_true",                                         help="Enable UltraScale+ DNA.")
+    parser.add_target_argument("--with-xadc",                  action="store_true",                                         help="Enable UltraScale+ SYSMONE4 (enabled by default).")
+    parser.add_target_argument("--without-xadc",               action="store_true",                                         help="Disable UltraScale+ SYSMONE4.")
+    parser.add_target_argument("--with-buttons",               action="store_true",                                         help="Enable user buttons as GPIO inputs.")
+    parser.add_target_argument("--with-spi-flash",             action="store_true",                                         help="Enable memory-mapped SPI Flash (MX25U51245G).")
 
     parser.set_defaults(
         with_cdc_xdc                         = True,
@@ -630,8 +673,16 @@ def main():
         tile_k                 = args.tile_k,
         simd_k                 = args.simd_k,
         lanes_n                = args.lanes_n,
-        dma_fifo_depth         = args.dma_fifo_depth,
-        onchip_arena_kb        = args.onchip_arena_kb,
+        dma_fifo_depth             = args.dma_fifo_depth,
+        scratchpad_fifo_depth      = args.scratchpad_fifo_depth,
+        scratchpad_ram_style       = args.scratchpad_ram_style,
+        pcie_bridge_fifo_depth     = args.pcie_bridge_fifo_depth,
+        axi_cdc_data_depth         = args.axi_cdc_data_depth,
+        axi_cdc_cmd_depth          = args.axi_cdc_cmd_depth,
+        mig_burst_quantum          = args.mig_burst_quantum,
+        mig_max_outstanding_reads  = args.mig_max_outstanding_reads,
+        mig_max_outstanding_writes = args.mig_max_outstanding_writes,
+        onchip_arena_kb            = args.onchip_arena_kb,
         phys_addr_width        = args.phys_addr_width,
         w4_dsp_lanes           = args.w4_dsp_lanes,
         small_ram_style        = args.small_ram_style,

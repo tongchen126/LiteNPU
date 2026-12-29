@@ -7,6 +7,7 @@
 """2D row-strided 48-bit burst TensorDMA supporting AXI4, LiteDRAMNativePort, and Wishbone backends (Unit U5)."""
 
 from migen import *
+from migen.genlib import fifo as migen_fifo
 
 from litex.gen import *
 from litex.soc.interconnect import stream
@@ -18,24 +19,246 @@ from litedram.common import LiteDRAMNativePort
 from litedram.frontend.dma import LiteDRAMDMAReader, LiteDRAMDMAWriter
 
 from litenpu.common import LITENPU_DMA_TIMEOUT_DEFAULT, PHYS_ADDR_BITS
-from litenpu.core.buffers import apply_small_sync_ram_style
 from litenpu.core.subengine import DMA_CMD_LAYOUT, make_dma_cmd_layout
 
 
-def _apply_fifo_ram_style(obj, small_ram_style: str = "auto") -> None:
-    """Attach `ram_style` synthesis attribute to any Migen `Memory` inside a `SyncFIFO`/DMA module."""
-    seen = set()
-    stack = [obj]
+_VALID_FIFO_RAM_STYLES       = ("auto", "block", "distributed")
+_VALID_SCRATCHPAD_RAM_STYLES = ("auto", "block", "distributed", "ultra")
+_BRAM_AUTO_MIN_WIDTH         = 128
+_BRAM_AUTO_MIN_DEPTH         = 32
+
+
+def _normalize_fifo_ram_style(ram_style: str | None) -> str:
+    if ram_style is None:
+        return "auto"
+    style = str(ram_style).strip().lower()
+    if style not in _VALID_FIFO_RAM_STYLES:
+        raise ValueError(
+            f"Unsupported fifo_ram_style={ram_style!r}; expected one of {_VALID_FIFO_RAM_STYLES}."
+        )
+    return style
+
+
+def _normalize_scratchpad_ram_style(ram_style: str | None) -> str | None:
+    if ram_style is None:
+        return None
+    style = str(ram_style).strip().lower()
+    if style not in _VALID_SCRATCHPAD_RAM_STYLES:
+        raise ValueError(
+            f"Unsupported scratchpad ram_style={ram_style!r}; "
+            f"expected None or one of {_VALID_SCRATCHPAD_RAM_STYLES}."
+        )
+    return None if style == "auto" else style
+
+
+def resolve_fifo_ram_style(
+    width:           int,
+    depth:           int,
+    fifo_ram_style:  str | None = None,
+    *,
+    small_ram_style: str | None = None,
+) -> str:
+    """Resolve effective FIFO RAM style (`'auto'`, `'block'`, or `'distributed'`).
+
+    When effective mode is `'auto'`, wide and deep FIFOs (`width >= 128` and `depth >= 32`)
+    automatically resolve to `'block'` so synthesis maps them to synchronous-read BRAM rather
+    than distributed LUTRAM.
+    """
+    raw   = small_ram_style if fifo_ram_style is None else fifo_ram_style
+    style = _normalize_fifo_ram_style(raw)
+    if style == "auto":
+        if int(width) >= _BRAM_AUTO_MIN_WIDTH and int(depth) >= _BRAM_AUTO_MIN_DEPTH:
+            return "block"
+        return "auto"
+    return style
+
+
+def _collect_module_memories(obj) -> list[Memory]:
+    """Collect every Migen `Memory` owned by `obj` (walking `_fragment.specials` and `_submodules`)."""
+    seen_mods = set()
+    seen_mems = set()
+    memories  = []
+    stack     = [obj]
     while stack:
         cur = stack.pop()
-        if cur is None or id(cur) in seen:
+        if cur is None or id(cur) in seen_mods:
             continue
-        seen.add(id(cur))
+        seen_mods.add(id(cur))
+        if isinstance(cur, Memory):
+            if id(cur) not in seen_mems:
+                seen_mems.add(id(cur))
+                memories.append(cur)
+            continue
+        frag = getattr(cur, "_fragment", None)
+        if frag is not None:
+            for sp in getattr(frag, "specials", ()):
+                if isinstance(sp, Memory) and id(sp) not in seen_mems:
+                    seen_mems.add(id(sp))
+                    memories.append(sp)
+        for _, sub in getattr(cur, "_submodules", ()):
+            if isinstance(sub, Module) and id(sub) not in seen_mods:
+                stack.append(sub)
         for val in getattr(cur, "__dict__", {}).values():
-            if isinstance(val, Memory):
-                apply_small_sync_ram_style(val, small_ram_style)
-            elif isinstance(val, Module):
+            if isinstance(val, Memory) and id(val) not in seen_mems:
+                seen_mems.add(id(val))
+                memories.append(val)
+            elif isinstance(val, Module) and id(val) not in seen_mods:
                 stack.append(val)
+    return memories
+
+
+def _assert_sync_read_memory(mem: Memory, ram_style: str) -> None:
+    """Reject attaching BRAM/URAM `ram_style` to any `Memory` with combinational async reads."""
+    if not getattr(mem, "ports", None):
+        raise ValueError(
+            f"Refusing to apply ram_style={ram_style!r} to Memory {mem.name_override!r} with no ports."
+        )
+    for idx, port in enumerate(mem.ports):
+        if getattr(port, "async_read", False):
+            raise ValueError(
+                f"Refusing to apply ram_style={ram_style!r} to Memory {mem.name_override!r} "
+                f"port {idx} with async_read=True (degrades to LUTRAM in synthesis); "
+                "use a synchronous-read buffered FIFO (SyncFIFOBuffered / AsyncFIFOBuffered)."
+            )
+
+
+def _set_memory_ram_style(mem: Memory, ram_style: str) -> Memory:
+    """Attach `('ram_style', ram_style)` to `mem.attr`, replacing any prior `ram_style` entry."""
+    prev = getattr(mem, "attr", None)
+    if prev is None:
+        mem.attr = set()
+    else:
+        mem.attr = {
+            a for a in prev
+            if not (isinstance(a, tuple) and len(a) == 2 and a[0] == "ram_style")
+        }
+    mem.attr.add(("ram_style", ram_style))
+    return mem
+
+
+def apply_fifo_ram_style(fifo, ram_style: str = "block") -> list[Memory]:
+    """Attach `ram_style` to the underlying `Memory` of a FIFO with strict sync-read enforcement.
+
+    For `ram_style in ('block', 'ultra')`:
+      - Rejects unbuffered `SyncFIFO` (`async_read=True`) and unbuffered `AsyncFIFO` (`ValueError`).
+      - Verifies at least one backing `Memory` exists and every port has `async_read == False`.
+      - Normalizes multi-clock FIFO ports to `READ_FIRST` so both Migen and LiteX Verilog emission
+        place every memory read strictly inside clocked `always @(posedge ...)` blocks.
+      - Adds `('ram_style', ram_style)` to each backing `Memory.attr`.
+    """
+    if ram_style is None:
+        return []
+    style = str(ram_style).strip().lower()
+    if style not in _VALID_SCRATCHPAD_RAM_STYLES:
+        raise ValueError(
+            f"Unsupported ram_style={ram_style!r}; expected one of {_VALID_SCRATCHPAD_RAM_STYLES}."
+        )
+    if style == "auto":
+        return []
+
+    if style in ("block", "ultra"):
+        if isinstance(fifo, stream.SyncFIFO):
+            if getattr(fifo, "depth", 0) >= 2 and not isinstance(getattr(fifo, "fifo", None), migen_fifo.SyncFIFOBuffered):
+                raise ValueError(
+                    f"Cannot apply ram_style={style!r} to unbuffered SyncFIFO (async_read=True); "
+                    "use stream.SyncFIFO(..., buffered=True)."
+                )
+        elif isinstance(fifo, stream.AsyncFIFO):
+            if not isinstance(getattr(fifo, "fifo", None), migen_fifo.AsyncFIFOBuffered):
+                raise ValueError(
+                    f"Cannot apply ram_style={style!r} to unbuffered AsyncFIFO; "
+                    "use stream.AsyncFIFO(..., buffered=True) / AsyncFIFOBuffered."
+                )
+        elif isinstance(fifo, migen_fifo.AsyncFIFO):
+            raise ValueError(
+                f"Cannot apply ram_style={style!r} to unbuffered AsyncFIFO; use AsyncFIFOBuffered."
+            )
+
+    memories = _collect_module_memories(fifo)
+    if not memories:
+        raise ValueError(
+            f"No backing Migen Memory found inside {type(fifo).__name__}; cannot apply ram_style={style!r}."
+        )
+
+    for mem in memories:
+        if style in ("block", "ultra"):
+            _assert_sync_read_memory(mem, style)
+            clocks = {getattr(port.clock, "cd", None) for port in mem.ports}
+            if len(clocks) > 1:
+                for port in mem.ports:
+                    port.mode = READ_FIRST
+        _set_memory_ram_style(mem, style)
+    return memories
+
+
+def make_bram_sync_fifo(
+    layout,
+    depth:          int,
+    ram_style:      str         = "block",
+    *,
+    buffered:       bool | None = None,
+    reset_inserter: bool        = False,
+) -> stream.SyncFIFO:
+    """Create a single-clock `stream.SyncFIFO` with synchronous-read BRAM guard when `ram_style='block'`."""
+    style = _normalize_fifo_ram_style(ram_style)
+    depth_i = int(depth)
+    if style == "block":
+        if buffered is False:
+            raise ValueError(
+                "ram_style='block' requires buffered=True (synchronous-read SyncFIFOBuffered)."
+            )
+        if depth_i < 2:
+            raise ValueError(f"ram_style='block' SyncFIFO requires depth >= 2 (got {depth_i}).")
+        eff_buffered = True
+    else:
+        eff_buffered = bool(buffered) if buffered is not None else False
+
+    fifo = stream.SyncFIFO(layout, depth_i, buffered=eff_buffered)
+    if reset_inserter:
+        fifo = ResetInserter()(fifo)
+    if style in ("block", "distributed"):
+        apply_fifo_ram_style(fifo, style)
+    return fifo
+
+
+def make_bram_async_fifo(
+    layout,
+    depth:     int,
+    ram_style: str         = "block",
+    *,
+    buffered:  bool | None = None,
+) -> stream.AsyncFIFO:
+    """Create a cross-clock `stream.AsyncFIFO` using `AsyncFIFOBuffered` when `ram_style='block'`."""
+    style = _normalize_fifo_ram_style(ram_style)
+    depth_i = int(depth)
+    if style == "block":
+        if buffered is False:
+            raise ValueError(
+                "ram_style='block' requires buffered=True (synchronous-read AsyncFIFOBuffered)."
+            )
+        if depth_i < 4:
+            raise ValueError(f"ram_style='block' AsyncFIFO requires depth >= 4 (got {depth_i}).")
+        eff_buffered = True
+    else:
+        eff_buffered = bool(buffered) if buffered is not None else False
+
+    fifo = stream.AsyncFIFO(layout, depth_i, buffered=eff_buffered)
+    if style in ("block", "distributed"):
+        apply_fifo_ram_style(fifo, style)
+    return fifo
+
+
+def _get_litedram_reader_data_fifo(reader: LiteDRAMDMAReader) -> stream.SyncFIFO:
+    """Locate the wide data `stream.SyncFIFO` inside `LiteDRAMDMAReader` (excluding 1-bit `res_fifo`)."""
+    for _, sub in getattr(reader, "_submodules", ()):
+        if isinstance(sub, stream.SyncFIFO) and hasattr(sub.sink, "data"):
+            return sub
+    raise RuntimeError("Could not locate data SyncFIFO inside LiteDRAMDMAReader.")
+
+
+def _apply_fifo_ram_style(obj, small_ram_style: str = "auto") -> list[Memory]:
+    """Backward-compatible wrapper around `apply_fifo_ram_style`."""
+    return apply_fifo_ram_style(obj, small_ram_style)
 
 
 # 2D Strided 48-Bit Address Generator Helper -------------------------------------------------------
@@ -206,9 +429,15 @@ class TensorDMANative(LiteXModule):
         self,
         rd_port,
         wr_port,
-        fifo_depth             = 32,
-        phys_addr_bits:  int   = PHYS_ADDR_BITS,
-        small_ram_style: str   = "auto",
+        fifo_depth              = 32,
+        phys_addr_bits:  int    = PHYS_ADDR_BITS,
+        small_ram_style: str    = "auto",
+        *,
+        rdata_fifo_depth:     int | None  = None,
+        wdata_fifo_depth:     int | None  = None,
+        writer_fifo_depth:    int | None  = None,
+        writer_fifo_buffered: bool | None = None,
+        fifo_ram_style:       str | None  = None,
     ):
         if not isinstance(rd_port, LiteDRAMNativePort) or not isinstance(wr_port, LiteDRAMNativePort):
             raise TypeError("TensorDMANative requires LiteDRAMNativePort instances for rd_port and wr_port.")
@@ -217,10 +446,22 @@ class TensorDMANative(LiteXModule):
                 f"rd_port.data_width ({rd_port.data_width}) != wr_port.data_width ({wr_port.data_width})."
             )
 
-        self.data_width = dw = rd_port.data_width
-        self.rd_port    = rd_port
-        self.wr_port    = wr_port
-        cmd_layout      = make_dma_cmd_layout(phys_addr_bits)
+        rdata_depth  = int(fifo_depth) if rdata_fifo_depth  is None else int(rdata_fifo_depth)
+        wdata_depth  = int(fifo_depth) if wdata_fifo_depth  is None else int(wdata_fifo_depth)
+        writer_depth = wdata_depth     if writer_fifo_depth is None else int(writer_fifo_depth)
+        if rdata_depth < 2 or wdata_depth < 2 or writer_depth < 2:
+            raise ValueError(
+                f"TensorDMANative FIFO depths must be >= 2 "
+                f"(got rdata={rdata_depth}, wdata={wdata_depth}, writer={writer_depth})."
+            )
+
+        self.data_width       = dw = rd_port.data_width
+        self.rd_port          = rd_port
+        self.wr_port          = wr_port
+        self.rdata_fifo_depth = rdata_depth
+        self.wdata_fifo_depth = wdata_depth
+        self.writer_fifo_depth = writer_depth
+        cmd_layout            = make_dma_cmd_layout(phys_addr_bits)
 
         # Engine-facing stream & status interface.
         self.rd_cmd            = stream.Endpoint(cmd_layout)
@@ -237,25 +478,42 @@ class TensorDMANative(LiteXModule):
         self.port_progress     = Signal()
 
         # Submodules.
-        use_bram_fifo = (str(small_ram_style).strip().lower() == "block")
+        rd_style = resolve_fifo_ram_style(dw, rdata_depth, fifo_ram_style, small_ram_style=small_ram_style)
+        wr_style = resolve_fifo_ram_style(dw, wdata_depth, fifo_ram_style, small_ram_style=small_ram_style)
+        rd_use_bram = (rd_style == "block")
+        if writer_fifo_buffered is not None:
+            writer_use_bram = bool(writer_fifo_buffered)
+        elif fifo_ram_style is not None and _normalize_fifo_ram_style(fifo_ram_style) == "block":
+            writer_use_bram = True
+        elif dw >= 256 and wr_style == "block" and writer_depth >= _BRAM_AUTO_MIN_DEPTH:
+            writer_use_bram = True
+        else:
+            # Preserve 1-cycle unbuffered write fallthrough on <=128-bit default builds.
+            writer_use_bram = False
+
+        self.rd_fifo_ram_style    = rd_style
+        self.wr_fifo_ram_style    = wr_style
+        self.writer_fifo_buffered = writer_use_bram
+
         self.reader   = LiteDRAMDMAReader(
-            rd_port, fifo_depth=fifo_depth, fifo_buffered=use_bram_fifo, with_csr=False,
+            rd_port, fifo_depth=rdata_depth, fifo_buffered=rd_use_bram, with_csr=False,
         )
-        # Keep the writer FIFO unbuffered (1-cycle LUTRAM write fallthrough); buffering it
-        # trades distributed RAM for extra BRAM plus +1 cycle FIFO output latency.
-        self.writer   = LiteDRAMDMAWriter(wr_port, fifo_depth=fifo_depth, fifo_buffered=False, with_csr=False)
+        self.writer   = LiteDRAMDMAWriter(
+            wr_port, fifo_depth=writer_depth, fifo_buffered=writer_use_bram, with_csr=False,
+        )
         self.rd_ctrl  = ResetInserter()(
             _Strided2DController(dw, rd_port.address_width, is_write=False, phys_addr_bits=phys_addr_bits)
         )
         self.wr_ctrl  = ResetInserter()(
             _Strided2DController(dw, wr_port.address_width, is_write=True, phys_addr_bits=phys_addr_bits)
         )
-        self.wr_fifo  = ResetInserter()(
-            stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=use_bram_fifo)
+        self.wr_fifo  = make_bram_sync_fifo(
+            [("data", dw)], depth=wdata_depth, ram_style=wr_style, reset_inserter=True,
         )
-        if use_bram_fifo:
-            _apply_fifo_ram_style(self.reader, "block")
-            _apply_fifo_ram_style(self.wr_fifo, "block")
+        if rd_use_bram:
+            apply_fifo_ram_style(_get_litedram_reader_data_fifo(self.reader), "block")
+        if writer_use_bram:
+            apply_fifo_ram_style(self.writer.fifo, "block")
 
         # # #
 
@@ -346,12 +604,18 @@ class TensorDMANative(LiteXModule):
             self.writer.sink.data.eq(self.wr_ctrl.addr_src.data),
             self.wr_ctrl.addr_src.ready.eq(self.writer.sink.ready),
 
-            # Status: wait for both command completion AND write FIFO drain (`~writer.fifo.source.valid`).
+            # Status: wait for both command completion AND write FIFO drain (`~writer.fifo.source.valid`
+            # and `writer.fifo.level == 0`, preventing early completion during buffered refill gaps).
             self.wr_done.eq(
                 self.wr_ctrl.idle &
                 ~self.wr_fifo.source.valid &
                 (self.wr_fifo.level == 0) &
-                ~self.writer.fifo.source.valid
+                ~self.writer.fifo.source.valid &
+                (
+                    (self.writer.fifo.level == 0)
+                    if hasattr(self.writer.fifo, "level")
+                    else Constant(1, 1)
+                )
             ),
             self.dma_err.eq(self.rd_ctrl.err | self.wr_ctrl.err),
         ]
@@ -544,15 +808,20 @@ class TensorDMAAXI(LiteXModule):
     """
     def __init__(
         self,
-        m_axi:           AXIInterface | None = None,
-        data_width:      int                 = 128,
-        phys_addr_width: int | None          = None,
-        phys_addr_bits:  int                 = PHYS_ADDR_BITS,
-        id_width:        int                 = 1,
-        fifo_depth:      int                 = 32,
-        vram_bytes:      int                 = 0,
-        dma_phys_offset: int                 = 0,
-        small_ram_style: str                 = "auto",
+        m_axi:            AXIInterface | None = None,
+        data_width:       int                 = 128,
+        phys_addr_width:  int | None          = None,
+        phys_addr_bits:   int                 = PHYS_ADDR_BITS,
+        id_width:         int                 = 1,
+        fifo_depth:       int | None          = None,
+        vram_bytes:       int                 = 0,
+        dma_phys_offset:  int                 = 0,
+        small_ram_style:  str                 = "auto",
+        *,
+        rdata_fifo_depth: int | None          = None,
+        wdata_fifo_depth: int | None          = None,
+        cmd_fifo_depth:   int | None          = None,
+        fifo_ram_style:   str | None          = None,
     ):
         addr_bits = int(phys_addr_bits if phys_addr_width is None else phys_addr_width)
         if addr_bits < 12 or addr_bits > 64:
@@ -589,13 +858,34 @@ class TensorDMAAXI(LiteXModule):
         if int(dma_phys_offset) < 0 or int(dma_phys_offset) > 0xFFFFFFFF_FFFFFFFF:
             raise ValueError(f"TensorDMAAXI dma_phys_offset ({dma_phys_offset}) must be in [0..2^64-1].")
 
-        self.m_axi           = m_axi
-        self.data_width      = dw = int(m_axi.data_width)
-        self.phys_addr_width = addr_bits
-        self.phys_addr_bits  = addr_bits
-        self.vram_bytes      = int(vram_bytes)
-        self.dma_phys_offset = int(dma_phys_offset)
-        cmd_layout           = make_dma_cmd_layout(addr_bits)
+        if fifo_depth is not None:
+            if int(fifo_depth) < 2:
+                raise ValueError(f"TensorDMAAXI fifo_depth ({fifo_depth}) must be >= 2.")
+            base_data_depth = int(fifo_depth)
+            base_cmd_depth  = max(16, int(fifo_depth))
+        else:
+            base_data_depth = 64
+            base_cmd_depth  = 32
+
+        rdata_depth = base_data_depth if rdata_fifo_depth is None else int(rdata_fifo_depth)
+        wdata_depth = base_data_depth if wdata_fifo_depth is None else int(wdata_fifo_depth)
+        cmd_depth   = base_cmd_depth  if cmd_fifo_depth   is None else int(cmd_fifo_depth)
+        if rdata_depth < 2 or wdata_depth < 2 or cmd_depth < 2:
+            raise ValueError(
+                f"TensorDMAAXI FIFO depths must be >= 2 "
+                f"(got rdata={rdata_depth}, wdata={wdata_depth}, cmd={cmd_depth})."
+            )
+
+        self.m_axi            = m_axi
+        self.data_width       = dw = int(m_axi.data_width)
+        self.phys_addr_width  = addr_bits
+        self.phys_addr_bits   = addr_bits
+        self.vram_bytes       = int(vram_bytes)
+        self.dma_phys_offset  = int(dma_phys_offset)
+        self.rdata_fifo_depth = rdata_depth
+        self.wdata_fifo_depth = wdata_depth
+        self.cmd_fifo_depth   = cmd_depth
+        cmd_layout            = make_dma_cmd_layout(addr_bits)
 
         # Engine-facing stream & status interface.
         self.rd_cmd             = stream.Endpoint(cmd_layout)
@@ -617,20 +907,22 @@ class TensorDMAAXI(LiteXModule):
         self.rd_idle            = Signal()
         self.port_progress      = Signal()
 
-        use_bram_fifo = (str(small_ram_style).strip().lower() == "block")
-        meta_depth    = max(16, int(fifo_depth))
-        self.rd_fifo  = ResetInserter()(
-            stream.SyncFIFO([("data", dw)], depth=int(fifo_depth), buffered=use_bram_fifo)
+        rd_style = resolve_fifo_ram_style(dw, rdata_depth, fifo_ram_style, small_ram_style=small_ram_style)
+        wr_style = resolve_fifo_ram_style(dw, wdata_depth, fifo_ram_style, small_ram_style=small_ram_style)
+        self.rd_fifo_ram_style = rd_style
+        self.wr_fifo_ram_style = wr_style
+
+        meta_depth   = cmd_depth
+        self.rd_fifo = make_bram_sync_fifo(
+            [("data", dw)], depth=rdata_depth, ram_style=rd_style, reset_inserter=True,
         )
-        self.wr_fifo  = ResetInserter()(
-            stream.SyncFIFO([("data", dw)], depth=int(fifo_depth), buffered=use_bram_fifo)
+        self.wr_fifo = make_bram_sync_fifo(
+            [("data", dw)], depth=wdata_depth, ram_style=wr_style, reset_inserter=True,
         )
+        # 2-bit burst boundary metadata FIFO (keeps tiny LUTRAM footprint; never tagged BRAM).
         self.rd_meta_fifo = ResetInserter()(
             stream.SyncFIFO([("is_cmd_first", 1), ("is_cmd_last", 1)], depth=meta_depth, buffered=False)
         )
-        if use_bram_fifo:
-            _apply_fifo_ram_style(self.rd_fifo, "block")
-            _apply_fifo_ram_style(self.wr_fifo, "block")
 
         # # #
 
@@ -1146,9 +1438,12 @@ class OnChipArenaScratchpad(LiteXModule):
         self,
         data_width:      int,
         size_bytes:      int,
-        fifo_depth:      int = 8,
-        phys_addr_bits:  int = PHYS_ADDR_BITS,
-        small_ram_style: str = "auto",
+        fifo_depth:      int        = 8,
+        phys_addr_bits:  int        = PHYS_ADDR_BITS,
+        small_ram_style: str        = "auto",
+        *,
+        fifo_ram_style:  str | None = None,
+        ram_style:       str | None = None,
     ):
         dma_bytes = data_width // 8
         if size_bytes <= 0 or (size_bytes % dma_bytes) != 0:
@@ -1158,14 +1453,20 @@ class OnChipArenaScratchpad(LiteXModule):
         if fifo_depth < 4:
             raise ValueError(f"OnChipArenaScratchpad fifo_depth ({fifo_depth}) must be >= 4.")
 
-        num_words = size_bytes // dma_bytes
-        addr_bits = max(1, bits_for(max(1, num_words - 1)))
+        num_words     = size_bytes // dma_bytes
+        addr_bits     = max(1, bits_for(max(1, num_words - 1)))
+        fifo_style    = resolve_fifo_ram_style(
+            data_width, fifo_depth, fifo_ram_style, small_ram_style=small_ram_style,
+        )
+        mem_ram_style = _normalize_scratchpad_ram_style(ram_style)
 
-        self.data_width = dw = data_width
-        self.size_bytes = size_bytes
-        self.num_words  = num_words
-        cmd_layout      = make_dma_cmd_layout(phys_addr_bits)
-        use_bram_fifo   = (str(small_ram_style).strip().lower() == "block")
+        self.data_width     = dw = data_width
+        self.size_bytes     = size_bytes
+        self.num_words      = num_words
+        self.fifo_depth     = int(fifo_depth)
+        self.fifo_ram_style = fifo_style
+        self.ram_style      = mem_ram_style
+        cmd_layout          = make_dma_cmd_layout(phys_addr_bits)
 
         self.rd_cmd     = stream.Endpoint(cmd_layout)
         self.rd_data    = stream.Endpoint([("data", dw)])
@@ -1189,18 +1490,30 @@ class OnChipArenaScratchpad(LiteXModule):
         # `rd_in_flight = rd_fifo.level + rd_pipe_valid` reserves credit for both the BRAM
         # read pipeline and buffered output. `wr_done` checks both `wr_fifo.level == 0` and
         # `~wr_fifo.source.valid`, preventing early completion in buffered refill-gap cycles.
-        self.rd_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=True))
-        self.wr_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=use_bram_fifo))
-        if use_bram_fifo:
-            _apply_fifo_ram_style(self.rd_fifo, "block")
-            _apply_fifo_ram_style(self.wr_fifo, "block")
+        self.rd_fifo = make_bram_sync_fifo(
+            [("data", dw)],
+            depth          = fifo_depth,
+            ram_style      = fifo_style,
+            buffered       = True,
+            reset_inserter = True,
+        )
+        self.wr_fifo = make_bram_sync_fifo(
+            [("data", dw)],
+            depth          = fifo_depth,
+            ram_style      = fifo_style,
+            reset_inserter = True,
+        )
 
         # # #
 
         mem = Memory(dw, num_words, name="onchip_scratchpad_mem")
         self.mem = mem
-        wr_port = mem.get_port(write_capable=True)
-        rd_port = mem.get_port(async_read=False)
+        wr_port = mem.get_port(write_capable=True, mode=READ_FIRST)
+        rd_port = mem.get_port(async_read=False, mode=READ_FIRST)
+        if mem_ram_style is not None:
+            if mem_ram_style in ("block", "ultra"):
+                _assert_sync_read_memory(mem, mem_ram_style)
+            _set_memory_ram_style(mem, mem_ram_style)
         self.specials += mem, wr_port, rd_port
 
         rd_pipe_valid = Signal()
@@ -1363,13 +1676,19 @@ class TensorDMA(LiteXModule):
         phys_addr_bits:     int = PHYS_ADDR_BITS,
         small_ram_style:    str = "auto",
         *,
-        mode:        str | None = None,
-        m_axi                   = None,
-        data_width:         int = 128,
-        phys_addr_width: int | None = None,
-        axi_id_width:       int = 1,
-        vram_bytes:         int = 0,
-        dma_phys_offset:    int = 0,
+        mode:                  str | None = None,
+        m_axi                             = None,
+        data_width:            int        = 128,
+        phys_addr_width:       int | None = None,
+        axi_id_width:          int        = 1,
+        vram_bytes:            int        = 0,
+        dma_phys_offset:       int        = 0,
+        rdata_fifo_depth:      int | None = None,
+        wdata_fifo_depth:      int | None = None,
+        cmd_fifo_depth:        int | None = None,
+        fifo_ram_style:        str | None = None,
+        scratchpad_fifo_depth: int        = 8,
+        scratchpad_ram_style:  str | None = None,
     ):
         if phys_addr_width is not None:
             phys_addr_bits = int(phys_addr_width)
@@ -1382,16 +1701,19 @@ class TensorDMA(LiteXModule):
         if norm_mode == "axi" or m_axi is not None:
             if rd_port is not None or wr_port is not None or wb_rd is not None or wb_wr is not None:
                 raise ValueError("Specify either AXI (`mode='axi'`/`m_axi`), `(rd_port, wr_port)`, OR `(wb_rd, wb_wr)`.")
-            depth = 32 if fifo_depth is None else fifo_depth
             self.backend = backend = TensorDMAAXI(
-                m_axi           = m_axi,
-                data_width      = data_width,
-                phys_addr_width = phys_addr_bits,
-                id_width        = axi_id_width,
-                fifo_depth      = depth,
-                vram_bytes      = vram_bytes,
-                dma_phys_offset = dma_phys_offset,
-                small_ram_style = small_ram_style,
+                m_axi            = m_axi,
+                data_width       = data_width,
+                phys_addr_width  = phys_addr_bits,
+                id_width         = axi_id_width,
+                fifo_depth       = fifo_depth,
+                vram_bytes       = vram_bytes,
+                dma_phys_offset  = dma_phys_offset,
+                small_ram_style  = small_ram_style,
+                rdata_fifo_depth = rdata_fifo_depth,
+                wdata_fifo_depth = wdata_fifo_depth,
+                cmd_fifo_depth   = cmd_fifo_depth,
+                fifo_ram_style   = fifo_ram_style,
             )
         elif rd_port is not None or wr_port is not None or norm_mode == "native":
             if rd_port is None or wr_port is None:
@@ -1401,9 +1723,12 @@ class TensorDMA(LiteXModule):
             depth = 32 if fifo_depth is None else fifo_depth
             self.backend = backend = TensorDMANative(
                 rd_port, wr_port,
-                fifo_depth      = depth,
-                phys_addr_bits  = phys_addr_bits,
-                small_ram_style = small_ram_style,
+                fifo_depth       = depth,
+                phys_addr_bits   = phys_addr_bits,
+                small_ram_style  = small_ram_style,
+                rdata_fifo_depth = rdata_fifo_depth,
+                wdata_fifo_depth = wdata_fifo_depth,
+                fifo_ram_style   = fifo_ram_style,
             )
         elif wb_rd is not None or norm_mode == "wishbone":
             if wb_rd is None:
@@ -1444,8 +1769,11 @@ class TensorDMA(LiteXModule):
             self.scratchpad  = scratchpad = OnChipArenaScratchpad(
                 dw,
                 self.onchip_arena_bytes,
+                fifo_depth      = scratchpad_fifo_depth,
                 phys_addr_bits  = phys_addr_bits,
                 small_ram_style = small_ram_style,
+                fifo_ram_style  = fifo_ram_style,
+                ram_style       = scratchpad_ram_style,
             )
 
         # # #

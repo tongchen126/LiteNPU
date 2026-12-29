@@ -762,5 +762,385 @@ class TestMrFfRewriteAndInstall(_CdcTestBase):
         ))
 
 
+def _make_bram_buffered_memory(
+    name: str,
+    width: int,
+    depth: int,
+    wr_clk: str,
+    rd_clk: str,
+    port_base: str,
+    idx_suffix: str = "",
+    *,
+    ram_style: str = "block",
+    inline_attr: bool = False,
+) -> str:
+    """Synthetic dual-clock `AsyncFIFOBuffered` memory with `(* ram_style = ... *)`."""
+    lines = [
+        f"// Memory {name}: {depth}-words x {width}-bit",
+        "//" + "-" * 78,
+    ]
+    if inline_attr:
+        lines.append(f'(* ram_style = "{ram_style}" *) reg [{width - 1}:0] {name}[0:{depth - 1}];')
+    else:
+        lines.append(f'(* ram_style = "{ram_style}" *)')
+        lines.append(f"reg [{width - 1}:0] {name}[0:{depth - 1}];")
+    lines.extend([
+        f"reg [{width - 1}:0] {name}_dat0;",
+        f"reg [{width - 1}:0] {name}_dat1;",
+        f"reg [{width - 1}:0] {port_base}_cdc_cdc_dout;",
+        f"always @(posedge {wr_clk}) begin",
+        f"\tif ({port_base}_cdc_cdc_wrport_we{idx_suffix})",
+        f"\t\t{name}[{port_base}_cdc_cdc_wrport_adr{idx_suffix}] <= {port_base}_cdc_cdc_wrport_dat_w{idx_suffix};",
+        f"\t{name}_dat0 <= {name}[{port_base}_cdc_cdc_wrport_adr{idx_suffix}];",
+        "end",
+        f"always @(posedge {rd_clk}) begin",
+        f"\t{name}_dat1 <= {name}[{port_base}_cdc_cdc_rdport_adr{idx_suffix}];",
+        "end",
+        f"assign {port_base}_cdc_cdc_wrport_dat_r{idx_suffix} = {name}_dat0;",
+        f"assign {port_base}_cdc_cdc_rdport_dat_r{idx_suffix} = {name}_dat1;",
+        f"always @(posedge {rd_clk}) begin",
+        f"\t{port_base}_cdc_cdc_dout <= {port_base}_cdc_cdc_rdport_dat_r{idx_suffix};",
+        "end",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _make_axi_cdc_buffered_fixture() -> str:
+    """Synthetic `LiteNPUAXIClockDomainCrossing` (`npu <-> ui`) with BRAM `w`/`r` `AsyncFIFOBuffered`."""
+    prefix = "litenpucore0_"
+    regs = _make_core_regs(prefix)
+    # All 5 AXI channels x 2 Gray-counter directions (5-bit for depth=16, 7-bit for depth=64).
+    gray_specs = [
+        ("litenpu_axi_cdc_aw_cdc_cdc_graycounter0_q", 5, "npu", "ui",  "xilinxmultiregimpl200_regs0"),
+        ("litenpu_axi_cdc_aw_cdc_cdc_graycounter1_q", 5, "ui",  "npu", "xilinxmultiregimpl201_regs0"),
+        ("litenpu_axi_cdc_w_cdc_cdc_graycounter0_q",  7, "npu", "ui",  "xilinxmultiregimpl202_regs0"),
+        ("litenpu_axi_cdc_w_cdc_cdc_graycounter1_q",  7, "ui",  "npu", "xilinxmultiregimpl203_regs0"),
+        ("litenpu_axi_cdc_b_cdc_cdc_graycounter0_q",  5, "ui",  "npu", "xilinxmultiregimpl204_regs0"),
+        ("litenpu_axi_cdc_b_cdc_cdc_graycounter1_q",  5, "npu", "ui",  "xilinxmultiregimpl205_regs0"),
+        ("litenpu_axi_cdc_ar_cdc_cdc_graycounter0_q", 5, "npu", "ui",  "xilinxmultiregimpl206_regs0"),
+        ("litenpu_axi_cdc_ar_cdc_cdc_graycounter1_q", 5, "ui",  "npu", "xilinxmultiregimpl207_regs0"),
+        ("litenpu_axi_cdc_r_cdc_cdc_graycounter0_q",  7, "ui",  "npu", "xilinxmultiregimpl208_regs0"),
+        ("litenpu_axi_cdc_r_cdc_cdc_graycounter1_q",  7, "npu", "ui",  "xilinxmultiregimpl209_regs0"),
+    ]
+    for src, width, src_dom, dst_dom, dst in gray_specs:
+        regs.append((src, width, src_dom))
+        regs.append((dst, width, dst_dom))
+
+    text_lines = []
+    for name, width, _clk in regs:
+        if "graycounter" in name and name.endswith("_q"):
+            text_lines.append(f'(* no_retiming = "true" *) {_decl(name, width)}')
+        else:
+            text_lines.append(_decl(name, width))
+    for clk in ("sys", "npu", "ui"):
+        entries = [(name, width) for name, width, c in regs if c == clk]
+        if not entries:
+            continue
+        text_lines.append(f"always @(posedge {clk}_clk) begin")
+        for name, width in entries:
+            text_lines.append(f"\t{name} <= {width}'d0;")
+        text_lines.append("end")
+    for dst_dom in ("npu", "ui"):
+        text_lines.append(f"always @(posedge {dst_dom}_clk) begin")
+        for src, _w, _sd, dd, dst in gray_specs:
+            if dd == dst_dom:
+                text_lines.append(f"\t{dst} <= {src};")
+        text_lines.append("end")
+
+    text_lines.extend([
+        _make_memory("storage_200", 82, 16, "npu_clk", "ui_clk", "litenpu_axi_cdc_aw", declare_consumer=True),
+        _make_bram_buffered_memory(
+            "storage_201", 293, 64, "npu_clk", "ui_clk", "litenpu_axi_cdc_w",
+            ram_style="block", inline_attr=False,
+        ),
+        _make_memory("storage_202", 7, 16, "ui_clk", "npu_clk", "litenpu_axi_cdc_b", declare_consumer=True),
+        _make_memory("storage_203", 82, 16, "npu_clk", "ui_clk", "litenpu_axi_cdc_ar", declare_consumer=True),
+        _make_bram_buffered_memory(
+            "storage_204", 263, 64, "ui_clk", "npu_clk", "litenpu_axi_cdc_r",
+            ram_style="block", inline_attr=True,
+        ),
+    ])
+    return "\n".join(text_lines) + "\n"
+
+
+def _make_native_bram_cdc_fixture() -> str:
+    """Synthetic `_LiteNPUNativePortCDC` (BRAM `rdata`/`wdata`) + `_NativeWriteCDCDrainTracker`."""
+    prefix = "litenpucore0_"
+    regs = _make_core_regs(prefix)
+    regs += [
+        (f"{prefix}wr_cdc_drain_graycounter1_q", 16, "sys"),
+        ("xilinxmultiregimpl300_regs0", 16, "npu"),
+        (f"{prefix}wr_cdc_drain_graycounter3_q", 16, "sys"),
+        ("xilinxmultiregimpl301_regs0", 16, "npu"),
+        ("rd_cdc_cmd_cdc_cdc_graycounter0_q", 5, "npu"),
+        ("xilinxmultiregimpl302_regs0", 5, "sys"),
+        ("rd_cdc_cmd_cdc_cdc_graycounter1_q", 5, "sys"),
+        ("xilinxmultiregimpl303_regs0", 5, "npu"),
+        ("rd_cdc_rdata_cdc_cdc_graycounter0_q", 6, "sys"),
+        ("xilinxmultiregimpl304_regs0", 6, "npu"),
+        ("rd_cdc_rdata_cdc_cdc_graycounter1_q", 6, "npu"),
+        ("xilinxmultiregimpl305_regs0", 6, "sys"),
+        ("wr_cdc_cmd_cdc_cdc_graycounter0_q", 5, "npu"),
+        ("xilinxmultiregimpl306_regs0", 5, "sys"),
+        ("wr_cdc_cmd_cdc_cdc_graycounter1_q", 5, "sys"),
+        ("xilinxmultiregimpl307_regs0", 5, "npu"),
+        ("wr_cdc_wdata_cdc_cdc_graycounter0_q", 6, "npu"),
+        ("xilinxmultiregimpl308_regs0", 6, "sys"),
+        ("wr_cdc_wdata_cdc_cdc_graycounter1_q", 6, "sys"),
+        ("xilinxmultiregimpl309_regs0", 6, "npu"),
+    ]
+    text_lines = [_decl(name, width) for name, width, _clk in regs]
+    for clk in ("sys", "npu"):
+        entries = [(name, width) for name, width, c in regs if c == clk]
+        text_lines.append(f"always @(posedge {clk}_clk) begin")
+        for name, width in entries:
+            text_lines.append(f"\t{name} <= {width}'d0;")
+        text_lines.append("end")
+    text_lines.extend([
+        "always @(posedge npu_clk) begin",
+        f"\txilinxmultiregimpl300_regs0 <= {prefix}wr_cdc_drain_graycounter1_q;",
+        f"\txilinxmultiregimpl301_regs0 <= {prefix}wr_cdc_drain_graycounter3_q;",
+        "\txilinxmultiregimpl303_regs0 <= rd_cdc_cmd_cdc_cdc_graycounter1_q;",
+        "\txilinxmultiregimpl304_regs0 <= rd_cdc_rdata_cdc_cdc_graycounter0_q;",
+        "\txilinxmultiregimpl307_regs0 <= wr_cdc_cmd_cdc_cdc_graycounter1_q;",
+        "\txilinxmultiregimpl309_regs0 <= wr_cdc_wdata_cdc_cdc_graycounter1_q;",
+        "end",
+        "always @(posedge sys_clk) begin",
+        "\txilinxmultiregimpl302_regs0 <= rd_cdc_cmd_cdc_cdc_graycounter0_q;",
+        "\txilinxmultiregimpl305_regs0 <= rd_cdc_rdata_cdc_cdc_graycounter1_q;",
+        "\txilinxmultiregimpl306_regs0 <= wr_cdc_cmd_cdc_cdc_graycounter0_q;",
+        "\txilinxmultiregimpl308_regs0 <= wr_cdc_wdata_cdc_cdc_graycounter0_q;",
+        "end",
+        _make_memory("storage_310", 29, 16, "npu_clk", "sys_clk", "rd_cdc_cmd", declare_consumer=True),
+        _make_bram_buffered_memory("storage_311", 258, 32, "sys_clk", "npu_clk", "rd_cdc_rdata"),
+        _make_memory("storage_312", 29, 16, "npu_clk", "sys_clk", "wr_cdc_cmd", declare_consumer=True),
+        _make_bram_buffered_memory("storage_313", 290, 32, "npu_clk", "sys_clk", "wr_cdc_wdata"),
+    ])
+    return "\n".join(text_lines) + "\n"
+
+
+class TestRT1BufferedBramCdcDiscovery(_CdcTestBase):
+    """RW-1.2d coverage for `LiteNPUAXIClockDomainCrossing`, `_LiteNPUNativePortCDC`, and drain tracker."""
+
+    def test_axi_cdc_buffered_bram_discovery_and_finalize(self) -> None:
+        base_path = self.work_dir / "axi_cdc_bram_install"
+        base_path.with_suffix(".v").write_text(_make_axi_cdc_buffered_fixture(), encoding="utf-8")
+        tc = _FakeToolchain(base_path)
+        platform = _FakePlatform([
+            ("set_false_path -quiet -to [get_cells -hierarchical -filter {{mr_ff == TRUE}}]", {}),
+        ], tc)
+        _install_target_cdc_xdc(platform, 100e6, 200e6, ui_clk_freq=333.25e6)
+        tc.finalize()
+
+        cells = _parse_generated_cdc_cells(base_path.with_suffix(".v"), ui_clk_freq=333.25e6)
+        mems_by_role = {m["role"]: m for m in cells["async_fifo_memories"]}
+        self.assertEqual(set(mems_by_role), {"aw", "w", "b", "ar", "r"})
+        self.assertEqual(mems_by_role["w"]["ram_style"], "block")
+        self.assertEqual(mems_by_role["r"]["ram_style"], "block")
+        self.assertIsNone(mems_by_role["aw"]["ram_style"])
+        self.assertIsNone(mems_by_role["b"]["ram_style"])
+        self.assertIsNone(mems_by_role["ar"]["ram_style"])
+        self.assertIn("litenpu_axi_cdc_w_cdc_cdc_dout", mems_by_role["w"]["dest_names"])
+        self.assertIn("litenpu_axi_cdc_r_cdc_cdc_dout", mems_by_role["r"]["dest_names"])
+
+        # All 10 AXI CDC Gray-pointer synchronizers (including 7-bit AsyncFIFOBuffered w/r) discovered.
+        pairs = cells["extra_sync_pairs"]
+        self.assertEqual(len(pairs), 10)
+        widths_by_src = {p["src"]: p["width"] for p in pairs}
+        self.assertEqual(widths_by_src["litenpu_axi_cdc_w_cdc_cdc_graycounter0_q"], 7)
+        self.assertEqual(widths_by_src["litenpu_axi_cdc_w_cdc_cdc_graycounter1_q"], 7)
+        self.assertEqual(widths_by_src["litenpu_axi_cdc_r_cdc_cdc_graycounter0_q"], 7)
+        self.assertEqual(widths_by_src["litenpu_axi_cdc_r_cdc_cdc_graycounter1_q"], 7)
+        self.assertEqual(widths_by_src["litenpu_axi_cdc_aw_cdc_cdc_graycounter0_q"], 5)
+
+        lines = tc.additional_xdc_commands
+        # BRAM data memories (storage_201/storage_204) must NOT receive same-clock set_max_delay/set_bus_skew.
+        for bram_name in ("storage_201", "storage_204"):
+            self.assertFalse(
+                any(
+                    (line.startswith("set_max_delay ") or line.startswith("set_bus_skew "))
+                    and f"*{bram_name}_reg*" in line
+                    for line in lines
+                ),
+                f"Unexpected set_max_delay/set_bus_skew on BRAM async-FIFO {bram_name}",
+            )
+            self.assertTrue(
+                any("BRAM/URAM async-FIFO" in line and bram_name in line for line in lines),
+                f"Missing BRAM isolation comment for {bram_name}",
+            )
+        # LUTRAM cmd/resp memories (storage_200/202/203) still get set_max_delay + set_bus_skew.
+        for lutram_name, skew in (("storage_200", "3.000"), ("storage_202", "5.000"), ("storage_203", "3.000")):
+            self.assertTrue(any(
+                line.startswith("set_max_delay 3.000 -datapath_only ") and f"*{lutram_name}_reg*" in line
+                for line in lines
+            ), lutram_name)
+            self.assertTrue(any(
+                line.startswith(f"set_bus_skew {skew} ") and f"*{lutram_name}_reg*" in line
+                for line in lines
+            ), lutram_name)
+        # Every AsyncFIFOBuffered Gray pointer receives both max_delay (3.000 ns) and destination bus_skew.
+        for p in pairs:
+            exp_skew = "3.000" if p["dst_domain"] == "ui" else "5.000"
+            self.assertTrue(any(
+                line.startswith("set_max_delay 3.000 -datapath_only ")
+                and f"*{p['src']}_reg*" in line
+                and f"*{p['dst']}_reg*" in line
+                for line in lines
+            ), p)
+            self.assertTrue(any(
+                line.startswith(f"set_bus_skew {exp_skew} ")
+                and f"*{p['src']}_reg*" in line
+                and f"*{p['dst']}_reg*" in line
+                for line in lines
+            ), p)
+        rewritten = platform.constraint_manager.platform_commands[0][0].format(**{})
+        for p in pairs:
+            self.assertIn(f"NAME !~ *{p['dst']}_reg*", rewritten)
+
+    def test_native_port_cdc_bram_and_drain_tracker_legacy_and_extended(self) -> None:
+        base_path = self.work_dir / "native_cdc_bram_install"
+        v_path = base_path.with_suffix(".v")
+        v_path.write_text(_make_native_bram_cdc_fixture(), encoding="utf-8")
+
+        # 1. Legacy sys<->npu mode (e.g. rk_xcku5p_litenpu_pcie / xc7k70t_litenpu_pcie).
+        tc = _FakeToolchain(base_path)
+        platform = _FakePlatform([
+            ("set_false_path -quiet -to [get_cells -hierarchical -filter {{mr_ff == TRUE}}]", {}),
+        ], tc)
+        _install_target_cdc_xdc(platform, 100e6, 125e6)
+        tc.finalize()
+        lines = tc.additional_xdc_commands
+        # Both 16-bit _NativeWriteCDCDrainTracker Gray pairs constrained (8.000 ns max + bus_skew).
+        for src, dst in (
+            ("litenpucore0_wr_cdc_drain_graycounter1_q", "xilinxmultiregimpl300_regs0"),
+            ("litenpucore0_wr_cdc_drain_graycounter3_q", "xilinxmultiregimpl301_regs0"),
+        ):
+            self.assertTrue(any(
+                line.startswith("set_max_delay 8.000 -datapath_only ")
+                and f"*{src}_reg*" in line and f"*{dst}_reg*" in line
+                for line in lines
+            ))
+            self.assertTrue(any(
+                line.startswith("set_bus_skew 8.000 ")
+                and f"*{src}_reg*" in line and f"*{dst}_reg*" in line
+                for line in lines
+            ))
+        # LUTRAM cmd FIFOs get set_max_delay; BRAM rdata/wdata FIFOs get BRAM isolation comments.
+        for cmd_mem in ("storage_310", "storage_312"):
+            self.assertTrue(any(
+                line.startswith("set_max_delay 8.000 -datapath_only ") and f"*{cmd_mem}_reg*" in line
+                for line in lines
+            ))
+        for bram_mem in ("storage_311", "storage_313"):
+            self.assertFalse(any(
+                line.startswith("set_max_delay ") and f"*{bram_mem}_reg*" in line
+                for line in lines
+            ))
+            self.assertTrue(any("BRAM/URAM async-FIFO" in line and bram_mem in line for line in lines))
+
+        # 2. Extended multi-domain mode also explicitly constrains all 8 _LiteNPUNativePortCDC Gray pointers.
+        cells_ext = _parse_generated_cdc_cells(v_path, extra_clk_domains={"pcie": 250e6})
+        self.assertEqual(len(cells_ext["cores"]), 1)
+        self.assertEqual(len(cells_ext["cores"][0]["gray"]), 2)
+        self.assertEqual(len(cells_ext["extra_sync_pairs"]), 8)
+        lines_ext = _build_npu_cdc_xdc_lines(cells_ext, 100e6, 125e6)
+        for p in cells_ext["extra_sync_pairs"]:
+            exp_skew = "8.000" if p["dst_domain"] == "npu" else "10.000"
+            self.assertTrue(any(
+                line.startswith("set_max_delay 8.000 -datapath_only ")
+                and f"*{p['src']}_reg*" in line and f"*{p['dst']}_reg*" in line
+                for line in lines_ext
+            ), p)
+            self.assertTrue(any(
+                line.startswith(f"set_bus_skew {exp_skew} ")
+                and f"*{p['src']}_reg*" in line and f"*{p['dst']}_reg*" in line
+                for line in lines_ext
+            ), p)
+
+    def test_real_litenpu_axi_cdc_elaborated_verilog_finalize(self) -> None:
+        from migen import ClockDomain, Signal
+        from litex.build.xilinx.common import XilinxMultiReg
+        from litex.gen import LiteXModule
+        from litex.gen.fhdl import verilog as litex_verilog
+        from litex.soc.interconnect.axi.axi_full import AXIInterface
+        from litenpu.soc.integration import LiteNPUAXIClockDomainCrossing
+
+        class _AxiCdcTop(LiteXModule):
+            def __init__(self):
+                self.cd_npu = ClockDomain("npu")
+                self.cd_ui  = ClockDomain("ui")
+                self.m = AXIInterface(
+                    data_width=256, address_width=48, addressing="byte",
+                    id_width=1, version="axi4", clock_domain="npu",
+                )
+                self.s = AXIInterface(
+                    data_width=256, address_width=48, addressing="byte",
+                    id_width=1, version="axi4", clock_domain="ui",
+                )
+                self.axi_cdc = LiteNPUAXIClockDomainCrossing(
+                    self.m, self.s, cd_from="npu", cd_to="ui",
+                    role="core", cmd_depth=16, data_depth=64, bram_fifo=True,
+                )
+                self.cons_aw = Signal(48)
+                self.cons_w  = Signal(256)
+                self.cons_b  = Signal(2)
+                self.cons_ar = Signal(48)
+                self.cons_r  = Signal(256)
+                self.sync.ui  += [
+                    self.cons_aw.eq(self.s.aw.addr),
+                    self.cons_w.eq(self.s.w.data),
+                    self.cons_ar.eq(self.s.ar.addr),
+                ]
+                self.sync.npu += [
+                    self.cons_b.eq(self.m.b.resp),
+                    self.cons_r.eq(self.m.r.data),
+                ]
+                self.comb += [
+                    self.s.aw.ready.eq(1), self.s.w.ready.eq(1), self.s.ar.ready.eq(1),
+                    self.m.b.ready.eq(1), self.m.r.ready.eq(1),
+                ]
+
+        top = _AxiCdcTop()
+        v_text = str(litex_verilog.convert(
+            top,
+            ios={
+                top.cd_npu.clk, top.cd_npu.rst, top.cd_ui.clk, top.cd_ui.rst,
+                top.m.aw.valid, top.m.aw.addr, top.m.w.valid, top.m.w.data,
+                top.s.b.valid, top.s.b.resp, top.m.ar.valid, top.m.ar.addr,
+                top.s.r.valid, top.s.r.data,
+                top.cons_aw, top.cons_w, top.cons_b, top.cons_ar, top.cons_r,
+            },
+            special_overrides={__import__("migen.genlib.cdc", fromlist=["MultiReg"]).MultiReg: XilinxMultiReg},
+            name="rt1_real_axi_cdc",
+        ))
+        base_path = self.work_dir / "rt1_real_axi_cdc"
+        base_path.with_suffix(".v").write_text(v_text, encoding="utf-8")
+
+        tc = _FakeToolchain(base_path)
+        platform = _FakePlatform([
+            ("set_false_path -quiet -to [get_cells -hierarchical -filter {{mr_ff == TRUE}}]", {}),
+        ], tc)
+        _install_target_cdc_xdc(platform, 100e6, 200e6, ui_clk_freq=333.25e6)
+        tc.finalize()
+
+        cells = _parse_generated_cdc_cells(base_path.with_suffix(".v"), ui_clk_freq=333.25e6)
+        self.assertEqual(len(cells["async_fifo_memories"]), 5)
+        self.assertEqual(len(cells["extra_sync_pairs"]), 10)
+        by_role = {m["role"]: m for m in cells["async_fifo_memories"]}
+        self.assertEqual(by_role["w"]["ram_style"], "block")
+        self.assertEqual(by_role["r"]["ram_style"], "block")
+        self.assertEqual(by_role["w"]["depth"], 64)
+        self.assertEqual(by_role["r"]["depth"], 64)
+        self.assertEqual(by_role["aw"]["depth"], 16)
+        self.assertEqual(by_role["b"]["depth"], 16)
+        self.assertEqual(by_role["ar"]["depth"], 16)
+        # Verify 10 Gray pairs + 3 LUTRAM memories = 13 set_max_delay & 13 set_bus_skew lines.
+        max_delay_lines = [l for l in tc.additional_xdc_commands if l.startswith("set_max_delay ")]
+        bus_skew_lines  = [l for l in tc.additional_xdc_commands if l.startswith("set_bus_skew ")]
+        self.assertEqual(len(max_delay_lines), 13)
+        self.assertEqual(len(bus_skew_lines), 13)
+
+
 if __name__ == "__main__":
     unittest.main()
