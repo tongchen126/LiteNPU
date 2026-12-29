@@ -1002,6 +1002,96 @@ static void rt_io_info_from_v6(
     out->prepack_pad_value = rec->prepack_pad_value;
 }
 
+/*
+ * Resolve the input-side (slot 0) or output-side (slot 5) tensor name for a
+ * `LP_IO_DIR_STATE_INOUT` record via the ADR-0018 §2 shared-offset `IN=OUT`
+ * mapping rule so `rt->inputs[]` and `rt->outputs[]` carry their distinct
+ * ONNX tensor names (e.g. `state_in` vs `state_out`) for named context IO
+ * binding while falling back to `rec->name` when no distinct plan name exists.
+ */
+static void rt_resolve_state_io_tensor_name(
+    const lp_loaded_package_t    *loaded,
+    const litenpu_v6_io_record_t *rec,
+    bool                          is_output,
+    char                         *name_buf,
+    size_t                        name_cap)
+{
+    uint16_t want_slot;
+    uint8_t  want_owner;
+    uint32_t i;
+    uint32_t matches = 0u;
+    uint32_t matched_name_ref = (uint32_t)LP_NAME_REF_NONE;
+    uint32_t off = 0u;
+
+    if (loaded == NULL || rec == NULL || name_buf == NULL || name_cap < 2u ||
+        loaded->tensors_raw == NULL || loaded->names_raw == NULL ||
+        loaded->plan.name_count == 0u) {
+        return;
+    }
+    want_slot  = is_output ? 5u : 0u;
+    want_owner = is_output ? (uint8_t)LP_BUF_OWNER_OUTPUT
+                           : (uint8_t)LP_BUF_OWNER_INPUT;
+    for (i = 0u; i < loaded->tensor_count; ++i) {
+        lp_tensor_desc_t td;
+        lp_buffer_slot_t buf;
+
+        litenpu_drv_memzero(&td, sizeof(td));
+        if (lp_load_read_tensor(loaded, i, &td) != LITENPU_OK) {
+            return;
+        }
+        if (td.dtype != rec->dtype || td.span_count != 1u) {
+            continue;
+        }
+        if (td.spans[0].buffer_slot != want_slot ||
+            td.spans[0].byte_offset != rec->arena_offset ||
+            td.spans[0].byte_len != rec->byte_size) {
+            continue;
+        }
+        litenpu_drv_memzero(&buf, sizeof(buf));
+        if ((uint32_t)td.spans[0].buffer_slot >= loaded->buffer_count ||
+            lp_load_read_buffer(loaded, (uint32_t)td.spans[0].buffer_slot,
+                                &buf) != LITENPU_OK ||
+            buf.owner_class != want_owner) {
+            continue;
+        }
+        matches += 1u;
+        matched_name_ref = (uint32_t)td.name_ref;
+    }
+    if (matches != 1u ||
+        matched_name_ref == (uint32_t)LP_NAME_REF_NONE ||
+        matched_name_ref >= loaded->plan.name_count) {
+        return;
+    }
+    for (i = 0u; i <= matched_name_ref; ++i) {
+        uint32_t len;
+
+        if (off > loaded->names_bytes ||
+            (loaded->names_bytes - off) < 4u) {
+            return;
+        }
+        len = (uint32_t)loaded->names_raw[off] |
+              ((uint32_t)loaded->names_raw[off + 1u] << 8) |
+              ((uint32_t)loaded->names_raw[off + 2u] << 16) |
+              ((uint32_t)loaded->names_raw[off + 3u] << 24);
+        off += 4u;
+        if (len > (loaded->names_bytes - off)) {
+            return;
+        }
+        if (i == matched_name_ref) {
+            if (len > 0u) {
+                size_t copy_len = ((size_t)len < (name_cap - 1u))
+                    ? (size_t)len
+                    : (name_cap - 1u);
+                litenpu_drv_memzero(name_buf, name_cap);
+                litenpu_drv_memcpy(name_buf, loaded->names_raw + off, copy_len);
+                name_buf[copy_len] = '\0';
+            }
+            return;
+        }
+        off += len;
+    }
+}
+
 /* Runtime Model Lifecycle ----------------------------------------------------------------------- */
 
 void litenpu_rt_model_cfg_init_default(litenpu_rt_model_cfg_t *cfg)
@@ -1707,8 +1797,16 @@ int litenpu_rt_model_init(
             } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
                 rt_io_info_from_v6(&rec, &rt->outputs[out_idx++]);
             } else {
-                rt_io_info_from_v6(&rec, &rt->inputs[in_idx++]);
-                rt_io_info_from_v6(&rec, &rt->outputs[out_idx++]);
+                rt_io_info_from_v6(&rec, &rt->inputs[in_idx]);
+                rt_io_info_from_v6(&rec, &rt->outputs[out_idx]);
+                rt_resolve_state_io_tensor_name(&rt->loaded, &rec, false,
+                                                rt->inputs[in_idx].name,
+                                                sizeof(rt->inputs[in_idx].name));
+                rt_resolve_state_io_tensor_name(&rt->loaded, &rec, true,
+                                                rt->outputs[out_idx].name,
+                                                sizeof(rt->outputs[out_idx].name));
+                in_idx++;
+                out_idx++;
             }
         }
     }

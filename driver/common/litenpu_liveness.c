@@ -328,6 +328,32 @@ const char *litenpu_liveness_reason_str(int reason_code)
         return "padded row/tail layout requires runtime canonicalization (strict exact-layout direct IO rejected)";
     case LITENPU_LIVENESS_REASON_VIEW_UNSUPPORTED:
         return "tensor view unsupported for direct IO";
+    case LITENPU_LIVENESS_REASON_STATE_ROLE_REQUIRED:
+        return "STATE_INOUT requires explicit input or output role";
+    case LITENPU_LIVENESS_REASON_ROLE_MISMATCH:
+        return "caller liveness role mismatches IO record direction";
+    case LITENPU_LIVENESS_REASON_STATE_MULTI:
+        return "multiple STATE_INOUT records unsupported in v0";
+    case LITENPU_LIVENESS_REASON_STATE_CPU_FALLBACK:
+        return "STATE_INOUT requires pure-HW plan without CPU fallback layers";
+    case LITENPU_LIVENESS_REASON_STATE_QUANT_STEP:
+        return "STATE_INOUT unsupported with plan quantize/dequantize steps";
+    case LITENPU_LIVENESS_REASON_STATE_LAYOUT_STEP:
+        return "STATE_INOUT requires pure-HW single-segment plan without layout/prepass steps";
+    case LITENPU_LIVENESS_REASON_STATE_PREPACK:
+        return "STATE_INOUT unsupported with input prepack staging";
+    case LITENPU_LIVENESS_REASON_STATE_NON_RAW:
+        return "STATE_INOUT requires native contiguous RAW layout";
+    case LITENPU_LIVENESS_REASON_STATE_NOT_CONTIGUOUS:
+        return "STATE_INOUT requires exact contiguous layout without row or tail padding";
+    case LITENPU_LIVENESS_REASON_STATE_ALIGNMENT:
+        return "STATE_INOUT offset and byte size must be 64B aligned and non-zero";
+    case LITENPU_LIVENESS_REASON_STATE_SLOT_INVALID:
+        return "STATE_INOUT role tensor must map to canonical input/output buffer slot";
+    case LITENPU_LIVENESS_REASON_STATE_PAIR_MISMATCH:
+        return "STATE_INOUT input and output tensors must match in dtype, shape, size, and RAW layout";
+    case LITENPU_LIVENESS_REASON_STATE_ACCESS_INVALID:
+        return "STATE_INOUT input-role slot must be read and never overwritten in-place";
     default:
         return "unknown liveness reason";
     }
@@ -350,6 +376,7 @@ int litenpu_liveness_reason_rc(int reason_code)
         return LITENPU_ERR_BOUNDS;
     case LITENPU_LIVENESS_REASON_VIEW_ALIGNMENT:
     case LITENPU_LIVENESS_REASON_VIEW_SIZE_ALIGNMENT:
+    case LITENPU_LIVENESS_REASON_STATE_ALIGNMENT:
         return LITENPU_ERR_ALIGNMENT;
     case LITENPU_LIVENESS_REASON_VIEW_DTYPE_MISMATCH:
     case LITENPU_LIVENESS_REASON_VIEW_PACKED4_UNSUPPORTED:
@@ -360,6 +387,13 @@ int litenpu_liveness_reason_rc(int reason_code)
     case LITENPU_LIVENESS_REASON_FIRST_OP_UNSUPPORTED:
     case LITENPU_LIVENESS_REASON_LAST_OP_UNSUPPORTED:
     case LITENPU_LIVENESS_REASON_STATE_INOUT_UNSUPPORTED:
+    case LITENPU_LIVENESS_REASON_STATE_MULTI:
+    case LITENPU_LIVENESS_REASON_STATE_CPU_FALLBACK:
+    case LITENPU_LIVENESS_REASON_STATE_QUANT_STEP:
+    case LITENPU_LIVENESS_REASON_STATE_LAYOUT_STEP:
+    case LITENPU_LIVENESS_REASON_STATE_PREPACK:
+    case LITENPU_LIVENESS_REASON_STATE_NON_RAW:
+    case LITENPU_LIVENESS_REASON_STATE_NOT_CONTIGUOUS:
     case LITENPU_LIVENESS_REASON_VIEW_NEEDS_QUANT:
     case LITENPU_LIVENESS_REASON_VIEW_LAYOUT_XFORM:
     case LITENPU_LIVENESS_REASON_VIEW_NOT_CONTIGUOUS:
@@ -387,7 +421,12 @@ int litenpu_liveness_reason_rc(int reason_code)
     case LITENPU_LIVENESS_REASON_IO_ALIAS_CONFLICT:
     case LITENPU_LIVENESS_REASON_COMPLEX_LIVENESS:
     case LITENPU_LIVENESS_REASON_IO_RECORD_READ_FAILED:
+    case LITENPU_LIVENESS_REASON_STATE_SLOT_INVALID:
+    case LITENPU_LIVENESS_REASON_STATE_PAIR_MISMATCH:
+    case LITENPU_LIVENESS_REASON_STATE_ACCESS_INVALID:
         return LITENPU_ERR_BAD_PLAN;
+    case LITENPU_LIVENESS_REASON_STATE_ROLE_REQUIRED:
+    case LITENPU_LIVENESS_REASON_ROLE_MISMATCH:
     case LITENPU_LIVENESS_REASON_INVALID_ARG:
     case LITENPU_LIVENESS_REASON_VIEW_MISSING:
     case LITENPU_LIVENESS_REASON_VIEW_PHYS_ADDR_MISSING:
@@ -532,6 +571,52 @@ static int lv_select_io_record(
         return LITENPU_ERR_BOUNDS;
     }
     return LITENPU_OK;
+}
+
+static int lv_select_io_record_by_index(
+    const lp_loaded_package_t           *loaded,
+    const litenpu_v6_constants_header_t *cmeta,
+    uint32_t                             record_index,
+    lv_io_sel_t                         *sel)
+{
+    uint32_t io_count;
+    uint32_t seen_in = 0u;
+    uint32_t seen_out = 0u;
+    uint32_t i;
+    int      rc;
+
+    io_count = cmeta->io_records_size >> (uint32_t)LITENPU_LIVENESS_IO_RECORD_SHIFT;
+    if (record_index >= io_count) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    for (i = 0u; i <= record_index; ++i) {
+        litenpu_v6_io_record_t rec;
+        bool is_in;
+        bool is_out;
+
+        rc = litenpu_v6_read_io_record(loaded, cmeta, i, &rec);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        is_in = (rec.direction == (uint8_t)LITENPU_IO_DIR_INPUT ||
+                 rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
+        is_out = (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT ||
+                  rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
+        if (i == record_index) {
+            sel->record_index = i;
+            sel->input_index  = is_in ? seen_in : (uint32_t)LITENPU_LIVENESS_NO_STEP;
+            sel->output_index = is_out ? seen_out : (uint32_t)LITENPU_LIVENESS_NO_STEP;
+            sel->rec          = rec;
+            return LITENPU_OK;
+        }
+        if (is_in) {
+            seen_in += 1u;
+        }
+        if (is_out) {
+            seen_out += 1u;
+        }
+    }
+    return LITENPU_ERR_BOUNDS;
 }
 
 typedef struct {
@@ -823,6 +908,49 @@ static bool lv_lookup_other_span(
     return true;
 }
 
+static void lv_check_io_alias_against_span(
+    const litenpu_v6_io_record_t *other_rec,
+    bool                          target_is_output,
+    uint16_t                      target_slot,
+    uint64_t                      target_start,
+    uint64_t                      target_end,
+    uint16_t                      oslot,
+    uint64_t                      ostart,
+    uint64_t                      oend,
+    litenpu_liveness_result_t    *res)
+{
+    if (oslot != target_slot) {
+        return;
+    }
+    if (!lv_interval_overlap(target_start, target_end, ostart, oend)) {
+        return;
+    }
+    res->alias_overlap = true;
+    res->alias_io_count = (uint16_t)(res->alias_io_count + 1u);
+    res->alias_conflict_count += 1u;
+    res->flags |= LITENPU_LIVENESS_FLAG_ALIAS_OVERLAP;
+    if (res->plan_eligible) {
+        bool exact = (ostart == target_start && oend == target_end);
+        bool other_has_in = (other_rec->direction == (uint8_t)LITENPU_IO_DIR_INPUT ||
+                             other_rec->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
+        bool other_has_out = (other_rec->direction == (uint8_t)LITENPU_IO_DIR_OUTPUT ||
+                              other_rec->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
+        if (exact) {
+            res->flags |= LITENPU_LIVENESS_FLAG_ALIAS_IDENTICAL;
+            if ((target_is_output && other_has_out) ||
+                (!target_is_output && other_has_in)) {
+                lv_result_set_fail(res,
+                    target_is_output ? LITENPU_LIVENESS_REASON_OUTPUT_OVERLAP_CONFLICT
+                                     : LITENPU_LIVENESS_REASON_INPUT_OVERLAP_CONFLICT);
+            } else {
+                lv_result_set_fail(res, LITENPU_LIVENESS_REASON_IO_IN_OUT_ALIAS);
+            }
+        } else {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_IO_PARTIAL_OVERLAP);
+        }
+    }
+}
+
 static void lv_check_io_aliases(
     const lp_loaded_package_t           *loaded,
     const litenpu_v6_constants_header_t *cmeta,
@@ -840,62 +968,56 @@ static void lv_check_io_aliases(
     io_count = cmeta->io_records_size >> (uint32_t)LITENPU_LIVENESS_IO_RECORD_SHIFT;
     for (i = 0u; i < io_count; ++i) {
         litenpu_v6_io_record_t rec;
-        lv_io_sel_t            sel;
-        uint16_t               oslot;
-        uint64_t               ostart;
-        uint64_t               oend;
-        bool                   other_is_output;
 
         if (i == target_record) {
             continue;
         }
-        litenpu_drv_memzero(&sel, sizeof(sel));
         rc = litenpu_v6_read_io_record(loaded, cmeta, i, &rec);
         if (rc != LITENPU_OK) {
             continue;
         }
-        other_is_output = (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT);
-        if (!lv_lookup_other_span(loaded, &rec, other_is_output,
-                                  &oslot, &ostart, &oend)) {
-            /* For state-inout/ambiguous descriptor try the opposite role slot. */
-            if (rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-                if (!lv_lookup_other_span(loaded, &rec, !other_is_output,
-                                          &oslot, &ostart, &oend)) {
-                    continue;
-                }
-            } else {
+        if (rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            uint16_t in_slot = 0u;
+            uint64_t in_start = 0ULL;
+            uint64_t in_end = 0ULL;
+            uint16_t out_slot = 0u;
+            uint64_t out_start = 0ULL;
+            uint64_t out_end = 0ULL;
+            bool     have_in;
+            bool     have_out;
+
+            have_in = lv_lookup_other_span(loaded, &rec, false,
+                                           &in_slot, &in_start, &in_end);
+            have_out = lv_lookup_other_span(loaded, &rec, true,
+                                            &out_slot, &out_start, &out_end);
+            if (have_in) {
+                lv_check_io_alias_against_span(&rec, target_is_output,
+                                               target_slot, target_start,
+                                               target_end, in_slot, in_start,
+                                               in_end, res);
+            }
+            if (have_out &&
+                (!have_in || out_slot != in_slot ||
+                 out_start != in_start || out_end != in_end)) {
+                lv_check_io_alias_against_span(&rec, target_is_output,
+                                               target_slot, target_start,
+                                               target_end, out_slot, out_start,
+                                               out_end, res);
+            }
+        } else {
+            uint16_t oslot = 0u;
+            uint64_t ostart = 0ULL;
+            uint64_t oend = 0ULL;
+            bool     other_is_output =
+                (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT);
+            if (!lv_lookup_other_span(loaded, &rec, other_is_output,
+                                      &oslot, &ostart, &oend)) {
                 continue;
             }
-        }
-        if (oslot != target_slot) {
-            continue;
-        }
-        if (!lv_interval_overlap(target_start, target_end, ostart, oend)) {
-            continue;
-        }
-        res->alias_overlap = true;
-        res->alias_io_count = (uint16_t)(res->alias_io_count + 1u);
-        res->alias_conflict_count += 1u;
-        res->flags |= LITENPU_LIVENESS_FLAG_ALIAS_OVERLAP;
-        if (res->plan_eligible) {
-            bool exact = (ostart == target_start && oend == target_end);
-            bool other_has_in = (rec.direction == (uint8_t)LITENPU_IO_DIR_INPUT ||
-                                 rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
-            bool other_has_out = (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT ||
-                                  rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
-            if (exact) {
-                res->flags |= LITENPU_LIVENESS_FLAG_ALIAS_IDENTICAL;
-                if ((target_is_output && other_has_out) ||
-                    (!target_is_output && other_has_in)) {
-                    lv_result_set_fail(res,
-                        target_is_output ? LITENPU_LIVENESS_REASON_OUTPUT_OVERLAP_CONFLICT
-                                         : LITENPU_LIVENESS_REASON_INPUT_OVERLAP_CONFLICT);
-                } else {
-                    lv_result_set_fail(res, LITENPU_LIVENESS_REASON_IO_IN_OUT_ALIAS);
-                }
-            } else {
-                lv_result_set_fail(res, LITENPU_LIVENESS_REASON_IO_PARTIAL_OVERLAP);
-            }
+            lv_check_io_alias_against_span(&rec, target_is_output,
+                                           target_slot, target_start,
+                                           target_end, oslot, ostart,
+                                           oend, res);
         }
     }
 }
@@ -1027,8 +1149,14 @@ static void lv_analyze_input(
         while ((got = lv_access_iter_next(loaded, &it, &access)) > 0) {
             uint64_t a0, a1, c0, c1;
             bool     is_target_slot;
-            bool     is_read = (access.mode == (uint8_t)LP_ACCESS_READ ||
-                                access.mode == (uint8_t)LP_ACCESS_RW);
+            bool     is_read;
+
+            if (access.mode > (uint8_t)LP_ACCESS_RW) {
+                plan_reason = (int)LITENPU_LIVENESS_REASON_ACCESS_MODE;
+                break;
+            }
+            is_read = (access.mode == (uint8_t)LP_ACCESS_READ ||
+                       access.mode == (uint8_t)LP_ACCESS_RW);
             rc = lv_access_interval(&access, target_slot, buffer_size,
                                     &a0, &a1, &is_target_slot);
             if (rc != LITENPU_OK) {
@@ -1060,8 +1188,10 @@ static void lv_analyze_input(
                 }
             }
         }
-        if (got < 0) {
+        if (got < 0 && plan_reason == (int)LITENPU_LIVENESS_REASON_OK) {
             plan_reason = (int)LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
+        }
+        if (plan_reason != (int)LITENPU_LIVENESS_REASON_OK) {
             break;
         }
         if (step_read) {
@@ -1235,8 +1365,14 @@ static void lv_analyze_output(
         while ((got = lv_access_iter_next(loaded, &it, &access)) > 0) {
             uint64_t a0, a1, c0, c1;
             bool     is_target_slot;
-            bool     is_read = (access.mode == (uint8_t)LP_ACCESS_READ ||
-                                access.mode == (uint8_t)LP_ACCESS_RW);
+            bool     is_read;
+
+            if (access.mode > (uint8_t)LP_ACCESS_RW) {
+                plan_reason = (int)LITENPU_LIVENESS_REASON_ACCESS_MODE;
+                break;
+            }
+            is_read = (access.mode == (uint8_t)LP_ACCESS_READ ||
+                       access.mode == (uint8_t)LP_ACCESS_RW);
             rc = lv_access_interval(&access, target_slot, buffer_size,
                                     &a0, &a1, &is_target_slot);
             if (rc != LITENPU_OK) {
@@ -1463,6 +1599,12 @@ static bool lv_evaluate_view(
         *reason_out = LITENPU_LIVENESS_REASON_VIEW_LAYOUT_XFORM;
         return false;
     }
+    if ((plan_res->flags & LITENPU_LIVENESS_FLAG_STATE_INOUT) != 0u &&
+        (vi->info_layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+         vi->view_layout != (uint8_t)LITENPU_IO_LAYOUT_RAW)) {
+        *reason_out = LITENPU_LIVENESS_REASON_STATE_NON_RAW;
+        return false;
+    }
     if (!vi->is_contiguous) {
         *reason_out = LITENPU_LIVENESS_REASON_VIEW_NOT_CONTIGUOUS;
         return false;
@@ -1494,7 +1636,8 @@ static bool lv_evaluate_view(
         return false;
     }
     if (req->require_ext_phys &&
-        plan_res->direction == (uint8_t)LITENPU_IO_DIR_OUTPUT &&
+        (plan_res->direction == (uint8_t)LITENPU_IO_DIR_OUTPUT ||
+         plan_res->evaluated_role == (uint8_t)LITENPU_LIVENESS_ROLE_OUTPUT) &&
         ((plan_res->logical_bytes & mask) != 0ULL)) {
         *reason_out = LITENPU_LIVENESS_REASON_VIEW_SIZE_ALIGNMENT;
         return false;
@@ -1509,6 +1652,279 @@ static bool lv_evaluate_view(
     return true;
 }
 
+/* Role Resolution & `STATE_INOUT` v0 Static Plan Validation Helpers ---------------------------- */
+
+static bool lv_resolve_role(
+    uint8_t                    direction,
+    litenpu_liveness_role_t    requested_role,
+    bool                      *is_output_out,
+    litenpu_liveness_role_t   *resolved_role_out,
+    litenpu_liveness_reason_t *fail_reason_out)
+{
+    if ((uint32_t)requested_role > (uint32_t)LITENPU_LIVENESS_ROLE_OUTPUT) {
+        *fail_reason_out = LITENPU_LIVENESS_REASON_INVALID_ARG;
+        return false;
+    }
+    if (direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
+        if (requested_role == LITENPU_LIVENESS_ROLE_OUTPUT) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_ROLE_MISMATCH;
+            return false;
+        }
+        *is_output_out = false;
+        *resolved_role_out = LITENPU_LIVENESS_ROLE_INPUT;
+        return true;
+    }
+    if (direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
+        if (requested_role == LITENPU_LIVENESS_ROLE_INPUT) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_ROLE_MISMATCH;
+            return false;
+        }
+        *is_output_out = true;
+        *resolved_role_out = LITENPU_LIVENESS_ROLE_OUTPUT;
+        return true;
+    }
+    if (direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+        if (requested_role == LITENPU_LIVENESS_ROLE_AUTO) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_ROLE_REQUIRED;
+            return false;
+        }
+        *is_output_out = (requested_role == LITENPU_LIVENESS_ROLE_OUTPUT);
+        *resolved_role_out = requested_role;
+        return true;
+    }
+    *fail_reason_out = LITENPU_LIVENESS_REASON_IO_RECORD_READ_FAILED;
+    return false;
+}
+
+static bool lv_count_state_inout_records(
+    const lp_loaded_package_t           *loaded,
+    const litenpu_v6_constants_header_t *cmeta,
+    uint32_t                            *state_count_out)
+{
+    uint32_t io_count;
+    uint32_t i;
+    uint32_t count = 0u;
+
+    io_count = cmeta->io_records_size >> (uint32_t)LITENPU_LIVENESS_IO_RECORD_SHIFT;
+    for (i = 0u; i < io_count; ++i) {
+        litenpu_v6_io_record_t r;
+        if (litenpu_v6_read_io_record(loaded, cmeta, i, &r) != LITENPU_OK) {
+            return false;
+        }
+        if (r.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            count += 1u;
+        }
+    }
+    *state_count_out = count;
+    return true;
+}
+
+static bool lv_validate_state_plan_steps(
+    const lp_loaded_package_t *loaded,
+    litenpu_liveness_reason_t *fail_reason_out)
+{
+    uint32_t step_index;
+    uint32_t hw_layers = 0u;
+    uint32_t segments = 0u;
+    uint64_t cur_end = 0ULL;
+
+    for (step_index = 0u; step_index < loaded->step_count; ++step_index) {
+        lp_step_t      step;
+        lp_op_record_t oprec;
+        uint8_t        fam;
+        uint8_t        op_tmp = (uint8_t)LITENPU_OP_NOP;
+        uint64_t       seg_end;
+        int            rc;
+
+        rc = lp_load_read_step(loaded, step_index, &step);
+        if (rc != LITENPU_OK) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_IO_RECORD_READ_FAILED;
+            return false;
+        }
+        if (step.kind == (uint8_t)LP_STEP_COMPUTE_CPU) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_CPU_FALLBACK;
+            return false;
+        }
+        if (step.kind == (uint8_t)LP_STEP_QUANTIZE ||
+            step.kind == (uint8_t)LP_STEP_DEQUANTIZE) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_QUANT_STEP;
+            return false;
+        }
+        if (step.kind == (uint8_t)LP_STEP_COPY_STRIDED ||
+            step.kind == (uint8_t)LP_STEP_PAD_TAIL ||
+            step.kind == (uint8_t)LP_STEP_TRANSPOSE ||
+            step.kind == (uint8_t)LP_STEP_COMPACT_ROWS ||
+            step.kind == (uint8_t)LP_STEP_SYNC_RANGE) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_LAYOUT_STEP;
+            return false;
+        }
+        if (step.kind != (uint8_t)LP_STEP_COMPUTE_HW) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STEP_KIND;
+            return false;
+        }
+        if (step.engine_id == (uint8_t)LP_ENGINE_CPU) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_CPU_FALLBACK;
+            return false;
+        }
+        if (step.engine_id == (uint8_t)LP_ENGINE_SYNC) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_LAYOUT_STEP;
+            return false;
+        }
+        if (step.engine_id > (uint8_t)LP_ENGINE_SYNC) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STEP_ENGINE;
+            return false;
+        }
+        rc = lp_decode_step_op_record(loaded, step_index, &oprec);
+        if (rc != LITENPU_OK) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_OP_FAMILY_UNSUPPORTED;
+            return false;
+        }
+        if ((oprec.layer_flags & (uint16_t)LP_LAYER_FLAG_IM2COL_NEEDED) != 0u) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_LAYOUT_STEP;
+            return false;
+        }
+        fam = lv_step_family(loaded, step_index, &step, &op_tmp);
+        if (fam == (uint8_t)LITENPU_LIVENESS_FAMILY_CPU_FALLBACK) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_CPU_FALLBACK;
+            return false;
+        }
+        if (fam == (uint8_t)LITENPU_LIVENESS_FAMILY_LAYOUT ||
+            fam == (uint8_t)LITENPU_LIVENESS_FAMILY_SYNC) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_LAYOUT_STEP;
+            return false;
+        }
+        if (!lv_family_supported(fam)) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_OP_FAMILY_UNSUPPORTED;
+            return false;
+        }
+        if (!lv_add_u64((uint64_t)step.template_offset,
+                        (uint64_t)step.template_size, &seg_end)) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_ACCESS_BOUNDS;
+            return false;
+        }
+        if (hw_layers == 0u) {
+            segments = 1u;
+            cur_end = seg_end;
+        } else if ((uint64_t)step.template_offset != cur_end) {
+            segments += 1u;
+            cur_end = seg_end;
+        } else {
+            cur_end = seg_end;
+        }
+        hw_layers += 1u;
+    }
+    if (hw_layers == 0u || segments != 1u) {
+        *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_LAYOUT_STEP;
+        return false;
+    }
+    return true;
+}
+
+static bool lv_state_desc_contiguous(
+    const lp_tensor_desc_t       *td,
+    const lp_memory_span_t       *sp,
+    const litenpu_v6_io_record_t *rec,
+    const lv_row_layout_t        *layout)
+{
+    if (td->layout_kind != (uint8_t)LP_LAYOUT_RAW) {
+        return false;
+    }
+    if (layout->row_padded || layout->tail_padded ||
+        layout->requires_canonicalize) {
+        return false;
+    }
+    if (sp->byte_len != rec->byte_size) {
+        return false;
+    }
+    if (td->ndim >= 1u && td->dims[0] > 0u &&
+        td->valid_m > 0u && td->valid_m < td->dims[0]) {
+        return false;
+    }
+    if (td->ndim >= 2u && td->dims[1] > 0u &&
+        td->valid_n > 0u && td->valid_n < td->dims[1]) {
+        return false;
+    }
+    if (td->ndim >= 2u && td->byte_strides[0] != 0u &&
+        layout->row_bytes > 0ULL &&
+        (uint64_t)td->byte_strides[0] != layout->row_bytes) {
+        return false;
+    }
+    if (td->ndim >= 2u && td->elem_strides[1] != 0u &&
+        td->elem_strides[1] != 1u) {
+        return false;
+    }
+    if (td->ndim >= 2u && td->elem_strides[0] != 0u &&
+        td->dims[1] > 0u && td->elem_strides[0] != td->dims[1]) {
+        return false;
+    }
+    return true;
+}
+
+static bool lv_validate_state_peer_tensor(
+    const lp_loaded_package_t    *loaded,
+    const litenpu_v6_io_record_t *rec,
+    bool                          is_output,
+    const lv_tensor_match_t      *primary,
+    litenpu_liveness_reason_t    *fail_reason_out)
+{
+    lv_tensor_match_t peer;
+    lp_buffer_slot_t  peer_buf;
+    uint16_t          peer_slot;
+    uint8_t           peer_owner;
+    uint64_t          peer_end;
+    uint32_t          d;
+    int               rc;
+
+    peer_slot  = is_output ? (uint16_t)LV_SLOT_INPUT : (uint16_t)LV_SLOT_OUTPUT;
+    peer_owner = is_output ? (uint8_t)LP_BUF_OWNER_INPUT : (uint8_t)LP_BUF_OWNER_OUTPUT;
+
+    rc = lv_find_io_tensor(loaded, rec, !is_output, &peer);
+    if (rc != LITENPU_OK) {
+        *fail_reason_out = LITENPU_LIVENESS_REASON_IO_RECORD_READ_FAILED;
+        return false;
+    }
+    if (!peer.found || peer.ambiguous || peer.td.span_count != 1u) {
+        *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_PAIR_MISMATCH;
+        return false;
+    }
+    if ((uint32_t)peer.span.buffer_slot >= loaded->buffer_count ||
+        peer.span.buffer_slot != peer_slot) {
+        *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_PAIR_MISMATCH;
+        return false;
+    }
+    rc = lp_load_read_buffer(loaded, (uint32_t)peer.span.buffer_slot, &peer_buf);
+    if (rc != LITENPU_OK || peer_buf.owner_class != peer_owner) {
+        *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_PAIR_MISMATCH;
+        return false;
+    }
+    if (!lv_add_u64((uint64_t)peer.span.byte_offset, (uint64_t)peer.span.byte_len,
+                    &peer_end) ||
+        peer_end > (uint64_t)peer_buf.size) {
+        *fail_reason_out = LITENPU_LIVENESS_REASON_SPAN_BOUNDS;
+        return false;
+    }
+    if (peer.td.dtype != primary->td.dtype ||
+        peer.td.layout_kind != (uint8_t)LP_LAYOUT_RAW ||
+        peer.td.ndim != primary->td.ndim ||
+        peer.td.valid_m != primary->td.valid_m ||
+        peer.td.valid_n != primary->td.valid_n ||
+        peer.td.row_stride_bytes != primary->td.row_stride_bytes ||
+        peer.span.byte_offset != primary->span.byte_offset ||
+        peer.span.byte_len != primary->span.byte_len) {
+        *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_PAIR_MISMATCH;
+        return false;
+    }
+    for (d = 0u; d < (uint32_t)primary->td.ndim && d < (uint32_t)LP_MAX_DIMS; ++d) {
+        if (peer.td.dims[d] != primary->td.dims[d] ||
+            peer.td.byte_strides[d] != primary->td.byte_strides[d] ||
+            peer.td.elem_strides[d] != primary->td.elem_strides[d]) {
+            *fail_reason_out = LITENPU_LIVENESS_REASON_STATE_PAIR_MISMATCH;
+            return false;
+        }
+    }
+    return true;
+}
+
 /* Per-Record Plan Analysis --------------------------------------------------------------------- */
 
 static int lv_eval_record_plan(
@@ -1518,16 +1934,20 @@ static int lv_eval_record_plan(
     uint32_t                             input_index,
     uint32_t                             output_index,
     const litenpu_v6_io_record_t        *rec,
+    litenpu_liveness_role_t              role,
     litenpu_liveness_result_t           *res)
 {
-    bool                   is_output;
-    lv_tensor_match_t      match;
-    lp_buffer_slot_t       buf;
-    lv_row_layout_t        layout;
-    uint64_t               logical_end;
-    uint64_t               span_start;
-    uint64_t               span_end;
-    int                    rc;
+    bool                      is_output = false;
+    bool                      is_state_inout;
+    litenpu_liveness_role_t   resolved_role = LITENPU_LIVENESS_ROLE_AUTO;
+    litenpu_liveness_reason_t fail_reason = LITENPU_LIVENESS_REASON_OK;
+    lv_tensor_match_t         match;
+    lp_buffer_slot_t          buf;
+    lv_row_layout_t           layout;
+    uint64_t                  logical_end;
+    uint64_t                  span_start;
+    uint64_t                  span_end;
+    int                       rc;
 
     lv_result_clear(res);
     res->io_record_index = record_index;
@@ -1543,23 +1963,54 @@ static int lv_eval_record_plan(
     if (rec->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE) {
         res->flags |= LITENPU_LIVENESS_FLAG_PREPACK_REQUIRED;
     }
-    if (rec->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+    is_state_inout = (rec->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
+    if (is_state_inout) {
         res->flags |= LITENPU_LIVENESS_FLAG_STATE_INOUT;
     }
-    is_output = (rec->direction == (uint8_t)LITENPU_IO_DIR_OUTPUT);
-    if (rec->direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
-        is_output = false;
-    }
 
-    if (rec->byte_size == 0u) {
+    if (!lv_resolve_role(rec->direction, role, &is_output,
+                         &resolved_role, &fail_reason)) {
+        res->evaluated_role = (uint8_t)LITENPU_LIVENESS_ROLE_AUTO;
+        lv_result_set_fail(res, fail_reason);
+        return LITENPU_OK;
+    }
+    res->evaluated_role = (uint8_t)resolved_role;
+
+    if (!is_state_inout && rec->byte_size == 0u) {
         res->plan_eligible = true;
         res->flags |= LITENPU_LIVENESS_FLAG_PLAN_ELIGIBLE;
         return LITENPU_OK;
     }
 
-    if (rec->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-        lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_INOUT_UNSUPPORTED);
-        return LITENPU_OK;
+    if (is_state_inout) {
+        uint32_t state_count = 0u;
+
+        if (!lv_count_state_inout_records(loaded, cmeta, &state_count)) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_IO_RECORD_READ_FAILED);
+            return LITENPU_OK;
+        }
+        if (state_count != 1u) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_MULTI);
+            return LITENPU_OK;
+        }
+        if (!lv_validate_state_plan_steps(loaded, &fail_reason)) {
+            lv_result_set_fail(res, fail_reason);
+            return LITENPU_OK;
+        }
+        if (rec->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_PREPACK);
+            return LITENPU_OK;
+        }
+        if (rec->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+            rec->dtype == (uint8_t)LITENPU_DTYPE_INT4 ||
+            rec->dtype == (uint8_t)LITENPU_DTYPE_UINT4) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_NON_RAW);
+            return LITENPU_OK;
+        }
+        if (rec->byte_size == 0u) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_ALIGNMENT);
+            return LITENPU_OK;
+        }
     }
 
     rc = lv_find_io_tensor(loaded, rec, is_output, &match);
@@ -1587,6 +2038,17 @@ static int lv_eval_record_plan(
     if (rc != LITENPU_OK) {
         lv_result_set_fail(res, LITENPU_LIVENESS_REASON_BUFFER_SLOT_INVALID);
         return LITENPU_OK;
+    }
+    if (is_state_inout) {
+        uint16_t want_slot = is_output ? (uint16_t)LV_SLOT_OUTPUT
+                                       : (uint16_t)LV_SLOT_INPUT;
+        uint8_t  want_owner = is_output ? (uint8_t)LP_BUF_OWNER_OUTPUT
+                                        : (uint8_t)LP_BUF_OWNER_INPUT;
+        if (match.span.buffer_slot != want_slot ||
+            buf.owner_class != want_owner) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_SLOT_INVALID);
+            return LITENPU_OK;
+        }
     }
     span_start = (uint64_t)match.span.byte_offset;
     if (!lv_add_u64(span_start, (uint64_t)match.span.byte_len, &span_end) ||
@@ -1630,6 +2092,33 @@ static int lv_eval_record_plan(
         res->flags |= LITENPU_LIVENESS_FLAG_PADDED_ROW_LAYOUT;
     }
 
+    if (is_state_inout) {
+        uint64_t align_mask = LV_ALIGN_MASK((uint64_t)LITENPU_ALIGN_BYTES);
+
+        if (!lv_state_desc_contiguous(&match.td, &match.span, rec, &layout)) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_NOT_CONTIGUOUS);
+            return LITENPU_OK;
+        }
+        if (((uint64_t)rec->arena_offset & align_mask) != 0ULL ||
+            (span_start & align_mask) != 0ULL ||
+            ((uint64_t)rec->byte_size & align_mask) != 0ULL ||
+            (res->span_len & align_mask) != 0ULL) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_ALIGNMENT);
+            return LITENPU_OK;
+        }
+        if (!lv_validate_state_peer_tensor(loaded, rec, is_output,
+                                           &match, &fail_reason)) {
+            lv_result_set_fail(res, fail_reason);
+            return LITENPU_OK;
+        }
+        if (layout.row_bytes > 0ULL &&
+            rec->row_stride_bytes != 0u &&
+            (uint64_t)rec->row_stride_bytes != layout.row_bytes) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_NOT_CONTIGUOUS);
+            return LITENPU_OK;
+        }
+    }
+
     /* Mark plan eligible tentatively so alias checker can record its reason. */
     res->plan_eligible = true;
     res->flags |= LITENPU_LIVENESS_FLAG_PLAN_ELIGIBLE;
@@ -1645,12 +2134,29 @@ static int lv_eval_record_plan(
                           span_start, span_end,
                           (uint64_t)rec->arena_offset, logical_end,
                           &layout, res);
+        if (is_state_inout && res->plan_eligible &&
+            (res->flags & LITENPU_LIVENESS_FLAG_RUNTIME_CANONICALIZE) != 0u) {
+            lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_NOT_CONTIGUOUS);
+            return LITENPU_OK;
+        }
     } else {
         lv_analyze_input(loaded, (uint64_t)buf.size,
                          (uint32_t)match.span.buffer_slot,
                          span_start, span_end,
                          (uint64_t)rec->arena_offset, logical_end,
                          &layout, res);
+        if (is_state_inout && res->plan_eligible) {
+            if ((res->flags & LITENPU_LIVENESS_FLAG_RUNTIME_CANONICALIZE) != 0u) {
+                lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_NOT_CONTIGUOUS);
+                return LITENPU_OK;
+            }
+            if (res->writer_steps > 0u ||
+                !res->input_initial_read ||
+                res->reader_steps == 0u) {
+                lv_result_set_fail(res, LITENPU_LIVENESS_REASON_STATE_ACCESS_INVALID);
+                return LITENPU_OK;
+            }
+        }
     }
     return LITENPU_OK;
 }
@@ -1722,13 +2228,14 @@ static int lv_eval_record(
     uint32_t                             input_index,
     uint32_t                             output_index,
     const litenpu_v6_io_record_t        *rec,
+    litenpu_liveness_role_t              role,
     const litenpu_liveness_view_req_t   *view_req,
     litenpu_liveness_result_t           *res)
 {
     int rc;
 
     rc = lv_eval_record_plan(loaded, cmeta, record_index, input_index,
-                             output_index, rec, res);
+                             output_index, rec, role, res);
     if (rc != LITENPU_OK) {
         return rc;
     }
@@ -1738,10 +2245,45 @@ static int lv_eval_record(
 
 /* Public API ----------------------------------------------------------------------------------- */
 
-int litenpu_liveness_eval_io(
+int litenpu_liveness_eval_record_role(
     const lp_loaded_package_t           *loaded,
     const litenpu_v6_constants_header_t *cmeta,
-    uint8_t                              is_output,
+    uint32_t                             record_index,
+    litenpu_liveness_role_t              role,
+    const litenpu_liveness_view_req_t   *view_req,
+    litenpu_liveness_result_t           *out)
+{
+    lv_io_sel_t sel;
+    int         rc;
+
+    if (loaded == NULL || cmeta == NULL || out == NULL) {
+        if (out != NULL) {
+            lv_result_clear(out);
+            lv_result_set_fail(out, LITENPU_LIVENESS_REASON_NULL_ARG);
+        }
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if ((uint32_t)role > (uint32_t)LITENPU_LIVENESS_ROLE_OUTPUT) {
+        lv_result_clear(out);
+        lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    litenpu_drv_memzero(&sel, sizeof(sel));
+    rc = lv_select_io_record_by_index(loaded, cmeta, record_index, &sel);
+    if (rc != LITENPU_OK) {
+        lv_result_clear(out);
+        lv_result_set_fail(out, LITENPU_LIVENESS_REASON_IO_INDEX_BOUNDS);
+        return rc;
+    }
+    return lv_eval_record(loaded, cmeta, sel.record_index,
+                          sel.input_index, sel.output_index, &sel.rec,
+                          role, view_req, out);
+}
+
+int litenpu_liveness_eval_io_role(
+    const lp_loaded_package_t           *loaded,
+    const litenpu_v6_constants_header_t *cmeta,
+    litenpu_liveness_role_t              role,
     uint32_t                             io_idx,
     const litenpu_liveness_view_req_t   *view_req,
     litenpu_liveness_result_t           *out)
@@ -1756,13 +2298,18 @@ int litenpu_liveness_eval_io(
         }
         return LITENPU_ERR_NULL_PTR;
     }
-    if (is_output > 1u) {
+    if ((uint32_t)role > (uint32_t)LITENPU_LIVENESS_ROLE_OUTPUT) {
         lv_result_clear(out);
         lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
     }
     litenpu_drv_memzero(&sel, sizeof(sel));
-    rc = lv_select_io_record(loaded, cmeta, is_output, io_idx, &sel);
+    if (role == LITENPU_LIVENESS_ROLE_AUTO) {
+        rc = lv_select_io_record_by_index(loaded, cmeta, io_idx, &sel);
+    } else {
+        uint8_t is_output = (role == LITENPU_LIVENESS_ROLE_OUTPUT) ? 1u : 0u;
+        rc = lv_select_io_record(loaded, cmeta, is_output, io_idx, &sel);
+    }
     if (rc != LITENPU_OK) {
         lv_result_clear(out);
         lv_result_set_fail(out, LITENPU_LIVENESS_REASON_IO_INDEX_BOUNDS);
@@ -1770,12 +2317,12 @@ int litenpu_liveness_eval_io(
     }
     return lv_eval_record(loaded, cmeta, sel.record_index,
                           sel.input_index, sel.output_index, &sel.rec,
-                          view_req, out);
+                          role, view_req, out);
 }
 
-int litenpu_liveness_eval_model_io(
+int litenpu_liveness_eval_model_io_role(
     const litenpu_rt_model_t           *model,
-    uint8_t                             is_output,
+    litenpu_liveness_role_t             role,
     uint32_t                            io_idx,
     const litenpu_liveness_view_req_t  *view_req,
     litenpu_liveness_result_t          *out)
@@ -1792,15 +2339,15 @@ int litenpu_liveness_eval_model_io(
         lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
     }
-    return litenpu_liveness_eval_io(
+    return litenpu_liveness_eval_io_role(
         litenpu_rt_model_get_loaded(model),
         litenpu_rt_model_get_constants_meta(model),
-        is_output, io_idx, view_req, out);
+        role, io_idx, view_req, out);
 }
 
-int litenpu_liveness_eval_model_io_plan(
+int litenpu_liveness_eval_model_io_plan_role(
     const litenpu_rt_model_t           *model,
-    uint8_t                             is_output,
+    litenpu_liveness_role_t             role,
     uint32_t                            io_idx,
     litenpu_liveness_result_t          *out)
 {
@@ -1819,15 +2366,24 @@ int litenpu_liveness_eval_model_io_plan(
         lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (is_output > 1u) {
+    if ((uint32_t)role > (uint32_t)LITENPU_LIVENESS_ROLE_OUTPUT) {
         lv_result_clear(out);
         lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
     }
     litenpu_drv_memzero(&sel, sizeof(sel));
-    rc = lv_select_io_record(litenpu_rt_model_get_loaded(model),
-                             litenpu_rt_model_get_constants_meta(model),
-                             is_output, io_idx, &sel);
+    if (role == LITENPU_LIVENESS_ROLE_AUTO) {
+        rc = lv_select_io_record_by_index(
+            litenpu_rt_model_get_loaded(model),
+            litenpu_rt_model_get_constants_meta(model),
+            io_idx, &sel);
+    } else {
+        uint8_t is_output = (role == LITENPU_LIVENESS_ROLE_OUTPUT) ? 1u : 0u;
+        rc = lv_select_io_record(
+            litenpu_rt_model_get_loaded(model),
+            litenpu_rt_model_get_constants_meta(model),
+            is_output, io_idx, &sel);
+    }
     if (rc != LITENPU_OK) {
         lv_result_clear(out);
         lv_result_set_fail(out, LITENPU_LIVENESS_REASON_IO_INDEX_BOUNDS);
@@ -1836,7 +2392,87 @@ int litenpu_liveness_eval_model_io_plan(
     return lv_eval_record_plan(litenpu_rt_model_get_loaded(model),
                                litenpu_rt_model_get_constants_meta(model),
                                sel.record_index, sel.input_index,
-                               sel.output_index, &sel.rec, out);
+                               sel.output_index, &sel.rec, role, out);
+}
+
+int litenpu_liveness_eval_io(
+    const lp_loaded_package_t           *loaded,
+    const litenpu_v6_constants_header_t *cmeta,
+    uint8_t                              is_output,
+    uint32_t                             io_idx,
+    const litenpu_liveness_view_req_t   *view_req,
+    litenpu_liveness_result_t           *out)
+{
+    litenpu_liveness_role_t role;
+
+    if (loaded == NULL || cmeta == NULL || out == NULL) {
+        if (out != NULL) {
+            lv_result_clear(out);
+            lv_result_set_fail(out, LITENPU_LIVENESS_REASON_NULL_ARG);
+        }
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (is_output > 1u) {
+        lv_result_clear(out);
+        lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    role = (is_output != 0u) ? LITENPU_LIVENESS_ROLE_OUTPUT
+                             : LITENPU_LIVENESS_ROLE_INPUT;
+    return litenpu_liveness_eval_io_role(loaded, cmeta, role, io_idx,
+                                         view_req, out);
+}
+
+int litenpu_liveness_eval_model_io(
+    const litenpu_rt_model_t           *model,
+    uint8_t                             is_output,
+    uint32_t                            io_idx,
+    const litenpu_liveness_view_req_t  *view_req,
+    litenpu_liveness_result_t          *out)
+{
+    litenpu_liveness_role_t role;
+
+    if (model == NULL || out == NULL) {
+        if (out != NULL) {
+            lv_result_clear(out);
+            lv_result_set_fail(out, LITENPU_LIVENESS_REASON_NULL_ARG);
+        }
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (!litenpu_rt_model_is_initialized(model) || is_output > 1u) {
+        lv_result_clear(out);
+        lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    role = (is_output != 0u) ? LITENPU_LIVENESS_ROLE_OUTPUT
+                             : LITENPU_LIVENESS_ROLE_INPUT;
+    return litenpu_liveness_eval_model_io_role(model, role, io_idx,
+                                               view_req, out);
+}
+
+int litenpu_liveness_eval_model_io_plan(
+    const litenpu_rt_model_t           *model,
+    uint8_t                             is_output,
+    uint32_t                            io_idx,
+    litenpu_liveness_result_t          *out)
+{
+    litenpu_liveness_role_t role;
+
+    if (model == NULL || out == NULL) {
+        if (out != NULL) {
+            lv_result_clear(out);
+            lv_result_set_fail(out, LITENPU_LIVENESS_REASON_NULL_ARG);
+        }
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (!litenpu_rt_model_is_initialized(model) || is_output > 1u) {
+        lv_result_clear(out);
+        lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    role = (is_output != 0u) ? LITENPU_LIVENESS_ROLE_OUTPUT
+                             : LITENPU_LIVENESS_ROLE_INPUT;
+    return litenpu_liveness_eval_model_io_plan_role(model, role, io_idx, out);
 }
 
 int litenpu_liveness_apply_view_req(
@@ -1878,11 +2514,11 @@ int litenpu_liveness_analyze_plan(
         *count_out = io_count;
     }
     for (i = 0u; i < io_count; ++i) {
-        litenpu_v6_io_record_t rec;
-        lv_io_sel_t            sel;
-        int                    rc;
+        lv_io_sel_t sel;
+        int         rc;
 
-        rc = litenpu_v6_read_io_record(loaded, cmeta, i, &rec);
+        litenpu_drv_memzero(&sel, sizeof(sel));
+        rc = lv_select_io_record_by_index(loaded, cmeta, i, &sel);
         if (rc != LITENPU_OK) {
             if (first_rc == LITENPU_OK) {
                 first_rc = rc;
@@ -1891,46 +2527,9 @@ int litenpu_liveness_analyze_plan(
         }
         if (results != NULL && filled < capacity) {
             litenpu_liveness_result_t tmp;
-            litenpu_drv_memzero(&sel, sizeof(sel));
-            sel.record_index = i;
-            sel.input_index = (uint32_t)LITENPU_LIVENESS_NO_STEP;
-            sel.output_index = (uint32_t)LITENPU_LIVENESS_NO_STEP;
-            sel.rec = rec;
-            /* Resolve ordinals deterministically for each record. */
-            {
-                uint32_t j;
-                uint32_t seen_in = 0u;
-                uint32_t seen_out = 0u;
-                for (j = 0u; j <= i; ++j) {
-                    litenpu_v6_io_record_t rj;
-                    rc = litenpu_v6_read_io_record(loaded, cmeta, j, &rj);
-                    if (rc != LITENPU_OK) {
-                        break;
-                    }
-                    if (j == i) {
-                        bool is_in = (rj.direction == (uint8_t)LITENPU_IO_DIR_INPUT ||
-                                      rj.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
-                        bool is_out = (rj.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT ||
-                                       rj.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
-                        if (is_in) {
-                            sel.input_index = seen_in;
-                        }
-                        if (is_out) {
-                            sel.output_index = seen_out;
-                        }
-                    }
-                    if (rj.direction == (uint8_t)LITENPU_IO_DIR_INPUT ||
-                        rj.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-                        seen_in += 1u;
-                    }
-                    if (rj.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT ||
-                        rj.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-                        seen_out += 1u;
-                    }
-                }
-            }
-            rc = lv_eval_record(loaded, cmeta, i, sel.input_index,
-                                sel.output_index, &rec, view_req, &tmp);
+            rc = lv_eval_record(loaded, cmeta, sel.record_index,
+                                sel.input_index, sel.output_index, &sel.rec,
+                                LITENPU_LIVENESS_ROLE_AUTO, view_req, &tmp);
             if (rc != LITENPU_OK) {
                 if (first_rc == LITENPU_OK) {
                     first_rc = rc;

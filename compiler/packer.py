@@ -308,6 +308,66 @@ class PackageMetadata:
         return int(self.constants_header.epilogue_offset) if self.constants_header is not None else 0
 
 
+def _resolve_state_inout_metadata(
+    parsed: ps.ParsedPackage,
+    io_records: Sequence[pp.V6IoRecord],
+) -> dict[str, Any] | None:
+    state_entries = [
+        (idx, rec) for idx, rec in enumerate(io_records)
+        if int(rec.direction) == int(IO_DIR_STATE_INOUT)
+    ]
+    if len(state_entries) != 1:
+        return None
+    rec_idx, rec = state_entries[0]
+    in_idx = sum(
+        1 for i in range(rec_idx)
+        if int(io_records[i].direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+    )
+    out_idx = sum(
+        1 for i in range(rec_idx)
+        if int(io_records[i].direction) in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)
+    )
+    names = tuple(parsed.names)
+    in_t_idx: int | None = None
+    out_t_idx: int | None = None
+    for t_idx, t in enumerate(parsed.tensors):
+        if len(t.spans) != 1:
+            continue
+        sp = t.spans[0]
+        if int(sp.byte_offset) != int(rec.arena_offset) or int(sp.byte_len) != int(rec.byte_size):
+            continue
+        slot = int(sp.buffer_slot)
+        if 0 <= slot < len(parsed.buffers):
+            owner = int(parsed.buffers[slot].owner_class)
+            if owner == int(ps.BufferOwner.INPUT) and in_t_idx is None:
+                in_t_idx = int(t_idx)
+            elif owner == int(ps.BufferOwner.OUTPUT) and out_t_idx is None:
+                out_t_idx = int(t_idx)
+
+    def _tname(t_idx: int | None, fallback: str) -> str:
+        if t_idx is not None:
+            nr = int(parsed.tensors[t_idx].name_ref)
+            if nr != int(ps.NAME_REF_NONE) and 0 <= nr < len(names):
+                return str(names[nr])
+        return str(fallback)
+
+    return {
+        "io_record_index": int(rec_idx),
+        "io_record_name": str(rec.name),
+        "input_name": _tname(in_t_idx, str(rec.name)),
+        "output_name": _tname(out_t_idx, str(rec.name)),
+        "input_index": int(in_idx),
+        "output_index": int(out_idx),
+        "input_tensor_index": in_t_idx,
+        "output_tensor_index": out_t_idx,
+        "input_slot": int(parsed.tensors[in_t_idx].spans[0].buffer_slot) if in_t_idx is not None else 0,
+        "output_slot": int(parsed.tensors[out_t_idx].spans[0].buffer_slot) if out_t_idx is not None else 5,
+        "arena_offset": int(rec.arena_offset),
+        "byte_size": int(rec.byte_size),
+        "dtype": DType(int(rec.dtype)).name,
+    }
+
+
 def _io_records_to_meta(rec: pp.V6IoRecord) -> dict[str, Any]:
     ndim = max(1, min(4, int(rec.ndim)))
     shape = [int(rec.shape0), int(rec.shape1), int(rec.shape2), int(rec.shape3)][:ndim]
@@ -1152,6 +1212,7 @@ def _build_metadata_payload(
         "inputs": in_meta,
         "outputs": out_meta,
         "io_records": [rec.to_dict() for rec in io_records],
+        "state_inout": _resolve_state_inout_metadata(parsed, io_records),
         "tensor_names": [t["name"] for t in tensors_meta],
         "tensor_roles": [t["role"] for t in tensors_meta],
         "names": [str(n) for n in parsed.names],
@@ -1588,6 +1649,7 @@ def compile_onnx_to_package(
     binding_mode: str = "base_reg",
     strict_hw: bool = False,
     source_path: str | None = None,
+    state_inout: str | tuple[str, str] | Sequence[str | tuple[str, str]] | None = None,
 ) -> CompiledPackage:
     """End-to-end v6 compiler entry: ONNX QDQ -> GraphIR -> lower -> v6 plan -> v6 package.
 
@@ -1597,17 +1659,21 @@ def compile_onnx_to_package(
     Target geometry/features are taken explicitly from ``hw_config`` (validated before
     lowering; no silent geometry fallback). ``include_io_bindings`` is accepted for call
     compatibility only: v6 packages always carry their IO records in the LCP2 CONSTANTS
-    io_records region.
+    io_records region. Optional ``state_inout`` enables v0 single-pair ``STATE_INOUT``
+    emission (``"IN=OUT"`` or ``(in_name, out_name)``; ADR-0018).
     """
     if not isinstance(hw_config, HardwareConfig):
         raise TypeError(f"hw_config must be HardwareConfig, got {type(hw_config).__name__}.")
     validate_geometry(hw_config)
+    state_pair = pp.parse_state_inout_spec(state_inout)
     graph_ir = extract_onnx_qdq_graph(onnx_path)
     lowered, _pass_diagnostics = lower_graph_ir_with_diagnostics(
         graph_ir,
         hw_config=hw_config,
         fold_identity_layout=(padded_row_align_bytes is None),
     )
+    if state_pair is not None:
+        setattr(lowered, "_state_inout", state_pair)
     built = build_v6_plan_from_graph_ir(
         graph_ir,
         lowered,

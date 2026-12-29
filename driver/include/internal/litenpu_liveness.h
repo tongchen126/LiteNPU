@@ -113,8 +113,29 @@ typedef enum {
     LITENPU_LIVENESS_REASON_VIEW_SIZE_ALIGNMENT,
     LITENPU_LIVENESS_REASON_VIEW_BYTE_SIZE,
     LITENPU_LIVENESS_REASON_VIEW_PADDED_REQUIRES_CANONICALIZE,
-    LITENPU_LIVENESS_REASON_VIEW_UNSUPPORTED
+    LITENPU_LIVENESS_REASON_VIEW_UNSUPPORTED,
+    LITENPU_LIVENESS_REASON_STATE_ROLE_REQUIRED,
+    LITENPU_LIVENESS_REASON_ROLE_MISMATCH,
+    LITENPU_LIVENESS_REASON_STATE_MULTI,
+    LITENPU_LIVENESS_REASON_STATE_CPU_FALLBACK,
+    LITENPU_LIVENESS_REASON_STATE_QUANT_STEP,
+    LITENPU_LIVENESS_REASON_STATE_LAYOUT_STEP,
+    LITENPU_LIVENESS_REASON_STATE_PREPACK,
+    LITENPU_LIVENESS_REASON_STATE_NON_RAW,
+    LITENPU_LIVENESS_REASON_STATE_NOT_CONTIGUOUS,
+    LITENPU_LIVENESS_REASON_STATE_ALIGNMENT,
+    LITENPU_LIVENESS_REASON_STATE_SLOT_INVALID,
+    LITENPU_LIVENESS_REASON_STATE_PAIR_MISMATCH,
+    LITENPU_LIVENESS_REASON_STATE_ACCESS_INVALID
 } litenpu_liveness_reason_t;
+
+/* Explicit Caller Role Selection (Role-Aware Evaluation for `STATE_INOUT` & Standard IO) ------- */
+
+typedef enum {
+    LITENPU_LIVENESS_ROLE_AUTO   = 0,
+    LITENPU_LIVENESS_ROLE_INPUT  = 1,
+    LITENPU_LIVENESS_ROLE_OUTPUT = 2
+} litenpu_liveness_role_t;
 
 /* Closed First/Last Op Family Classification --------------------------------------------------- */
 
@@ -162,7 +183,7 @@ typedef struct {
     uint8_t  first_op_type;
     uint8_t  last_op_type;
     uint8_t  view_layout_xform;
-    uint8_t  reserved0;
+    uint8_t  evaluated_role;
 
     uint16_t buffer_slot;
     uint16_t span_index;
@@ -243,6 +264,60 @@ int litenpu_liveness_eval_model_io(
 int litenpu_liveness_eval_model_io_plan(
     const litenpu_rt_model_t           *model,
     uint8_t                             is_output,
+    uint32_t                            io_idx,
+    litenpu_liveness_result_t          *out);
+
+/*
+ * Role-aware static liveness evaluation (ADR-0018 / D2A.1).
+ *
+ * `role` explicitly selects the caller binding side:
+ *   - `LITENPU_LIVENESS_ROLE_INPUT`: selects the `io_idx`-th input ordinal
+ *     (counting `INPUT` and `STATE_INOUT`) and evaluates input-side slot/read
+ *     liveness.
+ *   - `LITENPU_LIVENESS_ROLE_OUTPUT`: selects the `io_idx`-th output ordinal
+ *     (counting `OUTPUT` and `STATE_INOUT`) and evaluates output-side
+ *     slot/write liveness.
+ *   - `LITENPU_LIVENESS_ROLE_AUTO`: selects `V6IoRecord` index `io_idx` and
+ *     derives the role from `rec.direction` for `INPUT`/`OUTPUT`; rejects
+ *     `STATE_INOUT` deterministically with `LITENPU_LIVENESS_REASON_STATE_ROLE_REQUIRED`.
+ *
+ * Responsibility split: performs ONLY static plan/package, layout, step, slot,
+ * alias, and single-view validation. Never compares caller BO range overlap
+ * (runtime admission in `D2A.2` is the sole authority for ping-pong BO pairs).
+ */
+int litenpu_liveness_eval_io_role(
+    const lp_loaded_package_t           *loaded,
+    const litenpu_v6_constants_header_t *cmeta,
+    litenpu_liveness_role_t              role,
+    uint32_t                             io_idx,
+    const litenpu_liveness_view_req_t   *view_req,
+    litenpu_liveness_result_t           *out);
+
+/*
+ * Role-aware static evaluation by direct `V6IoRecord` package index (`0..num_io-1`).
+ * Rejects mismatched explicit roles (`INPUT`+`ROLE_OUTPUT` or `OUTPUT`+`ROLE_INPUT`)
+ * with `LITENPU_LIVENESS_REASON_ROLE_MISMATCH`, and `STATE_INOUT`+`ROLE_AUTO`
+ * with `LITENPU_LIVENESS_REASON_STATE_ROLE_REQUIRED`.
+ */
+int litenpu_liveness_eval_record_role(
+    const lp_loaded_package_t           *loaded,
+    const litenpu_v6_constants_header_t *cmeta,
+    uint32_t                             record_index,
+    litenpu_liveness_role_t              role,
+    const litenpu_liveness_view_req_t   *view_req,
+    litenpu_liveness_result_t           *out);
+
+/* Role-aware convenience wrappers over a validated runtime model. */
+int litenpu_liveness_eval_model_io_role(
+    const litenpu_rt_model_t           *model,
+    litenpu_liveness_role_t             role,
+    uint32_t                            io_idx,
+    const litenpu_liveness_view_req_t  *view_req,
+    litenpu_liveness_result_t          *out);
+
+int litenpu_liveness_eval_model_io_plan_role(
+    const litenpu_rt_model_t           *model,
+    litenpu_liveness_role_t             role,
     uint32_t                            io_idx,
     litenpu_liveness_result_t          *out);
 

@@ -49,6 +49,26 @@ static int range_bounds_check(
     if (size_bytes > (bo->size_bytes - offset_bytes)) {
         return LITENPU_ERR_BOUNDS;
     }
+    /* For subviews, also verify parent root liveness and exact root containment
+     * so per-subview range syncs never escape their parent BO or subview span. */
+    if (bo->is_subview != 0u) {
+        const litenpu_bo_t *parent = bo->parent;
+        uint64_t            root_off;
+
+        if (parent == NULL || parent->in_use == 0u) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (bo->sub_offset > parent->size_bytes ||
+            bo->size_bytes > (parent->size_bytes - bo->sub_offset) ||
+            offset_bytes > (UINT64_MAX - bo->sub_offset)) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        root_off = bo->sub_offset + offset_bytes;
+        if (root_off > parent->size_bytes ||
+            size_bytes > (parent->size_bytes - root_off)) {
+            return LITENPU_ERR_BOUNDS;
+        }
+    }
     return LITENPU_OK;
 }
 
@@ -357,19 +377,19 @@ static bool range_entry_less(
     if (a->bo->slot_index != b->bo->slot_index) {
         return (a->bo->slot_index < b->bo->slot_index);
     }
+    if ((uintptr_t)a->bo != (uintptr_t)b->bo) {
+        return ((uintptr_t)a->bo < (uintptr_t)b->bo);
+    }
+    if (a->slot != b->slot) {
+        return (a->slot < b->slot);
+    }
     if (a->dir != b->dir) {
         return (a->dir < b->dir);
     }
     if (a->offset_bytes != b->offset_bytes) {
         return (a->offset_bytes < b->offset_bytes);
     }
-    if (a->size_bytes != b->size_bytes) {
-        return (a->size_bytes < b->size_bytes);
-    }
-    if (a->slot != b->slot) {
-        return (a->slot < b->slot);
-    }
-    return ((uintptr_t)a->bo < (uintptr_t)b->bo);
+    return (a->size_bytes < b->size_bytes);
 }
 
 static void plan_sort_ranges(litenpu_range_sync_plan_t *plan)
@@ -401,7 +421,12 @@ static int plan_coalesce_ranges(litenpu_range_sync_plan_t *plan)
         litenpu_range_sync_range_t cur = plan->ranges[i];
         litenpu_range_sync_range_t *prev = &plan->ranges[out - 1u];
 
-        if (prev->bo == cur.bo && prev->dir == cur.dir) {
+        /* Coalesce only identical BO handle, plan slot, and direction when
+         * overlapping or strictly contiguous. Distinct subviews of one root BO
+         * (e.g. non-overlapping STATE_INOUT ping-pong subviews), disjoint gaps,
+         * different directions, or different slots are never merged. */
+        if (prev->bo == cur.bo && prev->slot == cur.slot &&
+            prev->dir == cur.dir) {
             uint64_t prev_end = 0ULL;
             uint64_t cur_end = 0ULL;
 

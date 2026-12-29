@@ -78,7 +78,7 @@ Unused ``in2_space``/``lut_space`` fields in R1 ``TILE`` descriptors are
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 import struct
 
 from litenpu.common import (
@@ -87,6 +87,7 @@ from litenpu.common import (
     DescOpcode,
     HWTileDesc,
     OpType,
+    dtype_element_bytes,
 )
 from litenpu.compiler import _hw_desc_contract_gen as hwd
 from litenpu.compiler import _plan_contract_gen as plan_gen
@@ -869,6 +870,133 @@ unpack_io_records = unpack_v6_io_records
 io_record_from_binding = V6IoRecord.from_package_io_binding
 
 
+def _parse_single_state_inout_item(item: Any) -> tuple[str, str]:
+    if isinstance(item, str):
+        parts = item.split("=")
+        if len(parts) != 2:
+            raise ValueError(
+                f"STATE_INOUT pair must have 'IN=OUT' format, got {item!r}."
+            )
+        in_name = parts[0].strip()
+        out_name = parts[1].strip()
+    elif isinstance(item, tuple) and len(item) == 2 and all(isinstance(x, str) for x in item):
+        if "=" in item[0] or "=" in item[1]:
+            raise ValueError(
+                "STATE_INOUT v0 supports at most one IN=OUT state pair; got 2 pairs."
+            )
+        in_name = item[0].strip()
+        out_name = item[1].strip()
+    else:
+        raise ValueError(
+            "STATE_INOUT pair must be 'IN=OUT' or a (in_name, out_name) string tuple, "
+            f"got {item!r}."
+        )
+    if not in_name or not out_name:
+        raise ValueError(
+            f"STATE_INOUT pair names must be non-empty, got ({in_name!r}, {out_name!r})."
+        )
+    if "\x00" in in_name or "\x00" in out_name:
+        raise ValueError("STATE_INOUT tensor names must not contain NUL bytes.")
+    return (in_name, out_name)
+
+
+def parse_state_inout_spec(
+    spec: str | tuple[str, str] | Sequence[str | tuple[str, str]] | None,
+) -> tuple[str, str] | None:
+    """Parse and validate a v0 ``STATE_INOUT`` pair specification.
+
+    Accepts ``None``, ``"IN=OUT"``, ``("IN", "OUT")``, or a 0/1-element sequence of
+    those forms. Rejects >1 pairs deterministically (ADR-0018 v0 single-pair contract).
+    """
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        return _parse_single_state_inout_item(spec)
+    if isinstance(spec, tuple) and len(spec) == 2 and all(isinstance(x, str) for x in spec):
+        return _parse_single_state_inout_item(spec)
+    if isinstance(spec, (list, tuple)):
+        if len(spec) == 0:
+            return None
+        if len(spec) > 1:
+            raise ValueError(
+                f"STATE_INOUT v0 supports at most one IN=OUT state pair; got {len(spec)} pairs."
+            )
+        return _parse_single_state_inout_item(spec[0])
+    raise ValueError(
+        "state_inout must be None, 'IN=OUT', (in_name, out_name), or a 1-element list/tuple; "
+        f"got {type(spec).__name__}."
+    )
+
+
+def validate_v6_io_records_state_inout(
+    io_records: Sequence[V6IoRecord],
+) -> V6IoRecord | None:
+    """Validate v0 ``STATE_INOUT`` invariants over decoded ``V6IoRecord`` entries.
+
+    Returns the unique ``V6IoRecord(direction=LP_IO_DIR_STATE_INOUT)`` if present,
+    or ``None`` if no state record exists. Raises ``ValueError`` on any v0 violation.
+    """
+    state_recs = [
+        rec for rec in io_records
+        if int(rec.direction) == int(plan_gen.LP_IO_DIR_STATE_INOUT)
+    ]
+    if not state_recs:
+        return None
+    if len(state_recs) > 1:
+        raise ValueError(
+            f"STATE_INOUT v0 supports at most one LP_IO_DIR_STATE_INOUT record; "
+            f"found {len(state_recs)}."
+        )
+    rec = state_recs[0]
+    if int(rec.layout) != int(plan_gen.LP_IO_LAYOUT_RAW):
+        raise ValueError(
+            f"STATE_INOUT record '{rec.name}' must use native RAW layout (0), "
+            f"got layout={int(rec.layout)}."
+        )
+    if int(rec.prepack_kind) != int(plan_gen.LP_IO_PREPACK_NONE):
+        raise ValueError(
+            f"STATE_INOUT record '{rec.name}' must not use prepack "
+            f"(prepack_kind={int(rec.prepack_kind)})."
+        )
+    dt = int(rec.dtype)
+    if dt in (int(DType.INT4), int(DType.UINT4)):
+        raise ValueError(
+            f"STATE_INOUT record '{rec.name}' does not support packed 4-bit dtype {dt}."
+        )
+    if int(rec.byte_size) <= 0:
+        raise ValueError(
+            f"STATE_INOUT record '{rec.name}' byte_size must be positive, got {int(rec.byte_size)}."
+        )
+    if (int(rec.arena_offset) % int(CONSTANTS_ALIGNMENT_BYTES)) != 0:
+        raise ValueError(
+            f"STATE_INOUT record '{rec.name}' arena_offset {int(rec.arena_offset)} "
+            f"is not {int(CONSTANTS_ALIGNMENT_BYTES)}-byte aligned."
+        )
+    elem_bytes = int(dtype_element_bytes(dt))
+    ndim = max(1, min(4, int(rec.ndim)))
+    shape = (int(rec.shape0), int(rec.shape1), int(rec.shape2), int(rec.shape3))[:ndim]
+    count = 1
+    for dim in shape:
+        if dim <= 0:
+            raise ValueError(
+                f"STATE_INOUT record '{rec.name}' has non-positive shape {shape}."
+            )
+        count *= dim
+    expected_bytes = count * elem_bytes
+    if int(rec.byte_size) != expected_bytes:
+        raise ValueError(
+            f"STATE_INOUT record '{rec.name}' byte_size {int(rec.byte_size)} != "
+            f"shape {shape} * {elem_bytes} ({expected_bytes})."
+        )
+    logical_row_bytes = int(shape[-1]) * elem_bytes
+    if int(rec.row_stride_bytes) != logical_row_bytes:
+        raise ValueError(
+            f"STATE_INOUT record '{rec.name}' must be contiguous RAW "
+            f"(row_stride_bytes={int(rec.row_stride_bytes)} != logical_row_bytes={logical_row_bytes})."
+        )
+    return rec
+
+
 # ConstantsHeader (64 bytes, LCP2) -----------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -1397,6 +1525,8 @@ __all__ = [
     "pack_io_records",
     "unpack_io_records",
     "io_record_from_binding",
+    "parse_state_inout_spec",
+    "validate_v6_io_records_state_inout",
     "PAYLOAD_OP_KIND_GEMM",
     "PAYLOAD_FLAG_PER_CHANNEL",
     "PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS",

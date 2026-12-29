@@ -262,6 +262,284 @@ static int runner_validate_device_resident_bo_admission(
     return LITENPU_OK;
 }
 
+static int runner_validate_state_bo_common(
+    const litenpu_runner_t  *runner,
+    const litenpu_io_info_t *info,
+    const litenpu_bo_t      *bo,
+    const void              *host_data)
+{
+    litenpu_mem_kind_t bo_kind;
+
+    if (bo == NULL) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (bo->in_use == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    bo_kind = litenpu_bo_memory_kind(bo);
+    if (bo_kind == LITENPU_MEM_KIND_ONCHIP ||
+        bo_kind == LITENPU_MEM_KIND_MODEL_OWNED) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (bo_kind != LITENPU_MEM_KIND_HOST_VISIBLE ||
+        litenpu_bo_is_imported(bo)) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (bo->host_ptr == NULL) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (host_data != NULL && host_data != (const void *)bo->host_ptr) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (bo->dev_addr == LITENPU_DEV_ADDR_INVALID ||
+        (bo->dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL ||
+        (bo->sub_offset & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL) {
+        return LITENPU_ERR_ALIGNMENT;
+    }
+    if (bo->size_bytes < (uint64_t)info->byte_size ||
+        bo->dev_addr < (uint64_t)info->arena_offset ||
+        (uintptr_t)bo->host_ptr < (uintptr_t)info->arena_offset) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (runner->dev != NULL &&
+        bo->owner_dev != NULL && bo->owner_dev != runner->dev) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (bo->is_subview != 0u) {
+        const litenpu_bo_t *parent = bo->parent;
+        if (parent == NULL || parent->in_use == 0u) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (litenpu_bo_memory_kind(parent) != LITENPU_MEM_KIND_HOST_VISIBLE ||
+            litenpu_bo_is_imported(parent) ||
+            parent->host_ptr == NULL) {
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (runner->dev != NULL &&
+            parent->owner_dev != NULL && parent->owner_dev != runner->dev) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (bo->sub_offset > parent->size_bytes ||
+            bo->size_bytes > (parent->size_bytes - bo->sub_offset) ||
+            bo->dev_addr != (parent->dev_addr + bo->sub_offset)) {
+            return LITENPU_ERR_BOUNDS;
+        }
+    }
+    if (runner_bo_aliases_slot_pool(runner, bo)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    return LITENPU_OK;
+}
+
+/*
+ * Sole runtime admission authority for `STATE_INOUT` v0 bindings (ADR-0018).
+ * Enforces single state pair, pure-HW no-fallback plan, HOST_VISIBLE-only BOs
+ * (`host_ptr != NULL`, non-imported), role-aware static liveness acceptance for
+ * both input and output roles, and strict pairwise BO non-overlap (never
+ * silently falling back to host staging on any violation).
+ */
+static int runner_validate_state_inout_admission(
+    litenpu_runner_t                         *runner,
+    const litenpu_runner_in_t                *inputs,
+    const litenpu_runner_prepack_binding_t   *prepack_bindings,
+    uint32_t                                  num_inputs,
+    const litenpu_runner_out_t               *outputs,
+    uint32_t                                  num_outputs)
+{
+    uint32_t state_in_count = 0u;
+    uint32_t state_out_count = 0u;
+    uint32_t state_in_idx = 0u;
+    uint32_t state_out_idx = 0u;
+    const litenpu_io_info_t *in_info;
+    const litenpu_io_info_t *out_info;
+    const litenpu_bo_t      *in_bo;
+    const litenpu_bo_t      *out_bo;
+    litenpu_liveness_view_req_t req;
+    litenpu_liveness_result_t   lv_in;
+    litenpu_liveness_result_t   lv_out;
+    uint32_t i;
+    int      rc;
+
+    for (i = 0u; i < num_inputs; ++i) {
+        if (runner->inputs[i].direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            if (state_in_count == 0u) {
+                state_in_idx = i;
+            }
+            state_in_count += 1u;
+        }
+    }
+    for (i = 0u; i < num_outputs; ++i) {
+        if (runner->outputs[i].direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            if (state_out_count == 0u) {
+                state_out_idx = i;
+            }
+            state_out_count += 1u;
+        }
+    }
+    if (state_in_count == 0u && state_out_count == 0u) {
+        return LITENPU_OK;
+    }
+    if (state_in_count != 1u || state_out_count != 1u) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (runner->rt_model == NULL || runner->ws == NULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (litenpu_runner_forces_cpu(runner) ||
+        runner->plan_info.cpu_fallback_layers > 0u ||
+        runner->plan_info.layout_layers > 0u ||
+        !runner->plan_info.pure_hw_single_seg) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    in_info  = &runner->inputs[state_in_idx];
+    out_info = &runner->outputs[state_out_idx];
+    if (in_info->dtype != out_info->dtype ||
+        in_info->ndim != out_info->ndim ||
+        in_info->ndim == 0u || in_info->ndim > 4u ||
+        in_info->byte_size == 0u ||
+        in_info->byte_size != out_info->byte_size ||
+        in_info->arena_offset != out_info->arena_offset ||
+        in_info->row_stride_bytes != out_info->row_stride_bytes ||
+        in_info->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+        out_info->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+        in_info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
+        out_info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
+        in_info->dtype == (uint8_t)LITENPU_DTYPE_INT4 ||
+        in_info->dtype == (uint8_t)LITENPU_DTYPE_UINT4) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    for (i = 0u; i < (uint32_t)in_info->ndim; ++i) {
+        if (in_info->shape[i] != out_info->shape[i]) {
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+    }
+    if ((in_info->arena_offset & ((uint32_t)LITENPU_ALIGN_BYTES - 1u)) != 0u ||
+        (in_info->byte_size & ((uint32_t)LITENPU_ALIGN_BYTES - 1u)) != 0u) {
+        return LITENPU_ERR_ALIGNMENT;
+    }
+    if (prepack_bindings != NULL && prepack_bindings[state_in_idx].flags != 0u) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (inputs[state_in_idx].byte_size != in_info->byte_size) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (outputs[state_out_idx].byte_size < out_info->byte_size) {
+        return LITENPU_ERR_BOUNDS;
+    }
+
+    in_bo  = inputs[state_in_idx].bo_opt;
+    out_bo = outputs[state_out_idx].bo_opt;
+    rc = runner_validate_state_bo_common(runner, in_info, in_bo,
+                                         inputs[state_in_idx].data);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    rc = runner_validate_state_bo_common(runner, out_info, out_bo,
+                                         outputs[state_out_idx].data);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+
+    /* Pairwise non-overlap: distinct BOs or strictly disjoint subviews of one
+     * root HOST_VISIBLE BO. Overlapping / same-range updates fail explicitly. */
+    if (runner_bo_ranges_overlap(in_bo, (uint64_t)in_info->byte_size,
+                                 out_bo, (uint64_t)out_info->byte_size)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    for (i = 0u; i < num_inputs; ++i) {
+        if (i == state_in_idx || inputs[i].bo_opt == NULL) {
+            continue;
+        }
+        if (runner_bo_ranges_overlap(inputs[i].bo_opt,
+                                     (uint64_t)inputs[i].byte_size,
+                                     out_bo, (uint64_t)out_info->byte_size)) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+    }
+    for (i = 0u; i < num_outputs; ++i) {
+        if (i == state_out_idx || outputs[i].bo_opt == NULL) {
+            continue;
+        }
+        if (runner_bo_ranges_overlap(outputs[i].bo_opt,
+                                     (uint64_t)runner->outputs[i].byte_size,
+                                     in_bo, (uint64_t)in_info->byte_size) ||
+            runner_bo_ranges_overlap(outputs[i].bo_opt,
+                                     (uint64_t)runner->outputs[i].byte_size,
+                                     out_bo, (uint64_t)out_info->byte_size)) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+    }
+
+    /* Explicit D2A.1 role-aware static liveness check for both roles. */
+    litenpu_drv_memzero(&req, sizeof(req));
+    req.has_view_info             = true;
+    req.require_ext_phys          = true;
+    req.allow_padded_canonicalize = false;
+    req.required_align_bytes      = (uint32_t)LITENPU_ALIGN_BYTES;
+    req.view_info.view_dtype      = in_info->dtype;
+    req.view_info.info_dtype      = in_info->dtype;
+    req.view_info.view_layout     = (uint8_t)LITENPU_IO_LAYOUT_RAW;
+    req.view_info.info_layout     = in_info->layout;
+    req.view_info.layout_xform    = 0u;
+    req.view_info.dtype_matches_info = true;
+    req.view_info.fp32_boundary_quant = false;
+    req.view_info.needs_quant     = false;
+    req.view_info.packed4         = false;
+    req.view_info.is_contiguous   = true;
+    req.view_info.phys_addr_valid = true;
+    req.view_info.has_bo          = true;
+    req.view_info.elem_count      = 0u;
+    req.view_info.elem_bytes      = 1u;
+    req.view_info.model_byte_size = in_info->byte_size;
+    req.view_info.bo_offset       = in_bo->sub_offset;
+    req.view_info.phys_addr       = in_bo->dev_addr;
+    req.view_info.view_span_bytes = (uint64_t)in_info->byte_size;
+
+    litenpu_drv_memzero(&lv_in, sizeof(lv_in));
+    rc = litenpu_liveness_eval_model_io_role(
+        runner->rt_model, LITENPU_LIVENESS_ROLE_INPUT,
+        state_in_idx, &req, &lv_in);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    if (!lv_in.eligible || !lv_in.plan_eligible || !lv_in.view_eligible ||
+        lv_in.reason_code != (int)LITENPU_LIVENESS_REASON_OK ||
+        (lv_in.flags & (uint32_t)LITENPU_LIVENESS_FLAG_STATE_INOUT) == 0u ||
+        lv_in.evaluated_role != (uint8_t)LITENPU_LIVENESS_ROLE_INPUT ||
+        (uint32_t)lv_in.buffer_slot != (uint32_t)LITENPU_RUNNER_SLOT_INPUT ||
+        (lv_in.flags & ((uint32_t)LITENPU_LIVENESS_FLAG_RUNTIME_CANONICALIZE |
+                        (uint32_t)LITENPU_LIVENESS_FLAG_PADDED_ROW_LAYOUT |
+                        (uint32_t)LITENPU_LIVENESS_FLAG_PREPACK_REQUIRED |
+                        (uint32_t)LITENPU_LIVENESS_FLAG_ALIAS_OVERLAP)) != 0u) {
+        int lrc = litenpu_liveness_reason_rc(lv_in.reason_code);
+        return (lrc != LITENPU_OK) ? lrc : LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    req.view_info.bo_offset = out_bo->sub_offset;
+    req.view_info.phys_addr = out_bo->dev_addr;
+    litenpu_drv_memzero(&lv_out, sizeof(lv_out));
+    rc = litenpu_liveness_eval_model_io_role(
+        runner->rt_model, LITENPU_LIVENESS_ROLE_OUTPUT,
+        state_out_idx, &req, &lv_out);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    if (!lv_out.eligible || !lv_out.plan_eligible || !lv_out.view_eligible ||
+        lv_out.reason_code != (int)LITENPU_LIVENESS_REASON_OK ||
+        (lv_out.flags & (uint32_t)LITENPU_LIVENESS_FLAG_STATE_INOUT) == 0u ||
+        lv_out.evaluated_role != (uint8_t)LITENPU_LIVENESS_ROLE_OUTPUT ||
+        (uint32_t)lv_out.buffer_slot != (uint32_t)LITENPU_RUNNER_SLOT_OUTPUT ||
+        (lv_out.flags & ((uint32_t)LITENPU_LIVENESS_FLAG_RUNTIME_CANONICALIZE |
+                         (uint32_t)LITENPU_LIVENESS_FLAG_PADDED_ROW_LAYOUT |
+                         (uint32_t)LITENPU_LIVENESS_FLAG_PREPACK_REQUIRED |
+                         (uint32_t)LITENPU_LIVENESS_FLAG_ALIAS_OVERLAP)) != 0u) {
+        int lrc = litenpu_liveness_reason_rc(lv_out.reason_code);
+        return (lrc != LITENPU_OK) ? lrc : LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    return LITENPU_OK;
+}
+
 int runner_validate_io(
     litenpu_runner_t                         *runner,
     const litenpu_runner_in_t                *inputs,
@@ -338,9 +616,9 @@ int runner_validate_io(
                     return adm_rc;
                 }
             }
-        } else if (inputs[i].data == NULL && logical_b > 0u &&
-                   info->direction != (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-            return LITENPU_ERR_NULL_PTR;
+        } else if (inputs[i].data == NULL && logical_b > 0u) {
+            return (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT)
+                ? LITENPU_ERR_UNSUPPORTED_OP : LITENPU_ERR_NULL_PTR;
         }
         if (pb != NULL) {
             if ((pb->flags & LITENPU_RUNNER_PREPACK_VIEW) != 0u) {
@@ -389,9 +667,17 @@ int runner_validate_io(
                     return adm_rc;
                 }
             }
-        } else if (outputs[i].data == NULL && logical_b > 0u &&
-                   info->direction != (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-            return LITENPU_ERR_NULL_PTR;
+        } else if (outputs[i].data == NULL && logical_b > 0u) {
+            return (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT)
+                ? LITENPU_ERR_UNSUPPORTED_OP : LITENPU_ERR_NULL_PTR;
+        }
+    }
+
+    {
+        int state_rc = runner_validate_state_inout_admission(
+            runner, inputs, prepack_bindings, num_inputs, outputs, num_outputs);
+        if (state_rc != LITENPU_OK) {
+            return state_rc;
         }
     }
 
@@ -1045,8 +1331,11 @@ static int runner_liveness_plan_cached(
             }
         }
     }
-    rc = litenpu_liveness_eval_model_io_plan(runner->rt_model, is_output,
-                                             io_idx, out);
+    rc = litenpu_liveness_eval_model_io_plan_role(
+        runner->rt_model,
+        (is_output != 0u) ? LITENPU_LIVENESS_ROLE_OUTPUT
+                          : LITENPU_LIVENESS_ROLE_INPUT,
+        io_idx, out);
     if (c != NULL) {
         for (i = 0u; i < (uint32_t)LITENPU_RUNNER_PLAN_CACHE_SLOTS; ++i) {
             if (c->plan_cache[i].valid == 0u) {
@@ -1611,6 +1900,7 @@ static bool runner_direct_io_eligible_uncached(
     uint32_t                    expected_slot;
     uint32_t                    eff_bytes;
     uint32_t                    storage_b = 0u;
+    bool                        is_state_inout;
     uint8_t                     expected_owner;
     int                         rc;
 
@@ -1621,10 +1911,11 @@ static bool runner_direct_io_eligible_uncached(
         info == NULL || bo == NULL || info->byte_size == 0u) {
         return false;
     }
+    is_state_inout = (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
     if (native_prepack) {
         bool prepack_req = false;
 
-        if (is_output ||
+        if (is_output || is_state_inout ||
             info->direction != (uint8_t)LITENPU_IO_DIR_INPUT ||
             info->prepack_kind == (uint8_t)LITENPU_IO_PREPACK_NONE ||
             ltr_prepack_meta_cached(info,
@@ -1649,14 +1940,22 @@ static bool runner_direct_io_eligible_uncached(
         return false;
     }
     if (is_output) {
-        if (info->direction != (uint8_t)LITENPU_IO_DIR_OUTPUT) {
+        if (info->direction != (uint8_t)LITENPU_IO_DIR_OUTPUT &&
+            !is_state_inout) {
             return false;
         }
         if (desc_data != NULL && desc_data != (const void *)bo->host_ptr) {
             return false;
         }
-    } else if (info->direction != (uint8_t)LITENPU_IO_DIR_INPUT) {
-        return false;
+    } else {
+        if (info->direction != (uint8_t)LITENPU_IO_DIR_INPUT &&
+            !is_state_inout) {
+            return false;
+        }
+        if (is_state_inout && desc_data != NULL &&
+            desc_data != (const void *)bo->host_ptr) {
+            return false;
+        }
     }
     if (bo->in_use == 0u || bo->dev_addr == LITENPU_DEV_ADDR_INVALID) {
         return false;
@@ -1672,7 +1971,44 @@ static bool runner_direct_io_eligible_uncached(
             bo->dev_addr < (uint64_t)info->arena_offset) {
             return false;
         }
-        if (runner_mem_kind_is_device_resident(bo_kind)) {
+        if (is_state_inout) {
+            if (bo_kind != LITENPU_MEM_KIND_HOST_VISIBLE ||
+                litenpu_bo_is_imported(bo) ||
+                bo->host_ptr == NULL ||
+                (uintptr_t)bo->host_ptr < (uintptr_t)info->arena_offset) {
+                return false;
+            }
+            if (litenpu_runner_forces_cpu(runner) ||
+                runner->plan_info.cpu_fallback_layers > 0u ||
+                runner->plan_info.layout_layers > 0u ||
+                !runner->plan_info.pure_hw_single_seg) {
+                return false;
+            }
+            if (info->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+                info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
+                (eff_bytes & ((uint32_t)LITENPU_ALIGN_BYTES - 1u)) != 0u ||
+                (bo->sub_offset & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL) {
+                return false;
+            }
+            if (runner->dev != NULL &&
+                bo->owner_dev != NULL && bo->owner_dev != runner->dev) {
+                return false;
+            }
+            if (bo->is_subview != 0u) {
+                const litenpu_bo_t *parent = bo->parent;
+                if (parent == NULL || parent->in_use == 0u ||
+                    litenpu_bo_memory_kind(parent) != LITENPU_MEM_KIND_HOST_VISIBLE ||
+                    litenpu_bo_is_imported(parent) ||
+                    parent->host_ptr == NULL ||
+                    (runner->dev != NULL && parent->owner_dev != NULL &&
+                     parent->owner_dev != runner->dev) ||
+                    bo->sub_offset > parent->size_bytes ||
+                    bo->size_bytes > (parent->size_bytes - bo->sub_offset) ||
+                    bo->dev_addr != (parent->dev_addr + bo->sub_offset)) {
+                    return false;
+                }
+            }
+        } else if (runner_mem_kind_is_device_resident(bo_kind)) {
             litenpu_bo_alloc_caps_t bo_caps;
 
             /*
@@ -1830,8 +2166,17 @@ static bool runner_direct_io_eligible_uncached(
     if ((lv.flags & ((uint32_t)LITENPU_LIVENESS_FLAG_RUNTIME_CANONICALIZE |
                      (uint32_t)LITENPU_LIVENESS_FLAG_PADDED_ROW_LAYOUT |
                      (uint32_t)LITENPU_LIVENESS_FLAG_PREPACK_REQUIRED |
-                     (uint32_t)LITENPU_LIVENESS_FLAG_ALIAS_OVERLAP |
-                     (uint32_t)LITENPU_LIVENESS_FLAG_STATE_INOUT)) != 0u) {
+                     (uint32_t)LITENPU_LIVENESS_FLAG_ALIAS_OVERLAP)) != 0u) {
+        return false;
+    }
+    if (is_state_inout) {
+        if ((lv.flags & (uint32_t)LITENPU_LIVENESS_FLAG_STATE_INOUT) == 0u ||
+            lv.evaluated_role !=
+                (uint8_t)(is_output ? LITENPU_LIVENESS_ROLE_OUTPUT
+                                    : LITENPU_LIVENESS_ROLE_INPUT)) {
+            return false;
+        }
+    } else if ((lv.flags & (uint32_t)LITENPU_LIVENESS_FLAG_STATE_INOUT) != 0u) {
         return false;
     }
     if ((uint32_t)lv.buffer_slot != expected_slot ||
@@ -1907,13 +2252,27 @@ bool runner_bo_ranges_overlap(
     const litenpu_bo_t *b,
     uint64_t            b_bytes)
 {
-    uint64_t a0;
-    uint64_t a1;
-    uint64_t b0;
-    uint64_t b1;
+    const litenpu_bo_t *root_a;
+    const litenpu_bo_t *root_b;
+    uint64_t            a0;
+    uint64_t            a1;
+    uint64_t            b0;
+    uint64_t            b1;
 
     if (a == NULL || b == NULL || a_bytes == 0ULL || b_bytes == 0ULL) {
         return false;
+    }
+    root_a = litenpu_bo_root_const(a);
+    root_b = litenpu_bo_root_const(b);
+    if (root_a != NULL && root_a == root_b) {
+        uint64_t sa0 = a->sub_offset;
+        uint64_t sb0 = b->sub_offset;
+        if (sa0 > (UINT64_MAX - a_bytes) || sb0 > (UINT64_MAX - b_bytes)) {
+            return true;
+        }
+        if ((sa0 < (sb0 + b_bytes)) && (sb0 < (sa0 + a_bytes))) {
+            return true;
+        }
     }
     a0 = a->dev_addr;
     b0 = b->dev_addr;
@@ -1922,7 +2281,20 @@ bool runner_bo_ranges_overlap(
     }
     a1 = a0 + a_bytes;
     b1 = b0 + b_bytes;
-    return (a0 < b1) && (b0 < a1);
+    if ((a0 < b1) && (b0 < a1)) {
+        return true;
+    }
+    if (a->host_ptr != NULL && b->host_ptr != NULL) {
+        uint64_t ha0 = (uint64_t)(uintptr_t)a->host_ptr;
+        uint64_t hb0 = (uint64_t)(uintptr_t)b->host_ptr;
+        if (ha0 > (UINT64_MAX - a_bytes) || hb0 > (UINT64_MAX - b_bytes)) {
+            return true;
+        }
+        if ((ha0 < (hb0 + b_bytes)) && (hb0 < (ha0 + a_bytes))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void runner_plan_direct_overrides(
@@ -2371,10 +2743,6 @@ int runner_copy_inputs_to_workspace(
             continue;
         }
         if (src == NULL) {
-            if (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-                all_synced = false;
-                continue;
-            }
             return LITENPU_ERR_NULL_PTR;
         }
 
@@ -2598,8 +2966,6 @@ int runner_copy_outputs_from_workspace(
                 if (rc != LITENPU_OK) {
                     return rc;
                 }
-            } else if (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-                continue;
             } else {
                 return LITENPU_ERR_NULL_PTR;
             }
@@ -2609,8 +2975,6 @@ int runner_copy_outputs_from_workspace(
             if (rc != LITENPU_OK) {
                 return rc;
             }
-        } else if (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-            continue;
         } else {
             return LITENPU_ERR_NULL_PTR;
         }

@@ -18,15 +18,17 @@ and no imports of driver/adapters/test/software modules.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
 from litenpu.common import (
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
     IO_LAYOUT_NCHW,
     IO_LAYOUT_NCL,
+    IO_LAYOUT_RAW,
     IO_PREPACK_NONE,
     R0_PAD64_IN2,
     SUBFLAG_AXIS_H,
@@ -822,11 +824,69 @@ def _step_kind_for_cpu_layout_op(op: OpType) -> int:
     return int(ps.StepKind.COMPUTE_CPU)
 
 
+def _find_state_io_index(
+    target: str,
+    *,
+    ir_names: Sequence[str],
+    onnx_names: Sequence[str],
+    bindings: Sequence[Any],
+    role: str,
+) -> int:
+    matches: list[int] = []
+    for idx in range(len(ir_names)):
+        cands = {str(ir_names[idx])}
+        if idx < len(onnx_names) and onnx_names[idx]:
+            cands.add(str(onnx_names[idx]))
+        if idx < len(bindings):
+            bname = str(getattr(bindings[idx], "name", "") or "")
+            if bname:
+                cands.add(bname)
+        if target in cands:
+            matches.append(idx)
+    if not matches:
+        avail = list(onnx_names) if onnx_names else list(ir_names)
+        raise LayoutNormalizeError(
+            f"STATE_INOUT {role} tensor {target!r} not found in graph {role}s {avail!r}."
+        )
+    if len(matches) > 1:
+        raise LayoutNormalizeError(
+            f"STATE_INOUT {role} tensor {target!r} matched multiple graph {role}s: {matches}."
+        )
+    return int(matches[0])
+
+
+def _choose_shared_state_offset(
+    preferred_offset: int,
+    state_slot_bytes: int,
+    occupied_intervals: Sequence[tuple[int, int]],
+) -> int:
+    def _fits(cand: int) -> bool:
+        c_end = cand + state_slot_bytes
+        for lo, hi in occupied_intervals:
+            if cand < hi and lo < c_end:
+                return False
+        return True
+
+    if _fits(0):
+        return 0
+    pref = int(preferred_offset)
+    if pref >= 0 and (pref % BUFFER_ALIGNMENT_BYTES) == 0 and _fits(pref):
+        return pref
+    cand = 0
+    for lo, hi in sorted(occupied_intervals):
+        if cand + state_slot_bytes <= lo:
+            break
+        if hi > cand:
+            cand = dl.align_up_bytes(hi, BUFFER_ALIGNMENT_BYTES)
+    return int(cand)
+
+
 def layout_normalize_full(
     graph_ir: GraphIR,
     lowered: LoweredProgram,
     *,
     padded_row_align_bytes: int | None = None,
+    state_inout: str | tuple[str, str] | Sequence[str | tuple[str, str]] | None = None,
 ) -> NormalizedPlan:
     """Full canonical v6 layout/quant/constants normalization for every lowered layer.
 
@@ -861,6 +921,11 @@ def layout_normalize_full(
             raise LayoutNormalizeError(
                 f"padded_row_align_bytes must be a positive power of two, got {padded_row_align_bytes!r}."
             )
+    raw_state_inout = state_inout if state_inout is not None else getattr(lowered, "_state_inout", None)
+    try:
+        state_pair = pp.parse_state_inout_spec(raw_state_inout)
+    except ValueError as exc:
+        raise LayoutNormalizeError(str(exc)) from exc
 
     layers = tuple(lowered.effective_layers)
     descs = tuple(lowered.layer_descs)
@@ -1404,6 +1469,7 @@ def layout_normalize_full(
             "name_ref": int(name_ref),
             "tile_blocked": bool(tile_blocked),
             "is_prepack": bool(is_prepack),
+            "hw_phys_span": int(hw_phys_span),
             "binding_index": io_binding_index,
             "quant": None,
         }
@@ -1435,6 +1501,297 @@ def layout_normalize_full(
             act_index_by_name[ir_name] = idx
         if display_name not in act_index_by_name:
             act_index_by_name[display_name] = idx
+
+    # Strict v0 STATE_INOUT validation & shared-offset pairing (ADR-0018).
+    state_ctx: dict[str, Any] | None = None
+    if state_pair is not None:
+        state_in_req, state_out_req = state_pair
+        in_binding_positions = [
+            b_idx for b_idx in range(len(io_bindings)) if not bool(binding_is_output[b_idx])
+        ]
+        out_binding_positions = [
+            b_idx for b_idx in range(len(io_bindings)) if bool(binding_is_output[b_idx])
+        ]
+        in_bindings_seq = [io_bindings[b_idx] for b_idx in in_binding_positions]
+        out_bindings_seq = [io_bindings[b_idx] for b_idx in out_binding_positions]
+        onnx_in_names = tuple(str(x) for x in (getattr(graph_ir, "onnx_input_names", None) or input_names))
+        onnx_out_names = tuple(str(x) for x in (getattr(graph_ir, "onnx_output_names", None) or output_names))
+
+        state_in_idx = _find_state_io_index(
+            state_in_req,
+            ir_names=input_names,
+            onnx_names=onnx_in_names,
+            bindings=in_bindings_seq,
+            role="input",
+        )
+        state_out_idx = _find_state_io_index(
+            state_out_req,
+            ir_names=output_names,
+            onnx_names=onnx_out_names,
+            bindings=out_bindings_seq,
+            role="output",
+        )
+        state_in_ir = str(input_names[state_in_idx])
+        state_out_ir = str(output_names[state_out_idx])
+        state_in_bpos = int(in_binding_positions[state_in_idx])
+        state_out_bpos = int(out_binding_positions[state_out_idx])
+        state_in_act_idx = int(io_activation_indices[state_in_bpos])
+        state_out_act_idx = int(io_activation_indices[state_out_bpos])
+        state_in_binding = io_bindings[state_in_bpos]
+        state_out_binding = io_bindings[state_out_bpos]
+        state_in_spec = activation_specs[state_in_act_idx]
+        state_out_spec = activation_specs[state_out_act_idx]
+
+        # 1. Pure-HW plan required (zero CPU fallback / hybrid im2col layers).
+        for info in layer_infos:
+            l_flags = int(info["flags"])
+            if not bool(info["is_hw"]):
+                raise LayoutNormalizeError(
+                    f"STATE_INOUT v0 requires a pure-HW plan (cpu_fallback_layers == 0), "
+                    f"but layer '{info['layer'].name}' ({info['op'].name}) is not HW_ACCELERATED."
+                )
+            if (l_flags & int(LayerFlags.IM2COL_NEEDED)) != 0:
+                raise LayoutNormalizeError(
+                    f"STATE_INOUT v0 requires a pure-HW plan with no CPU im2col prepass, "
+                    f"but layer '{info['layer'].name}' ({info['op'].name}) sets IM2COL_NEEDED."
+                )
+
+        # 2. Reject boundary FP32 quant/dequant on the state pair.
+        in_is_floats = tuple(bool(x) for x in (getattr(graph_ir, "input_is_floats", None) or ()))
+        out_is_floats = tuple(bool(x) for x in (getattr(graph_ir, "output_is_floats", None) or ()))
+        if state_in_idx < len(in_is_floats) and in_is_floats[state_in_idx]:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT v0 forbids boundary quantization (FP32 input) on state input {state_in_req!r}."
+            )
+        if state_out_idx < len(out_is_floats) and out_is_floats[state_out_idx]:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT v0 forbids boundary dequantization (FP32 output) on state output {state_out_req!r}."
+            )
+
+        # 3. Reject pass-through alias, missing read/write, or aliased graph IO.
+        if state_in_ir == state_out_ir:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT v0 requires state output {state_out_req!r} to be produced by a HW layer "
+                f"(pass-through alias to {state_in_req!r} is unsupported)."
+            )
+        if sum(1 for nm in input_names if nm == state_in_ir) != 1:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT input {state_in_req!r} aliases another graph input."
+            )
+        if sum(1 for nm in output_names if nm == state_out_ir) != 1:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT output {state_out_req!r} aliases another graph output."
+            )
+        if not any(state_in_ir in info["input_names"] for info in layer_infos):
+            raise LayoutNormalizeError(
+                f"STATE_INOUT input {state_in_req!r} is not consumed by any HW layer."
+            )
+        if state_out_ir not in producer_info_by_name:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT output {state_out_req!r} is not produced by any HW layer."
+            )
+
+        # 4. Forbid ONCHIP placement on graph IO.
+        for io_idx_chk in io_activation_indices:
+            chk_spec = activation_specs[io_idx_chk]
+            chk_alloc = arena_plan.get(str(chk_spec["ir_name"]))
+            if int(chk_spec["layout_kind"]) == int(ps.LayoutKind.ONCHIP) or (
+                chk_alloc is not None and bool(getattr(chk_alloc, "onchip", False))
+            ):
+                raise LayoutNormalizeError(
+                    f"STATE_INOUT v0 forbids ONCHIP placement on graph IO tensor '{chk_spec['display_name']}'."
+                )
+
+        # 5. Exact dtype / shape / byte_size / quant-parameter match.
+        in_dt = int(state_in_binding.dtype)
+        out_dt = int(state_out_binding.dtype)
+        if in_dt != out_dt:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT dtype mismatch: input {state_in_req!r} has dtype {DType(in_dt).name}, "
+                f"output {state_out_req!r} has dtype {DType(out_dt).name}."
+            )
+        if in_dt in (int(DType.INT4), int(DType.UINT4)):
+            raise LayoutNormalizeError(
+                f"STATE_INOUT v0 does not support packed 4-bit dtype {DType(in_dt).name}."
+            )
+        in_ndim = int(state_in_binding.ndim)
+        out_ndim = int(state_out_binding.ndim)
+        in_shape = (
+            int(state_in_binding.shape0),
+            int(state_in_binding.shape1),
+            int(state_in_binding.shape2),
+            int(state_in_binding.shape3),
+        )[:max(1, min(4, in_ndim))]
+        out_shape = (
+            int(state_out_binding.shape0),
+            int(state_out_binding.shape1),
+            int(state_out_binding.shape2),
+            int(state_out_binding.shape3),
+        )[:max(1, min(4, out_ndim))]
+        if in_ndim != out_ndim or in_shape != out_shape or (
+            int(state_in_spec["rows"]), int(state_in_spec["cols"])
+        ) != (int(state_out_spec["rows"]), int(state_out_spec["cols"])):
+            raise LayoutNormalizeError(
+                f"STATE_INOUT shape mismatch: input {state_in_req!r} has shape {in_shape} "
+                f"(2D {state_in_spec['rows']}x{state_in_spec['cols']}), "
+                f"output {state_out_req!r} has shape {out_shape} "
+                f"(2D {state_out_spec['rows']}x{state_out_spec['cols']})."
+            )
+        state_bytes = int(state_in_binding.byte_size)
+        if state_bytes <= 0 or state_bytes != int(state_out_binding.byte_size):
+            raise LayoutNormalizeError(
+                f"STATE_INOUT byte_size mismatch: input {state_in_req!r} has {state_bytes} B, "
+                f"output {state_out_req!r} has {int(state_out_binding.byte_size)} B."
+            )
+        in_scale_f32 = float(np.float32(state_in_binding.scale))
+        out_scale_f32 = float(np.float32(state_out_binding.scale))
+        if int(state_in_binding.zp) != int(state_out_binding.zp) or in_scale_f32 != out_scale_f32:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT quant mismatch (requires zero quant/dequant transform): "
+                f"input {state_in_req!r} has (scale={in_scale_f32}, zp={int(state_in_binding.zp)}), "
+                f"output {state_out_req!r} has (scale={out_scale_f32}, zp={int(state_out_binding.zp)})."
+            )
+
+        # 6. Native contiguous RAW layout only (zero layout transform / prepack / row padding).
+        if int(state_in_binding.layout) != int(IO_LAYOUT_RAW):
+            raise LayoutNormalizeError(
+                f"STATE_INOUT input {state_in_req!r} requires layout transform "
+                f"(layout={int(state_in_binding.layout)} != RAW)."
+            )
+        if int(state_out_binding.layout) != int(IO_LAYOUT_RAW):
+            raise LayoutNormalizeError(
+                f"STATE_INOUT output {state_out_req!r} requires layout transform "
+                f"(layout={int(state_out_binding.layout)} != RAW)."
+            )
+        if (
+            int(state_in_binding.prepack_kind) != int(IO_PREPACK_NONE)
+            or int(state_out_binding.prepack_kind) != int(IO_PREPACK_NONE)
+            or state_in_ir in entry_prepack_specs
+            or bool(state_in_spec["is_prepack"])
+            or bool(state_out_spec["is_prepack"])
+        ):
+            raise LayoutNormalizeError(
+                f"STATE_INOUT v0 forbids input prepack on state pair ({state_in_req!r}, {state_out_req!r})."
+            )
+        elem_b = max(1, int(dtype_element_bytes(in_dt)))
+        logical_row_bytes = int(state_in_spec["cols"]) * elem_b
+        for role_lbl, sp_chk, req_nm in (
+            ("input", state_in_spec, state_in_req),
+            ("output", state_out_spec, state_out_req),
+        ):
+            if bool(sp_chk["tile_blocked"]):
+                raise LayoutNormalizeError(
+                    f"STATE_INOUT {role_lbl} {req_nm!r} uses TILE_BLOCKED layout (RAW required)."
+                )
+            if int(sp_chk["layout_kind"]) != int(ps.LayoutKind.RAW):
+                raise LayoutNormalizeError(
+                    f"STATE_INOUT {role_lbl} {req_nm!r} must use native contiguous RAW layout "
+                    f"(got layout_kind={int(sp_chk['layout_kind'])}, row_stride_bytes={int(sp_chk['row_stride_bytes'])}, "
+                    f"logical_row_bytes={logical_row_bytes})."
+                )
+            if int(sp_chk["row_stride_bytes"]) != logical_row_bytes:
+                raise LayoutNormalizeError(
+                    f"STATE_INOUT {role_lbl} {req_nm!r} row_stride_bytes={int(sp_chk['row_stride_bytes'])} "
+                    f"!= logical_row_bytes={logical_row_bytes} (non-contiguous padded row layout forbidden)."
+                )
+        if int(state_out_spec["hw_phys_span"]) > state_bytes:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT output {state_out_req!r} HW physical write span "
+                f"{int(state_out_spec['hw_phys_span'])} B exceeds logical byte_size {state_bytes} B."
+            )
+        # Keep output TensorDesc span exact to logical byte_size (buffers[5] remains 64B-aligned).
+        state_out_spec["span_len"] = int(state_bytes)
+        if int(state_in_spec["span_len"]) != state_bytes or int(state_out_spec["span_len"]) != state_bytes:
+            raise LayoutNormalizeError(
+                f"STATE_INOUT span_len mismatch: in={int(state_in_spec['span_len'])}, "
+                f"out={int(state_out_spec['span_len'])}, byte_size={state_bytes}."
+            )
+
+        # 7. Preserve distinct ONNX IN/OUT names in TENSORS/NAMES while emitting one shared-offset V6IoRecord.
+        state_in_onnx = (
+            str(onnx_in_names[state_in_idx])
+            if state_in_idx < len(onnx_in_names) and onnx_in_names[state_in_idx]
+            else state_in_req
+        )
+        state_out_onnx = (
+            str(onnx_out_names[state_out_idx])
+            if state_out_idx < len(onnx_out_names) and onnx_out_names[state_out_idx]
+            else state_out_req
+        )
+        state_in_spec["display_name"] = state_in_onnx
+        state_out_spec["display_name"] = state_out_onnx
+        state_in_spec["name_ref"] = name_table.add(state_in_onnx, state_in_ir)
+        state_out_spec["name_ref"] = name_table.add(state_out_onnx, state_out_ir)
+
+        # 8. Choose a single 64B-aligned shared offset S disjoint from all other inputs (slot 0)
+        #    and all other outputs (slot 5).
+        occupied: list[tuple[int, int]] = []
+        for idx_other in io_activation_indices:
+            if idx_other in (state_in_act_idx, state_out_act_idx):
+                continue
+            osp = activation_specs[idx_other]
+            o_lo = int(osp["offset"])
+            o_len = int(osp["span_len"])
+            if int(osp["slot"]) == BUFFER_SLOT_INPUT:
+                o_alloc = arena_plan.get(str(osp["ir_name"]))
+                if o_alloc is not None and not bool(getattr(o_alloc, "onchip", False)):
+                    o_len = max(o_len, int(o_alloc.size_bytes))
+            occupied.append((o_lo, o_lo + dl.align_up_bytes(o_len, BUFFER_ALIGNMENT_BYTES)))
+        state_slot_bytes = dl.align_up_bytes(state_bytes, BUFFER_ALIGNMENT_BYTES)
+        shared_offset = _choose_shared_state_offset(
+            int(state_in_binding.arena_offset),
+            state_slot_bytes,
+            occupied,
+        )
+        state_in_spec["offset"] = int(shared_offset)
+        state_out_spec["offset"] = int(shared_offset)
+
+        state_io_rec = pp.V6IoRecord(
+            direction=int(IO_DIR_STATE_INOUT),
+            dtype=in_dt,
+            zp=int(state_in_binding.zp),
+            ndim=in_ndim,
+            arena_offset=int(shared_offset),
+            byte_size=int(state_bytes),
+            row_stride_bytes=int(logical_row_bytes),
+            scale=in_scale_f32,
+            shape0=int(state_in_binding.shape0),
+            shape1=int(state_in_binding.shape1),
+            shape2=int(state_in_binding.shape2),
+            shape3=int(state_in_binding.shape3),
+            name=str(state_in_binding.name) if str(state_in_binding.name) else state_in_onnx,
+            layout=int(IO_LAYOUT_RAW),
+            prepack_kind=int(IO_PREPACK_NONE),
+            prepack_pad_value=0,
+            prepack_flags=0,
+        )
+        # Interleave non-state INPUT/OUTPUT records around the single STATE_INOUT record so
+        # streaming decoders preserve exact ONNX input[] and output[] positional ordering.
+        ordered_io_records: list[pp.V6IoRecord] = []
+        for idx_i in range(state_in_idx):
+            ordered_io_records.append(pp.V6IoRecord.from_package_io_binding(in_bindings_seq[idx_i]))
+        for idx_o in range(state_out_idx):
+            ordered_io_records.append(pp.V6IoRecord.from_package_io_binding(out_bindings_seq[idx_o]))
+        ordered_io_records.append(state_io_rec)
+        for idx_i in range(state_in_idx + 1, len(in_bindings_seq)):
+            ordered_io_records.append(pp.V6IoRecord.from_package_io_binding(in_bindings_seq[idx_i]))
+        for idx_o in range(state_out_idx + 1, len(out_bindings_seq)):
+            ordered_io_records.append(pp.V6IoRecord.from_package_io_binding(out_bindings_seq[idx_o]))
+        pp.validate_v6_io_records_state_inout(ordered_io_records)
+
+        state_ctx = {
+            "in_idx": int(state_in_idx),
+            "out_idx": int(state_out_idx),
+            "in_act_idx": int(state_in_act_idx),
+            "out_act_idx": int(state_out_act_idx),
+            "in_ir": state_in_ir,
+            "out_ir": state_out_ir,
+            "in_onnx": state_in_onnx,
+            "out_onnx": state_out_onnx,
+            "shared_offset": int(shared_offset),
+            "byte_size": int(state_bytes),
+            "io_records": tuple(ordered_io_records),
+        }
 
     for info in layer_infos:
         for nm in info["input_names"]:
@@ -1931,7 +2288,8 @@ def layout_normalize_full(
     weights_region_size = dl.align_up_bytes(len(weights_blob), BUFFER_ALIGNMENT_BYTES)
     epilogue_region_size = dl.align_up_bytes(len(epilogue_blob), BUFFER_ALIGNMENT_BYTES)
     op_records_size = n_layers * pp.OP_RECORD_BYTES
-    io_records_size = len(io_bindings) * pp.V6_IO_RECORD_BYTES
+    io_record_count = len(state_ctx["io_records"]) if state_ctx is not None else len(io_bindings)
+    io_records_size = io_record_count * pp.V6_IO_RECORD_BYTES
     cursor = pp.CONSTANTS_HEADER_BYTES
     weights_offset = dl.align_up_bytes(cursor, BUFFER_ALIGNMENT_BYTES)
     cursor = weights_offset + weights_region_size
@@ -2081,7 +2439,11 @@ def layout_normalize_full(
     # Build normalized steps, GEMM payload blocks, OpRecords, and IO records.
     steps: list[NormalizedStep] = []
     params_bytes = bytearray(params_size)
-    io_records = tuple(pp.V6IoRecord.from_package_io_binding(b) for b in io_bindings)
+    io_records = (
+        state_ctx["io_records"]
+        if state_ctx is not None
+        else tuple(pp.V6IoRecord.from_package_io_binding(b) for b in io_bindings)
+    )
     io_records_bytes = pp.pack_v6_io_records(io_records)
     resolved_ddr_arena_slot = int(
         BUFFER_SLOT_ARENA_DDR if used_arena_ddr_slot else BUFFER_SLOT_ARENA
@@ -2130,6 +2492,24 @@ def layout_normalize_full(
         in_span = in_spans[0]
         in2_span = tensors[input2_idx].spans[0] if input2_idx is not None else None
         out_span = tensors[out_idx].spans[0]
+        if state_ctx is not None:
+            state_act_idxs = (int(state_ctx["in_act_idx"]), int(state_ctx["out_act_idx"]))
+            desc_updates: dict[str, int] = {}
+            if primary_idx in state_act_idxs and int(desc.in_arena_off) != int(in_span.byte_offset):
+                desc_updates["in_arena_off"] = int(in_span.byte_offset)
+            if (
+                input2_idx is not None
+                and in2_span is not None
+                and input2_idx in state_act_idxs
+                and (flags & int(LayerFlags.IM2COL_NEEDED)) == 0
+                and int(desc.in2_arena_off) != int(in2_span.byte_offset)
+            ):
+                desc_updates["in2_arena_off"] = int(in2_span.byte_offset)
+            if out_idx == int(state_ctx["out_act_idx"]) and int(desc.out_arena_off) != int(out_span.byte_offset):
+                desc_updates["out_arena_off"] = int(out_span.byte_offset)
+            if desc_updates:
+                desc = replace(desc, **desc_updates)
+                info["desc"] = desc
         w_span = tensors[w_idx].spans[0]
         e_span = tensors[e_idx].spans[0]
 
@@ -2460,7 +2840,7 @@ def layout_normalize_full(
         if int(spec["slot"]) == BUFFER_SLOT_INPUT:
             alloc = arena_plan.get(str(spec["ir_name"]))
             if alloc is not None and not bool(getattr(alloc, "onchip", False)):
-                alloc_end = int(alloc.offset) + int(alloc.size_bytes)
+                alloc_end = int(spec["offset"]) + int(alloc.size_bytes)
                 if alloc_end > slot_max[slot]:
                     slot_max[slot] = alloc_end
     intermediate_end = 0
@@ -2520,6 +2900,15 @@ def layout_normalize_full(
                 f"to {arena_size} to bound normalized tensor spans."
             )
         arena_slot_size = int(arena_size)
+    if state_ctx is not None:
+        state_req_arena = dl.align_up_bytes(
+            int(state_ctx["shared_offset"]) + int(state_ctx["byte_size"]),
+            BUFFER_ALIGNMENT_BYTES,
+        )
+        if state_req_arena > arena_size:
+            arena_size = int(state_req_arena)
+            if not (used_arena_ddr_slot or has_onchip_arena):
+                arena_slot_size = int(arena_size)
     input_slot_size = dl.align_up_bytes(slot_max[BUFFER_SLOT_INPUT], BUFFER_ALIGNMENT_BYTES) if slot_max[BUFFER_SLOT_INPUT] > 0 else 0
     output_slot_size = dl.align_up_bytes(slot_max[BUFFER_SLOT_OUTPUT], BUFFER_ALIGNMENT_BYTES) if slot_max[BUFFER_SLOT_OUTPUT] > 0 else 0
     buffer_sizes = [

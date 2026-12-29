@@ -2373,11 +2373,21 @@ def _unpack_weights_from_tiles(
 
 
 class _DualArena:
-    """Pairs simulated DDR Arena (`ddr`) with On-Chip Block-RAM Scratchpad (`onchip`)."""
+    """Pairs simulated DDR Arena (`ddr`) with On-Chip Block-RAM Scratchpad (`onchip`)
+    and optional isolated IO slot buffers (`input_ddr`, `output_ddr`) for `STATE_INOUT`."""
 
-    def __init__(self, ddr_bytes: int, onchip_bytes: int = 0):
-        self.ddr    = bytearray(max(64, int(ddr_bytes)))
-        self.onchip = bytearray(int(onchip_bytes)) if int(onchip_bytes) > 0 else bytearray()
+    def __init__(
+        self,
+        ddr_bytes: int,
+        onchip_bytes: int = 0,
+        *,
+        input_bytes: int | None = None,
+        output_bytes: int | None = None,
+    ):
+        self.ddr        = bytearray(max(64, int(ddr_bytes)))
+        self.onchip     = bytearray(int(onchip_bytes)) if int(onchip_bytes) > 0 else bytearray()
+        self.input_ddr  = bytearray(max(64, int(input_bytes))) if input_bytes is not None else self.ddr
+        self.output_ddr = bytearray(max(64, int(output_bytes))) if output_bytes is not None else self.ddr
 
     def __bytes__(self) -> bytes:
         return bytes(self.ddr)
@@ -2386,12 +2396,20 @@ class _DualArena:
         return len(self.ddr)
 
 
-def _arena_target(arena: bytearray | _DualArena, onchip: bool = False) -> bytearray:
+def _arena_target(
+    arena: bytearray | _DualArena,
+    onchip: bool = False,
+    slot: int | None = None,
+) -> bytearray:
     if isinstance(arena, _DualArena):
         if onchip:
             if len(arena.onchip) == 0:
                 raise ValueError("On-chip arena accessed when onchip_arena_bytes == 0.")
             return arena.onchip
+        if slot == 0:
+            return arena.input_ddr
+        if slot == 5:
+            return arena.output_ddr
         return arena.ddr
     return arena
 
@@ -2681,7 +2699,7 @@ def materialize_hw_input_buffer(
     scratch = np.full((layer.m_padded, layer.k_padded), k_pad_u8, dtype=np.uint8)
 
     in_rows = layer.in_h * layer.in_w
-    in_mem  = _arena_target(arena, layer.in_onchip)
+    in_mem  = _arena_target(arena, layer.in_onchip, slot=layer.input_slot)
     ddr_mem = _arena_target(arena, False)
     x_2d = _read_rows_2d(in_mem, layer.in_arena_off, in_rows, layer.in_c, s1_str, in_np_dt)
     x_nhwc = x_2d.reshape(layer.in_h, layer.in_w, layer.in_c)
@@ -3133,6 +3151,235 @@ class GoldenTileEmulator:
                             f"missing in target {hw_config.features_expr!r}."
                         )
 
+        self._init_state_inout_contract()
+
+    def _init_state_inout_contract(self) -> None:
+        """Validate v0 STATE_INOUT invariants and resolve shared-offset IN=OUT names."""
+        self.has_state_inout: bool = False
+        self.state_inout_record: _IoView | None = None
+        self.state_in_name: str | None = None
+        self.state_out_name: str | None = None
+        self.state_in_index: int | None = None
+        self.state_out_index: int | None = None
+        self.state_in_tensor_index: int | None = None
+        self.state_out_tensor_index: int | None = None
+        self.state_shape: tuple[int, ...] = ()
+
+        state_entries = [
+            (idx, b) for idx, b in enumerate(self.io_bindings)
+            if int(b.direction) == int(IO_DIR_STATE_INOUT)
+        ]
+        if not state_entries:
+            return
+        if len(state_entries) > 1:
+            raise ValueError(
+                f"STATE_INOUT v0 supports at most one STATE_INOUT IO record; found {len(state_entries)}."
+            )
+        rec_idx, s_rec = state_entries[0]
+        if int(s_rec.layout) != int(plan_gen.LP_IO_LAYOUT_RAW):
+            raise ValueError(
+                f"STATE_INOUT record '{s_rec.name}' must use native RAW layout, got layout={int(s_rec.layout)}."
+            )
+        if int(s_rec.prepack_kind) != int(plan_gen.LP_IO_PREPACK_NONE):
+            raise ValueError(
+                f"STATE_INOUT record '{s_rec.name}' must not use prepack (prepack_kind={int(s_rec.prepack_kind)})."
+            )
+        dt = int(s_rec.dtype)
+        if dt in (int(DType.INT4), int(DType.UINT4)):
+            raise ValueError(
+                f"STATE_INOUT record '{s_rec.name}' does not support packed 4-bit dtype {dt}."
+            )
+        np_dt = _np_dt(dt)
+        elem_b = int(np_dt.itemsize)
+        ndim = max(1, min(4, int(s_rec.ndim)))
+        shape = (int(s_rec.shape0), int(s_rec.shape1), int(s_rec.shape2), int(s_rec.shape3))[:ndim]
+        expected_elems = 1
+        for dim in shape:
+            if dim <= 0:
+                raise ValueError(f"STATE_INOUT record '{s_rec.name}' has invalid shape {shape}.")
+            expected_elems *= dim
+        expected_bytes = expected_elems * elem_b
+        if int(s_rec.byte_size) <= 0 or int(s_rec.byte_size) != expected_bytes:
+            raise ValueError(
+                f"STATE_INOUT record '{s_rec.name}' byte_size {int(s_rec.byte_size)} != {expected_bytes}."
+            )
+        if (int(s_rec.arena_offset) % int(LITENPU_ALIGN_BYTES)) != 0:
+            raise ValueError(
+                f"STATE_INOUT record '{s_rec.name}' arena_offset {int(s_rec.arena_offset)} "
+                f"is not {int(LITENPU_ALIGN_BYTES)}-byte aligned."
+            )
+        logical_row_bytes = int(shape[-1]) * elem_b
+        if int(s_rec.row_stride_bytes) != logical_row_bytes:
+            raise ValueError(
+                f"STATE_INOUT record '{s_rec.name}' must be contiguous RAW "
+                f"(row_stride_bytes={int(s_rec.row_stride_bytes)} != logical_row_bytes={logical_row_bytes})."
+            )
+
+        # Pure-HW plan requirement (zero CPU fallback / hybrid im2col layers).
+        for step_i, st in enumerate(self.steps):
+            if int(st.kind) != int(plan_gen.LP_STEP_KIND_COMPUTE_HW):
+                raise ValueError(
+                    f"STATE_INOUT v0 requires pure-HW plan; step {step_i} has kind={int(st.kind)}."
+                )
+        for ly_i, ly in enumerate(self.layers):
+            if (int(ly.flags) & int(LayerFlags.HW_ACCELERATED)) == 0:
+                raise ValueError(
+                    f"STATE_INOUT v0 requires pure-HW plan; layer {ly_i} is not HW_ACCELERATED."
+                )
+            if (int(ly.flags) & int(LayerFlags.IM2COL_NEEDED)) != 0:
+                raise ValueError(
+                    f"STATE_INOUT v0 requires pure-HW plan; layer {ly_i} requires CPU im2col prepass."
+                )
+
+        # Shared-offset IN=OUT tensor pair resolution across INPUT (slot 0) and OUTPUT (slot 5).
+        in_matches: list[int] = []
+        out_matches: list[int] = []
+        for t_idx, t in enumerate(self.tensors):
+            if len(t.spans) != 1:
+                continue
+            sp_slot, _sp_flags, sp_off, sp_len, _sp_res = t.spans[0]
+            if int(sp_off) != int(s_rec.arena_offset) or int(sp_len) != int(s_rec.byte_size):
+                continue
+            if 0 <= int(sp_slot) < len(self.buffers):
+                owner = int(self.buffers[int(sp_slot)].owner_class)
+                if owner == int(plan_gen.LP_BUFFER_OWNER_INPUT):
+                    in_matches.append(int(t_idx))
+                elif owner == int(plan_gen.LP_BUFFER_OWNER_OUTPUT):
+                    out_matches.append(int(t_idx))
+        if len(in_matches) != 1 or len(out_matches) != 1:
+            raise ValueError(
+                f"STATE_INOUT record '{s_rec.name}' at offset {int(s_rec.arena_offset)} must resolve "
+                f"uniquely to 1 INPUT tensor and 1 OUTPUT tensor (found in={in_matches}, out={out_matches})."
+            )
+        t_in_idx = in_matches[0]
+        t_out_idx = out_matches[0]
+        t_in = self.tensors[t_in_idx]
+        t_out = self.tensors[t_out_idx]
+        if int(t_in.dtype) != dt or int(t_out.dtype) != dt:
+            raise ValueError(
+                f"STATE_INOUT tensor dtype mismatch: in={int(t_in.dtype)}, out={int(t_out.dtype)}, rec={dt}."
+            )
+        if (
+            int(t_in.valid_m) != int(t_out.valid_m)
+            or int(t_in.valid_n) != int(t_out.valid_n)
+            or tuple(t_in.dims) != tuple(t_out.dims)
+        ):
+            raise ValueError(
+                f"STATE_INOUT tensor shape mismatch: in=({t_in.valid_m},{t_in.valid_n}), "
+                f"out=({t_out.valid_m},{t_out.valid_n})."
+            )
+        if (
+            int(t_in.layout_kind) != int(plan_gen.LP_LAYOUT_KIND_RAW)
+            or int(t_out.layout_kind) != int(plan_gen.LP_LAYOUT_KIND_RAW)
+        ):
+            raise ValueError(
+                f"STATE_INOUT tensors must use RAW layout_kind (0); "
+                f"got in={int(t_in.layout_kind)}, out={int(t_out.layout_kind)}."
+            )
+        if (
+            int(t_in.row_stride_bytes) != logical_row_bytes
+            or int(t_out.row_stride_bytes) != logical_row_bytes
+        ):
+            raise ValueError(
+                f"STATE_INOUT tensors must be contiguous RAW (stride={logical_row_bytes}); "
+                f"got in={int(t_in.row_stride_bytes)}, out={int(t_out.row_stride_bytes)}."
+            )
+
+        def _tensor_name(t_obj: _TensorView, fallback: str) -> str:
+            nr = int(t_obj.name_ref)
+            if nr != int(plan_gen.LP_NAME_REF_NONE) and 0 <= nr < len(self.names):
+                return str(self.names[nr])
+            return str(fallback)
+
+        self.has_state_inout = True
+        self.state_inout_record = s_rec
+        self.state_in_name = _tensor_name(t_in, s_rec.name)
+        self.state_out_name = _tensor_name(t_out, s_rec.name)
+        self.state_in_tensor_index = t_in_idx
+        self.state_out_tensor_index = t_out_idx
+        self.state_shape = shape
+        self.state_in_index = sum(
+            1 for i in range(rec_idx)
+            if int(self.io_bindings[i].direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+        )
+        self.state_out_index = sum(
+            1 for i in range(rec_idx)
+            if int(self.io_bindings[i].direction) in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)
+        )
+
+    @property
+    def state_inout_info(self) -> dict[str, object] | None:
+        if not self.has_state_inout or self.state_inout_record is None:
+            return None
+        s_rec = self.state_inout_record
+        return {
+            "io_record_name": str(s_rec.name),
+            "input_name": str(self.state_in_name),
+            "output_name": str(self.state_out_name),
+            "input_index": int(self.state_in_index) if self.state_in_index is not None else 0,
+            "output_index": int(self.state_out_index) if self.state_out_index is not None else 0,
+            "input_tensor_index": self.state_in_tensor_index,
+            "output_tensor_index": self.state_out_tensor_index,
+            "arena_offset": int(s_rec.arena_offset),
+            "byte_size": int(s_rec.byte_size),
+            "shape": tuple(self.state_shape),
+            "dtype": DType(int(s_rec.dtype)).name,
+        }
+
+    def _make_dual_arena(self) -> _DualArena:
+        if not self.has_state_inout:
+            return _DualArena(self.header.arena_bytes, self._effective_onchip_bytes())
+        in_cap = max(
+            int(self.header.arena_bytes),
+            int(self.buffers[0].size) if len(self.buffers) > 0 else 0,
+        )
+        out_cap = max(
+            int(self.header.arena_bytes),
+            int(self.buffers[5].size) if len(self.buffers) > 5 else 0,
+        )
+        return _DualArena(
+            self.header.arena_bytes,
+            self._effective_onchip_bytes(),
+            input_bytes=in_cap,
+            output_bytes=out_cap,
+        )
+
+    def _validate_state_input_array(self, arr_in: object, binding: _IoView) -> np.ndarray:
+        if isinstance(arr_in, (bytes, bytearray, memoryview)):
+            raw = bytes(arr_in)
+            if len(raw) != int(binding.byte_size):
+                raise ValueError(
+                    f"STATE_INOUT input '{self.state_in_name}' byte length mismatch: "
+                    f"expected {int(binding.byte_size)}, got {len(raw)}."
+                )
+            return np.frombuffer(raw, dtype=np.uint8)
+        arr = np.asarray(arr_in)
+        expected_dt = _np_dt(int(binding.dtype))
+        if arr.dtype != expected_dt:
+            raise ValueError(
+                f"STATE_INOUT input '{self.state_in_name}' dtype mismatch: "
+                f"expected {expected_dt}, got {arr.dtype}."
+            )
+        expected_shape = tuple(self.state_shape)
+        expected_elems = int(np.prod(expected_shape)) if expected_shape else 0
+        t_in = self.tensors[self.state_in_tensor_index] if self.state_in_tensor_index is not None else None
+        allowed_shapes = {expected_shape, (expected_elems,)}
+        if t_in is not None:
+            allowed_shapes.add((int(t_in.valid_m), int(t_in.valid_n)))
+            allowed_shapes.add((int(t_in.valid_m), 1, int(t_in.valid_n)))
+            allowed_shapes.add((1, int(t_in.valid_m), int(t_in.valid_n)))
+        if tuple(arr.shape) not in allowed_shapes:
+            raise ValueError(
+                f"STATE_INOUT input '{self.state_in_name}' shape mismatch: "
+                f"expected {expected_shape}, got {tuple(arr.shape)}."
+            )
+        if arr.nbytes != int(binding.byte_size):
+            raise ValueError(
+                f"STATE_INOUT input '{self.state_in_name}' byte length mismatch: "
+                f"expected {int(binding.byte_size)}, got {arr.nbytes}."
+            )
+        return np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
+
     def _effective_hw_config(self) -> HardwareConfig:
         if self.hw_config is not None:
             return self.hw_config
@@ -3186,10 +3433,23 @@ class GoldenTileEmulator:
         max_k_chunk: int | None = None,
     ) -> np.ndarray | tuple[np.ndarray, bytearray]:
         """Execute all layers in topological order inside a simulated physical DDR arena."""
-        in_arena, in_off = self._prepack_primary_input(input_q)
+        if self.has_state_inout:
+            in_bindings = [
+                b for b in self.io_bindings
+                if int(b.direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+            ]
+            if len(in_bindings) != 1:
+                raise ValueError(
+                    f"STATE_INOUT package has {len(in_bindings)} inputs (missing state/input binding); "
+                    "use run_multi() to bind all inputs including the state tensor."
+                )
+            s_raw = self._validate_state_input_array(input_q, in_bindings[0])
+            in_arena, in_off = s_raw.tobytes(), int(in_bindings[0].arena_offset)
+        else:
+            in_arena, in_off = self._prepack_primary_input(input_q)
 
-        dual_arena = _DualArena(self.header.arena_bytes, self._effective_onchip_bytes())
-        _write_blob(dual_arena, in_off, in_arena)
+        dual_arena = self._make_dual_arena()
+        _write_blob(_arena_target(dual_arena, False, slot=0), in_off, in_arena)
 
         prev_k_chunk = self.max_k_chunk
         if max_k_chunk is not None:
@@ -3207,22 +3467,25 @@ class GoldenTileEmulator:
         self.last_onchip_arena = dual_arena.onchip
         out_np_dt = _np_dt(self.header.output_dtype)
         out_buf = np.frombuffer(
-            dual_arena.ddr,
+            _arena_target(dual_arena, False, slot=5),
             dtype=out_np_dt,
             count=self.header.output_bytes // out_np_dt.itemsize,
             offset=self.header.output_offset,
         ).copy()
-        prod_layer = next(
-            (
-                ly for ly in reversed(self.layers)
-                if not ly.out_onchip and ly.op_type != int(OpType.NOP) and int(ly.out_arena_off) == int(self.header.output_offset)
-            ),
-            self.layers[-1] if self.layers else None,
-        )
-        if prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * out_np_dt.itemsize) == self.header.output_bytes:
-            out_shaped = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
+        if self.has_state_inout and self.state_shape:
+            out_shaped = out_buf.reshape(self.state_shape)
         else:
-            out_shaped = out_buf
+            prod_layer = next(
+                (
+                    ly for ly in reversed(self.layers)
+                    if not ly.out_onchip and ly.op_type != int(OpType.NOP) and int(ly.out_arena_off) == int(self.header.output_offset)
+                ),
+                self.layers[-1] if self.layers else None,
+            )
+            if prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * out_np_dt.itemsize) == self.header.output_bytes:
+                out_shaped = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
+            else:
+                out_shaped = out_buf
 
         if return_arena:
             return out_shaped, dual_arena.ddr
@@ -3257,26 +3520,69 @@ class GoldenTileEmulator:
         else:
             if len(inputs) != len(in_bindings):
                 raise ValueError(f"Expected {len(in_bindings)} positional inputs, got {len(inputs)}.")
-            in_map = {b.name: arr for b, arr in zip(in_bindings, inputs)}
-
-        dual_arena = _DualArena(self.header.arena_bytes, self._effective_onchip_bytes())
-        for b in in_bindings:
-            if b.name in in_map:
-                arr_in = in_map[b.name]
-            elif len(in_bindings) == 1 and len(in_map) == 1:
-                arr_in = next(iter(in_map.values()))
-            else:
-                raise KeyError(f"Missing required input '{b.name}' for package.")
-            in_raw = np.ascontiguousarray(arr_in).view(np.uint8).reshape(-1)
-            if in_raw.nbytes != b.byte_size:
-                raise ValueError(
-                    f"Input '{b.name}' byte length mismatch: expected {b.byte_size}, got {in_raw.nbytes}."
+            in_map = {}
+            for b, arr in zip(in_bindings, inputs):
+                key_name = (
+                    self.state_in_name
+                    if (int(b.direction) == int(IO_DIR_STATE_INOUT) and self.state_in_name)
+                    else b.name
                 )
-            if io_binding_requires_prepack(b):
-                in_arena = prepack_io_bytes(b, in_raw)
-            else:
+                in_map[key_name] = arr
+
+        dual_arena = self._make_dual_arena()
+        in_slot_mem = _arena_target(dual_arena, False, slot=0)
+        consumed_keys: set[str] = set()
+        for b in in_bindings:
+            is_state_b = int(b.direction) == int(IO_DIR_STATE_INOUT)
+            if is_state_b:
+                cand_names: list[str] = []
+                if self.state_in_name:
+                    cand_names.append(self.state_in_name)
+                if b.name and b.name not in cand_names:
+                    cand_names.append(b.name)
+                matched = [k for k in cand_names if k in in_map]
+                if len(matched) > 1:
+                    raise ValueError(
+                        f"Duplicate STATE_INOUT input bindings provided for {matched!r}."
+                    )
+                if len(matched) == 1:
+                    consumed_keys.add(matched[0])
+                    arr_in = in_map[matched[0]]
+                elif len(in_bindings) == 1 and len(in_map) == 1 and not isinstance(inputs, dict):
+                    only_k = next(iter(in_map.keys()))
+                    consumed_keys.add(only_k)
+                    arr_in = in_map[only_k]
+                else:
+                    raise KeyError(
+                        f"Missing required STATE_INOUT input '{self.state_in_name or b.name}' for package."
+                    )
+                in_raw = self._validate_state_input_array(arr_in, b)
                 in_arena = in_raw.tobytes()
-            _write_blob(dual_arena, b.arena_offset, in_arena)
+            else:
+                if b.name in in_map:
+                    consumed_keys.add(b.name)
+                    arr_in = in_map[b.name]
+                elif len(in_bindings) == 1 and len(in_map) == 1:
+                    only_k = next(iter(in_map.keys()))
+                    consumed_keys.add(only_k)
+                    arr_in = in_map[only_k]
+                else:
+                    raise KeyError(f"Missing required input '{b.name}' for package.")
+                in_raw = np.ascontiguousarray(arr_in).view(np.uint8).reshape(-1)
+                if in_raw.nbytes != b.byte_size:
+                    raise ValueError(
+                        f"Input '{b.name}' byte length mismatch: expected {b.byte_size}, got {in_raw.nbytes}."
+                    )
+                if io_binding_requires_prepack(b):
+                    in_arena = prepack_io_bytes(b, in_raw)
+                else:
+                    in_arena = in_raw.tobytes()
+            _write_blob(in_slot_mem, b.arena_offset, in_arena)
+
+        if self.has_state_inout and isinstance(inputs, dict):
+            extra_keys = sorted(set(in_map.keys()) - consumed_keys)
+            if extra_keys:
+                raise KeyError(f"Unknown input binding(s) for STATE_INOUT package: {extra_keys!r}.")
 
         prev_k_chunk = self.max_k_chunk
         if max_k_chunk is not None:
@@ -3292,6 +3598,7 @@ class GoldenTileEmulator:
             self.max_k_chunk = prev_k_chunk
 
         self.last_onchip_arena = dual_arena.onchip
+        out_slot_mem = _arena_target(dual_arena, False, slot=5)
         alias_counts: dict[int, int] = {}
         for ob in out_bindings:
             off = int(ob.arena_offset)
@@ -3299,42 +3606,51 @@ class GoldenTileEmulator:
 
         outputs: dict[str, np.ndarray] = {}
         for idx, ob in enumerate(out_bindings):
+            is_state_out = int(ob.direction) == int(IO_DIR_STATE_INOUT)
             out_np_dt = _np_dt(ob.dtype)
             elem_b    = int(out_np_dt.itemsize)
             out_buf = np.frombuffer(
-                dual_arena.ddr,
+                out_slot_mem,
                 dtype=out_np_dt,
                 count=ob.byte_size // elem_b,
                 offset=ob.arena_offset,
             ).copy()
-            c_hint = (int(ob.row_stride_bytes) // elem_b) if (
-                int(ob.row_stride_bytes) >= elem_b and (int(ob.row_stride_bytes) % elem_b) == 0
-            ) else 0
-            prod_layer = next(
-                (
-                    ly for ly in reversed(self.layers)
-                    if (not ly.out_onchip) and
-                    ly.op_type != int(OpType.NOP) and
-                    int(ly.out_arena_off) == int(ob.arena_offset) and
-                    (c_hint == 0 or int(ly.out_c) == c_hint)
-                ),
-                None,
-            )
-            if (
-                alias_counts.get(int(ob.arena_offset), 0) <= 1 and
-                prod_layer is not None and
-                (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * elem_b) == ob.byte_size
-            ):
-                out_arr = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
+            if is_state_out and self.state_shape:
+                out_arr = out_buf.reshape(self.state_shape)
+                out_key = (
+                    self.state_out_name
+                    if self.state_out_name
+                    else (ob.name if ob.name else (f"output_{idx}" if len(out_bindings) > 1 else "output"))
+                )
             else:
-                ob_shp = _nhwc_shape_from_io_binding(ob, elem_b)
-                if ob_shp is not None:
-                    out_arr = out_buf.reshape(ob_shp)
-                elif prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * elem_b) == ob.byte_size:
+                c_hint = (int(ob.row_stride_bytes) // elem_b) if (
+                    int(ob.row_stride_bytes) >= elem_b and (int(ob.row_stride_bytes) % elem_b) == 0
+                ) else 0
+                prod_layer = next(
+                    (
+                        ly for ly in reversed(self.layers)
+                        if (not ly.out_onchip) and
+                        ly.op_type != int(OpType.NOP) and
+                        int(ly.out_arena_off) == int(ob.arena_offset) and
+                        (c_hint == 0 or int(ly.out_c) == c_hint)
+                    ),
+                    None,
+                )
+                if (
+                    alias_counts.get(int(ob.arena_offset), 0) <= 1 and
+                    prod_layer is not None and
+                    (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * elem_b) == ob.byte_size
+                ):
                     out_arr = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
                 else:
-                    out_arr = out_buf
-            out_key = ob.name if ob.name else (f"output_{idx}" if len(out_bindings) > 1 else "output")
+                    ob_shp = _nhwc_shape_from_io_binding(ob, elem_b)
+                    if ob_shp is not None:
+                        out_arr = out_buf.reshape(ob_shp)
+                    elif prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * elem_b) == ob.byte_size:
+                        out_arr = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
+                    else:
+                        out_arr = out_buf
+                out_key = ob.name if ob.name else (f"output_{idx}" if len(out_bindings) > 1 else "output")
             outputs[out_key] = out_arr
 
         if return_arena:
@@ -3351,9 +3667,9 @@ class GoldenTileEmulator:
         s2_str = _src2_stride(layer, tn)
         dst_str = _dst_stride(layer, tn)
         out_np_dt = _np_dt(layer.out_dtype_code)
-        in_mem  = _arena_target(arena, layer.in_onchip)
-        in2_mem = _arena_target(arena, layer.in2_onchip)
-        out_mem = _arena_target(arena, layer.out_onchip)
+        in_mem  = _arena_target(arena, layer.in_onchip, slot=layer.input_slot)
+        in2_mem = _arena_target(arena, layer.in2_onchip, slot=layer.input2_slot)
+        out_mem = _arena_target(arena, layer.out_onchip, slot=layer.output_slot)
         ddr_mem = _arena_target(arena, False)
 
         if op in (OpType.GEMM, OpType.CONV2D) and (LayerFlags.HW_ACCELERATED in flags):
@@ -4940,7 +5256,7 @@ def export_golden_tile_vectors(
     g = n_tile // n_tiles_g
     nt_in_g = n_tile % n_tiles_g
 
-    in_mem = _arena_target(arena, layer.in_onchip)
+    in_mem = _arena_target(arena, layer.in_onchip, slot=layer.input_slot)
     if LayerFlags.IM2COL_NEEDED in flags:
         group_scratch_bytes = int(layer.m_padded) * int(layer.k_padded)
         for gi in range(groups):

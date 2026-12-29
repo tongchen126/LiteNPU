@@ -177,6 +177,18 @@ class MockPlanResult:
     def output_bytes(self) -> bytes:
         return _array_raw_bytes(self.output)
 
+    @property
+    def output_by_name(self) -> dict[str, np.ndarray]:
+        out: dict[str, np.ndarray] = {}
+        for idx, arr in self.output_by_tensor_index.items():
+            t = self.parsed.tensors[int(idx)]
+            if int(t.name_ref) != int(ps.NAME_REF_NONE) and int(t.name_ref) < len(self.parsed.names):
+                key = str(self.parsed.names[int(t.name_ref)])
+            else:
+                key = f"output_{idx}"
+            out[key] = arr
+        return out
+
 
 @dataclass(frozen=True)
 class SyntheticGemmPackage:
@@ -222,6 +234,7 @@ class _Lcp2Info:
     regions:       dict[str, bytes]
     op_records:    tuple[pp.OpRecord, ...]
     io_records:    tuple[pp.V6IoRecord, ...]
+    state_inout:   dict[str, Any] | None = None
 
 
 # Constants & Low-Level Helpers -------------------------------------------------------------------
@@ -399,6 +412,137 @@ def _validate_lcp2_package(parsed: ps.ParsedPackage) -> _Lcp2Info:
                     index=idx,
                 )
 
+    state_inout_meta: dict[str, Any] | None = None
+    state_entries = [
+        (idx, rec) for idx, rec in enumerate(io_records)
+        if int(rec.direction) == int(IO_DIR_STATE_INOUT)
+    ]
+    if len(state_entries) > 1:
+        _fail_plan(
+            ps.LP_ERR_BAD_PLAN,
+            f"STATE_INOUT v0 supports at most one STATE_INOUT IO record; found {len(state_entries)}",
+            state_io_count=len(state_entries),
+        )
+    if len(state_entries) == 1:
+        rec_idx, s_rec = state_entries[0]
+        try:
+            pp.validate_v6_io_records_state_inout(io_records)
+        except ValueError as exc:
+            _fail_plan(ps.LP_ERR_BAD_PLAN, str(exc), io_record_index=rec_idx)
+        for s_idx, step in enumerate(parsed.steps):
+            if int(step.kind) != int(ps.StepKind.COMPUTE_HW):
+                _fail_plan(
+                    ps.LP_ERR_UNSUPPORTED_OP,
+                    f"STATE_INOUT v0 requires pure-HW plan; step {s_idx} has kind {int(step.kind)}",
+                    step=s_idx,
+                )
+        for r_idx, op_rec in enumerate(op_records):
+            if (int(op_rec.layer_flags) & int(LayerFlags.HW_ACCELERATED)) == 0:
+                _fail_plan(
+                    ps.LP_ERR_UNSUPPORTED_OP,
+                    f"STATE_INOUT v0 requires pure-HW plan; step {r_idx} is not HW_ACCELERATED",
+                    step=r_idx,
+                )
+            if (int(op_rec.layer_flags) & int(LayerFlags.IM2COL_NEEDED)) != 0:
+                _fail_plan(
+                    ps.LP_ERR_UNSUPPORTED_OP,
+                    f"STATE_INOUT v0 requires pure-HW plan; step {r_idx} requires CPU im2col prepass",
+                    step=r_idx,
+                )
+        in_matches = []
+        out_matches = []
+        for t_idx, t in enumerate(parsed.tensors):
+            if len(t.spans) != 1:
+                continue
+            sp = t.spans[0]
+            if int(sp.byte_offset) != int(s_rec.arena_offset) or int(sp.byte_len) != int(s_rec.byte_size):
+                continue
+            slot = int(sp.buffer_slot)
+            if 0 <= slot < len(parsed.buffers):
+                owner = int(parsed.buffers[slot].owner_class)
+                if owner == int(ps.BufferOwner.INPUT):
+                    in_matches.append(int(t_idx))
+                elif owner == int(ps.BufferOwner.OUTPUT):
+                    out_matches.append(int(t_idx))
+        if len(in_matches) != 1 or len(out_matches) != 1:
+            _fail_plan(
+                ps.LP_ERR_BAD_PLAN,
+                (
+                    f"STATE_INOUT record '{s_rec.name}' at offset {int(s_rec.arena_offset)} must "
+                    f"resolve uniquely to 1 INPUT and 1 OUTPUT tensor (found in={in_matches}, out={out_matches})"
+                ),
+                io_record_index=rec_idx,
+            )
+        t_in_idx = in_matches[0]
+        t_out_idx = out_matches[0]
+        t_in = parsed.tensors[t_in_idx]
+        t_out = parsed.tensors[t_out_idx]
+        if int(t_in.dtype) != int(s_rec.dtype) or int(t_out.dtype) != int(s_rec.dtype):
+            _fail_plan(
+                ps.LP_ERR_BAD_PLAN,
+                f"STATE_INOUT tensor dtype mismatch: in={int(t_in.dtype)}, out={int(t_out.dtype)}, rec={int(s_rec.dtype)}",
+                io_record_index=rec_idx,
+            )
+        if (
+            int(t_in.valid_m) != int(t_out.valid_m)
+            or int(t_in.valid_n) != int(t_out.valid_n)
+            or tuple(t_in.dims) != tuple(t_out.dims)
+        ):
+            _fail_plan(
+                ps.LP_ERR_BAD_PLAN,
+                f"STATE_INOUT tensor shape mismatch: in=({t_in.valid_m},{t_in.valid_n}), out=({t_out.valid_m},{t_out.valid_n})",
+                io_record_index=rec_idx,
+            )
+        if (
+            int(t_in.layout_kind) != int(ps.LayoutKind.RAW)
+            or int(t_out.layout_kind) != int(ps.LayoutKind.RAW)
+        ):
+            _fail_plan(
+                ps.LP_ERR_BAD_PLAN,
+                f"STATE_INOUT tensors must use RAW layout_kind (0); got in={int(t_in.layout_kind)}, out={int(t_out.layout_kind)}",
+                io_record_index=rec_idx,
+            )
+        if (
+            int(t_in.row_stride_bytes) != int(s_rec.row_stride_bytes)
+            or int(t_out.row_stride_bytes) != int(s_rec.row_stride_bytes)
+        ):
+            _fail_plan(
+                ps.LP_ERR_BAD_PLAN,
+                f"STATE_INOUT tensors must match contiguous row_stride_bytes {int(s_rec.row_stride_bytes)}",
+                io_record_index=rec_idx,
+            )
+
+        def _t_name(t_obj: ps.TensorDesc, fallback: str) -> str:
+            nr = int(t_obj.name_ref)
+            if nr != int(ps.NAME_REF_NONE) and 0 <= nr < len(parsed.names):
+                return str(parsed.names[nr])
+            return str(fallback)
+
+        ndim_s = max(1, min(4, int(s_rec.ndim)))
+        shape_s = (int(s_rec.shape0), int(s_rec.shape1), int(s_rec.shape2), int(s_rec.shape3))[:ndim_s]
+        state_inout_meta = {
+            "io_record_index": int(rec_idx),
+            "io_record_name": str(s_rec.name),
+            "input_name": _t_name(t_in, str(s_rec.name)),
+            "output_name": _t_name(t_out, str(s_rec.name)),
+            "input_index": sum(
+                1 for i in range(rec_idx)
+                if int(io_records[i].direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+            ),
+            "output_index": sum(
+                1 for i in range(rec_idx)
+                if int(io_records[i].direction) in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)
+            ),
+            "input_tensor_index": int(t_in_idx),
+            "output_tensor_index": int(t_out_idx),
+            "input_slot": int(t_in.spans[0].buffer_slot),
+            "output_slot": int(t_out.spans[0].buffer_slot),
+            "arena_offset": int(s_rec.arena_offset),
+            "byte_size": int(s_rec.byte_size),
+            "shape": [int(d) for d in shape_s],
+            "dtype": DType(int(s_rec.dtype)).name,
+        }
+
     # Per-step payload mapping validation (WP3A/3B frozen contract).
     step_count = len(parsed.steps)
     for idx, step in enumerate(parsed.steps):
@@ -459,7 +603,13 @@ def _validate_lcp2_package(parsed: ps.ParsedPackage) -> _Lcp2Info:
                     expected_offset=expected_off,
                     expected_size=int(pp.OP_RECORD_BYTES),
                 )
-    return _Lcp2Info(header=hdr, regions=regions, op_records=op_records, io_records=io_records)
+    return _Lcp2Info(
+        header=hdr,
+        regions=regions,
+        op_records=op_records,
+        io_records=io_records,
+        state_inout=state_inout_meta,
+    )
 
 
 # Package Loading / Validation --------------------------------------------------------------------
@@ -3945,6 +4095,9 @@ def _bind_inputs(
             t = parsed.tensors[idx]
             if int(t.name_ref) != int(ps.NAME_REF_NONE) and int(t.name_ref) < len(parsed.names):
                 name_to_idx[parsed.names[int(t.name_ref)]] = idx
+            b_name = str(idx_to_binding[int(idx)].name)
+            if b_name and b_name not in name_to_idx:
+                name_to_idx[b_name] = idx
         for key, val in inputs.items():
             if isinstance(key, (int, np.integer)) and not isinstance(key, bool):
                 idx = int(key)
@@ -3961,6 +4114,10 @@ def _bind_inputs(
                     )
             else:
                 raise MockPlanRuntimeError(f"Unsupported inputs key {key!r}.")
+            if idx in mapping:
+                raise MockPlanRuntimeError(
+                    f"Duplicate input binding provided for input tensor {idx} (key {key!r})."
+                )
             mapping[idx] = val
     elif isinstance(inputs, (list, tuple)) and len(input_indices) > 1 and not all(
         isinstance(v, (int, float, np.integer, np.floating)) for v in inputs
@@ -3985,10 +4142,39 @@ def _bind_inputs(
     for idx, val in mapping.items():
         binding = idx_to_binding[int(idx)]
         slot = _io_binding_slot_for_tensor(parsed, int(idx), role="input")
+        is_state_in = int(binding.direction) == int(IO_DIR_STATE_INOUT)
         if isinstance(val, (bytes, bytearray, memoryview)):
             raw = bytes(val)
         else:
             arr = np.asarray(val)
+            if is_state_in:
+                expected_np_dt = _np_dtype_from_code(int(binding.dtype), where=f"state input {idx}")
+                if arr.dtype != expected_np_dt:
+                    raise MockPlanRuntimeError(
+                        f"STATE_INOUT input tensor {idx} dtype mismatch: "
+                        f"expected {expected_np_dt}, got {arr.dtype}."
+                    )
+                ndim_s = max(1, min(4, int(binding.ndim)))
+                expected_shape = (
+                    int(binding.shape0),
+                    int(binding.shape1),
+                    int(binding.shape2),
+                    int(binding.shape3),
+                )[:ndim_s]
+                expected_elems = int(np.prod(expected_shape))
+                t_in = parsed.tensors[int(idx)]
+                allowed_shapes = {
+                    expected_shape,
+                    (expected_elems,),
+                    (int(t_in.valid_m), int(t_in.valid_n)),
+                    (int(t_in.valid_m), 1, int(t_in.valid_n)),
+                    (1, int(t_in.valid_m), int(t_in.valid_n)),
+                }
+                if tuple(arr.shape) not in allowed_shapes:
+                    raise MockPlanRuntimeError(
+                        f"STATE_INOUT input tensor {idx} shape mismatch: "
+                        f"expected {expected_shape}, got {tuple(arr.shape)}."
+                    )
             raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1).tobytes()
         logical = int(binding.byte_size)
         prepack = io_binding_requires_prepack(binding)
@@ -4144,6 +4330,7 @@ def run_mock_plan(
         "op_record_count": len(lcp2.op_records),
         "io_record_count": len(lcp2.io_records),
         "io_records": [rec.to_dict() for rec in lcp2.io_records],
+        "state_inout": lcp2.state_inout,
         "constants_header": lcp2.header.to_dict(),
         "input_tensor_indices": [int(i) for i in plan_input_tensor_indices(parsed)],
         "output_tensor_indices": [int(i) for i in output_indices],

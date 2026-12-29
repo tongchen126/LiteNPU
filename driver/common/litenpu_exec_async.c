@@ -41,6 +41,32 @@ static bool sess_async_mem_kind_is_device_resident(litenpu_mem_kind_t kind)
            (kind == LITENPU_MEM_KIND_IMPORTED_DMABUF);
 }
 
+static bool sess_async_model_has_state_inout(const litenpu_runner_t *runner)
+{
+    uint32_t i;
+    uint32_t n_in;
+    uint32_t n_out;
+
+    if (runner == NULL) {
+        return false;
+    }
+    n_in = litenpu_runner_num_inputs(runner);
+    for (i = 0u; i < n_in; ++i) {
+        const litenpu_io_info_t *info = ltr_runner_input_info(runner, i);
+        if (info != NULL && info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            return true;
+        }
+    }
+    n_out = litenpu_runner_num_outputs(runner);
+    for (i = 0u; i < n_out; ++i) {
+        const litenpu_io_info_t *info = ltr_runner_output_info(runner, i);
+        if (info != NULL && info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool sess_async_views_have_device_resident(
     const litenpu_tensor_view_t *inputs,
     uint32_t                     num_in,
@@ -672,6 +698,15 @@ int sess_run_async_locked(
     if (num_in != litenpu_model_num_inputs(model) || num_out != litenpu_model_num_outputs(model)) {
         litenpu_exec_error_session_set(core, "Input/output tensor count mismatch", LITENPU_ERR_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
+    }
+    if (sess_async_model_has_state_inout(runner)) {
+        litenpu_exec_error_session_set(
+            core,
+            batch_mode
+                ? "STATE_INOUT v0 does not support batch execution (synchronous run only)"
+                : "STATE_INOUT v0 does not support async or batch execution (synchronous run only)",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
 
     for (i = 0u; i < st->async_slot_cap; ++i) {

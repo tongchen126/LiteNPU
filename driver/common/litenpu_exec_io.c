@@ -104,6 +104,151 @@ static int sess_check_device_resident_plan(
     return LITENPU_OK;
 }
 
+static int sess_check_state_inout_plan(
+    litenpu_exec_core_t    *core,
+    const litenpu_runner_t *runner)
+{
+    uint32_t cpu_layers = 0u;
+
+    if (runner == NULL) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT binding requires initialized runner",
+            LITENPU_ERR_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    (void)litenpu_runner_get_pkg_summary(runner, NULL, NULL, &cpu_layers, NULL);
+    if (litenpu_runner_forces_cpu(runner) || cpu_layers > 0u) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT v0 unsupported on CPU fallback or FORCE_CPU model",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (!litenpu_runner_is_pure_hw_single_seg(runner)) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT v0 requires pure-HW single-segment plan (no CPU fallback or layout stages)",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    return LITENPU_OK;
+}
+
+static int sess_admit_state_inout_pair(
+    litenpu_exec_core_t         *core,
+    const litenpu_runner_t      *runner,
+    const litenpu_runner_in_t   *run_ins,
+    uint32_t                     num_in,
+    const litenpu_runner_out_t  *run_outs,
+    uint32_t                     num_out)
+{
+    uint32_t state_in_count = 0u;
+    uint32_t state_out_count = 0u;
+    uint32_t state_in_idx = 0u;
+    uint32_t state_out_idx = 0u;
+    const litenpu_io_info_t *in_info;
+    const litenpu_io_info_t *out_info;
+    const litenpu_bo_t      *in_bo;
+    const litenpu_bo_t      *out_bo;
+    uint32_t i;
+
+    for (i = 0u; i < num_in; ++i) {
+        const litenpu_io_info_t *info = ltr_runner_input_info(runner, i);
+        if (info != NULL && info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            if (state_in_count == 0u) {
+                state_in_idx = i;
+            }
+            state_in_count += 1u;
+        }
+    }
+    for (i = 0u; i < num_out; ++i) {
+        const litenpu_io_info_t *info = ltr_runner_output_info(runner, i);
+        if (info != NULL && info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            if (state_out_count == 0u) {
+                state_out_idx = i;
+            }
+            state_out_count += 1u;
+        }
+    }
+    if (state_in_count == 0u && state_out_count == 0u) {
+        return LITENPU_OK;
+    }
+    if (state_in_count != 1u || state_out_count != 1u) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT v0 supports exactly one state pair",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    in_info  = ltr_runner_input_info(runner, state_in_idx);
+    out_info = ltr_runner_output_info(runner, state_out_idx);
+    in_bo    = run_ins[state_in_idx].bo_opt;
+    out_bo   = run_outs[state_out_idx].bo_opt;
+    if (in_info == NULL || out_info == NULL || in_bo == NULL || out_bo == NULL) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT v0 requires HOST_VISIBLE BOs for both state_in and state_out",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (litenpu_bo_memory_kind(in_bo) != LITENPU_MEM_KIND_HOST_VISIBLE ||
+        litenpu_bo_memory_kind(out_bo) != LITENPU_MEM_KIND_HOST_VISIBLE ||
+        litenpu_bo_is_imported(in_bo) ||
+        litenpu_bo_is_imported(out_bo) ||
+        in_bo->host_ptr == NULL ||
+        out_bo->host_ptr == NULL) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT v0 requires non-imported HOST_VISIBLE BOs with non-NULL host_ptr",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (runner_bo_ranges_overlap(in_bo, (uint64_t)in_info->byte_size,
+                                 out_bo, (uint64_t)out_info->byte_size)) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT state_in and state_out BO ranges overlap (in-place overlap forbidden in v0)",
+            LITENPU_ERR_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    for (i = 0u; i < num_in; ++i) {
+        if (i == state_in_idx || run_ins[i].bo_opt == NULL) {
+            continue;
+        }
+        if (runner_bo_ranges_overlap(run_ins[i].bo_opt,
+                                     (uint64_t)run_ins[i].byte_size,
+                                     out_bo, (uint64_t)out_info->byte_size)) {
+            litenpu_exec_error_session_set(
+                core,
+                "STATE_INOUT state_out BO range overlaps another input BO",
+                LITENPU_ERR_INVALID_ARG);
+            return LITENPU_ERR_INVALID_ARG;
+        }
+    }
+    for (i = 0u; i < num_out; ++i) {
+        const litenpu_io_info_t *oinfo;
+        if (i == state_out_idx || run_outs[i].bo_opt == NULL) {
+            continue;
+        }
+        oinfo = ltr_runner_output_info(runner, i);
+        if (oinfo != NULL &&
+            (runner_bo_ranges_overlap(run_outs[i].bo_opt,
+                                      (uint64_t)oinfo->byte_size,
+                                      in_bo, (uint64_t)in_info->byte_size) ||
+             runner_bo_ranges_overlap(run_outs[i].bo_opt,
+                                      (uint64_t)oinfo->byte_size,
+                                      out_bo, (uint64_t)out_info->byte_size))) {
+            litenpu_exec_error_session_set(
+                core,
+                "STATE_INOUT BO range overlaps another output BO",
+                LITENPU_ERR_INVALID_ARG);
+            return LITENPU_ERR_INVALID_ARG;
+        }
+    }
+    return LITENPU_OK;
+}
+
 /* Cross-helper forward declarations within the IO owner. */
 static size_t sess_dyn_io_res_offset(size_t io_count, size_t desc_bytes);
 static void sess_release_io_res_list(
@@ -1415,6 +1560,8 @@ static int sess_prepare_input_binding(
         io_res->layout_xform == (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE) {
         litenpu_mem_kind_t        bo_kind = litenpu_bo_memory_kind(in_view->bo);
         bool                      is_dev_res = sess_mem_kind_is_device_resident(bo_kind);
+        bool                      is_state_inout =
+            (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
         litenpu_liveness_result_t lv;
         litenpu_bo_t             *eff_bo;
 
@@ -1424,10 +1571,16 @@ static int sess_prepare_input_binding(
                 return rc;
             }
         }
+        if (is_state_inout) {
+            rc = sess_check_state_inout_plan(core, runner);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        }
         if (!sess_eval_direct_liveness(core, 0u, io_idx, in_view, info, io_res,
-                                       false, !is_dev_res, &lv)) {
+                                       false, !(is_dev_res || is_state_inout), &lv)) {
             int lrc = litenpu_liveness_reason_rc(lv.reason_code);
-            if (is_dev_res &&
+            if ((is_dev_res || is_state_inout) &&
                 (lrc == LITENPU_OK || lrc == LITENPU_ERR_BAD_PLAN)) {
                 lrc = LITENPU_ERR_UNSUPPORTED_OP;
             }
@@ -1435,6 +1588,16 @@ static int sess_prepare_input_binding(
                                                    : "Direct input BO rejected by liveness",
                            lrc != LITENPU_OK ? lrc : LITENPU_ERR_UNSUPPORTED_OP);
             return (lrc != LITENPU_OK) ? lrc : LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (is_state_inout &&
+            ((lv.flags & (uint32_t)LITENPU_LIVENESS_FLAG_STATE_INOUT) == 0u ||
+             lv.reason_code != (int)LITENPU_LIVENESS_REASON_OK)) {
+            litenpu_exec_error_session_set(
+                core,
+                lv.reason != NULL ? lv.reason
+                                  : "STATE_INOUT input binding failed static liveness admission",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
         }
         if (is_dev_res &&
             (litenpu_runner_num_inputs(runner) != 1u || io_idx != 0u)) {
@@ -1444,7 +1607,9 @@ static int sess_prepare_input_binding(
                 LITENPU_ERR_UNSUPPORTED_OP);
             return LITENPU_ERR_UNSUPPORTED_OP;
         }
-        if (in_view->bo_offset == 0ULL) {
+        if (in_view->bo_offset == 0ULL &&
+            (!is_state_inout ||
+             litenpu_bo_size(in_view->bo) == (uint64_t)info->byte_size)) {
             eff_bo = in_view->bo;
         } else {
             rc = litenpu_bo_subview(
@@ -1470,10 +1635,29 @@ static int sess_prepare_input_binding(
                 LITENPU_ERR_UNSUPPORTED_OP);
             return LITENPU_ERR_UNSUPPORTED_OP;
         }
+        if (is_state_inout &&
+            litenpu_runner_num_inputs(runner) == 1u &&
+            litenpu_runner_num_outputs(runner) == 1u &&
+            !runner_direct_io_eligible(runner, false, false, io_idx, info,
+                                       eff_bo, host_p, NULL)) {
+            litenpu_exec_error_session_set(
+                core,
+                "STATE_INOUT input BO ineligible for direct-IO (host staging forbidden)",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
         run_in_out->bo_opt    = eff_bo;
         run_in_out->data      = host_p;
         run_in_out->byte_size = info->byte_size;
         return LITENPU_OK;
+    }
+
+    if (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT input binding requires native contiguous HOST_VISIBLE BO (host staging unsupported)",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
 
     if (in_view->bo != NULL &&
@@ -1912,11 +2096,13 @@ static int sess_analyze_view(
     uint32_t d;
     litenpu_mem_kind_t bo_kind = LITENPU_MEM_KIND_HOST_VISIBLE;
     bool bo_is_device_resident = false;
+    bool is_state_inout = false;
 
     if (view == NULL || info == NULL) {
         *err_msg_out = "NULL tensor view or IO info";
         return LITENPU_ERR_NULL_PTR;
     }
+    is_state_inout = (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
     if (view_span_bytes_out != NULL) {
         *view_span_bytes_out = 0ULL;
     }
@@ -1950,29 +2136,87 @@ static int sess_analyze_view(
             *err_msg_out = "Tensor view bo_offset must be 64-byte aligned";
             return LITENPU_ERR_ALIGNMENT;
         }
-        if (bo_is_device_resident && view->data != NULL) {
-            *err_msg_out = "DEVICE_ONLY BO tensor view must not set host data pointer";
-            return LITENPU_ERR_INVALID_ARG;
+        if (is_state_inout) {
+            if (bo_kind != LITENPU_MEM_KIND_HOST_VISIBLE) {
+                if (bo_kind == LITENPU_MEM_KIND_DEVICE_ONLY) {
+                    *err_msg_out = "STATE_INOUT binding requires HOST_VISIBLE BO (DEVICE_ONLY unsupported)";
+                } else if (bo_kind == LITENPU_MEM_KIND_IMPORTED_USERPTR) {
+                    *err_msg_out = "STATE_INOUT binding requires HOST_VISIBLE BO (IMPORTED_USERPTR unsupported)";
+                } else if (bo_kind == LITENPU_MEM_KIND_IMPORTED_DMABUF) {
+                    *err_msg_out = "STATE_INOUT binding requires HOST_VISIBLE BO (IMPORTED_DMABUF unsupported)";
+                } else {
+                    *err_msg_out = "STATE_INOUT binding requires HOST_VISIBLE BO";
+                }
+                return LITENPU_ERR_UNSUPPORTED_OP;
+            }
+            if (litenpu_bo_is_imported(view->bo)) {
+                *err_msg_out = "STATE_INOUT binding requires non-imported HOST_VISIBLE BO";
+                return LITENPU_ERR_UNSUPPORTED_OP;
+            }
+            if (view->bo->host_ptr == NULL) {
+                *err_msg_out = "STATE_INOUT binding requires HOST_VISIBLE BO with non-NULL host_ptr";
+                return LITENPU_ERR_UNSUPPORTED_OP;
+            }
+            if (view->bo->dev_addr == LITENPU_DEV_ADDR_INVALID ||
+                (view->bo->dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL ||
+                (view->bo->sub_offset & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL) {
+                *err_msg_out = "STATE_INOUT BO dev_addr and sub_offset must be valid and 64-byte aligned";
+                return LITENPU_ERR_ALIGNMENT;
+            }
+            if (view->bo->is_subview != 0u) {
+                const litenpu_bo_t *parent = view->bo->parent;
+                if (parent == NULL || parent->in_use == 0u) {
+                    *err_msg_out = "STATE_INOUT BO subview has invalid parent";
+                    return LITENPU_ERR_INVALID_ARG;
+                }
+                if (litenpu_bo_memory_kind(parent) != LITENPU_MEM_KIND_HOST_VISIBLE ||
+                    litenpu_bo_is_imported(parent) ||
+                    parent->host_ptr == NULL) {
+                    *err_msg_out = "STATE_INOUT BO subview parent must be non-imported HOST_VISIBLE with non-NULL host_ptr";
+                    return LITENPU_ERR_UNSUPPORTED_OP;
+                }
+                if (view->bo->sub_offset > parent->size_bytes ||
+                    view->bo->size_bytes > (parent->size_bytes - view->bo->sub_offset) ||
+                    view->bo->dev_addr != (parent->dev_addr + view->bo->sub_offset)) {
+                    *err_msg_out = "STATE_INOUT BO subview exceeds parent BO bounds";
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+            if (view->data != NULL) {
+                uint64_t bo_sz = litenpu_bo_size(view->bo);
+                if (view->bo_offset > bo_sz ||
+                    (sizeof(size_t) < 8u && view->bo_offset > (uint64_t)(~(size_t)0u))) {
+                    *err_msg_out = "STATE_INOUT tensor view bo_offset exceeds BO size";
+                    return LITENPU_ERR_BOUNDS;
+                }
+                if (view->data != (void *)((uint8_t *)view->bo->host_ptr + (size_t)view->bo_offset)) {
+                    *err_msg_out = "STATE_INOUT tensor view data pointer does not match BO host_ptr + bo_offset";
+                    return LITENPU_ERR_INVALID_ARG;
+                }
+            }
+        } else {
+            if (bo_is_device_resident && view->data != NULL) {
+                *err_msg_out = "DEVICE_ONLY BO tensor view must not set host data pointer";
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            if (bo_is_device_resident && bo_kind != LITENPU_MEM_KIND_DEVICE_ONLY) {
+                *err_msg_out = "IMPORTED_DMABUF tensor view is not supported in this stage";
+                return LITENPU_ERR_UNSUPPORTED_OP;
+            }
+            if (bo_is_device_resident &&
+                (view->bo->dev_addr == LITENPU_DEV_ADDR_INVALID ||
+                 (view->bo->dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)) {
+                *err_msg_out = "DEVICE_ONLY BO dev_addr must be valid and 64-byte aligned";
+                return LITENPU_ERR_ALIGNMENT;
+            }
+            if (bo_is_device_resident && view->bo->host_ptr != NULL) {
+                *err_msg_out = "DEVICE_ONLY BO must not expose a host pointer";
+                return LITENPU_ERR_INVALID_ARG;
+            }
         }
-        if (bo_is_device_resident && bo_kind != LITENPU_MEM_KIND_DEVICE_ONLY) {
-            *err_msg_out = "IMPORTED_DMABUF tensor view is not supported in this stage";
-            return LITENPU_ERR_UNSUPPORTED_OP;
-        }
-        if (bo_is_device_resident &&
-            (view->bo->dev_addr == LITENPU_DEV_ADDR_INVALID ||
-             (view->bo->dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL)) {
-            *err_msg_out = "DEVICE_ONLY BO dev_addr must be valid and 64-byte aligned";
-            return LITENPU_ERR_ALIGNMENT;
-        }
-        if (bo_is_device_resident && view->bo->host_ptr != NULL) {
-            *err_msg_out = "DEVICE_ONLY BO must not expose a host pointer";
-            return LITENPU_ERR_INVALID_ARG;
-        }
-        if (bo_is_device_resident &&
-            info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-            *err_msg_out = "STATE_INOUT binding requires host-visible BO (DEVICE_ONLY unsupported)";
-            return LITENPU_ERR_UNSUPPORTED_OP;
-        }
+    } else if (is_state_inout) {
+        *err_msg_out = "STATE_INOUT binding requires a HOST_VISIBLE BO (host staging unsupported)";
+        return LITENPU_ERR_UNSUPPORTED_OP;
     } else if (view->data == NULL) {
         *err_msg_out = "Tensor view data pointer is NULL";
         return LITENPU_ERR_NULL_PTR;
@@ -2035,6 +2279,10 @@ static int sess_analyze_view(
                 }
                 if (bo_is_device_resident) {
                     *err_msg_out = "DEVICE_ONLY BO does not support packed INT4/UINT4 views";
+                    return LITENPU_ERR_UNSUPPORTED_OP;
+                }
+                if (is_state_inout) {
+                    *err_msg_out = "STATE_INOUT v0 does not support packed INT4/UINT4 views";
                     return LITENPU_ERR_UNSUPPORTED_OP;
                 }
             }
@@ -2103,6 +2351,10 @@ static int sess_analyze_view(
                 *err_msg_out = "DEVICE_ONLY BO does not support host prepack or prepacked storage staging";
                 return LITENPU_ERR_UNSUPPORTED_OP;
             }
+            if (is_state_inout) {
+                *err_msg_out = "STATE_INOUT v0 does not support prepacked storage views";
+                return LITENPU_ERR_UNSUPPORTED_OP;
+            }
             if (sess_view_host_ptr(view) == NULL) {
                 *err_msg_out = "Native prepacked tensor view requires host data pointer";
                 return LITENPU_ERR_NULL_PTR;
@@ -2119,8 +2371,10 @@ static int sess_analyze_view(
         }
     }
 
-    if (strict_bound_shape && !sess_view_shape_matches_info(info, view)) {
-        *err_msg_out = "Tensor ndim/shape does not match model IO metadata";
+    if ((strict_bound_shape || is_state_inout) && !sess_view_shape_matches_info(info, view)) {
+        *err_msg_out = is_state_inout
+            ? "STATE_INOUT tensor ndim/shape does not match model IO metadata"
+            : "Tensor ndim/shape does not match model IO metadata";
         return LITENPU_ERR_INVALID_ARG;
     }
     if ((count * (uint64_t)model_elem_bytes) != (uint64_t)info->byte_size) {
@@ -2201,7 +2455,34 @@ static int sess_analyze_view(
             return LITENPU_ERR_BOUNDS;
         }
     }
-    if (bo_is_device_resident) {
+    if (is_state_inout) {
+        if (*needs_quant_out) {
+            *err_msg_out = "STATE_INOUT v0 does not support host quantization/dequantization";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (layout_xform != (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE) {
+            *err_msg_out = "STATE_INOUT v0 does not support host layout transform";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (!contig) {
+            *err_msg_out = "STATE_INOUT v0 requires contiguous view (strided views unsupported)";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (litenpu_io_requires_prepack(info)) {
+            *err_msg_out = "STATE_INOUT v0 does not support prepacked IO";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (view->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+            info->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW) {
+            *err_msg_out = "STATE_INOUT v0 requires native contiguous RAW layout";
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (info->byte_size == 0u ||
+            (info->byte_size & ((uint32_t)LITENPU_ALIGN_BYTES - 1u)) != 0u) {
+            *err_msg_out = "STATE_INOUT v0 byte_size must be non-zero and 64-byte aligned";
+            return LITENPU_ERR_ALIGNMENT;
+        }
+    } else if (bo_is_device_resident) {
         if (*needs_quant_out) {
             *err_msg_out = "DEVICE_ONLY BO does not support host quantization/dequantization";
             return LITENPU_ERR_UNSUPPORTED_OP;
@@ -2506,6 +2787,8 @@ static int sess_acquire_io_spec(
 
     {
         bool use_shape_cache =
+            (info == NULL ||
+             info->direction != (uint8_t)LITENPU_IO_DIR_STATE_INOUT) &&
             (view == NULL || view->bo == NULL ||
              sess_mem_kind_has_host_access(litenpu_bo_memory_kind(view->bo)));
 
@@ -2915,6 +3198,12 @@ static bool sess_is_zero_copy_eligible(
     if (core == NULL || view == NULL || info == NULL) {
         return false;
     }
+    if (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+        if (lv_out != NULL) {
+            litenpu_drv_memzero(lv_out, sizeof(*lv_out));
+        }
+        return false;
+    }
     if (view->phys_addr == LITENPU_DEV_ADDR_INVALID ||
         (view->phys_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL ||
         !is_contiguous ||
@@ -2990,6 +3279,8 @@ static int sess_prepare_output_binding(
         io_res->layout_xform == (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE) {
         litenpu_mem_kind_t        bo_kind = litenpu_bo_memory_kind(out_view->bo);
         bool                      is_dev_res = sess_mem_kind_is_device_resident(bo_kind);
+        bool                      is_state_inout =
+            (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
         litenpu_liveness_result_t lv;
         litenpu_bo_t             *eff_bo;
 
@@ -2999,10 +3290,16 @@ static int sess_prepare_output_binding(
                 return rc;
             }
         }
+        if (is_state_inout) {
+            rc = sess_check_state_inout_plan(core, runner);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        }
         if (!sess_eval_direct_liveness(core, 1u, io_idx, out_view, info, io_res,
-                                       false, !is_dev_res, &lv)) {
+                                       false, !(is_dev_res || is_state_inout), &lv)) {
             int lrc = litenpu_liveness_reason_rc(lv.reason_code);
-            if (is_dev_res &&
+            if ((is_dev_res || is_state_inout) &&
                 (lrc == LITENPU_OK || lrc == LITENPU_ERR_BAD_PLAN)) {
                 lrc = LITENPU_ERR_UNSUPPORTED_OP;
             }
@@ -3010,6 +3307,16 @@ static int sess_prepare_output_binding(
                                                    : "Direct output BO rejected by liveness",
                            lrc != LITENPU_OK ? lrc : LITENPU_ERR_UNSUPPORTED_OP);
             return (lrc != LITENPU_OK) ? lrc : LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (is_state_inout &&
+            ((lv.flags & (uint32_t)LITENPU_LIVENESS_FLAG_STATE_INOUT) == 0u ||
+             lv.reason_code != (int)LITENPU_LIVENESS_REASON_OK)) {
+            litenpu_exec_error_session_set(
+                core,
+                lv.reason != NULL ? lv.reason
+                                  : "STATE_INOUT output binding failed static liveness admission",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
         }
         if (is_dev_res &&
             (litenpu_runner_num_outputs(runner) != 1u || io_idx != 0u)) {
@@ -3019,7 +3326,9 @@ static int sess_prepare_output_binding(
                 LITENPU_ERR_UNSUPPORTED_OP);
             return LITENPU_ERR_UNSUPPORTED_OP;
         }
-        if (out_view->bo_offset == 0ULL) {
+        if (out_view->bo_offset == 0ULL &&
+            (!is_state_inout ||
+             litenpu_bo_size(out_view->bo) == (uint64_t)info->byte_size)) {
             eff_bo = out_view->bo;
         } else {
             rc = litenpu_bo_subview(
@@ -3045,10 +3354,29 @@ static int sess_prepare_output_binding(
                 LITENPU_ERR_UNSUPPORTED_OP);
             return LITENPU_ERR_UNSUPPORTED_OP;
         }
+        if (is_state_inout &&
+            litenpu_runner_num_inputs(runner) == 1u &&
+            litenpu_runner_num_outputs(runner) == 1u &&
+            !runner_direct_io_eligible(runner, true, false, io_idx, info,
+                                       eff_bo, host_p, NULL)) {
+            litenpu_exec_error_session_set(
+                core,
+                "STATE_INOUT output BO ineligible for direct-IO (host staging forbidden)",
+                LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
         run_out_out->bo_opt    = eff_bo;
         run_out_out->data      = host_p;
         run_out_out->byte_size = info->byte_size;
         return LITENPU_OK;
+    }
+
+    if (info->direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+        litenpu_exec_error_session_set(
+            core,
+            "STATE_INOUT output binding requires native contiguous HOST_VISIBLE BO (host staging unsupported)",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
 
     if (out_view->bo != NULL &&
@@ -3200,6 +3528,12 @@ int sess_run_locked(
             core,
             "Overlapping DEVICE_ONLY input/output BOs require host staging (unsupported)",
             rc);
+        goto done;
+    }
+
+    rc = sess_admit_state_inout_pair(core, runner, run_ins, num_in,
+                                     run_outs, num_out);
+    if (rc != LITENPU_OK) {
         goto done;
     }
 

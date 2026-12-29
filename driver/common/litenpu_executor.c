@@ -1292,7 +1292,14 @@ static int exec_trk_resolve_access(
     if (bo == NULL || exec_bo_is_onchip(bo)) {
         return LITENPU_OK;
     }
-    if (bo->is_subview != 0u && bo->parent != NULL) {
+    if (bo->is_subview != 0u) {
+        if (bo->parent == NULL || bo->parent->in_use == 0u) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (bo->sub_offset > bo->parent->size_bytes ||
+            bo->size_bytes > (bo->parent->size_bytes - bo->sub_offset)) {
+            return LITENPU_ERR_BOUNDS;
+        }
         out->root      = bo->parent;
         out->slot_base = bo->sub_offset;
     } else {
@@ -1322,6 +1329,9 @@ static int exec_trk_resolve_access(
         return LITENPU_ERR_BOUNDS;
     }
     out->root_end  = out->root_start + (uint64_t)access->byte_len;
+    if (out->root_end > out->root->size_bytes) {
+        return LITENPU_ERR_BOUNDS;
+    }
     out->trackable = true;
     return LITENPU_OK;
 }
@@ -1968,6 +1978,9 @@ static uint64_t exec_sync_override_signature(
         h = exec_sync_sig_mix(h, bo->size_bytes);
         h = exec_sync_sig_mix(h, bo->sub_offset);
         h = exec_sync_sig_mix(h, (uint64_t)(uintptr_t)bo->parent);
+        h = exec_sync_sig_mix(
+            h, (bo->is_subview != 0u && bo->parent != NULL)
+                   ? (uint64_t)bo->parent->generation : 0ULL);
         h = exec_sync_sig_mix(h, (uint64_t)bo->is_subview);
         h = exec_sync_sig_mix(h, (uint64_t)bo->slot_index);
         h = exec_sync_sig_mix(h, (uint64_t)bo->partition);
@@ -2027,6 +2040,13 @@ static bool exec_sync_cache_entry_live(
             r->offset_bytes > bo->size_bytes ||
             r->size_bytes > (bo->size_bytes - r->offset_bytes)) {
             return false;
+        }
+        if (bo->is_subview != 0u) {
+            if (bo->parent == NULL || bo->parent->in_use == 0u ||
+                bo->sub_offset > bo->parent->size_bytes ||
+                bo->size_bytes > (bo->parent->size_bytes - bo->sub_offset)) {
+                return false;
+            }
         }
     }
     return true;

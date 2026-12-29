@@ -118,6 +118,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lanes-n",       default=None, type=int,      help="Hardware parallel output channel lanes (LANES_N).")
     parser.add_argument("--dma-bus-width", default=None, type=int, choices=[32, 64, 128, 256], help="DMA data bus width in bits.")
     parser.add_argument("--num-engines",   default=None, type=int,      help="Number of hardware tile engine instances.")
+    parser.add_argument("--state-inout",   action="append", default=None, metavar="IN=OUT", help="Optional v0 STATE_INOUT pair mapping an ONNX input tensor to an ONNX output tensor (`IN=OUT`; at most one pair).")
     parser.add_argument("--quiet",         action="store_true",         help="Suppress JSON summary on stdout.")
     return parser
 
@@ -168,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
             output_meta_json_path = None if args.strict_hw else args.meta_json,
             c_symbol_name         = args.c_symbol,
             strict_hw             = bool(args.strict_hw),
+            state_inout           = args.state_inout,
         )
     except StrictHWError as exc:
         if args.diagnostics_json:
@@ -188,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
             msg = str(exc)
             if isinstance(exc, OSError):
                 code = "COMPILE_ERROR"
+            elif "STATE_INOUT" in msg:
+                code = "STATE_INOUT_INVALID"
             elif "unsupported OpType" in msg or "Cannot lower unsupported" in msg:
                 code = _capabilities.ERROR_CODE_UNSUPPORTED_OP
             else:
