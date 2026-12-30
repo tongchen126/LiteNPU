@@ -165,6 +165,12 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         self.assertEqual(man["total_fused_islands"], 8)
         self.assertEqual(man["total_cpu_fallback_steps"], 0)
         self.assertGreaterEqual(man["pruned_initializers"], 20)
+        self.assertTrue(man["wrapper_fusion_enabled"])
+        self.assertEqual(man["onchip_io_staging"], "force_m1")
+        self.assertEqual(man["internal_tile_blocked"], "auto")
+        self.assertGreater(man["onchip_staged_m1_pkg_count"], 0)
+        self.assertGreater(man["max_onchip_arena_used_bytes"], 0)
+        self.assertTrue(man["lm_head_last_token_sliced"])
         self._verify_rewritten_bundle_in_subproc(
             self.q4_onnx,
             out_dir,
@@ -209,7 +215,13 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         )
         out_dir = self.work / "bundle_stale_vi_mock"
         rewrite_onnx_llm_bundle(
-            src_onnx, hw_cfg, out_dir, prefill_m=32, lm_head_dtype="keep", workers=1
+            src_onnx,
+            hw_cfg,
+            out_dir,
+            prefill_m=32,
+            lm_head_dtype="keep",
+            enable_wrapper_fusion=False,
+            workers=1,
         )
         m_out = onnx.load(str(out_dir / "model.onnx"), load_external_data=False)
         vi_names = [vi.name for vi in m_out.graph.value_info]
@@ -230,7 +242,13 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         )
         out_dir = self.work / "bundle_fp16_mock"
         man = rewrite_onnx_llm_bundle(
-            self.fp16_onnx, hw_cfg, out_dir, prefill_m=32, lm_head_dtype="w4", workers=2
+            self.fp16_onnx,
+            hw_cfg,
+            out_dir,
+            prefill_m=32,
+            lm_head_dtype="w4",
+            enable_wrapper_fusion=False,
+            workers=2,
         )
         self.assertEqual(man["total_offloaded_projections"], 11)
         self.assertEqual(man["total_fused_islands"], 9)
@@ -259,6 +277,23 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         self._verify_rewritten_bundle_in_subproc(
             self.fp16_onnx,
             out_dir,
+            self.mock_dir / "liblitenpu_ort.so",
+            "mock://2?features=15&onchip_kb=64",
+            expect_kv_fp16=True,
+            min_cos_sim=0.95,
+        )
+
+        # Also verify FP16 + lm_head="w4" under default wrapper_fusion=True + onchip_io_staging="force_m1".
+        out_def_dir = self.work / "bundle_fp16_default_mock"
+        man_def = rewrite_onnx_llm_bundle(
+            self.fp16_onnx, hw_cfg, out_def_dir, prefill_m=32, lm_head_dtype="w4", workers=2
+        )
+        self.assertTrue(man_def["wrapper_fusion_enabled"])
+        self.assertEqual(man_def["onchip_io_staging"], "force_m1")
+        self.assertGreater(man_def["onchip_staged_m1_pkg_count"], 0)
+        self._verify_rewritten_bundle_in_subproc(
+            self.fp16_onnx,
+            out_def_dir,
             self.mock_dir / "liblitenpu_ort.so",
             "mock://2?features=15&onchip_kb=64",
             expect_kv_fp16=True,
@@ -394,22 +429,17 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         self.assertGreater(lm_rec["outputs"][0]["out_scale"], 0.0)
 
         # Verify the Cast-wrapped dense LM head weight was offloaded to a pure-HW NPU island
-        # and the Cast-wrapped sibling bias was materialized as an FP32 initializer.
+        # and the Cast-wrapped sibling bias was materialized as FP32 and fused into island_000.
         m_out = onnx.load(str(out_dir / "model.onnx"), load_external_data=False)
-        init_by_name = {t.name: t for t in m_out.graph.initializer}
         self.assertNotIn("MatMulNBits", [n.op_type for n in m_out.graph.node])
         self.assertEqual([n.op_type for n in m_out.graph.node].count("LiteNPUSubgraph"), 3)
         npu_lm = [n for n in m_out.graph.node if n.op_type == "LiteNPUSubgraph" and n.name == "lm_head"]
         self.assertEqual(len(npu_lm), 1)
-        add_bias_inits = [
-            init_by_name[inp]
-            for n in m_out.graph.node
-            if n.op_type == "Add"
-            for inp in n.input
-            if inp in init_by_name
-        ]
-        self.assertGreaterEqual(len(add_bias_inits), 1)
-        self.assertTrue(all(t.data_type == TensorProto.FLOAT for t in add_bias_inits))
+        self.assertTrue(man["wrapper_fusion_enabled"])
+        isl0 = next(n for n in m_out.graph.node if n.op_type == "LiteNPUSubgraph" and n.name == "island_000")
+        isl0_attrs = {a.name: a for a in isl0.attribute}
+        self.assertIn("wrapper_out_bias_2_tensor", isl0_attrs)
+        self.assertEqual(isl0_attrs["wrapper_out_bias_2_tensor"].t.data_type, TensorProto.FLOAT)
 
         # End-to-end ORT load + 0-ULP parity + cosine check proves topological & dtype validity.
         self._verify_rewritten_bundle_in_subproc(
@@ -1212,13 +1242,28 @@ class TestLmHeadLastTokenSlice(unittest.TestCase):
         if shutil.which("gcc") is None or shutil.which("make") is None:
             self.skipTest("gcc/make unavailable")
 
-        # 1. CLI flag defaults & aliases.
+        # 1. CLI flag defaults, compatibility aliases & opt-out flags.
         args_def = _parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw"])
-        self.assertFalse(args_def.slice_lm_head_last_token)
+        self.assertTrue(args_def.slice_lm_head_last_token)
+        self.assertTrue(args_def.enable_wrapper_fusion)
+        self.assertEqual(args_def.onchip_io_staging, "force_m1")
+        self.assertEqual(args_def.internal_tile_blocked, "auto")
         args_a = _parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw", "--slice-lm-head-last-token"])
         self.assertTrue(args_a.slice_lm_head_last_token)
         args_b = _parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw", "--lm-head-last-token"])
         self.assertTrue(args_b.slice_lm_head_last_token)
+        args_off = _parse_args([
+            "--onnx-model", "m.onnx",
+            "--hw-dir", "hw",
+            "--no-slice-lm-head-last-token",
+            "--no-wrapper-fusion",
+            "--onchip-io-staging", "off",
+            "--internal-tile-blocked", "off",
+        ])
+        self.assertFalse(args_off.slice_lm_head_last_token)
+        self.assertFalse(args_off.enable_wrapper_fusion)
+        self.assertEqual(args_off.onchip_io_staging, "off")
+        self.assertEqual(args_off.internal_tile_blocked, "off")
 
         work = Path(get_build_dir()) / "test_onnx_llm_rewriter" / "sw13_sw21"
         work.mkdir(parents=True, exist_ok=True)

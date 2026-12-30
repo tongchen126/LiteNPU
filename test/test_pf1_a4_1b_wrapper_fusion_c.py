@@ -1814,6 +1814,480 @@ int main(void) {
         )
         self.assertIn("PASS ASAN_WRAPPER_FUSION_LIFECYCLE", pr.stdout)
 
+    # ------------------------------------------------------------------ #
+    # 7. OPT-SW2: Multi-ISA SIMD Header + 0-ULP SIMD vs Scalar Parity    #
+    # ------------------------------------------------------------------ #
+
+    def test_opt_sw2_simd_vs_scalar_bit_exact_and_multi_isa_compile(self) -> None:
+        cc = os.environ.get("CC", "").strip() or shutil.which("gcc")
+        self.assertIsNotNone(cc)
+        assert cc is not None
+
+        simd_probe_c = self.work / "opt_sw2_simd_probe.c"
+        simd_probe_bin = self.work / "opt_sw2_simd_probe"
+        simd_probe_c.write_text(
+            r"""
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "litenpu_ort_simd.h"
+
+static uint32_t f32_bits(float v) {
+    uint32_t u;
+    memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+static float bits_f32(uint32_t u) {
+    float v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+int main(void)
+{
+    const char *arch_default;
+    const char *arch_dis1;
+    const char *arch_distr;
+
+    unsetenv("LITENPU_ORT_DISABLE_SIMD");
+    arch_default = ort_simd_active_arch();
+    setenv("LITENPU_ORT_DISABLE_SIMD", "1", 1);
+    arch_dis1 = ort_simd_active_arch();
+    setenv("LITENPU_ORT_DISABLE_SIMD", "true", 1);
+    arch_distr = ort_simd_active_arch();
+    unsetenv("LITENPU_ORT_DISABLE_SIMD");
+
+    if (strcmp(arch_dis1, "scalar_unrolled") != 0 || strcmp(arch_distr, "scalar_unrolled") != 0) {
+        fprintf(stderr, "env override failed: dis1=%s distr=%s\n", arch_dis1, arch_distr);
+        return 1;
+    }
+    printf("SIMD_ACTIVE_ARCH=%s\n", arch_default);
+
+    /* 1. Exhaustive 65,536-value FP16<->FP32 parity (SIMD vs scalar) */
+    {
+        uint16_t *all_h = (uint16_t *)malloc(65536u * sizeof(uint16_t));
+        float *f_simd = (float *)malloc(65536u * sizeof(float));
+        float *f_scal = (float *)malloc(65536u * sizeof(float));
+        uint16_t *h_simd = (uint16_t *)malloc(65536u * sizeof(uint16_t));
+        uint16_t *h_scal = (uint16_t *)malloc(65536u * sizeof(uint16_t));
+        uint32_t i;
+        for (i = 0u; i < 65536u; ++i) all_h[i] = (uint16_t)i;
+
+        unsetenv("LITENPU_ORT_DISABLE_SIMD");
+        ort_simd_wf_apply_input(true, all_h, f_simd, NULL, 1u, 65536u, false, 1.0f, NULL, 0u, false, 0.0f);
+        setenv("LITENPU_ORT_DISABLE_SIMD", "1", 1);
+        ort_simd_wf_apply_input(true, all_h, f_scal, NULL, 1u, 65536u, false, 1.0f, NULL, 0u, false, 0.0f);
+        for (i = 0u; i < 65536u; ++i) {
+            if (f32_bits(f_simd[i]) != f32_bits(f_scal[i])) {
+                fprintf(stderr, "FP16->FP32 mismatch at 0x%04x: 0x%08x vs 0x%08x\n",
+                        i, f32_bits(f_simd[i]), f32_bits(f_scal[i]));
+                return 2;
+            }
+        }
+
+        unsetenv("LITENPU_ORT_DISABLE_SIMD");
+        ort_simd_wf_apply_output(true, f_scal, h_simd, NULL, 1u, 65536u, false, false, 1.0f,
+                                 ORT_SIMD_BIAS_NONE, 0u, NULL, NULL);
+        setenv("LITENPU_ORT_DISABLE_SIMD", "1", 1);
+        ort_simd_wf_apply_output(true, f_scal, h_scal, NULL, 1u, 65536u, false, false, 1.0f,
+                                 ORT_SIMD_BIAS_NONE, 0u, NULL, NULL);
+        for (i = 0u; i < 65536u; ++i) {
+            if (h_simd[i] != h_scal[i]) {
+                fprintf(stderr, "FP32->FP16 mismatch at 0x%04x: 0x%04x vs 0x%04x\n", i, h_simd[i], h_scal[i]);
+                return 3;
+            }
+        }
+        free(all_h); free(f_simd); free(f_scal); free(h_simd); free(h_scal);
+    }
+
+    /* 2. Quantize ties-to-even, +/-0.0, +/-Inf, NaN, varied zp, non-aligned tail widths */
+    {
+        const size_t widths[] = {1u, 7u, 15u, 31u, 33u, 64u, 128u};
+        const int32_t zps[] = {0, -128, 127, 128, 255, -5, 19, 1000000000};
+        const float scales[] = {0.0625f, 0.03f, 0.1f, 1e-4f};
+        size_t wi, zi, si;
+        int u8;
+
+        for (wi = 0u; wi < sizeof(widths)/sizeof(widths[0]); ++wi) {
+            size_t n = widths[wi];
+            float *src = (float *)malloc(n * sizeof(float));
+            uint8_t *q_simd = (uint8_t *)malloc(n);
+            uint8_t *q_scal = (uint8_t *)malloc(n);
+            for (si = 0u; si < sizeof(scales)/sizeof(scales[0]); ++si) {
+                float sc = scales[si];
+                size_t k;
+                for (k = 0u; k < n; ++k) {
+                    if (k == 0u) src[k] = bits_f32(0x80000000u); /* -0.0f */
+                    else if (k == 1u) src[k] = 0.0f;
+                    else if (k == 2u) src[k] = bits_f32(0x7FC00005u); /* qNaN */
+                    else if (k == 3u) src[k] = bits_f32(0x7F800000u); /* +Inf */
+                    else if (k == 4u) src[k] = bits_f32(0xFF800000u); /* -Inf */
+                    else if (k == 5u) src[k] = 0.5f * sc;
+                    else if (k == 6u) src[k] = -0.5f * sc;
+                    else if (k == 7u) src[k] = 1.5f * sc;
+                    else if (k == 8u) src[k] = -1.5f * sc;
+                    else if (k == 9u) src[k] = 2.5f * sc;
+                    else if (k == 10u) src[k] = -2.5f * sc;
+                    else if (k == 11u) src[k] = 127.5f * sc;
+                    else if (k == 12u) src[k] = -128.5f * sc;
+                    else src[k] = ((float)((int)k - 64) + 0.5f) * sc;
+                }
+                for (u8 = 0; u8 < 2; ++u8) {
+                    for (zi = 0u; zi < sizeof(zps)/sizeof(zps[0]); ++zi) {
+                        unsetenv("LITENPU_ORT_DISABLE_SIMD");
+                        ort_simd_quantize_f32_to_q8(src, q_simd, n, sc, zps[zi], u8 != 0);
+                        setenv("LITENPU_ORT_DISABLE_SIMD", "1", 1);
+                        ort_simd_quantize_f32_to_q8(src, q_scal, n, sc, zps[zi], u8 != 0);
+                        if (memcmp(q_simd, q_scal, n) != 0) {
+                            fprintf(stderr, "quantize mismatch n=%zu sc=%g u8=%d zp=%d\n", n, sc, u8, zps[zi]);
+                            return 4;
+                        }
+                    }
+                }
+            }
+            free(src); free(q_simd); free(q_scal);
+        }
+    }
+
+    /* 3. Fused wf_input_to_q8 (FP16 & FP32, NaN row guard, subnormals, norm/scale/bias, all tail widths) */
+    {
+        const size_t widths[] = {1u, 7u, 15u, 31u, 33u, 64u, 128u};
+        const size_t rows = 5u;
+        size_t wi;
+        int is_f16, do_norm, u8;
+
+        for (wi = 0u; wi < sizeof(widths)/sizeof(widths[0]); ++wi) {
+            size_t cols = widths[wi];
+            uint16_t *in16 = (uint16_t *)malloc(rows * cols * sizeof(uint16_t));
+            float *in32 = (float *)malloc(rows * cols * sizeof(float));
+            float *in_bias = (float *)malloc(cols * sizeof(float));
+            uint8_t *q_simd = (uint8_t *)malloc(rows * cols);
+            uint8_t *q_scal = (uint8_t *)malloc(rows * cols);
+            float a_simd[5], a_scal[5];
+            size_t r, c;
+
+            for (c = 0u; c < cols; ++c) in_bias[c] = 0.01f * (float)((int)c - (int)(cols / 2u));
+            for (r = 0u; r < rows; ++r) {
+                for (c = 0u; c < cols; ++c) {
+                    size_t idx = r * cols + c;
+                    if (r == 0u) {
+                        /* Subnormals + +/-0 */
+                        in16[idx] = (uint16_t)((c % 4u == 0u) ? 0x8000u : (c % 4u == 1u) ? 0x0001u : (c % 4u == 2u) ? 0x83FFu : 0x3C01u);
+                        in32[idx] = ort_simd_fp16_to_fp32(in16[idx]);
+                    } else if (r == 1u) {
+                        /* All zeros */
+                        in16[idx] = (c % 2u == 0u) ? 0x0000u : 0x8000u;
+                        in32[idx] = ort_simd_fp16_to_fp32(in16[idx]);
+                    } else if (r == 2u && c == cols - 1u) {
+                        /* NaN row guard (last element is NaN with custom payload!) */
+                        in16[idx] = 0x7E2Au;
+                        in32[idx] = bits_f32(0x7FC12345u);
+                    } else if (r == 3u && c == 0u) {
+                        /* +Inf */
+                        in16[idx] = 0x7C00u;
+                        in32[idx] = bits_f32(0x7F800000u);
+                    } else {
+                        in16[idx] = (uint16_t)(0x3400u + (unsigned)((idx * 17u) % 0x1000u));
+                        in32[idx] = ((float)((int)(idx % 37u) - 18) + 0.5f) * 0.04f;
+                    }
+                }
+            }
+
+            for (is_f16 = 0; is_f16 < 2; ++is_f16) {
+                for (do_norm = 0; do_norm < 2; ++do_norm) {
+                    for (u8 = 0; u8 < 2; ++u8) {
+                        int32_t zp = u8 ? 128 : -3;
+                        const void *src = is_f16 ? (const void *)in16 : (const void *)in32;
+                        memset(a_simd, 0, sizeof(a_simd));
+                        memset(a_scal, 0, sizeof(a_scal));
+
+                        unsetenv("LITENPU_ORT_DISABLE_SIMD");
+                        ort_simd_wf_input_to_q8(
+                            is_f16 != 0, src, q_simd, a_simd, rows, cols,
+                            true, 1.25f, in_bias, cols, do_norm != 0, 1e-6f,
+                            0.04f, zp, u8 != 0);
+                        setenv("LITENPU_ORT_DISABLE_SIMD", "1", 1);
+                        ort_simd_wf_input_to_q8(
+                            is_f16 != 0, src, q_scal, a_scal, rows, cols,
+                            true, 1.25f, in_bias, cols, do_norm != 0, 1e-6f,
+                            0.04f, zp, u8 != 0);
+
+                        if (memcmp(q_simd, q_scal, rows * cols) != 0) {
+                            fprintf(stderr, "wf_input_to_q8 q mismatch cols=%zu f16=%d norm=%d u8=%d\n",
+                                    cols, is_f16, do_norm, u8);
+                            return 5;
+                        }
+                        for (r = 0u; r < rows; ++r) {
+                            if (f32_bits(a_simd[r]) != f32_bits(a_scal[r])) {
+                                fprintf(stderr, "wf_input_to_q8 alpha mismatch cols=%zu r=%zu: 0x%08x vs 0x%08x\n",
+                                        cols, r, f32_bits(a_simd[r]), f32_bits(a_scal[r]));
+                                return 6;
+                            }
+                        }
+                    }
+                }
+            }
+            free(in16); free(in32); free(in_bias); free(q_simd); free(q_scal);
+        }
+    }
+
+    /* 4. Fused dequant_scatter_q8_to_fp (INT8/UINT8, FP32/FP16, BEFORE_F32 & AFTER_NATIVE, slice offset) */
+    {
+        const size_t widths[] = {1u, 7u, 15u, 31u, 33u, 64u, 128u};
+        const size_t rows = 5u;
+        const float alphas[5] = {0.5f, 1.25f, 1e-6f, 65504.0f, 3.75f};
+        size_t wi;
+        int u8, dst_f16, b_ord, b_scalar;
+
+        for (wi = 0u; wi < sizeof(widths)/sizeof(widths[0]); ++wi) {
+            size_t scols = widths[wi];
+            size_t fcols = scols * 2u;
+            size_t col_off = scols;
+            uint8_t *src_q = (uint8_t *)malloc(rows * scols);
+            float *bf32 = (float *)malloc(fcols * sizeof(float));
+            uint16_t *bf16 = (uint16_t *)malloc(fcols * sizeof(uint16_t));
+            uint8_t *d_simd = (uint8_t *)calloc(rows * fcols, 4u);
+            uint8_t *d_scal = (uint8_t *)calloc(rows * fcols, 4u);
+            size_t idx;
+
+            for (idx = 0u; idx < rows * scols; ++idx) src_q[idx] = (uint8_t)((idx * 37u + 13u) & 0xFFu);
+            for (idx = 0u; idx < fcols; ++idx) {
+                bf32[idx] = 0.03f * (float)((int)idx - (int)scols);
+                bf16[idx] = ort_simd_fp32_to_fp16(bf32[idx]);
+            }
+
+            for (u8 = 0; u8 < 2; ++u8) {
+                int32_t zp = u8 ? 128 : -4;
+                for (dst_f16 = 0; dst_f16 < 2; ++dst_f16) {
+                    size_t eb = dst_f16 ? 2u : 4u;
+                    for (b_ord = 0; b_ord <= 2; ++b_ord) {
+                        for (b_scalar = 0; b_scalar < 2; ++b_scalar) {
+                            size_t blen = (b_ord == 0) ? 0u : (b_scalar ? 1u : fcols);
+                            memset(d_simd, 0xA5, rows * fcols * eb);
+                            memset(d_scal, 0xA5, rows * fcols * eb);
+
+                            unsetenv("LITENPU_ORT_DISABLE_SIMD");
+                            ort_simd_dequant_scatter_q8_to_fp(
+                                src_q, u8 != 0, 0.05f, zp, d_simd, dst_f16 != 0,
+                                rows, scols, fcols, col_off,
+                                alphas, true, true, 0.75f,
+                                b_ord, blen, col_off, bf32, bf16);
+                            setenv("LITENPU_ORT_DISABLE_SIMD", "1", 1);
+                            ort_simd_dequant_scatter_q8_to_fp(
+                                src_q, u8 != 0, 0.05f, zp, d_scal, dst_f16 != 0,
+                                rows, scols, fcols, col_off,
+                                alphas, true, true, 0.75f,
+                                b_ord, blen, col_off, bf32, bf16);
+
+                            if (memcmp(d_simd, d_scal, rows * fcols * eb) != 0) {
+                                fprintf(stderr, "dequant_scatter mismatch scols=%zu u8=%d f16=%d bord=%d bsc=%d\n",
+                                        scols, u8, dst_f16, b_ord, b_scalar);
+                                return 7;
+                            }
+                        }
+                    }
+                }
+            }
+            free(src_q); free(bf32); free(bf16); free(d_simd); free(d_scal);
+        }
+    }
+
+    unsetenv("LITENPU_ORT_DISABLE_SIMD");
+    printf("PASS OPT_SW2_SIMD_EXHAUSTIVE\n");
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+
+        # 1a. Compile & run exhaustive SIMD vs scalar C99 probe under ASAN + UBSAN.
+        comp = subprocess.run(
+            [
+                cc,
+                "-std=gnu99",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                f"-I{_REPO_ROOT / 'adapters' / 'onnxruntime'}",
+                str(simd_probe_c),
+                "-o",
+                str(simd_probe_bin),
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=False,
+        )
+        self.assertEqual(comp.returncode, 0, f"OPT-SW2 SIMD probe compile failed:\n{comp.stderr}")
+        run_env = dict(self.env)
+        run_env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
+        run_env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+        pr = subprocess.run([str(simd_probe_bin)], capture_output=True, text=True, env=run_env, check=False)
+        self.assertEqual(
+            pr.returncode,
+            0,
+            f"OPT-SW2 SIMD probe failed (rc={pr.returncode}):\nSTDOUT:\n{pr.stdout}\nSTDERR:\n{pr.stderr}",
+        )
+        self.assertIn("PASS OPT_SW2_SIMD_EXHAUSTIVE", pr.stdout)
+
+        # 1b. Standalone strict C99 & RISC-V RV32IM / RV64GC / RV64GCV header syntax checks.
+        syntax_c = (
+            '#include "litenpu_ort_simd.h"\n'
+            "const char *probe_arch(void) { return ort_simd_active_arch(); }\n"
+            "void probe_all(const float *f, const uint16_t *h, uint8_t *q, float *df, uint16_t *dh, float *a, size_t r, size_t c) {\n"
+            "    ort_simd_quantize_f32_to_q8(f, q, r * c, 0.05f, 0, false);\n"
+            "    ort_simd_wf_apply_input(true, h, df, a, r, c, true, 1.5f, f, c, true, 1e-6f);\n"
+            "    ort_simd_wf_input_to_q8(true, h, q, a, r, c, true, 1.5f, f, c, true, 1e-6f, 0.04f, -3, false);\n"
+            "    ort_simd_wf_apply_output(true, df, dh, a, r, c, true, true, 0.5f, ORT_SIMD_BIAS_AFTER_NATIVE, c, f, h);\n"
+            "    ort_simd_dequant_scatter_q8_to_fp(q, true, 0.25f, 128, dh, true, r, c, c, 0u, a, true, true, 0.5f, ORT_SIMD_BIAS_AFTER_NATIVE, c, 0u, f, h);\n"
+            "}\n"
+        )
+        syntax_src = self.work / "opt_sw2_syntax.c"
+        syntax_src.write_text(syntax_c, encoding="utf-8")
+        host_c99 = subprocess.run(
+            [
+                cc, "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror",
+                f"-I{_REPO_ROOT / 'adapters' / 'onnxruntime'}",
+                "-c", str(syntax_src), "-o", str(self.work / "opt_sw2_syntax_host.o"),
+            ],
+            capture_output=True, text=True, env=self.env, check=False,
+        )
+        self.assertEqual(host_c99.returncode, 0, f"host -std=c99 syntax check failed:\n{host_c99.stderr}")
+
+        rv_cc = shutil.which("riscv64-unknown-elf-gcc", path=self.env.get("PATH"))
+        if rv_cc is not None:
+            for tag, march_flags in (
+                ("rv32imf", ["-march=rv32imf", "-mabi=ilp32f"]),
+                ("rv64gc", ["-march=rv64gc", "-mabi=lp64d"]),
+                ("rv64gcv", ["-march=rv64gcv", "-mabi=lp64d"]),
+            ):
+                rv_res = subprocess.run(
+                    [
+                        rv_cc, "-std=c99", *march_flags, "-O2", "-Wall", "-Wextra", "-Werror",
+                        f"-I{_REPO_ROOT / 'adapters' / 'onnxruntime'}",
+                        "-c", str(syntax_src), "-o", str(self.work / f"opt_sw2_syntax_{tag}.o"),
+                    ],
+                    capture_output=True, text=True, env=self.env, check=False,
+                )
+                self.assertEqual(rv_res.returncode, 0, f"{tag} cross syntax check failed:\n{rv_res.stderr}")
+
+        # 2. End-to-end ORT 0-ULP SIMD vs forced-scalar parity for 1-shard & 2-shard TP2
+        #    (OUT_MAP_WHOLE + OUT_MAP_SLICE_AXIS, wrapper_fusion=True & False, BEFORE_F32 & AFTER_NATIVE,
+        #    M in {1, 16, 20, 32, 36}) across BOTH CustomOp and Plugin EP (when available).
+        rng = np.random.default_rng(7701)
+        b_q_f32 = rng.normal(0.0, 0.25, size=(self.d_out,)).astype(np.float32)
+        b_k_f16 = rng.normal(0.0, 0.25, size=(self.d_kv,)).astype(np.float16)
+
+        for shard_tag, sub_attrs in (("1shard", self.qkv_mtier_attrs), ("2shard_tp2", self.qkv_tp2_mtier_attrs)):
+            g_wf = helper.make_graph(
+                [
+                    helper.make_node("Cast", ["x"], ["x_f32"], to=TensorProto.FLOAT),
+                    helper.make_node("Abs", ["x_f32"], ["x_abs"]),
+                    helper.make_node("ReduceMax", ["x_abs"], ["x_max"], axes=[-1], keepdims=1),
+                    helper.make_node("Add", ["x_max", "eps"], ["alpha"]),
+                    helper.make_node("Div", ["x_f32", "alpha"], ["x_norm"]),
+                    helper.make_node(
+                        LITENPU_CUSTOM_OP_NAME,
+                        ["x_norm"],
+                        ["q_n", "k_n", "v_n"],
+                        name=f"isl_sw2_{shard_tag}",
+                        domain=LITENPU_CUSTOM_OP_DOMAIN,
+                        **sub_attrs,
+                    ),
+                    helper.make_node("Mul", ["q_n", "alpha"], ["q_den"]),
+                    helper.make_node("Add", ["q_den", "b_q"], ["q"]),
+                    helper.make_node("Mul", ["k_n", "alpha"], ["k_den"]),
+                    helper.make_node("Cast", ["k_den"], ["k_f16"], to=TensorProto.FLOAT16),
+                    helper.make_node("Add", ["k_f16", "b_k"], ["k"]),
+                    helper.make_node("Mul", ["v_n", "alpha"], ["v_den"]),
+                    helper.make_node("Cast", ["v_den"], ["v"], to=TensorProto.FLOAT16),
+                ],
+                f"opt_sw2_wf_{shard_tag}",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT16, ["B", "S", self.d_in])],
+                [
+                    helper.make_tensor_value_info("q", TensorProto.FLOAT, ["B", "S", self.d_out]),
+                    helper.make_tensor_value_info("k", TensorProto.FLOAT16, ["B", "S", self.d_kv]),
+                    helper.make_tensor_value_info("v", TensorProto.FLOAT16, ["B", "S", self.d_kv]),
+                ],
+                initializer=[
+                    numpy_helper.from_array(np.array(1e-6, dtype=np.float32), "eps"),
+                    numpy_helper.from_array(b_q_f32, "b_q"),
+                    numpy_helper.from_array(b_k_f16, "b_k"),
+                ],
+                value_info=[
+                    helper.make_tensor_value_info("q_n", TensorProto.FLOAT, ["B", "S", self.d_out]),
+                    helper.make_tensor_value_info("k_n", TensorProto.FLOAT, ["B", "S", self.d_kv]),
+                    helper.make_tensor_value_info("v_n", TensorProto.FLOAT, ["B", "S", self.d_kv]),
+                ],
+            )
+            m_wf = helper.make_model(
+                g_wf,
+                opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(LITENPU_CUSTOM_OP_DOMAIN, 1)],
+            )
+            self.assertEqual(fuse_litenpu_island_wrappers(m_wf)["fused_islands"], 1)
+
+            sess = _make_ort_session(self.ort, m_wf, self.ort_so, self.pkgs_dir)
+            for m in (1, 16, 20, 32, 36):
+                x16 = _make_tricky_fp16_matrix(m, self.d_in, seed=7800 + m).reshape(1, m, self.d_in)
+                with _temp_env({"LITENPU_ORT_DISABLE_SIMD": ""}):
+                    out_simd = sess.run(None, {"x": x16})
+                with _temp_env({"LITENPU_ORT_DISABLE_SIMD": "1"}):
+                    out_scal = sess.run(None, {"x": x16})
+                for j in range(3):
+                    _assert_bit_exact(self, out_simd[j], out_scal[j], f"sw2_wf_{shard_tag}_M{m}_out{j}")
+
+            # Also verify wrapper_fusion=False (direct FP32->Q8->FP32 path) SIMD vs scalar parity.
+            g_raw = helper.make_graph(
+                [
+                    helper.make_node(
+                        LITENPU_CUSTOM_OP_NAME,
+                        ["x"],
+                        ["q", "k", "v"],
+                        name=f"isl_sw2_raw_{shard_tag}",
+                        domain=LITENPU_CUSTOM_OP_DOMAIN,
+                        **sub_attrs,
+                    ),
+                ],
+                f"opt_sw2_raw_{shard_tag}",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["B", "S", self.d_in])],
+                [
+                    helper.make_tensor_value_info("q", TensorProto.FLOAT, ["B", "S", self.d_out]),
+                    helper.make_tensor_value_info("k", TensorProto.FLOAT, ["B", "S", self.d_kv]),
+                    helper.make_tensor_value_info("v", TensorProto.FLOAT, ["B", "S", self.d_kv]),
+                ],
+            )
+            m_raw = helper.make_model(
+                g_raw,
+                opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid(LITENPU_CUSTOM_OP_DOMAIN, 1)],
+            )
+            sess_raw = _make_ort_session(self.ort, m_raw, self.ort_so, self.pkgs_dir)
+            for m in (1, 16, 20, 32, 36):
+                x32 = rng.uniform(-2.0, 2.0, size=(1, m, self.d_in)).astype(np.float32)
+                x32[0, 0, 0] = np.float32(-0.0)
+                x32[0, 0, 1] = np.float32(0.5 * 0.04)
+                x32[0, 0, 2] = np.float32(-1.5 * 0.04)
+                with _temp_env({"LITENPU_ORT_DISABLE_SIMD": ""}):
+                    out_simd = sess_raw.run(None, {"x": x32})
+                with _temp_env({"LITENPU_ORT_DISABLE_SIMD": "1"}):
+                    out_scal = sess_raw.run(None, {"x": x32})
+                for j in range(3):
+                    _assert_bit_exact(self, out_simd[j], out_scal[j], f"sw2_raw_{shard_tag}_M{m}_out{j}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,6 +46,7 @@ from litenpu.adapters.parallel_policy import (
 )
 from litenpu.common import HardwareConfig, LOWBIT_GROUP_SIZES
 from litenpu.compiler import plan_builder as pb
+from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from litenpu.demo.app_common.llm.chat_common import (
     # Re-exported from the engine-neutral chat template leaf
@@ -905,23 +906,46 @@ def assert_pure_hw_package(res: pb.V6CompileResult, label: str) -> dict[str, int
     # Fixed v6 ABI buffer slots: slot[1]=WEIGHTS, slot[2]=EPILOGUE (see spec/plan_contract.json).
     w_bytes = int(res.plan.buffers[1].size) if len(res.plan.buffers) > 1 else 0
     e_bytes = int(res.plan.buffers[2].size) if len(res.plan.buffers) > 2 else 0
+    onchip_meta = (res.metadata or {}).get("onchip_staging") or {}
+    staged_roots = onchip_meta.get("staged_roots") or ()
     return {
         "steps": len(res.plan.steps),
         "templates": int(res.stats.template_count),
         "relocs": int(res.stats.reloc_count),
         "pkg_bytes": len(res.pkg_bytes),
         "vram_1x_bytes": w_bytes + e_bytes,
+        "onchip_staging_steps": int(onchip_meta.get("staging_step_count", 0)),
+        "onchip_staged_tensors": int(len(staged_roots)),
+        "onchip_arena_used_bytes": int(onchip_meta.get("total_onchip_bytes", 0)),
     }
 
 
 def compile_island_worker(
-    args: tuple[bytes, HardwareConfig, str, str],
+    args: (
+        tuple[bytes, HardwareConfig, str, str]
+        | tuple[bytes, HardwareConfig, str, str, str, str]
+    ),
 ) -> dict[str, int]:
     """Process-pool worker compiling one ONNX island into a validated v6 `.pkg.bin`."""
-    onnx_bytes, hw_cfg, out_path_str, label = args
+    if len(args) == 4:
+        onnx_bytes, hw_cfg, out_path_str, label = args
+        norm_onchip = pp.parse_onchip_io_staging_mode("off")
+        norm_tb = pp.parse_internal_tile_blocked_mode("auto")
+    elif len(args) == 6:
+        onnx_bytes, hw_cfg, out_path_str, label, raw_onchip, raw_tb = args
+        norm_onchip = pp.parse_onchip_io_staging_mode(raw_onchip)
+        norm_tb = pp.parse_internal_tile_blocked_mode(raw_tb)
+    else:
+        raise ValueError(
+            f"compile_island_worker expected 4-tuple or 6-tuple args, got length {len(args)}."
+        )
     model = onnx.load_from_string(onnx_bytes)
     res = pb.compile_onnx_to_v6_package(
-        model, hw_config=hw_cfg, output_pkg_path=out_path_str
+        model,
+        hw_config=hw_cfg,
+        output_pkg_path=out_path_str,
+        onchip_io_staging=norm_onchip,
+        internal_tile_blocked=norm_tb,
     )
     return assert_pure_hw_package(res, label)
 
@@ -1188,12 +1212,16 @@ def compile_planned_w4_islands_batch(
     pool: Any = None,
     prefill_m_tiers: str | Sequence[int] | None = None,
     allow_more_tiers: bool = False,
+    onchip_io_staging: str = "force_m1",
+    internal_tile_blocked: str = "auto",
 ) -> list[dict[str, Any]]:
     """Plan shards, compile `{M=1, M=prefill_m}` (or multi-M tier) v6 packages, and assemble attrs/manifests.
 
     Each entry in `islands` is `(island_key, file_stem, in_dim, projs_packed)`.
     Shared by both `export_llm_litenpu.py` and `rewrite_onnx_llm_litenpu.py`.
     """
+    norm_onchip = pp.parse_onchip_io_staging_mode(onchip_io_staging)
+    norm_tb = pp.parse_internal_tile_blocked_mode(internal_tile_blocked)
     resolved_tiers = parse_prefill_m_tiers(prefill_m_tiers, allow_more_tiers=allow_more_tiers)
     shard_target = par_prof.tensor_shard_max_shards if par_prof.tensor_shard_enabled else 1
     max_shards = min(
@@ -1202,8 +1230,10 @@ def compile_planned_w4_islands_batch(
     )
     strip_batch_enable = bool(par_prof.row_strip_enabled and par_prof.row_strip_batch_across_cores)
 
-    raw_jobs: list[tuple[bytes, HardwareConfig, str, str]] = []
-    planned: list[tuple[str, list[tuple[str, str, list[str], list[ShardOutputBinding], int]]]] = []
+    raw_jobs: list[tuple[bytes, HardwareConfig, str, str, str, str]] = []
+    planned: list[
+        tuple[str, list[tuple[str, str, list[str], list[ShardOutputBinding], int, list[int]]]]
+    ] = []
     for island_key, file_stem, in_d, projs_packed in islands:
         min_shards = _w4_island_min_shards(projs_packed, tile_n=hw_cfg.tile_n)
         eff_num_shards = max(1, int(shard_target), int(min_shards))
@@ -1222,20 +1252,26 @@ def compile_planned_w4_islands_batch(
             prefer_sibling_split=par_prof.tensor_shard_prefer_sibling_split,
             min_required_shards=min_shards,
         )
-        shard_entries: list[tuple[str, str, list[str], list[ShardOutputBinding], int]] = []
+        shard_entries: list[tuple[str, str, list[str], list[ShardOutputBinding], int, list[int]]] = []
         if len(shard_specs) == 1:
             m1_file = f"{file_stem}_m1.pkg.bin"
             m1_idx = len(raw_jobs)
             m1_onnx = build_prepacked_w4_island_onnx(1, in_d, shard_specs[0][0], graph_name=f"{file_stem}_m1")
-            raw_jobs.append((m1_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / m1_file), m1_file))
+            raw_jobs.append(
+                (m1_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / m1_file), m1_file, norm_onchip, norm_tb)
+            )
             tier_files: list[str] = []
+            mgt1_indices: list[int] = []
             if resolved_tiers is not None:
                 for m_val in resolved_tiers:
                     t_file = f"{file_stem}_m{m_val}.pkg.bin"
                     t_onnx = build_prepacked_w4_island_onnx(
                         m_val, in_d, shard_specs[0][0], graph_name=f"{file_stem}_m{m_val}"
                     )
-                    raw_jobs.append((t_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / t_file), t_file))
+                    mgt1_indices.append(len(raw_jobs))
+                    raw_jobs.append(
+                        (t_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / t_file), t_file, norm_onchip, norm_tb)
+                    )
                     tier_files.append(t_file)
                 mp_file = tier_files[-1]
             else:
@@ -1244,8 +1280,11 @@ def compile_planned_w4_islands_batch(
                     mp_onnx = build_prepacked_w4_island_onnx(
                         prefill_m, in_d, shard_specs[0][0], graph_name=f"{file_stem}_m{prefill_m}"
                     )
-                    raw_jobs.append((mp_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / mp_file), mp_file))
-            shard_entries.append((m1_file, mp_file, tier_files, shard_specs[0][1], m1_idx))
+                    mgt1_indices.append(len(raw_jobs))
+                    raw_jobs.append(
+                        (mp_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / mp_file), mp_file, norm_onchip, norm_tb)
+                    )
+            shard_entries.append((m1_file, mp_file, tier_files, shard_specs[0][1], m1_idx, mgt1_indices))
         else:
             for s_i, (s_projs, s_binds) in enumerate(shard_specs):
                 m1_file = f"{file_stem}_s{s_i}_m1.pkg.bin"
@@ -1253,15 +1292,21 @@ def compile_planned_w4_islands_batch(
                 m1_onnx = build_prepacked_w4_island_onnx(
                     1, in_d, s_projs, graph_name=f"{file_stem}_s{s_i}_m1"
                 )
-                raw_jobs.append((m1_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / m1_file), m1_file))
+                raw_jobs.append(
+                    (m1_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / m1_file), m1_file, norm_onchip, norm_tb)
+                )
                 tier_files = []
+                mgt1_indices = []
                 if resolved_tiers is not None:
                     for m_val in resolved_tiers:
                         t_file = f"{file_stem}_s{s_i}_m{m_val}.pkg.bin"
                         t_onnx = build_prepacked_w4_island_onnx(
                             m_val, in_d, s_projs, graph_name=f"{file_stem}_s{s_i}_m{m_val}"
                         )
-                        raw_jobs.append((t_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / t_file), t_file))
+                        mgt1_indices.append(len(raw_jobs))
+                        raw_jobs.append(
+                            (t_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / t_file), t_file, norm_onchip, norm_tb)
+                        )
                         tier_files.append(t_file)
                     mp_file = tier_files[-1]
                 else:
@@ -1270,28 +1315,25 @@ def compile_planned_w4_islands_batch(
                         mp_onnx = build_prepacked_w4_island_onnx(
                             prefill_m, in_d, s_projs, graph_name=f"{file_stem}_s{s_i}_m{prefill_m}"
                         )
-                        raw_jobs.append((mp_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / mp_file), mp_file))
-                shard_entries.append((m1_file, mp_file, tier_files, s_binds, m1_idx))
+                        mgt1_indices.append(len(raw_jobs))
+                        raw_jobs.append(
+                            (mp_onnx.SerializeToString(), hw_cfg, str(pkgs_dir / mp_file), mp_file, norm_onchip, norm_tb)
+                        )
+                shard_entries.append((m1_file, mp_file, tier_files, s_binds, m1_idx, mgt1_indices))
         planned.append((island_key, shard_entries))
 
     if pool is not None:
         futs = [pool.submit(compile_island_worker, j) for j in raw_jobs]
         res_list = [f.result() for f in futs]
     else:
-        res_list = [
-            assert_pure_hw_package(
-                pb.compile_onnx_to_v6_package(onnx.load_from_string(mb), hw_config=hc, output_pkg_path=p),
-                lbl,
-            )
-            for mb, hc, p, lbl in raw_jobs
-        ]
+        res_list = [compile_island_worker(j) for j in raw_jobs]
 
     compiled_out: list[dict[str, Any]] = []
     for island_key, shard_entries in planned:
-        shard_files = [(m1_f, mp_f) for m1_f, mp_f, _tf, _b, _idx in shard_entries]
-        shard_binds = [s_b for _m1, _mp, _tf, s_b, _idx in shard_entries]
+        shard_files = [(m1_f, mp_f) for m1_f, mp_f, _tf, _b, _idx, _pidxs in shard_entries]
+        shard_binds = [s_b for _m1, _mp, _tf, s_b, _idx, _pidxs in shard_entries]
         shard_tier_files = (
-            [t_f for _m1, _mp, t_f, _b, _idx in shard_entries]
+            [t_f for _m1, _mp, t_f, _b, _idx, _pidxs in shard_entries]
             if resolved_tiers is not None
             else None
         )
@@ -1303,8 +1345,26 @@ def compile_planned_w4_islands_batch(
             prefill_m_tiers=resolved_tiers,
             shard_tier_files=shard_tier_files,
         )
+        isl_staged_m1_pkgs = 0
+        isl_staged_mgt1_pkgs = 0
+        isl_max_onchip_bytes = 0
+        for _m1_f, _mp_f, _tf, _b, m1_idx, mgt1_indices in shard_entries:
+            st_m1 = res_list[m1_idx]
+            if int(st_m1.get("onchip_staged_tensors", 0)) > 0:
+                isl_staged_m1_pkgs += 1
+            isl_max_onchip_bytes = max(
+                isl_max_onchip_bytes, int(st_m1.get("onchip_arena_used_bytes", 0))
+            )
+            for p_idx in mgt1_indices:
+                st_p = res_list[p_idx]
+                if int(st_p.get("onchip_staged_tensors", 0)) > 0:
+                    isl_staged_mgt1_pkgs += 1
+                isl_max_onchip_bytes = max(
+                    isl_max_onchip_bytes, int(st_p.get("onchip_arena_used_bytes", 0))
+                )
+
         if len(shard_entries) == 1:
-            m1_file, mp_file, tier_files, _binds, m1_idx = shard_entries[0]
+            m1_file, mp_file, tier_files, _binds, m1_idx, _mgt1_indices = shard_entries[0]
             st_m1 = res_list[m1_idx]
             entry_out: dict[str, Any] = {
                 "key": island_key,
@@ -1316,6 +1376,12 @@ def compile_planned_w4_islands_batch(
                 "num_shards": 1,
                 "vram_1x_bytes": int(st_m1["vram_1x_bytes"]),
                 "steps": int(st_m1["steps"]),
+                "onchip_io_staging": norm_onchip,
+                "internal_tile_blocked": norm_tb,
+                "onchip_staged_pkg_count": int(isl_staged_m1_pkgs + isl_staged_mgt1_pkgs),
+                "onchip_staged_m1_pkg_count": int(isl_staged_m1_pkgs),
+                "onchip_staged_mgt1_pkg_count": int(isl_staged_mgt1_pkgs),
+                "max_onchip_arena_used_bytes": int(isl_max_onchip_bytes),
             }
             if resolved_tiers is not None:
                 entry_out["prefill_m_tiers"] = list(resolved_tiers)
@@ -1325,10 +1391,18 @@ def compile_planned_w4_islands_batch(
             shards_manifest: list[dict[str, Any]] = []
             isl_vram = 0
             isl_steps = 0
-            for s_i, (m1_file, mp_file, tier_files, s_binds, m1_idx) in enumerate(shard_entries):
+            isl_m1_staging_steps = 0
+            isl_m1_staged_tensors = 0
+            isl_m1_max_onchip_bytes = 0
+            for s_i, (m1_file, mp_file, tier_files, s_binds, m1_idx, _mgt1_indices) in enumerate(shard_entries):
                 st_m1 = res_list[m1_idx]
                 isl_vram += int(st_m1["vram_1x_bytes"])
                 isl_steps += int(st_m1["steps"])
+                isl_m1_staging_steps += int(st_m1.get("onchip_staging_steps", 0))
+                isl_m1_staged_tensors += int(st_m1.get("onchip_staged_tensors", 0))
+                isl_m1_max_onchip_bytes = max(
+                    isl_m1_max_onchip_bytes, int(st_m1.get("onchip_arena_used_bytes", 0))
+                )
                 shard_rec: dict[str, Any] = {
                     "shard": s_i,
                     "m1_pkg": m1_file,
@@ -1353,11 +1427,23 @@ def compile_planned_w4_islands_batch(
                 "attrs": attrs,
                 "m1_file": "",
                 "prefill_file": "",
-                "m1_stats": {"steps": isl_steps, "vram_1x_bytes": isl_vram},
+                "m1_stats": {
+                    "steps": isl_steps,
+                    "vram_1x_bytes": isl_vram,
+                    "onchip_staging_steps": isl_m1_staging_steps,
+                    "onchip_staged_tensors": isl_m1_staged_tensors,
+                    "onchip_arena_used_bytes": isl_m1_max_onchip_bytes,
+                },
                 "shards_manifest": shards_manifest,
                 "num_shards": len(shard_entries),
                 "vram_1x_bytes": isl_vram,
                 "steps": isl_steps,
+                "onchip_io_staging": norm_onchip,
+                "internal_tile_blocked": norm_tb,
+                "onchip_staged_pkg_count": int(isl_staged_m1_pkgs + isl_staged_mgt1_pkgs),
+                "onchip_staged_m1_pkg_count": int(isl_staged_m1_pkgs),
+                "onchip_staged_mgt1_pkg_count": int(isl_staged_mgt1_pkgs),
+                "max_onchip_arena_used_bytes": int(isl_max_onchip_bytes),
             }
             if resolved_tiers is not None:
                 entry_out["prefill_m_tiers"] = list(resolved_tiers)

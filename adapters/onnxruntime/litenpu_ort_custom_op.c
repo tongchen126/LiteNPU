@@ -12,6 +12,7 @@
 
 #include "litenpu_ort_custom_op.h"
 #include "litenpu_ort_shared_core.h"
+#include "litenpu_ort_simd.h"
 #include "../common/litenpu_adapter_io.h"
 
 #include <errno.h>
@@ -165,6 +166,10 @@ typedef struct litenpu_ort_ctx_slot {
     litenpu_device_t         *shard_shared_in_bo_dev;
     uint8_t                  *shard_shared_q_buf;
     size_t                    shard_shared_q_cap;
+    uint8_t                  *q_in_buf;
+    size_t                    q_in_cap;
+    uint8_t                  *q_out_buf;
+    size_t                    q_out_cap;
     float                    *wf_in_f32;
     size_t                    wf_in_f32_cap;
     float                    *wf_alpha_f32;
@@ -1105,6 +1110,12 @@ static void ort_destroy_single_slot(litenpu_ort_ctx_slot_t *slot)
     free(slot->shard_shared_q_buf);
     slot->shard_shared_q_buf = NULL;
     slot->shard_shared_q_cap = 0u;
+    free(slot->q_in_buf);
+    slot->q_in_buf = NULL;
+    slot->q_in_cap = 0u;
+    free(slot->q_out_buf);
+    slot->q_out_buf = NULL;
+    slot->q_out_cap = 0u;
     free(slot->tail_in_buf);
     free(slot->tail_out_buf);
     free(slot->shard_scratch_buf);
@@ -3240,7 +3251,7 @@ static inline bool ort_f32_isfinite(float v)
 
 static inline float ort_f32_fabs(float v)
 {
-    return ort_bits_to_f32(ort_f32_to_bits(v) & 0x7FFFFFFFu);
+    return ort_simd_f32_fabs(v);
 }
 
 static inline bool ort_f16_isfinite(uint16_t h)
@@ -3252,73 +3263,14 @@ static inline bool ort_f16_isfinite(uint16_t h)
  * (including subnormals, +/-0, +/-Inf, and quiet NaN payload preservation). */
 static inline float ort_fp16_to_fp32(uint16_t h)
 {
-    uint32_t s32  = (uint32_t)(h & 0x8000u) << 16;
-    uint32_t exp  = (uint32_t)(h >> 10) & 0x1Fu;
-    uint32_t mant = (uint32_t)(h & 0x03FFu);
-
-    if (exp == 0u) {
-        uint32_t e;
-        if (mant == 0u) {
-            return ort_bits_to_f32(s32);
-        }
-        e = 127u - 14u;
-        while ((mant & 0x0400u) == 0u) {
-            mant <<= 1;
-            e -= 1u;
-        }
-        mant &= 0x03FFu;
-        return ort_bits_to_f32(s32 | (e << 23) | (mant << 13));
-    }
-    if (exp == 31u) {
-        if (mant == 0u) {
-            return ort_bits_to_f32(s32 | 0x7F800000u);
-        }
-        return ort_bits_to_f32(s32 | 0x7FC00000u | (mant << 13));
-    }
-    return ort_bits_to_f32(s32 | ((exp + 112u) << 23) | (mant << 13));
+    return ort_simd_fp16_to_fp32(h);
 }
 
 /* Exact IEEE-754 binary32 -> binary16 round-to-nearest-even matching ONNX Runtime / NumPy
  * bit-for-bit (including subnormals, tie-to-even, overflow to +/-Inf, underflow to +/-0, NaN). */
 static inline uint16_t ort_fp32_to_fp16(float f)
 {
-    uint32_t u      = ort_f32_to_bits(f);
-    uint16_t sign16 = (uint16_t)((u >> 16) & 0x8000u);
-    uint32_t exp32  = (u >> 23) & 0xFFu;
-    uint32_t mant32 = u & 0x007FFFFFu;
-
-    if (exp32 == 255u) {
-        if (mant32 == 0u) {
-            return (uint16_t)(sign16 | 0x7C00u);
-        }
-        return (uint16_t)(sign16 | 0x7E00u | (uint16_t)(mant32 >> 13));
-    }
-    if (exp32 > 142u) {
-        return (uint16_t)(sign16 | 0x7C00u);
-    }
-    if (exp32 >= 113u) {
-        uint32_t exp16  = exp32 - 112u;
-        uint32_t mant16 = mant32 >> 13;
-        uint32_t rem    = mant32 & 0x1FFFu;
-        uint32_t h_body = (exp16 << 10) | mant16;
-        if (rem > 0x1000u || (rem == 0x1000u && (mant16 & 1u) != 0u)) {
-            h_body += 1u;
-        }
-        return (uint16_t)(sign16 | h_body);
-    }
-    if (exp32 >= 102u) {
-        uint32_t sig    = 0x00800000u | mant32;
-        uint32_t shift  = 126u - exp32; /* 14..24 */
-        uint32_t mant16 = sig >> shift;
-        uint32_t mask   = (1u << shift) - 1u;
-        uint32_t half   = 1u << (shift - 1u);
-        uint32_t rem    = sig & mask;
-        if (rem > half || (rem == half && (mant16 & 1u) != 0u)) {
-            mant16 += 1u;
-        }
-        return (uint16_t)(sign16 | mant16);
-    }
-    return sign16;
+    return ort_simd_fp32_to_fp16(f);
 }
 
 static OrtStatus *ort_read_attr_wf_bias_tensor(
@@ -3902,11 +3854,6 @@ static bool ort_compute_row_col_geom(
     return true;
 }
 
-#if defined(__GNUC__) && !defined(__clang__)
-#  pragma GCC push_options
-#  pragma GCC optimize ("fp-contract=off")
-#endif
-
 static void ort_wf_apply_input(
     const ort_wrapper_fusion_cfg_t *wf,
     bool                            src_is_fp16,
@@ -3916,62 +3863,19 @@ static void ort_wf_apply_input(
     size_t                          rows,
     size_t                          cols)
 {
-#if defined(__clang__)
-#  pragma STDC FP_CONTRACT OFF
-#endif
-    const bool is_fp16     = src_is_fp16;
-    const bool has_scale   = wf->has_in_scale;
-    const float in_scale   = wf->in_scale;
-    const float *in_bias   = wf->in_bias_f32;
-    const size_t bias_len  = wf->in_bias_len;
-    const bool in_norm     = (wf->in_norm_mode == LITENPU_ORT_WF_NORM_ABSMAX_UNIT);
-    const float norm_eps   = wf->in_norm_eps;
-    const uint16_t *src16  = (const uint16_t *)src_raw;
-    const float *src32     = (const float *)src_raw;
-    size_t r, c;
-
-    for (r = 0u; r < rows; ++r) {
-        float *dst_row = dst_f32 + r * cols;
-        if (in_norm) {
-            float max_abs = 0.0f;
-            float alpha;
-            for (c = 0u; c < cols; ++c) {
-                float v = is_fp16
-                              ? ort_fp16_to_fp32(src16[r * cols + c])
-                              : src32[r * cols + c];
-                float a;
-                if (has_scale) {
-                    v = v * in_scale;
-                }
-                if (in_bias != NULL) {
-                    v = v + in_bias[(bias_len == 1u) ? 0u : c];
-                }
-                dst_row[c] = v;
-                a = ort_f32_fabs(v);
-                if (c == 0u || a > max_abs || a != a) {
-                    max_abs = a;
-                }
-            }
-            alpha = max_abs + norm_eps;
-            alpha_f32[r] = alpha;
-            for (c = 0u; c < cols; ++c) {
-                dst_row[c] = dst_row[c] / alpha;
-            }
-        } else {
-            for (c = 0u; c < cols; ++c) {
-                float v = is_fp16
-                              ? ort_fp16_to_fp32(src16[r * cols + c])
-                              : src32[r * cols + c];
-                if (has_scale) {
-                    v = v * in_scale;
-                }
-                if (in_bias != NULL) {
-                    v = v + in_bias[(bias_len == 1u) ? 0u : c];
-                }
-                dst_row[c] = v;
-            }
-        }
-    }
+    ort_simd_wf_apply_input(
+        src_is_fp16,
+        src_raw,
+        dst_f32,
+        alpha_f32,
+        rows,
+        cols,
+        wf->has_in_scale,
+        wf->in_scale,
+        wf->in_bias_f32,
+        wf->in_bias_len,
+        (wf->in_norm_mode == LITENPU_ORT_WF_NORM_ABSMAX_UNIT),
+        wf->in_norm_eps);
 }
 
 static void ort_wf_apply_output(
@@ -3984,73 +3888,25 @@ static void ort_wf_apply_output(
     size_t                          rows,
     size_t                          cols)
 {
-#if defined(__clang__)
-#  pragma STDC FP_CONTRACT OFF
-#endif
-    const bool do_denorm     = (wf->out_denorm_mode == LITENPU_ORT_WF_DENORM_ALPHA_MUL);
-    const float out_scale    = wf->has_out_scales ? wf->out_scales[out_idx] : 1.0f;
-    const bool do_scale      = wf->has_out_scales && (out_scale != 1.0f);
-    const int32_t bias_order = wf->out_biases[out_idx].order;
-    const size_t bias_len    = wf->out_biases[out_idx].len;
-    const float *bias_f32    = wf->out_biases[out_idx].f32_data;
-    const uint16_t *bias_f16 = wf->out_biases[out_idx].f16_data;
-    size_t r, c;
+    const bool do_denorm  = (wf->out_denorm_mode == LITENPU_ORT_WF_DENORM_ALPHA_MUL);
+    const float out_scale = wf->has_out_scales ? wf->out_scales[out_idx] : 1.0f;
+    const bool do_scale   = wf->has_out_scales && (out_scale != 1.0f);
 
-    if (!dst_is_fp16 &&
-        !do_denorm && !do_scale && bias_order == LITENPU_ORT_WF_BIAS_NONE) {
-        return;
-    }
-
-    for (r = 0u; r < rows; ++r) {
-        const float alpha_r = do_denorm ? alpha_f32[r] : 1.0f;
-        const float *row_in = src_f32 + r * cols;
-
-        if (!dst_is_fp16) {
-            float *row_out = (float *)dst_ort + r * cols;
-            for (c = 0u; c < cols; ++c) {
-                float v = row_in[c];
-                if (do_denorm) {
-                    v = v * alpha_r;
-                }
-                if (do_scale) {
-                    v = v * out_scale;
-                }
-                if (bias_order == LITENPU_ORT_WF_BIAS_BEFORE_F32) {
-                    v = v + bias_f32[(bias_len == 1u) ? 0u : c];
-                } else if (bias_order == LITENPU_ORT_WF_BIAS_AFTER_NATIVE) {
-                    v = v + ort_fp16_to_fp32(bias_f16[(bias_len == 1u) ? 0u : c]);
-                }
-                row_out[c] = v;
-            }
-        } else {
-            uint16_t *row_out = (uint16_t *)dst_ort + r * cols;
-            for (c = 0u; c < cols; ++c) {
-                float v = row_in[c];
-                uint16_t h;
-                if (do_denorm) {
-                    v = v * alpha_r;
-                }
-                if (do_scale) {
-                    v = v * out_scale;
-                }
-                if (bias_order == LITENPU_ORT_WF_BIAS_BEFORE_F32) {
-                    v = v + bias_f32[(bias_len == 1u) ? 0u : c];
-                }
-                h = ort_fp32_to_fp16(v);
-                if (bias_order == LITENPU_ORT_WF_BIAS_AFTER_NATIVE) {
-                    uint16_t bh = bias_f16[(bias_len == 1u) ? 0u : c];
-                    float sum = ort_fp16_to_fp32(h) + ort_fp16_to_fp32(bh);
-                    h = ort_fp32_to_fp16(sum);
-                }
-                row_out[c] = h;
-            }
-        }
-    }
+    ort_simd_wf_apply_output(
+        dst_is_fp16,
+        src_f32,
+        dst_ort,
+        alpha_f32,
+        rows,
+        cols,
+        do_denorm,
+        do_scale,
+        out_scale,
+        wf->out_biases[out_idx].order,
+        wf->out_biases[out_idx].len,
+        wf->out_biases[out_idx].f32_data,
+        wf->out_biases[out_idx].f16_data);
 }
-
-#if defined(__GNUC__) && !defined(__clang__)
-#  pragma GCC pop_options
-#endif
 
 static OrtStatus *ort_read_attr_tensor_bytes(
     const OrtApi        *api,
@@ -5782,16 +5638,57 @@ static int ort_run_batch_split_in_slot(
 }
 
 typedef struct ort_shard_scatter_op {
-    uint8_t *dst_base;
+    uint8_t       *dst_base;
     const uint8_t *src_base;
-    size_t   outer_rows;
-    size_t   copy_rows;
-    size_t   full_row_bytes;
-    size_t   slice_off_bytes;
-    size_t   slice_row_bytes;
+    size_t         outer_rows;
+    size_t         copy_rows;
+    size_t         full_row_bytes;
+    size_t         slice_off_bytes;
+    size_t         slice_row_bytes;
+    /* OPT-SW2 direct-INT8 fused dequant + wrapper + scatter fields: */
+    bool           is_direct_q8;
+    bool           src_is_uint8;
+    bool           dst_is_fp16;
+    float          q_scale;
+    int32_t        q_zp;
+    size_t         full_row_elems;
+    size_t         slice_col_offset;
+    size_t         slice_cols;
+    uint32_t       node_out_idx;
+    bool           apply_wf;
+    size_t         bias_col_offset;
 } ort_shard_scatter_op_t;
 
-/* Exact IEEE-754 ties-to-even FP32 -> INT8/UINT8 scalar quantization matching
+typedef struct ort_wf_exec_ctx {
+    const ort_wrapper_fusion_cfg_t *wf;
+    bool                            in_is_fp16;
+    bool                            in_direct_fused;
+    bool                            out_direct_fused[LITENPU_ORT_STACK_IO];
+    float                          *alpha_f32;
+} ort_wf_exec_ctx_t;
+
+static bool ort_ensure_aligned64_buf(uint8_t **buf, size_t *cap, size_t need)
+{
+    void *p = NULL;
+    size_t alloc_sz;
+
+    if (need == 0u || (*buf != NULL && *cap >= need)) {
+        return true;
+    }
+    if (need > SIZE_MAX - 63u) {
+        return false;
+    }
+    alloc_sz = (need + 63u) & ~(size_t)63u;
+    if (posix_memalign(&p, 64u, alloc_sz) != 0 || p == NULL) {
+        return false;
+    }
+    free(*buf);
+    *buf = (uint8_t *)p;
+    *cap = alloc_sz;
+    return true;
+}
+
+/* Exact IEEE-754 ties-to-even FP32 -> INT8/UINT8 quantization matching
  * `lp_layout_quantize_f32_scalar` bit-for-bit (including NaN, +/-Inf, -0.0f,
  * ties-to-even halfway rounding, zero-point addition, and saturation clamp). */
 static bool ort_f32_scale_valid(float scale)
@@ -5812,36 +5709,68 @@ static bool ort_f32_scale_valid(float scale)
     return true;
 }
 
-static int32_t ort_round_f32_to_i32_ties_even(float x)
+static inline int32_t ort_io_effective_zp(const litenpu_io_info_t *info)
 {
-    int32_t t;
-    float   frac;
+    return (info->dtype == (uint8_t)LITENPU_DTYPE_UINT8)
+               ? (int32_t)((uint8_t)info->zp)
+               : (int32_t)info->zp;
+}
 
-    if (x != x) {
-        return 0;
+static bool ort_io_direct_q8_eligible(const litenpu_io_info_t *info, uint8_t req_dir)
+{
+    int64_t raw_shape[4];
+
+    if (info == NULL) {
+        return false;
     }
-    if (x >= 2147483520.0f) {
-        return 2147483647;
+    if (info->direction != req_dir ||
+        (info->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+         info->dtype != (uint8_t)LITENPU_DTYPE_UINT8) ||
+        info->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+        info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
+        info->byte_size == 0u ||
+        info->ndim == 0u || info->ndim > 4u ||
+        !ort_f32_scale_valid(info->scale)) {
+        return false;
     }
-    if (x <= (-2147483648.0f)) {
-        return (-2147483647 - 1);
+    return litenpu_adapter_io_raw_shape(info, (uint32_t)info->ndim, raw_shape);
+}
+
+static bool ort_io_quant_exact_match(
+    const litenpu_io_info_t *a,
+    const litenpu_io_info_t *b)
+{
+    if (a == NULL || b == NULL) {
+        return false;
     }
-    t    = (int32_t)x;
-    frac = x - (float)t;
-    if (frac > 0.5f) {
-        t += 1;
-    } else if (frac < -0.5f) {
-        t -= 1;
-    } else if (frac == 0.5f) {
-        if ((t & 1) != 0) {
-            t += 1;
+    return (a->dtype == b->dtype &&
+            a->zp == b->zp &&
+            a->scale == b->scale &&
+            a->layout == b->layout &&
+            a->prepack_kind == b->prepack_kind);
+}
+
+static bool ort_view_total_elems(
+    const litenpu_tensor_view_t *v,
+    size_t                      *elems_out)
+{
+    size_t total = 1u;
+    uint32_t d;
+
+    if (v == NULL || elems_out == NULL ||
+        v->ndim == 0u || v->ndim > LITENPU_TENSOR_MAX_DIMS) {
+        return false;
+    }
+    for (d = 0u; d < v->ndim; ++d) {
+        int64_t dv = v->shape[d];
+        if (dv <= 0 || (uint64_t)dv > (uint64_t)SIZE_MAX ||
+            total > SIZE_MAX / (size_t)dv) {
+            return false;
         }
-    } else if (frac == -0.5f) {
-        if ((t & 1) != 0) {
-            t -= 1;
-        }
+        total *= (size_t)dv;
     }
-    return t;
+    *elems_out = total;
+    return true;
 }
 
 static void ort_quantize_f32_to_q8_ties_even(
@@ -5852,35 +5781,13 @@ static void ort_quantize_f32_to_q8_ties_even(
     int32_t        zero_point,
     uint8_t        dst_dtype)
 {
-    size_t i;
-
-    if (dst_dtype == (uint8_t)LITENPU_DTYPE_UINT8) {
-        for (i = 0u; i < num_elems; ++i) {
-            float x;
-            int64_t q;
-            memcpy(&x, src_f32_bytes + i * sizeof(float), sizeof(float));
-            q = (int64_t)ort_round_f32_to_i32_ties_even(x / scale) + (int64_t)zero_point;
-            if (q < 0) {
-                q = 0;
-            } else if (q > 255) {
-                q = 255;
-            }
-            dst_q[i] = (uint8_t)q;
-        }
-    } else {
-        for (i = 0u; i < num_elems; ++i) {
-            float x;
-            int64_t q;
-            memcpy(&x, src_f32_bytes + i * sizeof(float), sizeof(float));
-            q = (int64_t)ort_round_f32_to_i32_ties_even(x / scale) + (int64_t)zero_point;
-            if (q < -128) {
-                q = -128;
-            } else if (q > 127) {
-                q = 127;
-            }
-            dst_q[i] = (uint8_t)(int8_t)q;
-        }
-    }
+    ort_simd_quantize_f32_to_q8(
+        src_f32_bytes,
+        dst_q,
+        num_elems,
+        scale,
+        zero_point,
+        (dst_dtype == (uint8_t)LITENPU_DTYPE_UINT8));
 }
 
 static bool ort_shard_shared_in_is_disabled(
@@ -5911,30 +5818,19 @@ static void ort_shard_shared_in_mark_disabled(
 #endif
 }
 
-static bool ort_shard_shared_input_eligible(
+static bool ort_shard_all_inputs_same_q8(
     const litenpu_ort_kernel_t *k,
     int32_t                     tier_idx,
-    uint8_t *const             *node_in_ptrs,
-    const uint8_t              *node_in_dtypes,
     const litenpu_io_info_t   **ref_in_out)
 {
     const bool use_tier = (tier_idx >= 0);
     const litenpu_io_info_t *ref_in = NULL;
-    int64_t raw_shape[4];
     uint32_t s;
 
-    if (k == NULL || node_in_ptrs == NULL || node_in_dtypes == NULL || ref_in_out == NULL) {
+    if (k == NULL || ref_in_out == NULL || k->num_shards < 2u) {
         return false;
     }
     *ref_in_out = NULL;
-    if (k->num_shards < 2u || k->dev == NULL || !k->supports_device_only_bo ||
-        k->fallback_policy == LITENPU_FALLBACK_FORCE_CPU ||
-        ort_shard_shared_in_is_disabled(k, tier_idx)) {
-        return false;
-    }
-    if (node_in_ptrs[0] == NULL) {
-        return false;
-    }
 
     for (s = 0u; s < k->num_shards; ++s) {
         const ort_shard_desc_t *sd = &k->shards[s];
@@ -5949,20 +5845,8 @@ static bool ort_shard_shared_input_eligible(
         info = &in_infos[0];
         if (s == 0u) {
             ref_in = info;
-            if (ref_in->direction != (uint8_t)LITENPU_IO_DIR_INPUT ||
-                (ref_in->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
-                 ref_in->dtype != (uint8_t)LITENPU_DTYPE_UINT8) ||
-                ref_in->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
-                ref_in->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
-                ref_in->arena_offset != 0u ||
-                ref_in->byte_size == 0u ||
-                ref_in->ndim == 0u || ref_in->ndim > 4u ||
-                !ort_f32_scale_valid(ref_in->scale) ||
-                !litenpu_adapter_io_raw_shape(ref_in, (uint32_t)ref_in->ndim, raw_shape)) {
-                return false;
-            }
-            if (node_in_dtypes[0] != (uint8_t)LITENPU_DTYPE_FP32 &&
-                node_in_dtypes[0] != ref_in->dtype) {
+            if (ref_in->arena_offset != 0u ||
+                !ort_io_direct_q8_eligible(ref_in, (uint8_t)LITENPU_IO_DIR_INPUT)) {
                 return false;
             }
         } else {
@@ -5991,6 +5875,92 @@ static bool ort_shard_shared_input_eligible(
     return true;
 }
 
+static bool ort_shard_wf_output_direct_eligible(
+    const litenpu_ort_kernel_t *k,
+    int32_t                     tier_idx,
+    uint32_t                    noi)
+{
+    uint32_t s, j;
+    bool found_any = false;
+
+    if (k == NULL || k->num_shards < 2u || noi >= LITENPU_ORT_STACK_IO) {
+        return false;
+    }
+    for (s = 0u; s < k->num_shards; ++s) {
+        const ort_shard_desc_t *sd = &k->shards[s];
+        const litenpu_io_info_t *base_out = sd->out_infos;
+        const litenpu_io_info_t *tier_out =
+            (tier_idx >= 0) ? sd->tiers[tier_idx].out_infos : NULL;
+        if (base_out == NULL || sd->out_bindings == NULL ||
+            (tier_idx >= 0 && tier_out == NULL)) {
+            return false;
+        }
+        for (j = 0u; j < sd->num_outputs; ++j) {
+            const ort_shard_out_binding_t *ob = &sd->out_bindings[j];
+            const litenpu_io_info_t *bo;
+            if (ob->node_out_idx != noi) {
+                continue;
+            }
+            found_any = true;
+            bo = &base_out[j];
+            if (!ort_io_direct_q8_eligible(bo, (uint8_t)LITENPU_IO_DIR_OUTPUT)) {
+                return false;
+            }
+            if (ob->map_mode == LITENPU_ORT_OUT_MAP_SLICE_AXIS) {
+                int32_t ax = (ob->axis < 0) ? ((int32_t)bo->ndim + ob->axis) : ob->axis;
+                if (ax != (int32_t)bo->ndim - 1) {
+                    return false;
+                }
+            }
+            if (tier_idx >= 0) {
+                const litenpu_io_info_t *to = &tier_out[j];
+                if (!ort_io_direct_q8_eligible(to, (uint8_t)LITENPU_IO_DIR_OUTPUT)) {
+                    return false;
+                }
+                if (ob->map_mode == LITENPU_ORT_OUT_MAP_SLICE_AXIS) {
+                    int32_t ax = (ob->axis < 0) ? ((int32_t)to->ndim + ob->axis) : ob->axis;
+                    if (ax != (int32_t)to->ndim - 1) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return found_any;
+}
+
+static bool ort_shard_shared_input_eligible(
+    const litenpu_ort_kernel_t *k,
+    int32_t                     tier_idx,
+    uint8_t *const             *node_in_ptrs,
+    const uint8_t              *node_in_dtypes,
+    const litenpu_io_info_t   **ref_in_out)
+{
+    const litenpu_io_info_t *ref_in = NULL;
+
+    if (k == NULL || node_in_ptrs == NULL || node_in_dtypes == NULL || ref_in_out == NULL) {
+        return false;
+    }
+    *ref_in_out = NULL;
+    if (k->num_shards < 2u || k->dev == NULL || !k->supports_device_only_bo ||
+        k->fallback_policy == LITENPU_FALLBACK_FORCE_CPU ||
+        ort_shard_shared_in_is_disabled(k, tier_idx)) {
+        return false;
+    }
+    if (node_in_ptrs[0] == NULL) {
+        return false;
+    }
+    if (!ort_shard_all_inputs_same_q8(k, tier_idx, &ref_in)) {
+        return false;
+    }
+    if (node_in_dtypes[0] != (uint8_t)LITENPU_DTYPE_FP32 &&
+        node_in_dtypes[0] != ref_in->dtype) {
+        return false;
+    }
+    *ref_in_out = ref_in;
+    return true;
+}
+
 static int ort_run_sharded_group_once(
     litenpu_ort_kernel_t        *k,
     litenpu_ort_ctx_slot_t      *slot,
@@ -6001,6 +5971,8 @@ static int ort_run_sharded_group_once(
     const uint8_t               *node_in_dtypes,
     uint8_t *const              *node_out_ptrs,
     const uint8_t               *node_out_dtypes,
+    const ort_wf_exec_ctx_t     *wf_ctx,
+    int64_t                      row_offset,
     char                        *err_out,
     size_t                       err_out_cap)
 {
@@ -6011,8 +5983,11 @@ static int ort_run_sharded_group_once(
     uint32_t num_scatters = 0u;
     size_t need_scratch = 0u;
     size_t scratch_off = 0u;
-    bool use_tier = (tier_idx >= 0);
+    const bool use_tier = (tier_idx >= 0);
+    const bool wf_direct_in = (wf_ctx != NULL && wf_ctx->in_direct_fused && wf_ctx->wf != NULL);
     bool use_shared_in_bo = false;
+    bool use_shared_q_host = false;
+    const void *shared_q_src = NULL;
     const litenpu_io_info_t *shared_ref_in = NULL;
     uint32_t s, j;
     int rc;
@@ -6038,7 +6013,7 @@ static int ort_run_sharded_group_once(
         }
     }
 
-    /* Pass 1: measure required scratch bytes for multi-row sliced or padded outputs. */
+    /* Pass 1: measure required scratch bytes for direct-INT8, multi-row sliced, or padded outputs. */
     for (s = 0u; s < k->num_shards; ++s) {
         const ort_shard_desc_t *sd = &k->shards[s];
         const litenpu_io_info_t *out_infos =
@@ -6048,41 +6023,145 @@ static int ort_run_sharded_group_once(
         }
         for (j = 0u; j < sd->num_outputs; ++j) {
             const ort_shard_out_binding_t *ob = &sd->out_bindings[j];
-            uint32_t noi = ob->node_out_idx;
-            uint32_t eb = litenpu_adapter_dtype_elem_bytes(node_out_dtypes[noi]);
+            const uint32_t noi = ob->node_out_idx;
             const litenpu_io_info_t *oinfo = &out_infos[j];
-            bool need_buf = (copy_rows < active_rows);
-            if (!need_buf && ob->map_mode == LITENPU_ORT_OUT_MAP_SLICE_AXIS) {
-                int32_t ax = (ob->axis < 0) ? ((int32_t)oinfo->ndim + ob->axis) : ob->axis;
-                uint64_t outer = 1ULL;
-                int32_t d;
-                for (d = 0; d < ax; ++d) {
-                    outer *= (uint64_t)oinfo->shape[d];
+            const bool dst_is_fp = (node_out_dtypes[noi] == (uint8_t)LITENPU_DTYPE_FP32 ||
+                                    node_out_dtypes[noi] == (uint8_t)LITENPU_DTYPE_FP16);
+            const bool use_direct_q8 = (node_out_ptrs[noi] != NULL) && dst_is_fp &&
+                                       ort_io_direct_q8_eligible(oinfo, (uint8_t)LITENPU_IO_DIR_OUTPUT);
+            if (use_direct_q8) {
+                need_scratch += ort_align64((size_t)oinfo->byte_size);
+            } else {
+                uint32_t eb = litenpu_adapter_dtype_elem_bytes(node_out_dtypes[noi]);
+                bool need_buf = (copy_rows < active_rows);
+                if (!need_buf && ob->map_mode == LITENPU_ORT_OUT_MAP_SLICE_AXIS) {
+                    int32_t ax = (ob->axis < 0) ? ((int32_t)oinfo->ndim + ob->axis) : ob->axis;
+                    uint64_t outer = 1ULL;
+                    int32_t d;
+                    for (d = 0; d < ax; ++d) {
+                        outer *= (uint64_t)oinfo->shape[d];
+                    }
+                    if (outer > 1ULL) {
+                        need_buf = true;
+                    }
                 }
-                if (outer > 1ULL) {
-                    need_buf = true;
+                if (need_buf) {
+                    uint64_t elems = 1ULL;
+                    uint32_t d;
+                    for (d = 0u; d < oinfo->ndim; ++d) {
+                        elems *= (uint64_t)oinfo->shape[d];
+                    }
+                    need_scratch += ort_align64((size_t)(elems * (uint64_t)eb));
                 }
-            }
-            if (need_buf) {
-                uint64_t elems = 1ULL;
-                uint32_t d;
-                for (d = 0u; d < oinfo->ndim; ++d) {
-                    elems *= (uint64_t)oinfo->shape[d];
-                }
-                need_scratch += ort_align64((size_t)(elems * (uint64_t)eb));
             }
         }
     }
     if (need_scratch > 0u &&
-        !ort_ensure_tail_buf(&slot->shard_scratch_buf, &slot->shard_scratch_cap, need_scratch)) {
+        !ort_ensure_aligned64_buf(&slot->shard_scratch_buf, &slot->shard_scratch_cap, need_scratch)) {
         if (err_out != NULL && err_out_cap > 0u) {
             snprintf(err_out, err_out_cap, "Out of memory allocating shard output scratch");
         }
         return LITENPU_ERR_NO_MEM;
     }
 
-    /* SW1.2 fastpath: single-pass quantize + single DEVICE_ONLY input BO upload shared across all shards. */
-    if (ort_shard_shared_input_eligible(k, tier_idx, node_in_ptrs, node_in_dtypes, &shared_ref_in)) {
+    /* SW1.2 + OPT-SW2 input fastpath: fused wrapper+SIMD quantize into 64B-aligned Q8 buffer
+     * and single DEVICE_ONLY input BO upload shared across all shards. */
+    if (wf_direct_in) {
+        size_t in_bytes;
+        size_t cols;
+        size_t in_outer;
+        size_t in_copy_rows;
+        uint64_t alloc_bytes;
+        const ort_wrapper_fusion_cfg_t *wf = wf_ctx->wf;
+
+        if (!ort_shard_all_inputs_same_q8(k, tier_idx, &shared_ref_in) ||
+            node_in_ptrs[0] == NULL) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        in_bytes     = (size_t)shared_ref_in->byte_size;
+        cols         = (size_t)shared_ref_in->shape[shared_ref_in->ndim - 1u];
+        in_outer     = (cols > 0u) ? (in_bytes / cols) : 1u;
+        in_copy_rows = (copy_rows < active_rows) ? (size_t)copy_rows : in_outer;
+        alloc_bytes  = ((uint64_t)shared_ref_in->byte_size + 63ULL) & ~63ULL;
+
+        if (!ort_ensure_aligned64_buf(&slot->shard_shared_q_buf, &slot->shard_shared_q_cap, in_bytes)) {
+            if (err_out != NULL && err_out_cap > 0u) {
+                snprintf(err_out, err_out_cap, "Out of memory allocating shared shard quant buffer");
+            }
+            return LITENPU_ERR_NO_MEM;
+        }
+        ort_simd_wf_input_to_q8(
+            wf_ctx->in_is_fp16,
+            node_in_ptrs[0],
+            slot->shard_shared_q_buf,
+            (wf_ctx->alpha_f32 != NULL) ? (wf_ctx->alpha_f32 + row_offset) : NULL,
+            in_copy_rows,
+            cols,
+            wf->has_in_scale,
+            wf->in_scale,
+            wf->in_bias_f32,
+            wf->in_bias_len,
+            (wf->in_norm_mode == LITENPU_ORT_WF_NORM_ABSMAX_UNIT),
+            wf->in_norm_eps,
+            shared_ref_in->scale,
+            ort_io_effective_zp(shared_ref_in),
+            (shared_ref_in->dtype == (uint8_t)LITENPU_DTYPE_UINT8));
+        if (in_copy_rows < in_outer && in_copy_rows > 0u) {
+            size_t rr;
+            for (rr = in_copy_rows; rr < in_outer; ++rr) {
+                memcpy(slot->shard_shared_q_buf + rr * cols, slot->shard_shared_q_buf, cols);
+            }
+        }
+        shared_q_src = slot->shard_shared_q_buf;
+        use_shared_q_host = true;
+
+        if (k->dev != NULL && k->supports_device_only_bo &&
+            k->fallback_policy != LITENPU_FALLBACK_FORCE_CPU &&
+            !ort_shard_shared_in_is_disabled(k, tier_idx)) {
+            if (slot->shard_shared_in_bo == NULL ||
+                slot->shard_shared_in_bo_dev != k->dev ||
+                slot->shard_shared_in_bo_cap < alloc_bytes) {
+                litenpu_bo_t *new_bo = NULL;
+                if (slot->shard_shared_in_bo != NULL) {
+                    if (slot->shard_shared_in_bo_dev != NULL) {
+                        (void)litenpu_bo_free(slot->shard_shared_in_bo_dev, slot->shard_shared_in_bo);
+                    }
+                    slot->shard_shared_in_bo     = NULL;
+                    slot->shard_shared_in_bo_cap = 0ULL;
+                    slot->shard_shared_in_bo_dev = NULL;
+                }
+                rc = litenpu_bo_alloc_ex(
+                    k->dev, LITENPU_BO_INPUT, alloc_bytes, 64ULL,
+                    (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY, &new_bo);
+                if (rc == LITENPU_OK && new_bo != NULL) {
+                    slot->shard_shared_in_bo     = new_bo;
+                    slot->shard_shared_in_bo_cap = alloc_bytes;
+                    slot->shard_shared_in_bo_dev = k->dev;
+                } else if (rc == LITENPU_ERR_UNSUPPORTED_OP) {
+                    ort_shard_shared_in_mark_disabled(k, tier_idx);
+                }
+            }
+            if (slot->shard_shared_in_bo != NULL &&
+                slot->shard_shared_in_bo_dev == k->dev &&
+                slot->shard_shared_in_bo_cap >= alloc_bytes) {
+                rc = litenpu_bo_write(
+                    k->dev, slot->shard_shared_in_bo, 0ULL, shared_q_src,
+                    (uint64_t)shared_ref_in->byte_size);
+                if (rc == LITENPU_OK) {
+                    use_shared_in_bo = true;
+                } else if (rc == LITENPU_ERR_UNSUPPORTED_OP) {
+                    ort_shard_shared_in_mark_disabled(k, tier_idx);
+                } else {
+                    if (err_out != NULL && err_out_cap > 0u) {
+                        snprintf(err_out, err_out_cap, "shared shard input BO write failed: %s",
+                                 ort_rc_text(rc));
+                    }
+                    return rc;
+                }
+            }
+        }
+    } else if (ort_shard_shared_input_eligible(
+                   k, tier_idx, node_in_ptrs, node_in_dtypes, &shared_ref_in)) {
         const size_t in_bytes = (size_t)shared_ref_in->byte_size;
         const uint64_t alloc_bytes = ((uint64_t)shared_ref_in->byte_size + 63ULL) & ~63ULL;
 
@@ -6115,10 +6194,9 @@ static int ort_run_sharded_group_once(
             slot->shard_shared_in_bo_cap >= alloc_bytes) {
             const void *q_src = node_in_ptrs[0];
             if (node_in_dtypes[0] == (uint8_t)LITENPU_DTYPE_FP32) {
-                const int32_t eff_zp = (shared_ref_in->dtype == (uint8_t)LITENPU_DTYPE_UINT8)
-                                           ? (int32_t)((uint8_t)shared_ref_in->zp)
-                                           : (int32_t)shared_ref_in->zp;
-                if (!ort_ensure_tail_buf(&slot->shard_shared_q_buf, &slot->shard_shared_q_cap, in_bytes)) {
+                const int32_t eff_zp = ort_io_effective_zp(shared_ref_in);
+                if (!ort_ensure_aligned64_buf(
+                        &slot->shard_shared_q_buf, &slot->shard_shared_q_cap, in_bytes)) {
                     if (err_out != NULL && err_out_cap > 0u) {
                         snprintf(err_out, err_out_cap, "Out of memory allocating shared shard quant buffer");
                     }
@@ -6137,6 +6215,7 @@ static int ort_run_sharded_group_once(
                 k->dev, slot->shard_shared_in_bo, 0ULL, q_src, (uint64_t)shared_ref_in->byte_size);
             if (rc == LITENPU_OK) {
                 use_shared_in_bo = true;
+                shared_q_src = q_src;
             } else if (rc == LITENPU_ERR_UNSUPPORTED_OP) {
                 ort_shard_shared_in_mark_disabled(k, tier_idx);
             } else {
@@ -6149,7 +6228,7 @@ static int ort_run_sharded_group_once(
         }
     }
 
-    /* Pass 2: configure per-shard input/output views (zero-copy whenever outer_rows == 1). */
+    /* Pass 2: configure per-shard input/output views. */
     for (s = 0u; s < k->num_shards; ++s) {
         const ort_shard_desc_t *sd = &k->shards[s];
         const litenpu_io_info_t *in_infos  =
@@ -6169,6 +6248,10 @@ static int ort_run_sharded_group_once(
             for (d = 0u; d < s_in[s][0].ndim && d < LITENPU_TENSOR_MAX_DIMS; ++d) {
                 s_in[s][0].shape[d] = (int64_t)shared_ref_in->shape[d];
             }
+        } else if (use_shared_q_host) {
+            ort_configure_strip_view(
+                &s_in[s][0], &in_infos[0], shared_ref_in->dtype,
+                (void *)(uintptr_t)shared_q_src);
         } else {
             for (j = 0u; j < sd->num_inputs; ++j) {
                 uint32_t nii = sd->in_node_indices[j];
@@ -6178,70 +6261,137 @@ static int ort_run_sharded_group_once(
         }
         for (j = 0u; j < sd->num_outputs; ++j) {
             const ort_shard_out_binding_t *ob = &sd->out_bindings[j];
-            uint32_t noi = ob->node_out_idx;
-            uint32_t eb = litenpu_adapter_dtype_elem_bytes(node_out_dtypes[noi]);
+            const uint32_t noi = ob->node_out_idx;
             const litenpu_io_info_t *oinfo = &out_infos[j];
+            const bool apply_wf = (wf_ctx != NULL && noi < LITENPU_ORT_STACK_IO &&
+                                   wf_ctx->out_direct_fused[noi]);
+            const bool dst_is_fp = (node_out_dtypes[noi] == (uint8_t)LITENPU_DTYPE_FP32 ||
+                                    node_out_dtypes[noi] == (uint8_t)LITENPU_DTYPE_FP16);
+            const bool use_direct_q8 = (node_out_ptrs[noi] != NULL) && dst_is_fp &&
+                                       ort_io_direct_q8_eligible(oinfo, (uint8_t)LITENPU_IO_DIR_OUTPUT);
 
-            if (ob->map_mode == LITENPU_ORT_OUT_MAP_WHOLE) {
-                if (copy_rows == active_rows) {
-                    ort_configure_strip_view(
-                        &s_out[s][j], oinfo, node_out_dtypes[noi], node_out_ptrs[noi]);
-                } else {
-                    uint64_t elems = 1ULL;
-                    uint32_t d;
-                    uint8_t *sbuf = slot->shard_scratch_buf + scratch_off;
-                    size_t row_bytes = (size_t)((uint64_t)oinfo->shape[oinfo->ndim - 1u] * (uint64_t)eb);
-                    for (d = 0u; d < oinfo->ndim; ++d) {
-                        elems *= (uint64_t)oinfo->shape[d];
+            if (use_direct_q8) {
+                uint8_t *sbuf = slot->shard_scratch_buf + scratch_off;
+                ort_shard_scatter_op_t *op = &scatters[num_scatters];
+                memset(op, 0, sizeof(*op));
+                ort_configure_strip_view(&s_out[s][j], oinfo, oinfo->dtype, sbuf);
+                op->dst_base     = node_out_ptrs[noi];
+                op->src_base     = sbuf;
+                op->is_direct_q8 = true;
+                op->src_is_uint8 = (oinfo->dtype == (uint8_t)LITENPU_DTYPE_UINT8);
+                op->dst_is_fp16  = (node_out_dtypes[noi] == (uint8_t)LITENPU_DTYPE_FP16);
+                op->q_scale      = oinfo->scale;
+                op->q_zp         = ort_io_effective_zp(oinfo);
+                op->node_out_idx = noi;
+                op->apply_wf     = apply_wf;
+
+                if (ob->map_mode == LITENPU_ORT_OUT_MAP_WHOLE) {
+                    const size_t total_elems = (size_t)oinfo->byte_size;
+                    const size_t cols_eff = (size_t)oinfo->shape[oinfo->ndim - 1u];
+                    const size_t outer = (cols_eff > 0u) ? (total_elems / cols_eff) : 1u;
+                    if (apply_wf || copy_rows < active_rows) {
+                        op->outer_rows       = outer;
+                        op->copy_rows        = (copy_rows < active_rows) ? (size_t)copy_rows : outer;
+                        op->full_row_elems   = cols_eff;
+                        op->slice_col_offset = 0u;
+                        op->slice_cols       = cols_eff;
+                        op->bias_col_offset  = 0u;
+                    } else {
+                        op->outer_rows       = 1u;
+                        op->copy_rows        = 1u;
+                        op->full_row_elems   = total_elems;
+                        op->slice_col_offset = 0u;
+                        op->slice_cols       = total_elems;
+                        op->bias_col_offset  = 0u;
                     }
-                    ort_configure_strip_view(&s_out[s][j], oinfo, node_out_dtypes[noi], sbuf);
-                    scatters[num_scatters].dst_base        = node_out_ptrs[noi];
-                    scatters[num_scatters].src_base        = sbuf;
-                    scatters[num_scatters].outer_rows      = (size_t)active_rows;
-                    scatters[num_scatters].copy_rows       = (size_t)copy_rows;
-                    scatters[num_scatters].full_row_bytes  = row_bytes;
-                    scatters[num_scatters].slice_off_bytes = 0u;
-                    scatters[num_scatters].slice_row_bytes = row_bytes;
-                    num_scatters += 1u;
-                    scratch_off += ort_align64((size_t)(elems * (uint64_t)eb));
-                }
-            } else {
-                int32_t ax = (ob->axis < 0) ? ((int32_t)oinfo->ndim + ob->axis) : ob->axis;
-                uint64_t outer = 1ULL;
-                uint64_t inner = 1ULL;
-                uint32_t d;
-                size_t slice_off_bytes;
-                size_t slice_row_bytes;
-                size_t full_row_bytes;
-
-                for (d = 0u; d < (uint32_t)ax; ++d) {
-                    outer *= (uint64_t)oinfo->shape[d];
-                }
-                for (d = (uint32_t)ax + 1u; d < oinfo->ndim; ++d) {
-                    inner *= (uint64_t)oinfo->shape[d];
-                }
-                slice_off_bytes = (size_t)((uint64_t)ob->slice_offset * inner * (uint64_t)eb);
-                slice_row_bytes = (size_t)((uint64_t)ob->slice_extent * inner * (uint64_t)eb);
-                full_row_bytes  = (size_t)((uint64_t)k->out_infos[noi].shape[ax] * inner * (uint64_t)eb);
-
-                if (outer == 1ULL && copy_rows == active_rows) {
-                    /* ZERO-COPY fast path: M=1 LLM Decode [1,1,N] and B=1 NCHW CNN [1,C,H,W]! */
-                    uint8_t *dst = node_out_ptrs[noi] + slice_off_bytes;
-                    ort_configure_strip_view(&s_out[s][j], oinfo, node_out_dtypes[noi], dst);
                 } else {
-                    uint8_t *sbuf = slot->shard_scratch_buf + scratch_off;
-                    size_t total_b = (size_t)(outer * (uint64_t)slice_row_bytes);
-                    ort_configure_strip_view(&s_out[s][j], oinfo, node_out_dtypes[noi], sbuf);
-                    scatters[num_scatters].dst_base        = node_out_ptrs[noi];
-                    scatters[num_scatters].src_base        = sbuf;
-                    scatters[num_scatters].outer_rows      = (size_t)outer;
-                    scatters[num_scatters].copy_rows       = (copy_rows < active_rows)
-                                                                 ? (size_t)copy_rows : (size_t)outer;
-                    scatters[num_scatters].full_row_bytes  = full_row_bytes;
-                    scatters[num_scatters].slice_off_bytes = slice_off_bytes;
-                    scatters[num_scatters].slice_row_bytes = slice_row_bytes;
-                    num_scatters += 1u;
-                    scratch_off += ort_align64(total_b);
+                    int32_t ax = (ob->axis < 0) ? ((int32_t)oinfo->ndim + ob->axis) : ob->axis;
+                    uint64_t outer = 1ULL;
+                    uint64_t inner = 1ULL;
+                    uint32_t d;
+                    for (d = 0u; d < (uint32_t)ax; ++d) {
+                        outer *= (uint64_t)oinfo->shape[d];
+                    }
+                    for (d = (uint32_t)ax + 1u; d < oinfo->ndim; ++d) {
+                        inner *= (uint64_t)oinfo->shape[d];
+                    }
+                    op->outer_rows       = (size_t)outer;
+                    op->copy_rows        = (copy_rows < active_rows)
+                                               ? (size_t)copy_rows : (size_t)outer;
+                    op->full_row_elems   = (size_t)((uint64_t)k->out_infos[noi].shape[ax] * inner);
+                    op->slice_col_offset = (size_t)((uint64_t)ob->slice_offset * inner);
+                    op->slice_cols       = (size_t)((uint64_t)ob->slice_extent * inner);
+                    op->bias_col_offset  = apply_wf ? (size_t)ob->slice_offset : 0u;
+                }
+                num_scatters += 1u;
+                scratch_off += ort_align64((size_t)oinfo->byte_size);
+            } else {
+                uint32_t eb = litenpu_adapter_dtype_elem_bytes(node_out_dtypes[noi]);
+                if (ob->map_mode == LITENPU_ORT_OUT_MAP_WHOLE) {
+                    if (copy_rows == active_rows) {
+                        ort_configure_strip_view(
+                            &s_out[s][j], oinfo, node_out_dtypes[noi], node_out_ptrs[noi]);
+                    } else {
+                        uint64_t elems = 1ULL;
+                        uint32_t d;
+                        uint8_t *sbuf = slot->shard_scratch_buf + scratch_off;
+                        size_t row_bytes = (size_t)((uint64_t)oinfo->shape[oinfo->ndim - 1u] * (uint64_t)eb);
+                        ort_shard_scatter_op_t *op = &scatters[num_scatters];
+                        for (d = 0u; d < oinfo->ndim; ++d) {
+                            elems *= (uint64_t)oinfo->shape[d];
+                        }
+                        memset(op, 0, sizeof(*op));
+                        ort_configure_strip_view(&s_out[s][j], oinfo, node_out_dtypes[noi], sbuf);
+                        op->dst_base        = node_out_ptrs[noi];
+                        op->src_base        = sbuf;
+                        op->outer_rows      = (size_t)active_rows;
+                        op->copy_rows       = (size_t)copy_rows;
+                        op->full_row_bytes  = row_bytes;
+                        op->slice_off_bytes = 0u;
+                        op->slice_row_bytes = row_bytes;
+                        num_scatters += 1u;
+                        scratch_off += ort_align64((size_t)(elems * (uint64_t)eb));
+                    }
+                } else {
+                    int32_t ax = (ob->axis < 0) ? ((int32_t)oinfo->ndim + ob->axis) : ob->axis;
+                    uint64_t outer = 1ULL;
+                    uint64_t inner = 1ULL;
+                    uint32_t d;
+                    size_t slice_off_bytes;
+                    size_t slice_row_bytes;
+                    size_t full_row_bytes;
+
+                    for (d = 0u; d < (uint32_t)ax; ++d) {
+                        outer *= (uint64_t)oinfo->shape[d];
+                    }
+                    for (d = (uint32_t)ax + 1u; d < oinfo->ndim; ++d) {
+                        inner *= (uint64_t)oinfo->shape[d];
+                    }
+                    slice_off_bytes = (size_t)((uint64_t)ob->slice_offset * inner * (uint64_t)eb);
+                    slice_row_bytes = (size_t)((uint64_t)ob->slice_extent * inner * (uint64_t)eb);
+                    full_row_bytes  = (size_t)((uint64_t)k->out_infos[noi].shape[ax] * inner * (uint64_t)eb);
+
+                    if (outer == 1ULL && copy_rows == active_rows) {
+                        /* ZERO-COPY fast path: M=1 native/NCHW CNN [1,C,H,W]! */
+                        uint8_t *dst = node_out_ptrs[noi] + slice_off_bytes;
+                        ort_configure_strip_view(&s_out[s][j], oinfo, node_out_dtypes[noi], dst);
+                    } else {
+                        uint8_t *sbuf = slot->shard_scratch_buf + scratch_off;
+                        size_t total_b = (size_t)(outer * (uint64_t)slice_row_bytes);
+                        ort_shard_scatter_op_t *op = &scatters[num_scatters];
+                        memset(op, 0, sizeof(*op));
+                        ort_configure_strip_view(&s_out[s][j], oinfo, node_out_dtypes[noi], sbuf);
+                        op->dst_base        = node_out_ptrs[noi];
+                        op->src_base        = sbuf;
+                        op->outer_rows      = (size_t)outer;
+                        op->copy_rows       = (copy_rows < active_rows)
+                                                  ? (size_t)copy_rows : (size_t)outer;
+                        op->full_row_bytes  = full_row_bytes;
+                        op->slice_off_bytes = slice_off_bytes;
+                        op->slice_row_bytes = slice_row_bytes;
+                        num_scatters += 1u;
+                        scratch_off += ort_align64(total_b);
+                    }
                 }
             }
         }
@@ -6279,8 +6429,14 @@ static int ort_run_sharded_group_once(
                     const ort_shard_desc_t *sd = &k->shards[s];
                     const litenpu_io_info_t *in_infos =
                         use_tier ? sd->tiers[tier_idx].in_infos : sd->in_infos;
-                    ort_configure_strip_view(
-                        &s_in[s][0], &in_infos[0], node_in_dtypes[0], node_in_ptrs[0]);
+                    if (wf_direct_in && shared_q_src != NULL) {
+                        ort_configure_strip_view(
+                            &s_in[s][0], &in_infos[0], shared_ref_in->dtype,
+                            (void *)(uintptr_t)shared_q_src);
+                    } else {
+                        ort_configure_strip_view(
+                            &s_in[s][0], &in_infos[0], node_in_dtypes[0], node_in_ptrs[0]);
+                    }
                 }
                 continue;
             }
@@ -6305,11 +6461,57 @@ static int ort_run_sharded_group_once(
 
     for (j = 0u; j < num_scatters; ++j) {
         const ort_shard_scatter_op_t *op = &scatters[j];
-        size_t r;
-        for (r = 0u; r < op->copy_rows; ++r) {
-            memcpy(op->dst_base + r * op->full_row_bytes + op->slice_off_bytes,
-                   op->src_base + r * op->slice_row_bytes,
-                   op->slice_row_bytes);
+        if (op->is_direct_q8) {
+            bool do_denorm = false;
+            bool do_wf_scale = false;
+            float wf_out_scale = 1.0f;
+            int32_t bias_order = ORT_SIMD_BIAS_NONE;
+            size_t bias_len = 0u;
+            const float *bias_f32 = NULL;
+            const uint16_t *bias_f16 = NULL;
+            const float *alpha_ptr = NULL;
+
+            if (op->apply_wf && wf_ctx != NULL && wf_ctx->wf != NULL) {
+                const ort_wrapper_fusion_cfg_t *wf = wf_ctx->wf;
+                const uint32_t noi = op->node_out_idx;
+                do_denorm    = (wf->out_denorm_mode == LITENPU_ORT_WF_DENORM_ALPHA_MUL);
+                wf_out_scale = wf->has_out_scales ? wf->out_scales[noi] : 1.0f;
+                do_wf_scale  = wf->has_out_scales && (wf_out_scale != 1.0f);
+                bias_order   = wf->out_biases[noi].order;
+                bias_len     = wf->out_biases[noi].len;
+                bias_f32     = wf->out_biases[noi].f32_data;
+                bias_f16     = wf->out_biases[noi].f16_data;
+                alpha_ptr    = (do_denorm && wf_ctx->alpha_f32 != NULL)
+                                   ? (wf_ctx->alpha_f32 + row_offset)
+                                   : NULL;
+            }
+            ort_simd_dequant_scatter_q8_to_fp(
+                op->src_base,
+                op->src_is_uint8,
+                op->q_scale,
+                op->q_zp,
+                op->dst_base,
+                op->dst_is_fp16,
+                op->copy_rows,
+                op->slice_cols,
+                op->full_row_elems,
+                op->slice_col_offset,
+                alpha_ptr,
+                do_denorm,
+                do_wf_scale,
+                wf_out_scale,
+                bias_order,
+                bias_len,
+                op->bias_col_offset,
+                bias_f32,
+                bias_f16);
+        } else {
+            size_t r;
+            for (r = 0u; r < op->copy_rows; ++r) {
+                memcpy(op->dst_base + r * op->full_row_bytes + op->slice_off_bytes,
+                       op->src_base + r * op->slice_row_bytes,
+                       op->slice_row_bytes);
+            }
         }
     }
     return LITENPU_OK;
@@ -6323,6 +6525,7 @@ static int ort_run_sharded_dynamic_rows_in_slot(
     uint32_t                     num_in,
     litenpu_tensor_view_t       *out_views,
     uint32_t                     num_out,
+    const ort_wf_exec_ctx_t     *wf_ctx,
     char                        *err_out,
     size_t                       err_out_cap)
 {
@@ -6378,7 +6581,7 @@ static int ort_run_sharded_dynamic_rows_in_slot(
             }
             rc = ort_run_sharded_group_once(
                 k, slot, (chunk_rows > 1) ? tier_idx : -1, chunk_rows, chunk_rows,
-                in_ptrs, in_dt, out_ptrs, out_dt, err_out, err_out_cap);
+                in_ptrs, in_dt, out_ptrs, out_dt, wf_ctx, row0, err_out, err_out_cap);
             if (rc != LITENPU_OK) {
                 return rc;
             }
@@ -6392,33 +6595,37 @@ static int ort_run_sharded_dynamic_rows_in_slot(
             }
             rc = ort_run_sharded_group_once(
                 k, slot, -1, 1, 1,
-                in_ptrs, in_dt, out_ptrs, out_dt, err_out, err_out_cap);
+                in_ptrs, in_dt, out_ptrs, out_dt, wf_ctx, row0, err_out, err_out_cap);
             if (rc != LITENPU_OK) {
                 return rc;
             }
             row0 += 1;
         } else {
-            size_t need_in = 0u;
-            size_t off_in = 0u;
-            for (i = 0u; i < num_in; ++i) {
-                need_in += ort_align64((size_t)chunk_rows * in_rb[i]);
-            }
-            if (!ort_ensure_tail_buf(&slot->tail_in_buf, &slot->tail_in_cap, need_in)) {
-                return LITENPU_ERR_NO_MEM;
-            }
-            for (i = 0u; i < num_in; ++i) {
-                uint8_t *dst = slot->tail_in_buf + off_in;
-                const uint8_t *src = (const uint8_t *)in_views[i].data + (size_t)row0 * in_rb[i];
-                ort_copy_and_repeat_row0(dst, src, in_rb[i], rem, chunk_rows);
-                in_ptrs[i] = dst;
-                off_in += ort_align64((size_t)chunk_rows * in_rb[i]);
+            if (wf_ctx != NULL && wf_ctx->in_direct_fused) {
+                in_ptrs[0] = (uint8_t *)in_views[0].data + (size_t)row0 * in_rb[0];
+            } else {
+                size_t need_in = 0u;
+                size_t off_in = 0u;
+                for (i = 0u; i < num_in; ++i) {
+                    need_in += ort_align64((size_t)chunk_rows * in_rb[i]);
+                }
+                if (!ort_ensure_tail_buf(&slot->tail_in_buf, &slot->tail_in_cap, need_in)) {
+                    return LITENPU_ERR_NO_MEM;
+                }
+                for (i = 0u; i < num_in; ++i) {
+                    uint8_t *dst = slot->tail_in_buf + off_in;
+                    const uint8_t *src = (const uint8_t *)in_views[i].data + (size_t)row0 * in_rb[i];
+                    ort_copy_and_repeat_row0(dst, src, in_rb[i], rem, chunk_rows);
+                    in_ptrs[i] = dst;
+                    off_in += ort_align64((size_t)chunk_rows * in_rb[i]);
+                }
             }
             for (i = 0u; i < num_out; ++i) {
                 out_ptrs[i] = (uint8_t *)out_views[i].data + (size_t)row0 * out_rb[i];
             }
             rc = ort_run_sharded_group_once(
                 k, slot, tier_idx, chunk_rows, rem,
-                in_ptrs, in_dt, out_ptrs, out_dt, err_out, err_out_cap);
+                in_ptrs, in_dt, out_ptrs, out_dt, wf_ctx, row0, err_out, err_out_cap);
             if (rc != LITENPU_OK) {
                 return rc;
             }
@@ -6436,6 +6643,7 @@ static int ort_run_sharded_batch_in_slot(
     uint32_t                     num_in,
     litenpu_tensor_view_t       *out_views,
     uint32_t                     num_out,
+    const ort_wf_exec_ctx_t     *wf_ctx,
     char                        *err_out,
     size_t                       err_out_cap)
 {
@@ -6445,11 +6653,18 @@ static int ort_run_sharded_batch_in_slot(
     uint8_t out_dt[LITENPU_ORT_STACK_IO];
     uint8_t *in_ptrs[LITENPU_ORT_STACK_IO];
     uint8_t *out_ptrs[LITENPU_ORT_STACK_IO];
+    int64_t sample_rows = 1;
     int64_t b;
     uint32_t i;
 
     if (num_in > LITENPU_ORT_STACK_IO || num_out > LITENPU_ORT_STACK_IO) {
         return LITENPU_ERR_INVALID_ARG;
+    }
+    if (wf_ctx != NULL && wf_ctx->wf != NULL && num_in > 0u) {
+        uint64_t r0 = 1ULL, c0 = 1ULL;
+        if (ort_io_row_geom(&k->in_infos[0], &r0, &c0) && r0 > 0ULL) {
+            sample_rows = (int64_t)r0;
+        }
     }
     for (i = 0u; i < num_in; ++i) {
         in_sb[i] = ort_view_sample_bytes(&k->in_infos[i], in_views[i].dtype);
@@ -6469,7 +6684,7 @@ static int ort_run_sharded_batch_in_slot(
         }
         rc = ort_run_sharded_group_once(
             k, slot, -1, 1, 1,
-            in_ptrs, in_dt, out_ptrs, out_dt, err_out, err_out_cap);
+            in_ptrs, in_dt, out_ptrs, out_dt, wf_ctx, b * sample_rows, err_out, err_out_cap);
         if (rc != LITENPU_OK) {
             return rc;
         }
@@ -6483,7 +6698,582 @@ typedef struct ort_wf_out_run_meta {
     size_t  cols;
     size_t  f32_off;
     bool    dst_is_fp16;
+    bool    direct_q8;
+    size_t  q_off;
 } ort_wf_out_run_meta_t;
+
+/* Unified host-pointer execution engine shared by BOTH CustomOp (`ort_kernel_compute_v2`)
+ * and Plugin EP (`litenpu_ort_core_compute_ext`):
+ *   - Validates G-04 wrapper fusion runtime dtypes/shapes/biases.
+ *   - Enables OPT-SW2 Direct-INT8 adapter IO + multi-arch SIMD for both sharded
+ *     (`num_shards >= 2`) and single-shard (`num_shards < 2`) RAW PREPACK_NONE models,
+ *     bypassing `wf_in_f32`, `wf_out_f32`, and `liblitenpu.so` scalar quant/dequant loops.
+ *   - Falls back cleanly to vectorized `wf_in_f32`/`wf_out_f32` for non-RAW (`NCHW`/`NCL`),
+ *     `PREPACK`, or native-FP32 models. */
+static int ort_execute_host_compute_in_slot(
+    litenpu_ort_kernel_t   *k,
+    litenpu_ort_ctx_slot_t *slot,
+    litenpu_tensor_view_t  *in_views,
+    size_t                  num_in,
+    litenpu_tensor_view_t  *out_views,
+    size_t                  num_out,
+    bool                    use_dynamic_rows,
+    int64_t                 dyn_rows,
+    bool                    use_batch_split,
+    int64_t                 batch_b,
+    char                   *err_msg,
+    size_t                  err_msg_cap)
+{
+    ort_wf_out_run_meta_t wf_out_stack[LITENPU_ORT_STACK_IO];
+    ort_wf_out_run_meta_t *wf_out_meta = wf_out_stack;
+    ort_wf_out_run_meta_t *wf_out_heap = NULL;
+    ort_wf_exec_ctx_t wf_ctx;
+    bool single_in_direct_q8[LITENPU_ORT_STACK_IO];
+    size_t single_in_elems[LITENPU_ORT_STACK_IO];
+    size_t single_in_q_off[LITENPU_ORT_STACK_IO];
+    bool single_out_direct_q8[LITENPU_ORT_STACK_IO];
+    void *single_out_orig_ptr[LITENPU_ORT_STACK_IO];
+    bool single_out_is_fp16[LITENPU_ORT_STACK_IO];
+    size_t single_out_elems[LITENPU_ORT_STACK_IO];
+    size_t single_out_q_off[LITENPU_ORT_STACK_IO];
+    int32_t active_tier_idx = -1;
+    bool runtime_in_is_fp16 = false;
+    size_t in_rows = 0u, in_cols = 0u;
+    size_t i;
+    int rc = LITENPU_OK;
+
+    memset(&wf_ctx, 0, sizeof(wf_ctx));
+    memset(single_in_direct_q8, 0, sizeof(single_in_direct_q8));
+    memset(single_in_elems, 0, sizeof(single_in_elems));
+    memset(single_in_q_off, 0, sizeof(single_in_q_off));
+    memset(single_out_direct_q8, 0, sizeof(single_out_direct_q8));
+    memset(single_out_orig_ptr, 0, sizeof(single_out_orig_ptr));
+    memset(single_out_is_fp16, 0, sizeof(single_out_is_fp16));
+    memset(single_out_elems, 0, sizeof(single_out_elems));
+    memset(single_out_q_off, 0, sizeof(single_out_q_off));
+
+    if (use_dynamic_rows) {
+        active_tier_idx = ort_select_prefill_tier_index(k, dyn_rows);
+        if (active_tier_idx >= 0) {
+            if (k->num_shards >= 2u) {
+                rc = ort_ensure_sharded_tier_loaded(
+                    k, (uint32_t)active_tier_idx, err_msg, err_msg_cap);
+            } else {
+                rc = ort_ensure_single_tier_loaded(
+                    k, (uint32_t)active_tier_idx, err_msg, err_msg_cap);
+            }
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        }
+    }
+
+    if (k->wf.enabled) {
+        const ort_wrapper_fusion_cfg_t *wf = &k->wf;
+        const bool in_allow_fp16 = (wf->in_cast == LITENPU_ORT_WF_CAST_FLOAT16);
+        size_t total_out_f32 = 0u;
+        size_t total_single_out_q = 0u;
+        bool in_direct_ok = false;
+
+        if (num_in != 1u || in_views[0].data == NULL) {
+            snprintf(err_msg, err_msg_cap, "Wrapper fusion requires 1 valid input");
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        /* Accept FP32 when ORT CPU EP InsertCastTransformer promotes an interior FP16 edge
+         * (`InsertedPrecisionFreeCast_*`), while strictly rejecting FP16 on FP32-only wrappers
+         * and rejecting any non-{FP16,FP32} dtype. */
+        if (in_views[0].dtype == (uint8_t)LITENPU_DTYPE_FP16) {
+            if (!in_allow_fp16) {
+                snprintf(err_msg, err_msg_cap,
+                         "Wrapper fusion input dtype mismatch: got FP16 when wrapper_in_cast=0 (FP32)");
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            runtime_in_is_fp16 = true;
+        } else if (in_views[0].dtype == (uint8_t)LITENPU_DTYPE_FP32) {
+            runtime_in_is_fp16 = false;
+        } else {
+            snprintf(err_msg, err_msg_cap,
+                     "Wrapper fusion unsupported runtime input dtype %u (expected FP32%s)",
+                     (unsigned)in_views[0].dtype, in_allow_fp16 ? " or FP16" : "");
+            return LITENPU_ERR_UNSUPPORTED_DTYPE;
+        }
+        if (!ort_compute_row_col_geom(&in_views[0], &in_rows, &in_cols)) {
+            snprintf(err_msg, err_msg_cap, "Invalid input shape for wrapper fusion");
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (wf->in_bias_f32 != NULL && wf->in_bias_len != 1u && wf->in_bias_len != in_cols) {
+            snprintf(err_msg, err_msg_cap,
+                     "Wrapper input bias length mismatch with runtime input dim");
+            return LITENPU_ERR_INVALID_ARG;
+        }
+
+        if (num_out > LITENPU_ORT_STACK_IO) {
+            wf_out_heap = (ort_wf_out_run_meta_t *)calloc(num_out, sizeof(*wf_out_heap));
+            if (wf_out_heap == NULL) {
+                snprintf(err_msg, err_msg_cap, "Out of memory allocating wrapper output metadata");
+                return LITENPU_ERR_NO_MEM;
+            }
+            wf_out_meta = wf_out_heap;
+        }
+
+        wf_ctx.wf         = wf;
+        wf_ctx.in_is_fp16 = runtime_in_is_fp16;
+
+        for (i = 0u; i < num_out; ++i) {
+            const bool out_allow_fp16 = (wf->out_casts[i] == LITENPU_ORT_WF_CAST_FLOAT16);
+            bool runtime_out_is_fp16 = false;
+            size_t o_rows = 0u, o_cols = 0u;
+            bool out_direct_ok = false;
+
+            if (out_views[i].data == NULL) {
+                snprintf(err_msg, err_msg_cap, "NULL ORT output tensor data");
+                rc = LITENPU_ERR_NULL_PTR;
+                goto done;
+            }
+            if (out_views[i].dtype == (uint8_t)LITENPU_DTYPE_FP16) {
+                if (!out_allow_fp16) {
+                    snprintf(err_msg, err_msg_cap,
+                             "Wrapper fusion output %zu dtype mismatch: got FP16 when wrapper_out_casts[%zu]=0",
+                             i, i);
+                    rc = LITENPU_ERR_INVALID_ARG;
+                    goto done;
+                }
+                runtime_out_is_fp16 = true;
+            } else if (out_views[i].dtype == (uint8_t)LITENPU_DTYPE_FP32) {
+                runtime_out_is_fp16 = false;
+            } else {
+                snprintf(err_msg, err_msg_cap,
+                         "Wrapper fusion unsupported runtime output %zu dtype %u (expected FP32%s)",
+                         i, (unsigned)out_views[i].dtype, out_allow_fp16 ? " or FP16" : "");
+                rc = LITENPU_ERR_UNSUPPORTED_DTYPE;
+                goto done;
+            }
+            if (!ort_compute_row_col_geom(&out_views[i], &o_rows, &o_cols)) {
+                snprintf(err_msg, err_msg_cap, "Invalid output shape for wrapper fusion");
+                rc = LITENPU_ERR_INVALID_ARG;
+                goto done;
+            }
+            if (wf->out_denorm_mode == LITENPU_ORT_WF_DENORM_ALPHA_MUL && o_rows != in_rows) {
+                snprintf(err_msg, err_msg_cap,
+                         "Wrapper fusion per-token denorm output row count mismatch");
+                rc = LITENPU_ERR_INVALID_ARG;
+                goto done;
+            }
+            if (wf->out_biases[i].order != LITENPU_ORT_WF_BIAS_NONE &&
+                wf->out_biases[i].len != 1u && wf->out_biases[i].len != o_cols) {
+                snprintf(err_msg, err_msg_cap,
+                         "Wrapper output bias length mismatch with runtime output dim");
+                rc = LITENPU_ERR_INVALID_ARG;
+                goto done;
+            }
+
+            if (num_out <= LITENPU_ORT_STACK_IO && out_views[i].bo == NULL) {
+                if (k->num_shards >= 2u) {
+                    out_direct_ok = ort_shard_wf_output_direct_eligible(
+                        k, active_tier_idx, (uint32_t)i);
+                } else if (k->out_infos != NULL &&
+                           ort_io_direct_q8_eligible(&k->out_infos[i], (uint8_t)LITENPU_IO_DIR_OUTPUT)) {
+                    out_direct_ok = true;
+                    if (active_tier_idx >= 0) {
+                        const litenpu_io_info_t *ti = &k->prefill_tiers[active_tier_idx].out_infos[i];
+                        if (!ort_io_direct_q8_eligible(ti, (uint8_t)LITENPU_IO_DIR_OUTPUT) ||
+                            !ort_io_quant_exact_match(&k->out_infos[i], ti)) {
+                            out_direct_ok = false;
+                        }
+                    }
+                }
+            }
+
+            wf_out_meta[i].ort_ptr     = out_views[i].data;
+            wf_out_meta[i].rows        = o_rows;
+            wf_out_meta[i].cols        = o_cols;
+            wf_out_meta[i].f32_off     = 0u;
+            wf_out_meta[i].dst_is_fp16 = runtime_out_is_fp16;
+            wf_out_meta[i].direct_q8   = out_direct_ok;
+            wf_out_meta[i].q_off       = 0u;
+
+            if (out_direct_ok) {
+                if (k->num_shards >= 2u) {
+                    wf_ctx.out_direct_fused[i] = true;
+                } else {
+                    size_t elems = o_rows * o_cols;
+                    size_t aligned;
+                    if (elems > SIZE_MAX - 63u) {
+                        snprintf(err_msg, err_msg_cap, "Wrapper Q8 output scratch size overflow");
+                        rc = LITENPU_ERR_BOUNDS;
+                        goto done;
+                    }
+                    aligned = ort_align64(elems);
+                    if (total_single_out_q > SIZE_MAX - aligned) {
+                        snprintf(err_msg, err_msg_cap, "Wrapper Q8 output scratch total overflow");
+                        rc = LITENPU_ERR_BOUNDS;
+                        goto done;
+                    }
+                    wf_out_meta[i].q_off = total_single_out_q;
+                    total_single_out_q += aligned;
+                    single_out_direct_q8[i] = true;
+                    single_out_orig_ptr[i]  = out_views[i].data;
+                    single_out_is_fp16[i]   = runtime_out_is_fp16;
+                    single_out_elems[i]     = elems;
+                    single_out_q_off[i]     = wf_out_meta[i].q_off;
+                }
+            } else if (runtime_out_is_fp16) {
+                size_t elems = o_rows * o_cols;
+                size_t aligned;
+                if (elems > SIZE_MAX - 15u) {
+                    snprintf(err_msg, err_msg_cap, "Wrapper output scratch size overflow");
+                    rc = LITENPU_ERR_BOUNDS;
+                    goto done;
+                }
+                aligned = ort_align16_elems(elems);
+                if (total_out_f32 > SIZE_MAX - aligned) {
+                    snprintf(err_msg, err_msg_cap, "Wrapper output scratch total overflow");
+                    rc = LITENPU_ERR_BOUNDS;
+                    goto done;
+                }
+                wf_out_meta[i].f32_off = total_out_f32;
+                total_out_f32 += aligned;
+            }
+        }
+
+        if (total_single_out_q > 0u) {
+            if (!ort_ensure_aligned64_buf(&slot->q_out_buf, &slot->q_out_cap, total_single_out_q)) {
+                snprintf(err_msg, err_msg_cap, "Out of memory allocating direct-Q8 output scratch");
+                rc = LITENPU_ERR_NO_MEM;
+                goto done;
+            }
+            for (i = 0u; i < num_out; ++i) {
+                if (single_out_direct_q8[i]) {
+                    out_views[i].data   = slot->q_out_buf + single_out_q_off[i];
+                    out_views[i].dtype  = k->out_infos[i].dtype;
+                    out_views[i].layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
+                }
+            }
+        }
+
+        if (total_out_f32 > 0u) {
+            if (!ort_ensure_f32_buf(&slot->wf_out_f32, &slot->wf_out_f32_cap, total_out_f32)) {
+                snprintf(err_msg, err_msg_cap, "Out of memory allocating wrapper output scratch");
+                rc = LITENPU_ERR_NO_MEM;
+                goto done;
+            }
+            for (i = 0u; i < num_out; ++i) {
+                if (!wf_out_meta[i].direct_q8 && wf_out_meta[i].dst_is_fp16) {
+                    const litenpu_adapter_view_layout_t choice = litenpu_adapter_select_view_layout(
+                        (k->out_infos != NULL) ? &k->out_infos[i] : NULL,
+                        (uint8_t)LITENPU_DTYPE_FP32,
+                        out_views[i].ndim,
+                        out_views[i].shape,
+                        NULL,
+                        NULL);
+                    out_views[i].data   = slot->wf_out_f32 + wf_out_meta[i].f32_off;
+                    out_views[i].dtype  = (uint8_t)LITENPU_DTYPE_FP32;
+                    out_views[i].layout = (choice == LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL)
+                                              ? (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
+                                              : (uint8_t)LITENPU_IO_LAYOUT_RAW;
+                }
+            }
+        }
+
+        if (wf->in_norm_mode == LITENPU_ORT_WF_NORM_ABSMAX_UNIT) {
+            if (!ort_ensure_f32_buf(&slot->wf_alpha_f32, &slot->wf_alpha_f32_cap, in_rows)) {
+                snprintf(err_msg, err_msg_cap, "Out of memory allocating wrapper alpha scratch");
+                rc = LITENPU_ERR_NO_MEM;
+                goto done;
+            }
+            wf_ctx.alpha_f32 = slot->wf_alpha_f32;
+        }
+
+        if (in_views[0].bo == NULL) {
+            if (k->num_shards >= 2u) {
+                const litenpu_io_info_t *ref_base = NULL;
+                const litenpu_io_info_t *ref_tier = NULL;
+                if (ort_shard_all_inputs_same_q8(k, -1, &ref_base) &&
+                    (active_tier_idx < 0 ||
+                     ort_shard_all_inputs_same_q8(k, active_tier_idx, &ref_tier))) {
+                    in_direct_ok = true;
+                }
+            } else if (k->in_infos != NULL &&
+                       ort_io_direct_q8_eligible(&k->in_infos[0], (uint8_t)LITENPU_IO_DIR_INPUT)) {
+                in_direct_ok = true;
+                if (active_tier_idx >= 0) {
+                    const litenpu_io_info_t *ti = &k->prefill_tiers[active_tier_idx].in_infos[0];
+                    if (!ort_io_direct_q8_eligible(ti, (uint8_t)LITENPU_IO_DIR_INPUT) ||
+                        !ort_io_quant_exact_match(&k->in_infos[0], ti)) {
+                        in_direct_ok = false;
+                    }
+                }
+            }
+        }
+
+        if (in_direct_ok) {
+            if (k->num_shards >= 2u) {
+                /* Fused per-strip inside ort_run_sharded_group_once directly into
+                 * 64B-aligned slot->shard_shared_q_buf (ZERO wf_in_f32 buffer!). */
+                wf_ctx.in_direct_fused = true;
+            } else {
+                const size_t in_elems = in_rows * in_cols;
+                const litenpu_io_info_t *iinfo = &k->in_infos[0];
+                if (!ort_ensure_aligned64_buf(&slot->q_in_buf, &slot->q_in_cap, in_elems)) {
+                    snprintf(err_msg, err_msg_cap, "Out of memory allocating direct-Q8 input scratch");
+                    rc = LITENPU_ERR_NO_MEM;
+                    goto done;
+                }
+                ort_simd_wf_input_to_q8(
+                    runtime_in_is_fp16,
+                    in_views[0].data,
+                    slot->q_in_buf,
+                    slot->wf_alpha_f32,
+                    in_rows,
+                    in_cols,
+                    wf->has_in_scale,
+                    wf->in_scale,
+                    wf->in_bias_f32,
+                    wf->in_bias_len,
+                    (wf->in_norm_mode == LITENPU_ORT_WF_NORM_ABSMAX_UNIT),
+                    wf->in_norm_eps,
+                    iinfo->scale,
+                    ort_io_effective_zp(iinfo),
+                    (iinfo->dtype == (uint8_t)LITENPU_DTYPE_UINT8));
+                in_views[0].data   = slot->q_in_buf;
+                in_views[0].dtype  = iinfo->dtype;
+                in_views[0].layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
+            }
+        } else {
+            const bool runtime_needs_in_transform =
+                runtime_in_is_fp16 ||
+                wf->has_in_scale ||
+                (wf->in_bias_f32 != NULL) ||
+                (wf->in_norm_mode != LITENPU_ORT_WF_NORM_NONE);
+            if (runtime_needs_in_transform) {
+                const size_t in_elems = in_rows * in_cols;
+                const litenpu_adapter_view_layout_t choice = litenpu_adapter_select_view_layout(
+                    (k->in_infos != NULL) ? &k->in_infos[0] : NULL,
+                    (uint8_t)LITENPU_DTYPE_FP32,
+                    in_views[0].ndim,
+                    in_views[0].shape,
+                    NULL,
+                    NULL);
+                if (!ort_ensure_f32_buf(&slot->wf_in_f32, &slot->wf_in_f32_cap, in_elems)) {
+                    snprintf(err_msg, err_msg_cap, "Out of memory allocating wrapper input scratch");
+                    rc = LITENPU_ERR_NO_MEM;
+                    goto done;
+                }
+                ort_wf_apply_input(
+                    wf, runtime_in_is_fp16, in_views[0].data,
+                    slot->wf_in_f32, slot->wf_alpha_f32, in_rows, in_cols);
+                in_views[0].data   = slot->wf_in_f32;
+                in_views[0].dtype  = (uint8_t)LITENPU_DTYPE_FP32;
+                in_views[0].layout = (choice == LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL)
+                                         ? (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
+                                         : (uint8_t)LITENPU_IO_LAYOUT_RAW;
+            }
+        }
+    } else if (k->num_shards < 2u &&
+               num_in <= LITENPU_ORT_STACK_IO &&
+               num_out <= LITENPU_ORT_STACK_IO &&
+               k->in_infos != NULL && k->out_infos != NULL) {
+        /* OPT-SW2 Single-shard non-WF Direct-INT8 adapter IO:
+         * Vectorized FP32->Q8 input quant and Q8->FP32 output dequant in 64B-aligned
+         * slot scratch buffers for RAW PREPACK_NONE INT8/UINT8 models. */
+        size_t total_in_q = 0u;
+        size_t total_out_q = 0u;
+
+        for (i = 0u; i < num_in; ++i) {
+            if (in_views[i].bo == NULL && in_views[i].data != NULL &&
+                in_views[i].dtype == (uint8_t)LITENPU_DTYPE_FP32 &&
+                ort_io_direct_q8_eligible(&k->in_infos[i], (uint8_t)LITENPU_IO_DIR_INPUT)) {
+                bool ok = true;
+                size_t elems = 0u;
+                if (active_tier_idx >= 0) {
+                    const litenpu_io_info_t *ti = &k->prefill_tiers[active_tier_idx].in_infos[i];
+                    if (!ort_io_direct_q8_eligible(ti, (uint8_t)LITENPU_IO_DIR_INPUT) ||
+                        !ort_io_quant_exact_match(&k->in_infos[i], ti)) {
+                        ok = false;
+                    }
+                }
+                if (ok && ort_view_total_elems(&in_views[i], &elems) &&
+                    elems > 0u && elems <= SIZE_MAX - 63u) {
+                    size_t aligned = ort_align64(elems);
+                    if (total_in_q <= SIZE_MAX - aligned) {
+                        single_in_direct_q8[i] = true;
+                        single_in_elems[i]     = elems;
+                        single_in_q_off[i]     = total_in_q;
+                        total_in_q += aligned;
+                    }
+                }
+            }
+        }
+        if (total_in_q > 0u) {
+            if (!ort_ensure_aligned64_buf(&slot->q_in_buf, &slot->q_in_cap, total_in_q)) {
+                snprintf(err_msg, err_msg_cap, "Out of memory allocating direct-Q8 input scratch");
+                rc = LITENPU_ERR_NO_MEM;
+                goto done;
+            }
+            for (i = 0u; i < num_in; ++i) {
+                if (single_in_direct_q8[i]) {
+                    const litenpu_io_info_t *iinfo = &k->in_infos[i];
+                    uint8_t *dst = slot->q_in_buf + single_in_q_off[i];
+                    ort_simd_quantize_f32_to_q8(
+                        in_views[i].data,
+                        dst,
+                        single_in_elems[i],
+                        iinfo->scale,
+                        ort_io_effective_zp(iinfo),
+                        (iinfo->dtype == (uint8_t)LITENPU_DTYPE_UINT8));
+                    in_views[i].data   = dst;
+                    in_views[i].dtype  = iinfo->dtype;
+                    in_views[i].layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
+                }
+            }
+        }
+
+        for (i = 0u; i < num_out; ++i) {
+            if (out_views[i].bo == NULL && out_views[i].data != NULL &&
+                out_views[i].dtype == (uint8_t)LITENPU_DTYPE_FP32 &&
+                ort_io_direct_q8_eligible(&k->out_infos[i], (uint8_t)LITENPU_IO_DIR_OUTPUT)) {
+                bool ok = true;
+                size_t elems = 0u;
+                if (active_tier_idx >= 0) {
+                    const litenpu_io_info_t *ti = &k->prefill_tiers[active_tier_idx].out_infos[i];
+                    if (!ort_io_direct_q8_eligible(ti, (uint8_t)LITENPU_IO_DIR_OUTPUT) ||
+                        !ort_io_quant_exact_match(&k->out_infos[i], ti)) {
+                        ok = false;
+                    }
+                }
+                if (ok && ort_view_total_elems(&out_views[i], &elems) &&
+                    elems > 0u && elems <= SIZE_MAX - 63u) {
+                    size_t aligned = ort_align64(elems);
+                    if (total_out_q <= SIZE_MAX - aligned) {
+                        single_out_direct_q8[i] = true;
+                        single_out_orig_ptr[i]  = out_views[i].data;
+                        single_out_is_fp16[i]   = false;
+                        single_out_elems[i]     = elems;
+                        single_out_q_off[i]     = total_out_q;
+                        total_out_q += aligned;
+                    }
+                }
+            }
+        }
+        if (total_out_q > 0u) {
+            if (!ort_ensure_aligned64_buf(&slot->q_out_buf, &slot->q_out_cap, total_out_q)) {
+                snprintf(err_msg, err_msg_cap, "Out of memory allocating direct-Q8 output scratch");
+                rc = LITENPU_ERR_NO_MEM;
+                goto done;
+            }
+            for (i = 0u; i < num_out; ++i) {
+                if (single_out_direct_q8[i]) {
+                    out_views[i].data   = slot->q_out_buf + single_out_q_off[i];
+                    out_views[i].dtype  = k->out_infos[i].dtype;
+                    out_views[i].layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
+                }
+            }
+        }
+    }
+
+    if (k->num_shards >= 2u) {
+        const ort_wf_exec_ctx_t *wf_arg = k->wf.enabled ? &wf_ctx : NULL;
+        if (use_dynamic_rows) {
+            rc = ort_run_sharded_dynamic_rows_in_slot(
+                k, slot, dyn_rows, in_views, (uint32_t)num_in,
+                out_views, (uint32_t)num_out, wf_arg, err_msg, err_msg_cap);
+        } else {
+            rc = ort_run_sharded_batch_in_slot(
+                k, slot, use_batch_split ? batch_b : 1,
+                in_views, (uint32_t)num_in,
+                out_views, (uint32_t)num_out, wf_arg, err_msg, err_msg_cap);
+        }
+    } else if (use_dynamic_rows) {
+        rc = ort_run_dynamic_rows_in_slot(
+            k, slot, dyn_rows, in_views, (uint32_t)num_in,
+            out_views, (uint32_t)num_out, NULL, err_msg, err_msg_cap);
+    } else if (use_batch_split) {
+        rc = ort_run_batch_split_in_slot(
+            k, slot, batch_b, in_views, (uint32_t)num_in,
+            out_views, (uint32_t)num_out, err_msg, err_msg_cap);
+    } else {
+        rc = ort_run_in_slot(
+            slot, in_views, (uint32_t)num_in, out_views, (uint32_t)num_out,
+            NULL, err_msg, err_msg_cap);
+    }
+
+    if (rc == LITENPU_OK) {
+        if (k->wf.enabled) {
+            const ort_wrapper_fusion_cfg_t *wf = &k->wf;
+            const bool do_denorm = (wf->out_denorm_mode == LITENPU_ORT_WF_DENORM_ALPHA_MUL);
+            for (i = 0u; i < num_out; ++i) {
+                if (k->num_shards >= 2u && i < LITENPU_ORT_STACK_IO && wf_ctx.out_direct_fused[i]) {
+                    continue;
+                }
+                if (k->num_shards < 2u && i < LITENPU_ORT_STACK_IO && single_out_direct_q8[i]) {
+                    const litenpu_io_info_t *oinfo = &k->out_infos[i];
+                    const float wf_out_scale = wf->has_out_scales ? wf->out_scales[i] : 1.0f;
+                    const bool do_wf_scale   = wf->has_out_scales && (wf_out_scale != 1.0f);
+                    ort_simd_dequant_scatter_q8_to_fp(
+                        (const uint8_t *)out_views[i].data,
+                        (oinfo->dtype == (uint8_t)LITENPU_DTYPE_UINT8),
+                        oinfo->scale,
+                        ort_io_effective_zp(oinfo),
+                        wf_out_meta[i].ort_ptr,
+                        wf_out_meta[i].dst_is_fp16,
+                        wf_out_meta[i].rows,
+                        wf_out_meta[i].cols,
+                        wf_out_meta[i].cols,
+                        0u,
+                        do_denorm ? slot->wf_alpha_f32 : NULL,
+                        do_denorm,
+                        do_wf_scale,
+                        wf_out_scale,
+                        wf->out_biases[i].order,
+                        wf->out_biases[i].len,
+                        0u,
+                        wf->out_biases[i].f32_data,
+                        wf->out_biases[i].f16_data);
+                } else {
+                    ort_wf_apply_output(
+                        wf,
+                        (uint32_t)i,
+                        wf_out_meta[i].dst_is_fp16,
+                        (const float *)out_views[i].data,
+                        wf_out_meta[i].ort_ptr,
+                        slot->wf_alpha_f32,
+                        wf_out_meta[i].rows,
+                        wf_out_meta[i].cols);
+                }
+            }
+        } else if (k->num_shards < 2u && num_out <= LITENPU_ORT_STACK_IO) {
+            for (i = 0u; i < num_out; ++i) {
+                if (single_out_direct_q8[i]) {
+                    const litenpu_io_info_t *oinfo = &k->out_infos[i];
+                    ort_simd_dequant_scatter_q8_to_fp(
+                        (const uint8_t *)out_views[i].data,
+                        (oinfo->dtype == (uint8_t)LITENPU_DTYPE_UINT8),
+                        oinfo->scale,
+                        ort_io_effective_zp(oinfo),
+                        single_out_orig_ptr[i],
+                        single_out_is_fp16[i],
+                        1u,
+                        single_out_elems[i],
+                        single_out_elems[i],
+                        0u,
+                        NULL,
+                        false,
+                        false,
+                        1.0f,
+                        ORT_SIMD_BIAS_NONE,
+                        0u,
+                        0u,
+                        NULL,
+                        NULL);
+                }
+            }
+        }
+    }
+
+done:
+    free(wf_out_heap);
+    return rc;
+}
 
 static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
     void             *op_kernel,
@@ -6497,9 +7287,6 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
     litenpu_tensor_view_t stack_out[LITENPU_ORT_STACK_IO];
     litenpu_tensor_view_t *in_views = stack_in;
     litenpu_tensor_view_t *out_views = stack_out;
-    ort_wf_out_run_meta_t wf_out_stack[LITENPU_ORT_STACK_IO];
-    ort_wf_out_run_meta_t *wf_out_meta = wf_out_stack;
-    ort_wf_out_run_meta_t *wf_out_heap = NULL;
     litenpu_ort_ctx_slot_t *slot = NULL;
     char pool_detail[LITENPU_ORT_ERR_CAP];
     char err_msg[LITENPU_ORT_ERR_CAP];
@@ -6745,248 +7532,22 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
         }
     }
 
-    if (k->wf.enabled) {
-        const ort_wrapper_fusion_cfg_t *wf = &k->wf;
-        const bool in_allow_fp16 = (wf->in_cast == LITENPU_ORT_WF_CAST_FLOAT16);
-        bool runtime_in_is_fp16 = false;
-        bool runtime_needs_in_transform = false;
-        size_t in_rows = 0u, in_cols = 0u;
-        size_t total_out_f32 = 0u;
-
-        if (num_in != 1u || in_views[0].data == NULL) {
-            st = ort_make_status(api, ORT_INVALID_ARGUMENT, "Wrapper fusion requires 1 valid input");
-            goto cleanup;
-        }
-        /* Accept FP32 when ORT CPU EP InsertCastTransformer promotes an interior FP16 edge
-         * (`InsertedPrecisionFreeCast_*`), while strictly rejecting FP16 on FP32-only wrappers
-         * and rejecting any non-{FP16,FP32} dtype. */
-        if (in_views[0].dtype == (uint8_t)LITENPU_DTYPE_FP16) {
-            if (!in_allow_fp16) {
-                st = ort_make_status(
-                    api, ORT_INVALID_ARGUMENT,
-                    "Wrapper fusion input dtype mismatch: got FP16 when wrapper_in_cast=0 (FP32)");
-                goto cleanup;
-            }
-            runtime_in_is_fp16 = true;
-        } else if (in_views[0].dtype == (uint8_t)LITENPU_DTYPE_FP32) {
-            runtime_in_is_fp16 = false;
-        } else {
-            char msg[160];
-            snprintf(msg, sizeof(msg),
-                     "Wrapper fusion unsupported runtime input dtype %u (expected FP32%s)",
-                     (unsigned)in_views[0].dtype, in_allow_fp16 ? " or FP16" : "");
-            st = ort_make_status(api, ORT_INVALID_ARGUMENT, msg);
-            goto cleanup;
-        }
-        if (!ort_compute_row_col_geom(&in_views[0], &in_rows, &in_cols)) {
-            st = ort_make_status(api, ORT_INVALID_ARGUMENT, "Invalid input shape for wrapper fusion");
-            goto cleanup;
-        }
-        if (wf->in_bias_f32 != NULL && wf->in_bias_len != 1u && wf->in_bias_len != in_cols) {
-            st = ort_make_status(
-                api, ORT_INVALID_ARGUMENT, "Wrapper input bias length mismatch with runtime input dim");
-            goto cleanup;
-        }
-
-        if (num_out > LITENPU_ORT_STACK_IO) {
-            wf_out_heap = (ort_wf_out_run_meta_t *)calloc(num_out, sizeof(*wf_out_heap));
-            if (wf_out_heap == NULL) {
-                st = ort_make_status(api, ORT_FAIL, "Out of memory allocating wrapper output metadata");
-                goto cleanup;
-            }
-            wf_out_meta = wf_out_heap;
-        }
-
-        for (i = 0u; i < num_out; ++i) {
-            const bool out_allow_fp16 = (wf->out_casts[i] == LITENPU_ORT_WF_CAST_FLOAT16);
-            bool runtime_out_is_fp16 = false;
-            size_t o_rows = 0u, o_cols = 0u;
-            if (out_views[i].data == NULL) {
-                st = ort_make_status(api, ORT_FAIL, "NULL ORT output tensor data");
-                goto cleanup;
-            }
-            if (out_views[i].dtype == (uint8_t)LITENPU_DTYPE_FP16) {
-                if (!out_allow_fp16) {
-                    char msg[160];
-                    snprintf(msg, sizeof(msg),
-                             "Wrapper fusion output %zu dtype mismatch: got FP16 when wrapper_out_casts[%zu]=0",
-                             i, i);
-                    st = ort_make_status(api, ORT_INVALID_ARGUMENT, msg);
-                    goto cleanup;
-                }
-                runtime_out_is_fp16 = true;
-            } else if (out_views[i].dtype == (uint8_t)LITENPU_DTYPE_FP32) {
-                runtime_out_is_fp16 = false;
-            } else {
-                char msg[160];
-                snprintf(msg, sizeof(msg),
-                         "Wrapper fusion unsupported runtime output %zu dtype %u (expected FP32%s)",
-                         i, (unsigned)out_views[i].dtype, out_allow_fp16 ? " or FP16" : "");
-                st = ort_make_status(api, ORT_INVALID_ARGUMENT, msg);
-                goto cleanup;
-            }
-            if (!ort_compute_row_col_geom(&out_views[i], &o_rows, &o_cols)) {
-                st = ort_make_status(api, ORT_INVALID_ARGUMENT, "Invalid output shape for wrapper fusion");
-                goto cleanup;
-            }
-            if (wf->out_denorm_mode == LITENPU_ORT_WF_DENORM_ALPHA_MUL && o_rows != in_rows) {
-                st = ort_make_status(
-                    api, ORT_INVALID_ARGUMENT,
-                    "Wrapper fusion per-token denorm output row count mismatch");
-                goto cleanup;
-            }
-            if (wf->out_biases[i].order != LITENPU_ORT_WF_BIAS_NONE &&
-                wf->out_biases[i].len != 1u && wf->out_biases[i].len != o_cols) {
-                st = ort_make_status(
-                    api, ORT_INVALID_ARGUMENT,
-                    "Wrapper output bias length mismatch with runtime output dim");
-                goto cleanup;
-            }
-            wf_out_meta[i].ort_ptr     = out_views[i].data;
-            wf_out_meta[i].rows        = o_rows;
-            wf_out_meta[i].cols        = o_cols;
-            wf_out_meta[i].f32_off     = 0u;
-            wf_out_meta[i].dst_is_fp16 = runtime_out_is_fp16;
-            if (runtime_out_is_fp16) {
-                size_t elems = o_rows * o_cols;
-                size_t aligned;
-                if (elems > SIZE_MAX - 15u) {
-                    st = ort_make_status(api, ORT_FAIL, "Wrapper output scratch size overflow");
-                    goto cleanup;
-                }
-                aligned = ort_align16_elems(elems);
-                if (total_out_f32 > SIZE_MAX - aligned) {
-                    st = ort_make_status(api, ORT_FAIL, "Wrapper output scratch total overflow");
-                    goto cleanup;
-                }
-                wf_out_meta[i].f32_off = total_out_f32;
-                total_out_f32 += aligned;
-            }
-        }
-
-        if (total_out_f32 > 0u) {
-            if (!ort_ensure_f32_buf(&slot->wf_out_f32, &slot->wf_out_f32_cap, total_out_f32)) {
-                st = ort_make_status(api, ORT_FAIL, "Out of memory allocating wrapper output scratch");
-                goto cleanup;
-            }
-            for (i = 0u; i < num_out; ++i) {
-                if (wf_out_meta[i].dst_is_fp16) {
-                    const litenpu_adapter_view_layout_t choice = litenpu_adapter_select_view_layout(
-                        (k->out_infos != NULL) ? &k->out_infos[i] : NULL,
-                        (uint8_t)LITENPU_DTYPE_FP32,
-                        out_views[i].ndim,
-                        out_views[i].shape,
-                        NULL,
-                        NULL);
-                    out_views[i].data   = slot->wf_out_f32 + wf_out_meta[i].f32_off;
-                    out_views[i].dtype  = (uint8_t)LITENPU_DTYPE_FP32;
-                    out_views[i].layout = (choice == LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL)
-                                              ? (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
-                                              : (uint8_t)LITENPU_IO_LAYOUT_RAW;
-                }
-            }
-        }
-
-        runtime_needs_in_transform = runtime_in_is_fp16 ||
-                                     wf->has_in_scale ||
-                                     (wf->in_bias_f32 != NULL) ||
-                                     (wf->in_norm_mode != LITENPU_ORT_WF_NORM_NONE);
-        if (runtime_needs_in_transform) {
-            const size_t in_elems = in_rows * in_cols;
-            const litenpu_adapter_view_layout_t choice = litenpu_adapter_select_view_layout(
-                (k->in_infos != NULL) ? &k->in_infos[0] : NULL,
-                (uint8_t)LITENPU_DTYPE_FP32,
-                in_views[0].ndim,
-                in_views[0].shape,
-                NULL,
-                NULL);
-            if (!ort_ensure_f32_buf(&slot->wf_in_f32, &slot->wf_in_f32_cap, in_elems)) {
-                st = ort_make_status(api, ORT_FAIL, "Out of memory allocating wrapper input scratch");
-                goto cleanup;
-            }
-            if (wf->in_norm_mode == LITENPU_ORT_WF_NORM_ABSMAX_UNIT &&
-                !ort_ensure_f32_buf(&slot->wf_alpha_f32, &slot->wf_alpha_f32_cap, in_rows)) {
-                st = ort_make_status(api, ORT_FAIL, "Out of memory allocating wrapper alpha scratch");
-                goto cleanup;
-            }
-            ort_wf_apply_input(
-                wf, runtime_in_is_fp16, in_views[0].data,
-                slot->wf_in_f32, slot->wf_alpha_f32, in_rows, in_cols);
-            in_views[0].data   = slot->wf_in_f32;
-            in_views[0].dtype  = (uint8_t)LITENPU_DTYPE_FP32;
-            in_views[0].layout = (choice == LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL)
-                                     ? (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
-                                     : (uint8_t)LITENPU_IO_LAYOUT_RAW;
-        }
-    }
-
-    if (k->num_shards >= 2u) {
-        if (use_dynamic_rows) {
-            rc = ort_run_sharded_dynamic_rows_in_slot(
-                k, slot, dyn_rows, in_views, (uint32_t)num_in,
-                out_views, (uint32_t)num_out, err_msg, sizeof(err_msg));
-        } else {
-            rc = ort_run_sharded_batch_in_slot(
-                k, slot, use_batch_split ? batch_b : 1,
-                in_views, (uint32_t)num_in,
-                out_views, (uint32_t)num_out, err_msg, sizeof(err_msg));
-        }
-    } else if (use_dynamic_rows) {
-        rc = ort_run_dynamic_rows_in_slot(
-            k,
-            slot,
-            dyn_rows,
-            in_views,
-            (uint32_t)num_in,
-            out_views,
-            (uint32_t)num_out,
-            NULL,
-            err_msg,
-            sizeof(err_msg));
-    } else if (use_batch_split) {
-        rc = ort_run_batch_split_in_slot(
-            k,
-            slot,
-            batch_b,
-            in_views,
-            (uint32_t)num_in,
-            out_views,
-            (uint32_t)num_out,
-            err_msg,
-            sizeof(err_msg));
-    } else {
-        rc = ort_run_in_slot(
-            slot,
-            in_views,
-            (uint32_t)num_in,
-            out_views,
-            (uint32_t)num_out,
-            NULL,
-            err_msg,
-            sizeof(err_msg));
-    }
+    rc = ort_execute_host_compute_in_slot(
+        k, slot, in_views, num_in, out_views, num_out,
+        use_dynamic_rows, dyn_rows, use_batch_split, batch_b,
+        err_msg, sizeof(err_msg));
     if (rc != LITENPU_OK) {
+        OrtErrorCode ec = (rc == LITENPU_ERR_INVALID_ARG || rc == LITENPU_ERR_UNSUPPORTED_DTYPE)
+                              ? ORT_INVALID_ARGUMENT
+                              : ORT_FAIL;
         st = ort_make_status(
             api,
-            ORT_FAIL,
+            ec,
             (err_msg[0] != '\0') ? err_msg : ort_rc_text(rc)
         );
-    } else if (k->wf.enabled) {
-        for (i = 0u; i < num_out; ++i) {
-            ort_wf_apply_output(
-                &k->wf,
-                (uint32_t)i,
-                wf_out_meta[i].dst_is_fp16,
-                (const float *)out_views[i].data,
-                wf_out_meta[i].ort_ptr,
-                slot->wf_alpha_f32,
-                wf_out_meta[i].rows,
-                wf_out_meta[i].cols);
-        }
     }
 
 cleanup:
-    free(wf_out_heap);
     if (st != NULL && err_msg[0] == '\0') {
         const char *api_msg = (api->GetErrorMessage != NULL) ? api->GetErrorMessage(st) : NULL;
         snprintf(
@@ -7615,9 +8176,6 @@ litenpu_status_t litenpu_ort_core_compute_ext(
     litenpu_tensor_view_t stack_out[LITENPU_ORT_STACK_IO];
     litenpu_tensor_view_t *in_views = stack_in;
     litenpu_tensor_view_t *out_views = stack_out;
-    ort_wf_out_run_meta_t wf_out_stack[LITENPU_ORT_STACK_IO];
-    ort_wf_out_run_meta_t *wf_out_meta = wf_out_stack;
-    ort_wf_out_run_meta_t *wf_out_heap = NULL;
     litenpu_ort_ctx_slot_t *slot = NULL;
     char pool_detail[LITENPU_ORT_ERR_CAP];
     char err_msg[LITENPU_ORT_ERR_CAP];
@@ -7769,232 +8327,18 @@ litenpu_status_t litenpu_ort_core_compute_ext(
         goto cleanup;
     }
 
-    /* Host pointer path: full feature parity with CustomOp (M-tiers, TP2, batch-split, G-04). */
+    /* Host pointer path: full feature parity with CustomOp (M-tiers, TP2, batch-split, G-04, OPT-SW2). */
     ort_core_detect_exec_mode(
         kernel, in_views, num_inputs, num_outputs,
         &use_dynamic_rows, &dyn_rows, &dyn_lead_ndim, dyn_lead_dims,
         &use_batch_split, &batch_b);
 
-    if (kernel->wf.enabled) {
-        const ort_wrapper_fusion_cfg_t *wf = &kernel->wf;
-        const bool in_allow_fp16 = (wf->in_cast == LITENPU_ORT_WF_CAST_FLOAT16);
-        bool runtime_in_is_fp16 = false;
-        bool runtime_needs_in_transform = false;
-        size_t in_rows = 0u, in_cols = 0u;
-        size_t total_out_f32 = 0u;
-
-        if (num_inputs != 1u || in_views[0].data == NULL) {
-            snprintf(err_msg, sizeof(err_msg), "Wrapper fusion requires 1 valid host input");
-            rc = LITENPU_ERR_INVALID_ARG;
-            goto cleanup;
-        }
-        if (in_views[0].dtype == (uint8_t)LITENPU_DTYPE_FP16) {
-            if (!in_allow_fp16) {
-                snprintf(err_msg, sizeof(err_msg),
-                         "Wrapper fusion input dtype mismatch: got FP16 when wrapper_in_cast=0");
-                rc = LITENPU_ERR_INVALID_ARG;
-                goto cleanup;
-            }
-            runtime_in_is_fp16 = true;
-        } else if (in_views[0].dtype == (uint8_t)LITENPU_DTYPE_FP32) {
-            runtime_in_is_fp16 = false;
-        } else {
-            snprintf(err_msg, sizeof(err_msg),
-                     "Wrapper fusion unsupported runtime input dtype %u",
-                     (unsigned)in_views[0].dtype);
-            rc = LITENPU_ERR_UNSUPPORTED_DTYPE;
-            goto cleanup;
-        }
-        if (!ort_compute_row_col_geom(&in_views[0], &in_rows, &in_cols)) {
-            snprintf(err_msg, sizeof(err_msg), "Invalid input shape for wrapper fusion");
-            rc = LITENPU_ERR_INVALID_ARG;
-            goto cleanup;
-        }
-        if (wf->in_bias_f32 != NULL && wf->in_bias_len != 1u && wf->in_bias_len != in_cols) {
-            snprintf(err_msg, sizeof(err_msg),
-                     "Wrapper input bias length mismatch with runtime input dim");
-            rc = LITENPU_ERR_INVALID_ARG;
-            goto cleanup;
-        }
-
-        if (num_outputs > LITENPU_ORT_STACK_IO) {
-            wf_out_heap = (ort_wf_out_run_meta_t *)calloc(num_outputs, sizeof(*wf_out_heap));
-            if (wf_out_heap == NULL) {
-                snprintf(err_msg, sizeof(err_msg), "Out of memory allocating wrapper output metadata");
-                rc = LITENPU_ERR_NO_MEM;
-                goto cleanup;
-            }
-            wf_out_meta = wf_out_heap;
-        }
-
-        for (i = 0u; i < num_outputs; ++i) {
-            const bool out_allow_fp16 = (wf->out_casts[i] == LITENPU_ORT_WF_CAST_FLOAT16);
-            bool runtime_out_is_fp16 = false;
-            size_t o_rows = 0u, o_cols = 0u;
-            if (out_views[i].data == NULL) {
-                snprintf(err_msg, sizeof(err_msg), "NULL host output tensor data");
-                rc = LITENPU_ERR_NULL_PTR;
-                goto cleanup;
-            }
-            if (out_views[i].dtype == (uint8_t)LITENPU_DTYPE_FP16) {
-                if (!out_allow_fp16) {
-                    snprintf(err_msg, sizeof(err_msg),
-                             "Wrapper fusion output %zu dtype mismatch: got FP16 when out_cast=0", i);
-                    rc = LITENPU_ERR_INVALID_ARG;
-                    goto cleanup;
-                }
-                runtime_out_is_fp16 = true;
-            } else if (out_views[i].dtype == (uint8_t)LITENPU_DTYPE_FP32) {
-                runtime_out_is_fp16 = false;
-            } else {
-                snprintf(err_msg, sizeof(err_msg),
-                         "Wrapper fusion unsupported runtime output %zu dtype %u",
-                         i, (unsigned)out_views[i].dtype);
-                rc = LITENPU_ERR_UNSUPPORTED_DTYPE;
-                goto cleanup;
-            }
-            if (!ort_compute_row_col_geom(&out_views[i], &o_rows, &o_cols)) {
-                snprintf(err_msg, sizeof(err_msg), "Invalid output shape for wrapper fusion");
-                rc = LITENPU_ERR_INVALID_ARG;
-                goto cleanup;
-            }
-            if (wf->out_denorm_mode == LITENPU_ORT_WF_DENORM_ALPHA_MUL && o_rows != in_rows) {
-                snprintf(err_msg, sizeof(err_msg),
-                         "Wrapper fusion per-token denorm output row count mismatch");
-                rc = LITENPU_ERR_INVALID_ARG;
-                goto cleanup;
-            }
-            if (wf->out_biases[i].order != LITENPU_ORT_WF_BIAS_NONE &&
-                wf->out_biases[i].len != 1u && wf->out_biases[i].len != o_cols) {
-                snprintf(err_msg, sizeof(err_msg),
-                         "Wrapper output bias length mismatch with runtime output dim");
-                rc = LITENPU_ERR_INVALID_ARG;
-                goto cleanup;
-            }
-            wf_out_meta[i].ort_ptr     = out_views[i].data;
-            wf_out_meta[i].rows        = o_rows;
-            wf_out_meta[i].cols        = o_cols;
-            wf_out_meta[i].f32_off     = 0u;
-            wf_out_meta[i].dst_is_fp16 = runtime_out_is_fp16;
-            if (runtime_out_is_fp16) {
-                size_t elems = o_rows * o_cols;
-                size_t aligned;
-                if (elems > SIZE_MAX - 15u) {
-                    snprintf(err_msg, sizeof(err_msg), "Wrapper output scratch size overflow");
-                    rc = LITENPU_ERR_BOUNDS;
-                    goto cleanup;
-                }
-                aligned = ort_align16_elems(elems);
-                if (total_out_f32 > SIZE_MAX - aligned) {
-                    snprintf(err_msg, sizeof(err_msg), "Wrapper output scratch total overflow");
-                    rc = LITENPU_ERR_BOUNDS;
-                    goto cleanup;
-                }
-                wf_out_meta[i].f32_off = total_out_f32;
-                total_out_f32 += aligned;
-            }
-        }
-
-        if (total_out_f32 > 0u) {
-            if (!ort_ensure_f32_buf(&slot->wf_out_f32, &slot->wf_out_f32_cap, total_out_f32)) {
-                snprintf(err_msg, sizeof(err_msg), "Out of memory allocating wrapper output scratch");
-                rc = LITENPU_ERR_NO_MEM;
-                goto cleanup;
-            }
-            for (i = 0u; i < num_outputs; ++i) {
-                if (wf_out_meta[i].dst_is_fp16) {
-                    const litenpu_adapter_view_layout_t choice = litenpu_adapter_select_view_layout(
-                        (kernel->out_infos != NULL) ? &kernel->out_infos[i] : NULL,
-                        (uint8_t)LITENPU_DTYPE_FP32,
-                        out_views[i].ndim,
-                        out_views[i].shape,
-                        NULL,
-                        NULL);
-                    out_views[i].data   = slot->wf_out_f32 + wf_out_meta[i].f32_off;
-                    out_views[i].dtype  = (uint8_t)LITENPU_DTYPE_FP32;
-                    out_views[i].layout = (choice == LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL)
-                                              ? (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
-                                              : (uint8_t)LITENPU_IO_LAYOUT_RAW;
-                }
-            }
-        }
-
-        runtime_needs_in_transform = runtime_in_is_fp16 ||
-                                     wf->has_in_scale ||
-                                     (wf->in_bias_f32 != NULL) ||
-                                     (wf->in_norm_mode != LITENPU_ORT_WF_NORM_NONE);
-        if (runtime_needs_in_transform) {
-            const size_t in_elems = in_rows * in_cols;
-            const litenpu_adapter_view_layout_t choice = litenpu_adapter_select_view_layout(
-                (kernel->in_infos != NULL) ? &kernel->in_infos[0] : NULL,
-                (uint8_t)LITENPU_DTYPE_FP32,
-                in_views[0].ndim,
-                in_views[0].shape,
-                NULL,
-                NULL);
-            if (!ort_ensure_f32_buf(&slot->wf_in_f32, &slot->wf_in_f32_cap, in_elems)) {
-                snprintf(err_msg, sizeof(err_msg), "Out of memory allocating wrapper input scratch");
-                rc = LITENPU_ERR_NO_MEM;
-                goto cleanup;
-            }
-            if (wf->in_norm_mode == LITENPU_ORT_WF_NORM_ABSMAX_UNIT &&
-                !ort_ensure_f32_buf(&slot->wf_alpha_f32, &slot->wf_alpha_f32_cap, in_rows)) {
-                snprintf(err_msg, sizeof(err_msg), "Out of memory allocating wrapper alpha scratch");
-                rc = LITENPU_ERR_NO_MEM;
-                goto cleanup;
-            }
-            ort_wf_apply_input(
-                wf, runtime_in_is_fp16, in_views[0].data,
-                slot->wf_in_f32, slot->wf_alpha_f32, in_rows, in_cols);
-            in_views[0].data   = slot->wf_in_f32;
-            in_views[0].dtype  = (uint8_t)LITENPU_DTYPE_FP32;
-            in_views[0].layout = (choice == LITENPU_ADAPTER_VIEW_LAYOUT_LOGICAL)
-                                     ? (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
-                                     : (uint8_t)LITENPU_IO_LAYOUT_RAW;
-        }
-    }
-
-    if (kernel->num_shards >= 2u) {
-        if (use_dynamic_rows) {
-            rc = ort_run_sharded_dynamic_rows_in_slot(
-                kernel, slot, dyn_rows, in_views, (uint32_t)num_inputs,
-                out_views, (uint32_t)num_outputs, err_msg, sizeof(err_msg));
-        } else {
-            rc = ort_run_sharded_batch_in_slot(
-                kernel, slot, use_batch_split ? batch_b : 1,
-                in_views, (uint32_t)num_inputs,
-                out_views, (uint32_t)num_outputs, err_msg, sizeof(err_msg));
-        }
-    } else if (use_dynamic_rows) {
-        rc = ort_run_dynamic_rows_in_slot(
-            kernel, slot, dyn_rows, in_views, (uint32_t)num_inputs,
-            out_views, (uint32_t)num_outputs, NULL, err_msg, sizeof(err_msg));
-    } else if (use_batch_split) {
-        rc = ort_run_batch_split_in_slot(
-            kernel, slot, batch_b, in_views, (uint32_t)num_inputs,
-            out_views, (uint32_t)num_outputs, err_msg, sizeof(err_msg));
-    } else {
-        rc = ort_run_in_slot(
-            slot, in_views, (uint32_t)num_inputs, out_views, (uint32_t)num_outputs,
-            NULL, err_msg, sizeof(err_msg));
-    }
-
-    if (rc == LITENPU_OK && kernel->wf.enabled) {
-        for (i = 0u; i < num_outputs; ++i) {
-            ort_wf_apply_output(
-                &kernel->wf,
-                (uint32_t)i,
-                wf_out_meta[i].dst_is_fp16,
-                (const float *)out_views[i].data,
-                wf_out_meta[i].ort_ptr,
-                slot->wf_alpha_f32,
-                wf_out_meta[i].rows,
-                wf_out_meta[i].cols);
-        }
-    }
+    rc = ort_execute_host_compute_in_slot(
+        kernel, slot, in_views, num_inputs, out_views, num_outputs,
+        use_dynamic_rows, dyn_rows, use_batch_split, batch_b,
+        err_msg, sizeof(err_msg));
 
 cleanup:
-    free(wf_out_heap);
     if (rc != LITENPU_OK) {
         if (err_msg[0] == '\0') {
             snprintf(err_msg, sizeof(err_msg), "%s", ort_rc_text(rc));

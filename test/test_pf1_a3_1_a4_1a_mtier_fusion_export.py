@@ -235,7 +235,15 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         self.assertEqual(r_args.prefill_m, 32)
         self.assertIsNone(r_args.prefill_m_tiers)
         self.assertFalse(r_args.allow_more_tiers)
-        self.assertFalse(r_args.enable_wrapper_fusion)
+        self.assertTrue(r_args.enable_wrapper_fusion)
+        self.assertEqual(r_args.onchip_io_staging, "force_m1")
+        self.assertEqual(r_args.internal_tile_blocked, "auto")
+        self.assertTrue(r_args.slice_lm_head_last_token)
+
+        r_no_wf = rewrite_onnx_llm_litenpu._parse_args(
+            ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw", "--no-wrapper-fusion"]
+        )
+        self.assertFalse(r_no_wf.enable_wrapper_fusion)
 
         e_args = export_llm_litenpu._parse_args(
             ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw"]
@@ -244,7 +252,15 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         self.assertEqual(e_args.prefill_m, 32)
         self.assertIsNone(e_args.prefill_m_tiers)
         self.assertFalse(e_args.allow_more_tiers)
-        self.assertFalse(e_args.enable_wrapper_fusion)
+        self.assertTrue(e_args.enable_wrapper_fusion)
+        self.assertEqual(e_args.onchip_io_staging, "force_m1")
+        self.assertEqual(e_args.internal_tile_blocked, "auto")
+        self.assertTrue(e_args.slice_lm_head_last_token)
+
+        e_no_wf = export_llm_litenpu._parse_args(
+            ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw", "--no-wrapper-fusion"]
+        )
+        self.assertFalse(e_no_wf.enable_wrapper_fusion)
 
     def test_parse_prefill_m_tiers_validation_and_default_cap_4(self) -> None:
         self.assertEqual(DEFAULT_MAX_M_TIERS, 4)
@@ -327,18 +343,45 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         for name in pkgs_a:
             self.assertEqual((out_a / "pkgs" / name).read_bytes(), (out_b / "pkgs" / name).read_bytes())
 
-        # Legacy manifest schema untouched; zero opt-in keys emitted.
+        # Default best-performance mode enables wrapper fusion, force_m1 ONCHIP staging,
+        # and last-token lm_head slice while keeping opt-in prefill_m_tiers absent.
         self.assertEqual(man_a["schema_version"], 2)
         self.assertEqual(man_a["lm_head_dtype"], "keep")
         self.assertEqual(man_a["prefill_m"], 16)
         self.assertNotIn("prefill_m_tiers", man_a)
-        self.assertNotIn("wrapper_fusion_enabled", man_a)
-        self.assertNotIn("wrapper_fusion_version", man_a)
-        self.assertNotIn("wrapper_fusion_stats", man_a)
+        self.assertTrue(man_a["wrapper_fusion_enabled"])
+        self.assertEqual(man_a["onchip_io_staging"], "force_m1")
+        self.assertEqual(man_a["internal_tile_blocked"], "auto")
+        self.assertGreater(man_a["onchip_staged_m1_pkg_count"], 0)
+        self.assertGreater(man_a["max_onchip_arena_used_bytes"], 0)
+        self.assertTrue(man_a["lm_head_last_token_sliced"])
         for rec in man_a["islands"]:
             self.assertNotIn("tier_pkg_paths", rec)
 
-        m = onnx.load(str(out_a / "model.onnx"), load_external_data=False)
+        # Explicit unfused opt-out preserves zero wrapper_* / tier attributes and keys.
+        out_unfused = self.work / "default_unfused"
+        man_unfused = rewrite_onnx_llm_bundle(
+            self.q4_onnx,
+            self.hw_cfg,
+            out_unfused,
+            prefill_m=16,
+            workers=1,
+            max_calib_prompts=1,
+            max_calib_tokens=4,
+            parallel_profile="serial",
+            enable_wrapper_fusion=False,
+            onchip_io_staging="off",
+            slice_lm_head_last_token=False,
+        )
+        self.assertNotIn("prefill_m_tiers", man_unfused)
+        self.assertNotIn("wrapper_fusion_enabled", man_unfused)
+        self.assertNotIn("wrapper_fusion_version", man_unfused)
+        self.assertNotIn("wrapper_fusion_stats", man_unfused)
+        self.assertEqual(man_unfused["onchip_io_staging"], "off")
+        self.assertEqual(man_unfused["onchip_staged_pkg_count"], 0)
+        self.assertEqual(man_unfused["max_onchip_arena_used_bytes"], 0)
+
+        m = onnx.load(str(out_unfused / "model.onnx"), load_external_data=False)
         npu_nodes = [n for n in m.graph.node if n.op_type == LITENPU_CUSTOM_OP_NAME]
         self.assertGreater(len(npu_nodes), 0)
         for nd in npu_nodes:

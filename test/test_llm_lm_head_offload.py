@@ -256,8 +256,18 @@ class TestLlmLmHeadOffload(unittest.TestCase):
         self.assertTrue({"lm_B", "lm_S", "lm_Z"}.issubset(keep_inits))
 
         # `w4` offloads the existing packed LM head into a dedicated pure-HW island.
-        w4_dir, man_w4 = self._rewrite(self.q4_onnx, "bundle_q4_w4", lm_head_dtype="w4")
+        # Unfused / unstaged structural inspection (explicit opt-out).
+        w4_dir, man_w4 = self._rewrite(
+            self.q4_onnx,
+            "bundle_q4_w4",
+            lm_head_dtype="w4",
+            enable_wrapper_fusion=False,
+            onchip_io_staging="off",
+        )
         self.assertTrue(man_w4["lm_head_offloaded"])
+        self.assertEqual(man_w4["onchip_io_staging"], "off")
+        self.assertEqual(man_w4["onchip_staged_pkg_count"], 0)
+        self.assertEqual(man_w4["max_onchip_arena_used_bytes"], 0)
         self.assertEqual(man_w4["total_offloaded_projections"], 11)
         self.assertEqual(man_w4["total_fused_islands"], 9)
         self.assertEqual(man_w4["total_cpu_fallback_steps"], 0)
@@ -305,6 +315,79 @@ class TestLlmLmHeadOffload(unittest.TestCase):
         )
         self.assertIn("LM_HEAD_HOST_OK", out)
 
+        # Default best-performance mode (enable_wrapper_fusion=True, onchip_io_staging="force_m1"):
+        # COPY_2D + GEMM staging steps when onchip_arena_bytes > 0 + 0-ULP parity on mock://.
+        w4_def_dir, man_w4_def = self._rewrite(
+            self.q4_onnx, "bundle_q4_w4_default", lm_head_dtype="w4"
+        )
+        self.assertTrue(man_w4_def["wrapper_fusion_enabled"])
+        self.assertEqual(man_w4_def["onchip_io_staging"], "force_m1")
+        self.assertEqual(man_w4_def["internal_tile_blocked"], "auto")
+        self.assertGreater(man_w4_def["onchip_staged_m1_pkg_count"], 0)
+        self.assertGreater(man_w4_def["onchip_staged_mgt1_pkg_count"], 0)
+        self.assertEqual(
+            man_w4_def["onchip_staged_pkg_count"],
+            man_w4_def["onchip_staged_m1_pkg_count"] + man_w4_def["onchip_staged_mgt1_pkg_count"],
+        )
+        self.assertGreater(man_w4_def["max_onchip_arena_used_bytes"], 0)
+        lm_def = next(r for r in man_w4_def["islands"] if r["name"] == "lm_head")
+        self.assertEqual(lm_def["m1_stats"]["steps"], 2)  # COPY_2D + GEMM
+        self.assertEqual(lm_def["m1_stats"]["onchip_staging_steps"], 1)
+        self.assertEqual(lm_def["m1_stats"]["onchip_staged_tensors"], 1)
+        self.assertGreater(lm_def["m1_stats"]["onchip_arena_used_bytes"], 0)
+
+        m_def = onnx.load(str(w4_def_dir / "model.onnx"), load_external_data=False)
+        npu_lm_def = next(
+            n for n in m_def.graph.node if n.op_type == "LiteNPUSubgraph" and n.name == "lm_head"
+        )
+        self.assertEqual(list(npu_lm_def.output), ["logits"])
+        parity_def = verify_bundle_hw_parity(
+            w4_def_dir, self.plugin_so, None, self.uri, max_layers_check=2, seq_lens=(1, 8)
+        )
+        self.assertEqual(parity_def["verdict"], "PASS (0-ULP)", parity_def)
+        self.assertEqual(parity_def["max_abs_diff"], 0.0)
+        out_def = self._run_worker(
+            _HOST_SESSION_WORKER,
+            str(self.q4_onnx),
+            str(w4_def_dir),
+            str(self.plugin_so),
+            self.uri,
+            "0",
+        )
+        self.assertIn("LM_HEAD_HOST_OK", out_def)
+
+        # Graceful 0-staging (no error) when onchip_arena_bytes == 0 with default force_m1.
+        hw_no_onchip = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=0,
+            features=HWFeature.FULL,
+        )
+        no_oc_dir = self.work / "bundle_q4_w4_no_onchip"
+        shutil.rmtree(no_oc_dir, ignore_errors=True)
+        man_no_oc = rewrite_onnx_llm_bundle(
+            self.q4_onnx,
+            hw_no_onchip,
+            no_oc_dir,
+            prefill_m=32,
+            lm_head_dtype="w4",
+            workers=1,
+            max_calib_prompts=1,
+            max_calib_tokens=4,
+        )
+        self.assertEqual(man_no_oc["onchip_io_staging"], "force_m1")
+        self.assertEqual(man_no_oc["onchip_staged_pkg_count"], 0)
+        self.assertEqual(man_no_oc["onchip_staged_m1_pkg_count"], 0)
+        self.assertEqual(man_no_oc["onchip_staged_mgt1_pkg_count"], 0)
+        self.assertEqual(man_no_oc["max_onchip_arena_used_bytes"], 0)
+        lm_no_oc = next(r for r in man_no_oc["islands"] if r["name"] == "lm_head")
+        self.assertEqual(lm_no_oc["m1_stats"]["steps"], 1)
+        self.assertEqual(lm_no_oc["m1_stats"]["onchip_staging_steps"], 0)
+
     def test_fp16_dense_lm_head_w4_offloads_to_npu(self) -> None:
         out_dir, man = self._rewrite(self.fp16_onnx, "bundle_fp16_w4", lm_head_dtype="w4")
         self.assertTrue(man["lm_head_offloaded"])
@@ -350,6 +433,8 @@ class TestLlmLmHeadOffload(unittest.TestCase):
             prefill_m=16,
             max_calib_prompts=1,
             max_calib_tokens=4,
+            enable_wrapper_fusion=False,
+            onchip_io_staging="off",
         )
         self.assertTrue(man["lm_head_offloaded"])
         self.assertEqual(man["total_offloaded_projections"], 9)
@@ -397,6 +482,36 @@ class TestLlmLmHeadOffload(unittest.TestCase):
             self.uri,
         )
         self.assertIn("QWEN35_W4_HOST_OK", out)
+
+        # Also verify Qwen3.5 LM head under default wrapper_fusion=True + onchip_io_staging="force_m1".
+        out_def_dir, man_def = self._rewrite(
+            src,
+            "bundle_qwen35_w4_default",
+            lm_head_dtype="w4",
+            prefill_m=16,
+            max_calib_prompts=1,
+            max_calib_tokens=4,
+        )
+        self.assertTrue(man_def["wrapper_fusion_enabled"])
+        self.assertEqual(man_def["onchip_io_staging"], "force_m1")
+        self.assertGreater(man_def["onchip_staged_m1_pkg_count"], 0)
+        m_def = onnx.load(str(out_def_dir / "model.onnx"), load_external_data=False)
+        npu_lm_def = next(
+            n for n in m_def.graph.node if n.op_type == "LiteNPUSubgraph" and n.name == "lm_head"
+        )
+        self.assertEqual(list(npu_lm_def.input), ["x3_last"])
+        self.assertEqual(list(npu_lm_def.output), ["logits"])
+        parity_def = verify_bundle_hw_parity(
+            out_def_dir, self.plugin_so, None, self.uri, max_layers_check=2, seq_lens=(1, 4)
+        )
+        self.assertEqual(parity_def["verdict"], "PASS (0-ULP)", parity_def)
+        out_def = self._run_worker(
+            _QWEN35_SESSION_WORKER,
+            str(out_def_dir),
+            str(self.plugin_so),
+            self.uri,
+        )
+        self.assertIn("QWEN35_W4_HOST_OK", out_def)
 
     def test_sharded_lm_head_slice_output_bindings_and_parity(self) -> None:
         pol_file = write_tp2_test_policy(
@@ -587,6 +702,7 @@ class TestLlmLmHeadOffload(unittest.TestCase):
             hw_cfg=hw32,
             par_prof=serial_par,
             prefill_m=1,
+            onchip_io_staging="off",
         )
         rec = compiled[0]
         self.assertEqual(rec["num_shards"], 2)
@@ -625,6 +741,10 @@ class TestLlmLmHeadOffload(unittest.TestCase):
             repo_id="tiny_export_w4",
         )
         self.assertTrue(man["lm_head_offloaded"])
+        self.assertTrue(man["wrapper_fusion_enabled"])
+        self.assertEqual(man["onchip_io_staging"], "force_m1")
+        self.assertEqual(man["internal_tile_blocked"], "auto")
+        self.assertGreater(man["onchip_staged_m1_pkg_count"], 0)
         self.assertEqual(man["total_cpu_fallback_steps"], 0)
         lm_rec = man["lm_head_island"]
         self.assertEqual(lm_rec["name"], "lm_head")

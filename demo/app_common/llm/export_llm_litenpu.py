@@ -75,6 +75,12 @@ from litenpu.common import (
     get_build_dir,
     load_hw_config_from_dir,
 )
+from litenpu.compiler.plan_payload import (
+    INTERNAL_TILE_BLOCKED_MODES,
+    ONCHIP_IO_STAGING_MODES,
+    parse_internal_tile_blocked_mode,
+    parse_onchip_io_staging_mode,
+)
 from litenpu.demo.app_common.llm.llm_common import (
     CALIBRATION_PROMPTS as _CALIBRATION_PROMPTS,
     DEFAULT_HF_ENDPOINT,
@@ -1030,7 +1036,9 @@ def export_llm_bundle(
     prefill_m: int = 32,
     prefill_m_tiers: str | Sequence[int] | None = None,
     allow_more_tiers: bool = False,
-    enable_wrapper_fusion: bool = False,
+    enable_wrapper_fusion: bool = True,
+    onchip_io_staging: str = "force_m1",
+    internal_tile_blocked: str = "auto",
     block_size: int = 32,
     w4_calib: str = "auto",
     w4_scheme: str = "asym",
@@ -1051,6 +1059,8 @@ def export_llm_bundle(
     t0 = time.monotonic()
     out_fmt = _ep_context.normalize_output_format(output_format)
     embed_mode_norm = _ep_context.validate_embed_mode(ep_embed_mode)
+    norm_onchip = parse_onchip_io_staging_mode(onchip_io_staging)
+    norm_tb = parse_internal_tile_blocked_mode(internal_tile_blocked)
     eff_bs = validate_w4_block_size(block_size, hw_cfg)
     eff_scheme = str(w4_scheme).strip().lower()
     if eff_scheme not in SUPPORTED_W4_SCHEMES:
@@ -1090,7 +1100,7 @@ def export_llm_bundle(
     shard_target = par_prof.tensor_shard_max_shards if par_prof.tensor_shard_enabled else 1
 
     tiers_desc = f" prefill_m_tiers={list(resolved_tiers)}" if resolved_tiers is not None else ""
-    wf_desc = " wrapper_fusion=on" if enable_wrapper_fusion else ""
+    wf_desc = " wrapper_fusion=on" if enable_wrapper_fusion else " wrapper_fusion=off"
     bs_desc = (
         f" block_size={eff_bs} w4={eff_scheme}/{eff_calib_mode}"
         if record_calib_meta
@@ -1099,7 +1109,8 @@ def export_llm_bundle(
     print(
         f"[export] model={repo_id or model_dir.name} layers={cfg.num_hidden_layers} "
         f"D={cfg.hidden_size} FFN={cfg.intermediate_size} H={cfg.num_attention_heads}/{cfg.num_key_value_heads} "
-        f"V={cfg.vocab_size} prefill_m={eff_prefill_m}{tiers_desc}{wf_desc}{bs_desc} "
+        f"V={cfg.vocab_size} prefill_m={eff_prefill_m}{tiers_desc}{wf_desc} "
+        f"onchip_io_staging={norm_onchip} internal_tile_blocked={norm_tb}{bs_desc} "
         f"parallel={par_prof.name} (cores={eff_cores}, max_shards={shard_target})",
         flush=True,
     )
@@ -1129,6 +1140,10 @@ def export_llm_bundle(
         total_vram_1x = 0
         total_hw_steps = 0
         sharded_island_count = 0
+        onchip_staged_pkg_count = 0
+        onchip_staged_m1_pkg_count = 0
+        onchip_staged_mgt1_pkg_count = 0
+        max_onchip_arena_used_bytes = 0
 
         n_workers = max(1, int(workers))
         pool = ProcessPoolExecutor(max_workers=n_workers) if n_workers > 1 else None
@@ -1186,6 +1201,8 @@ def export_llm_bundle(
                     pool=pool,
                     prefill_m_tiers=resolved_tiers,
                     allow_more_tiers=allow_more_tiers,
+                    onchip_io_staging=norm_onchip,
+                    internal_tile_blocked=norm_tb,
                 )
 
                 m1_stats: dict[str, dict[str, int]] = {}
@@ -1205,6 +1222,13 @@ def export_llm_bundle(
                     m1_stats[iname] = rec_i["m1_stats"]
                     total_vram_1x += int(rec_i["vram_1x_bytes"])
                     total_hw_steps += int(rec_i["steps"])
+                    onchip_staged_pkg_count += int(rec_i.get("onchip_staged_pkg_count", 0))
+                    onchip_staged_m1_pkg_count += int(rec_i.get("onchip_staged_m1_pkg_count", 0))
+                    onchip_staged_mgt1_pkg_count += int(rec_i.get("onchip_staged_mgt1_pkg_count", 0))
+                    max_onchip_arena_used_bytes = max(
+                        max_onchip_arena_used_bytes,
+                        int(rec_i.get("max_onchip_arena_used_bytes", 0)),
+                    )
 
                 pkg_rel_paths.append(layer_rel)
                 layer_rec: dict[str, Any] = {
@@ -1263,6 +1287,8 @@ def export_llm_bundle(
                     pool=pool,
                     prefill_m_tiers=resolved_tiers,
                     allow_more_tiers=allow_more_tiers,
+                    onchip_io_staging=norm_onchip,
+                    internal_tile_blocked=norm_tb,
                 )[0]
                 lm_head_compiled = {
                     "attrs": compiled_lm["attrs"],
@@ -1274,6 +1300,13 @@ def export_llm_bundle(
                 }
                 total_vram_1x += int(compiled_lm["vram_1x_bytes"])
                 total_hw_steps += int(compiled_lm["steps"])
+                onchip_staged_pkg_count += int(compiled_lm.get("onchip_staged_pkg_count", 0))
+                onchip_staged_m1_pkg_count += int(compiled_lm.get("onchip_staged_m1_pkg_count", 0))
+                onchip_staged_mgt1_pkg_count += int(compiled_lm.get("onchip_staged_mgt1_pkg_count", 0))
+                max_onchip_arena_used_bytes = max(
+                    max_onchip_arena_used_bytes,
+                    int(compiled_lm.get("max_onchip_arena_used_bytes", 0)),
+                )
                 if int(compiled_lm["num_shards"]) > 1:
                     sharded_island_count += 1
                 lm_head_manifest = {
@@ -1359,6 +1392,12 @@ def export_llm_bundle(
         "max_seq_len": eff_max_seq_len,
         "prefill_m": int(eff_prefill_m),
         "block_size": eff_bs,
+        "onchip_io_staging": norm_onchip,
+        "internal_tile_blocked": norm_tb,
+        "onchip_staged_pkg_count": int(onchip_staged_pkg_count),
+        "onchip_staged_m1_pkg_count": int(onchip_staged_m1_pkg_count),
+        "onchip_staged_mgt1_pkg_count": int(onchip_staged_mgt1_pkg_count),
+        "max_onchip_arena_used_bytes": int(max_onchip_arena_used_bytes),
         "smooth_alpha": float(smooth_alpha),
         "lm_head_dtype": lm_head_dtype,
         "lm_head_offloaded": bool(lm_head_manifest is not None),
@@ -1446,9 +1485,32 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--enable-wrapper-fusion",
+        dest="enable_wrapper_fusion",
         action="store_true",
-        default=False,
-        help="Opt-in adapter-local per-island wrapper fusion attribute emission (default: off).",
+        help="Enable adapter-local per-island wrapper fusion attribute emission (default: enabled).",
+    )
+    p.add_argument(
+        "--no-wrapper-fusion",
+        "--disable-wrapper-fusion",
+        dest="enable_wrapper_fusion",
+        action="store_false",
+        help="Disable adapter-local per-island wrapper fusion attribute emission.",
+    )
+    p.add_argument(
+        "--onchip-io-staging",
+        choices=ONCHIP_IO_STAGING_MODES,
+        default="force_m1",
+        help=(
+            "ONCHIP scratchpad graph-IO staging policy for compiled islands: "
+            "force_m1 (default, stage M=1 and M>1 inputs when ONCHIP arena fits), "
+            "auto (stage M>1 inputs only), or off (disable ONCHIP IO staging)."
+        ),
+    )
+    p.add_argument(
+        "--internal-tile-blocked",
+        choices=INTERNAL_TILE_BLOCKED_MODES,
+        default="auto",
+        help="Internal tile-blocked activation layout policy: auto (default) or off.",
     )
     p.add_argument(
         "--block-size",
@@ -1489,6 +1551,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "(default: keep; w4 offloads dense or existing MatMulNBits LM head to NPU)."
         ),
     )
+    p.add_argument(
+        "--slice-lm-head-last-token",
+        "--lm-head-last-token",
+        dest="slice_lm_head_last_token",
+        action="store_true",
+        help=(
+            "In ONNX rewrite mode with --lm-head-dtype keep, insert a last-token Slice "
+            "([B, S, H] -> [B, 1, H]) before the retained host lm_head (default: enabled)."
+        ),
+    )
+    p.add_argument(
+        "--no-slice-lm-head-last-token",
+        dest="slice_lm_head_last_token",
+        action="store_false",
+        help="Disable automatic last-token Slice insertion before retained host lm_head in ONNX rewrite mode.",
+    )
+    p.set_defaults(enable_wrapper_fusion=True, slice_lm_head_last_token=True)
     p.add_argument("--max-layers", type=int, default=None, help="Optional layer cap for fast smoke tests.")
     p.add_argument("--max-seq-len", type=int, default=2048, help="Max precomputed RoPE sequence length.")
     p.add_argument(
@@ -1552,11 +1631,14 @@ def main(argv: list[str] | None = None) -> int:
             prefill_m_tiers=args.prefill_m_tiers,
             allow_more_tiers=args.allow_more_tiers,
             enable_wrapper_fusion=args.enable_wrapper_fusion,
+            onchip_io_staging=args.onchip_io_staging,
+            internal_tile_blocked=args.internal_tile_blocked,
             block_size=args.block_size,
             w4_calib=args.w4_calib,
             w4_scheme=args.w4_scheme,
             reblock_nbits=args.reblock_nbits,
             lm_head_dtype=lm_mode,
+            slice_lm_head_last_token=args.slice_lm_head_last_token,
             tokenizer_dir=tok_dir,
             workers=args.workers,
             repo_id=args.hf_repo,
@@ -1585,6 +1667,8 @@ def main(argv: list[str] | None = None) -> int:
         prefill_m_tiers=args.prefill_m_tiers,
         allow_more_tiers=args.allow_more_tiers,
         enable_wrapper_fusion=args.enable_wrapper_fusion,
+        onchip_io_staging=args.onchip_io_staging,
+        internal_tile_blocked=args.internal_tile_blocked,
         block_size=args.block_size,
         w4_calib=args.w4_calib,
         w4_scheme=args.w4_scheme,

@@ -79,6 +79,12 @@ from litenpu.common import (
     get_build_dir,
     load_hw_config_from_dir,
 )
+from litenpu.compiler.plan_payload import (
+    INTERNAL_TILE_BLOCKED_MODES,
+    ONCHIP_IO_STAGING_MODES,
+    parse_internal_tile_blocked_mode,
+    parse_onchip_io_staging_mode,
+)
 from litenpu.demo.app_common.llm.llm_common import (
     CALIBRATION_PROMPTS,
     DEFAULT_HF_ENDPOINT,
@@ -2174,13 +2180,15 @@ def rewrite_onnx_llm_bundle(
     prefill_m: int = 32,
     prefill_m_tiers: str | Sequence[int] | None = None,
     allow_more_tiers: bool = False,
-    enable_wrapper_fusion: bool = False,
+    enable_wrapper_fusion: bool = True,
+    onchip_io_staging: str = "force_m1",
+    internal_tile_blocked: str = "auto",
     block_size: int = 32,
     w4_calib: str = "auto",
     w4_scheme: str = "asym",
     reblock_nbits: bool = False,
     lm_head_dtype: str = "keep",
-    slice_lm_head_last_token: bool = False,
+    slice_lm_head_last_token: bool = True,
     max_offload_out_features: int = 65536,
     max_calib_prompts: int = 6,
     max_calib_tokens: int = 64,
@@ -2198,6 +2206,8 @@ def rewrite_onnx_llm_bundle(
     t0 = time.monotonic()
     out_fmt = _ep_context.normalize_output_format(output_format)
     embed_mode_norm = _ep_context.validate_embed_mode(ep_embed_mode)
+    norm_onchip = parse_onchip_io_staging_mode(onchip_io_staging)
+    norm_tb = parse_internal_tile_blocked_mode(internal_tile_blocked)
     eff_target_bs = validate_w4_block_size(block_size, hw_cfg)
     eff_scheme = str(w4_scheme).strip().lower()
     if eff_scheme not in SUPPORTED_W4_SCHEMES:
@@ -2299,7 +2309,7 @@ def rewrite_onnx_llm_bundle(
         groups.append([lm_head_cand])
 
     tiers_desc = f" prefill_m_tiers={list(resolved_tiers)}" if resolved_tiers is not None else ""
-    wf_desc = " wrapper_fusion=on" if enable_wrapper_fusion else ""
+    wf_desc = " wrapper_fusion=on" if enable_wrapper_fusion else " wrapper_fusion=off"
     bs_desc = (
         f" block_size={eff_target_bs} w4={eff_scheme}/{eff_calib_mode}"
         if record_calib_meta
@@ -2308,7 +2318,8 @@ def rewrite_onnx_llm_bundle(
     print(
         f"[rewrite] src={onnx_path.name} projections={len(candidates)} fused_islands={len(groups)} "
         f"lm_head={'npu:w4' if lm_head_cand is not None else 'host:keep'} "
-        f"layers={llm_cfg.num_hidden_layers} prefill_m={eff_prefill_m}{tiers_desc}{wf_desc}{bs_desc} "
+        f"layers={llm_cfg.num_hidden_layers} prefill_m={eff_prefill_m}{tiers_desc}{wf_desc} "
+        f"onchip_io_staging={norm_onchip} internal_tile_blocked={norm_tb}{bs_desc} "
         f"parallel={par_prof.name} (cores={eff_cores}, max_shards={shard_target})",
         flush=True,
     )
@@ -2341,6 +2352,10 @@ def rewrite_onnx_llm_bundle(
     total_vram_1x = 0
     total_hw_steps = 0
     sharded_island_count = 0
+    onchip_staged_pkg_count = 0
+    onchip_staged_m1_pkg_count = 0
+    onchip_staged_mgt1_pkg_count = 0
+    max_onchip_arena_used_bytes = 0
     n_workers = max(1, int(workers))
     pool = ProcessPoolExecutor(max_workers=n_workers) if n_workers > 1 else None
     try:
@@ -2391,10 +2406,18 @@ def rewrite_onnx_llm_bundle(
                 pool=pool,
                 prefill_m_tiers=resolved_tiers,
                 allow_more_tiers=allow_more_tiers,
+                onchip_io_staging=norm_onchip,
+                internal_tile_blocked=norm_tb,
             )
             for (g_idx, iname, outs_meta, in_d), rec_i in zip(batch_extra, compiled_batch):
                 total_vram_1x += int(rec_i["vram_1x_bytes"])
                 total_hw_steps += int(rec_i["steps"])
+                onchip_staged_pkg_count += int(rec_i.get("onchip_staged_pkg_count", 0))
+                onchip_staged_m1_pkg_count += int(rec_i.get("onchip_staged_m1_pkg_count", 0))
+                onchip_staged_mgt1_pkg_count += int(rec_i.get("onchip_staged_mgt1_pkg_count", 0))
+                max_onchip_arena_used_bytes = max(
+                    max_onchip_arena_used_bytes, int(rec_i.get("max_onchip_arena_used_bytes", 0))
+                )
                 island_attrs_list.append(rec_i["attrs"])
                 if rec_i["num_shards"] == 1:
                     isl_rec: dict[str, Any] = {
@@ -2720,6 +2743,12 @@ def rewrite_onnx_llm_bundle(
         "llm_config": asdict(llm_cfg),
         "prefill_m": int(eff_prefill_m),
         "block_size": eff_target_bs,
+        "onchip_io_staging": norm_onchip,
+        "internal_tile_blocked": norm_tb,
+        "onchip_staged_pkg_count": int(onchip_staged_pkg_count),
+        "onchip_staged_m1_pkg_count": int(onchip_staged_m1_pkg_count),
+        "onchip_staged_mgt1_pkg_count": int(onchip_staged_mgt1_pkg_count),
+        "max_onchip_arena_used_bytes": int(max_onchip_arena_used_bytes),
         "lm_head_dtype": lm_head_dtype,
         "lm_head_offloaded": bool(lm_head_cand is not None),
         "lm_head_last_token_sliced": bool(lm_head_last_token_sliced),
@@ -2830,9 +2859,32 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument(
         "--enable-wrapper-fusion",
+        dest="enable_wrapper_fusion",
         action="store_true",
-        default=False,
-        help="Opt-in adapter-local per-island wrapper fusion attribute emission (default: off).",
+        help="Enable adapter-local per-island wrapper fusion attribute emission (default: enabled).",
+    )
+    p.add_argument(
+        "--no-wrapper-fusion",
+        "--disable-wrapper-fusion",
+        dest="enable_wrapper_fusion",
+        action="store_false",
+        help="Disable adapter-local per-island wrapper fusion attribute emission.",
+    )
+    p.add_argument(
+        "--onchip-io-staging",
+        choices=ONCHIP_IO_STAGING_MODES,
+        default="force_m1",
+        help=(
+            "ONCHIP scratchpad graph-IO staging policy for compiled islands: "
+            "force_m1 (default, stage M=1 and M>1 inputs when ONCHIP arena fits), "
+            "auto (stage M>1 inputs only), or off (disable ONCHIP IO staging)."
+        ),
+    )
+    p.add_argument(
+        "--internal-tile-blocked",
+        choices=INTERNAL_TILE_BLOCKED_MODES,
+        default="auto",
+        help="Internal tile-blocked activation layout policy: auto (default) or off.",
     )
     p.add_argument(
         "--block-size",
@@ -2880,14 +2932,20 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--lm-head-last-token",
         dest="slice_lm_head_last_token",
         action="store_true",
-        default=False,
         help=(
             "When --lm-head-dtype keep, insert a last-token Slice ([B, S, H] -> [B, 1, H]) before "
             "the retained host lm_head (hoisting past sole-consumer final norm/Cast when safe) to "
-            "eliminate wasted prefill lm_head work; skipped automatically if num_logits_to_keep or "
-            "a pre-lm_head sequence-axis Slice/Gather already exists."
+            "eliminate wasted prefill lm_head work (default: enabled; skipped automatically if "
+            "num_logits_to_keep or a pre-lm_head sequence-axis Slice/Gather already exists)."
         ),
     )
+    p.add_argument(
+        "--no-slice-lm-head-last-token",
+        dest="slice_lm_head_last_token",
+        action="store_false",
+        help="Disable automatic last-token Slice insertion before retained host lm_head.",
+    )
+    p.set_defaults(enable_wrapper_fusion=True, slice_lm_head_last_token=True)
     p.add_argument("--max-offload-out-features", type=int, default=65536, help="Exclude projections with N >= limit (LM head guard).")
     p.add_argument("--calib-prompts", type=int, default=6, help="Number of ORT tap calibration prompts (default: 6).")
     p.add_argument("--max-calib-tokens", type=int, default=64, help="Max tokens per calibration prompt (default: 64).")
@@ -2944,6 +3002,8 @@ def main(argv: list[str] | None = None) -> int:
         prefill_m_tiers=args.prefill_m_tiers,
         allow_more_tiers=args.allow_more_tiers,
         enable_wrapper_fusion=args.enable_wrapper_fusion,
+        onchip_io_staging=args.onchip_io_staging,
+        internal_tile_blocked=args.internal_tile_blocked,
         block_size=args.block_size,
         w4_calib=args.w4_calib,
         w4_scheme=args.w4_scheme,

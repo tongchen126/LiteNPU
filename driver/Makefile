@@ -149,7 +149,7 @@ $(DIAG_OBJ): $(DIAG_SRC) | $(OBJ_DIR)
 $(DIAG_BIN): $(DIAG_OBJ) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) -O2 -o $@ $(DIAG_OBJ) -L$(OUT_DIR) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib' -llitenpu -pthread -lm $(EXTRA_LDFLAGS)
 
-$(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.h $(ORT_ADAPTER_DIR)/litenpu_ort_shared_core.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
+$(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.h $(ORT_ADAPTER_DIR)/litenpu_ort_shared_core.h $(ORT_ADAPTER_DIR)/litenpu_ort_simd.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
 	$(CC) $(ADAPTER_CFLAGS) $(ORT_CFLAGS) -I$(ORT_ADAPTER_DIR) -c $< -o $@
 
 # `-z nodelete`: the plugin hands ORT pointers into its own `.data`/`.text` (`OrtCustomOp` descriptor, kernel
@@ -157,7 +157,7 @@ $(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.h 
 $(ORT_PLUGIN_SO): $(ORT_PLUGIN_OBJ) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) $(LDFLAGS_SHARED) -Wl,-z,nodelete -Wl,-rpath,'$$ORIGIN' -o $@ $(ORT_PLUGIN_OBJ) -L$(OUT_DIR) -llitenpu
 
-$(ORT_PLUGIN_EP_CUSTOM_OBJ): $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.c $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.h $(ORT_ADAPTER_DIR)/litenpu_ort_shared_core.h $(ORT_ADAPTER_DIR)/litenpu_ort_ep_context.h $(ORT_ADAPTER_DIR)/_ep_context_gen.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
+$(ORT_PLUGIN_EP_CUSTOM_OBJ): $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.c $(ORT_ADAPTER_DIR)/litenpu_ort_custom_op.h $(ORT_ADAPTER_DIR)/litenpu_ort_shared_core.h $(ORT_ADAPTER_DIR)/litenpu_ort_simd.h $(ORT_ADAPTER_DIR)/litenpu_ort_ep_context.h $(ORT_ADAPTER_DIR)/_ep_context_gen.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
 	$(CC) $(ADAPTER_CFLAGS) $(ORT_CFLAGS) -DLITENPU_ORT_BUILD_PLUGIN_EP=1 -I$(ORT_ADAPTER_DIR) -c $< -o $@
 
 $(ORT_PLUGIN_EP_EPC_OBJ): $(ORT_ADAPTER_DIR)/litenpu_ort_ep_context.c $(ORT_ADAPTER_DIR)/litenpu_ort_ep_context.h $(ORT_ADAPTER_DIR)/_ep_context_gen.h $(HERE)/include/litenpu.h $(HERE)/include/litenpu_hw_info.h | $(OBJ_DIR)

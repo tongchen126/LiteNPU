@@ -2924,6 +2924,7 @@ class TestStage3BPluginEpRuntime(unittest.TestCase):
                     out_dir=out_d,
                     prefill_m_tiers="8,16",
                     enable_wrapper_fusion=True,
+                    slice_lm_head_last_token=False,
                     workers=1,
                     parallel_profile="llm_decoder",
                     num_cores=2,

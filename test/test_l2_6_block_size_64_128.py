@@ -51,6 +51,7 @@ from litenpu.bench import perf_evidence
 from litenpu.common import (
     HardwareConfig,
     HWFeature,
+    HWOpMode,
     LOWBIT_GROUP_SIZES,
     get_build_dir,
 )
@@ -191,13 +192,14 @@ def _create_tiny_safetensors_checkpoint(
 
 
 def _extract_grp_kt_shifts(plan: ps.Plan) -> set[int]:
-    """Read `window_cfg[7:4]` (`grp_kt_sh`) from every `OP_TILE` descriptor in `plan`."""
+    """Read `window_cfg[7:4]` (`grp_kt_sh`) from every `GEMM` `OP_TILE` descriptor in `plan`."""
     shifts: set[int] = set()
     tblob = plan.templates
     for st in plan.steps:
         for off in range(int(st.template_offset), int(st.template_offset) + int(st.template_size), 64):
+            w0 = struct.unpack_from("<I", tblob, off)[0]
             w15 = struct.unpack_from("<I", tblob, off + 15 * 4)[0]
-            if (w15 >> 28) == 0:  # OP_TILE
+            if (w15 >> 28) == 0 and ((w0 >> 3) & 0x1F) == int(HWOpMode.GEMM):  # OP_TILE GEMM
                 w12 = struct.unpack_from("<I", tblob, off + 12 * 4)[0]
                 shifts.add((w12 >> 4) & 0x0F)
     return shifts
@@ -282,7 +284,28 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertEqual(rw_args.prefill_m, 32)
         self.assertIsNone(rw_args.prefill_m_tiers)
         self.assertFalse(rw_args.allow_more_tiers)
-        self.assertFalse(rw_args.enable_wrapper_fusion)
+        self.assertTrue(rw_args.enable_wrapper_fusion)
+        self.assertEqual(rw_args.onchip_io_staging, "force_m1")
+        self.assertEqual(rw_args.internal_tile_blocked, "auto")
+        self.assertTrue(rw_args.slice_lm_head_last_token)
+
+        # Verify opt-out CLI flags on rewrite_onnx_llm_litenpu.
+        rw_optout = rewrite_onnx_llm_litenpu._parse_args([
+            "--onnx-model", "model.onnx",
+            "--hw-dir", "hw_dir",
+            "--no-wrapper-fusion",
+            "--onchip-io-staging", "off",
+            "--internal-tile-blocked", "off",
+            "--no-slice-lm-head-last-token",
+        ])
+        self.assertFalse(rw_optout.enable_wrapper_fusion)
+        self.assertEqual(rw_optout.onchip_io_staging, "off")
+        self.assertEqual(rw_optout.internal_tile_blocked, "off")
+        self.assertFalse(rw_optout.slice_lm_head_last_token)
+        rw_disable_alias = rewrite_onnx_llm_litenpu._parse_args([
+            "--onnx-model", "model.onnx", "--hw-dir", "hw_dir", "--disable-wrapper-fusion",
+        ])
+        self.assertFalse(rw_disable_alias.enable_wrapper_fusion)
 
         exp_args = export_llm_litenpu._parse_args(
             ["--model-dir", "hf_dir", "--hw-dir", "hw_dir"]
@@ -295,7 +318,24 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertEqual(exp_args.prefill_m, 32)
         self.assertIsNone(exp_args.prefill_m_tiers)
         self.assertFalse(exp_args.allow_more_tiers)
-        self.assertFalse(exp_args.enable_wrapper_fusion)
+        self.assertTrue(exp_args.enable_wrapper_fusion)
+        self.assertEqual(exp_args.onchip_io_staging, "force_m1")
+        self.assertEqual(exp_args.internal_tile_blocked, "auto")
+        self.assertTrue(exp_args.slice_lm_head_last_token)
+
+        # Verify opt-out CLI flags on export_llm_litenpu.
+        exp_optout = export_llm_litenpu._parse_args([
+            "--model-dir", "hf_dir",
+            "--hw-dir", "hw_dir",
+            "--no-wrapper-fusion",
+            "--onchip-io-staging", "off",
+            "--internal-tile-blocked", "off",
+            "--no-slice-lm-head-last-token",
+        ])
+        self.assertFalse(exp_optout.enable_wrapper_fusion)
+        self.assertEqual(exp_optout.onchip_io_staging, "off")
+        self.assertEqual(exp_optout.internal_tile_blocked, "off")
+        self.assertFalse(exp_optout.slice_lm_head_last_token)
 
         rw_sig = inspect.signature(rewrite_onnx_llm_bundle)
         self.assertEqual(rw_sig.parameters["block_size"].default, 32)
@@ -303,12 +343,19 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertEqual(rw_sig.parameters["w4_calib"].default, "auto")
         self.assertEqual(rw_sig.parameters["w4_scheme"].default, "asym")
         self.assertFalse(rw_sig.parameters["reblock_nbits"].default)
+        self.assertTrue(rw_sig.parameters["enable_wrapper_fusion"].default)
+        self.assertEqual(rw_sig.parameters["onchip_io_staging"].default, "force_m1")
+        self.assertEqual(rw_sig.parameters["internal_tile_blocked"].default, "auto")
+        self.assertTrue(rw_sig.parameters["slice_lm_head_last_token"].default)
 
         exp_sig = inspect.signature(export_llm_bundle)
         self.assertEqual(exp_sig.parameters["block_size"].default, 32)
         self.assertEqual(exp_sig.parameters["lm_head_dtype"].default, "fp16")
         self.assertEqual(exp_sig.parameters["w4_calib"].default, "auto")
         self.assertEqual(exp_sig.parameters["w4_scheme"].default, "asym")
+        self.assertTrue(exp_sig.parameters["enable_wrapper_fusion"].default)
+        self.assertEqual(exp_sig.parameters["onchip_io_staging"].default, "force_m1")
+        self.assertEqual(exp_sig.parameters["internal_tile_blocked"].default, "auto")
 
         # Default block_size=32 quantization is 100% bit-identical to legacy quantize_w4_group_asym.
         rng = np.random.default_rng(3200)
@@ -319,7 +366,7 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertTrue(np.array_equal(s0, s1))
         self.assertTrue(np.array_equal(z0, z1))
 
-        # CLI main() forwarding preserves block_size=64/128 and existing defaults.
+        # CLI main() forwarding preserves block_size=64/128 and OPT-SW3 defaults & opt-outs.
         captured_rw: dict[str, object] = {}
         with (
             mock.patch.object(export_llm_litenpu, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
@@ -336,6 +383,50 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertEqual(captured_rw["block_size"], 128)
         self.assertEqual(captured_rw["w4_calib"], "mse")
         self.assertEqual(captured_rw["lm_head_dtype"], "keep")
+        self.assertTrue(captured_rw["enable_wrapper_fusion"])
+        self.assertEqual(captured_rw["onchip_io_staging"], "force_m1")
+        self.assertEqual(captured_rw["internal_tile_blocked"], "auto")
+        self.assertTrue(captured_rw["slice_lm_head_last_token"])
+
+        captured_rw_off: dict[str, object] = {}
+        with (
+            mock.patch.object(export_llm_litenpu, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(
+                rewrite_onnx_llm_litenpu,
+                "rewrite_onnx_llm_bundle",
+                side_effect=lambda **kw: captured_rw_off.update(kw) or {},
+            ),
+        ):
+            rc = export_llm_litenpu.main([
+                "--onnx-model", "m.onnx",
+                "--hw-dir", "hw",
+                "--no-wrapper-fusion",
+                "--onchip-io-staging", "off",
+                "--internal-tile-blocked", "off",
+                "--no-slice-lm-head-last-token",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertFalse(captured_rw_off["enable_wrapper_fusion"])
+        self.assertEqual(captured_rw_off["onchip_io_staging"], "off")
+        self.assertEqual(captured_rw_off["internal_tile_blocked"], "off")
+        self.assertFalse(captured_rw_off["slice_lm_head_last_token"])
+
+        captured_exp: dict[str, object] = {}
+        with (
+            mock.patch.object(export_llm_litenpu, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(
+                export_llm_litenpu,
+                "export_llm_bundle",
+                side_effect=lambda **kw: captured_exp.update(kw) or {},
+            ),
+        ):
+            rc = export_llm_litenpu.main(
+                ["--model-dir", "hf_dir", "--hw-dir", "hw", "--onchip-io-staging", "auto"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(captured_exp["enable_wrapper_fusion"])
+        self.assertEqual(captured_exp["onchip_io_staging"], "auto")
+        self.assertEqual(captured_exp["internal_tile_blocked"], "auto")
 
     # ------------------------------------------------------------------ #
     # 2. Hardware Capability, 0-ULP Parity & Exact Byte-Reduction Gate   #

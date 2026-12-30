@@ -1921,6 +1921,333 @@ print("SW12_FALLBACKS_OK")
         )
         self.assertIn("SW12_FALLBACKS_OK", proc.stdout)
 
+    def test_opt_sw2_simd_direct_q8_and_wf_parity_custom_and_ep_mock(self) -> None:
+        """OPT-SW2: Verify 0-ULP bit-exact parity between SIMD (`LITENPU_ORT_DISABLE_SIMD` unset)
+        and forced scalar (`LITENPU_ORT_DISABLE_SIMD=1`) in BOTH CustomOp (`liblitenpu_ort.so`)
+        and Plugin EP (`liblitenpu_ort_ep.so`) across:
+          - 1-shard non-aligned tail width (`K=33, N=31`), INT8 (`zp=-5`) & UINT8 (`zp=128`)
+            with `.5f` ties-to-even, `+/-0.0f`, `+/-Inf`, `NaN`, and multi-M `M in {1, 16, 20, 32, 36}`;
+          - 2-shard & 4-shard (`OUT_MAP_SLICE_AXIS` + `OUT_MAP_WHOLE`, INT8 & UINT8 `zp=128`,
+            multi-M `M in {1, 16, 20, 32, 36}`);
+          - Wrapper fusion (`wrapper_fusion=True`, FP16 + absmax norm/denorm + `BEFORE_F32` &
+            `AFTER_NATIVE` biases) on 1-shard and 2-shard TP2 in BOTH CustomOp and Plugin EP.
+        """
+        custom_so, ep_so = _ensure_mock_ort_ep_build(self.mock_dir)
+        hw_cfg = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=65536,
+            features=HWFeature.FULL,
+        )
+        sub = self.work / "opt_sw2_parity"
+        sub.mkdir(parents=True, exist_ok=True)
+        rng = np.random.default_rng(20262)
+
+        def _build_single_shard_custom_and_ep(
+            tag: str,
+            *,
+            m_list: list[int],
+            k_dim: int,
+            n_cols: int,
+            act_dtype: str,
+            x_sc: float,
+            x_zp: int,
+            y_sc: float,
+            y_zp: int,
+            seed: int,
+        ) -> tuple[Path, Path, Path | None]:
+            local_rng = np.random.default_rng(seed)
+            w_q = local_rng.integers(-40, 41, size=(k_dim, n_cols), dtype=np.int8)
+            is_mtier = len(m_list) > 1
+            pkg_dir = sub / f"{tag}_pkgs"
+            if is_mtier:
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+            attrs: dict[str, object] = {"fallback_policy": "disabled"}
+            for idx, m_rows in enumerate(m_list):
+                m_onnx = _build_single_shard_linear_onnx(
+                    m_rows=m_rows, k_dim=k_dim, n_cols=n_cols,
+                    w_q=w_q, w_sc=0.03125, x_sc=x_sc, x_zp=x_zp,
+                    y_sc=y_sc, y_zp=y_zp, io_boundary="fp32",
+                    act_dtype=act_dtype, is_3d=is_mtier,
+                )
+                pkg = bytes(compile_onnx_to_package(m_onnx, hw_config=hw_cfg).pkg_bytes)
+                if is_mtier:
+                    rel = f"m{m_rows}.pkg.bin"
+                    (pkg_dir / rel).write_bytes(pkg)
+                    if idx == 0:
+                        attrs["litenpu_pkg_path"] = rel
+                    else:
+                        attrs[f"litenpu_pkg_tier_{idx - 1}_path"] = rel
+                else:
+                    attrs["litenpu_pkg_tensor"] = helper.make_tensor(
+                        f"{tag}_pkg", TensorProto.UINT8, [len(pkg)], pkg, raw=True,
+                    )
+            if is_mtier:
+                attrs["prefill_m_tiers"] = [int(v) for v in m_list[1:]]
+            in_dims = [1, "S", k_dim] if is_mtier else [m_list[0], k_dim]
+            out_dims = [1, "S", n_cols] if is_mtier else [m_list[0], n_cols]
+            nd = helper.make_node(
+                "LiteNPUSubgraph", ["X"], ["Y"],
+                name=f"litenpu_{tag}", domain="com.litenpu", **attrs,
+            )
+            g = helper.make_graph(
+                [nd], f"g_{tag}",
+                [helper.make_tensor_value_info("X", TensorProto.FLOAT, in_dims)],
+                [helper.make_tensor_value_info("Y", TensorProto.FLOAT, out_dims)],
+            )
+            cm = helper.make_model(
+                g, opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.litenpu", 1)],
+                ir_version=8,
+            )
+            em = convert_litenpu_model_to_ep_context(
+                cm, hw_config=hw_cfg, embed_mode=1, pkgs_dir=pkg_dir if is_mtier else None,
+            )
+            pc = sub / f"{tag}_custom.onnx"
+            pe = sub / f"{tag}_epc.onnx"
+            onnx.save(cm, str(pc))
+            onnx.save(em, str(pe))
+            return pc, pe, (pkg_dir if is_mtier else None)
+
+        # 1. 1-shard non-aligned tail width (K=33, N=31), INT8 (zp=-5) and UINT8 (zp=128)
+        cases: list[dict[str, object]] = []
+        for tag, act_dt, xzp, yzp, is_u8, seed in (
+            ("s1_tail_i8", "int8", -5, -2, False, 2101),
+            ("s1_tail_u8", "uint8", 128, 128, True, 2102),
+        ):
+            pc, pe, pdir = _build_single_shard_custom_and_ep(
+                tag, m_list=[1, 16, 32], k_dim=33, n_cols=31,
+                act_dtype=act_dt, x_sc=0.0625, x_zp=xzp, y_sc=0.25, y_zp=yzp, seed=seed,
+            )
+            x_by_m: dict[str, str] = {}
+            for m_val in (1, 16, 20, 32, 36):
+                xm = _make_edge_case_fp32_vector((1, m_val, 33), 0.0625, xzp, is_uint8=is_u8, seed=seed + m_val)
+                xp = sub / f"{tag}_x_m{m_val}.npy"
+                np.save(xp, xm)
+                x_by_m[str(m_val)] = str(xp)
+            cases.append({
+                "tag": tag, "custom": str(pc), "epc": str(pe),
+                "pkg_dir": str(pdir) if pdir else "", "uri": "mock://1?features=15&onchip_kb=64",
+                "x_by_m": x_by_m, "out_names": ["Y"],
+            })
+
+        # 2. 2-shard UINT8 (zp=128) & 4-shard INT8 (zp=-3) multi-M (OUT_MAP_SLICE_AXIS)
+        for tag, nsh, act_dt, xzp, is_u8, seed, uri in (
+            ("s2_mt_u8", 2, "uint8", 128, True, 2201, "mock://2?features=15&onchip_kb=64"),
+            ("s4_mt_i8", 4, "int8", -3, False, 2202, "mock://4?features=15&onchip_kb=64"),
+        ):
+            pc, pe = _build_sharded_linear_models(
+                sub, tag, hw_cfg=hw_cfg, num_shards=nsh, m_list=[1, 16, 32],
+                k_dim=64, n_total=32 * nsh, io_boundary="fp32", act_dtype=act_dt,
+                x_scales=[0.0625] * nsh, x_zp=xzp, seed=seed,
+            )
+            x_by_m = {}
+            for m_val in (1, 16, 20, 32, 36):
+                xm = _make_edge_case_fp32_vector((1, m_val, 64), 0.0625, xzp, is_uint8=is_u8, seed=seed + m_val)
+                xp = sub / f"{tag}_x_m{m_val}.npy"
+                np.save(xp, xm)
+                x_by_m[str(m_val)] = str(xp)
+            cases.append({
+                "tag": tag, "custom": str(pc), "epc": str(pe),
+                "pkg_dir": str(sub / f"{tag}_pkgs"), "uri": uri,
+                "x_by_m": x_by_m, "out_names": ["Y"],
+            })
+
+        # 3. 2-shard TP2 Wrapper Fusion (FP16 + absmax norm/denorm + BEFORE_F32 & AFTER_NATIVE biases,
+        #    OUT_MAP_SLICE_AXIS on Y0 + OUT_MAP_WHOLE on Y1) in BOTH CustomOp AND Plugin EP!
+        wf_pkg_dir = sub / "s2_wf_tp2_pkgs"
+        wf_pkg_dir.mkdir(parents=True, exist_ok=True)
+        w_q0 = rng.integers(-30, 31, size=(64, 32), dtype=np.int8)
+        w_q1 = rng.integers(-30, 31, size=(64, 32), dtype=np.int8)
+        w_k = rng.integers(-30, 31, size=(64, 32), dtype=np.int8)
+        w_v = rng.integers(-30, 31, size=(64, 32), dtype=np.int8)
+
+        def _build_2out_shard_onnx(m_rows: int, wa: np.ndarray, wb: np.ndarray) -> onnx.ModelProto:
+            inits = [
+                numpy_helper.from_array(np.array(0.04, dtype=np.float32), "x_sc"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "x_zp"),
+                numpy_helper.from_array(wa, "wa_q"),
+                numpy_helper.from_array(np.array(0.03125, dtype=np.float32), "wa_sc"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "wa_zp"),
+                numpy_helper.from_array(wb, "wb_q"),
+                numpy_helper.from_array(np.array(0.03125, dtype=np.float32), "wb_sc"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "wb_zp"),
+                numpy_helper.from_array(np.array(0.05, dtype=np.float32), "y_sc"),
+                numpy_helper.from_array(np.array(0, dtype=np.int8), "y_zp"),
+            ]
+            nodes = [
+                helper.make_node("QuantizeLinear", ["X", "x_sc", "x_zp"], ["x_q"]),
+                helper.make_node("DequantizeLinear", ["x_q", "x_sc", "x_zp"], ["x_dq"]),
+                helper.make_node("DequantizeLinear", ["wa_q", "wa_sc", "wa_zp"], ["wa_dq"]),
+                helper.make_node("DequantizeLinear", ["wb_q", "wb_sc", "wb_zp"], ["wb_dq"]),
+                helper.make_node("MatMul", ["x_dq", "wa_dq"], ["ya_mm"]),
+                helper.make_node("MatMul", ["x_dq", "wb_dq"], ["yb_mm"]),
+                helper.make_node("QuantizeLinear", ["ya_mm", "y_sc", "y_zp"], ["ya_q"]),
+                helper.make_node("DequantizeLinear", ["ya_q", "y_sc", "y_zp"], ["YA"]),
+                helper.make_node("QuantizeLinear", ["yb_mm", "y_sc", "y_zp"], ["yb_q"]),
+                helper.make_node("DequantizeLinear", ["yb_q", "y_sc", "y_zp"], ["YB"]),
+            ]
+            g = helper.make_graph(
+                nodes, f"s2_wf_m{m_rows}",
+                [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, m_rows, 64])],
+                [
+                    helper.make_tensor_value_info("YA", TensorProto.FLOAT, [1, m_rows, 32]),
+                    helper.make_tensor_value_info("YB", TensorProto.FLOAT, [1, m_rows, 32]),
+                ],
+                initializer=inits,
+            )
+            return helper.make_model(g, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+
+        wf_attrs: dict[str, object] = {
+            "num_shards": 2,
+            "fallback_policy": "disabled",
+            "prefill_m_tiers": [16, 32],
+            "shard_in_offsets": [0, 1, 2],
+            "shard_in_indices": [0, 0],
+            "shard_out_offsets": [0, 2, 4],
+            "shard_out_map": [
+                0, 1, 2, 0, 32,   # shard 0 out 0 -> node out 0 [:, :, 0:32] (SLICE_AXIS)
+                1, 0, 2, 0, 32,   # shard 0 out 1 -> node out 1 WHOLE
+                0, 1, 2, 32, 32,  # shard 1 out 0 -> node out 0 [:, :, 32:64] (SLICE_AXIS)
+                2, 0, 2, 0, 32,   # shard 1 out 1 -> node out 2 WHOLE
+            ],
+            "wrapper_fusion_version": 1,
+            "wrapper_in_cast": int(TensorProto.FLOAT16),
+            "wrapper_in_norm_mode": 1,
+            "wrapper_in_norm_eps": 1e-6,
+            "wrapper_out_denorm_mode": 1,
+            "wrapper_out_cast": -1,
+            "wrapper_out_casts": [0, int(TensorProto.FLOAT16), int(TensorProto.FLOAT16)],
+            "wrapper_out_bias_order": [1, 2, 0],
+            "wrapper_out_bias_0_init": "b_q_f32",
+            "wrapper_out_bias_0_tensor": numpy_helper.from_array(
+                rng.normal(0.0, 0.2, size=(64,)).astype(np.float32), "b_q_f32",
+            ),
+            "wrapper_out_bias_1_init": "b_k_f16",
+            "wrapper_out_bias_1_tensor": numpy_helper.from_array(
+                rng.normal(0.0, 0.2, size=(32,)).astype(np.float16), "b_k_f16",
+            ),
+        }
+        for s_idx, (wa, wb) in enumerate(((w_q0, w_k), (w_q1, w_v))):
+            for m_idx, m_rows in enumerate((1, 16, 32)):
+                pkg = bytes(compile_onnx_to_package(_build_2out_shard_onnx(m_rows, wa, wb), hw_config=hw_cfg).pkg_bytes)
+                rel = f"s{s_idx}_m{m_rows}.pkg.bin"
+                (wf_pkg_dir / rel).write_bytes(pkg)
+                if m_idx == 0:
+                    wf_attrs[f"shard_{s_idx}_pkg_path"] = rel
+                else:
+                    wf_attrs[f"shard_{s_idx}_tier_{m_idx - 1}_path"] = rel
+
+        wf_node = helper.make_node(
+            "LiteNPUSubgraph", ["X"], ["Q", "K", "V"],
+            name="litenpu_s2_wf_tp2", domain="com.litenpu", **wf_attrs,
+        )
+        wf_graph = helper.make_graph(
+            [wf_node], "g_s2_wf_tp2",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT16, [1, "S", 64])],
+            [
+                helper.make_tensor_value_info("Q", TensorProto.FLOAT, [1, "S", 64]),
+                helper.make_tensor_value_info("K", TensorProto.FLOAT16, [1, "S", 32]),
+                helper.make_tensor_value_info("V", TensorProto.FLOAT16, [1, "S", 32]),
+            ],
+        )
+        wf_custom = helper.make_model(
+            wf_graph,
+            opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.litenpu", 1)],
+            ir_version=8,
+        )
+        wf_epc = convert_litenpu_model_to_ep_context(
+            wf_custom, hw_config=hw_cfg, embed_mode=1, pkgs_dir=wf_pkg_dir,
+        )
+        wf_pc = sub / "s2_wf_tp2_custom.onnx"
+        wf_pe = sub / "s2_wf_tp2_epc.onnx"
+        onnx.save(wf_custom, str(wf_pc))
+        onnx.save(wf_epc, str(wf_pe))
+
+        wf_x_by_m: dict[str, str] = {}
+        for m_val in (1, 16, 20, 32, 36):
+            x16 = rng.normal(0.0, 1.5, size=(1, m_val, 64)).astype(np.float16)
+            x16[0, 0, :6] = np.array([0x0000, 0x8000, 0x0001, 0x83FF, 0x3C01, 0x7BFF], dtype=np.uint16).view(np.float16)
+            xp = sub / f"s2_wf_x_m{m_val}.npy"
+            np.save(xp, x16)
+            wf_x_by_m[str(m_val)] = str(xp)
+        cases.append({
+            "tag": "s2_wf_tp2", "custom": str(wf_pc), "epc": str(wf_pe),
+            "pkg_dir": str(wf_pkg_dir), "uri": "mock://2?features=15&onchip_kb=64",
+            "x_by_m": wf_x_by_m, "out_names": ["Q", "K", "V"],
+        })
+
+        cfg_path = sub / "opt_sw2_cases.json"
+        cfg_path.write_text(json.dumps(cases), encoding="utf-8")
+
+        worker = r'''
+import json
+import os
+from pathlib import Path
+import sys
+import numpy as np
+from litenpu.adapters.onnxruntime import run_ort_litenpu
+
+cases = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+custom_so = Path(sys.argv[2])
+ep_so = Path(sys.argv[3])
+
+def assert_bit_exact(a, b, label):
+    assert a.dtype == b.dtype and a.shape == b.shape, f"{label}: {a.shape}/{a.dtype} vs {b.shape}/{b.dtype}"
+    if a.dtype == np.float32:
+        np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32), err_msg=label)
+    elif a.dtype == np.float16:
+        np.testing.assert_array_equal(a.view(np.uint16), b.view(np.uint16), err_msg=label)
+    else:
+        np.testing.assert_array_equal(a, b, err_msg=label)
+
+for c in cases:
+    tag = c["tag"]
+    uri = c["uri"]
+    out_names = c["out_names"]
+    if c["pkg_dir"]:
+        os.environ["LITENPU_ORT_PKG_DIR"] = c["pkg_dir"]
+    else:
+        os.environ.pop("LITENPU_ORT_PKG_DIR", None)
+
+    for mode, m_key in (("custom_op", "custom"), ("plugin_ep", "epc")):
+        m_path = Path(c[m_key])
+        if mode == "custom_op":
+            sess = run_ort_litenpu.create_litenpu_ort_session(
+                m_path, execution_provider="custom_op", plugin_path=custom_so, device_uri=uri,
+            )
+        else:
+            sess = run_ort_litenpu.create_litenpu_ort_session(
+                m_path, execution_provider="plugin_ep", ep_plugin_path=ep_so, device_uri=uri,
+            )
+        for m_str, x_path in c["x_by_m"].items():
+            x = np.load(x_path)
+            os.environ.pop("LITENPU_ORT_DISABLE_SIMD", None)
+            y_simd = [np.asarray(v) for v in sess.run(out_names, {"X": x})]
+            os.environ["LITENPU_ORT_DISABLE_SIMD"] = "1"
+            y_scal = [np.asarray(v) for v in sess.run(out_names, {"X": x})]
+            os.environ.pop("LITENPU_ORT_DISABLE_SIMD", None)
+            for j, oname in enumerate(out_names):
+                assert_bit_exact(y_simd[j], y_scal[j], f"{tag}/{mode}/M={m_str}/{oname}")
+
+print("OPT_SW2_PARITY_CUSTOM_AND_EP_OK")
+'''
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(cfg_path), str(custom_so), str(ep_so)],
+            capture_output=True,
+            text=True,
+            env=get_tool_env(),
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"OPT-SW2 parity test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("OPT_SW2_PARITY_CUSTOM_AND_EP_OK", proc.stdout)
+
     def test_all_ort_parallel_modes_live_hw(self) -> None:
         hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
