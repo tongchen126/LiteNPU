@@ -34,6 +34,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -1176,18 +1177,34 @@ class TestStage3AEpContextSerializer(unittest.TestCase):
         self.assertTrue(any(n.op_type == LITENPU_CUSTOM_OP_NAME for n in part_def.graph.node))
         self.assertFalse(any(ep_context.is_litenpu_ep_context_node(n) for n in part_def.graph.node))
 
-        # CLI defaults across run_ort_litenpu, rewrite_onnx_llm_litenpu, export_llm_litenpu.
+        # CLI & API defaults: generic non-LLM tools keep ep_embed_mode=1; LLM tools default to 0.
         args_run = run_ort_litenpu.build_arg_parser().parse_args([])
         self.assertEqual(args_run.output_format, "custom_op")
         self.assertEqual(args_run.ep_embed_mode, 1)
+        self.assertEqual(
+            inspect.signature(ep_partitioner.partition_onnx_for_litenpu).parameters["ep_embed_mode"].default,
+            1,
+        )
+        self.assertEqual(
+            inspect.signature(ep_context.convert_litenpu_model_to_ep_context).parameters["embed_mode"].default,
+            1,
+        )
 
         args_rw = rewrite_onnx_llm_litenpu._parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw"])
         self.assertEqual(args_rw.output_format, "custom_op")
-        self.assertEqual(args_rw.ep_embed_mode, 1)
+        self.assertEqual(args_rw.ep_embed_mode, 0)
+        self.assertEqual(
+            inspect.signature(rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle).parameters["ep_embed_mode"].default,
+            0,
+        )
 
         args_ex = export_llm_litenpu._parse_args(["--model-dir", "m", "--hw-dir", "hw"])
         self.assertEqual(args_ex.output_format, "custom_op")
-        self.assertEqual(args_ex.ep_embed_mode, 1)
+        self.assertEqual(args_ex.ep_embed_mode, 0)
+        self.assertEqual(
+            inspect.signature(export_llm_litenpu.export_llm_bundle).parameters["ep_embed_mode"].default,
+            0,
+        )
 
         # session.py cache schema v2 + async pipeline preservation.
         self.assertEqual(ort_session.DEFAULT_OUTPUT_FORMAT, "custom_op")

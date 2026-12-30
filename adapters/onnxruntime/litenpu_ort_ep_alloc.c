@@ -16,6 +16,10 @@
  * OOM or backend failure returns `NULL` without ever falling back to host `malloc()`.
  */
 
+#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE)
+#  define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "litenpu_ort_ep_alloc.h"
 
 #include <inttypes.h>
@@ -25,8 +29,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define LITENPU_ORT_EP_ALLOC_MAGIC UINT64_C(0x4C4E5055414C4C43) /* "LNPUALLC" */
-#define LITENPU_ORT_EP_ALLOC_ALIGN ((size_t)64u)
+#define LITENPU_ORT_EP_ALLOC_MAGIC      UINT64_C(0x4C4E5055414C4C43) /* "LNPUALLC" */
+#define LITENPU_ORT_EP_ALLOC_ALIGN      ((size_t)64u)
+#define LITENPU_ORT_EP_POOL_MAX_ENTRIES 32u
+#define LITENPU_ORT_EP_POOL_MAX_BYTES   (UINT64_C(32) * UINT64_C(1024) * UINT64_C(1024))
+
+typedef struct ep_bo_pool_entry {
+    litenpu_bo_t *bo;
+    uint64_t      alloc_size;
+    uint64_t      bo_size;
+} ep_bo_pool_entry_t;
 
 typedef struct litenpu_ort_ep_allocator {
     OrtAllocator                  base; /* MUST remain first member for OrtAllocator* casting */
@@ -50,6 +62,10 @@ typedef struct litenpu_ort_ep_allocator {
     uint64_t                      total_allocated_bytes;
     uint64_t                      max_alloc_size;
     int64_t                       mem_limit_bytes;
+    /* Bounded per-session DEVICE_ONLY BO pool (used ONLY when is_deferred == 0; protected by `mu`) */
+    ep_bo_pool_entry_t            pool[LITENPU_ORT_EP_POOL_MAX_ENTRIES];
+    size_t                        pool_count;
+    uint64_t                      pool_bytes;
 } litenpu_ort_ep_allocator_t;
 
 typedef char litenpu_ort_ep_alloc_base_offset_check[
@@ -60,6 +76,7 @@ typedef char litenpu_ort_ep_alloc_base_offset_check[
 typedef struct ep_bo_slab_entry {
     uintptr_t                         handle_base;
     uint64_t                          logical_size;
+    uint64_t                          alloc_size;
     uint64_t                          bo_size;
     uint32_t                          flags;
     litenpu_device_t                 *device;
@@ -68,7 +85,7 @@ typedef struct ep_bo_slab_entry {
 } ep_bo_slab_entry_t;
 
 typedef struct ep_bo_registry {
-    pthread_mutex_t     mu;
+    pthread_rwlock_t    mu;
     ep_bo_slab_entry_t *entries; /* Strictly sorted in ascending `handle_base` order */
     size_t              count;
     size_t              capacity;
@@ -77,15 +94,32 @@ typedef struct ep_bo_registry {
 
 /*
  * Lock order invariant (deadlock-free): always acquire `allocator->mu` BEFORE
- * `g_ep_bo_reg.mu`. `litenpu_ort_ep_bo_resolve()` acquires ONLY `g_ep_bo_reg.mu`.
+ * `g_ep_bo_reg.mu`. `litenpu_ort_ep_bo_resolve()` acquires ONLY a read lock
+ * on `g_ep_bo_reg.mu`.
  */
 static ep_bo_registry_t g_ep_bo_reg = {
-    PTHREAD_MUTEX_INITIALIZER,
+    PTHREAD_RWLOCK_INITIALIZER,
     NULL,
     0u,
     0u,
     LITENPU_ORT_EP_HANDLE_BASE
 };
+
+static void ep_alloc_drain_pool_locked(litenpu_ort_ep_allocator_t *self)
+{
+    size_t i;
+
+    for (i = 0u; i < self->pool_count; ++i) {
+        if (self->pool[i].bo != NULL && self->device != NULL) {
+            (void)litenpu_bo_free(self->device, self->pool[i].bo);
+        }
+        self->pool[i].bo         = NULL;
+        self->pool[i].alloc_size = 0u;
+        self->pool[i].bo_size    = 0u;
+    }
+    self->pool_count = 0u;
+    self->pool_bytes = 0u;
+}
 
 static void ep_bo_registry_shrink_if_empty_locked(void)
 {
@@ -325,9 +359,10 @@ static void *ep_alloc_impl(struct OrtAllocator *this_, size_t size, int is_reser
     litenpu_bo_t *bo = NULL;
     size_t alloc_size;
     uint64_t handle_advance;
-    uint64_t tracked_bytes;
+    uint64_t tracked_bytes = 0u;
     uintptr_t handle_base = 0u;
     int acquired_deferred_now = 0;
+    int reused_from_pool = 0;
     int rc;
 
     if (self == NULL) {
@@ -388,52 +423,86 @@ static void *ep_alloc_impl(struct OrtAllocator *this_, size_t size, int is_reser
         }
     }
 
-    rc = litenpu_bo_alloc_ex(
-        self->device,
-        LITENPU_BO_RAW,
-        (uint64_t)alloc_size,
-        (uint64_t)LITENPU_ORT_EP_ALLOC_ALIGN,
-        (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY,
-        &bo);
-    if (rc != LITENPU_OK || bo == NULL) {
-        if (acquired_deferred_now != 0 && self->live_allocs == 0u) {
-            litenpu_ort_core_device_release(self->device);
-            self->device = NULL;
+    /*
+     * Per-session allocators (`is_deferred == 0`) reuse exact-size freed
+     * `DEVICE_ONLY` BOs from the bounded LIFO pool to avoid repeated kernel
+     * VRAM scrub overhead across inference steps. Deferred factory allocators
+     * never pool so cross-session URI switches release devices cleanly.
+     */
+    if (self->is_deferred == 0 && self->device != NULL && self->pool_count > 0u) {
+        size_t i;
+        for (i = self->pool_count; i > 0u; --i) {
+            size_t idx = i - 1u;
+            if (self->pool[idx].alloc_size == (uint64_t)alloc_size &&
+                self->pool[idx].bo != NULL) {
+                bo            = self->pool[idx].bo;
+                tracked_bytes = self->pool[idx].bo_size;
+                if (self->pool_bytes >= tracked_bytes) {
+                    self->pool_bytes -= tracked_bytes;
+                } else {
+                    self->pool_bytes = 0u;
+                }
+                if (idx + 1u < self->pool_count) {
+                    memmove(
+                        &self->pool[idx],
+                        &self->pool[idx + 1u],
+                        (self->pool_count - (idx + 1u)) * sizeof(ep_bo_pool_entry_t));
+                }
+                self->pool_count -= 1u;
+                reused_from_pool = 1;
+                break;
+            }
         }
-        pthread_mutex_unlock(&self->mu);
-        return NULL;
     }
 
-    /* Hard invariant: DEVICE_ONLY BOs must never expose a host CPU pointer. */
-    if (litenpu_bo_host_ptr(bo) != NULL) {
-        (void)litenpu_bo_free(self->device, bo);
-        if (acquired_deferred_now != 0 && self->live_allocs == 0u) {
-            litenpu_ort_core_device_release(self->device);
-            self->device = NULL;
+    if (reused_from_pool == 0) {
+        rc = litenpu_bo_alloc_ex(
+            self->device,
+            LITENPU_BO_RAW,
+            (uint64_t)alloc_size,
+            (uint64_t)LITENPU_ORT_EP_ALLOC_ALIGN,
+            (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY,
+            &bo);
+        if (rc != LITENPU_OK || bo == NULL) {
+            if (acquired_deferred_now != 0 && self->live_allocs == 0u) {
+                litenpu_ort_core_device_release(self->device);
+                self->device = NULL;
+            }
+            pthread_mutex_unlock(&self->mu);
+            return NULL;
         }
-        pthread_mutex_unlock(&self->mu);
-        return NULL;
+
+        /* Hard invariant: DEVICE_ONLY BOs must never expose a host CPU pointer. */
+        if (litenpu_bo_host_ptr(bo) != NULL) {
+            (void)litenpu_bo_free(self->device, bo);
+            if (acquired_deferred_now != 0 && self->live_allocs == 0u) {
+                litenpu_ort_core_device_release(self->device);
+                self->device = NULL;
+            }
+            pthread_mutex_unlock(&self->mu);
+            return NULL;
+        }
+
+        tracked_bytes = litenpu_bo_size(bo);
+        if (tracked_bytes == 0u) {
+            tracked_bytes = (uint64_t)alloc_size;
+        }
+        if (tracked_bytes < (uint64_t)size) {
+            (void)litenpu_bo_free(self->device, bo);
+            if (acquired_deferred_now != 0 && self->live_allocs == 0u) {
+                litenpu_ort_core_device_release(self->device);
+                self->device = NULL;
+            }
+            pthread_mutex_unlock(&self->mu);
+            return NULL;
+        }
     }
 
-    tracked_bytes = litenpu_bo_size(bo);
-    if (tracked_bytes == 0u) {
-        tracked_bytes = (uint64_t)alloc_size;
-    }
-    if (tracked_bytes < (uint64_t)size) {
-        (void)litenpu_bo_free(self->device, bo);
-        if (acquired_deferred_now != 0 && self->live_allocs == 0u) {
-            litenpu_ort_core_device_release(self->device);
-            self->device = NULL;
-        }
-        pthread_mutex_unlock(&self->mu);
-        return NULL;
-    }
-
-    pthread_mutex_lock(&g_ep_bo_reg.mu);
+    pthread_rwlock_wrlock(&g_ep_bo_reg.mu);
     if (g_ep_bo_reg.next_handle < LITENPU_ORT_EP_HANDLE_BASE ||
         g_ep_bo_reg.next_handle > LITENPU_ORT_EP_HANDLE_LIMIT ||
         handle_advance > (uint64_t)(LITENPU_ORT_EP_HANDLE_LIMIT - g_ep_bo_reg.next_handle)) {
-        pthread_mutex_unlock(&g_ep_bo_reg.mu);
+        pthread_rwlock_unlock(&g_ep_bo_reg.mu);
         (void)litenpu_bo_free(self->device, bo);
         if (acquired_deferred_now != 0 && self->live_allocs == 0u) {
             litenpu_ort_core_device_release(self->device);
@@ -448,7 +517,7 @@ static void *ep_alloc_impl(struct OrtAllocator *this_, size_t size, int is_reser
         ep_bo_slab_entry_t *grown;
         if (new_cap < g_ep_bo_reg.capacity ||
             new_cap > (SIZE_MAX / sizeof(ep_bo_slab_entry_t))) {
-            pthread_mutex_unlock(&g_ep_bo_reg.mu);
+            pthread_rwlock_unlock(&g_ep_bo_reg.mu);
             (void)litenpu_bo_free(self->device, bo);
             if (acquired_deferred_now != 0 && self->live_allocs == 0u) {
                 litenpu_ort_core_device_release(self->device);
@@ -460,7 +529,7 @@ static void *ep_alloc_impl(struct OrtAllocator *this_, size_t size, int is_reser
         grown = (ep_bo_slab_entry_t *)realloc(
             g_ep_bo_reg.entries, new_cap * sizeof(ep_bo_slab_entry_t));
         if (grown == NULL) {
-            pthread_mutex_unlock(&g_ep_bo_reg.mu);
+            pthread_rwlock_unlock(&g_ep_bo_reg.mu);
             (void)litenpu_bo_free(self->device, bo);
             if (acquired_deferred_now != 0 && self->live_allocs == 0u) {
                 litenpu_ort_core_device_release(self->device);
@@ -479,13 +548,14 @@ static void *ep_alloc_impl(struct OrtAllocator *this_, size_t size, int is_reser
         ep_bo_slab_entry_t *entry = &g_ep_bo_reg.entries[g_ep_bo_reg.count++];
         entry->handle_base  = handle_base;
         entry->logical_size = (uint64_t)size;
+        entry->alloc_size   = (uint64_t)alloc_size;
         entry->bo_size      = tracked_bytes;
         entry->flags        = LITENPU_ORT_BO_TOKEN_FLAG_DEVICE_ONLY;
         entry->device       = self->device;
         entry->bo           = bo;
         entry->owner        = self;
     }
-    pthread_mutex_unlock(&g_ep_bo_reg.mu);
+    pthread_rwlock_unlock(&g_ep_bo_reg.mu);
 
     self->num_allocs += 1u;
     if (is_reserve != 0) {
@@ -519,6 +589,7 @@ static void ORT_API_CALL ep_alloc_free(struct OrtAllocator *this_, void *p)
     litenpu_device_t *dev = NULL;
     litenpu_bo_t *bo = NULL;
     uint64_t tracked_bytes = 0u;
+    uint64_t entry_alloc_size = 0u;
     int found = 0;
 
     if (this_ == NULL || p == NULL) {
@@ -535,7 +606,7 @@ static void ORT_API_CALL ep_alloc_free(struct OrtAllocator *this_, void *p)
     }
 
     pthread_mutex_lock(&self->mu);
-    pthread_mutex_lock(&g_ep_bo_reg.mu);
+    pthread_rwlock_wrlock(&g_ep_bo_reg.mu);
     {
         size_t lo = 0u;
         size_t hi = g_ep_bo_reg.count;
@@ -550,9 +621,10 @@ static void ORT_API_CALL ep_alloc_free(struct OrtAllocator *this_, void *p)
         if (lo < g_ep_bo_reg.count &&
             g_ep_bo_reg.entries[lo].handle_base == addr &&
             g_ep_bo_reg.entries[lo].owner == self) {
-            dev           = g_ep_bo_reg.entries[lo].device;
-            bo            = g_ep_bo_reg.entries[lo].bo;
-            tracked_bytes = g_ep_bo_reg.entries[lo].bo_size;
+            dev              = g_ep_bo_reg.entries[lo].device;
+            bo               = g_ep_bo_reg.entries[lo].bo;
+            tracked_bytes    = g_ep_bo_reg.entries[lo].bo_size;
+            entry_alloc_size = g_ep_bo_reg.entries[lo].alloc_size;
             if (lo + 1u < g_ep_bo_reg.count) {
                 memmove(
                     &g_ep_bo_reg.entries[lo],
@@ -564,7 +636,7 @@ static void ORT_API_CALL ep_alloc_free(struct OrtAllocator *this_, void *p)
             found = 1;
         }
     }
-    pthread_mutex_unlock(&g_ep_bo_reg.mu);
+    pthread_rwlock_unlock(&g_ep_bo_reg.mu);
 
     if (found == 0 || dev == NULL || bo == NULL) {
         pthread_mutex_unlock(&self->mu);
@@ -584,10 +656,23 @@ static void ORT_API_CALL ep_alloc_free(struct OrtAllocator *this_, void *p)
         self->bytes_in_use = 0u;
     }
 
-    (void)litenpu_bo_free(dev, bo);
-    if (self->is_deferred != 0 && self->live_allocs == 0u && self->device != NULL) {
-        litenpu_ort_core_device_release(self->device);
-        self->device = NULL;
+    if (self->is_deferred == 0 &&
+        dev == self->device &&
+        entry_alloc_size > 0u &&
+        self->pool_count < LITENPU_ORT_EP_POOL_MAX_ENTRIES &&
+        tracked_bytes <= LITENPU_ORT_EP_POOL_MAX_BYTES &&
+        self->pool_bytes <= (LITENPU_ORT_EP_POOL_MAX_BYTES - tracked_bytes)) {
+        self->pool[self->pool_count].bo         = bo;
+        self->pool[self->pool_count].alloc_size = entry_alloc_size;
+        self->pool[self->pool_count].bo_size    = tracked_bytes;
+        self->pool_count += 1u;
+        self->pool_bytes += tracked_bytes;
+    } else {
+        (void)litenpu_bo_free(dev, bo);
+        if (self->is_deferred != 0 && self->live_allocs == 0u && self->device != NULL) {
+            litenpu_ort_core_device_release(self->device);
+            self->device = NULL;
+        }
     }
     pthread_mutex_unlock(&self->mu);
 }
@@ -685,7 +770,13 @@ static OrtStatus *ORT_API_CALL ep_alloc_get_stats(
 
 static OrtStatus *ORT_API_CALL ep_alloc_shrink(struct OrtAllocator *this_)
 {
-    (void)this_;
+    litenpu_ort_ep_allocator_t *self = ep_alloc_from_mut(this_);
+    if (self == NULL) {
+        return NULL;
+    }
+    pthread_mutex_lock(&self->mu);
+    ep_alloc_drain_pool_locked(self);
+    pthread_mutex_unlock(&self->mu);
     return NULL;
 }
 
@@ -879,13 +970,16 @@ LITENPU_ORT_CORE_INTERNAL void litenpu_ort_ep_allocator_destroy(OrtAllocator *al
 
     self->magic = 0u;
 
+    /* Drain any pooled DEVICE_ONLY BOs before reclaiming active registry entries or releasing device. */
+    ep_alloc_drain_pool_locked(self);
+
     /* Reclaim any active registry entries owned by `self` and free table when empty. */
     for (;;) {
         litenpu_device_t *orphan_dev = NULL;
         litenpu_bo_t *orphan_bo = NULL;
         size_t i;
 
-        pthread_mutex_lock(&g_ep_bo_reg.mu);
+        pthread_rwlock_wrlock(&g_ep_bo_reg.mu);
         for (i = 0u; i < g_ep_bo_reg.count; ++i) {
             if (g_ep_bo_reg.entries[i].owner == self) {
                 orphan_dev = g_ep_bo_reg.entries[i].device;
@@ -901,7 +995,7 @@ LITENPU_ORT_CORE_INTERNAL void litenpu_ort_ep_allocator_destroy(OrtAllocator *al
             }
         }
         ep_bo_registry_shrink_if_empty_locked();
-        pthread_mutex_unlock(&g_ep_bo_reg.mu);
+        pthread_rwlock_unlock(&g_ep_bo_reg.mu);
 
         if (orphan_bo == NULL) {
             break;
@@ -1010,7 +1104,7 @@ LITENPU_ORT_CORE_INTERNAL int litenpu_ort_ep_bo_resolve(
         return 0;
     }
 
-    pthread_mutex_lock(&g_ep_bo_reg.mu);
+    pthread_rwlock_rdlock(&g_ep_bo_reg.mu);
     if (g_ep_bo_reg.count > 0u) {
         size_t lo = 0u;
         size_t hi = g_ep_bo_reg.count;
@@ -1042,7 +1136,7 @@ LITENPU_ORT_CORE_INTERNAL int litenpu_ort_ep_bo_resolve(
             }
         }
     }
-    pthread_mutex_unlock(&g_ep_bo_reg.mu);
+    pthread_rwlock_unlock(&g_ep_bo_reg.mu);
 
     return found;
 }

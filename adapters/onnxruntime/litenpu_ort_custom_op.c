@@ -7956,6 +7956,129 @@ static void ort_core_detect_exec_mode(
     }
 }
 
+static litenpu_status_t ort_core_fill_output_shape(
+    const litenpu_ort_custom_op_t *kernel,
+    size_t                         output_index,
+    bool                           use_dynamic_rows,
+    uint32_t                       dyn_lead_ndim,
+    const int64_t                  dyn_lead_dims[LITENPU_TENSOR_MAX_DIMS],
+    bool                           use_batch_split,
+    int64_t                        batch_b,
+    int64_t                        dims_out[LITENPU_TENSOR_MAX_DIMS],
+    uint32_t                      *ndim_out,
+    uint8_t                       *dtype_out)
+{
+    uint32_t d;
+
+    for (d = 0u; d < LITENPU_TENSOR_MAX_DIMS; ++d) {
+        dims_out[d] = 0;
+    }
+    if (use_dynamic_rows) {
+        uint64_t ro = 0ULL, co = 0ULL;
+        if (!ort_io_row_geom(&kernel->out_infos[output_index], &ro, &co) ||
+            dyn_lead_ndim + 1u > LITENPU_TENSOR_MAX_DIMS) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        for (d = 0u; d < dyn_lead_ndim; ++d) {
+            dims_out[d] = dyn_lead_dims[d];
+        }
+        dims_out[dyn_lead_ndim] = (int64_t)co;
+        *ndim_out = dyn_lead_ndim + 1u;
+    } else if (use_batch_split) {
+        const litenpu_ort_out_shape_t *sh = &kernel->out_shapes[output_index];
+        dims_out[0] = batch_b;
+        for (d = 1u; d < (uint32_t)sh->ndim && d < 4u; ++d) {
+            dims_out[d] = sh->dims[d];
+        }
+        *ndim_out = (uint32_t)sh->ndim;
+    } else {
+        const litenpu_ort_out_shape_t *sh = &kernel->out_shapes[output_index];
+        for (d = 0u; d < (uint32_t)sh->ndim && d < 4u; ++d) {
+            dims_out[d] = sh->dims[d];
+        }
+        *ndim_out = (uint32_t)sh->ndim;
+    }
+
+    if (dtype_out != NULL) {
+        if (kernel->wf.enabled && kernel->wf.out_casts != NULL) {
+            *dtype_out = (kernel->wf.out_casts[output_index] == LITENPU_ORT_WF_CAST_FLOAT16)
+                             ? (uint8_t)LITENPU_DTYPE_FP16
+                             : (uint8_t)LITENPU_DTYPE_FP32;
+        } else {
+            *dtype_out = kernel->out_infos[output_index].dtype;
+        }
+    }
+    return LITENPU_OK;
+}
+
+litenpu_status_t litenpu_ort_core_infer_output_shapes(
+    const litenpu_ort_custom_op_t    *kernel,
+    const litenpu_ort_core_io_view_t *inputs,
+    size_t                            num_inputs,
+    litenpu_ort_core_shape_info_t    *outputs_out,
+    size_t                            num_outputs)
+{
+    litenpu_tensor_view_t stack_in[LITENPU_ORT_STACK_IO];
+    litenpu_tensor_view_t *in_views = stack_in;
+    litenpu_tensor_view_t *heap_in = NULL;
+    bool use_dynamic_rows = false;
+    bool use_batch_split = false;
+    int64_t dyn_rows = 0;
+    int64_t batch_b = 1;
+    uint32_t dyn_lead_ndim = 0u;
+    int64_t dyn_lead_dims[LITENPU_TENSOR_MAX_DIMS];
+    size_t i;
+    uint32_t d;
+
+    if (kernel == NULL || (num_outputs > 0u && outputs_out == NULL)) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (num_outputs != (size_t)kernel->num_outputs ||
+        kernel->out_infos == NULL || kernel->out_shapes == NULL) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (num_inputs != (size_t)kernel->num_inputs ||
+        (num_inputs > 0u && inputs == NULL)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    if (num_inputs > LITENPU_ORT_STACK_IO) {
+        heap_in = (litenpu_tensor_view_t *)calloc(num_inputs, sizeof(*heap_in));
+        if (heap_in == NULL) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        in_views = heap_in;
+    }
+    for (i = 0u; i < num_inputs; ++i) {
+        litenpu_tensor_view_init(&in_views[i]);
+        in_views[i].ndim  = inputs[i].ndim;
+        in_views[i].dtype = inputs[i].dtype;
+        for (d = 0u; d < inputs[i].ndim && d < LITENPU_TENSOR_MAX_DIMS; ++d) {
+            in_views[i].shape[d] = inputs[i].dims[d];
+        }
+    }
+
+    ort_core_detect_exec_mode(
+        kernel, in_views, num_inputs, num_outputs,
+        &use_dynamic_rows, &dyn_rows, &dyn_lead_ndim, dyn_lead_dims,
+        &use_batch_split, &batch_b);
+    free(heap_in);
+
+    for (i = 0u; i < num_outputs; ++i) {
+        litenpu_status_t st;
+        memset(&outputs_out[i], 0, sizeof(outputs_out[i]));
+        st = ort_core_fill_output_shape(
+            kernel, i,
+            use_dynamic_rows, dyn_lead_ndim, dyn_lead_dims,
+            use_batch_split, batch_b,
+            outputs_out[i].dims, &outputs_out[i].ndim, &outputs_out[i].dtype);
+        if (st != LITENPU_OK) {
+            return st;
+        }
+    }
+    return LITENPU_OK;
+}
+
 litenpu_status_t litenpu_ort_core_infer_output_shape(
     const litenpu_ort_custom_op_t    *kernel,
     const litenpu_ort_core_io_view_t *inputs,
@@ -8011,45 +8134,11 @@ litenpu_status_t litenpu_ort_core_infer_output_shape(
         &use_batch_split, &batch_b);
     free(heap_in);
 
-    for (d = 0u; d < LITENPU_TENSOR_MAX_DIMS; ++d) {
-        dims_out[d] = 0;
-    }
-    if (use_dynamic_rows) {
-        uint64_t ro = 0ULL, co = 0ULL;
-        if (!ort_io_row_geom(&kernel->out_infos[output_index], &ro, &co) ||
-            dyn_lead_ndim + 1u > LITENPU_TENSOR_MAX_DIMS) {
-            return LITENPU_ERR_INVALID_ARG;
-        }
-        for (d = 0u; d < dyn_lead_ndim; ++d) {
-            dims_out[d] = dyn_lead_dims[d];
-        }
-        dims_out[dyn_lead_ndim] = (int64_t)co;
-        *ndim_out = dyn_lead_ndim + 1u;
-    } else if (use_batch_split) {
-        const litenpu_ort_out_shape_t *sh = &kernel->out_shapes[output_index];
-        dims_out[0] = batch_b;
-        for (d = 1u; d < (uint32_t)sh->ndim && d < 4u; ++d) {
-            dims_out[d] = sh->dims[d];
-        }
-        *ndim_out = (uint32_t)sh->ndim;
-    } else {
-        const litenpu_ort_out_shape_t *sh = &kernel->out_shapes[output_index];
-        for (d = 0u; d < (uint32_t)sh->ndim && d < 4u; ++d) {
-            dims_out[d] = sh->dims[d];
-        }
-        *ndim_out = (uint32_t)sh->ndim;
-    }
-
-    if (dtype_out != NULL) {
-        if (kernel->wf.enabled && kernel->wf.out_casts != NULL) {
-            *dtype_out = (kernel->wf.out_casts[output_index] == LITENPU_ORT_WF_CAST_FLOAT16)
-                             ? (uint8_t)LITENPU_DTYPE_FP16
-                             : (uint8_t)LITENPU_DTYPE_FP32;
-        } else {
-            *dtype_out = kernel->out_infos[output_index].dtype;
-        }
-    }
-    return LITENPU_OK;
+    return ort_core_fill_output_shape(
+        kernel, output_index,
+        use_dynamic_rows, dyn_lead_ndim, dyn_lead_dims,
+        use_batch_split, batch_b,
+        dims_out, ndim_out, dtype_out);
 }
 
 static int ort_core_populate_view(

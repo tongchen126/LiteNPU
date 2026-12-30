@@ -64,6 +64,7 @@
 #define LITENPU_ORT_EP_FACTORY_MAGIC   UINT64_C(0x4C4E505545504643) /* "LNPUEPFC" */
 #define LITENPU_ORT_EP_INST_MAGIC      UINT64_C(0x4C4E50554550494E) /* "LNPUEPIN" */
 #define LITENPU_ORT_EP_COMP_MAGIC      UINT64_C(0x4C4E5055434D5049) /* "LNPUCMPI" */
+#define LITENPU_ORT_EP_KERN_MAGIC      UINT64_C(0x4C4E50554B524E4C) /* "LNPUKRNL" */
 
 /* Verify exact ABI signature match with ORT 1.32.0 entrypoint typedefs. */
 static const CreateEpApiFactoriesFn g_litenpu_create_ep_factories_sig_check = CreateEpFactories;
@@ -98,8 +99,15 @@ typedef struct litenpu_ort_ep_instance {
     const OrtEpApi           *ep_api;
     const OrtLogger          *logger;
     OrtMemoryInfo            *mem_info;
+    pthread_mutex_t           mu;
+    int                       mu_init;
+    OrtKernelRegistry        *kernel_registry;
     char                      device_uri[LITENPU_ORT_EP_MAX_URI_BUF];
     char                      base_dir[LITENPU_ORT_EP_MAX_PATH_BUF];
+    char                      graph_base_dir[LITENPU_ORT_EP_MAX_PATH_BUF];
+    char                      cached_real_base_key[LITENPU_ORT_EP_MAX_PATH_BUF];
+    char                      cached_real_base_dir[PATH_MAX];
+    int                       has_cached_real_base;
     uint32_t                  engine_mask;
     int                       has_engine_mask;
     int                       fallback_policy;
@@ -124,12 +132,27 @@ typedef struct litenpu_ort_ep_compute_info {
     bool                     has_state_inout;
 } litenpu_ort_ep_compute_info_t;
 
+typedef struct litenpu_ort_ep_kernel_impl {
+    OrtKernelImpl            base; /* MUST remain first member */
+    uint64_t                 magic;
+    const OrtApi            *ort_api;
+    const OrtEpApi          *ep_api;
+    uint32_t                 vendor_id;
+    litenpu_ort_custom_op_t *kernel;
+    size_t                   num_inputs;
+    size_t                   num_outputs;
+    litenpu_io_info_t       *in_infos;
+    litenpu_io_info_t       *out_infos;
+} litenpu_ort_ep_kernel_impl_t;
+
 typedef char ep_factory_base_at_zero_assert[
     (offsetof(litenpu_ort_ep_factory_t, base) == 0u) ? 1 : -1];
 typedef char ep_inst_base_at_zero_assert[
     (offsetof(litenpu_ort_ep_instance_t, base) == 0u) ? 1 : -1];
 typedef char ep_comp_base_at_zero_assert[
     (offsetof(litenpu_ort_ep_compute_info_t, base) == 0u) ? 1 : -1];
+typedef char ep_kern_base_at_zero_assert[
+    (offsetof(litenpu_ort_ep_kernel_impl_t, base) == 0u) ? 1 : -1];
 
 /* Status, Formatting & Dtype Mapping Helpers --------------------------------------------------- */
 
@@ -622,13 +645,63 @@ static void ep_extract_dirname(const char *file_path, char *dir_out, size_t dir_
     dir_out[len] = '\0';
 }
 
+static bool ep_resolve_real_base_dir(
+    litenpu_ort_ep_instance_t *ep,
+    const char                *base_dir,
+    char                      *real_base_out,
+    size_t                     real_base_cap)
+{
+    char resolved[PATH_MAX];
+    size_t rlen;
+
+    if (base_dir == NULL || base_dir[0] == '\0' || real_base_out == NULL || real_base_cap == 0u) {
+        return false;
+    }
+
+    if (ep != NULL && ep->mu_init != 0) {
+        pthread_mutex_lock(&ep->mu);
+        if (ep->has_cached_real_base != 0 &&
+            strcmp(ep->cached_real_base_key, base_dir) == 0) {
+            rlen = strlen(ep->cached_real_base_dir);
+            if (rlen < real_base_cap) {
+                memcpy(real_base_out, ep->cached_real_base_dir, rlen + 1u);
+                pthread_mutex_unlock(&ep->mu);
+                return true;
+            }
+        }
+        pthread_mutex_unlock(&ep->mu);
+    }
+
+    if (realpath(base_dir, resolved) == NULL) {
+        return false;
+    }
+    rlen = strlen(resolved);
+    if (rlen >= real_base_cap) {
+        return false;
+    }
+    memcpy(real_base_out, resolved, rlen + 1u);
+
+    if (ep != NULL && ep->mu_init != 0) {
+        size_t blen = strlen(base_dir);
+        if (blen < sizeof(ep->cached_real_base_key) && rlen < sizeof(ep->cached_real_base_dir)) {
+            pthread_mutex_lock(&ep->mu);
+            memcpy(ep->cached_real_base_key, base_dir, blen + 1u);
+            memcpy(ep->cached_real_base_dir, resolved, rlen + 1u);
+            ep->has_cached_real_base = 1;
+            pthread_mutex_unlock(&ep->mu);
+        }
+    }
+    return true;
+}
+
 static OrtStatus *ep_read_sidecar_file_checked(
-    const OrtApi *ort_api,
-    const char   *base_dir,
-    const char   *rel_path,
-    size_t        rel_len,
-    uint8_t     **buf_out,
-    size_t       *len_out)
+    litenpu_ort_ep_instance_t *ep,
+    const OrtApi              *ort_api,
+    const char                *base_dir,
+    const char                *rel_path,
+    size_t                     rel_len,
+    uint8_t                  **buf_out,
+    size_t                    *len_out)
 {
     char rel_cstr[LP_EPC_MAX_REL_PATH_BYTES + 1u];
     char joined[LITENPU_ORT_EP_MAX_PATH_BUF];
@@ -696,7 +769,7 @@ static OrtStatus *ep_read_sidecar_file_checked(
         memcpy(joined + base_len + 1u, rel_cstr, rel_len + 1u);
     }
 
-    if (realpath(base_dir, real_base) == NULL) {
+    if (!ep_resolve_real_base_dir(ep, base_dir, real_base, sizeof(real_base))) {
         return ep_make_status(
             ort_api, ORT_NO_SUCHFILE,
             "EPContext base directory '%.200s' does not exist or is inaccessible",
@@ -859,17 +932,27 @@ static bool ep_io_has_unpadded_rows(const litenpu_io_info_t *info)
     return ((uint64_t)cols * (uint64_t)eb) == (uint64_t)info->row_stride_bytes;
 }
 
-static bool ep_view_matches_static_or_tier_shape(
+static bool ep_view_matches_static_or_tier_shape_at(
     const litenpu_ort_ep_compute_info_t *info,
-    const litenpu_ort_core_io_view_t    *in_view)
+    size_t                               in_idx,
+    const litenpu_ort_core_io_view_t    *in_view,
+    bool                                *matched_tier_out,
+    uint64_t                            *tier_rows_out)
 {
     const litenpu_io_info_t *in_info;
     uint32_t d;
 
-    if (info == NULL || info->in_infos == NULL || in_view == NULL) {
+    if (matched_tier_out != NULL) {
+        *matched_tier_out = false;
+    }
+    if (tier_rows_out != NULL) {
+        *tier_rows_out = 0ULL;
+    }
+    if (info == NULL || info->in_infos == NULL || in_view == NULL ||
+        in_idx >= info->num_inputs) {
         return false;
     }
-    in_info = &info->in_infos[0];
+    in_info = &info->in_infos[in_idx];
 
     /* 1. Exact static shape match */
     if (in_view->ndim == (uint32_t)in_info->ndim) {
@@ -912,12 +995,70 @@ static bool ep_view_matches_static_or_tier_shape(
         }
         for (t = 0u; t < info->num_tier_m_vals; ++t) {
             if ((uint64_t)info->tier_m_vals[t] == run_rows) {
+                if (matched_tier_out != NULL) {
+                    *matched_tier_out = true;
+                }
+                if (tier_rows_out != NULL) {
+                    *tier_rows_out = run_rows;
+                }
                 return true;
             }
         }
     }
 
     return false;
+}
+
+typedef struct ep_io_slot_meta {
+    litenpu_ort_bo_token_t tok;
+    void                  *host_ptr;
+    size_t                 bytes;
+    uint8_t                is_dev;
+    uint8_t                is_state;
+    uint8_t               *stage_buf;
+    litenpu_bo_t          *state_bo;
+} ep_io_slot_meta_t;
+
+static bool ep_can_try_direct_device_bo(
+    const litenpu_ort_ep_compute_info_t *info,
+    const litenpu_ort_core_io_view_t    *in_views,
+    const ep_io_slot_meta_t             *in_meta,
+    size_t                               n_in,
+    const litenpu_ort_core_io_view_t    *out_views,
+    const ep_io_slot_meta_t             *out_meta,
+    size_t                               n_out)
+{
+    if (info == NULL ||
+        info->has_wrapper_fusion ||
+        info->num_shards > 1u ||
+        info->has_state_inout ||
+        info->in_infos == NULL ||
+        info->out_infos == NULL ||
+        n_in != 1u || n_out != 1u ||
+        n_in != info->num_inputs || n_out != info->num_outputs) {
+        return false;
+    }
+
+    if (in_meta[0].is_dev == 0u ||
+        (in_views[0].bo_offset & 63ULL) != 0ULL ||
+        in_views[0].dtype != info->in_infos[0].dtype ||
+        info->in_infos[0].layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+        info->in_infos[0].prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
+        !ep_io_has_unpadded_rows(&info->in_infos[0]) ||
+        !ep_view_matches_static_or_tier_shape_at(
+            info, 0u, &in_views[0], NULL, NULL)) {
+        return false;
+    }
+
+    if (out_meta[0].is_dev == 0u ||
+        (out_views[0].bo_offset & 63ULL) != 0ULL ||
+        out_views[0].dtype != info->out_infos[0].dtype ||
+        info->out_infos[0].layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+        !ep_io_has_unpadded_rows(&info->out_infos[0])) {
+        return false;
+    }
+
+    return true;
 }
 
 /* OrtNodeComputeInfo Callbacks (Thread-Safe Execution) ----------------------------------------- */
@@ -942,38 +1083,34 @@ static void ORT_API_CALL ep_node_release_state(
     (void)compute_state;
 }
 
-typedef struct ep_io_slot_meta {
-    litenpu_ort_bo_token_t tok;
-    void                  *host_ptr;
-    size_t                 bytes;
-    uint8_t                is_dev;
-    uint8_t                is_state;
-    uint8_t               *stage_buf;
-    litenpu_bo_t          *state_bo;
-} ep_io_slot_meta_t;
-
-static OrtStatus *ORT_API_CALL ep_node_compute(
-    OrtNodeComputeInfo *this_ptr,
-    void               *compute_state,
-    OrtKernelContext   *kernel_context)
+static OrtStatus *ep_execute_kernel_common(
+    const OrtApi                        *ort_api,
+    const OrtEpApi                      *ep_api,
+    uint32_t                             vendor_id,
+    litenpu_ort_custom_op_t             *kernel,
+    const litenpu_io_info_t             *in_infos,
+    size_t                               num_in_infos,
+    const litenpu_io_info_t             *out_infos,
+    size_t                               num_out_infos,
+    const litenpu_ort_ep_compute_info_t *direct_bo_info,
+    OrtKernelContext                    *kernel_context)
 {
-    litenpu_ort_ep_compute_info_t *info;
-    const OrtApi *ort_api;
-    const OrtEpApi *ep_api;
-    litenpu_ort_custom_op_t *kernel;
     litenpu_device_t *k_dev;
     size_t n_in = 0u, n_out = 0u;
     size_t exp_in = 0u, exp_out = 0u;
     litenpu_ort_core_io_view_t stack_in[LITENPU_ORT_EP_STACK_IO];
     litenpu_ort_core_io_view_t stack_out[LITENPU_ORT_EP_STACK_IO];
+    litenpu_ort_core_shape_info_t stack_shapes[LITENPU_ORT_EP_STACK_IO];
     ep_io_slot_meta_t stack_in_meta[LITENPU_ORT_EP_STACK_IO];
     ep_io_slot_meta_t stack_out_meta[LITENPU_ORT_EP_STACK_IO];
     litenpu_ort_core_io_view_t *in_views = stack_in;
     litenpu_ort_core_io_view_t *out_views = stack_out;
+    litenpu_ort_core_shape_info_t *out_shapes = stack_shapes;
     ep_io_slot_meta_t *in_meta = stack_in_meta;
     ep_io_slot_meta_t *out_meta = stack_out_meta;
     litenpu_ort_core_io_view_t *heap_in = NULL;
     litenpu_ort_core_io_view_t *heap_out = NULL;
+    litenpu_ort_core_shape_info_t *heap_shapes = NULL;
     ep_io_slot_meta_t *heap_in_meta = NULL;
     ep_io_slot_meta_t *heap_out_meta = NULL;
     bool any_device_bo = false;
@@ -983,22 +1120,11 @@ static OrtStatus *ORT_API_CALL ep_node_compute(
     size_t i;
     int rc;
 
-    (void)compute_state;
-    if (this_ptr == NULL) {
-        return NULL;
-    }
-    info = (litenpu_ort_ep_compute_info_t *)this_ptr;
-    if (info->magic != LITENPU_ORT_EP_COMP_MAGIC ||
-        info->ort_api == NULL ||
-        info->ep_api == NULL ||
-        info->kernel == NULL) {
+    if (ort_api == NULL || ep_api == NULL || kernel == NULL) {
         return NULL;
     }
 
-    ort_api = info->ort_api;
-    ep_api  = info->ep_api;
-    kernel  = info->kernel;
-    k_dev   = litenpu_ort_core_kernel_device(kernel);
+    k_dev = litenpu_ort_core_kernel_device(kernel);
 
     if (kernel_context == NULL) {
         return ep_make_status(ort_api, ORT_INVALID_ARGUMENT,
@@ -1044,14 +1170,16 @@ static OrtStatus *ORT_API_CALL ep_node_compute(
 
     if (n_out > LITENPU_ORT_EP_STACK_IO) {
         heap_out = (litenpu_ort_core_io_view_t *)calloc(n_out, sizeof(*heap_out));
+        heap_shapes = (litenpu_ort_core_shape_info_t *)calloc(n_out, sizeof(*heap_shapes));
         heap_out_meta = (ep_io_slot_meta_t *)calloc(n_out, sizeof(*heap_out_meta));
-        if (heap_out == NULL || heap_out_meta == NULL) {
+        if (heap_out == NULL || heap_shapes == NULL || heap_out_meta == NULL) {
             st = ep_make_status(ort_api, ORT_FAIL,
                                 "LiteNPUExecutionProvider Compute: OOM allocating output views");
             goto cleanup;
         }
-        out_views = heap_out;
-        out_meta  = heap_out_meta;
+        out_views  = heap_out;
+        out_shapes = heap_shapes;
+        out_meta   = heap_out_meta;
     } else {
         memset(stack_out_meta, 0, n_out * sizeof(stack_out_meta[0]));
     }
@@ -1068,8 +1196,8 @@ static OrtStatus *ORT_API_CALL ep_node_compute(
         const void *raw_ptr = NULL;
 
         litenpu_ort_core_io_view_init(&in_views[i]);
-        if (info->in_infos != NULL && i < info->num_inputs &&
-            info->in_infos[i].direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+        if (in_infos != NULL && i < num_in_infos &&
+            in_infos[i].direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
             in_meta[i].is_state = 1u;
         }
 
@@ -1129,7 +1257,7 @@ static OrtStatus *ORT_API_CALL ep_node_compute(
         in_meta[i].bytes  = val_bytes;
 
         mem_dev = ep_api->Value_GetMemoryDevice(in_val);
-        if (litenpu_ort_ep_mem_device_is_litenpu(ep_api, mem_dev, info->vendor_id) != 0) {
+        if (litenpu_ort_ep_mem_device_is_litenpu(ep_api, mem_dev, vendor_id) != 0) {
             if (!litenpu_ort_ep_bo_resolve(raw_ptr, &in_meta[i].tok)) {
                 st = ep_make_status(
                     ort_api, ORT_INVALID_ARGUMENT,
@@ -1163,11 +1291,20 @@ static OrtStatus *ORT_API_CALL ep_node_compute(
         }
     }
 
-    /* 2. Infer output shapes, obtain output OrtValues, and validate device BO tokens */
+    /* 2. Infer all output shapes in a single batched call, then obtain output OrtValues */
+    if (n_out > 0u) {
+        rc = litenpu_ort_core_infer_output_shapes(
+            kernel, in_views, n_in, out_shapes, n_out);
+        if (rc != LITENPU_OK) {
+            st = ep_make_status(
+                ort_api, ORT_RUNTIME_EXCEPTION,
+                "LiteNPUExecutionProvider Compute: failed to infer output shapes (rc=%d)",
+                rc);
+            goto cleanup;
+        }
+    }
+
     for (i = 0u; i < n_out; ++i) {
-        int64_t inferred_dims[LITENPU_TENSOR_MAX_DIMS];
-        uint32_t inferred_ndim = 0u;
-        uint8_t inferred_dtype = 0u;
         OrtValue *out_val = NULL;
         OrtTensorTypeAndShapeInfo *tinfo = NULL;
         enum ONNXTensorElementDataType onnx_dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
@@ -1178,23 +1315,21 @@ static OrtStatus *ORT_API_CALL ep_node_compute(
         void *raw_ptr = NULL;
 
         litenpu_ort_core_io_view_init(&out_views[i]);
-        if (info->out_infos != NULL && i < info->num_outputs &&
-            info->out_infos[i].direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+        if (out_infos != NULL && i < num_out_infos &&
+            out_infos[i].direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
             out_meta[i].is_state = 1u;
         }
 
-        rc = litenpu_ort_core_infer_output_shape(
-            kernel, in_views, n_in, i, inferred_dims, &inferred_ndim, &inferred_dtype);
-        if (rc != LITENPU_OK || inferred_ndim == 0u || inferred_ndim > LITENPU_TENSOR_MAX_DIMS) {
+        if (out_shapes[i].ndim == 0u || out_shapes[i].ndim > LITENPU_TENSOR_MAX_DIMS) {
             st = ep_make_status(
                 ort_api, ORT_RUNTIME_EXCEPTION,
-                "LiteNPUExecutionProvider Compute: failed to infer output[%zu] shape (rc=%d)",
-                i, rc);
+                "LiteNPUExecutionProvider Compute: inferred output[%zu] rank %u out of range",
+                i, (unsigned)out_shapes[i].ndim);
             goto cleanup;
         }
 
         st = ort_api->KernelContext_GetOutput(
-            kernel_context, i, inferred_dims, (size_t)inferred_ndim, &out_val);
+            kernel_context, i, out_shapes[i].dims, (size_t)out_shapes[i].ndim, &out_val);
         if (st != NULL) {
             goto cleanup;
         }
@@ -1250,7 +1385,7 @@ static OrtStatus *ORT_API_CALL ep_node_compute(
         out_meta[i].bytes  = val_bytes;
 
         mem_dev = ep_api->Value_GetMemoryDevice(out_val);
-        if (litenpu_ort_ep_mem_device_is_litenpu(ep_api, mem_dev, info->vendor_id) != 0) {
+        if (litenpu_ort_ep_mem_device_is_litenpu(ep_api, mem_dev, vendor_id) != 0) {
             if (!litenpu_ort_ep_bo_resolve(raw_ptr, &out_meta[i].tok)) {
                 st = ep_make_status(
                     ort_api, ORT_INVALID_ARGUMENT,
@@ -1286,27 +1421,14 @@ static OrtStatus *ORT_API_CALL ep_node_compute(
 
     /*
      * 3. Fast path: pure zero-staging DEVICE_ONLY BO direct execution.
-     * Eligible when inputs & outputs are single-IO native quantized LiteNPU BOs
-     * without host wrapper fusion, TP2 sharding, STATE_INOUT, or layout/row-pad
-     * host transforms. Executes with ZERO host staging (0 H2C, 0 C2H).
+     * Supports single-IO (1-in / 1-out, static or exact tier_m shape) native
+     * quantized LiteNPU BOs without host wrapper fusion, TP2 sharding,
+     * STATE_INOUT, or layout/row-pad host transforms (0 H2C, 0 C2H), matching
+     * core driver `runner_validate_device_resident_bo_admission`.
      */
-    if (any_device_bo &&
-        !info->has_wrapper_fusion &&
-        info->num_shards <= 1u &&
-        !info->has_state_inout &&
-        n_in == 1u && n_out == 1u &&
-        in_meta[0].is_dev != 0u && out_meta[0].is_dev != 0u &&
-        (in_views[0].bo_offset & 63ULL) == 0ULL &&
-        (out_views[0].bo_offset & 63ULL) == 0ULL &&
-        info->in_infos != NULL && info->out_infos != NULL &&
-        in_views[0].dtype == info->in_infos[0].dtype &&
-        out_views[0].dtype == info->out_infos[0].dtype &&
-        info->in_infos[0].layout == (uint8_t)LITENPU_IO_LAYOUT_RAW &&
-        info->out_infos[0].layout == (uint8_t)LITENPU_IO_LAYOUT_RAW &&
-        info->in_infos[0].prepack_kind == (uint8_t)LITENPU_IO_PREPACK_NONE &&
-        ep_io_has_unpadded_rows(&info->in_infos[0]) &&
-        ep_io_has_unpadded_rows(&info->out_infos[0]) &&
-        ep_view_matches_static_or_tier_shape(info, &in_views[0])) {
+    if (any_device_bo && direct_bo_info != NULL &&
+        ep_can_try_direct_device_bo(
+            direct_bo_info, in_views, in_meta, n_in, out_views, out_meta, n_out)) {
         try_direct_device_bo = true;
     }
 
@@ -1333,11 +1455,11 @@ static OrtStatus *ORT_API_CALL ep_node_compute(
     }
 
     /*
-     * 4. Host-boundary bridge path for FP32 QDQ boundary quantization, G-04
-     * wrapper fusion, TP2 sharding, dynamic row strip-mining, multi-IO graphs,
-     * and STATE_INOUT v0 (which requires distinct HOST_VISIBLE BOs).
-     * Never silently falls back to CPU ops: kernel enforces configured
-     * `fallback_policy` (default `LITENPU_FALLBACK_DISABLED`).
+     * 4. Direct CPU-pointer / host-boundary execution path.
+     * For OrtKernelImpl (OrtMemTypeCPUInput/OrtMemTypeCPUOutput), all normal
+     * inputs and outputs have `is_dev == 0`, so this executes
+     * `litenpu_ort_core_compute_ext` directly on ORT's CPU buffers with ZERO
+     * `litenpu_bo_read`/`litenpu_bo_write` ping-pong and ZERO extra staging copies.
      */
     for (i = 0u; i < n_in; ++i) {
         if (in_meta[i].is_state != 0u) {
@@ -1525,9 +1647,42 @@ cleanup:
     }
     free(heap_in);
     free(heap_out);
+    free(heap_shapes);
     free(heap_in_meta);
     free(heap_out_meta);
     return st;
+}
+
+static OrtStatus *ORT_API_CALL ep_node_compute(
+    OrtNodeComputeInfo *this_ptr,
+    void               *compute_state,
+    OrtKernelContext   *kernel_context)
+{
+    litenpu_ort_ep_compute_info_t *info;
+
+    (void)compute_state;
+    if (this_ptr == NULL) {
+        return NULL;
+    }
+    info = (litenpu_ort_ep_compute_info_t *)this_ptr;
+    if (info->magic != LITENPU_ORT_EP_COMP_MAGIC ||
+        info->ort_api == NULL ||
+        info->ep_api == NULL ||
+        info->kernel == NULL) {
+        return NULL;
+    }
+
+    return ep_execute_kernel_common(
+        info->ort_api,
+        info->ep_api,
+        info->vendor_id,
+        info->kernel,
+        info->in_infos,
+        info->num_inputs,
+        info->out_infos,
+        info->num_outputs,
+        info,
+        kernel_context);
 }
 
 static void ep_destroy_compute_info(litenpu_ort_ep_compute_info_t *info)
@@ -1545,6 +1700,809 @@ static void ep_destroy_compute_info(litenpu_ort_ep_compute_info_t *info)
     free(info->out_infos);
     info->out_infos = NULL;
     free(info);
+}
+
+/* CPU-MemType OrtKernelImpl & KernelRegistry Support (Zero-Ping-Pong Host-Bridge Path) --------- */
+
+static bool ep_has_kernel_reg_api(const OrtApi *ort_api, const OrtEpApi *ep_api)
+{
+    if (ort_api == NULL || ep_api == NULL) {
+        return false;
+    }
+    return ep_api->CreateKernelRegistry != NULL &&
+           ep_api->ReleaseKernelRegistry != NULL &&
+           ep_api->KernelRegistry_AddKernel != NULL &&
+           ep_api->CreateKernelDefBuilder != NULL &&
+           ep_api->ReleaseKernelDefBuilder != NULL &&
+           ep_api->KernelDefBuilder_SetOperatorType != NULL &&
+           ep_api->KernelDefBuilder_SetDomain != NULL &&
+           ep_api->KernelDefBuilder_SetSinceVersion != NULL &&
+           ep_api->KernelDefBuilder_SetExecutionProvider != NULL &&
+           ep_api->KernelDefBuilder_SetInputMemType != NULL &&
+           ep_api->KernelDefBuilder_SetOutputMemType != NULL &&
+           ep_api->KernelDefBuilder_AddTypeConstraint != NULL &&
+           ep_api->KernelDefBuilder_Build != NULL &&
+           ep_api->ReleaseKernelDef != NULL &&
+           ep_api->GetTensorDataType != NULL &&
+           ep_api->EpGraphSupportInfo_AddSingleNode != NULL &&
+           ep_api->KernelInfo_GetEp != NULL &&
+           ort_api->KernelInfoGetAttribute_int64 != NULL &&
+           ort_api->KernelInfoGetAttribute_string != NULL &&
+           ort_api->KernelInfo_GetInputCount != NULL &&
+           ort_api->KernelInfo_GetOutputCount != NULL &&
+           ort_api->Node_GetNumInputs != NULL &&
+           ort_api->Node_GetInputs != NULL &&
+           ort_api->Node_GetNumOutputs != NULL &&
+           ort_api->Node_GetOutputs != NULL &&
+           ort_api->GetValueInfoTypeInfo != NULL &&
+           ort_api->CastTypeInfoToTensorInfo != NULL &&
+           ort_api->GetTensorElementType != NULL;
+}
+
+static bool ep_status_is_attr_missing(const OrtApi *ort_api, const OrtStatus *st)
+{
+    OrtErrorCode code;
+    if (st == NULL) {
+        return false;
+    }
+    code = (ort_api != NULL && ort_api->GetErrorCode != NULL)
+               ? ort_api->GetErrorCode(st)
+               : ORT_FAIL;
+    return code == ORT_NOT_FOUND || code == ORT_FAIL;
+}
+
+static OrtStatus *ep_read_kinfo_attr_int64(
+    const OrtApi        *ort_api,
+    const OrtKernelInfo *info,
+    const char          *attr_name,
+    bool                *present_out,
+    int64_t             *val_out)
+{
+    int64_t val = 0;
+    OrtStatus *st;
+
+    *present_out = false;
+    *val_out = 0;
+    st = ort_api->KernelInfoGetAttribute_int64(info, attr_name, &val);
+    if (st != NULL) {
+        if (ep_status_is_attr_missing(ort_api, st)) {
+            if (ort_api->ReleaseStatus != NULL) {
+                ort_api->ReleaseStatus(st);
+            }
+            return NULL;
+        }
+        return st;
+    }
+    *present_out = true;
+    *val_out = val;
+    return NULL;
+}
+
+static OrtStatus *ep_read_kinfo_attr_string_bytes(
+    const OrtApi        *ort_api,
+    const OrtKernelInfo *info,
+    const char          *attr_name,
+    bool                *present_out,
+    uint8_t            **bytes_out,
+    size_t              *len_out)
+{
+    size_t sz = 0u;
+    size_t raw_len = 0u;
+    uint8_t *buf = NULL;
+    OrtStatus *st;
+
+    *present_out = false;
+    *bytes_out = NULL;
+    *len_out = 0u;
+
+    /*
+     * ORT KernelInfoGetAttribute_string sets `sz = raw_len + 1` (including a
+     * trailing NUL terminator) while preserving embedded 0x00 and 0x80..0xFF
+     * bytes in `buf[0 .. sz - 2]`, and returns ORT_FAIL or ORT_NOT_FOUND when
+     * an optional attribute is absent.
+     */
+    st = ort_api->KernelInfoGetAttribute_string(info, attr_name, NULL, &sz);
+    if (st != NULL) {
+        if (ep_status_is_attr_missing(ort_api, st)) {
+            if (ort_api->ReleaseStatus != NULL) {
+                ort_api->ReleaseStatus(st);
+            }
+            return NULL;
+        }
+        return st;
+    }
+
+    raw_len = (sz > 0u) ? (sz - 1u) : 0u;
+    if (raw_len > LITENPU_ORT_EP_MAX_SIDECAR_SZ) {
+        return ep_make_status(
+            ort_api, ORT_INVALID_GRAPH,
+            "EPContext attribute '%s' byte length (%zu) exceeds hard limit (%zu)",
+            attr_name, raw_len, LITENPU_ORT_EP_MAX_SIDECAR_SZ);
+    }
+
+    buf = (uint8_t *)malloc(raw_len + 1u);
+    if (buf == NULL) {
+        return ep_make_status(
+            ort_api, ORT_FAIL,
+            "Out of memory allocating %zu bytes for EPContext attribute '%s'",
+            raw_len + 1u, attr_name);
+    }
+    if (sz > 0u) {
+        size_t got_sz = raw_len + 1u;
+        st = ort_api->KernelInfoGetAttribute_string(info, attr_name, (char *)buf, &got_sz);
+        if (st != NULL) {
+            free(buf);
+            return st;
+        }
+        raw_len = (got_sz > 0u) ? (got_sz - 1u) : 0u;
+    }
+    buf[raw_len] = 0u;
+
+    *present_out = true;
+    *bytes_out = buf;
+    *len_out = raw_len;
+    return NULL;
+}
+
+static OrtStatus *ORT_API_CALL ep_kernel_compute(
+    OrtKernelImpl    *this_ptr,
+    OrtKernelContext *context)
+{
+    litenpu_ort_ep_kernel_impl_t *kimpl;
+
+    if (this_ptr == NULL) {
+        return NULL;
+    }
+    kimpl = (litenpu_ort_ep_kernel_impl_t *)this_ptr;
+    if (kimpl->magic != LITENPU_ORT_EP_KERN_MAGIC ||
+        kimpl->ort_api == NULL ||
+        kimpl->ep_api == NULL ||
+        kimpl->kernel == NULL) {
+        return NULL;
+    }
+
+    return ep_execute_kernel_common(
+        kimpl->ort_api,
+        kimpl->ep_api,
+        kimpl->vendor_id,
+        kimpl->kernel,
+        kimpl->in_infos,
+        kimpl->num_inputs,
+        kimpl->out_infos,
+        kimpl->num_outputs,
+        NULL,
+        context);
+}
+
+static void ORT_API_CALL ep_kernel_release(OrtKernelImpl *this_ptr)
+{
+    litenpu_ort_ep_kernel_impl_t *kimpl = (litenpu_ort_ep_kernel_impl_t *)this_ptr;
+    if (kimpl == NULL || kimpl->magic != LITENPU_ORT_EP_KERN_MAGIC) {
+        return;
+    }
+    kimpl->magic = 0u;
+    if (kimpl->kernel != NULL) {
+        litenpu_ort_core_destroy(kimpl->kernel);
+        kimpl->kernel = NULL;
+    }
+    free(kimpl->in_infos);
+    kimpl->in_infos = NULL;
+    free(kimpl->out_infos);
+    kimpl->out_infos = NULL;
+    free(kimpl);
+}
+
+static OrtStatus *ORT_API_CALL ep_kernel_create(
+    void                *kernel_create_func_state,
+    const OrtKernelInfo *info,
+    OrtKernelImpl      **kernel_out)
+{
+    const OrtEp *ep_base = NULL;
+    litenpu_ort_ep_instance_t *ep = (litenpu_ort_ep_instance_t *)kernel_create_func_state;
+    const OrtApi *ort_api;
+    const OrtEpApi *ep_api;
+    bool has_forbid_str = false;
+    uint8_t *forbid_bytes = NULL;
+    size_t forbid_len = 0u;
+    bool has_forbid_int = false;
+    int64_t forbid_int = 0;
+    bool has_source = false;
+    uint8_t *source_bytes = NULL;
+    size_t source_len = 0u;
+    bool has_main_ctx = false;
+    int64_t main_ctx = 0;
+    bool has_embed_mode = false;
+    int64_t embed_mode = 0;
+    bool has_cache_ctx = false;
+    uint8_t *cache_bytes = NULL;
+    size_t cache_len = 0u;
+    bool has_hw_arch = false;
+    uint8_t *hw_arch_bytes = NULL;
+    size_t hw_arch_len = 0u;
+    bool has_max_size = false;
+    int64_t max_size_attr = 0;
+    char base_dir_buf[LITENPU_ORT_EP_MAX_PATH_BUF];
+    const char *eff_base_dir = NULL;
+    uint8_t *env_buf = NULL;
+    size_t env_len = 0u;
+    bool env_buf_owned = false;
+    litenpu_epc_parsed_t *parsed = NULL;
+    litenpu_ort_custom_op_t *kernel = NULL;
+    litenpu_ort_ep_kernel_impl_t *kimpl = NULL;
+    size_t k_in = 0u, k_out = 0u;
+    size_t info_in = 0u, info_out = 0u;
+    char err_buf[LITENPU_ORT_EP_ERR_CAP];
+    OrtStatus *st = NULL;
+    int erc;
+    int rc;
+    size_t j;
+
+    if (kernel_out != NULL) {
+        *kernel_out = NULL;
+    }
+    if (ep == NULL || ep->magic != LITENPU_ORT_EP_INST_MAGIC ||
+        ep->ort_api == NULL || ep->ep_api == NULL) {
+        return NULL;
+    }
+    ort_api = ep->ort_api;
+    ep_api  = ep->ep_api;
+
+    if (info == NULL || kernel_out == NULL) {
+        return ep_make_status(ort_api, ORT_INVALID_ARGUMENT,
+                              "LiteNPUExecutionProvider KernelCreate: NULL info or kernel_out");
+    }
+
+    /* Recover OrtEp instance via KernelInfo_GetEp (Guardrail A1-2) */
+    if (ep_api->KernelInfo_GetEp != NULL) {
+        st = ep_api->KernelInfo_GetEp(info, &ep_base);
+        if (st != NULL) {
+            return st;
+        }
+        if (ep_base != NULL) {
+            litenpu_ort_ep_instance_t *from_info = (litenpu_ort_ep_instance_t *)(uintptr_t)ep_base;
+            if (from_info->magic == LITENPU_ORT_EP_INST_MAGIC) {
+                ep = from_info;
+            }
+        }
+    }
+
+    if (ep->context_enable != 0) {
+        return ep_make_status(
+            ort_api, ORT_NOT_IMPLEMENTED,
+            "LiteNPUExecutionProvider is offline-compiled only and does not support online EPContext generation");
+    }
+
+    /* Reject forbidden non-standard attribute */
+    st = ep_read_kinfo_attr_string_bytes(
+        ort_api, info, LP_EPC_FORBIDDEN_ATTR_EP_CACHE_CONTEXT_CONTENT,
+        &has_forbid_str, &forbid_bytes, &forbid_len);
+    free(forbid_bytes);
+    forbid_bytes = NULL;
+    if (st != NULL) {
+        goto fail;
+    }
+    if (has_forbid_str) {
+        st = ep_make_status(
+            ort_api, ORT_INVALID_GRAPH,
+            "LiteNPUExecutionProvider KernelCreate: forbidden attribute '%s' is not allowed",
+            LP_EPC_FORBIDDEN_ATTR_EP_CACHE_CONTEXT_CONTENT);
+        goto fail;
+    }
+    st = ep_read_kinfo_attr_int64(
+        ort_api, info, LP_EPC_FORBIDDEN_ATTR_EP_CACHE_CONTEXT_CONTENT,
+        &has_forbid_int, &forbid_int);
+    if (st != NULL) {
+        goto fail;
+    }
+    if (has_forbid_int) {
+        st = ep_make_status(
+            ort_api, ORT_INVALID_GRAPH,
+            "LiteNPUExecutionProvider KernelCreate: forbidden attribute '%s' is not allowed",
+            LP_EPC_FORBIDDEN_ATTR_EP_CACHE_CONTEXT_CONTENT);
+        goto fail;
+    }
+
+    st = ep_read_kinfo_attr_string_bytes(
+        ort_api, info, LP_EPC_ATTR_SOURCE, &has_source, &source_bytes, &source_len);
+    if (st != NULL) {
+        goto fail;
+    }
+    if (!has_source || source_bytes == NULL ||
+        source_len != strlen(LP_EPC_SOURCE_CANONICAL) ||
+        memcmp(source_bytes, LP_EPC_SOURCE_CANONICAL, source_len) != 0) {
+        st = ep_make_status(
+            ort_api, ORT_INVALID_GRAPH,
+            "LiteNPUExecutionProvider KernelCreate: EPContext 'source' must equal '%s'",
+            LP_EPC_SOURCE_CANONICAL);
+        goto fail;
+    }
+
+    st = ep_read_kinfo_attr_int64(
+        ort_api, info, LP_EPC_ATTR_MAIN_CONTEXT, &has_main_ctx, &main_ctx);
+    if (st != NULL) {
+        goto fail;
+    }
+    if (!has_main_ctx || main_ctx != (int64_t)LP_EPC_MAIN_CONTEXT_MAIN) {
+        st = ep_make_status(
+            ort_api, ORT_NOT_IMPLEMENTED,
+            "LiteNPUExecutionProvider KernelCreate requires main_context=1 on EPContext nodes (got %" PRId64 ")",
+            main_ctx);
+        goto fail;
+    }
+
+    st = ep_read_kinfo_attr_int64(
+        ort_api, info, LP_EPC_ATTR_EMBED_MODE, &has_embed_mode, &embed_mode);
+    if (st != NULL) {
+        goto fail;
+    }
+    if (!has_embed_mode ||
+        (embed_mode != (int64_t)LP_EPC_EMBED_MODE_EXTERNAL &&
+         embed_mode != (int64_t)LP_EPC_EMBED_MODE_EMBEDDED)) {
+        st = ep_make_status(
+            ort_api, ORT_INVALID_GRAPH,
+            "LiteNPUExecutionProvider KernelCreate: EPContext 'embed_mode' must be 0 or 1 (present=%d, value=%" PRId64 ")",
+            has_embed_mode ? 1 : 0, embed_mode);
+        goto fail;
+    }
+
+    st = ep_read_kinfo_attr_string_bytes(
+        ort_api, info, LP_EPC_ATTR_EP_CACHE_CONTEXT, &has_cache_ctx, &cache_bytes, &cache_len);
+    if (st != NULL) {
+        goto fail;
+    }
+    if (!has_cache_ctx || cache_bytes == NULL || cache_len == 0u) {
+        st = ep_make_status(
+            ort_api, ORT_INVALID_GRAPH,
+            "LiteNPUExecutionProvider KernelCreate: missing or empty EPContext 'ep_cache_context' attribute");
+        goto fail;
+    }
+
+    base_dir_buf[0] = '\0';
+    if (ep->base_dir[0] != '\0') {
+        eff_base_dir = ep->base_dir;
+    } else if (ep->mu_init != 0) {
+        pthread_mutex_lock(&ep->mu);
+        if (ep->graph_base_dir[0] != '\0') {
+            (void)snprintf(base_dir_buf, sizeof(base_dir_buf), "%s", ep->graph_base_dir);
+            eff_base_dir = base_dir_buf;
+        }
+        pthread_mutex_unlock(&ep->mu);
+    }
+
+    if (embed_mode == (int64_t)LP_EPC_EMBED_MODE_EMBEDDED) {
+        env_buf = cache_bytes;
+        env_len = cache_len;
+        env_buf_owned = false;
+    } else {
+        st = ep_read_sidecar_file_checked(
+            ep, ort_api, eff_base_dir, (const char *)cache_bytes, cache_len, &env_buf, &env_len);
+        if (st != NULL) {
+            goto fail;
+        }
+        env_buf_owned = true;
+    }
+
+    parsed = (litenpu_epc_parsed_t *)calloc(1u, sizeof(*parsed));
+    if (parsed == NULL) {
+        st = ep_make_status(ort_api, ORT_FAIL,
+                            "LiteNPUExecutionProvider KernelCreate: OOM allocating EPContext parser state");
+        goto fail;
+    }
+
+    erc = litenpu_epc_parse_and_validate(env_buf, env_len, NULL, parsed);
+    if (erc != LP_EPC_OK) {
+        st = ep_make_status(
+            ort_api, ORT_INVALID_GRAPH,
+            "LiteNPUExecutionProvider KernelCreate: invalid EPContext binary envelope (%s, code=%d)",
+            litenpu_epc_status_str(erc), erc);
+        goto fail;
+    }
+
+    st = ep_read_kinfo_attr_string_bytes(
+        ort_api, info, LP_EPC_ATTR_HARDWARE_ARCHITECTURE,
+        &has_hw_arch, &hw_arch_bytes, &hw_arch_len);
+    if (st != NULL) {
+        goto fail;
+    }
+    if (has_hw_arch && hw_arch_len > 0u &&
+        parsed->hw_fp.hw_arch_str != NULL && parsed->hw_fp.hw_arch_str_bytes > 0u) {
+        if (hw_arch_len != (size_t)parsed->hw_fp.hw_arch_str_bytes ||
+            memcmp(hw_arch_bytes, parsed->hw_fp.hw_arch_str, hw_arch_len) != 0) {
+            st = ep_make_status(
+                ort_api, ORT_INVALID_GRAPH,
+                "LiteNPUExecutionProvider KernelCreate: node 'hardware_architecture' disagrees with TLV_HW_FINGERPRINT");
+            goto fail;
+        }
+    }
+
+    st = ep_read_kinfo_attr_int64(
+        ort_api, info, LP_EPC_ATTR_MAX_SIZE, &has_max_size, &max_size_attr);
+    if (st != NULL) {
+        goto fail;
+    }
+    if (has_max_size && (max_size_attr < 0 ||
+        (max_size_attr > 0 && (uint64_t)max_size_attr < parsed->header.total_bytes))) {
+        st = ep_make_status(
+            ort_api, ORT_INVALID_GRAPH,
+            "LiteNPUExecutionProvider KernelCreate: node 'max_size' (%" PRId64 ") < payload total_bytes (%" PRIu64 ")",
+            max_size_attr, parsed->header.total_bytes);
+        goto fail;
+    }
+
+    err_buf[0] = '\0';
+    rc = litenpu_ort_core_create_from_epc(
+        parsed,
+        eff_base_dir,
+        ep->device_uri,
+        ep->engine_mask,
+        ep->has_engine_mask,
+        ep->fallback_policy,
+        &kernel,
+        err_buf,
+        sizeof(err_buf));
+    if (rc != LITENPU_OK || kernel == NULL) {
+        st = ep_make_status(
+            ort_api, ORT_EP_FAIL,
+            "LiteNPUExecutionProvider KernelCreate: failed to instantiate kernel from EPContext (rc=%d): %s",
+            rc, (err_buf[0] != '\0') ? err_buf : litenpu_strerror(rc));
+        goto fail;
+    }
+
+    rc = litenpu_ort_core_get_io_counts(kernel, &k_in, &k_out);
+    if (rc != LITENPU_OK) {
+        st = ep_make_status(
+            ort_api, ORT_EP_FAIL,
+            "LiteNPUExecutionProvider KernelCreate: failed to read kernel IO counts (rc=%d)",
+            rc);
+        goto fail;
+    }
+
+    st = ort_api->KernelInfo_GetInputCount(info, &info_in);
+    if (st == NULL) {
+        st = ort_api->KernelInfo_GetOutputCount(info, &info_out);
+    }
+    if (st != NULL) {
+        goto fail;
+    }
+    if (info_in != k_in || info_out != k_out) {
+        st = ep_make_status(
+            ort_api, ORT_INVALID_GRAPH,
+            "LiteNPUExecutionProvider KernelCreate: node IO count (%zu in, %zu out) "
+            "mismatches compiled package (%zu in, %zu out)",
+            info_in, info_out, k_in, k_out);
+        goto fail;
+    }
+
+    kimpl = (litenpu_ort_ep_kernel_impl_t *)calloc(1u, sizeof(*kimpl));
+    if (kimpl == NULL) {
+        st = ep_make_status(ort_api, ORT_FAIL,
+                            "LiteNPUExecutionProvider KernelCreate: OOM allocating OrtKernelImpl");
+        goto fail;
+    }
+
+    kimpl->base.ort_version_supported    = ORT_API_VERSION;
+    kimpl->base.flags                    = 0u;
+    kimpl->base.Compute                  = ep_kernel_compute;
+    kimpl->base.Release                  = ep_kernel_release;
+    kimpl->base.PrePackWeight            = NULL;
+    kimpl->base.SetSharedPrePackedWeight = NULL;
+
+    kimpl->magic       = LITENPU_ORT_EP_KERN_MAGIC;
+    kimpl->ort_api     = ort_api;
+    kimpl->ep_api      = ep_api;
+    kimpl->vendor_id   = (uint32_t)LITENPU_ORT_EP_VENDOR_ID;
+    kimpl->kernel      = kernel;
+    kimpl->num_inputs  = k_in;
+    kimpl->num_outputs = k_out;
+
+    if (k_in > 0u) {
+        kimpl->in_infos = (litenpu_io_info_t *)calloc(k_in, sizeof(*kimpl->in_infos));
+        if (kimpl->in_infos == NULL) {
+            st = ep_make_status(ort_api, ORT_FAIL,
+                                "LiteNPUExecutionProvider KernelCreate: OOM allocating input IO metadata");
+            goto fail;
+        }
+        for (j = 0u; j < k_in; ++j) {
+            rc = litenpu_ort_core_get_io_info(kernel, false, j, &kimpl->in_infos[j]);
+            if (rc != LITENPU_OK) {
+                st = ep_make_status(ort_api, ORT_EP_FAIL,
+                                    "LiteNPUExecutionProvider KernelCreate: failed reading input[%zu] info (rc=%d)",
+                                    j, rc);
+                goto fail;
+            }
+        }
+    }
+    if (k_out > 0u) {
+        kimpl->out_infos = (litenpu_io_info_t *)calloc(k_out, sizeof(*kimpl->out_infos));
+        if (kimpl->out_infos == NULL) {
+            st = ep_make_status(ort_api, ORT_FAIL,
+                                "LiteNPUExecutionProvider KernelCreate: OOM allocating output IO metadata");
+            goto fail;
+        }
+        for (j = 0u; j < k_out; ++j) {
+            rc = litenpu_ort_core_get_io_info(kernel, true, j, &kimpl->out_infos[j]);
+            if (rc != LITENPU_OK) {
+                st = ep_make_status(ort_api, ORT_EP_FAIL,
+                                    "LiteNPUExecutionProvider KernelCreate: failed reading output[%zu] info (rc=%d)",
+                                    j, rc);
+                goto fail;
+            }
+        }
+    }
+
+    kernel = NULL;
+    *kernel_out = &kimpl->base;
+    kimpl = NULL;
+
+fail:
+    if (kimpl != NULL) {
+        ep_kernel_release(&kimpl->base);
+    }
+    if (kernel != NULL) {
+        litenpu_ort_core_destroy(kernel);
+    }
+    free(parsed);
+    if (env_buf_owned) {
+        free(env_buf);
+    }
+    free(hw_arch_bytes);
+    free(cache_bytes);
+    free(source_bytes);
+    return st;
+}
+
+static const char *ORT_API_CALL ep_get_name(const OrtEp *this_ptr);
+
+static OrtStatus *ORT_API_CALL ep_get_kernel_registry(
+    OrtEp                    *this_ptr,
+    const OrtKernelRegistry **kernel_registry)
+{
+    static const enum ONNXTensorElementDataType k_epc_tensor_dtypes[13] = {
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
+    };
+    litenpu_ort_ep_instance_t *ep = (litenpu_ort_ep_instance_t *)this_ptr;
+    const OrtApi *ort_api;
+    const OrtEpApi *ep_api;
+    OrtKernelRegistry *reg = NULL;
+    OrtKernelDefBuilder *builder = NULL;
+    OrtKernelDef *kdef = NULL;
+    const OrtDataType *ort_dtypes[13];
+    OrtStatus *st = NULL;
+    size_t idx;
+
+    if (kernel_registry != NULL) {
+        *kernel_registry = NULL;
+    }
+    if (ep == NULL || ep->magic != LITENPU_ORT_EP_INST_MAGIC ||
+        ep->ort_api == NULL || ep->ep_api == NULL || kernel_registry == NULL) {
+        return NULL;
+    }
+    ort_api = ep->ort_api;
+    ep_api  = ep->ep_api;
+
+    if (!ep_has_kernel_reg_api(ort_api, ep_api)) {
+        *kernel_registry = NULL;
+        return NULL;
+    }
+
+    if (ep->mu_init != 0) {
+        pthread_mutex_lock(&ep->mu);
+    }
+    if (ep->kernel_registry != NULL) {
+        *kernel_registry = ep->kernel_registry;
+        if (ep->mu_init != 0) {
+            pthread_mutex_unlock(&ep->mu);
+        }
+        return NULL;
+    }
+
+    st = ep_api->CreateKernelRegistry(&reg);
+    if (st != NULL) {
+        goto fail;
+    }
+    st = ep_api->CreateKernelDefBuilder(&builder);
+    if (st != NULL) {
+        goto fail;
+    }
+    st = ep_api->KernelDefBuilder_SetDomain(builder, LP_EPC_ONNX_DOMAIN);
+    if (st == NULL) {
+        st = ep_api->KernelDefBuilder_SetOperatorType(builder, LP_EPC_ONNX_OP_TYPE);
+    }
+    if (st == NULL) {
+        st = ep_api->KernelDefBuilder_SetSinceVersion(builder, 1, INT_MAX);
+    }
+    if (st == NULL) {
+        st = ep_api->KernelDefBuilder_SetExecutionProvider(builder, ep_get_name(&ep->base));
+    }
+    if (st != NULL) {
+        goto fail;
+    }
+
+    for (idx = 0u; idx < 13u; ++idx) {
+        ort_dtypes[idx] = NULL;
+        st = ep_api->GetTensorDataType(k_epc_tensor_dtypes[idx], &ort_dtypes[idx]);
+        if (st != NULL) {
+            goto fail;
+        }
+    }
+    st = ep_api->KernelDefBuilder_AddTypeConstraint(builder, "T", ort_dtypes, 13u);
+    if (st != NULL) {
+        goto fail;
+    }
+
+    /*
+     * Guardrail A1-1: ORT KernelDef keys OrtMemType by actual runtime port
+     * index (0, 1, 2, ...), not formal variadic parameter 0. Bind every port
+     * index up to LP_EPC_MAX_IOS - 1 to CPU memory so 2-3+ output islands
+     * (QKV, Gate/Up) execute with ZERO MemcpyFromHost / MemcpyToHost nodes.
+     */
+    for (idx = 0u; idx < (size_t)LP_EPC_MAX_IOS; ++idx) {
+        st = ep_api->KernelDefBuilder_SetInputMemType(builder, idx, OrtMemTypeCPUInput);
+        if (st != NULL) {
+            goto fail;
+        }
+        st = ep_api->KernelDefBuilder_SetOutputMemType(builder, idx, OrtMemTypeCPUOutput);
+        if (st != NULL) {
+            goto fail;
+        }
+    }
+
+    st = ep_api->KernelDefBuilder_Build(builder, &kdef);
+    if (st != NULL) {
+        goto fail;
+    }
+    st = ep_api->KernelRegistry_AddKernel(reg, kdef, ep_kernel_create, (void *)ep);
+    if (st != NULL) {
+        goto fail;
+    }
+
+    ep_api->ReleaseKernelDef(kdef);
+    kdef = NULL;
+    ep_api->ReleaseKernelDefBuilder(builder);
+    builder = NULL;
+
+    ep->kernel_registry = reg;
+    *kernel_registry = ep->kernel_registry;
+    if (ep->mu_init != 0) {
+        pthread_mutex_unlock(&ep->mu);
+    }
+    return NULL;
+
+fail:
+    if (kdef != NULL) {
+        ep_api->ReleaseKernelDef(kdef);
+    }
+    if (builder != NULL) {
+        ep_api->ReleaseKernelDefBuilder(builder);
+    }
+    if (reg != NULL) {
+        ep_api->ReleaseKernelRegistry(reg);
+    }
+    if (ep->mu_init != 0) {
+        pthread_mutex_unlock(&ep->mu);
+    }
+    return st;
+}
+
+static bool ep_value_info_is_native_int8_tensor(
+    const OrtApi       *ort_api,
+    const OrtValueInfo *vi)
+{
+    const OrtTypeInfo *ti = NULL;
+    const OrtTensorTypeAndShapeInfo *tsi = NULL;
+    enum ONNXTensorElementDataType elem_type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+    OrtStatus *st;
+
+    if (ort_api == NULL || vi == NULL) {
+        return false;
+    }
+    st = ort_api->GetValueInfoTypeInfo(vi, &ti);
+    if (st != NULL) {
+        if (ort_api->ReleaseStatus != NULL) {
+            ort_api->ReleaseStatus(st);
+        }
+        return false;
+    }
+    if (ti == NULL) {
+        return false;
+    }
+    st = ort_api->CastTypeInfoToTensorInfo(ti, &tsi);
+    if (st != NULL) {
+        if (ort_api->ReleaseStatus != NULL) {
+            ort_api->ReleaseStatus(st);
+        }
+        return false;
+    }
+    if (tsi == NULL) {
+        return false;
+    }
+    st = ort_api->GetTensorElementType(tsi, &elem_type);
+    if (st != NULL) {
+        if (ort_api->ReleaseStatus != NULL) {
+            ort_api->ReleaseStatus(st);
+        }
+        return false;
+    }
+    return elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 ||
+           elem_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+}
+
+static bool ep_node_is_direct_bo_eligible(
+    const OrtApi               *ort_api,
+    const OrtNode              *node,
+    const litenpu_epc_parsed_t *parsed)
+{
+    size_t n_in = 0u, n_out = 0u;
+    const OrtValueInfo *in_vi = NULL;
+    const OrtValueInfo *out_vi = NULL;
+    OrtStatus *st;
+    uint16_t k;
+
+    if (ort_api == NULL || node == NULL || parsed == NULL) {
+        return false;
+    }
+    if (parsed->variant_table.num_shards > 1u || parsed->has_wrapper_fusion) {
+        return false;
+    }
+
+    for (k = 0u; k < parsed->io_count; ++k) {
+        const litenpu_epc_io_desc_t *io = &parsed->ios[k];
+        if (io->direction == (uint8_t)LP_EPC_IO_DIR_STATE_INOUT ||
+            io->layout != (uint8_t)LP_EPC_IO_LAYOUT_RAW ||
+            (io->litenpu_dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+             io->litenpu_dtype != (uint8_t)LITENPU_DTYPE_UINT8)) {
+            return false;
+        }
+    }
+
+    st = ort_api->Node_GetNumInputs(node, &n_in);
+    if (st != NULL) {
+        if (ort_api->ReleaseStatus != NULL) {
+            ort_api->ReleaseStatus(st);
+        }
+        return false;
+    }
+    st = ort_api->Node_GetNumOutputs(node, &n_out);
+    if (st != NULL) {
+        if (ort_api->ReleaseStatus != NULL) {
+            ort_api->ReleaseStatus(st);
+        }
+        return false;
+    }
+    /* Match core driver runner_validate_device_resident_bo_admission (1-in / 1-out). */
+    if (n_in != 1u || n_out != 1u) {
+        return false;
+    }
+
+    st = ort_api->Node_GetInputs(node, &in_vi, 1u);
+    if (st != NULL) {
+        if (ort_api->ReleaseStatus != NULL) {
+            ort_api->ReleaseStatus(st);
+        }
+        return false;
+    }
+    st = ort_api->Node_GetOutputs(node, &out_vi, 1u);
+    if (st != NULL) {
+        if (ort_api->ReleaseStatus != NULL) {
+            ort_api->ReleaseStatus(st);
+        }
+        return false;
+    }
+
+    return ep_value_info_is_native_int8_tensor(ort_api, in_vi) &&
+           ep_value_info_is_native_int8_tensor(ort_api, out_vi);
 }
 
 /* OrtEp Callbacks ------------------------------------------------------------------------------ */
@@ -1567,6 +2525,10 @@ static OrtStatus *ORT_API_CALL ep_get_capability(
     const OrtNode *stack_nodes[LITENPU_ORT_EP_STACK_NODES];
     const OrtNode **nodes = stack_nodes;
     const OrtNode **heap_nodes = NULL;
+    char graph_dir_buf[LITENPU_ORT_EP_MAX_PATH_BUF];
+    const char *eff_base_dir = NULL;
+    bool use_kernel_reg = false;
+    litenpu_epc_parsed_t *parsed = NULL;
     OrtStatus *st = NULL;
     size_t i;
 
@@ -1580,6 +2542,34 @@ static OrtStatus *ORT_API_CALL ep_get_capability(
     if (graph == NULL || graph_support_info == NULL) {
         return ep_make_status(ort_api, ORT_INVALID_ARGUMENT,
                               "LiteNPUExecutionProvider GetCapability: NULL graph or support info");
+    }
+
+    /* Cache graph base_dir + realpath(base_dir) once on `ep` for OrtKernelInfo::Create */
+    graph_dir_buf[0] = '\0';
+    if (ep->base_dir[0] != '\0') {
+        eff_base_dir = ep->base_dir;
+    } else if (ort_api->Graph_GetModelPath != NULL) {
+        const ORTCHAR_T *model_path = NULL;
+        st = ort_api->Graph_GetModelPath(graph, &model_path);
+        if (st != NULL) {
+            return st;
+        }
+        if (model_path != NULL && model_path[0] != '\0') {
+            ep_extract_dirname((const char *)model_path, graph_dir_buf, sizeof(graph_dir_buf));
+            if (graph_dir_buf[0] != '\0') {
+                eff_base_dir = graph_dir_buf;
+                if (ep->mu_init != 0) {
+                    pthread_mutex_lock(&ep->mu);
+                    (void)snprintf(ep->graph_base_dir, sizeof(ep->graph_base_dir),
+                                   "%s", graph_dir_buf);
+                    pthread_mutex_unlock(&ep->mu);
+                }
+            }
+        }
+    }
+    if (eff_base_dir != NULL && eff_base_dir[0] != '\0') {
+        char real_base_tmp[PATH_MAX];
+        (void)ep_resolve_real_base_dir(ep, eff_base_dir, real_base_tmp, sizeof(real_base_tmp));
     }
 
     st = ort_api->Graph_GetNumNodes(graph, &num_nodes);
@@ -1602,6 +2592,8 @@ static OrtStatus *ORT_API_CALL ep_get_capability(
         return st;
     }
 
+    use_kernel_reg = ep_has_kernel_reg_api(ort_api, ep_api);
+
     for (i = 0u; i < num_nodes; ++i) {
         const OrtNode *node = nodes[i];
         const char *domain = NULL;
@@ -1611,7 +2603,7 @@ static OrtStatus *ORT_API_CALL ep_get_capability(
         size_t source_len = 0u;
         bool has_main_ctx = false;
         int64_t main_ctx = 0;
-        OrtNodeFusionOptions fusion_opts;
+        bool route_fuse = true;
 
         if (node == NULL) {
             continue;
@@ -1644,6 +2636,14 @@ static OrtStatus *ORT_API_CALL ep_get_capability(
             continue;
         }
         free(source_bytes);
+        source_bytes = NULL;
+
+        if (ep->context_enable != 0) {
+            st = ep_make_status(
+                ort_api, ORT_NOT_IMPLEMENTED,
+                "LiteNPUExecutionProvider is offline-compiled only and does not support online EPContext generation");
+            goto cleanup;
+        }
 
         /* Matched LiteNPUExecutionProvider EPContext: enforce main_context == 1 (no silent CPU drop). */
         st = ep_read_attr_int64(
@@ -1668,18 +2668,144 @@ static OrtStatus *ORT_API_CALL ep_get_capability(
             goto cleanup;
         }
 
-        memset(&fusion_opts, 0, sizeof(fusion_opts));
-        fusion_opts.ort_version_supported = ORT_API_VERSION;
-        fusion_opts.drop_constant_initializers = false;
+        if (use_kernel_reg) {
+            /*
+             * Probe attributes & binary envelope ONLY to decide between
+             * AddSingleNode (host-bridge / FP16 / FP32 / wrapper-fusion / TP2)
+             * and AddNodesToFuse (pure native-INT8/UINT8 direct-BO eligible).
+             *
+             * If any probe fails (forbidden attr, bad embed_mode, missing
+             * base_dir, bad sidecar, corrupt envelope, mismatched hw_arch, or
+             * bad max_size), do NOT return an error from GetCapability leaving
+             * the node unclaimed (ORT 1.32.0 aborts in TransformerMemcpyImpl
+             * instead of propagating the status message). Instead, release the
+             * probe status and claim the node via AddNodesToFuse (route_fuse =
+             * true) so ep_compile_single_graph runs immediately and returns the
+             * exact descriptive OrtStatus verbatim.
+             */
+            const OrtOpAttr *forbid_attr = NULL;
+            bool has_embed_mode = false;
+            int64_t embed_mode = 0;
+            bool has_cache_ctx = false;
+            uint8_t *cache_bytes = NULL;
+            size_t cache_len = 0u;
+            bool has_hw_arch = false;
+            uint8_t *hw_arch_bytes = NULL;
+            size_t hw_arch_len = 0u;
+            bool has_max_size = false;
+            int64_t max_size_attr = 0;
+            uint8_t *env_buf = NULL;
+            size_t env_len = 0u;
+            bool env_buf_owned = false;
+            OrtStatus *probe_st = NULL;
+            int erc;
 
-        st = ep_api->EpGraphSupportInfo_AddNodesToFuse(
-            graph_support_info, &node, 1u, &fusion_opts);
+            do {
+                probe_st = ep_find_node_attr(
+                    ort_api, node, LP_EPC_FORBIDDEN_ATTR_EP_CACHE_CONTEXT_CONTENT, &forbid_attr);
+                if (probe_st != NULL || forbid_attr != NULL) {
+                    break;
+                }
+
+                probe_st = ep_read_attr_int64(
+                    ort_api, node, LP_EPC_ATTR_EMBED_MODE, &has_embed_mode, &embed_mode);
+                if (probe_st != NULL || !has_embed_mode ||
+                    (embed_mode != (int64_t)LP_EPC_EMBED_MODE_EXTERNAL &&
+                     embed_mode != (int64_t)LP_EPC_EMBED_MODE_EMBEDDED)) {
+                    break;
+                }
+
+                probe_st = ep_read_attr_string_bytes(
+                    ort_api, node, LP_EPC_ATTR_EP_CACHE_CONTEXT,
+                    &has_cache_ctx, &cache_bytes, &cache_len);
+                if (probe_st != NULL || !has_cache_ctx ||
+                    cache_bytes == NULL || cache_len == 0u) {
+                    break;
+                }
+
+                if (embed_mode == (int64_t)LP_EPC_EMBED_MODE_EMBEDDED) {
+                    env_buf = cache_bytes;
+                    env_len = cache_len;
+                    env_buf_owned = false;
+                } else {
+                    probe_st = ep_read_sidecar_file_checked(
+                        ep, ort_api, eff_base_dir,
+                        (const char *)cache_bytes, cache_len, &env_buf, &env_len);
+                    if (probe_st != NULL) {
+                        break;
+                    }
+                    env_buf_owned = true;
+                }
+
+                if (parsed == NULL) {
+                    parsed = (litenpu_epc_parsed_t *)calloc(1u, sizeof(*parsed));
+                    if (parsed == NULL) {
+                        break;
+                    }
+                } else {
+                    memset(parsed, 0, sizeof(*parsed));
+                }
+
+                erc = litenpu_epc_parse_and_validate(env_buf, env_len, NULL, parsed);
+                if (erc != LP_EPC_OK) {
+                    break;
+                }
+
+                probe_st = ep_read_attr_string_bytes(
+                    ort_api, node, LP_EPC_ATTR_HARDWARE_ARCHITECTURE,
+                    &has_hw_arch, &hw_arch_bytes, &hw_arch_len);
+                if (probe_st != NULL) {
+                    break;
+                }
+                if (has_hw_arch && hw_arch_len > 0u &&
+                    parsed->hw_fp.hw_arch_str != NULL && parsed->hw_fp.hw_arch_str_bytes > 0u) {
+                    if (hw_arch_len != (size_t)parsed->hw_fp.hw_arch_str_bytes ||
+                        memcmp(hw_arch_bytes, parsed->hw_fp.hw_arch_str, hw_arch_len) != 0) {
+                        break;
+                    }
+                }
+
+                probe_st = ep_read_attr_int64(
+                    ort_api, node, LP_EPC_ATTR_MAX_SIZE, &has_max_size, &max_size_attr);
+                if (probe_st != NULL) {
+                    break;
+                }
+                if (has_max_size && (max_size_attr < 0 ||
+                    (max_size_attr > 0 && (uint64_t)max_size_attr < parsed->header.total_bytes))) {
+                    break;
+                }
+
+                route_fuse = ep_node_is_direct_bo_eligible(ort_api, node, parsed);
+            } while (0);
+
+            if (probe_st != NULL && ort_api->ReleaseStatus != NULL) {
+                ort_api->ReleaseStatus(probe_st);
+            }
+            free(hw_arch_bytes);
+            if (env_buf_owned) {
+                free(env_buf);
+            }
+            free(cache_bytes);
+        }
+
+        if (route_fuse) {
+            OrtNodeFusionOptions fusion_opts;
+            memset(&fusion_opts, 0, sizeof(fusion_opts));
+            fusion_opts.ort_version_supported = ORT_API_VERSION;
+            fusion_opts.drop_constant_initializers = false;
+
+            st = ep_api->EpGraphSupportInfo_AddNodesToFuse(
+                graph_support_info, &node, 1u, &fusion_opts);
+        } else {
+            st = ep_api->EpGraphSupportInfo_AddSingleNode(graph_support_info, node);
+        }
         if (st != NULL) {
             goto cleanup;
         }
     }
 
 cleanup:
+    free(parsed);
     free(heap_nodes);
     return st;
 }
@@ -1735,6 +2861,12 @@ static OrtStatus *ep_compile_single_graph(
     if (graph == NULL) {
         return ep_make_status(ort_api, ORT_INVALID_ARGUMENT,
                               "LiteNPUExecutionProvider Compile: NULL OrtGraph");
+    }
+
+    if (ep->context_enable != 0) {
+        return ep_make_status(
+            ort_api, ORT_NOT_IMPLEMENTED,
+            "LiteNPUExecutionProvider is offline-compiled only and does not support online EPContext generation");
     }
 
     st = ort_api->Graph_GetNumNodes(graph, &num_nodes);
@@ -1866,7 +2998,7 @@ static OrtStatus *ep_compile_single_graph(
         env_buf_owned = false;
     } else {
         st = ep_read_sidecar_file_checked(
-            ort_api, eff_base_dir, (const char *)cache_bytes, cache_len, &env_buf, &env_len);
+            ep, ort_api, eff_base_dir, (const char *)cache_bytes, cache_len, &env_buf, &env_len);
         if (st != NULL) {
             goto fail;
         }
@@ -2392,6 +3524,12 @@ static OrtStatus *ORT_API_CALL ep_factory_create_ep(
                               "CreateEp: out of memory allocating LiteNPUExecutionProvider");
     }
 
+    if (pthread_mutex_init(&ep->mu, NULL) != 0) {
+        free(ep);
+        return ep_make_status(factory->ort_api, ORT_FAIL,
+                              "CreateEp: pthread_mutex_init failed");
+    }
+    ep->mu_init         = 1;
     ep->magic           = LITENPU_ORT_EP_INST_MAGIC;
     ep->factory         = factory;
     ep->ort_api         = factory->ort_api;
@@ -2535,6 +3673,7 @@ static OrtStatus *ORT_API_CALL ep_factory_create_ep(
     ep->base.Compile                  = ep_compile;
     ep->base.ReleaseNodeComputeInfos  = ep_release_node_compute_infos;
     ep->base.CreateAllocator          = ep_create_allocator;
+    ep->base.GetKernelRegistry        = ep_get_kernel_registry;
     ep->base.IsConcurrentRunSupported = ep_is_concurrent_run_supported;
     ep->base.Sync                     = ep_sync;
     ep->base.GetDefaultMemoryDevice   = ep_get_default_memory_device;
@@ -2544,8 +3683,17 @@ static OrtStatus *ORT_API_CALL ep_factory_create_ep(
 
 fail:
     if (ep != NULL) {
+        if (ep->kernel_registry != NULL && ep->ep_api != NULL &&
+            ep->ep_api->ReleaseKernelRegistry != NULL) {
+            ep->ep_api->ReleaseKernelRegistry(ep->kernel_registry);
+            ep->kernel_registry = NULL;
+        }
         if (ep->mem_info != NULL) {
             factory->ort_api->ReleaseMemoryInfo(ep->mem_info);
+        }
+        if (ep->mu_init != 0) {
+            pthread_mutex_destroy(&ep->mu);
+            ep->mu_init = 0;
         }
         ep->magic = 0u;
         free(ep);
@@ -2562,9 +3710,18 @@ static void ORT_API_CALL ep_factory_release_ep(OrtEpFactory *this_ptr, struct Or
         return;
     }
     ep->magic = 0u;
+    if (ep->kernel_registry != NULL && ep->ep_api != NULL &&
+        ep->ep_api->ReleaseKernelRegistry != NULL) {
+        ep->ep_api->ReleaseKernelRegistry(ep->kernel_registry);
+        ep->kernel_registry = NULL;
+    }
     if (ep->mem_info != NULL && ep->ort_api != NULL && ep->ort_api->ReleaseMemoryInfo != NULL) {
         ep->ort_api->ReleaseMemoryInfo(ep->mem_info);
         ep->mem_info = NULL;
+    }
+    if (ep->mu_init != 0) {
+        pthread_mutex_destroy(&ep->mu);
+        ep->mu_init = 0;
     }
     free(ep);
 }

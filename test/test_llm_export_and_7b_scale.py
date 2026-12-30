@@ -162,6 +162,7 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
 
     def _run_tiny_e2e(self, hw_cfg: HardwareConfig, plugin_so: Path, uri: str, tag: str) -> None:
         bundle_dir = self.work / f"bundle_{tag}"
+        lm_dtype = "w4" if tag == "mock" else "fp16"
         manifest = export_llm_bundle(
             self.hf_dir,
             hw_cfg,
@@ -169,12 +170,13 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
             prefill_m=32,
             block_size=32,
             smooth_alpha=0.5,
-            lm_head_dtype="w4" if tag == "mock" else "fp16",
+            lm_head_dtype=lm_dtype,
             workers=2,
             repo_id=f"tiny_{tag}",
         )
         self.assertEqual(manifest["total_cpu_fallback_steps"], 0)
         self.assertGreater(manifest["total_hw_steps"], 0)
+        self.assertEqual(manifest["lm_head_last_token_sliced"], lm_dtype != "w4")
         self.assertTrue((bundle_dir / "model.onnx").is_file())
         self.assertTrue((bundle_dir / "model.onnx.data").is_file())
         self.assertLess(manifest["onnx_proto_bytes"], 512 * 1024)
@@ -202,7 +204,8 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
             "out_names = [o.name for o in sess.get_outputs()]\n"
             "prompt = np.arange(3, 40, dtype=np.int64).reshape(1, 37)\n"
             "outs = sess.run(out_names, {'input_ids': prompt, 'position_ids': np.arange(37, dtype=np.int64).reshape(1, 37), **past})\n"
-            "assert outs[0].shape == (1, 37, lc['vocab_size'])\n"
+            "expected_prefill_s = 1 if m.get('lm_head_last_token_sliced') else 37\n"
+            "assert outs[0].shape == (1, expected_prefill_s, lc['vocab_size']), outs[0].shape\n"
             "assert np.isfinite(outs[0]).all()\n"
             "for i in range(lc['num_hidden_layers']):\n"
             "    assert outs[1 + 2*i].shape == (1, lc['num_key_value_heads'], 37, lc['head_dim'])\n"
@@ -249,6 +252,135 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
             "mock",
         )
 
+    def test_tiny_llm_slice_lm_head_last_token_0ulp_mock(self) -> None:
+        hw_cfg = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=65536,
+            features=HWFeature.FULL,
+        )
+        sliced_dir = self.work / "bundle_fp16_sliced"
+        unsliced_dir = self.work / "bundle_fp16_unsliced"
+        w4_dir = self.work / "bundle_w4_slice_ignored"
+        shutil.rmtree(sliced_dir, ignore_errors=True)
+        shutil.rmtree(unsliced_dir, ignore_errors=True)
+        shutil.rmtree(w4_dir, ignore_errors=True)
+
+        man_sl = export_llm_bundle(
+            self.hf_dir,
+            hw_cfg,
+            sliced_dir,
+            prefill_m=32,
+            block_size=32,
+            smooth_alpha=0.5,
+            lm_head_dtype="fp16",
+            slice_lm_head_last_token=True,
+            workers=2,
+            parallel_profile="serial",
+            repo_id="tiny_fp16_sliced",
+        )
+        man_un = export_llm_bundle(
+            self.hf_dir,
+            hw_cfg,
+            unsliced_dir,
+            prefill_m=32,
+            block_size=32,
+            smooth_alpha=0.5,
+            lm_head_dtype="fp16",
+            slice_lm_head_last_token=False,
+            workers=2,
+            parallel_profile="serial",
+            repo_id="tiny_fp16_unsliced",
+        )
+        man_w4 = export_llm_bundle(
+            self.hf_dir,
+            hw_cfg,
+            w4_dir,
+            prefill_m=32,
+            block_size=32,
+            smooth_alpha=0.5,
+            lm_head_dtype="w4",
+            slice_lm_head_last_token=True,
+            workers=2,
+            parallel_profile="serial",
+            repo_id="tiny_w4_slice_ignored",
+        )
+
+        self.assertTrue(man_sl["lm_head_last_token_sliced"])
+        self.assertFalse(man_un["lm_head_last_token_sliced"])
+        self.assertNotIn("lm_head_last_token_slice_note", man_un)
+        self.assertFalse(man_w4["lm_head_last_token_sliced"])
+
+        m_sl = onnx.load(str(sliced_dir / "model.onnx"), load_external_data=False)
+        m_un = onnx.load(str(unsliced_dir / "model.onnx"), load_external_data=False)
+        m_w4 = onnx.load(str(w4_dir / "model.onnx"), load_external_data=False)
+
+        slice_nodes_sl = [n for n in m_sl.graph.node if n.name == "__lnpu_lm_head_last_token_slice"]
+        self.assertEqual(len(slice_nodes_sl), 1)
+        self.assertEqual(slice_nodes_sl[0].op_type, "Slice")
+        self.assertEqual(m_sl.graph.output[0].type.tensor_type.shape.dim[1].dim_value, 1)
+
+        self.assertFalse(any(n.name == "__lnpu_lm_head_last_token_slice" for n in m_un.graph.node))
+        self.assertEqual(m_un.graph.output[0].type.tensor_type.shape.dim[1].dim_param, "S")
+
+        self.assertFalse(any(n.name == "__lnpu_lm_head_last_token_slice" for n in m_w4.graph.node))
+        self.assertEqual(m_w4.graph.output[0].type.tensor_type.shape.dim[1].dim_param, "S")
+
+        worker = (
+            "import json, os, sys, numpy as np, onnxruntime as ort\n"
+            "from pathlib import Path\n"
+            "b_un, b_sl, plug = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])\n"
+            "lc = json.loads((b_sl / 'llm_manifest.json').read_text())['llm_config']\n"
+            "def mk_sess(bdir):\n"
+            "    os.environ['LITENPU_DEVICE_URI'] = 'mock://1?features=15&onchip_kb=64'\n"
+            "    os.environ['LITENPU_ORT_PKG_DIR'] = str(bdir / 'pkgs')\n"
+            "    so = ort.SessionOptions()\n"
+            "    so.register_custom_ops_library(str(plug))\n"
+            "    return ort.InferenceSession(str(bdir / 'model.onnx'), sess_options=so, providers=['CPUExecutionProvider'])\n"
+            "s_un = mk_sess(b_un)\n"
+            "s_sl = mk_sess(b_sl)\n"
+            "past0 = {}\n"
+            "for i in range(lc['num_hidden_layers']):\n"
+            "    e = np.zeros((1, lc['num_key_value_heads'], 0, lc['head_dim']), dtype=np.float32)\n"
+            "    past0[f'past_key_values.{i}.key'] = e\n"
+            "    past0[f'past_key_values.{i}.value'] = e\n"
+            "for seq_len in (1, 16, 37):\n"
+            "    ids = np.arange(3, 3 + seq_len, dtype=np.int64).reshape(1, seq_len)\n"
+            "    pos = np.arange(seq_len, dtype=np.int64).reshape(1, seq_len)\n"
+            "    feeds = {'input_ids': ids, 'position_ids': pos, **past0}\n"
+            "    o_un = s_un.run(None, feeds)\n"
+            "    o_sl = s_sl.run(None, feeds)\n"
+            "    assert o_un[0].shape == (1, seq_len, lc['vocab_size']), o_un[0].shape\n"
+            "    assert o_sl[0].shape == (1, 1, lc['vocab_size']), o_sl[0].shape\n"
+            "    np.testing.assert_array_equal(o_sl[0][:, 0, :], o_un[0][:, -1, :])\n"
+            "    for k_un, k_sl in zip(o_un[1:], o_sl[1:]):\n"
+            "        np.testing.assert_array_equal(k_un, k_sl)\n"
+            "print('EXPORT_SLICE_0ULP_OK')\n"
+        )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                worker,
+                str(unsliced_dir),
+                str(sliced_dir),
+                str(self.mock_dir / "liblitenpu_ort.so"),
+            ],
+            capture_output=True,
+            text=True,
+            env=get_tool_env(),
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"export slice_lm_head_last_token 0-ULP check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("EXPORT_SLICE_0ULP_OK", proc.stdout)
+
     def test_tiny_llm_e2e_live_hw(self) -> None:
         hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
@@ -292,6 +424,8 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
         self.assertEqual(man_ser["sharded_islands"], 0)
         self.assertEqual(man_tp2["sharded_islands"], 8)
         self.assertEqual(man_tp2["total_cpu_fallback_steps"], 0)
+        self.assertTrue(man_ser["lm_head_last_token_sliced"])
+        self.assertTrue(man_tp2["lm_head_last_token_sliced"])
         self.assertLessEqual(
             man_tp2["estimated_vram_1x_bytes"],
             int(man_ser["estimated_vram_1x_bytes"] * 1.05),

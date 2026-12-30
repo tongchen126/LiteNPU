@@ -49,6 +49,7 @@ from litenpu.adapters.parallel_policy import (
     ShardOutputBinding,
     compute_balanced_channel_slices,
     encode_sharded_subgraph_attrs,
+    inspect_onnx_model_signals,
     list_parallel_profile_choices,
     load_parallel_policy,
     resolve_hw_num_cores,
@@ -609,6 +610,91 @@ class TestParallelGroupAndPolicy(unittest.TestCase):
         self.assertEqual(attrs["shard_in_offsets"], [0, 1, 2])
         self.assertEqual(attrs["shard_out_offsets"], [0, 1, 3])
         self.assertEqual(len(attrs["shard_out_map"]), 15)
+
+    def test_policy_auto_matching_hybrid_ssm_and_causal_lm_preserves_other_profiles(self) -> None:
+        hw_ku5p = HardwareConfig(tile_m=32, tile_n=32, tile_k=32, simd_k=16, lanes_n=16, features=HWFeature.FULL)
+
+        # 1. Hybrid/recurrent/SSM state IO pairs -> has_kv_cache_io=True -> llm_decoder
+        for label, past_name, present_name in (
+            ("conv_state", "past_conv.0", "present_conv.0"),
+            ("recurrent_state", "past_recurrent.0", "present_recurrent.0"),
+            ("generic_state", "past_state.0", "present_state.0"),
+            ("matching_past_present_pair", "past_h.0", "present_h.0"),
+        ):
+            with self.subTest(case=label):
+                g_ssm = helper.make_graph(
+                    [helper.make_node("MatMul", ["inputs_embeds", "w"], ["logits"])],
+                    f"ssm_{label}",
+                    [
+                        helper.make_tensor_value_info("inputs_embeds", TensorProto.FLOAT, [1, 8, 64]),
+                        helper.make_tensor_value_info(past_name, TensorProto.FLOAT, [1, 64, 4]),
+                    ],
+                    [
+                        helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 8, 256]),
+                        helper.make_tensor_value_info(present_name, TensorProto.FLOAT, [1, 64, 4]),
+                    ],
+                )
+                m_ssm = helper.make_model(g_ssm)
+                sig = inspect_onnx_model_signals(m_ssm)
+                self.assertTrue(sig["has_kv_cache_io"])
+                prof = resolve_parallel_profile("auto", model=m_ssm, hw_config=hw_ku5p, num_cores=2)
+                self.assertEqual(prof.name, "llm_decoder")
+
+        # 2. Causal LM without KV-cache (input_ids + logits) -> has_kv_cache_io=True -> llm_decoder
+        g_causal = helper.make_graph(
+            [helper.make_node("MatMul", ["h", "w"], ["logits"])],
+            "causal_lm_no_kv",
+            [helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, 16])],
+            [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 16, 256])],
+        )
+        m_causal = helper.make_model(g_causal)
+        sig_causal = inspect_onnx_model_signals(m_causal)
+        self.assertTrue(sig_causal["has_kv_cache_io"])
+        self.assertEqual(
+            resolve_parallel_profile("auto", model=m_causal, hw_config=hw_ku5p, num_cores=2).name,
+            "llm_decoder",
+        )
+
+        # 3. Non-LLM profiles (g_vit, g_cnn, mlp_dense) remain unaffected, even with `logits` output
+        #    or non-boundary names like `pastel_in`/`presenter_out`.
+        g_vit_logits = helper.make_graph(
+            [helper.make_node("MatMul", ["pastel_in", "w"], ["logits"])],
+            "vit_cls",
+            [helper.make_tensor_value_info("pastel_in", TensorProto.FLOAT, [1, 197, 256])],
+            [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 1000])],
+        )
+        m_vit_logits = helper.make_model(g_vit_logits)
+        self.assertFalse(inspect_onnx_model_signals(m_vit_logits)["has_kv_cache_io"])
+        self.assertEqual(
+            resolve_parallel_profile("auto", model=m_vit_logits, hw_config=hw_ku5p, num_cores=2).name,
+            "vit_encoder",
+        )
+
+        g_cnn_logits = helper.make_graph(
+            [helper.make_node("Conv", ["x", "w"], ["logits"])],
+            "cnn_cls",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 16, 8, 8])],
+            [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 32, 8, 8])],
+        )
+        m_cnn_logits = helper.make_model(g_cnn_logits)
+        self.assertFalse(inspect_onnx_model_signals(m_cnn_logits)["has_kv_cache_io"])
+        self.assertEqual(
+            resolve_parallel_profile("auto", model=m_cnn_logits, hw_config=hw_ku5p, num_cores=2).name,
+            "cnn_vision",
+        )
+
+        g_mlp = helper.make_graph(
+            [helper.make_node("Gemm", ["x", "w"], ["logits"])],
+            "mlp_cls",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 64])],
+            [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 128])],
+        )
+        m_mlp = helper.make_model(g_mlp)
+        self.assertFalse(inspect_onnx_model_signals(m_mlp)["has_kv_cache_io"])
+        self.assertEqual(
+            resolve_parallel_profile("auto", model=m_mlp, hw_config=hw_ku5p, num_cores=2).name,
+            "mlp_dense",
+        )
 
     def _run_c_parallel_group_probe(
         self,

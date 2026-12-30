@@ -288,6 +288,7 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertEqual(rw_args.onchip_io_staging, "force_m1")
         self.assertEqual(rw_args.internal_tile_blocked, "auto")
         self.assertTrue(rw_args.slice_lm_head_last_token)
+        self.assertEqual(rw_args.ep_embed_mode, 0)
 
         # Verify opt-out CLI flags on rewrite_onnx_llm_litenpu.
         rw_optout = rewrite_onnx_llm_litenpu._parse_args([
@@ -322,6 +323,7 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertEqual(exp_args.onchip_io_staging, "force_m1")
         self.assertEqual(exp_args.internal_tile_blocked, "auto")
         self.assertTrue(exp_args.slice_lm_head_last_token)
+        self.assertEqual(exp_args.ep_embed_mode, 0)
 
         # Verify opt-out CLI flags on export_llm_litenpu.
         exp_optout = export_llm_litenpu._parse_args([
@@ -347,15 +349,18 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertEqual(rw_sig.parameters["onchip_io_staging"].default, "force_m1")
         self.assertEqual(rw_sig.parameters["internal_tile_blocked"].default, "auto")
         self.assertTrue(rw_sig.parameters["slice_lm_head_last_token"].default)
+        self.assertEqual(rw_sig.parameters["ep_embed_mode"].default, 0)
 
         exp_sig = inspect.signature(export_llm_bundle)
         self.assertEqual(exp_sig.parameters["block_size"].default, 32)
         self.assertEqual(exp_sig.parameters["lm_head_dtype"].default, "fp16")
+        self.assertTrue(exp_sig.parameters["slice_lm_head_last_token"].default)
         self.assertEqual(exp_sig.parameters["w4_calib"].default, "auto")
         self.assertEqual(exp_sig.parameters["w4_scheme"].default, "asym")
         self.assertTrue(exp_sig.parameters["enable_wrapper_fusion"].default)
         self.assertEqual(exp_sig.parameters["onchip_io_staging"].default, "force_m1")
         self.assertEqual(exp_sig.parameters["internal_tile_blocked"].default, "auto")
+        self.assertEqual(exp_sig.parameters["ep_embed_mode"].default, 0)
 
         # Default block_size=32 quantization is 100% bit-identical to legacy quantize_w4_group_asym.
         rng = np.random.default_rng(3200)
@@ -427,6 +432,27 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertTrue(captured_exp["enable_wrapper_fusion"])
         self.assertEqual(captured_exp["onchip_io_staging"], "auto")
         self.assertEqual(captured_exp["internal_tile_blocked"], "auto")
+        self.assertTrue(captured_exp["slice_lm_head_last_token"])
+        self.assertEqual(captured_exp["ep_embed_mode"], 0)
+
+        captured_exp_off: dict[str, object] = {}
+        with (
+            mock.patch.object(export_llm_litenpu, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(
+                export_llm_litenpu,
+                "export_llm_bundle",
+                side_effect=lambda **kw: captured_exp_off.update(kw) or {},
+            ),
+        ):
+            rc = export_llm_litenpu.main([
+                "--model-dir", "hf_dir",
+                "--hw-dir", "hw",
+                "--no-slice-lm-head-last-token",
+                "--ep-embed-mode", "1",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertFalse(captured_exp_off["slice_lm_head_last_token"])
+        self.assertEqual(captured_exp_off["ep_embed_mode"], 1)
 
     # ------------------------------------------------------------------ #
     # 2. Hardware Capability, 0-ULP Parity & Exact Byte-Reduction Gate   #

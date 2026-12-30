@@ -148,6 +148,13 @@ LITENPU_ORT_CORE_INTERNAL litenpu_status_t litenpu_ort_core_get_io_info(
     size_t                         index,
     litenpu_io_info_t             *info_out);
 
+typedef struct litenpu_ort_core_shape_info {
+    int64_t  dims[LITENPU_TENSOR_MAX_DIMS];
+    uint32_t ndim;
+    uint8_t  dtype;
+    uint8_t  reserved[3];
+} litenpu_ort_core_shape_info_t;
+
 LITENPU_ORT_CORE_INTERNAL litenpu_status_t litenpu_ort_core_infer_output_shape(
     const litenpu_ort_custom_op_t    *kernel,
     const litenpu_ort_core_io_view_t *inputs,
@@ -156,6 +163,13 @@ LITENPU_ORT_CORE_INTERNAL litenpu_status_t litenpu_ort_core_infer_output_shape(
     int64_t                           dims_out[LITENPU_TENSOR_MAX_DIMS],
     uint32_t                         *ndim_out,
     uint8_t                          *dtype_out);
+
+LITENPU_ORT_CORE_INTERNAL litenpu_status_t litenpu_ort_core_infer_output_shapes(
+    const litenpu_ort_custom_op_t    *kernel,
+    const litenpu_ort_core_io_view_t *inputs,
+    size_t                            num_inputs,
+    litenpu_ort_core_shape_info_t    *outputs_out,
+    size_t                            num_outputs);
 
 LITENPU_ORT_CORE_INTERNAL litenpu_device_t *litenpu_ort_core_kernel_device(
     const litenpu_ort_custom_op_t *kernel);

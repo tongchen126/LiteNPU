@@ -81,6 +81,18 @@ python3 demo/app_common/llm/rewrite_onnx_llm_litenpu.py \
   --parallel-profile serial --prefill-m 32 --workers 4
 ```
 
+### Optimal LLM Export & Chat Defaults
+
+Both `export_llm_litenpu.py` and `rewrite_onnx_llm_litenpu.py` enable optimal LLM export defaults out of the box (each with an explicit opt-out flag):
+
+- **`--ep-embed-mode 0` (LLM tools only)**: When `--output-format epcontext` is used, LLM bundles default to relative external sidecars (`epctx/` / `pkgs/`) instead of embedding multi-hundred-MB payloads into `model.onnx` (avoids the 2 GiB protobuf limit; generic non-LLM tools keep `--ep-embed-mode 1`). Pass `--ep-embed-mode 1` to embed bytes directly.
+- **`--slice-lm-head-last-token` (`slice_lm_head_last_token=True`)**: When retaining a host LM head (`--lm-head-dtype fp16` for SafeTensors export or `--lm-head-dtype keep` for ONNX rewrite), inserts an opset-17 last-token `Slice` (`[B, S, H] -> [B, 1, H]`) before `final_norm` / `lm_head` to eliminate wasted prefill LM-head compute with 0-ULP last-token equivalence (`--no-slice-lm-head-last-token` to disable).
+- **`--onchip-io-staging force_m1`**: Stages both `M=1` decode and `M>1` prefill island inputs in the ONCHIP scratchpad whenever the arena fits (`auto` or `off` to override).
+- **`--internal-tile-blocked auto`**: Enables internal tile-blocked activation layout automatically (`off` to disable).
+- **`--enable-wrapper-fusion` (`enable_wrapper_fusion=True`)**: Emits adapter-local per-island wrapper fusion attributes (`--no-wrapper-fusion` to disable).
+- **`ChatConfig.merge_pending_token=True` (`--merge-pending-token`)**: Multi-turn chat folds the prior turn's trailing pending token into the next turn's prefill, saving one standalone `M=1` forward per turn (`--no-merge-pending-token` to restore the legacy standalone forward).
+- **Recommended multi-length prefill tiers (`--prefill-m-tiers`)**: `--prefill-m-tiers` stays unset (`None`) by default to preserve fast single-`--prefill-m` exports and unit tests. For production multi-length LLM serving, pass `--prefill-m-tiers 8,16,32` (or `1,8,16,32`) so short/medium/long prompts pick the closest compiled strip tier with `1x` shared weight VRAM.
+
 ### Pure-HW LM-Head Offload (`--lm-head-dtype w4`)
 
 Both `rewrite_onnx_llm_litenpu.py --lm-head-dtype w4` (default `keep`) and `export_llm_litenpu.py --lm-head-dtype w4` (default `fp16` for SafeTensors export; `keep`/`w4` for ONNX rewrite) compile the LM head as a dedicated pure-HW W4A8 NPU `lm_head` island with **0 CPU fallback steps**: dense FP16/FP32 weights are quantized with a calibrated per-token unit output scale, while an existing packed `MatMulNBits` LM head is offloaded with its prepacked weights and zero re-quantization loss. The manifest records `lm_head_island` (export) or the `lm_head` island entry (rewrite), and `verify_bundle_hw_parity` includes it alongside the limited decoder-island set (huge-vocab outputs check boundary rows `0` and `seq_len-1` over the full output width).

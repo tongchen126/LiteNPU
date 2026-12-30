@@ -1421,7 +1421,7 @@ class ChatConfig:
     thinking: bool = False
     reasoning_effort: str | None = None
     image_max_pixels: int | None = None
-    merge_pending_token: bool = False
+    merge_pending_token: bool = True
 
     def __post_init__(self) -> None:
         self.thinking = bool(self.thinking)
@@ -3031,15 +3031,15 @@ def build_chat_arg_parser(engine_label: str, description: str) -> argparse.Argum
         "--merge-pending-token",
         dest="merge_pending_token",
         action="store_true",
-        default=False,
-        help="Experimental: fold the prior turn's trailing pending token into the next turn's prefill (default: off).",
+        help="Fold the prior turn's trailing pending token into the next turn's prefill (default: on).",
     )
     merge_group.add_argument(
         "--no-merge-pending-token",
         dest="merge_pending_token",
         action="store_false",
-        help="Keep the legacy standalone pending-token forward between turns (default).",
+        help="Disable pending-token merge and keep the legacy standalone pending-token forward between turns.",
     )
+    p.set_defaults(merge_pending_token=True)
     if engine_label == "ort":
         add_ort_execution_args(p)
     p.add_argument("--hw-dir", type=Path, default=None, help="Optional HW build directory for hardware fingerprint telemetry.")
@@ -3096,7 +3096,7 @@ def run_chat_cli(
             thinking=eff_thinking,
             reasoning_effort=eff_effort,
             image_max_pixels=getattr(args, "image_max_pixels", None),
-            merge_pending_token=bool(getattr(args, "merge_pending_token", False)),
+            merge_pending_token=bool(getattr(args, "merge_pending_token", True)),
         )
     except ValueError as exc:
         parser.error(str(exc))

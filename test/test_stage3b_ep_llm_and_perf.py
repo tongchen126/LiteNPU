@@ -1070,7 +1070,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
                 self.assertEqual(gen_0.get("execution_provider"), "plugin_ep")
                 self.assertNotIn("execution_provider", gen_c)
 
-                # Verify ORT profiling works cleanly in plugin_ep mode.
+                # Verify ORT profiling works cleanly in plugin_ep mode with ZERO MemcpyFromHost/MemcpyToHost.
                 prof_summary = r_ep1.end_ort_profiling()
                 self.assertIsInstance(prof_summary, dict)
                 assert prof_summary is not None
@@ -1079,6 +1079,20 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
                 self.assertEqual(
                     check_layers.find_absolute_paths_in_text(json.dumps(prof_summary), "ort_profile"),
                     [],
+                )
+                prof_files = sorted(prof_dir.glob("*.json"))
+                self.assertGreaterEqual(len(prof_files), 1, f"Expected ORT profile JSON in {prof_dir}")
+                raw_events = json.loads(prof_files[-1].read_text(encoding="utf-8"))
+                memcpy_nodes = [
+                    ev for ev in raw_events
+                    if isinstance(ev, dict)
+                    and ev.get("cat") == "Node"
+                    and ev.get("args", {}).get("op_name") in ("MemcpyFromHost", "MemcpyToHost")
+                ]
+                self.assertEqual(
+                    memcpy_nodes,
+                    [],
+                    f"Hybrid mini-LLM EPContext must have ZERO MemcpyFromHost/MemcpyToHost nodes, got: {memcpy_nodes}",
                 )
 
             # Verify CLI main() end-to-end in plugin_ep mode with --json-out and --ort-profile.
@@ -1428,6 +1442,153 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
             f"ep_iob/ep_cpu={speedups['plugin_ep_device_iobinding_vs_plugin_ep_cpu']:.3f}x",
             flush=True,
         )
+
+    # 5. Hybrid LLM Zero MemcpyFromHost/ToHost & Zero Extra BO Ping-Pong --------------------------
+
+    def test_05_hybrid_llm_zero_memcpy_and_zero_bo_ping_pong(self) -> None:
+        hw_cfg = _hw_cfg_full(num_engines=1)
+        with tempfile.TemporaryDirectory(dir=str(_TMP_ROOT)) as td_str:
+            td = Path(td_str)
+            src_onnx = _build_realistic_mini_llm_onnx(td / "src_llm")
+            b_custom = td / "bundle_custom"
+            b_ep = td / "bundle_ep"
+
+            rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+                onnx_path=src_onnx,
+                hw_cfg=hw_cfg,
+                out_dir=b_custom,
+                prefill_m_tiers="4,8",
+                enable_wrapper_fusion=True,
+                workers=1,
+                parallel_profile="serial",
+                output_format="custom_op",
+            )
+            rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+                onnx_path=src_onnx,
+                hw_cfg=hw_cfg,
+                out_dir=b_ep,
+                prefill_m_tiers="4,8",
+                enable_wrapper_fusion=True,
+                workers=1,
+                parallel_profile="serial",
+                output_format="epcontext",
+                ep_embed_mode=1,
+            )
+
+            interposer_c = td / "llm_interposer.c"
+            interposer_map = td / "llm_interposer.map"
+            interposer_so = td / "libllm_interposer.so"
+            interposer_c.write_text(_BENCH_INTERPOSER_C, encoding="utf-8")
+            interposer_map.write_text(_BENCH_INTERPOSER_MAP, encoding="utf-8")
+            c_proc = subprocess.run(
+                [
+                    self.cc,
+                    "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+                    f"-Wl,--version-script={interposer_map}",
+                    str(interposer_c),
+                    f"-L{_MOCK_DIR}", f"-Wl,-rpath,{_MOCK_DIR}",
+                    "-Wl,--no-as-needed", "-llitenpu", "-ldl", "-pthread",
+                    "-o", str(interposer_so),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(c_proc.returncode, 0, c_proc.stderr)
+
+            sub_py = td / "run_llm_bo_check.py"
+            sub_py.write_text(
+                r'''
+import ctypes, json, sys
+from pathlib import Path
+import numpy as np
+from litenpu.demo.app_common.llm import run_ort_llm_litenpu
+
+custom_so, ep_so, b_custom, b_ep, prof_dir = sys.argv[1:6]
+lib = ctypes.CDLL(None)
+lib.litenpu_bench_io_reset.argtypes = []
+lib.litenpu_bench_io_get.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+
+uri = "mock://?features=15"
+prefill = [1, 7, 13, 21]
+decode_seq = [19, 42, 63]
+
+def measure(runner):
+    st = runner.init_states()
+    lg, st = runner.run_step(prefill, 0, st)  # warmup
+    lib.litenpu_bench_io_reset()
+    past = len(prefill)
+    last_lg = lg
+    for tok in decode_seq:
+        last_lg, st = runner.run_step([tok], past, st)
+        past += 1
+    arr = (ctypes.c_uint64 * 9)()
+    lib.litenpu_bench_io_get(arr)
+    return last_lg, {
+        "h2c": int(arr[1] + arr[5]),
+        "c2h": int(arr[3] + arr[7]),
+        "bo_write_calls": int(arr[0]),
+        "bo_read_calls": int(arr[2]),
+        "sync_calls": int(arr[4] + arr[6] + arr[8]),
+    }
+
+with run_ort_llm_litenpu.LitenpuOrtRunner(
+    Path(b_custom), Path(custom_so), uri, execution_provider="custom_op"
+) as r_c:
+    lg_c, io_c = measure(r_c)
+
+with run_ort_llm_litenpu.LitenpuOrtRunner(
+    Path(b_ep), None, uri,
+    execution_provider="plugin_ep",
+    ep_plugin_so=Path(ep_so),
+    fallback_policy="disabled",
+    enable_ort_profile=True,
+    ort_profile_dir=Path(prof_dir),
+) as r_ep:
+    lg_ep, io_ep = measure(r_ep)
+    r_ep.end_ort_profiling()
+
+assert np.array_equal(lg_ep.view(np.uint32), lg_c.view(np.uint32)), "0-ULP mismatch"
+prof_files = sorted(Path(prof_dir).glob("*.json"))
+events = json.loads(prof_files[-1].read_text(encoding="utf-8"))
+memcpy_cnt = sum(
+    1 for ev in events
+    if isinstance(ev, dict)
+    and ev.get("cat") == "Node"
+    and ev.get("args", {}).get("op_name") in ("MemcpyFromHost", "MemcpyToHost")
+)
+print("LLM_PINGPONG_JSON:" + json.dumps({"custom": io_c, "plugin_ep": io_ep, "memcpy_nodes": memcpy_cnt}))
+''',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            prev = env.get("LD_PRELOAD", "")
+            env["LD_PRELOAD"] = f"{interposer_so}:{prev}" if prev else str(interposer_so)
+            proc = subprocess.run(
+                [
+                    sys.executable, str(sub_py),
+                    str(self.custom_so.resolve()), str(self.ep_so.resolve()),
+                    str(b_custom), str(b_ep), str(td / "prof_pingpong"),
+                ],
+                cwd=str(_REPO_ROOT),
+                env=env,
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            lines = [ln[len("LLM_PINGPONG_JSON:"):] for ln in proc.stdout.splitlines() if ln.startswith("LLM_PINGPONG_JSON:")]
+            self.assertEqual(len(lines), 1, proc.stdout)
+            res = json.loads(lines[0])
+            self.assertEqual(res["memcpy_nodes"], 0, f"Expected 0 MemcpyFromHost/MemcpyToHost nodes: {res}")
+            self.assertEqual(
+                res["plugin_ep"]["bo_read_calls"], 0,
+                f"Plugin EP had unexpected bo_read_calls (D2H bounce): {res}",
+            )
+            self.assertEqual(
+                res["plugin_ep"]["h2c"], res["custom"]["h2c"],
+                f"Plugin EP had extra H2C ping-pong vs CustomOp: {res}",
+            )
+            self.assertEqual(
+                res["plugin_ep"]["c2h"], res["custom"]["c2h"],
+                f"Plugin EP had extra C2H ping-pong vs CustomOp: {res}",
+            )
 
 
 if __name__ == "__main__":

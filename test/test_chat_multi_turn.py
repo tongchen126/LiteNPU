@@ -28,6 +28,10 @@ import subprocess
 import sys
 import unittest
 
+import numpy as np
+import onnx
+from onnx import helper, numpy_helper
+
 from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
 from litenpu.common import (
     HardwareConfig,
@@ -48,6 +52,66 @@ from test.harness.llm_fixtures import (
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def _make_causal_llm_onnx(src_onnx: Path, dst_onnx: Path) -> Path:
+    """Attach a standard causal mask (`k_pos > q_pos -> -1e9`) and EOS suppression to the synthetic LLM."""
+    model = onnx.load(str(src_onnx))
+    g = model.graph
+    g.initializer.extend(
+        [
+            numpy_helper.from_array(np.array(0, dtype=np.int64), "causal_zero"),
+            numpy_helper.from_array(np.array(1, dtype=np.int64), "causal_one"),
+            numpy_helper.from_array(np.array([0], dtype=np.int64), "causal_axes_0"),
+            numpy_helper.from_array(np.array([1], dtype=np.int64), "causal_axes_1"),
+            numpy_helper.from_array(np.array([0, 1], dtype=np.int64), "causal_axes_01"),
+            numpy_helper.from_array(np.array(0.0, dtype=np.float32), "causal_zero_f"),
+            numpy_helper.from_array(np.array(-1e9, dtype=np.float32), "causal_neg_inf"),
+        ]
+    )
+    prefix_nodes = [
+        helper.make_node("Shape", ["input_ids"], ["causal_in_shape"]),
+        helper.make_node("Gather", ["causal_in_shape", "causal_one"], ["causal_s_len"], axis=0),
+        helper.make_node("Shape", ["attention_mask"], ["causal_am_shape"]),
+        helper.make_node("Gather", ["causal_am_shape", "causal_one"], ["causal_t_len"], axis=0),
+        helper.make_node("Sub", ["causal_t_len", "causal_s_len"], ["causal_p_len"]),
+        helper.make_node("Range", ["causal_p_len", "causal_t_len", "causal_one"], ["causal_q_1d"]),
+        helper.make_node("Range", ["causal_zero", "causal_t_len", "causal_one"], ["causal_k_1d"]),
+        helper.make_node("Unsqueeze", ["causal_q_1d", "causal_axes_1"], ["causal_q_2d"]),
+        helper.make_node("Unsqueeze", ["causal_k_1d", "causal_axes_0"], ["causal_k_2d"]),
+        helper.make_node("Greater", ["causal_k_2d", "causal_q_2d"], ["causal_future"]),
+        helper.make_node(
+            "Where", ["causal_future", "causal_neg_inf", "causal_zero_f"], ["causal_bias_2d"]
+        ),
+        helper.make_node("Unsqueeze", ["causal_bias_2d", "causal_axes_01"], ["causal_bias_4d"]),
+    ]
+    new_nodes = list(prefix_nodes)
+    eos_suppress = np.zeros((1, 1, 256), dtype=np.float32)
+    eos_suppress[0, 0, :3] = -10.0
+    g.initializer.append(numpy_helper.from_array(eos_suppress, "causal_eos_suppress"))
+    for node in g.node:
+        if node.op_type == "Softmax":
+            masked_name = f"{node.input[0]}_causal"
+            new_nodes.append(
+                helper.make_node("Add", [node.input[0], "causal_bias_4d"], [masked_name])
+            )
+            node.input[0] = masked_name
+        if "logits" in node.output:
+            idx = list(node.output).index("logits")
+            node.output[idx] = "logits_pre_eos_bias"
+            new_nodes.append(node)
+            new_nodes.append(
+                helper.make_node(
+                    "Add", ["logits_pre_eos_bias", "causal_eos_suppress"], ["logits"]
+                )
+            )
+            continue
+        new_nodes.append(node)
+    del g.node[:]
+    g.node.extend(new_nodes)
+    onnx.checker.check_model(model)
+    onnx.save(model, str(dst_onnx))
+    return dst_onnx
+
+
 class TestChatMultiTurn(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -58,7 +122,8 @@ class TestChatMultiTurn(unittest.TestCase):
         cls.work = Path(get_build_dir()) / "test_chat_multi_turn"
         cls.work.mkdir(parents=True, exist_ok=True)
         cls.src_dir = cls.work / "src_q4"
-        cls.q4_onnx = build_synthetic_onnx_llm(cls.src_dir, mode="q4_opset14")
+        raw_q4_onnx = build_synthetic_onnx_llm(cls.src_dir, mode="q4_opset14")
+        cls.q4_onnx = _make_causal_llm_onnx(raw_q4_onnx, cls.src_dir / "model_q4_causal.onnx")
         write_minimal_hf_tokenizer(cls.src_dir, vocab_size=256)
 
         cls.tp2_policy = write_tp2_test_policy(cls.work / "chat_tp2_policy.json")

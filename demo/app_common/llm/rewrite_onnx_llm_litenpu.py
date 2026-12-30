@@ -2200,7 +2200,7 @@ def rewrite_onnx_llm_bundle(
     hw_dir: Path | str | None = None,
     policy_path: Path | str | None = None,
     output_format: str = "custom_op",
-    ep_embed_mode: int = 1,
+    ep_embed_mode: int = 0,
 ) -> dict[str, Any]:
     """Rewrite an existing ONNX LLM into a LiteNPU W4A8 + ORT bundle."""
     t0 = time.monotonic()
@@ -2847,7 +2847,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help=(
-            "Opt-in comma-separated sorted prefill M tiers (e.g. 8,16,32; default cap <=4 total tiers "
+            "Opt-in comma-separated sorted prefill M tiers (recommended for production multi-length "
+            "LLM serving: --prefill-m-tiers 8,16,32 or 1,8,16,32; default cap <=4 total tiers "
             "including M=1; unset preserves legacy single --prefill-m export)."
         ),
     )
@@ -2971,8 +2972,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--ep-embed-mode",
         type=int,
         choices=(0, 1),
-        default=1,
-        help="EPContext payload mode when --output-format=epcontext: 1=embedded raw bytes (default), 0=relative sidecar.",
+        default=0,
+        help="EPContext payload mode when --output-format=epcontext: 0=relative sidecar (default for LLM bundles), 1=embedded raw bytes.",
     )
     p.add_argument("--workers", type=int, default=4, help="Parallel island compile workers (default: 4).")
     return p.parse_args(argv)

@@ -312,11 +312,37 @@ def resolve_hw_num_cores(
     return max(1, min(int(resolved), max_shards))
 
 
+_LLM_STATE_IO_TOKENS: tuple[str, ...] = (
+    "key",
+    "value",
+    "conv",
+    "recurrent",
+    "state",
+    "ssm",
+    "cache",
+)
+
+
+def _extract_state_pair_suffix(name: str, prefix: str) -> str | None:
+    """Return normalized state suffix if `name` starts with `prefix` at a token boundary."""
+    low = name.lower()
+    if not low.startswith(prefix):
+        return None
+    rest = low[len(prefix) :]
+    if not rest or rest[0] in (".", "_", "/", "-") or rest[0].isdigit():
+        return rest
+    return None
+
+
 def inspect_onnx_model_signals(model: Any) -> dict[str, Any]:
     """Extract lightweight topology signals from an `onnx.ModelProto` for `auto_rules` matching."""
     op_types: set[str] = set()
     has_past = False
     has_present = False
+    past_suffixes: set[str] = set()
+    present_suffixes: set[str] = set()
+    has_input_ids = False
+    has_logits = False
     has_3d_act = False
 
     graph = model.graph
@@ -325,23 +351,35 @@ def inspect_onnx_model_signals(model: Any) -> dict[str, Any]:
             op_types.add(str(nd.op_type))
     for inp in graph.input:
         nm = inp.name.lower()
-        if "past" in nm and ("key" in nm or "value" in nm):
+        if "past" in nm and any(tok in nm for tok in _LLM_STATE_IO_TOKENS):
             has_past = True
+        p_suf = _extract_state_pair_suffix(nm, "past")
+        if p_suf is not None:
+            past_suffixes.add(p_suf)
+        if nm == "input_ids":
+            has_input_ids = True
         if inp.type.HasField("tensor_type") and len(inp.type.tensor_type.shape.dim) == 3:
             has_3d_act = True
     for out in graph.output:
         nm = out.name.lower()
-        if "present" in nm and ("key" in nm or "value" in nm):
+        if "present" in nm and any(tok in nm for tok in _LLM_STATE_IO_TOKENS):
             has_present = True
+        pr_suf = _extract_state_pair_suffix(nm, "present")
+        if pr_suf is not None:
+            present_suffixes.add(pr_suf)
+        if nm == "logits":
+            has_logits = True
     if not has_3d_act:
         for vi in graph.value_info:
             if vi.type.HasField("tensor_type") and len(vi.type.tensor_type.shape.dim) == 3:
                 has_3d_act = True
                 break
 
+    has_state_io = bool((has_past and has_present) or (past_suffixes & present_suffixes))
+    has_causal_lm_io = bool(has_input_ids and has_logits)
     return {
         "op_types": op_types,
-        "has_kv_cache_io": bool(has_past and has_present),
+        "has_kv_cache_io": bool(has_state_io or has_causal_lm_io),
         "has_3d_token_activations": bool(has_3d_act and "Conv" not in op_types),
     }
 

@@ -7,8 +7,8 @@
 """Stage PF1 A2.1 & A2.2 unit tests for pure-ORT multi-turn chat options.
 
 Covers:
-  * Default flag snapshot: `merge_pending_token` defaults to `False`, and ORT
-    thread / spin / affinity knobs default to `None` (exact legacy behavior).
+  * Default flag snapshot: `merge_pending_token` defaults to `True`, and ORT
+    thread / spin / affinity knobs default to `None`.
   * Text multi-turn parity on a LiteNPU `mock://` rewritten bundle:
     `merge_pending_token=True` produces exact identical token stream &
     KV/position state as `merge_pending_token=False`, while eliminating 1
@@ -200,7 +200,7 @@ class TestDefaultFlagsAndCli(unittest.TestCase):
 
     def test_default_config_and_parser_snapshot(self) -> None:
         cfg = ChatConfig()
-        self.assertIs(cfg.merge_pending_token, False)
+        self.assertIs(cfg.merge_pending_token, True)
         self.assertEqual(cfg.temperature, 0.0)
         self.assertEqual(cfg.top_p, 0.9)
         self.assertEqual(cfg.top_k, 50)
@@ -224,7 +224,7 @@ class TestDefaultFlagsAndCli(unittest.TestCase):
         base = ["--bundle-dir", "bundle", "--plugin", "liblitenpu_ort.so"]
         ort_parser = build_ort_chat_arg_parser()
         ort_defaults = ort_parser.parse_args(base)
-        self.assertIs(ort_defaults.merge_pending_token, False)
+        self.assertIs(ort_defaults.merge_pending_token, True)
         self.assertIsNone(ort_defaults.ort_intra_threads)
         self.assertIsNone(ort_defaults.ort_inter_threads)
         self.assertIsNone(ort_defaults.ort_spin)
@@ -236,7 +236,7 @@ class TestDefaultFlagsAndCli(unittest.TestCase):
 
         genai_parser = build_chat_arg_parser("genai", "genai")
         genai_defaults = genai_parser.parse_args(base)
-        self.assertIs(genai_defaults.merge_pending_token, False)
+        self.assertIs(genai_defaults.merge_pending_token, True)
         self.assertFalse(hasattr(genai_defaults, "ort_spin"))
 
     def test_explicit_cli_flags_and_validation(self) -> None:
@@ -271,6 +271,45 @@ class TestDefaultFlagsAndCli(unittest.TestCase):
 
         no_merge = parser.parse_args(base + ["--no-merge-pending-token"])
         self.assertIs(no_merge.merge_pending_token, False)
+
+        # Verify run_chat_cli wires merge_pending_token=True by default and False with --no-merge-pending-token.
+        seen_cfgs: list[ChatConfig] = []
+
+        class _DummySession:
+            def __init__(self, cfg: ChatConfig) -> None:
+                self.cfg = cfg
+                self.hw_dir = None
+                self.backend = type("_B", (), {"manifest": {"repo_id": "dummy"}})()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def stats(self) -> dict:
+                return {
+                    "template": "plain",
+                    "kv_dtype": "float32",
+                    "session_load_s": 0.0,
+                    "thinking": False,
+                    "supports_thinking": False,
+                    "reasoning_effort": None,
+                    "supports_reasoning_effort": False,
+                    "template_mentions_reasoning_effort": False,
+                    "supports_images": False,
+                }
+
+        def _capture_factory(a, cfg):
+            seen_cfgs.append(cfg)
+            return _DummySession(cfg)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            run_chat_cli(_capture_factory, parser, base + ["--turn", "/exit"])
+            run_chat_cli(
+                _capture_factory, parser, base + ["--no-merge-pending-token", "--turn", "/exit"]
+            )
+        self.assertEqual([c.merge_pending_token for c in seen_cfgs], [True, False])
 
         # Mutually exclusive --merge-pending-token + --no-merge-pending-token rejected.
         with contextlib.redirect_stderr(io.StringIO()):

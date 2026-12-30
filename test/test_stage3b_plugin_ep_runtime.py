@@ -3169,6 +3169,656 @@ class TestStage3BPluginEpRuntime(unittest.TestCase):
                 with self.assertRaises(Exception, msg=f"Invalid 3D sharded slice axis ({label}) must fail cleanly"):
                     self._make_ep_session(m_bad.SerializeToString(), device_uri="mock://?cores=2")
 
+    # 10. Dual-Mode Host-Bridge Zero MemcpyFromHost/MemcpyToHost (Including Multi-Output) ---------
+
+    def test_10_host_bridge_zero_memcpy_and_multi_output_cpu_memtype(self) -> None:
+        rng = np.random.default_rng(20261010)
+        hw_cfg = _hw_cfg_cnn()
+
+        # Build a 3-output FP32 QDQ sibling GEMM (models 3-output QKV island) to exercise
+        # Guardrail A1-1 variadic OrtMemTypeCPUOutput binding across output indices 0, 1, 2.
+        m_rows, k_dim, n_dim = 8, 16, 16
+        inits = [
+            helper.make_tensor("x_s", TensorProto.FLOAT, [], np.array(0.0625, np.float32).tobytes(), raw=True),
+            helper.make_tensor("z0", TensorProto.INT8, [], np.array(0, np.int8).tobytes(), raw=True),
+            helper.make_tensor("w_s", TensorProto.FLOAT, [], np.array(0.03125, np.float32).tobytes(), raw=True),
+            helper.make_tensor("y_s", TensorProto.FLOAT, [], np.array(0.125, np.float32).tobytes(), raw=True),
+        ]
+        nodes = [
+            helper.make_node("QuantizeLinear", ["X", "x_s", "z0"], ["X_q"]),
+            helper.make_node("DequantizeLinear", ["X_q", "x_s", "z0"], ["X_dq"]),
+        ]
+        out_names = ["Q", "K", "V"]
+        for name in out_names:
+            wq = rng.integers(-30, 31, size=(k_dim, n_dim), dtype=np.int8)
+            inits.append(helper.make_tensor(f"w_{name}", TensorProto.INT8, [k_dim, n_dim], wq.tobytes(), raw=True))
+            nodes.extend([
+                helper.make_node("DequantizeLinear", [f"w_{name}", "w_s", "z0"], [f"w_{name}_dq"]),
+                helper.make_node("MatMul", ["X_dq", f"w_{name}_dq"], [f"{name}_fp"]),
+                helper.make_node("QuantizeLinear", [f"{name}_fp", "y_s", "z0"], [f"{name}_q"]),
+                helper.make_node("DequantizeLinear", [f"{name}_q", "y_s", "z0"], [name]),
+            ])
+        g = helper.make_graph(
+            nodes,
+            "qkv_f32_3out",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [m_rows, k_dim])],
+            [helper.make_tensor_value_info(n, TensorProto.FLOAT, [m_rows, n_dim]) for n in out_names],
+            initializer=inits,
+        )
+        raw_model = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+        onnx.checker.check_model(raw_model)
+        pkg_bytes = bytes(compile_onnx_to_package(raw_model, hw_config=hw_cfg).pkg_bytes)
+
+        vi_map = {
+            "X": helper.make_tensor_value_info("X", TensorProto.FLOAT, [m_rows, k_dim]),
+            **{n: helper.make_tensor_value_info(n, TensorProto.FLOAT, [m_rows, n_dim]) for n in out_names},
+        }
+        ep_node = ep_context.build_ep_context_node_from_subgraph(
+            inputs=["X"],
+            outputs=out_names,
+            variants=[ep_context.SubgraphVariantSpec(pkg_bytes=pkg_bytes)],
+            hw_config=hw_cfg,
+            vi_map=vi_map,
+            embed_mode=1,
+            node_name="qkv_epc_host_bridge",
+        )
+        ep_model = ep_context.build_ep_context_model(
+            ep_node=ep_node,
+            graph_inputs=[vi_map["X"]],
+            graph_outputs=[vi_map[n] for n in out_names],
+        )
+
+        with tempfile.TemporaryDirectory(dir=str(_TEST_TMP_ROOT)) as td_str:
+            td = Path(td_str)
+            ep_onnx = td / "qkv_ep.onnx"
+            onnx.save(ep_model, str(ep_onnx))
+
+            so = ort.SessionOptions()
+            so.enable_profiling = True
+            so.profile_file_prefix = str(td / "prof_qkv")
+            so.add_provider_for_devices([self.ep_dev], {"device_uri": "mock://"})
+            sess = ort.InferenceSession(str(ep_onnx), sess_options=so)
+
+            x_f32 = rng.uniform(-2.0, 2.0, size=(m_rows, k_dim)).astype(np.float32)
+            # Match host-bridge exact FP32->INT8 quantization (ties-to-even, x_s=0.0625, z0=0)
+            # and INT8->FP32 dequantization (y_s=0.125, z0=0) against GoldenTileEmulator.
+            x_i8 = np.clip(np.rint(x_f32 / np.float32(0.0625)), -128, 127).astype(np.int8)
+            emu = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
+            gold_map = emu.run_multi([x_i8])
+
+            outs = sess.run(None, {"X": x_f32})
+            self.assertEqual(len(outs), 3)
+            for idx, name in enumerate(out_names):
+                gold_f32 = (
+                    np.asarray(gold_map[f"{name}_q"], dtype=np.int8)
+                    .reshape(m_rows, n_dim)
+                    .astype(np.float32)
+                    * np.float32(0.125)
+                )
+                self.assertTrue(
+                    np.array_equal(outs[idx].view(np.uint32), gold_f32.view(np.uint32)),
+                    f"3-output host-bridge EPContext output {name} 0-ULP mismatch",
+                )
+
+            prof_path = Path(sess.end_profiling())
+            del sess
+            events = json.loads(prof_path.read_text(encoding="utf-8"))
+            memcpy_events = [
+                ev for ev in events
+                if isinstance(ev, dict)
+                and ev.get("cat") == "Node"
+                and ev.get("args", {}).get("op_name") in ("MemcpyFromHost", "MemcpyToHost")
+            ]
+            self.assertEqual(
+                memcpy_events,
+                [],
+                f"Expected ZERO MemcpyFromHost/MemcpyToHost nodes on 3-output host-bridge EPContext, got: {memcpy_events}",
+            )
+            ep_node_events = [
+                ev for ev in events
+                if isinstance(ev, dict)
+                and ev.get("cat") == "Node"
+                and ev.get("args", {}).get("op_name") == "EPContext"
+            ]
+            self.assertGreaterEqual(len(ep_node_events), 1, "Expected EPContext kernel execution event in ORT profile")
+            for ev in ep_node_events:
+                self.assertEqual(ev.get("args", {}).get("provider"), _EP_NAME)
+
+    # 11. Multi-IO Native-INT8 AddSingleNode & 1-in/1-out Multi-Tier Direct-BO IoBinding ---------
+
+    def test_11_multi_io_native_int8_device_iobinding_zero_copy(self) -> None:
+        """Verify BOTH native-INT8 contracts end-to-end under mock:// with LD_PRELOAD BO accounting:
+        - Part A: 2-in/2-out native-INT8 EPContext routes via AddSingleNode (0 Memcpy*, 0 bo_read,
+          0-ULP on both CPU runs and DEVICE_ONLY IoBinding).
+        - Part B: 1-in/1-out dynamic multi-tier [M=1 decode, M=4, M=16] native-INT8 EPContext
+          routes via AddNodesToFuse with 0 H2C, 0 C2H, 0 sync, and 0-ULP across both M=4 and M=16
+          steady-state DEVICE_ONLY IoBinding runs.
+        """
+        rng = np.random.default_rng(20261011)
+        hw_cfg = _hw_cfg_cnn()
+        m_rows, k_dim, n_dim = 16, 32, 32
+
+        # Part A: 2-in / 2-out native-INT8 EPContext (routes via AddSingleNode -> 0 Memcpy*)
+        w0 = rng.integers(-30, 31, size=(k_dim, n_dim), dtype=np.int8)
+        w1 = rng.integers(-30, 31, size=(k_dim, n_dim), dtype=np.int8)
+        inits = [
+            helper.make_tensor("x_s", TensorProto.FLOAT, [], np.array(0.0625, np.float32).tobytes(), raw=True),
+            helper.make_tensor("z0", TensorProto.INT8, [], np.array(0, np.int8).tobytes(), raw=True),
+            helper.make_tensor("w0_q", TensorProto.INT8, [k_dim, n_dim], w0.tobytes(), raw=True),
+            helper.make_tensor("w1_q", TensorProto.INT8, [k_dim, n_dim], w1.tobytes(), raw=True),
+            helper.make_tensor("w_s", TensorProto.FLOAT, [], np.array(0.03125, np.float32).tobytes(), raw=True),
+            helper.make_tensor("y_s", TensorProto.FLOAT, [], np.array(0.25, np.float32).tobytes(), raw=True),
+        ]
+        nodes = [
+            helper.make_node("DequantizeLinear", ["X0", "x_s", "z0"], ["X0_dq"]),
+            helper.make_node("DequantizeLinear", ["X1", "x_s", "z0"], ["X1_dq"]),
+            helper.make_node("DequantizeLinear", ["w0_q", "w_s", "z0"], ["W0_dq"]),
+            helper.make_node("DequantizeLinear", ["w1_q", "w_s", "z0"], ["W1_dq"]),
+            helper.make_node("MatMul", ["X0_dq", "W0_dq"], ["Y0_fp"]),
+            helper.make_node("MatMul", ["X1_dq", "W1_dq"], ["Y1_fp"]),
+            helper.make_node("QuantizeLinear", ["Y0_fp", "y_s", "z0"], ["Y0"]),
+            helper.make_node("QuantizeLinear", ["Y1_fp", "y_s", "z0"], ["Y1"]),
+        ]
+        g = helper.make_graph(
+            nodes,
+            "multi_io_native_i8_2x2",
+            [
+                helper.make_tensor_value_info("X0", TensorProto.INT8, [m_rows, k_dim]),
+                helper.make_tensor_value_info("X1", TensorProto.INT8, [m_rows, k_dim]),
+            ],
+            [
+                helper.make_tensor_value_info("Y0", TensorProto.INT8, [m_rows, n_dim]),
+                helper.make_tensor_value_info("Y1", TensorProto.INT8, [m_rows, n_dim]),
+            ],
+            initializer=inits,
+        )
+        raw_model = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+        onnx.checker.check_model(raw_model)
+        pkg_bytes = bytes(compile_onnx_to_package(raw_model, hw_config=hw_cfg).pkg_bytes)
+
+        vi_map = {
+            "X0": helper.make_tensor_value_info("X0", TensorProto.INT8, [m_rows, k_dim]),
+            "X1": helper.make_tensor_value_info("X1", TensorProto.INT8, [m_rows, k_dim]),
+            "Y0": helper.make_tensor_value_info("Y0", TensorProto.INT8, [m_rows, n_dim]),
+            "Y1": helper.make_tensor_value_info("Y1", TensorProto.INT8, [m_rows, n_dim]),
+        }
+        ep_node = ep_context.build_ep_context_node_from_subgraph(
+            inputs=["X0", "X1"],
+            outputs=["Y0", "Y1"],
+            variants=[ep_context.SubgraphVariantSpec(pkg_bytes=pkg_bytes)],
+            hw_config=hw_cfg,
+            vi_map=vi_map,
+            embed_mode=1,
+            node_name="multi_io_native_i8_epc",
+        )
+        ep_model = ep_context.build_ep_context_model(
+            ep_node=ep_node,
+            graph_inputs=[vi_map["X0"], vi_map["X1"]],
+            graph_outputs=[vi_map["Y0"], vi_map["Y1"]],
+        )
+
+        x0 = rng.integers(-60, 61, size=(m_rows, k_dim), dtype=np.int8)
+        x1 = rng.integers(-60, 61, size=(m_rows, k_dim), dtype=np.int8)
+        gold_map = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg).run_multi([x0, x1])
+        gold_y0 = np.asarray(gold_map["Y0"], dtype=np.int8).reshape(m_rows, n_dim)
+        gold_y1 = np.asarray(gold_map["Y1"], dtype=np.int8).reshape(m_rows, n_dim)
+
+        # Part B: 1-in / 1-out dynamic multi-tier [M=1 decode, M=4, M=16] native-INT8 EPContext
+        w_tier = rng.integers(-30, 31, size=(k_dim, n_dim), dtype=np.int8)
+        pkg_m1 = bytes(
+            compile_onnx_to_package(_build_qdq_gemm_onnx(1, k_dim, n_dim, w_q=w_tier), hw_config=hw_cfg).pkg_bytes
+        )
+        pkg_m4 = bytes(
+            compile_onnx_to_package(_build_qdq_gemm_onnx(4, k_dim, n_dim, w_q=w_tier), hw_config=hw_cfg).pkg_bytes
+        )
+        pkg_m16 = bytes(
+            compile_onnx_to_package(_build_qdq_gemm_onnx(16, k_dim, n_dim, w_q=w_tier), hw_config=hw_cfg).pkg_bytes
+        )
+        vi_tier = {
+            "X": helper.make_tensor_value_info("X", TensorProto.INT8, ["M", k_dim]),
+            "Y": helper.make_tensor_value_info("Y", TensorProto.INT8, ["M", n_dim]),
+        }
+        ep_tier_node = ep_context.build_ep_context_node_from_subgraph(
+            inputs=["X"],
+            outputs=["Y"],
+            variants=[
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkg_m1, role=epc.EPC_VARIANT_ROLE_DECODE, m_val=1
+                ),
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkg_m4, role=epc.EPC_VARIANT_ROLE_PREFILL_TIER, m_val=4, shared_weights=True
+                ),
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkg_m16, role=epc.EPC_VARIANT_ROLE_PREFILL_TIER, m_val=16, shared_weights=True
+                ),
+            ],
+            hw_config=hw_cfg,
+            vi_map=vi_tier,
+            embed_mode=1,
+            num_m_tiers=3,
+            node_name="multi_tier_native_i8_epc",
+        )
+        ep_tier_model = ep_context.build_ep_context_model(
+            ep_node=ep_tier_node,
+            graph_inputs=[vi_tier["X"]],
+            graph_outputs=[vi_tier["Y"]],
+        )
+        x_m4 = rng.integers(-60, 61, size=(4, k_dim), dtype=np.int8)
+        x_m16 = rng.integers(-60, 61, size=(16, k_dim), dtype=np.int8)
+        gold_m4 = np.asarray(GoldenTileEmulator(pkg_m4, hw_config=hw_cfg).run(x_m4)[0], dtype=np.int8).reshape(4, n_dim)
+        gold_m16 = np.asarray(
+            GoldenTileEmulator(pkg_m16, hw_config=hw_cfg).run(x_m16)[0], dtype=np.int8
+        ).reshape(16, n_dim)
+
+        with tempfile.TemporaryDirectory(dir=str(_TEST_TMP_ROOT)) as td_str:
+            td = Path(td_str)
+            ep_onnx = td / "multi_io_i8.onnx"
+            tier_onnx = td / "multi_tier_i8.onnx"
+            onnx.save(ep_model, str(ep_onnx))
+            onnx.save(ep_tier_model, str(tier_onnx))
+
+            interposer_c = td / "bo_cnt.c"
+            interposer_map = td / "bo_cnt.map"
+            interposer_so = td / "libbo_cnt.so"
+            interposer_map.write_text(
+                "LITENPU_1.0 {\n  global:\n    litenpu_bo_sync;\n    litenpu_bo_sync_range;\n"
+                "    bo_cnt_reset;\n    bo_cnt_get;\n};\n"
+                "LITENPU_1.1 {\n  global:\n    litenpu_bo_write;\n    litenpu_bo_read;\n} LITENPU_1.0;\n",
+                encoding="utf-8",
+            )
+            interposer_c.write_text(
+                r'''
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_h2c = 0, g_c2h = 0, g_sync = 0;
+void bo_cnt_reset(void) { pthread_mutex_lock(&g_mu); g_h2c = g_c2h = g_sync = 0; pthread_mutex_unlock(&g_mu); }
+void bo_cnt_get(uint64_t *h, uint64_t *c, uint64_t *s) {
+    pthread_mutex_lock(&g_mu); *h = g_h2c; *c = g_c2h; *s = g_sync; pthread_mutex_unlock(&g_mu);
+}
+int litenpu_bo_write(void *d, void *b, uint64_t off, const void *src, uint64_t sz) {
+    typedef int (*fn_t)(void*, void*, uint64_t, const void*, uint64_t);
+    static fn_t real_fn = NULL;
+    if (!real_fn) real_fn = (fn_t)dlsym(RTLD_NEXT, "litenpu_bo_write");
+    int rc = real_fn(d, b, off, src, sz);
+    if (rc == 0) { pthread_mutex_lock(&g_mu); g_h2c += sz; pthread_mutex_unlock(&g_mu); }
+    return rc;
+}
+int litenpu_bo_read(void *d, void *b, uint64_t off, void *dst, uint64_t sz) {
+    typedef int (*fn_t)(void*, void*, uint64_t, void*, uint64_t);
+    static fn_t real_fn = NULL;
+    if (!real_fn) real_fn = (fn_t)dlsym(RTLD_NEXT, "litenpu_bo_read");
+    int rc = real_fn(d, b, off, dst, sz);
+    if (rc == 0) { pthread_mutex_lock(&g_mu); g_c2h += sz; pthread_mutex_unlock(&g_mu); }
+    return rc;
+}
+int litenpu_bo_sync(void *d, void *b, uint32_t f) {
+    typedef int (*fn_t)(void*, void*, uint32_t);
+    static fn_t real_fn = NULL;
+    if (!real_fn) real_fn = (fn_t)dlsym(RTLD_NEXT, "litenpu_bo_sync");
+    int rc = real_fn(d, b, f);
+    if (rc == 0) { pthread_mutex_lock(&g_mu); g_sync += 1; pthread_mutex_unlock(&g_mu); }
+    return rc;
+}
+int litenpu_bo_sync_range(void *d, void *b, uint64_t o, uint64_t l, uint32_t f) {
+    typedef int (*fn_t)(void*, void*, uint64_t, uint64_t, uint32_t);
+    static fn_t real_fn = NULL;
+    if (!real_fn) real_fn = (fn_t)dlsym(RTLD_NEXT, "litenpu_bo_sync_range");
+    int rc = real_fn(d, b, o, l, f);
+    if (rc == 0) { pthread_mutex_lock(&g_mu); g_sync += 1; pthread_mutex_unlock(&g_mu); }
+    return rc;
+}
+''',
+                encoding="utf-8",
+            )
+            c_proc = subprocess.run(
+                [
+                    self.cc, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+                    f"-Wl,--version-script={interposer_map}",
+                    str(interposer_c), f"-L{_WORK_DIR}", f"-Wl,-rpath,{_WORK_DIR}",
+                    "-Wl,--no-as-needed", "-llitenpu", "-ldl", "-pthread", "-o", str(interposer_so),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(c_proc.returncode, 0, c_proc.stderr)
+
+            np.save(str(td / "x0.npy"), x0)
+            np.save(str(td / "x1.npy"), x1)
+            np.save(str(td / "g0.npy"), gold_y0)
+            np.save(str(td / "g1.npy"), gold_y1)
+            np.save(str(td / "xm4.npy"), x_m4)
+            np.save(str(td / "gm4.npy"), gold_m4)
+            np.save(str(td / "xm16.npy"), x_m16)
+            np.save(str(td / "gm16.npy"), gold_m16)
+
+            sub_py = td / "run_multi_io.py"
+            sub_py.write_text(
+                r'''
+import ctypes, json, sys
+from pathlib import Path
+import numpy as np
+import onnxruntime as ort
+
+(
+    ep_so, model_a_p, model_b_p, prof_prefix,
+    x0_p, x1_p, g0_p, g1_p,
+    xm4_p, gm4_p, xm16_p, gm16_p,
+) = sys.argv[1:13]
+
+lib = ctypes.CDLL(None)
+lib.bo_cnt_reset.argtypes = []
+lib.bo_cnt_get.argtypes = [
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+    ctypes.POINTER(ctypes.c_uint64),
+]
+
+ort.register_execution_provider_library("LiteNPUExecutionProvider", ep_so)
+ep_dev = [d for d in ort.get_ep_devices() if d.ep_name == "LiteNPUExecutionProvider"][0]
+mi = ep_dev.memory_info(ort.OrtDeviceMemoryType.DEFAULT)
+
+# Part A: 2-in / 2-out native-INT8 EPContext (AddSingleNode -> 0 Memcpy*, 0 bo_read, 0-ULP)
+so_a = ort.SessionOptions()
+so_a.enable_profiling = True
+so_a.profile_file_prefix = prof_prefix
+so_a.add_provider_for_devices([ep_dev], {"device_uri": "mock://"})
+sess_a = ort.InferenceSession(model_a_p, sess_options=so_a)
+
+x0 = np.load(x0_p)
+x1 = np.load(x1_p)
+g0 = np.load(g0_p)
+g1 = np.load(g1_p)
+
+_ = sess_a.run(None, {"X0": x0, "X1": x1})  # warmup
+lib.bo_cnt_reset()
+out0, out1 = None, None
+for _ in range(5):
+    out0, out1 = sess_a.run(None, {"X0": x0, "X1": x1})
+ha, ca, sa = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
+lib.bo_cnt_get(ctypes.byref(ha), ctypes.byref(ca), ctypes.byref(sa))
+assert np.array_equal(out0, g0), "Part A CPU Y0 mismatch"
+assert np.array_equal(out1, g1), "Part A CPU Y1 mismatch"
+
+cpu_x0 = ort.OrtValue.ortvalue_from_numpy(x0)
+cpu_x1 = ort.OrtValue.ortvalue_from_numpy(x1)
+dev_x0 = ort.OrtValue.ortvalue_from_shape_and_type(list(x0.shape), np.int8, memory_info=mi)
+dev_x1 = ort.OrtValue.ortvalue_from_shape_and_type(list(x1.shape), np.int8, memory_info=mi)
+dev_y0 = ort.OrtValue.ortvalue_from_shape_and_type(list(g0.shape), np.int8, memory_info=mi)
+dev_y1 = ort.OrtValue.ortvalue_from_shape_and_type(list(g1.shape), np.int8, memory_info=mi)
+ort.copy_tensors([cpu_x0, cpu_x1], [dev_x0, dev_x1])
+iob_a = sess_a.io_binding()
+iob_a.bind_ortvalue_input("X0", dev_x0)
+iob_a.bind_ortvalue_input("X1", dev_x1)
+iob_a.bind_ortvalue_output("Y0", dev_y0)
+iob_a.bind_ortvalue_output("Y1", dev_y1)
+sess_a.run_with_iobinding(iob_a)
+cpu_y0 = ort.OrtValue.ortvalue_from_shape_and_type(list(g0.shape), np.int8)
+cpu_y1 = ort.OrtValue.ortvalue_from_shape_and_type(list(g1.shape), np.int8)
+ort.copy_tensors([dev_y0, dev_y1], [cpu_y0, cpu_y1])
+assert np.array_equal(cpu_y0.numpy(), g0), "Part A IoBinding Y0 mismatch"
+assert np.array_equal(cpu_y1.numpy(), g1), "Part A IoBinding Y1 mismatch"
+
+prof_path = Path(sess_a.end_profiling())
+events = json.loads(prof_path.read_text(encoding="utf-8"))
+memcpy_cnt = sum(
+    1 for ev in events
+    if isinstance(ev, dict)
+    and ev.get("cat") == "Node"
+    and ev.get("args", {}).get("op_name") in ("MemcpyFromHost", "MemcpyToHost")
+)
+ep_ev_cnt = sum(
+    1 for ev in events
+    if isinstance(ev, dict)
+    and ev.get("cat") == "Node"
+    and ev.get("args", {}).get("op_name") == "EPContext"
+    and ev.get("args", {}).get("provider") == "LiteNPUExecutionProvider"
+)
+del cpu_x0, cpu_x1, dev_x0, dev_x1, dev_y0, dev_y1, cpu_y0, cpu_y1, iob_a, sess_a
+
+# Part B: 1-in / 1-out dynamic multi-tier [M=4, M=16] direct DEVICE_ONLY BO zero-copy
+so_b = ort.SessionOptions()
+so_b.add_provider_for_devices([ep_dev], {"device_uri": "mock://"})
+sess_b = ort.InferenceSession(model_b_p, sess_options=so_b)
+
+xm4 = np.load(xm4_p)
+gm4 = np.load(gm4_p)
+xm16 = np.load(xm16_p)
+gm16 = np.load(gm16_p)
+
+cpu_x4 = ort.OrtValue.ortvalue_from_numpy(xm4)
+cpu_x16 = ort.OrtValue.ortvalue_from_numpy(xm16)
+dev_x4 = ort.OrtValue.ortvalue_from_shape_and_type(list(xm4.shape), np.int8, memory_info=mi)
+dev_y4 = ort.OrtValue.ortvalue_from_shape_and_type(list(gm4.shape), np.int8, memory_info=mi)
+dev_x16 = ort.OrtValue.ortvalue_from_shape_and_type(list(xm16.shape), np.int8, memory_info=mi)
+dev_y16 = ort.OrtValue.ortvalue_from_shape_and_type(list(gm16.shape), np.int8, memory_info=mi)
+ort.copy_tensors([cpu_x4, cpu_x16], [dev_x4, dev_x16])
+
+iob_4 = sess_b.io_binding()
+iob_4.bind_ortvalue_input("X", dev_x4)
+iob_4.bind_ortvalue_output("Y", dev_y4)
+iob_16 = sess_b.io_binding()
+iob_16.bind_ortvalue_input("X", dev_x16)
+iob_16.bind_ortvalue_output("Y", dev_y16)
+
+sess_b.run_with_iobinding(iob_4)   # warmup M=4
+sess_b.run_with_iobinding(iob_16)  # warmup M=16
+lib.bo_cnt_reset()
+for _ in range(5):
+    sess_b.run_with_iobinding(iob_4)
+for _ in range(5):
+    sess_b.run_with_iobinding(iob_16)
+hb, cb, sb = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
+lib.bo_cnt_get(ctypes.byref(hb), ctypes.byref(cb), ctypes.byref(sb))
+
+cpu_y4 = ort.OrtValue.ortvalue_from_shape_and_type(list(gm4.shape), np.int8)
+cpu_y16 = ort.OrtValue.ortvalue_from_shape_and_type(list(gm16.shape), np.int8)
+ort.copy_tensors([dev_y4, dev_y16], [cpu_y4, cpu_y16])
+assert np.array_equal(cpu_y4.numpy(), gm4), "Part B M=4 Y mismatch"
+assert np.array_equal(cpu_y16.numpy(), gm16), "Part B M=16 Y mismatch"
+
+print("MULTI_IO_JSON:" + json.dumps({
+    "part_a": {"h2c": ha.value, "c2h": ca.value, "sync": sa.value, "memcpy_nodes": memcpy_cnt, "ep_events": ep_ev_cnt},
+    "part_b": {"h2c": hb.value, "c2h": cb.value, "sync": sb.value},
+}))
+del cpu_x4, cpu_x16, dev_x4, dev_y4, dev_x16, dev_y16, cpu_y4, cpu_y16, iob_4, iob_16, sess_b
+ort.unregister_execution_provider_library("LiteNPUExecutionProvider")
+''',
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            prev = env.get("LD_PRELOAD", "")
+            env["LD_PRELOAD"] = f"{interposer_so}:{prev}" if prev else str(interposer_so)
+            proc = subprocess.run(
+                [
+                    sys.executable, str(sub_py),
+                    str(self.ep_so.resolve()), str(ep_onnx), str(tier_onnx), str(td / "prof_a"),
+                    str(td / "x0.npy"), str(td / "x1.npy"), str(td / "g0.npy"), str(td / "g1.npy"),
+                    str(td / "xm4.npy"), str(td / "gm4.npy"), str(td / "xm16.npy"), str(td / "gm16.npy"),
+                ],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            lines = [ln[len("MULTI_IO_JSON:"):] for ln in proc.stdout.splitlines() if ln.startswith("MULTI_IO_JSON:")]
+            self.assertEqual(len(lines), 1, proc.stdout)
+            stats = json.loads(lines[0])
+            part_a = stats["part_a"]
+            part_b = stats["part_b"]
+            self.assertEqual(part_a["memcpy_nodes"], 0, f"Part A expected 0 MemcpyFromHost/ToHost nodes: {part_a}")
+            self.assertGreaterEqual(part_a["ep_events"], 1, f"Part A expected >=1 EPContext event: {part_a}")
+            self.assertEqual(part_a["c2h"], 0, f"Part A expected 0 bo_read ping-pong: {part_a}")
+            self.assertEqual(part_b["h2c"], 0, f"Part B multi-tier direct BO had non-zero H2C: {part_b}")
+            self.assertEqual(part_b["c2h"], 0, f"Part B multi-tier direct BO had non-zero C2H: {part_b}")
+            self.assertEqual(part_b["sync"], 0, f"Part B multi-tier direct BO had non-zero sync: {part_b}")
+
+    # 12. Per-Session BO Pool Reuse, Safety, Double-Free, Shrink & Deferred Isolation -------------
+
+    def test_12_per_session_bo_pool_reuse_safety_and_shrink(self) -> None:
+        with tempfile.TemporaryDirectory(dir=str(_TEST_TMP_ROOT)) as td_str:
+            td = Path(td_str)
+            probe_c = td / "bo_pool_probe.c"
+            probe_bin = td / "bo_pool_probe"
+            probe_c.write_text(
+                r'''
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <onnxruntime_c_api.h>
+#include "litenpu.h"
+#include "litenpu_ort_ep_alloc.h"
+#include "litenpu_ort_shared_core.h"
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "FAIL [%d]: %s\n", __LINE__, (msg)); return 1; } } while (0)
+
+struct OrtStatus { OrtErrorCode code; char msg[256]; };
+struct OrtMemoryDevice { OrtMemoryInfoDeviceType dt; OrtDeviceMemoryType mt; uint32_t vid; uint32_t did; };
+struct OrtMemoryInfo { char name[64]; OrtAllocatorType at; size_t align; struct OrtMemoryDevice dev; };
+
+static OrtApi g_ort_api;
+static OrtStatus *ORT_API_CALL s_status(OrtErrorCode c, const char *m) {
+    OrtStatus *s = (OrtStatus *)calloc(1u, sizeof(*s));
+    if (s) { s->code = c; (void)snprintf(s->msg, sizeof(s->msg), "%s", m ? m : ""); }
+    return s;
+}
+static void ORT_API_CALL s_rel_status(OrtStatus *s) { free(s); }
+static OrtStatus *ORT_API_CALL s_create_mi(const char *n, enum OrtMemoryInfoDeviceType dt, uint32_t vid, int32_t did,
+    enum OrtDeviceMemoryType mt, size_t al, enum OrtAllocatorType at, OrtMemoryInfo **out) {
+    OrtMemoryInfo *mi = (OrtMemoryInfo *)calloc(1u, sizeof(*mi));
+    (void)snprintf(mi->name, sizeof(mi->name), "%s", n ? n : "");
+    mi->at = at; mi->align = al; mi->dev.dt = dt; mi->dev.mt = mt; mi->dev.vid = vid; mi->dev.did = (uint32_t)did;
+    *out = mi; return NULL;
+}
+static void ORT_API_CALL s_rel_mi(OrtMemoryInfo *mi) { free(mi); }
+static OrtStatus *ORT_API_CALL s_mi_name(const OrtMemoryInfo *p, const char **o) { *o = p->name; return NULL; }
+static OrtStatus *ORT_API_CALL s_mi_id(const OrtMemoryInfo *p, int *o) { *o = (int)p->dev.did; return NULL; }
+static OrtStatus *ORT_API_CALL s_mi_type(const OrtMemoryInfo *p, OrtAllocatorType *o) { *o = p->at; return NULL; }
+static void ORT_API_CALL s_mi_dt(const OrtMemoryInfo *p, OrtMemoryInfoDeviceType *o) { *o = p->dev.dt; }
+static OrtDeviceMemoryType ORT_API_CALL s_mi_mt(const OrtMemoryInfo *p) { return p->dev.mt; }
+static uint32_t ORT_API_CALL s_mi_vid(const OrtMemoryInfo *p) { return p->dev.vid; }
+static OrtStatus *ORT_API_CALL s_cmp_mi(const OrtMemoryInfo *a, const OrtMemoryInfo *b, int *o) {
+    *o = (strcmp(a->name, b->name) == 0 && a->align == b->align && a->dev.vid == b->dev.vid) ? 0 : 1;
+    return NULL;
+}
+
+static void resolve_mock_uri(void *ctx, char *uri_out, size_t cap, uint32_t *mask_out) {
+    (void)ctx;
+    (void)snprintf(uri_out, cap, "mock://");
+    if (mask_out) *mask_out = 0u;
+}
+
+int main(void) {
+    OrtAllocator *sess_alloc = NULL;
+    OrtAllocator *def_alloc = NULL;
+    OrtStatus *st = NULL;
+    void *p1, *p2, *p3, *d1;
+    litenpu_ort_bo_token_t t1, t2, t3;
+
+    memset(&g_ort_api, 0, sizeof(g_ort_api));
+    g_ort_api.CreateStatus = s_status;
+    g_ort_api.ReleaseStatus = s_rel_status;
+    g_ort_api.CreateMemoryInfo_V2 = s_create_mi;
+    g_ort_api.ReleaseMemoryInfo = s_rel_mi;
+    g_ort_api.MemoryInfoGetName = s_mi_name;
+    g_ort_api.MemoryInfoGetId = s_mi_id;
+    g_ort_api.MemoryInfoGetType = s_mi_type;
+    g_ort_api.MemoryInfoGetDeviceType = s_mi_dt;
+    g_ort_api.MemoryInfoGetDeviceMemType = s_mi_mt;
+    g_ort_api.MemoryInfoGetVendorId = s_mi_vid;
+    g_ort_api.CompareMemoryInfo = s_cmp_mi;
+
+    CHECK(litenpu_ort_core_device_open_count() == 0u, "initial open_count == 0");
+
+    /* 1. Per-session allocator pools freed BOs safely */
+    st = litenpu_ort_ep_allocator_create(&g_ort_api, NULL, NULL, "mock://", 0u, &sess_alloc);
+    CHECK(st == NULL && sess_alloc != NULL, "create session allocator");
+
+    p1 = sess_alloc->Alloc(sess_alloc, 4096u);
+    CHECK(p1 != NULL, "p1 alloc");
+    CHECK(litenpu_ort_ep_bo_resolve(p1, &t1) == 1 && t1.bo != NULL, "p1 resolve");
+
+    /* Free must immediately unregister p1 so resolve(p1)==0 and double-Free is a safe no-op */
+    sess_alloc->Free(sess_alloc, p1);
+    CHECK(litenpu_ort_ep_bo_resolve(p1, &t2) == 0, "freed p1 must not resolve");
+    sess_alloc->Free(sess_alloc, p1); /* double-free safety */
+    CHECK(litenpu_ort_ep_bo_resolve(p1, &t2) == 0, "double-freed p1 must not resolve");
+
+    /* Exact-size re-alloc hits pool: same underlying BO pointer, fresh monotonic handle != p1 */
+    p2 = sess_alloc->Alloc(sess_alloc, 4096u);
+    CHECK(p2 != NULL && p2 != p1, "p2 must get fresh monotonic handle");
+    CHECK(litenpu_ort_ep_bo_resolve(p2, &t2) == 1, "p2 resolve");
+    CHECK(t2.bo == t1.bo, "p2 must reuse exact pooled DEVICE_ONLY BO");
+
+    /* Free + Shrink drains pool, so next Alloc allocates a new BO */
+    sess_alloc->Free(sess_alloc, p2);
+    CHECK(litenpu_ort_ep_bo_resolve(p2, &t3) == 0, "freed p2 must not resolve");
+    st = sess_alloc->Shrink(sess_alloc);
+    CHECK(st == NULL, "Shrink ok");
+
+    p3 = sess_alloc->Alloc(sess_alloc, 4096u);
+    CHECK(p3 != NULL && p3 != p2, "p3 alloc after Shrink");
+    CHECK(litenpu_ort_ep_bo_resolve(p3, &t3) == 1, "p3 resolve");
+    sess_alloc->Free(sess_alloc, p3);
+    litenpu_ort_ep_allocator_destroy(sess_alloc);
+    CHECK(litenpu_ort_core_device_open_count() == 0u, "session allocator destroy releases device");
+
+    /* 2. Deferred factory allocator NEVER pools and releases device immediately when live_allocs==0 */
+    st = litenpu_ort_ep_allocator_create_deferred(&g_ort_api, NULL, NULL, resolve_mock_uri, NULL, &def_alloc);
+    CHECK(st == NULL && def_alloc != NULL, "create deferred allocator");
+    CHECK(litenpu_ort_core_device_open_count() == 0u, "deferred opens lazily");
+    d1 = def_alloc->Alloc(def_alloc, 4096u);
+    CHECK(d1 != NULL && litenpu_ort_core_device_open_count() == 1u, "deferred opens on first alloc");
+    def_alloc->Free(def_alloc, d1);
+    CHECK(litenpu_ort_ep_bo_resolve(d1, &t3) == 0, "deferred freed handle unregistered");
+    CHECK(litenpu_ort_core_device_open_count() == 0u, "deferred releases device immediately when live_allocs==0");
+    litenpu_ort_ep_allocator_destroy(def_alloc);
+    CHECK(litenpu_ort_core_device_open_count() == 0u, "final open_count == 0");
+
+    printf("BO_POOL_PROBE_OK\n");
+    return 0;
+}
+''',
+                encoding="utf-8",
+            )
+            assert self.ort_include_dir is not None
+            comp = subprocess.run(
+                [
+                    self.cc,
+                    "-std=gnu99",
+                    "-D_DEFAULT_SOURCE",
+                    "-D_POSIX_C_SOURCE=200809L",
+                    "-Wall", "-Wextra", "-Werror",
+                    "-O1", "-g",
+                    "-fsanitize=address,undefined",
+                    "-fno-omit-frame-pointer",
+                    "-DLITENPU_ORT_BUILD_PLUGIN_EP=1",
+                    f"-I{_REPO_ROOT / 'driver' / 'include'}",
+                    f"-I{_REPO_ROOT / 'adapters' / 'onnxruntime'}",
+                    f"-I{self.ort_include_dir}",
+                    str(probe_c),
+                    str(_REPO_ROOT / "adapters" / "onnxruntime" / "litenpu_ort_ep_alloc.c"),
+                    str(_REPO_ROOT / "adapters" / "onnxruntime" / "litenpu_ort_custom_op.c"),
+                    str(_REPO_ROOT / "adapters" / "onnxruntime" / "litenpu_ort_ep_context.c"),
+                    f"-L{_WORK_DIR}",
+                    f"-Wl,-rpath,{_WORK_DIR}",
+                    "-llitenpu",
+                    "-pthread",
+                    "-lm",
+                    "-o",
+                    str(probe_bin),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(comp.returncode, 0, f"BO pool probe compile failed:\n{comp.stderr}")
+            env = os.environ.copy()
+            env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1:halt_on_error=1"
+            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
+            run = subprocess.run([str(probe_bin)], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, f"BO pool probe failed:\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}")
+            self.assertIn("BO_POOL_PROBE_OK", run.stdout)
+            self.assertNotIn("Sanitizer", run.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

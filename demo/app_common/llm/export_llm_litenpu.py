@@ -679,6 +679,9 @@ def _add_per_token_unit_norm(
     return f"{prefix}_u", f"{prefix}_alpha"
 
 
+_INT64_MAX = 9223372036854775807
+
+
 def build_stateful_llm_onnx(
     store: SafeTensorsStore,
     cfg: LlmConfig,
@@ -690,6 +693,7 @@ def build_stateful_llm_onnx(
     block_size: int = 32,
     lm_head_pkg: dict[str, Any] | None = None,
     lm_head_out_scale: float | None = None,
+    slice_lm_head_last_token: bool = True,
 ) -> onnx.ModelProto:
     """Assemble the top-level stateful KV-cache ONNX model with per-token dynamic W4A8 islands."""
     nodes: list[onnx.NodeProto] = []
@@ -699,8 +703,10 @@ def build_stateful_llm_onnx(
         helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["B", "S"]),
         helper.make_tensor_value_info("position_ids", TensorProto.INT64, ["B", "S"]),
     ]
+    lm_head_last_token_sliced = bool(slice_lm_head_last_token and lm_head_dtype != "w4")
+    logits_seq_dim: int | str = 1 if lm_head_last_token_sliced else "S"
     outputs: list[onnx.ValueInfoProto] = [
-        helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["B", "S", cfg.vocab_size]),
+        helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["B", logits_seq_dim, cfg.vocab_size]),
     ]
 
     q_dim = cfg.num_attention_heads * cfg.head_dim
@@ -939,8 +945,25 @@ def build_stateful_llm_onnx(
         h_cur = h_next
 
     # Final RMSNorm + LM Head
+    h_for_final_norm = h_cur
+    if lm_head_last_token_sliced:
+        inits.extend([
+            numpy_helper.from_array(np.array([-1], dtype=np.int64), "__lnpu_lm_slice_starts"),
+            numpy_helper.from_array(np.array([_INT64_MAX], dtype=np.int64), "__lnpu_lm_slice_ends"),
+            numpy_helper.from_array(np.array([1], dtype=np.int64), "__lnpu_lm_slice_axes"),
+        ])
+        nodes.append(
+            helper.make_node(
+                "Slice",
+                [h_cur, "__lnpu_lm_slice_starts", "__lnpu_lm_slice_ends", "__lnpu_lm_slice_axes"],
+                ["__lnpu_lm_slice_out"],
+                name="__lnpu_lm_head_last_token_slice",
+            )
+        )
+        h_for_final_norm = "__lnpu_lm_slice_out"
+
     final_norm_w = store.get_f32("model.norm.weight")
-    h_norm = _add_rmsnorm_opset17(nodes, inits, h_cur, final_norm_w, cfg.rms_norm_eps, "final_norm")
+    h_norm = _add_rmsnorm_opset17(nodes, inits, h_for_final_norm, final_norm_w, cfg.rms_norm_eps, "final_norm")
 
     if lm_head_dtype == "w4":
         if lm_head_pkg is None or not isinstance(lm_head_pkg.get("attrs"), dict):
@@ -1046,6 +1069,7 @@ def export_llm_bundle(
     max_layers: int | None = None,
     max_seq_len: int = 2048,
     lm_head_dtype: str = "fp16",
+    slice_lm_head_last_token: bool = True,
     workers: int = 4,
     repo_id: str | None = None,
     parallel_profile: str | None = None,
@@ -1053,7 +1077,7 @@ def export_llm_bundle(
     hw_dir: Path | str | None = None,
     policy_path: Path | str | None = None,
     output_format: str = "custom_op",
-    ep_embed_mode: int = 1,
+    ep_embed_mode: int = 0,
 ) -> dict[str, Any]:
     """Export a HuggingFace safetensors LLM directory into a LiteNPU ORT bundle."""
     t0 = time.monotonic()
@@ -1347,6 +1371,7 @@ def export_llm_bundle(
             block_size=eff_bs,
             lm_head_pkg=lm_head_compiled,
             lm_head_out_scale=lm_head_out_scale,
+            slice_lm_head_last_token=slice_lm_head_last_token,
         )
 
     wrapper_fusion_stats: dict[str, int] | None = None
@@ -1384,6 +1409,14 @@ def export_llm_bundle(
     genai_cfg = build_genai_config_dict(onnx_path, asdict(cfg), max_seq_len=eff_max_seq_len)
     (out_dir / "genai_config.json").write_text(json.dumps(genai_cfg, indent=2), encoding="utf-8")
 
+    lm_head_last_token_sliced = bool(slice_lm_head_last_token and lm_head_dtype != "w4")
+    lm_head_slice_note: str | None = None
+    if slice_lm_head_last_token:
+        if lm_head_dtype == "w4":
+            lm_head_slice_note = "skipped: lm_head_dtype='w4' (only applies to retained host lm_head)"
+        else:
+            lm_head_slice_note = "sliced before final_norm -> lm_head (MatMul)"
+
     manifest: dict[str, Any] = {
         "schema_version": 2,
         "architecture": "per_token_dynamic_w4a8_4island",
@@ -1401,6 +1434,7 @@ def export_llm_bundle(
         "smooth_alpha": float(smooth_alpha),
         "lm_head_dtype": lm_head_dtype,
         "lm_head_offloaded": bool(lm_head_manifest is not None),
+        "lm_head_last_token_sliced": bool(lm_head_last_token_sliced),
         "parallel_profile": par_prof.name,
         "target_cores": int(eff_cores),
         "sharded_islands": int(sharded_island_count),
@@ -1422,6 +1456,8 @@ def export_llm_bundle(
         "export_elapsed_s": round(time.monotonic() - t0, 2),
         "layers": layer_stats,
     }
+    if lm_head_slice_note is not None:
+        manifest["lm_head_last_token_slice_note"] = lm_head_slice_note
     if resolved_tiers is not None:
         manifest["prefill_m_tiers"] = [int(m) for m in resolved_tiers]
     if enable_wrapper_fusion and wrapper_fusion_stats is not None:
@@ -1473,7 +1509,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help=(
-            "Opt-in comma-separated sorted prefill M tiers (e.g. 8,16,32; default cap <=4 total tiers "
+            "Opt-in comma-separated sorted prefill M tiers (recommended for production multi-length "
+            "LLM serving: --prefill-m-tiers 8,16,32 or 1,8,16,32; default cap <=4 total tiers "
             "including M=1; unset preserves legacy single --prefill-m export)."
         ),
     )
@@ -1557,15 +1594,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="slice_lm_head_last_token",
         action="store_true",
         help=(
-            "In ONNX rewrite mode with --lm-head-dtype keep, insert a last-token Slice "
-            "([B, S, H] -> [B, 1, H]) before the retained host lm_head (default: enabled)."
+            "When retaining a host lm_head (--lm-head-dtype fp16 for safetensors or keep for ONNX "
+            "rewrite), insert a last-token Slice ([B, S, H] -> [B, 1, H]) before final_norm / "
+            "lm_head (default: enabled)."
         ),
     )
     p.add_argument(
         "--no-slice-lm-head-last-token",
         dest="slice_lm_head_last_token",
         action="store_false",
-        help="Disable automatic last-token Slice insertion before retained host lm_head in ONNX rewrite mode.",
+        help="Disable automatic last-token Slice insertion before retained host lm_head.",
     )
     p.set_defaults(enable_wrapper_fusion=True, slice_lm_head_last_token=True)
     p.add_argument("--max-layers", type=int, default=None, help="Optional layer cap for fast smoke tests.")
@@ -1592,8 +1630,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--ep-embed-mode",
         type=int,
         choices=(0, 1),
-        default=1,
-        help="EPContext payload mode when --output-format=epcontext: 1=embedded raw bytes (default), 0=relative sidecar.",
+        default=0,
+        help="EPContext payload mode when --output-format=epcontext: 0=relative sidecar (default for LLM bundles), 1=embedded raw bytes.",
     )
     p.add_argument("--workers", type=int, default=4, help="Parallel island compile workers (default: 4).")
     return p.parse_args(argv)
@@ -1676,6 +1714,7 @@ def main(argv: list[str] | None = None) -> int:
         max_layers=args.max_layers,
         max_seq_len=args.max_seq_len,
         lm_head_dtype="w4" if args.lm_head_dtype == "w4" else "fp16",
+        slice_lm_head_last_token=args.slice_lm_head_last_token,
         workers=args.workers,
         repo_id=args.hf_repo,
         parallel_profile=args.parallel_profile,

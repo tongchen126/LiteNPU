@@ -2311,6 +2311,127 @@ class TestStage3AEpContextC99(unittest.TestCase):
         abs_findings = check_layers.find_absolute_paths_in_text(raw_text, "sdk_gate_decision.json")
         self.assertEqual(abs_findings, [], f"Hardcoded absolute paths found in sdk_gate_decision.json: {abs_findings}")
 
+    # 9. Slice-by-8 CRC32 & Stateless HW SHA-256 Parity, Zero Globals & ISA Confinement -----------
+
+    def test_09_slice_by_8_crc32_and_shani_sha256_parity_and_confinement(self) -> None:
+        import ctypes
+        import platform
+
+        obj_hw = _WORK_DIR / "epc_opt_hw.o"
+        obj_sw = _WORK_DIR / "epc_opt_sw.o"
+        so_hw = _WORK_DIR / "libepc_opt_hw.so"
+        so_sw = _WORK_DIR / "libepc_opt_sw.so"
+
+        base_flags = [
+            self.gcc,
+            "-std=c99",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pedantic",
+            "-O2",
+            f"-I{_REPO_ROOT / 'driver' / 'include'}",
+        ]
+        for out_obj, extra in ((obj_hw, []), (obj_sw, ["-DEPC_DISABLE_HW_SHA256=1"])):
+            c = subprocess.run(
+                [*base_flags, *extra, "-c", str(_EPC_SRC), "-o", str(out_obj)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(c.returncode, 0, f"Compile failed ({out_obj.name}):\n{c.stderr}")
+
+        # Verify ZERO mutable global symbols (.bss / .data / common) in the compiled object.
+        nm_bin = shutil.which("nm")
+        if nm_bin:
+            nm_out = subprocess.check_output([nm_bin, str(obj_hw)], text=True)
+            mutable_syms = [
+                ln for ln in nm_out.splitlines()
+                if len(ln.split()) >= 2 and ln.split()[-2] in ("B", "b", "D", "d", "C", "c")
+            ]
+            self.assertEqual(mutable_syms, [], f"Mutable globals found in litenpu_ort_ep_context.o: {mutable_syms}")
+
+        # On x86_64/i386, verify SHA-NI mnemonics are strictly confined to epc_sha256_compress_shani.
+        objdump_bin = shutil.which("objdump")
+        arch = platform.machine().lower()
+        if objdump_bin and arch in ("x86_64", "amd64", "i386", "i686"):
+            dis = subprocess.check_output([objdump_bin, "-dr", str(obj_hw)], text=True)
+            cur_fn = None
+            sha_fns: set[str] = set()
+            sha_insns = 0
+            for ln in dis.splitlines():
+                if ln.endswith(">:"):
+                    cur_fn = ln.split("<", 1)[1].split(">", 1)[0]
+                elif "\t" in ln:
+                    parts = ln.split("\t")
+                    if len(parts) >= 3 and parts[2].strip():
+                        mnem = parts[2].strip().split()[0]
+                        if mnem.startswith("sha256"):
+                            sha_fns.add(str(cur_fn))
+                            sha_insns += 1
+            self.assertGreater(sha_insns, 0, "Expected SHA-NI mnemonics in epc_sha256_compress_shani")
+            self.assertEqual(
+                sha_fns,
+                {"epc_sha256_compress_shani"},
+                f"SHA-NI mnemonics leaked outside target-attributed helper: {sha_fns}",
+            )
+
+        # Build HW and scalar DSOs and verify bit-exact parity across edge sizes + real v6 pkg.
+        for out_so, extra in ((so_hw, []), (so_sw, ["-DEPC_DISABLE_HW_SHA256=1"])):
+            c = subprocess.run(
+                [*base_flags, "-shared", "-fPIC", *extra, str(_EPC_SRC), "-o", str(out_so)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(c.returncode, 0, f"DSO build failed ({out_so.name}):\n{c.stderr}")
+
+        lib_hw = ctypes.CDLL(str(so_hw.resolve()))
+        lib_sw = ctypes.CDLL(str(so_sw.resolve()))
+        for lib in (lib_hw, lib_sw):
+            lib.litenpu_epc_crc32.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            lib.litenpu_epc_crc32.restype = ctypes.c_uint32
+            lib.litenpu_epc_sha256.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+            lib.litenpu_epc_sha256.restype = None
+
+        rng = random.Random(20260919)
+        test_payloads: list[tuple[str, bytes]] = [
+            (f"sz_{sz}", bytes(rng.getrandbits(8) for _ in range(sz)))
+            for sz in (0, 1, 7, 8, 9, 15, 55, 56, 63, 64, 65, 119, 120, 127, 128, 129, 4097, 131072)
+        ]
+        test_payloads.append(("v6_pkg", self.v6_pkg))
+
+        for label, payload in test_payloads:
+            exp_crc = _crc32_u32(payload)
+            exp_sha = hashlib.sha256(payload).digest()
+            ptr = payload if len(payload) > 0 else None
+            for tag, lib in (("hw", lib_hw), ("sw", lib_sw)):
+                got_crc = int(lib.litenpu_epc_crc32(ptr, len(payload)))
+                self.assertEqual(got_crc, exp_crc, f"{tag} CRC32 mismatch on {label}")
+                out_buf = ctypes.create_string_buffer(32)
+                lib.litenpu_epc_sha256(ptr, len(payload), out_buf)
+                self.assertEqual(out_buf.raw, exp_sha, f"{tag} SHA-256 mismatch on {label}")
+
+        # Verify tamper detection remains strictly enforced (header, body CRC/SHA, and blob).
+        tamper_hdr = bytearray(self.embedded_env)
+        tamper_hdr[12] ^= 0x01
+        rc_h, valid_h = self._parse_rc(bytes(tamper_hdr), name="tamper_opt_hdr.epc")
+        self.assertEqual(rc_h, epc.EPC_ERR_HEADER_CRC)
+        self.assertEqual(valid_h, 0)
+
+        tamper_body_sha = bytearray(self.embedded_env)
+        tamper_body_sha[-1] ^= 0x01
+        struct.pack_into(
+            "<I",
+            tamper_body_sha,
+            epc.EPC_ENVELOPE_HEADER_OFF_PAYLOAD_CRC32,
+            _crc32_u32(bytes(tamper_body_sha[epc.EPC_HEADER_BYTES :])),
+        )
+        _recompute_header_crc(tamper_body_sha)
+        rc_s, valid_s = self._parse_rc(bytes(tamper_body_sha), name="tamper_opt_sha.epc")
+        self.assertEqual(rc_s, epc.EPC_ERR_PAYLOAD_SHA256)
+        self.assertEqual(valid_s, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
