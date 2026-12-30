@@ -47,7 +47,7 @@ from pathlib import Path
 import shutil
 import sys
 import time
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import onnx
@@ -1288,6 +1288,739 @@ def _calibrate_via_ort_taps(
 
 
 # --------------------------------------------------------------------------- #
+# Post-Rewrite Redundant Cast Folding (SW1.3) & LM-Head Last-Token Slice (SW2.1)
+# --------------------------------------------------------------------------- #
+
+_LOSSLESS_ROUNDTRIP_CAST_PAIRS: frozenset[tuple[int, int]] = frozenset({
+    (int(TensorProto.FLOAT16), int(TensorProto.FLOAT)),
+    (int(TensorProto.BFLOAT16), int(TensorProto.FLOAT)),
+    (int(TensorProto.FLOAT16), int(TensorProto.DOUBLE)),
+    (int(TensorProto.BFLOAT16), int(TensorProto.DOUBLE)),
+    (int(TensorProto.FLOAT), int(TensorProto.DOUBLE)),
+})
+
+_TYPE_PRESERVING_ALL_OUTS_OPS: frozenset[str] = frozenset({
+    "Abs",
+    "Neg",
+    "Exp",
+    "Log",
+    "Sqrt",
+    "Reciprocal",
+    "Sin",
+    "Cos",
+    "Tanh",
+    "Erf",
+    "Floor",
+    "Ceil",
+    "Round",
+    "Clip",
+    "Sigmoid",
+    "Relu",
+    "Silu",
+    "Gelu",
+    "FastGelu",
+    "QuickGelu",
+    "Softplus",
+    "Softmax",
+    "LogSoftmax",
+    "LeakyRelu",
+    "Elu",
+    "HardSigmoid",
+    "HardSwish",
+    "Identity",
+    "Add",
+    "Sub",
+    "Mul",
+    "Div",
+    "Pow",
+    "Max",
+    "Min",
+    "Mod",
+    "Sum",
+    "Mean",
+    "CumSum",
+    "Trilu",
+    "MatMul",
+    "Gemm",
+    "MatMulNBits",
+    "ReduceMax",
+    "ReduceMin",
+    "ReduceSum",
+    "ReduceMean",
+    "ReduceProd",
+    "ReduceL1",
+    "ReduceL2",
+    "ReduceLogSum",
+    "ReduceLogSumExp",
+    "ReduceSumSquare",
+    "Reshape",
+    "Transpose",
+    "Slice",
+    "Squeeze",
+    "Unsqueeze",
+    "Flatten",
+    "Expand",
+    "Tile",
+    "Pad",
+    "Split",
+    "Concat",
+    "Gather",
+    "GatherElements",
+    "GatherND",
+    "ScatterElements",
+    "ScatterND",
+    "Resize",
+    "DepthToSpace",
+    "SpaceToDepth",
+    "ReverseSequence",
+})
+
+_TYPE_PRESERVING_OUT0_OPS: frozenset[str] = frozenset({
+    "SimplifiedLayerNormalization",
+    "RMSNormalization",
+    "LayerNormalization",
+    "Dropout",
+    "TopK",
+    "RotaryEmbedding",
+    "GroupQueryAttention",
+    "MultiHeadAttention",
+    "CausalConvWithState",
+    "LinearAttention",
+})
+
+_INT64_OUT_OPS: frozenset[str] = frozenset({
+    "Shape",
+    "Size",
+    "ArgMax",
+    "ArgMin",
+    "NonZero",
+})
+
+_BOOL_OUT_OPS: frozenset[str] = frozenset({
+    "Equal",
+    "Less",
+    "Greater",
+    "LessOrEqual",
+    "GreaterOrEqual",
+    "Not",
+    "And",
+    "Or",
+    "Xor",
+    "IsNaN",
+    "IsInf",
+})
+
+_HOISTABLE_LM_NORM_OPS: frozenset[str] = frozenset({
+    "SimplifiedLayerNormalization",
+    "RMSNormalization",
+    "LayerNormalization",
+})
+
+_HOISTABLE_PRE_LM_OPS: frozenset[str] = _HOISTABLE_LM_NORM_OPS | {"Cast"}
+
+_INT64_MAX = 9223372036854775807
+
+
+def _collect_nested_subgraph_inputs(graph: onnx.GraphProto) -> set[str]:
+    """Return all tensor names referenced inside nested node `GRAPH`/`GRAPHS` attributes."""
+    used: set[str] = set()
+    for nd in graph.node:
+        for attr in nd.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                used.update(_collect_subgraph_inputs(attr.g))
+            elif attr.type == onnx.AttributeProto.GRAPHS:
+                for sg in attr.graphs:
+                    used.update(_collect_subgraph_inputs(sg))
+    return used
+
+
+def _constant_node_elem_type(nd: onnx.NodeProto) -> int | None:
+    for a in nd.attribute:
+        if a.name == "value" and a.type == onnx.AttributeProto.TENSOR and a.t.data_type:
+            return int(a.t.data_type)
+        if a.name in ("value_float", "value_floats"):
+            return int(TensorProto.FLOAT)
+        if a.name in ("value_int", "value_ints"):
+            return int(TensorProto.INT64)
+        if a.name in ("value_string", "value_strings"):
+            return int(TensorProto.STRING)
+    return None
+
+
+def _infer_graph_elem_types(
+    graph: onnx.GraphProto,
+    known_elem_types: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """Propagate known tensor element types through inputs, initializers, Casts, and type-preserving ops."""
+    dt: dict[str, int] = {}
+    for vi in list(graph.input) + list(graph.output) + list(graph.value_info):
+        if vi.name and vi.type.HasField("tensor_type") and vi.type.tensor_type.elem_type:
+            dt[vi.name] = int(vi.type.tensor_type.elem_type)
+    for t in graph.initializer:
+        if t.name and t.data_type:
+            dt[t.name] = int(t.data_type)
+    if known_elem_types is not None:
+        for k, v in known_elem_types.items():
+            if k and v:
+                dt.setdefault(str(k), int(v))
+
+    for nd in graph.node:
+        op = nd.op_type
+        if op == "Cast":
+            to_dt = _get_int_attr(nd, "to", 0)
+            if to_dt and nd.output and nd.output[0]:
+                dt[nd.output[0]] = to_dt
+        elif op == "Constant":
+            c_dt = _constant_node_elem_type(nd)
+            if c_dt and nd.output and nd.output[0]:
+                dt[nd.output[0]] = c_dt
+        elif op == "ConstantOfShape":
+            if nd.output and nd.output[0]:
+                c_dt = _constant_node_elem_type(nd) or int(TensorProto.FLOAT)
+                dt.setdefault(nd.output[0], c_dt)
+        elif op in _INT64_OUT_OPS:
+            if nd.output and nd.output[0]:
+                dt.setdefault(nd.output[0], int(TensorProto.INT64))
+        elif op in _BOOL_OUT_OPS:
+            if nd.output and nd.output[0]:
+                dt.setdefault(nd.output[0], int(TensorProto.BOOL))
+        elif nd.domain == LITENPU_CUSTOM_OP_DOMAIN and op == LITENPU_CUSTOM_OP_NAME:
+            has_wf = any(a.name == "wrapper_fusion_version" for a in nd.attribute)
+            out_casts = _get_ints_attr(nd, "wrapper_out_casts") if has_wf else None
+            uni_cast = _get_int_attr(nd, "wrapper_out_cast", 0) if has_wf else 0
+            for j, o_nm in enumerate(nd.output):
+                if not o_nm:
+                    continue
+                if has_wf:
+                    if out_casts is not None and j < len(out_casts):
+                        c_dt = int(out_casts[j])
+                    else:
+                        c_dt = uni_cast if uni_cast > 0 else 0
+                    dt[o_nm] = c_dt if c_dt > 0 else int(TensorProto.FLOAT)
+                else:
+                    dt[o_nm] = int(TensorProto.FLOAT)
+        elif op == "Where":
+            if len(nd.input) >= 2 and nd.output and nd.output[0]:
+                in_dt = dt.get(nd.input[1]) or (dt.get(nd.input[2]) if len(nd.input) >= 3 else None)
+                if in_dt:
+                    dt.setdefault(nd.output[0], in_dt)
+        elif op == "SkipSimplifiedLayerNormalization":
+            if nd.input and nd.input[0] in dt:
+                in_dt = dt[nd.input[0]]
+                if len(nd.output) >= 1 and nd.output[0]:
+                    dt.setdefault(nd.output[0], in_dt)
+                if len(nd.output) >= 4 and nd.output[3]:
+                    dt.setdefault(nd.output[3], in_dt)
+        elif op in _TYPE_PRESERVING_ALL_OUTS_OPS:
+            if nd.input and nd.input[0] in dt:
+                in_dt = dt[nd.input[0]]
+                for o_nm in nd.output:
+                    if o_nm:
+                        dt.setdefault(o_nm, in_dt)
+        elif op in _TYPE_PRESERVING_OUT0_OPS:
+            if nd.input and nd.input[0] in dt and nd.output and nd.output[0]:
+                dt.setdefault(nd.output[0], dt[nd.input[0]])
+    return dt
+
+
+def _rewrite_graph_nodes_and_inputs(
+    graph: onnx.GraphProto,
+    removed_indices: set[int],
+    repl: Mapping[str, str],
+) -> None:
+    def _resolve(name: str) -> str:
+        cur = name
+        seen: set[str] = set()
+        while cur in repl and cur not in seen:
+            seen.add(cur)
+            cur = repl[cur]
+        return cur
+
+    kept: list[onnx.NodeProto] = []
+    for idx, nd in enumerate(graph.node):
+        if idx in removed_indices:
+            continue
+        if repl:
+            for i_idx, inp in enumerate(nd.input):
+                if inp and inp in repl:
+                    nd.input[i_idx] = _resolve(inp)
+        kept.append(nd)
+    graph.ClearField("node")
+    graph.node.extend(kept)
+
+
+def _fold_redundant_casts(
+    graph: onnx.GraphProto,
+    *,
+    known_elem_types: Mapping[str, int] | None = None,
+) -> dict[str, int]:
+    """Deterministically eliminate safe redundant `Cast` nodes in `graph` (SW1.3).
+
+    Folds ONLY mathematically exact, bit-preserving patterns:
+      1. Identity `Cast(T -> T)` (when output is not a graph output / subgraph ref).
+      2. Redundant fan-out duplicate `Cast(x, to=T)` (keeps earliest topological
+         `Cast`, rewires non-graph-output duplicates to reuse its output).
+      3. Lossless round-trip `Cast(T0 -> T1) -> Cast(T1 -> T0)` where `(T0, T1)`
+         is strictly lossless (`FP16->FP32->FP16`, `BF16->FP32->BF16`, or
+         widening to `DOUBLE` and back), the intermediate tensor has no other
+         consumers and is not a graph output, and the final output is not a graph
+         output.
+
+    NEVER folds lossy narrowing round-trips such as `FP32 -> FP16 -> FP32`.
+    """
+    graph_outputs = {o.name for o in graph.output if o.name}
+    subgraph_refs = _collect_nested_subgraph_inputs(graph)
+    pinned_outputs = graph_outputs | subgraph_refs
+
+    counts = {"identity": 0, "roundtrip": 0, "dedup": 0}
+
+    while True:
+        elem_types = _infer_graph_elem_types(graph, known_elem_types=known_elem_types)
+
+        # Pass A: Identity Cast(T -> T).
+        id_removed: set[int] = set()
+        id_repl: dict[str, str] = {}
+        for idx, nd in enumerate(graph.node):
+            if nd.op_type != "Cast" or len(nd.input) != 1 or len(nd.output) != 1:
+                continue
+            x_in, y_out = nd.input[0], nd.output[0]
+            if not x_in or not y_out or y_out in pinned_outputs:
+                continue
+            to_dt = _get_int_attr(nd, "to", 0)
+            if to_dt and elem_types.get(x_in) == to_dt:
+                id_removed.add(idx)
+                id_repl[y_out] = x_in
+        if id_removed:
+            _rewrite_graph_nodes_and_inputs(graph, id_removed, id_repl)
+            counts["identity"] += len(id_removed)
+            continue
+
+        # Pass B: Duplicate fan-out Cast(x, to=T) deduplication.
+        first_cast: dict[tuple[str, int, int], str] = {}
+        dedup_removed: set[int] = set()
+        dedup_repl: dict[str, str] = {}
+        for idx, nd in enumerate(graph.node):
+            if nd.op_type != "Cast" or len(nd.input) != 1 or len(nd.output) != 1:
+                continue
+            x_in, y_out = nd.input[0], nd.output[0]
+            to_dt = _get_int_attr(nd, "to", 0)
+            if not x_in or not y_out or not to_dt:
+                continue
+            sat = _get_int_attr(nd, "saturate", 1)
+            key = (x_in, to_dt, sat)
+            if key not in first_cast:
+                first_cast[key] = y_out
+            elif y_out not in pinned_outputs:
+                dedup_removed.add(idx)
+                dedup_repl[y_out] = first_cast[key]
+        if dedup_removed:
+            _rewrite_graph_nodes_and_inputs(graph, dedup_removed, dedup_repl)
+            counts["dedup"] += len(dedup_removed)
+            continue
+
+        # Pass C: Lossless round-trip Cast(T0 -> T1) -> Cast(T1 -> T0).
+        prod_map: dict[str, tuple[int, onnx.NodeProto]] = {}
+        cons_count: dict[str, int] = {}
+        for idx, nd in enumerate(graph.node):
+            for o in nd.output:
+                if o:
+                    prod_map[o] = (idx, nd)
+            for inp in nd.input:
+                if inp:
+                    cons_count[inp] = cons_count.get(inp, 0) + 1
+        for pin in pinned_outputs:
+            cons_count[pin] = cons_count.get(pin, 0) + 1
+
+        rt_removed: set[int] = set()
+        rt_repl: dict[str, str] = {}
+        for idx, nd in enumerate(graph.node):
+            if idx in rt_removed or nd.op_type != "Cast" or len(nd.input) != 1 or len(nd.output) != 1:
+                continue
+            mid, y_out = nd.input[0], nd.output[0]
+            to2 = _get_int_attr(nd, "to", 0)
+            if not mid or not y_out or not to2 or y_out in pinned_outputs:
+                continue
+            if mid in pinned_outputs or cons_count.get(mid, 0) != 1:
+                continue
+            prod = prod_map.get(mid)
+            if prod is None:
+                continue
+            p_idx, p_nd = prod
+            if p_idx in rt_removed or p_nd.op_type != "Cast" or len(p_nd.input) != 1 or len(p_nd.output) != 1:
+                continue
+            x_src = p_nd.input[0]
+            if not x_src or x_src in rt_repl:
+                continue
+            to1 = _get_int_attr(p_nd, "to", 0)
+            t0 = elem_types.get(x_src)
+            if t0 is not None and to2 == t0 and (t0, to1) in _LOSSLESS_ROUNDTRIP_CAST_PAIRS:
+                rt_removed.add(p_idx)
+                rt_removed.add(idx)
+                rt_repl[y_out] = x_src
+        if rt_removed:
+            _rewrite_graph_nodes_and_inputs(graph, rt_removed, rt_repl)
+            counts["roundtrip"] += len(rt_removed)
+            continue
+
+        break
+
+    total = counts["identity"] + counts["roundtrip"] + counts["dedup"]
+    if total > 0 and graph.value_info:
+        live_names = (
+            {i.name for i in graph.input if i.name}
+            | {t.name for t in graph.initializer if t.name}
+            | graph_outputs
+            | {o for nd in graph.node for o in nd.output if o}
+        )
+        kept_vi = [vi for vi in graph.value_info if vi.name in live_names]
+        graph.ClearField("value_info")
+        graph.value_info.extend(kept_vi)
+
+    return {
+        "total": int(total),
+        "identity": int(counts["identity"]),
+        "roundtrip": int(counts["roundtrip"]),
+        "dedup": int(counts["dedup"]),
+    }
+
+
+def _read_const_int64_values(
+    name: str,
+    init_map: Mapping[str, onnx.TensorProto],
+    prod_map: Mapping[str, tuple[int, onnx.NodeProto]],
+    base_dir: Path | None = None,
+) -> list[int] | None:
+    if name in init_map:
+        tp = init_map[name]
+        if tp.data_location == TensorProto.EXTERNAL:
+            if base_dir is None:
+                return None
+            arr = _load_init_array(tp, base_dir)
+        else:
+            arr = np.asarray(numpy_helper.to_array(tp))
+        if np.issubdtype(arr.dtype, np.integer):
+            return [int(v) for v in arr.reshape(-1)]
+        return None
+    prod = prod_map.get(name)
+    if prod is not None and prod[1].op_type == "Constant":
+        for a in prod[1].attribute:
+            if a.name == "value" and a.type == onnx.AttributeProto.TENSOR:
+                arr = np.asarray(numpy_helper.to_array(a.t))
+                if np.issubdtype(arr.dtype, np.integer):
+                    return [int(v) for v in arr.reshape(-1)]
+            if a.name == "value_int" and a.type == onnx.AttributeProto.INT:
+                return [int(a.i)]
+            if a.name == "value_ints" and a.type == onnx.AttributeProto.INTS:
+                return [int(v) for v in a.ints]
+    return None
+
+
+def _is_const_1d_or_scalar(
+    name: str,
+    init_map: Mapping[str, onnx.TensorProto],
+    prod_map: Mapping[str, tuple[int, onnx.NodeProto]],
+) -> bool:
+    cur = name
+    for _ in range(3):
+        if cur in init_map:
+            dims = list(init_map[cur].dims)
+            return len(dims) <= 1 or all(int(d) == 1 for d in dims[:-1])
+        prod = prod_map.get(cur)
+        if prod is None:
+            return False
+        p_nd = prod[1]
+        if p_nd.op_type == "Constant":
+            for a in p_nd.attribute:
+                if a.name == "value" and a.type == onnx.AttributeProto.TENSOR:
+                    dims = list(a.t.dims)
+                    return len(dims) <= 1 or all(int(d) == 1 for d in dims[:-1])
+                if a.name in ("value_float", "value_int", "value_floats", "value_ints"):
+                    return True
+            return False
+        if p_nd.op_type in ("Cast", "Reshape", "Squeeze") and p_nd.input:
+            cur = p_nd.input[0]
+            continue
+        return False
+    return False
+
+
+def _is_seq_axis_slice_or_gather(
+    nd: onnx.NodeProto,
+    init_map: Mapping[str, onnx.TensorProto],
+    prod_map: Mapping[str, tuple[int, onnx.NodeProto]],
+    base_dir: Path | None = None,
+) -> bool:
+    if nd.op_type == "Slice":
+        if len(nd.input) >= 4 and nd.input[3]:
+            axes_vals = _read_const_int64_values(nd.input[3], init_map, prod_map, base_dir)
+            if axes_vals is None:
+                return True
+            return any(a in (1, -2) for a in axes_vals)
+        if len(nd.input) >= 2:
+            # Opset >= 10 Slice with omitted `axes` defaults to [0, 1, ...].
+            starts_vals = _read_const_int64_values(nd.input[1], init_map, prod_map, base_dir)
+            return starts_vals is None or len(starts_vals) >= 2
+        # Opset < 10 attribute-based Slice.
+        axes_attr = _get_ints_attr(nd, "axes")
+        if axes_attr is not None:
+            return any(a in (1, -2) for a in axes_attr)
+        starts_attr = _get_ints_attr(nd, "starts")
+        return starts_attr is not None and len(starts_attr) >= 2
+    if nd.op_type == "Gather":
+        # axis=0 is token embedding Gather; sequence-axis slice uses axis=1 or -2.
+        return _get_int_attr(nd, "axis", 0) in (1, -2)
+    return False
+
+
+def _unique_tensor_name(base: str, existing: set[str]) -> str:
+    if base not in existing:
+        existing.add(base)
+        return base
+    k = 1
+    while f"{base}_{k}" in existing:
+        k += 1
+    cand = f"{base}_{k}"
+    existing.add(cand)
+    return cand
+
+
+def _slice_lm_head_last_token(
+    model_proto: onnx.ModelProto,
+    *,
+    base_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Insert a last-token `Slice` (`[B, S, H] -> [B, 1, H]`) before retained host `lm_head` (SW2.1).
+
+    Hoists the slice before sole-consumer final normalization/Cast ops
+    (`SimplifiedLayerNormalization`, `RMSNormalization`, `LayerNormalization`,
+    `Cast`) when safe so even the final norm executes on 1 token during prefill.
+    Skips cleanly (returning `(False, note)`) when the graph already has
+    `num_logits_to_keep`, already slices the sequence axis before `lm_head`,
+    uses `logits` internally, or lacks a retained rank-3 host `lm_head`.
+    """
+    graph = model_proto.graph
+    if any(gi.name == "num_logits_to_keep" for gi in graph.input):
+        return False, "skipped: graph already has num_logits_to_keep input"
+
+    init_map = {t.name: t for t in graph.initializer}
+    prod_map: dict[str, tuple[int, onnx.NodeProto]] = {}
+    cons_map: dict[str, list[tuple[int, onnx.NodeProto]]] = {}
+    for idx, nd in enumerate(graph.node):
+        for o in nd.output:
+            if o:
+                prod_map[o] = (idx, nd)
+        for inp in nd.input:
+            if inp:
+                cons_map.setdefault(inp, []).append((idx, nd))
+
+    graph_out_names = {o.name for o in graph.output if o.name}
+    subgraph_refs = _collect_nested_subgraph_inputs(graph)
+
+    # Locate the `logits` graph output ValueInfoProto.
+    logits_vi: onnx.ValueInfoProto | None = next(
+        (o for o in graph.output if o.name == "logits"), None
+    )
+    if logits_vi is None:
+        cands_3d = [
+            o
+            for o in graph.output
+            if o.type.HasField("tensor_type")
+            and len(o.type.tensor_type.shape.dim) == 3
+            and o.type.tensor_type.shape.dim[-1].dim_value >= 1024
+        ]
+        if len(cands_3d) == 1:
+            logits_vi = cands_3d[0]
+    if logits_vi is None or not logits_vi.name:
+        return False, "skipped: no logits graph output found"
+
+    logits_name = logits_vi.name
+    if logits_vi.type.HasField("tensor_type"):
+        logits_dims = logits_vi.type.tensor_type.shape.dim
+        if len(logits_dims) != 3:
+            return False, f"skipped: logits output is not rank-3 (rank={len(logits_dims)})"
+
+    # Ensure `logits` is strictly a graph output (never consumed internally).
+    if cons_map.get(logits_name) or logits_name in subgraph_refs:
+        return False, "skipped: logits output is consumed by internal node(s)"
+
+    # Trace backwards from `logits` through 0..3 sole-consumer Cast / const-bias Add ops to host lm_head.
+    cur = logits_name
+    post_chain_tensors: list[str] = [logits_name]
+    lm_idx: int | None = None
+    lm_nd: onnx.NodeProto | None = None
+    for _ in range(4):
+        prod = prod_map.get(cur)
+        if prod is None:
+            break
+        p_idx, p_nd = prod
+        if p_nd.op_type == "MatMulNBits" and len(p_nd.input) >= 3 and p_nd.input[0] and p_nd.input[0] not in init_map and p_nd.input[1] in init_map:
+            lm_idx, lm_nd = p_idx, p_nd
+            break
+        if (
+            p_nd.op_type == "MatMul"
+            and len(p_nd.input) >= 2
+            and p_nd.input[0]
+            and p_nd.input[0] not in init_map
+            and _trace_const_weight(p_nd.input[1], init_map, prod_map) is not None
+        ):
+            lm_idx, lm_nd = p_idx, p_nd
+            break
+        if p_nd.op_type == "Cast" and len(p_nd.input) == 1 and p_nd.input[0]:
+            nxt = p_nd.input[0]
+            c_list = cons_map.get(nxt, ())
+            if nxt in graph_out_names or nxt in subgraph_refs or len(c_list) != 1 or c_list[0][0] != p_idx:
+                break
+            post_chain_tensors.append(nxt)
+            cur = nxt
+            continue
+        if p_nd.op_type == "Add" and len(p_nd.input) == 2:
+            a0, a1 = p_nd.input[0], p_nd.input[1]
+            c0 = _is_const_1d_or_scalar(a0, init_map, prod_map)
+            c1 = _is_const_1d_or_scalar(a1, init_map, prod_map)
+            if c0 != c1:
+                act_in = a1 if c0 else a0
+                c_list = cons_map.get(act_in, ())
+                if (
+                    act_in
+                    and act_in not in graph_out_names
+                    and act_in not in subgraph_refs
+                    and len(c_list) == 1
+                    and c_list[0][0] == p_idx
+                ):
+                    post_chain_tensors.append(act_in)
+                    cur = act_in
+                    continue
+        break
+
+    if lm_nd is None or lm_idx is None:
+        return False, "skipped: no eligible retained host MatMul/MatMulNBits lm_head node found"
+
+    # Check if an existing sequence-axis Slice/Gather already precedes lm_head (directly or
+    # through final norm/Cast/Identity ops).
+    probe = lm_nd.input[0]
+    for _ in range(5):
+        p_probe = prod_map.get(probe)
+        if p_probe is None:
+            break
+        pr_idx, pr_nd = p_probe
+        if _is_seq_axis_slice_or_gather(pr_nd, init_map, prod_map, base_dir=base_dir):
+            return (
+                False,
+                f"skipped: existing sequence-axis {pr_nd.op_type} ('{pr_nd.name or pr_idx}') already precedes lm_head",
+            )
+        if pr_nd.op_type in (_HOISTABLE_PRE_LM_OPS | {"Identity"}) and pr_nd.input and pr_nd.input[0]:
+            probe = pr_nd.input[0]
+            continue
+        break
+
+    # Hoist Slice insertion point before sole-consumer final norm / Cast ops when safe.
+    anchor_idx = lm_idx
+    anchor_nd = lm_nd
+    cur_x = lm_nd.input[0]
+    hoisted_ops: list[str] = []
+    sliced_tensors: list[str] = list(post_chain_tensors)
+
+    while cur_x:
+        prod = prod_map.get(cur_x)
+        if prod is None:
+            break
+        p_idx, p_nd = prod
+        if p_nd.op_type not in _HOISTABLE_PRE_LM_OPS:
+            break
+        if cur_x in graph_out_names or cur_x in subgraph_refs:
+            break
+        c_list = cons_map.get(cur_x, ())
+        if len(c_list) != 1 or c_list[0][0] != anchor_idx:
+            break
+        if sum(1 for inp in anchor_nd.input if inp == cur_x) != 1:
+            break
+        other_out_used = False
+        for o_nm in p_nd.output:
+            if not o_nm or o_nm == cur_x:
+                continue
+            if o_nm in graph_out_names or o_nm in subgraph_refs or cons_map.get(o_nm):
+                other_out_used = True
+                break
+        if other_out_used:
+            break
+        if p_nd.op_type in _HOISTABLE_LM_NORM_OPS:
+            if _get_int_attr(p_nd, "axis", -1) not in (-1, 2):
+                break
+        if not p_nd.input or not p_nd.input[0] or p_nd.input[0] in init_map:
+            break
+        sliced_tensors.append(cur_x)
+        hoisted_ops.append(p_nd.op_type)
+        anchor_idx = p_idx
+        anchor_nd = p_nd
+        cur_x = p_nd.input[0]
+
+    # Build and insert opset-compatible Slice([B, S, H] -> [B, 1, H]) right before anchor_idx.
+    existing_names = (
+        {i.name for i in graph.input if i.name}
+        | {o.name for o in graph.output if o.name}
+        | {t.name for t in graph.initializer if t.name}
+        | {o for nd in graph.node for o in nd.output if o}
+    )
+    slice_out_name = _unique_tensor_name("__lnpu_lm_slice_out", existing_names)
+    ai_opset = next(
+        (int(o.version) for o in model_proto.opset_import if o.domain in ("", "ai.onnx")), 14
+    )
+    if ai_opset >= 10:
+        starts_name = _unique_tensor_name("__lnpu_lm_slice_starts", existing_names)
+        ends_name = _unique_tensor_name("__lnpu_lm_slice_ends", existing_names)
+        axes_name = _unique_tensor_name("__lnpu_lm_slice_axes", existing_names)
+        graph.initializer.extend([
+            numpy_helper.from_array(np.array([-1], dtype=np.int64), starts_name),
+            numpy_helper.from_array(np.array([_INT64_MAX], dtype=np.int64), ends_name),
+            numpy_helper.from_array(np.array([1], dtype=np.int64), axes_name),
+        ])
+        slice_node = helper.make_node(
+            "Slice",
+            [cur_x, starts_name, ends_name, axes_name],
+            [slice_out_name],
+            name="__lnpu_lm_head_last_token_slice",
+        )
+    else:
+        slice_node = helper.make_node(
+            "Slice",
+            [cur_x],
+            [slice_out_name],
+            name="__lnpu_lm_head_last_token_slice",
+            starts=[-1],
+            ends=[_INT64_MAX],
+            axes=[1],
+        )
+
+    anchor_nd.input[0] = slice_out_name
+    nodes_list = list(graph.node)
+    nodes_list.insert(anchor_idx, slice_node)
+    graph.ClearField("node")
+    graph.node.extend(nodes_list)
+
+    # Update `logits` graph output (and any matching value_info along the sliced chain)
+    # so axis 1 cleanly reflects the sliced single-token output dimension (`1`).
+    if logits_vi.type.HasField("tensor_type") and len(logits_vi.type.tensor_type.shape.dim) == 3:
+        d1 = logits_vi.type.tensor_type.shape.dim[1]
+        d1.ClearField("dim_param")
+        d1.dim_value = 1
+    sliced_set = set(sliced_tensors)
+    for vi in graph.value_info:
+        if (
+            vi.name in sliced_set
+            and vi.type.HasField("tensor_type")
+            and len(vi.type.tensor_type.shape.dim) == 3
+        ):
+            d1 = vi.type.tensor_type.shape.dim[1]
+            d1.ClearField("dim_param")
+            d1.dim_value = 1
+
+    if hoisted_ops:
+        chain_desc = " -> ".join(reversed(hoisted_ops))
+        return True, f"sliced before {chain_desc} -> lm_head ({lm_nd.op_type})"
+    return True, f"sliced directly before lm_head ({lm_nd.op_type})"
+
+
+# --------------------------------------------------------------------------- #
 # Unused Initializer & Dead Constant-Helper Garbage Collection                #
 # --------------------------------------------------------------------------- #
 
@@ -1447,6 +2180,7 @@ def rewrite_onnx_llm_bundle(
     w4_scheme: str = "asym",
     reblock_nbits: bool = False,
     lm_head_dtype: str = "keep",
+    slice_lm_head_last_token: bool = False,
     max_offload_out_features: int = 65536,
     max_calib_prompts: int = 6,
     max_calib_tokens: int = 64,
@@ -1873,6 +2607,24 @@ def rewrite_onnx_llm_bundle(
             tensor_elem_types=elem_types,
         )
 
+    # 3b. Post-rewrite safe redundant Cast elimination pass (SW1.3).
+    cast_fold_stats = _fold_redundant_casts(
+        model_proto.graph,
+        known_elem_types=elem_types,
+    )
+
+    # 3c. Optional prefill last-token slice before retained host lm_head (SW2.1).
+    lm_head_last_token_sliced = False
+    lm_head_slice_note: str | None = None
+    if slice_lm_head_last_token:
+        if lm_head_dtype != "keep":
+            lm_head_slice_note = f"skipped: lm_head_dtype={lm_head_dtype!r} (only applies to 'keep')"
+        else:
+            lm_head_last_token_sliced, lm_head_slice_note = _slice_lm_head_last_token(
+                model_proto,
+                base_dir=onnx_path.parent,
+            )
+
     # 4. Garbage-collect offloaded weight initializers & dead constant Cast/Transpose helpers.
     rm_nodes, rm_inits = _prune_dead_const_nodes_and_inits(model_proto.graph)
 
@@ -1970,6 +2722,7 @@ def rewrite_onnx_llm_bundle(
         "block_size": eff_target_bs,
         "lm_head_dtype": lm_head_dtype,
         "lm_head_offloaded": bool(lm_head_cand is not None),
+        "lm_head_last_token_sliced": bool(lm_head_last_token_sliced),
         "parallel_profile": par_prof.name,
         "target_cores": int(eff_cores),
         "sharded_islands": int(sharded_island_count),
@@ -1985,6 +2738,12 @@ def rewrite_onnx_llm_bundle(
         },
         "total_offloaded_projections": len(candidates) + (1 if lm_head_cand is not None else 0),
         "total_fused_islands": len(groups),
+        "folded_cast_nodes": int(cast_fold_stats["total"]),
+        "folded_cast_breakdown": {
+            "identity": int(cast_fold_stats["identity"]),
+            "roundtrip": int(cast_fold_stats["roundtrip"]),
+            "dedup": int(cast_fold_stats["dedup"]),
+        },
         "pruned_helper_nodes": rm_nodes,
         "pruned_initializers": rm_inits,
         "total_hw_steps": int(total_hw_steps),
@@ -1995,6 +2754,8 @@ def rewrite_onnx_llm_bundle(
         "export_elapsed_s": round(time.monotonic() - t0, 2),
         "islands": island_records,
     }
+    if lm_head_slice_note is not None:
+        manifest["lm_head_last_token_slice_note"] = lm_head_slice_note
     if resolved_tiers is not None:
         manifest["prefill_m_tiers"] = [int(m) for m in resolved_tiers]
     if enable_wrapper_fusion and wrapper_fusion_stats is not None:
@@ -2114,6 +2875,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "MatMulNBits LM head with its prepacked weights and per-token unit output scaling)."
         ),
     )
+    p.add_argument(
+        "--slice-lm-head-last-token",
+        "--lm-head-last-token",
+        dest="slice_lm_head_last_token",
+        action="store_true",
+        default=False,
+        help=(
+            "When --lm-head-dtype keep, insert a last-token Slice ([B, S, H] -> [B, 1, H]) before "
+            "the retained host lm_head (hoisting past sole-consumer final norm/Cast when safe) to "
+            "eliminate wasted prefill lm_head work; skipped automatically if num_logits_to_keep or "
+            "a pre-lm_head sequence-axis Slice/Gather already exists."
+        ),
+    )
     p.add_argument("--max-offload-out-features", type=int, default=65536, help="Exclude projections with N >= limit (LM head guard).")
     p.add_argument("--calib-prompts", type=int, default=6, help="Number of ORT tap calibration prompts (default: 6).")
     p.add_argument("--max-calib-tokens", type=int, default=64, help="Max tokens per calibration prompt (default: 64).")
@@ -2175,6 +2949,7 @@ def main(argv: list[str] | None = None) -> int:
         w4_scheme=args.w4_scheme,
         reblock_nbits=args.reblock_nbits,
         lm_head_dtype=args.lm_head_dtype,
+        slice_lm_head_last_token=args.slice_lm_head_last_token,
         max_offload_out_features=args.max_offload_out_features,
         max_calib_prompts=args.calib_prompts,
         max_calib_tokens=args.max_calib_tokens,

@@ -21,6 +21,7 @@ on both `mock://2` and live RK-XCKU5P `npu://`:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
+from litenpu.adapters.onnxruntime.ep_context import convert_litenpu_model_to_ep_context
 from litenpu.adapters.onnxruntime.ep_partitioner import partition_onnx_for_litenpu
 from litenpu.common import (
     DType,
@@ -42,6 +44,7 @@ from litenpu.common import (
     get_tool_env,
     load_hw_config_from_dir,
 )
+from litenpu.compiler import compile_onnx_to_package
 from litenpu.driver import get_driver_include_dir
 from litenpu.model_builders import OnnxQDQGraphBuilder
 from test.harness.llm_fixtures import (
@@ -51,6 +54,645 @@ from test.harness.llm_fixtures import (
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _ensure_mock_ort_ep_build(mock_dir: Path) -> tuple[Path, Path]:
+    """Ensure mock `liblitenpu_ort.so` and `liblitenpu_ort_ep.so` are built in `mock_dir`."""
+    mock_dir.mkdir(parents=True, exist_ok=True)
+    env = get_tool_env()
+    ort_inc = env.get("ORT_INCLUDE_DIR", "").strip()
+    if not ort_inc or not (Path(ort_inc) / "onnxruntime_ep_c_api.h").is_file():
+        probe = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; source env.sh; printf "%s" "${ORT_INCLUDE_DIR:-}"'],
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode == 0 and probe.stdout.strip():
+            ort_inc = probe.stdout.strip()
+            env["ORT_INCLUDE_DIR"] = ort_inc
+    if not ort_inc or not (Path(ort_inc) / "onnxruntime_ep_c_api.h").is_file():
+        raise unittest.SkipTest("ORT >= 1.23.0 C Plugin EP headers not found")
+
+    lock_path = mock_dir / ".make.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+        try:
+            proc = subprocess.run(
+                [
+                    "make",
+                    "-C",
+                    str(_REPO_ROOT / "driver"),
+                    f"OUT_DIR={mock_dir}",
+                    "LITENPU_ENABLE_MOCK_BACKEND=1",
+                    "all",
+                    "ort_plugin",
+                    "ort_plugin_ep",
+                ],
+                cwd=str(_REPO_ROOT),
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=240,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"mock ort_plugin + ort_plugin_ep build failed:\n{proc.stdout}\n{proc.stderr}"
+                )
+        finally:
+            fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    return mock_dir / "liblitenpu_ort.so", mock_dir / "liblitenpu_ort_ep.so"
+
+
+def _make_edge_case_fp32_vector(
+    shape: tuple[int, ...],
+    scale: float,
+    zp: int,
+    *,
+    is_uint8: bool = False,
+    seed: int = 9001,
+) -> np.ndarray:
+    """Build an FP32 test tensor exercising exact ties-to-even halfways, -0.0f, NaN, +/-Inf, and saturation."""
+    rng = np.random.default_rng(seed)
+    n_total = int(np.prod(shape))
+    s = np.float32(scale)
+    vals: list[np.float32] = [
+        np.float32(-0.0),
+        np.float32(+0.0),
+        np.float32(np.nan),
+        np.float32(np.inf),
+        np.float32(-np.inf),
+        np.float32(1e10),
+        np.float32(-1e10),
+        np.float32(1e20),
+        np.float32(-1e20),
+    ]
+    # Exact halfway ties-to-even samples across negative, zero-crossing, positive, and clamp edges.
+    for half_k in (
+        -128.5, -127.5, -126.5, -3.5, -2.5, -1.5, -0.5,
+        0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 125.5, 126.5, 127.5,
+    ):
+        vals.append(np.float32(half_k) * s)
+    # Near-halfway values (+/- 1 ULP around 0.5 and 1.5 multiples).
+    for base in (0.5, 1.5, -0.5, -1.5, 2.5, -2.5):
+        v = np.float32(base) * s
+        vals.append(np.nextafter(v, np.float32(np.inf)))
+        vals.append(np.nextafter(v, np.float32(-np.inf)))
+    if is_uint8:
+        for u_half in (-zp - 0.5, -zp + 0.5, 254 - zp + 0.5, 255 - zp + 0.5):
+            vals.append(np.float32(u_half) * s)
+    arr = rng.uniform(-140.0 * float(s), 140.0 * float(s), size=(n_total,)).astype(np.float32)
+    n_special = min(n_total, len(vals))
+    arr[:n_special] = np.array(vals[:n_special], dtype=np.float32)
+    # Also sprinkle ties-to-even halfways into later rows for multi-M testing.
+    if n_total > 128:
+        stride = max(1, (n_total - n_special) // 32)
+        for idx, v in enumerate(vals[:24]):
+            pos = n_special + idx * stride
+            if pos < n_total:
+                arr[pos] = v
+    return arr.reshape(shape)
+
+
+def _build_single_shard_linear_onnx(
+    *,
+    m_rows: int,
+    k_dim: int,
+    n_cols: int,
+    w_q: np.ndarray,
+    w_sc: float,
+    x_sc: float,
+    x_zp: int,
+    y_sc: float,
+    y_zp: int,
+    io_boundary: str,
+    act_dtype: str,
+    is_3d: bool,
+) -> onnx.ModelProto:
+    """Build a single shard MatMul QDQ/native-INT8 ONNX graph suitable for `compile_onnx_to_package`."""
+    is_u8 = act_dtype == "uint8"
+    q_np = np.uint8 if is_u8 else np.int8
+    q_tp = TensorProto.UINT8 if is_u8 else TensorProto.INT8
+    in_shape = [1, m_rows, k_dim] if is_3d else [m_rows, k_dim]
+    out_shape = [1, m_rows, n_cols] if is_3d else [m_rows, n_cols]
+
+    inits = [
+        numpy_helper.from_array(np.array(x_sc, dtype=np.float32), "x_sc"),
+        numpy_helper.from_array(np.array(x_zp, dtype=q_np), "x_zp"),
+        numpy_helper.from_array(w_q.astype(np.int8), "w_q"),
+        numpy_helper.from_array(np.array(w_sc, dtype=np.float32), "w_sc"),
+        numpy_helper.from_array(np.array(0, dtype=np.int8), "w_zp"),
+        numpy_helper.from_array(np.array(y_sc, dtype=np.float32), "y_sc"),
+        numpy_helper.from_array(np.array(y_zp, dtype=q_np), "y_zp"),
+    ]
+    if io_boundary == "fp32":
+        nodes = [
+            helper.make_node("QuantizeLinear", ["X", "x_sc", "x_zp"], ["x_q"]),
+            helper.make_node("DequantizeLinear", ["x_q", "x_sc", "x_zp"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc", "w_zp"], ["w_dq"]),
+            helper.make_node("MatMul", ["x_dq", "w_dq"], ["y_mm"]),
+            helper.make_node("QuantizeLinear", ["y_mm", "y_sc", "y_zp"], ["y_q"]),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc", "y_zp"], ["Y"]),
+        ]
+        in_tp = TensorProto.FLOAT
+        out_tp = TensorProto.FLOAT
+    elif io_boundary == "int8":
+        nodes = [
+            helper.make_node("DequantizeLinear", ["X", "x_sc", "x_zp"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc", "w_zp"], ["w_dq"]),
+            helper.make_node("MatMul", ["x_dq", "w_dq"], ["y_mm"]),
+            helper.make_node("QuantizeLinear", ["y_mm", "y_sc", "y_zp"], ["Y"]),
+        ]
+        in_tp = q_tp
+        out_tp = q_tp
+    else:
+        raise ValueError(f"unsupported io_boundary={io_boundary!r}")
+
+    graph = helper.make_graph(
+        nodes,
+        f"shard_mm_{m_rows}x{k_dim}x{n_cols}",
+        [helper.make_tensor_value_info("X", in_tp, in_shape)],
+        [helper.make_tensor_value_info("Y", out_tp, out_shape)],
+        initializer=inits,
+    )
+    m = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=8)
+    onnx.checker.check_model(m)
+    return m
+
+
+def _build_sharded_linear_models(
+    out_dir: Path,
+    tag: str,
+    *,
+    hw_cfg: HardwareConfig,
+    num_shards: int,
+    m_list: list[int],
+    k_dim: int,
+    n_total: int,
+    io_boundary: str = "fp32",
+    act_dtype: str = "int8",
+    x_scales: list[float] | None = None,
+    x_zp: int = 0,
+    seed: int = 4242,
+) -> tuple[Path, Path]:
+    """Compile a multi-shard `LiteNPUSubgraph` model + sibling `EPContext` model.
+
+    Supports single-M (`len(m_list) == 1`) inline packages and multi-M (`m_list = [1, 16, 32]`)
+    lazy tier packages (`prefill_m_tiers`), FP32 or INT8/UINT8 IO boundaries, and optional
+    per-shard differing input scales.
+    """
+    assert n_total % num_shards == 0
+    n_shard = n_total // num_shards
+    is_mtier = len(m_list) > 1
+    is_3d = is_mtier
+    if x_scales is None:
+        x_scales = [0.0625] * num_shards
+    assert len(x_scales) == num_shards
+
+    rng = np.random.default_rng(seed)
+    w_full = rng.integers(-40, 41, size=(k_dim, n_total), dtype=np.int8)
+    w_sc = 0.03125
+    y_sc = 0.25
+    y_zp = 128 if act_dtype == "uint8" else 0
+
+    pkg_dir = out_dir / f"{tag}_pkgs"
+    if is_mtier:
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+
+    attrs: dict[str, object] = {
+        "num_shards": int(num_shards),
+        "fallback_policy": "disabled",
+        "shard_in_offsets": list(range(num_shards + 1)),
+        "shard_in_indices": [0] * num_shards,
+        "shard_out_offsets": list(range(num_shards + 1)),
+        "shard_out_map": [],
+    }
+    out_map: list[int] = []
+    slice_axis = 2 if is_3d else 1
+    for s in range(num_shards):
+        w_s = w_full[:, s * n_shard : (s + 1) * n_shard]
+        out_map.extend([0, 1, slice_axis, s * n_shard, n_shard])
+        for m_idx, m_rows in enumerate(m_list):
+            m_onnx = _build_single_shard_linear_onnx(
+                m_rows=m_rows,
+                k_dim=k_dim,
+                n_cols=n_shard,
+                w_q=w_s,
+                w_sc=w_sc,
+                x_sc=x_scales[s],
+                x_zp=x_zp,
+                y_sc=y_sc,
+                y_zp=y_zp,
+                io_boundary=io_boundary,
+                act_dtype=act_dtype,
+                is_3d=is_3d,
+            )
+            pkg = bytes(compile_onnx_to_package(m_onnx, hw_config=hw_cfg).pkg_bytes)
+            if is_mtier:
+                rel = f"s{s}_m{m_rows}.pkg.bin"
+                (pkg_dir / rel).write_bytes(pkg)
+                if m_idx == 0:
+                    attrs[f"shard_{s}_pkg_path"] = rel
+                else:
+                    attrs[f"shard_{s}_tier_{m_idx - 1}_path"] = rel
+            else:
+                attrs[f"shard_{s}_pkg_tensor"] = helper.make_tensor(
+                    f"s{s}_pkg",
+                    TensorProto.UINT8,
+                    [len(pkg)],
+                    pkg,
+                    raw=True,
+                )
+    attrs["shard_out_map"] = out_map
+    if is_mtier:
+        attrs["prefill_m_tiers"] = [int(v) for v in m_list[1:]]
+
+    if io_boundary == "fp32":
+        io_tp = TensorProto.FLOAT
+    else:
+        io_tp = TensorProto.UINT8 if act_dtype == "uint8" else TensorProto.INT8
+
+    in_dims = [1, "S", k_dim] if is_3d else [m_list[0], k_dim]
+    out_dims = [1, "S", n_total] if is_3d else [m_list[0], n_total]
+    node = helper.make_node(
+        "LiteNPUSubgraph",
+        ["X"],
+        ["Y"],
+        name=f"litenpu_{tag}",
+        domain="com.litenpu",
+        **attrs,
+    )
+    graph = helper.make_graph(
+        [node],
+        f"graph_{tag}",
+        [helper.make_tensor_value_info("X", io_tp, in_dims)],
+        [helper.make_tensor_value_info("Y", io_tp, out_dims)],
+    )
+    custom_m = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.litenpu", 1)],
+        ir_version=8,
+    )
+    epc_m = convert_litenpu_model_to_ep_context(
+        custom_m,
+        hw_config=hw_cfg,
+        embed_mode=1,
+        pkgs_dir=pkg_dir if is_mtier else None,
+    )
+    p_custom = out_dir / f"{tag}_custom.onnx"
+    p_epc = out_dir / f"{tag}_epc.onnx"
+    onnx.save(custom_m, str(p_custom))
+    onnx.save(epc_m, str(p_epc))
+    return p_custom, p_epc
+
+
+def _build_sw12_bo_interposer(out_dir: Path) -> Path:
+    """Compile a lightweight LD_PRELOAD BO transfer/leak interposer for SW1.2 verification."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    c_path = out_dir / "sw12_bo_interposer.c"
+    map_path = out_dir / "sw12_bo_interposer.map"
+    so_path = out_dir / "sw12_bo_interposer.so"
+
+    map_path.write_text(
+        "LITENPU_1.0 {\n"
+        "  global:\n"
+        "    litenpu_bo_sync;\n"
+        "    litenpu_bo_sync_range;\n"
+        "    litenpu_bo_free;\n"
+        "    litenpu_run_parallel_group;\n"
+        "    sw12_io_reset;\n"
+        "    sw12_io_get;\n"
+        "    sw12_reset_fail_pg_once;\n"
+        "  local: *;\n"
+        "};\n"
+        "LITENPU_1.1 {\n"
+        "  global:\n"
+        "    litenpu_bo_alloc_ex;\n"
+        "    litenpu_bo_write;\n"
+        "    litenpu_bo_read;\n"
+        "    litenpu_bo_alloc_caps;\n"
+        "} LITENPU_1.0;\n",
+        encoding="utf-8",
+    )
+    c_path.write_text(
+        "#define _GNU_SOURCE\n"
+        "#include <dlfcn.h>\n"
+        "#include <pthread.h>\n"
+        "#include <stdbool.h>\n"
+        "#include <stddef.h>\n"
+        "#include <stdint.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "#include \"litenpu.h\"\n"
+        "\n"
+        "#define SW12_MAX_TRACKED_BOS 4096u\n"
+        "\n"
+        "typedef struct {\n"
+        "    litenpu_bo_t *bo;\n"
+        "    bool          is_input;\n"
+        "} sw12_bo_slot_t;\n"
+        "\n"
+        "static pthread_mutex_t g_resolve_mu = PTHREAD_MUTEX_INITIALIZER;\n"
+        "static void           *g_real_lib   = NULL;\n"
+        "static pthread_mutex_t g_mu         = PTHREAD_MUTEX_INITIALIZER;\n"
+        "static sw12_bo_slot_t  g_live_bos[SW12_MAX_TRACKED_BOS];\n"
+        "static uint64_t g_bo_write_calls       = 0u;\n"
+        "static uint64_t g_bo_write_bytes       = 0u;\n"
+        "static uint64_t g_in_bo_write_calls    = 0u;\n"
+        "static uint64_t g_in_bo_write_bytes    = 0u;\n"
+        "static uint64_t g_bo_read_calls        = 0u;\n"
+        "static uint64_t g_bo_read_bytes        = 0u;\n"
+        "static uint64_t g_sync_h2c_calls       = 0u;\n"
+        "static uint64_t g_sync_h2c_bytes       = 0u;\n"
+        "static uint64_t g_sync_c2h_calls       = 0u;\n"
+        "static uint64_t g_sync_c2h_bytes       = 0u;\n"
+        "static uint64_t g_sync_full_calls      = 0u;\n"
+        "static uint64_t g_dev_only_in_allocs   = 0u;\n"
+        "static uint64_t g_dev_only_in_frees    = 0u;\n"
+        "static uint64_t g_dev_only_in_live     = 0u;\n"
+        "static uint64_t g_dev_only_all_live    = 0u;\n"
+        "static bool     g_fail_pg_fired        = false;\n"
+        "\n"
+        "static void *resolve_next_sym(const char *sym, const char *ver)\n"
+        "{\n"
+        "    void *fn = dlvsym(RTLD_NEXT, sym, ver);\n"
+        "    if (fn == NULL) {\n"
+        "        fn = dlsym(RTLD_NEXT, sym);\n"
+        "    }\n"
+        "    if (fn == NULL) {\n"
+        "        pthread_mutex_lock(&g_resolve_mu);\n"
+        "        if (g_real_lib == NULL) {\n"
+        "            const char *lib_p = getenv(\"LITENPU_SW12_REAL_LIB\");\n"
+        "            if (lib_p != NULL && lib_p[0] != '\\0') {\n"
+        "                g_real_lib = dlopen(lib_p, RTLD_LAZY | RTLD_LOCAL);\n"
+        "            }\n"
+        "        }\n"
+        "        if (g_real_lib != NULL) {\n"
+        "            fn = dlvsym(g_real_lib, sym, ver);\n"
+        "            if (fn == NULL) {\n"
+        "                fn = dlsym(g_real_lib, sym);\n"
+        "            }\n"
+        "        }\n"
+        "        pthread_mutex_unlock(&g_resolve_mu);\n"
+        "    }\n"
+        "    return fn;\n"
+        "}\n"
+        "\n"
+        "int litenpu_bo_alloc_caps(litenpu_device_t *dev, litenpu_bo_alloc_caps_t *caps_out)\n"
+        "{\n"
+        "    typedef int (*fn_t)(litenpu_device_t *, litenpu_bo_alloc_caps_t *);\n"
+        "    fn_t real_fn = (fn_t)(uintptr_t)resolve_next_sym(\"litenpu_bo_alloc_caps\", \"LITENPU_1.1\");\n"
+        "    int rc = real_fn(dev, caps_out);\n"
+        "    if (rc == LITENPU_OK && caps_out != NULL) {\n"
+        "        const char *hide = getenv(\"LITENPU_SW12_HIDE_DEVICE_ONLY\");\n"
+        "        if (hide != NULL && strcmp(hide, \"1\") == 0) {\n"
+        "            caps_out->caps &= ~(uint32_t)LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO;\n"
+        "        }\n"
+        "    }\n"
+        "    return rc;\n"
+        "}\n"
+        "\n"
+        "int litenpu_bo_alloc_ex(\n"
+        "    litenpu_device_t   *dev,\n"
+        "    litenpu_bo_usage_t  usage,\n"
+        "    uint64_t            size_bytes,\n"
+        "    uint64_t            align_bytes,\n"
+        "    uint32_t            flags,\n"
+        "    litenpu_bo_t      **bo_out)\n"
+        "{\n"
+        "    typedef int (*fn_t)(litenpu_device_t *, litenpu_bo_usage_t, uint64_t,\n"
+        "                        uint64_t, uint32_t, litenpu_bo_t **);\n"
+        "    fn_t real_fn = (fn_t)(uintptr_t)resolve_next_sym(\"litenpu_bo_alloc_ex\", \"LITENPU_1.1\");\n"
+        "    int rc = real_fn(dev, usage, size_bytes, align_bytes, flags, bo_out);\n"
+        "    if (rc == LITENPU_OK && bo_out != NULL && *bo_out != NULL &&\n"
+        "        (flags & (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY) != 0u) {\n"
+        "        size_t i;\n"
+        "        bool is_in = (usage == LITENPU_BO_INPUT);\n"
+        "        pthread_mutex_lock(&g_mu);\n"
+        "        for (i = 0u; i < SW12_MAX_TRACKED_BOS; ++i) {\n"
+        "            if (g_live_bos[i].bo == NULL) {\n"
+        "                g_live_bos[i].bo       = *bo_out;\n"
+        "                g_live_bos[i].is_input = is_in;\n"
+        "                break;\n"
+        "            }\n"
+        "        }\n"
+        "        g_dev_only_all_live += 1u;\n"
+        "        if (is_in) {\n"
+        "            g_dev_only_in_allocs += 1u;\n"
+        "            g_dev_only_in_live   += 1u;\n"
+        "        }\n"
+        "        pthread_mutex_unlock(&g_mu);\n"
+        "    }\n"
+        "    return rc;\n"
+        "}\n"
+        "\n"
+        "int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)\n"
+        "{\n"
+        "    typedef int (*fn_t)(litenpu_device_t *, litenpu_bo_t *);\n"
+        "    fn_t real_fn = (fn_t)(uintptr_t)resolve_next_sym(\"litenpu_bo_free\", \"LITENPU_1.0\");\n"
+        "    int rc = real_fn(dev, bo);\n"
+        "    if (rc == LITENPU_OK && bo != NULL) {\n"
+        "        size_t i;\n"
+        "        pthread_mutex_lock(&g_mu);\n"
+        "        for (i = 0u; i < SW12_MAX_TRACKED_BOS; ++i) {\n"
+        "            if (g_live_bos[i].bo == bo) {\n"
+        "                bool is_in = g_live_bos[i].is_input;\n"
+        "                g_live_bos[i].bo       = NULL;\n"
+        "                g_live_bos[i].is_input = false;\n"
+        "                if (g_dev_only_all_live > 0u) {\n"
+        "                    g_dev_only_all_live -= 1u;\n"
+        "                }\n"
+        "                if (is_in) {\n"
+        "                    g_dev_only_in_frees += 1u;\n"
+        "                    if (g_dev_only_in_live > 0u) {\n"
+        "                        g_dev_only_in_live -= 1u;\n"
+        "                    }\n"
+        "                }\n"
+        "                break;\n"
+        "            }\n"
+        "        }\n"
+        "        pthread_mutex_unlock(&g_mu);\n"
+        "    }\n"
+        "    return rc;\n"
+        "}\n"
+        "\n"
+        "int litenpu_bo_write(\n"
+        "    litenpu_device_t *dev,\n"
+        "    litenpu_bo_t     *bo,\n"
+        "    uint64_t          dst_offset,\n"
+        "    const void       *src_host,\n"
+        "    uint64_t          size_bytes)\n"
+        "{\n"
+        "    typedef int (*fn_t)(litenpu_device_t *, litenpu_bo_t *, uint64_t, const void *, uint64_t);\n"
+        "    fn_t real_fn = (fn_t)(uintptr_t)resolve_next_sym(\"litenpu_bo_write\", \"LITENPU_1.1\");\n"
+        "    int rc = real_fn(dev, bo, dst_offset, src_host, size_bytes);\n"
+        "    if (rc == LITENPU_OK) {\n"
+        "        size_t i;\n"
+        "        pthread_mutex_lock(&g_mu);\n"
+        "        g_bo_write_calls += 1u;\n"
+        "        g_bo_write_bytes += size_bytes;\n"
+        "        for (i = 0u; i < SW12_MAX_TRACKED_BOS; ++i) {\n"
+        "            if (g_live_bos[i].bo == bo && g_live_bos[i].is_input) {\n"
+        "                g_in_bo_write_calls += 1u;\n"
+        "                g_in_bo_write_bytes += size_bytes;\n"
+        "                break;\n"
+        "            }\n"
+        "        }\n"
+        "        pthread_mutex_unlock(&g_mu);\n"
+        "    }\n"
+        "    return rc;\n"
+        "}\n"
+        "\n"
+        "int litenpu_bo_read(\n"
+        "    litenpu_device_t *dev,\n"
+        "    litenpu_bo_t     *bo,\n"
+        "    uint64_t          src_offset,\n"
+        "    void             *dst_host,\n"
+        "    uint64_t          size_bytes)\n"
+        "{\n"
+        "    typedef int (*fn_t)(litenpu_device_t *, litenpu_bo_t *, uint64_t, void *, uint64_t);\n"
+        "    fn_t real_fn = (fn_t)(uintptr_t)resolve_next_sym(\"litenpu_bo_read\", \"LITENPU_1.1\");\n"
+        "    int rc = real_fn(dev, bo, src_offset, dst_host, size_bytes);\n"
+        "    if (rc == LITENPU_OK) {\n"
+        "        pthread_mutex_lock(&g_mu);\n"
+        "        g_bo_read_calls += 1u;\n"
+        "        g_bo_read_bytes += size_bytes;\n"
+        "        pthread_mutex_unlock(&g_mu);\n"
+        "    }\n"
+        "    return rc;\n"
+        "}\n"
+        "\n"
+        "int litenpu_bo_sync(litenpu_device_t *dev, litenpu_bo_t *bo, uint32_t dir)\n"
+        "{\n"
+        "    typedef int (*fn_t)(litenpu_device_t *, litenpu_bo_t *, uint32_t);\n"
+        "    fn_t real_fn = (fn_t)(uintptr_t)resolve_next_sym(\"litenpu_bo_sync\", \"LITENPU_1.0\");\n"
+        "    int rc = real_fn(dev, bo, dir);\n"
+        "    if (rc == LITENPU_OK) {\n"
+        "        pthread_mutex_lock(&g_mu);\n"
+        "        g_sync_full_calls += 1u;\n"
+        "        pthread_mutex_unlock(&g_mu);\n"
+        "    }\n"
+        "    return rc;\n"
+        "}\n"
+        "\n"
+        "int litenpu_bo_sync_range(\n"
+        "    litenpu_device_t *dev,\n"
+        "    litenpu_bo_t     *bo,\n"
+        "    uint64_t          offset_bytes,\n"
+        "    uint64_t          size_bytes,\n"
+        "    uint32_t          dir)\n"
+        "{\n"
+        "    typedef int (*fn_t)(litenpu_device_t *, litenpu_bo_t *, uint64_t, uint64_t, uint32_t);\n"
+        "    fn_t real_fn = (fn_t)(uintptr_t)resolve_next_sym(\"litenpu_bo_sync_range\", \"LITENPU_1.0\");\n"
+        "    int rc = real_fn(dev, bo, offset_bytes, size_bytes, dir);\n"
+        "    if (rc == LITENPU_OK) {\n"
+        "        pthread_mutex_lock(&g_mu);\n"
+        "        if ((dir & LITENPU_SYNC_TO_DEV) != 0u) {\n"
+        "            g_sync_h2c_calls += 1u;\n"
+        "            g_sync_h2c_bytes += size_bytes;\n"
+        "        }\n"
+        "        if ((dir & LITENPU_SYNC_FROM_DEV) != 0u) {\n"
+        "            g_sync_c2h_calls += 1u;\n"
+        "            g_sync_c2h_bytes += size_bytes;\n"
+        "        }\n"
+        "        pthread_mutex_unlock(&g_mu);\n"
+        "    }\n"
+        "    return rc;\n"
+        "}\n"
+        "\n"
+        "int litenpu_run_parallel_group(\n"
+        "    const litenpu_parallel_item_t *items,\n"
+        "    uint32_t                       num_items,\n"
+        "    uint32_t                       flags,\n"
+        "    litenpu_run_stats_t           *stats_out)\n"
+        "{\n"
+        "    typedef int (*fn_t)(const litenpu_parallel_item_t *, uint32_t, uint32_t, litenpu_run_stats_t *);\n"
+        "    fn_t real_fn = (fn_t)(uintptr_t)resolve_next_sym(\"litenpu_run_parallel_group\", \"LITENPU_1.0\");\n"
+        "    const char *fail_once = getenv(\"LITENPU_SW12_FAIL_PG_ONCE\");\n"
+        "    if (fail_once != NULL && strcmp(fail_once, \"1\") == 0 &&\n"
+        "        items != NULL && num_items > 0u && items[0].num_in > 0u &&\n"
+        "        items[0].inputs != NULL && items[0].inputs[0].bo != NULL) {\n"
+        "        bool should_fail = false;\n"
+        "        pthread_mutex_lock(&g_mu);\n"
+        "        if (!g_fail_pg_fired) {\n"
+        "            g_fail_pg_fired = true;\n"
+        "            should_fail = true;\n"
+        "        }\n"
+        "        pthread_mutex_unlock(&g_mu);\n"
+        "        if (should_fail) {\n"
+        "            return LITENPU_ERR_UNSUPPORTED_OP;\n"
+        "        }\n"
+        "    }\n"
+        "    return real_fn(items, num_items, flags, stats_out);\n"
+        "}\n"
+        "\n"
+        "void sw12_reset_fail_pg_once(void)\n"
+        "{\n"
+        "    pthread_mutex_lock(&g_mu);\n"
+        "    g_fail_pg_fired = false;\n"
+        "    pthread_mutex_unlock(&g_mu);\n"
+        "}\n"
+        "\n"
+        "void sw12_io_reset(void)\n"
+        "{\n"
+        "    pthread_mutex_lock(&g_mu);\n"
+        "    g_bo_write_calls     = 0u;\n"
+        "    g_bo_write_bytes     = 0u;\n"
+        "    g_in_bo_write_calls  = 0u;\n"
+        "    g_in_bo_write_bytes  = 0u;\n"
+        "    g_bo_read_calls      = 0u;\n"
+        "    g_bo_read_bytes      = 0u;\n"
+        "    g_sync_h2c_calls     = 0u;\n"
+        "    g_sync_h2c_bytes     = 0u;\n"
+        "    g_sync_c2h_calls     = 0u;\n"
+        "    g_sync_c2h_bytes     = 0u;\n"
+        "    g_sync_full_calls    = 0u;\n"
+        "    g_dev_only_in_allocs = 0u;\n"
+        "    g_dev_only_in_frees  = 0u;\n"
+        "    pthread_mutex_unlock(&g_mu);\n"
+        "}\n"
+        "\n"
+        "void sw12_io_get(uint64_t out15[15])\n"
+        "{\n"
+        "    pthread_mutex_lock(&g_mu);\n"
+        "    out15[0]  = g_bo_write_calls;\n"
+        "    out15[1]  = g_bo_write_bytes;\n"
+        "    out15[2]  = g_bo_read_calls;\n"
+        "    out15[3]  = g_bo_read_bytes;\n"
+        "    out15[4]  = g_sync_h2c_calls;\n"
+        "    out15[5]  = g_sync_h2c_bytes;\n"
+        "    out15[6]  = g_sync_c2h_calls;\n"
+        "    out15[7]  = g_sync_c2h_bytes;\n"
+        "    out15[8]  = g_sync_full_calls;\n"
+        "    out15[9]  = g_dev_only_in_allocs;\n"
+        "    out15[10] = g_dev_only_in_frees;\n"
+        "    out15[11] = g_dev_only_in_live;\n"
+        "    out15[12] = g_dev_only_all_live;\n"
+        "    out15[13] = g_in_bo_write_calls;\n"
+        "    out15[14] = g_in_bo_write_bytes;\n"
+        "    pthread_mutex_unlock(&g_mu);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    cc = subprocess.run(
+        [
+            "gcc", "-std=c99", "-O2", "-shared", "-fPIC",
+            "-Wall", "-Wextra", "-Werror",
+            f"-I{get_driver_include_dir()}",
+            str(c_path),
+            f"-Wl,--version-script={map_path}",
+            "-ldl", "-lpthread",
+            "-o", str(so_path),
+        ],
+        capture_output=True,
+        text=True,
+        env=get_tool_env(),
+    )
+    if cc.returncode != 0:
+        raise RuntimeError(f"SW1.2 BO interposer compile failed:\n{cc.stdout}\n{cc.stderr}")
+    return so_path
 
 
 def _parse_partition_diag(model: onnx.ModelProto) -> dict:
@@ -816,6 +1458,468 @@ class TestOrtParallelModes(unittest.TestCase):
         self.assertGreaterEqual(len(batch_ns), 2, f"expected batched row-strip calls, got {batch_ns}")
         self.assertTrue(all(1 <= n <= 2 for n in batch_ns), f"row_strip exceeded max_chunk=2: {batch_ns}")
         self.assertEqual(max(batch_ns), 2)
+
+    def test_sw12_shared_input_bo_parity_h2c_reduction_and_zero_leaks_mock(self) -> None:
+        """SW1.2: Verify single-pass ties-to-even quantize + shared DEVICE_ONLY input BO across:
+        - 2-shard & 4-shard FP32-boundary (INT8 zp=-5 & UINT8 zp=128) and INT8-boundary models;
+        - Both CustomOp (`liblitenpu_ort.so`) and Plugin EP `EPContext` (`liblitenpu_ort_ep.so`);
+        - M=1 and Multi-M (`M=1, 16, 32`, plus `M=20` tail) with BO growth/reuse and 0 BO leaks;
+        - Exact 2x (-50%) H2C byte drop on 2 shards and 4x (-75%) H2C byte drop on 4 shards
+          with 0 `litenpu_bo_sync(TO_DEV)` calls;
+        - 0-ULP bit-identical outputs on halfway `.5f` ties-to-even, `-0.0f`, `NaN`, `+/-Inf`.
+        """
+        custom_so, ep_so = _ensure_mock_ort_ep_build(self.mock_dir)
+        hw_cfg = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=65536,
+            features=HWFeature.FULL,
+        )
+        sub = self.work / "sw12_shared_input_bo"
+        sub.mkdir(parents=True, exist_ok=True)
+        interposer_so = _build_sw12_bo_interposer(sub)
+
+        # Build test models (CustomOp + EPContext pairs)
+        cases = {}
+        # 1. 2-shard FP32-boundary INT8 (non-zero signed zp = -5), M=1, K=256, N=256
+        c_p, e_p = _build_sharded_linear_models(
+            sub, "s2_fp32_i8_m1", hw_cfg=hw_cfg, num_shards=2, m_list=[1],
+            k_dim=256, n_total=256, io_boundary="fp32", act_dtype="int8",
+            x_scales=[0.0625, 0.0625], x_zp=-5, seed=1201,
+        )
+        x_s2_i8 = _make_edge_case_fp32_vector((1, 256), 0.0625, -5, is_uint8=False, seed=1201)
+        np.save(sub / "x_s2_fp32_i8.npy", x_s2_i8)
+        cases["s2_fp32_i8"] = {
+            "custom": str(c_p), "epc": str(e_p), "x": str(sub / "x_s2_fp32_i8.npy"),
+            "shards": 2, "in_bytes": 256, "uri": "mock://2?features=15&onchip_kb=64",
+        }
+
+        # 2. 4-shard FP32-boundary INT8 (zp = 0), M=1, K=256, N=512
+        c_p, e_p = _build_sharded_linear_models(
+            sub, "s4_fp32_i8_m1", hw_cfg=hw_cfg, num_shards=4, m_list=[1],
+            k_dim=256, n_total=512, io_boundary="fp32", act_dtype="int8",
+            x_scales=[0.0625] * 4, x_zp=0, seed=1202,
+        )
+        x_s4_i8 = _make_edge_case_fp32_vector((1, 256), 0.0625, 0, is_uint8=False, seed=1202)
+        np.save(sub / "x_s4_fp32_i8.npy", x_s4_i8)
+        cases["s4_fp32_i8"] = {
+            "custom": str(c_p), "epc": str(e_p), "x": str(sub / "x_s4_fp32_i8.npy"),
+            "shards": 4, "in_bytes": 256, "uri": "mock://4?features=15&onchip_kb=64",
+        }
+
+        # 3. 2-shard FP32-boundary UINT8 (zp = 128 -> exercises uint8 zero-point sign-extension!), M=1
+        c_p, e_p = _build_sharded_linear_models(
+            sub, "s2_fp32_u8_m1", hw_cfg=hw_cfg, num_shards=2, m_list=[1],
+            k_dim=256, n_total=256, io_boundary="fp32", act_dtype="uint8",
+            x_scales=[0.0625, 0.0625], x_zp=128, seed=1203,
+        )
+        x_s2_u8 = _make_edge_case_fp32_vector((1, 256), 0.0625, 128, is_uint8=True, seed=1203)
+        np.save(sub / "x_s2_fp32_u8.npy", x_s2_u8)
+        cases["s2_fp32_u8"] = {
+            "custom": str(c_p), "epc": str(e_p), "x": str(sub / "x_s2_fp32_u8.npy"),
+            "shards": 2, "in_bytes": 256, "uri": "mock://2?features=15&onchip_kb=64",
+        }
+
+        # 4. 2-shard & 4-shard Native INT8-boundary models (zero quantization buffer needed!)
+        rng_i8 = np.random.default_rng(1204)
+        x_nat_i8 = rng_i8.integers(-128, 128, size=(1, 256), dtype=np.int8)
+        np.save(sub / "x_nat_i8.npy", x_nat_i8)
+        for nsh, uri_c in ((2, "mock://2?features=15&onchip_kb=64"), (4, "mock://4?features=15&onchip_kb=64")):
+            c_p, e_p = _build_sharded_linear_models(
+                sub, f"s{nsh}_int8_m1", hw_cfg=hw_cfg, num_shards=nsh, m_list=[1],
+                k_dim=256, n_total=128 * nsh, io_boundary="int8", act_dtype="int8",
+                x_scales=[0.0625] * nsh, x_zp=0, seed=1204 + nsh,
+            )
+            cases[f"s{nsh}_int8"] = {
+                "custom": str(c_p), "epc": str(e_p), "x": str(sub / "x_nat_i8.npy"),
+                "shards": nsh, "in_bytes": 256, "uri": uri_c,
+            }
+
+        # 5. Multi-M 2-shard FP32-boundary (M=1 + prefill_m_tiers=[16, 32], K=128, N=256)
+        c_mt, e_mt = _build_sharded_linear_models(
+            sub, "s2_mtier_fp32", hw_cfg=hw_cfg, num_shards=2, m_list=[1, 16, 32],
+            k_dim=128, n_total=256, io_boundary="fp32", act_dtype="int8",
+            x_scales=[0.0625, 0.0625], x_zp=-3, seed=1210,
+        )
+        for m_val in (1, 16, 32, 20, 36):
+            xm = _make_edge_case_fp32_vector((1, m_val, 128), 0.0625, -3, is_uint8=False, seed=1210 + m_val)
+            np.save(sub / f"x_mt_m{m_val}.npy", xm)
+        mtier_cfg = {
+            "custom": str(c_mt),
+            "epc": str(e_mt),
+            "pkg_dir": str(sub / "s2_mtier_fp32_pkgs"),
+            "x_by_m": {str(m_val): str(sub / f"x_mt_m{m_val}.npy") for m_val in (1, 16, 32, 20, 36)},
+            "shards": 2,
+            "k_dim": 128,
+            "uri": "mock://2?features=15&onchip_kb=64",
+        }
+
+        cfg_path = sub / "sw12_cases.json"
+        cfg_path.write_text(json.dumps({"cases": cases, "mtier": mtier_cfg}), encoding="utf-8")
+
+        worker = r'''
+import ctypes
+import gc
+import json
+import os
+from pathlib import Path
+import sys
+import numpy as np
+from litenpu.adapters.onnxruntime import run_ort_litenpu
+
+cfg_path = Path(sys.argv[1])
+custom_so = Path(sys.argv[2])
+ep_so = Path(sys.argv[3])
+cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+lib_self = ctypes.CDLL(None)
+io_reset = lib_self.sw12_io_reset
+io_reset.argtypes = []
+io_reset.restype = None
+io_get = lib_self.sw12_io_get
+io_get.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+io_get.restype = None
+
+def get_counters():
+    arr = (ctypes.c_uint64 * 15)()
+    io_get(arr)
+    return {
+        "bo_write_calls": int(arr[0]),
+        "bo_write_bytes": int(arr[1]),
+        "bo_read_calls": int(arr[2]),
+        "bo_read_bytes": int(arr[3]),
+        "sync_h2c_calls": int(arr[4]),
+        "sync_h2c_bytes": int(arr[5]),
+        "sync_c2h_calls": int(arr[6]),
+        "sync_c2h_bytes": int(arr[7]),
+        "sync_full_calls": int(arr[8]),
+        "dev_only_in_allocs": int(arr[9]),
+        "dev_only_in_frees": int(arr[10]),
+        "dev_only_in_live": int(arr[11]),
+        "dev_only_all_live": int(arr[12]),
+        "in_bo_write_calls": int(arr[13]),
+        "in_bo_write_bytes": int(arr[14]),
+    }
+
+def mk_sess(model_path, mode, uri, hide_dev_only):
+    os.environ["LITENPU_SW12_HIDE_DEVICE_ONLY"] = "1" if hide_dev_only else "0"
+    if mode == "custom_op":
+        return run_ort_litenpu.create_litenpu_ort_session(
+            model_path, execution_provider="custom_op", plugin_path=custom_so, device_uri=uri,
+        )
+    return run_ort_litenpu.create_litenpu_ort_session(
+        model_path, execution_provider="plugin_ep", ep_plugin_path=ep_so, device_uri=uri,
+    )
+
+def assert_bit_identical(a, b, label):
+    assert a.dtype == b.dtype and a.shape == b.shape, f"{label}: shape/dtype mismatch {a.shape}/{a.dtype} vs {b.shape}/{b.dtype}"
+    if a.dtype == np.float32:
+        np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32), err_msg=f"{label}: bit mismatch")
+    else:
+        np.testing.assert_array_equal(a, b, err_msg=f"{label}: exact mismatch")
+
+metrics = {}
+
+# Part 1: Single-M 2-shard & 4-shard (FP32-i8, FP32-u8, INT8-native) on CustomOp & Plugin EP
+for name, info in cfg["cases"].items():
+    x = np.load(info["x"])
+    nsh = int(info["shards"])
+    in_b = int(info["in_bytes"])
+    uri = info["uri"]
+    for mode, m_key in (("custom_op", "custom"), ("plugin_ep", "epc")):
+        m_path = Path(info[m_key])
+        # Legacy baseline (HIDE_DEVICE_ONLY=1)
+        s_leg = mk_sess(m_path, mode, uri, hide_dev_only=True)
+        io_reset()
+        y_leg = np.asarray(s_leg.run(["Y"], {"X": x})[0])
+        c_leg = get_counters()
+        del s_leg
+        gc.collect()
+        assert c_leg["in_bo_write_calls"] == 0, (name, mode, c_leg)
+        if mode == "custom_op":
+            assert c_leg["bo_write_calls"] == 0, (name, mode, c_leg)
+        assert c_leg["sync_h2c_calls"] == nsh, (name, mode, c_leg)
+        assert c_leg["sync_h2c_bytes"] == nsh * in_b, (name, mode, c_leg)
+        leg_h2c = c_leg["in_bo_write_bytes"] + c_leg["sync_h2c_bytes"]
+
+        # SW1.2 shared DEVICE_ONLY BO fastpath
+        s_opt = mk_sess(m_path, mode, uri, hide_dev_only=False)
+        io_reset()
+        y_opt1 = np.asarray(s_opt.run(["Y"], {"X": x})[0])
+        c_opt1 = get_counters()
+        assert_bit_identical(y_opt1, y_leg, f"{name}/{mode}/run1")
+        assert c_opt1["in_bo_write_calls"] == 1, (name, mode, c_opt1)
+        assert c_opt1["in_bo_write_bytes"] == in_b, (name, mode, c_opt1)
+        if mode == "custom_op":
+            assert c_opt1["bo_write_calls"] == 1 and c_opt1["bo_write_bytes"] == in_b, (name, mode, c_opt1)
+        assert c_opt1["sync_h2c_calls"] == 0, (name, mode, c_opt1)
+        assert c_opt1["sync_h2c_bytes"] == 0, (name, mode, c_opt1)
+        assert c_opt1["sync_full_calls"] == 0, (name, mode, c_opt1)
+        assert c_opt1["dev_only_in_allocs"] == 1, (name, mode, c_opt1)
+
+        # Second run reuses slot->shard_shared_in_bo with 0 new allocs
+        io_reset()
+        y_opt2 = np.asarray(s_opt.run(["Y"], {"X": x})[0])
+        c_opt2 = get_counters()
+        assert_bit_identical(y_opt2, y_leg, f"{name}/{mode}/run2")
+        assert c_opt2["in_bo_write_calls"] == 1, (name, mode, c_opt2)
+        assert c_opt2["in_bo_write_bytes"] == in_b, (name, mode, c_opt2)
+        assert c_opt2["sync_h2c_calls"] == 0, (name, mode, c_opt2)
+        assert c_opt2["dev_only_in_allocs"] == 0, (name, mode, c_opt2)
+
+        del s_opt
+        gc.collect()
+        c_after = get_counters()
+        assert c_after["dev_only_in_live"] == 0, f"input BO leak on {name}/{mode}: {c_after}"
+        assert c_after["dev_only_all_live"] == 0, f"total DEVICE_ONLY BO leak on {name}/{mode}: {c_after}"
+
+        opt_h2c = c_opt1["in_bo_write_bytes"] + c_opt1["sync_h2c_bytes"]
+        assert leg_h2c == nsh * opt_h2c, f"{name}/{mode}: expected {nsh}x drop, got {leg_h2c} vs {opt_h2c}"
+        metrics[f"{name}:{mode}"] = {"legacy_h2c": leg_h2c, "sw12_h2c": opt_h2c, "ratio": leg_h2c / opt_h2c}
+
+# Part 2: Multi-M (M=1 -> M=16 -> M=32 -> M=1 -> M=20 tail) on both CustomOp & Plugin EP
+mt = cfg["mtier"]
+os.environ["LITENPU_ORT_PKG_DIR"] = mt["pkg_dir"]
+x_by_m = {int(k): np.load(v) for k, v in mt["x_by_m"].items()}
+k_dim = int(mt["k_dim"])
+nsh = int(mt["shards"])
+uri = mt["uri"]
+for mode, m_key in (("custom_op", "custom"), ("plugin_ep", "epc")):
+    m_path = Path(mt[m_key])
+    s_leg = mk_sess(m_path, mode, uri, hide_dev_only=True)
+    leg_out = {}
+    leg_h2c_by_m = {}
+    for m_val in (1, 16, 32, 20, 36):
+        io_reset()
+        leg_out[m_val] = np.asarray(s_leg.run(["Y"], {"X": x_by_m[m_val]})[0])
+        c_l = get_counters()
+        leg_h2c_by_m[m_val] = c_l["in_bo_write_bytes"] + c_l["sync_h2c_bytes"]
+        assert c_l["in_bo_write_calls"] == 0, (mode, m_val, c_l)
+    del s_leg
+    gc.collect()
+
+    s_opt = mk_sess(m_path, mode, uri, hide_dev_only=False)
+    # Sequence: M=1 (alloc 128B) -> M=16 (grow 2048B) -> M=32 (grow 4096B) -> M=1 (reuse)
+    #           -> M=20 (1 padded M=32 wave, reuse) -> M=36 (1 full M=32 + 1 padded M=32 tail, reuse)
+    seq = [
+        (1, 1, 1 * k_dim, 1),
+        (16, 1, 16 * k_dim, 1),
+        (32, 1, 32 * k_dim, 1),
+        (1, 0, 1 * k_dim, 1),
+        (20, 0, 32 * k_dim, 1),
+        (36, 0, 64 * k_dim, 2),
+    ]
+    for m_val, exp_allocs, exp_h2c, exp_writes in seq:
+        io_reset()
+        got = np.asarray(s_opt.run(["Y"], {"X": x_by_m[m_val]})[0])
+        c_o = get_counters()
+        assert_bit_identical(got, leg_out[m_val], f"mtier/{mode}/M={m_val}")
+        assert c_o["in_bo_write_calls"] == exp_writes, (mode, m_val, c_o)
+        assert c_o["in_bo_write_bytes"] == exp_h2c, (mode, m_val, c_o)
+        if mode == "custom_op":
+            assert c_o["bo_write_calls"] == exp_writes and c_o["bo_write_bytes"] == exp_h2c, (mode, m_val, c_o)
+        assert c_o["sync_h2c_calls"] == 0, (mode, m_val, c_o)
+        assert c_o["sync_h2c_bytes"] == 0, (mode, m_val, c_o)
+        assert c_o["sync_full_calls"] == 0, (mode, m_val, c_o)
+        assert c_o["dev_only_in_allocs"] == exp_allocs, (mode, m_val, c_o)
+        assert leg_h2c_by_m[m_val] == nsh * exp_h2c, (mode, m_val, leg_h2c_by_m[m_val], exp_h2c)
+        metrics[f"mtier_M{m_val}:{mode}"] = {
+            "legacy_h2c": leg_h2c_by_m[m_val], "sw12_h2c": exp_h2c,
+            "ratio": leg_h2c_by_m[m_val] / exp_h2c,
+        }
+    del s_opt
+    gc.collect()
+    c_end = get_counters()
+    assert c_end["dev_only_in_live"] == 0, f"mtier input BO leak ({mode}): {c_end}"
+    assert c_end["dev_only_all_live"] == 0, f"mtier total BO leak ({mode}): {c_end}"
+
+(cfg_path.parent / "sw12_metrics.json").write_text(json.dumps(metrics, indent=2, sort_keys=True), encoding="utf-8")
+print("SW12_METRICS_JSON=" + json.dumps(metrics, sort_keys=True))
+print("SW12_SHARED_INPUT_BO_OK")
+'''
+        env = get_tool_env()
+        prev_preload = env.get("LD_PRELOAD", "")
+        env["LD_PRELOAD"] = f"{interposer_so}:{prev_preload}" if prev_preload else str(interposer_so)
+        env["LITENPU_SW12_REAL_LIB"] = str(self.mock_dir / "liblitenpu.so")
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(cfg_path), str(custom_so), str(ep_so)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"SW1.2 shared-input BO test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("SW12_SHARED_INPUT_BO_OK", proc.stdout)
+
+    def test_sw12_shared_input_bo_scale_mismatch_and_unsupported_fallback_mock(self) -> None:
+        """SW1.2: Verify safe fallbacks when:
+        1. Shard input quantization scales differ (0.03 vs 0.05) -> bypasses shared BO, 0-ULP exact;
+        2. `litenpu_run_parallel_group` returns `LITENPU_ERR_UNSUPPORTED_OP` on shared BO ->
+           latches per-tier/base disable flag, restores legacy host views, retries seamlessly,
+           and skips shared BO on subsequent runs with 0 BO leaks.
+        """
+        custom_so, ep_so = _ensure_mock_ort_ep_build(self.mock_dir)
+        hw_cfg = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=65536,
+            features=HWFeature.FULL,
+        )
+        sub = self.work / "sw12_fallbacks"
+        sub.mkdir(parents=True, exist_ok=True)
+        interposer_so = _build_sw12_bo_interposer(sub)
+
+        # Model A: 2-shard with differing input scales (0.03 vs 0.05)
+        c_diff, e_diff = _build_sharded_linear_models(
+            sub, "s2_diff_scale", hw_cfg=hw_cfg, num_shards=2, m_list=[1],
+            k_dim=128, n_total=256, io_boundary="fp32", act_dtype="int8",
+            x_scales=[0.03, 0.05], x_zp=0, seed=1301,
+        )
+        x_diff = _make_edge_case_fp32_vector((1, 128), 0.03, 0, is_uint8=False, seed=1301)
+        np.save(sub / "x_diff.npy", x_diff)
+
+        # Model B: 2-shard with identical input scales (0.0625) for UNSUPPORTED_OP fallback latch test
+        c_fb, e_fb = _build_sharded_linear_models(
+            sub, "s2_unsup_fb", hw_cfg=hw_cfg, num_shards=2, m_list=[1],
+            k_dim=128, n_total=256, io_boundary="fp32", act_dtype="int8",
+            x_scales=[0.0625, 0.0625], x_zp=0, seed=1302,
+        )
+        x_fb = _make_edge_case_fp32_vector((1, 128), 0.0625, 0, is_uint8=False, seed=1302)
+        np.save(sub / "x_fb.npy", x_fb)
+
+        worker = r'''
+import ctypes
+import gc
+import os
+from pathlib import Path
+import sys
+import numpy as np
+from litenpu.adapters.onnxruntime import run_ort_litenpu
+
+sub = Path(sys.argv[1])
+custom_so = Path(sys.argv[2])
+ep_so = Path(sys.argv[3])
+uri = "mock://2?features=15&onchip_kb=64"
+
+lib_self = ctypes.CDLL(None)
+io_reset = lib_self.sw12_io_reset
+io_reset.argtypes = []
+io_reset.restype = None
+io_get = lib_self.sw12_io_get
+io_get.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+io_get.restype = None
+reset_fail = lib_self.sw12_reset_fail_pg_once
+reset_fail.argtypes = []
+reset_fail.restype = None
+
+def get_counters():
+    arr = (ctypes.c_uint64 * 15)()
+    io_get(arr)
+    return {
+        "bo_write_calls": int(arr[0]),
+        "bo_write_bytes": int(arr[1]),
+        "sync_h2c_calls": int(arr[4]),
+        "sync_h2c_bytes": int(arr[5]),
+        "dev_only_in_live": int(arr[11]),
+        "dev_only_all_live": int(arr[12]),
+        "in_bo_write_calls": int(arr[13]),
+        "in_bo_write_bytes": int(arr[14]),
+    }
+
+def mk_sess(model_path, mode, hide_dev_only):
+    os.environ["LITENPU_SW12_HIDE_DEVICE_ONLY"] = "1" if hide_dev_only else "0"
+    if mode == "custom_op":
+        return run_ort_litenpu.create_litenpu_ort_session(
+            model_path, execution_provider="custom_op", plugin_path=custom_so, device_uri=uri,
+        )
+    return run_ort_litenpu.create_litenpu_ort_session(
+        model_path, execution_provider="plugin_ep", ep_plugin_path=ep_so, device_uri=uri,
+    )
+
+# 1. Differing shard input scales (0.03 vs 0.05) must cleanly bypass shared BO (CustomOp + EPContext)
+x_diff = np.load(sub / "x_diff.npy")
+for mode, fname in (("custom_op", "s2_diff_scale_custom.onnx"), ("plugin_ep", "s2_diff_scale_epc.onnx")):
+    os.environ["LITENPU_SW12_FAIL_PG_ONCE"] = "0"
+    s_leg = mk_sess(sub / fname, mode, hide_dev_only=True)
+    y_leg = np.asarray(s_leg.run(["Y"], {"X": x_diff})[0])
+    del s_leg
+    gc.collect()
+
+    s_opt = mk_sess(sub / fname, mode, hide_dev_only=False)
+    io_reset()
+    y_opt = np.asarray(s_opt.run(["Y"], {"X": x_diff})[0])
+    c = get_counters()
+    np.testing.assert_array_equal(y_opt.view(np.uint32), y_leg.view(np.uint32))
+    assert c["in_bo_write_calls"] == 0, f"differing scales must not use shared BO ({mode}): {c}"
+    if mode == "custom_op":
+        assert c["bo_write_calls"] == 0, f"differing scales custom_op bo_write ({mode}): {c}"
+    assert c["sync_h2c_calls"] == 2 and c["sync_h2c_bytes"] == 256, (mode, c)
+    del s_opt
+    gc.collect()
+    c_end = get_counters()
+    assert c_end["dev_only_in_live"] == 0 and c_end["dev_only_all_live"] == 0, c_end
+
+# 2. LITENPU_ERR_UNSUPPORTED_OP on wave 0 triggers seamless fallback + disable latch (CustomOp + EPContext)
+x_fb = np.load(sub / "x_fb.npy")
+for mode, fname in (("custom_op", "s2_unsup_fb_custom.onnx"), ("plugin_ep", "s2_unsup_fb_epc.onnx")):
+    os.environ["LITENPU_SW12_FAIL_PG_ONCE"] = "0"
+    s_leg = mk_sess(sub / fname, mode, hide_dev_only=True)
+    y_leg = np.asarray(s_leg.run(["Y"], {"X": x_fb})[0])
+    del s_leg
+    gc.collect()
+
+    s_fb = mk_sess(sub / fname, mode, hide_dev_only=False)
+    reset_fail()
+    os.environ["LITENPU_SW12_FAIL_PG_ONCE"] = "1"
+    io_reset()
+    y_try1 = np.asarray(s_fb.run(["Y"], {"X": x_fb})[0])
+    c1 = get_counters()
+    np.testing.assert_array_equal(y_try1.view(np.uint32), y_leg.view(np.uint32))
+    # First run attempted shared BO (1 in_bo_write), hit UNSUPPORTED_OP, latched disable, retried via host sync (2 h2c syncs)
+    assert c1["in_bo_write_calls"] == 1 and c1["sync_h2c_calls"] == 2, (mode, c1)
+
+    # Second run must see latched disable flag: 0 in_bo_writes, direct legacy host path (2 h2c syncs)
+    os.environ["LITENPU_SW12_FAIL_PG_ONCE"] = "0"
+    io_reset()
+    y_try2 = np.asarray(s_fb.run(["Y"], {"X": x_fb})[0])
+    c2 = get_counters()
+    np.testing.assert_array_equal(y_try2.view(np.uint32), y_leg.view(np.uint32))
+    assert c2["in_bo_write_calls"] == 0 and c2["sync_h2c_calls"] == 2, (mode, c2)
+
+    del s_fb
+    gc.collect()
+    c_end = get_counters()
+    assert c_end["dev_only_in_live"] == 0 and c_end["dev_only_all_live"] == 0, c_end
+
+print("SW12_FALLBACKS_OK")
+'''
+        env = get_tool_env()
+        prev_preload = env.get("LD_PRELOAD", "")
+        env["LD_PRELOAD"] = f"{interposer_so}:{prev_preload}" if prev_preload else str(interposer_so)
+        env["LITENPU_SW12_REAL_LIB"] = str(self.mock_dir / "liblitenpu.so")
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(sub), str(custom_so), str(ep_so)],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"SW1.2 fallback test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("SW12_FALLBACKS_OK", proc.stdout)
 
     def test_all_ort_parallel_modes_live_hw(self) -> None:
         hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)

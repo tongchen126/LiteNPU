@@ -32,10 +32,15 @@ import unittest
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper, numpy_helper
+from onnx import TensorProto, helper, numpy_helper, shape_inference
+import onnxruntime as ort
 
+from litenpu.adapters import LITENPU_CUSTOM_OP_DOMAIN, LITENPU_CUSTOM_OP_NAME
 from litenpu.demo.app_common.llm.llm_common import build_genai_config_dict
 from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import (
+    _fold_redundant_casts,
+    _parse_args,
+    _slice_lm_head_last_token,
     rewrite_onnx_llm_bundle,
 )
 from litenpu.common import (
@@ -594,6 +599,761 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)
         hw_cfg = load_hw_config_from_dir(hw_path)
         self._run_sharded_tp2_parity_check(hw_cfg, plugin_so, hw_uri, "live", is_live_hw=True)
+
+
+class TestPostRewriteCastFolding(unittest.TestCase):
+    """WP SW1.3: Post-rewrite deterministic safe redundant `Cast` elimination."""
+
+    def test_fold_identity_cast_and_type_propagation(self) -> None:
+        rng = np.random.default_rng(1301)
+        b_f32 = rng.normal(0.0, 0.2, size=(16,)).astype(np.float32)
+        rms_w = rng.uniform(0.8, 1.2, size=(16,)).astype(np.float16)
+
+        # Standard-op graph verifiable in onnx.checker + ORT:
+        #   FP32 Add -> Cast(FLOAT->FLOAT) -> Relu
+        #   FP16 LayerNormalization -> Cast(FLOAT16->FLOAT16) -> Mul
+        nodes = [
+            helper.make_node("Add", ["x_f32", "b_f32"], ["a0"]),
+            helper.make_node("Cast", ["a0"], ["a0_id"], to=TensorProto.FLOAT),
+            helper.make_node("Relu", ["a0_id"], ["y_f32"]),
+            helper.make_node(
+                "LayerNormalization",
+                ["x_f16", "rms_w"],
+                ["n0"],
+                axis=-1,
+                epsilon=1e-5,
+            ),
+            helper.make_node("Cast", ["n0"], ["n0_id"], to=TensorProto.FLOAT16),
+            helper.make_node("Mul", ["n0_id", "rms_w"], ["y_f16"]),
+        ]
+        g = helper.make_graph(
+            nodes,
+            "sw13_identity_cast",
+            [
+                helper.make_tensor_value_info("x_f32", TensorProto.FLOAT, [1, 4, 16]),
+                helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [1, 4, 16]),
+            ],
+            [
+                helper.make_tensor_value_info("y_f32", TensorProto.FLOAT, [1, 4, 16]),
+                helper.make_tensor_value_info("y_f16", TensorProto.FLOAT16, [1, 4, 16]),
+            ],
+            initializer=[
+                numpy_helper.from_array(b_f32, "b_f32"),
+                numpy_helper.from_array(rms_w, "rms_w"),
+            ],
+        )
+        m_before = helper.make_model(
+            g,
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        m_after = onnx.ModelProto()
+        m_after.CopyFrom(m_before)
+
+        stats = _fold_redundant_casts(m_after.graph)
+        self.assertEqual(stats, {"total": 2, "identity": 2, "roundtrip": 0, "dedup": 0})
+        self.assertEqual(sum(1 for n in m_after.graph.node if n.op_type == "Cast"), 0)
+        onnx.checker.check_model(m_after)
+
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        s_ref = ort.InferenceSession(m_before.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+        s_opt = ort.InferenceSession(m_after.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+        feeds = {
+            "x_f32": rng.normal(0.0, 1.0, size=(1, 4, 16)).astype(np.float32),
+            "x_f16": rng.normal(0.0, 1.0, size=(1, 4, 16)).astype(np.float16),
+        }
+        for ref_o, opt_o in zip(s_ref.run(None, feeds), s_opt.run(None, feeds)):
+            np.testing.assert_array_equal(ref_o, opt_o)
+
+        # Also verify ORT SimplifiedLayerNormalization propagates FP16 through identity Cast.
+        m_sln = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("SimplifiedLayerNormalization", ["x_f16", "rms_w"], ["n0"], axis=-1, epsilon=1e-5),
+                    helper.make_node("Cast", ["n0"], ["n0_id"], to=TensorProto.FLOAT16),
+                    helper.make_node("Mul", ["n0_id", "rms_w"], ["y_f16"]),
+                ],
+                "sw13_sln_identity",
+                [helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [1, 4, 16])],
+                [helper.make_tensor_value_info("y_f16", TensorProto.FLOAT16, [1, 4, 16])],
+                initializer=[numpy_helper.from_array(rms_w, "rms_w")],
+            ),
+            opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)],
+            ir_version=8,
+        )
+        stats_sln = _fold_redundant_casts(m_sln.graph)
+        self.assertEqual(stats_sln, {"total": 1, "identity": 1, "roundtrip": 0, "dedup": 0})
+        self.assertEqual([n.op_type for n in m_sln.graph.node], ["SimplifiedLayerNormalization", "Mul"])
+
+    def test_fold_lossless_roundtrip_fp16_and_bf16(self) -> None:
+        # 1. FP16 -> FP32 -> FP16 (sole intermediate consumer): folds both Casts & preserves bit-exact values.
+        nodes_f16 = [
+            helper.make_node("Cast", ["x"], ["x_f32"], to=TensorProto.FLOAT),
+            helper.make_node("Cast", ["x_f32"], ["x_back"], to=TensorProto.FLOAT16),
+            helper.make_node("Relu", ["x_back"], ["y"]),
+        ]
+        m_before = helper.make_model(
+            helper.make_graph(
+                nodes_f16,
+                "sw13_rt_fp16",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 8])],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 8])],
+            ),
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        m_after = onnx.ModelProto()
+        m_after.CopyFrom(m_before)
+        stats = _fold_redundant_casts(m_after.graph)
+        self.assertEqual(stats, {"total": 2, "identity": 0, "roundtrip": 2, "dedup": 0})
+        self.assertEqual([n.op_type for n in m_after.graph.node], ["Relu"])
+        self.assertEqual(list(m_after.graph.node[0].input), ["x"])
+        onnx.checker.check_model(m_after)
+
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        s_ref = ort.InferenceSession(m_before.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+        s_opt = ort.InferenceSession(m_after.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+        x_val = np.array([[-0.0, 0.0, 6e-8, -1.5, 0.25, 3.14, 65504.0, -65504.0]], dtype=np.float16)
+        r_ref = s_ref.run(None, {"x": x_val})[0]
+        r_opt = s_opt.run(None, {"x": x_val})[0]
+        np.testing.assert_array_equal(r_ref.view(np.uint16), r_opt.view(np.uint16))
+
+        # 2. BF16 -> FP32 -> BF16: lossless widening round-trip also folds both Casts.
+        m_bf16 = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Cast", ["x"], ["x_f32"], to=TensorProto.FLOAT),
+                    helper.make_node("Cast", ["x_f32"], ["x_back"], to=TensorProto.BFLOAT16),
+                    helper.make_node("Relu", ["x_back"], ["y"]),
+                ],
+                "sw13_rt_bf16",
+                [helper.make_tensor_value_info("x", TensorProto.BFLOAT16, [1, 8])],
+                [helper.make_tensor_value_info("y", TensorProto.BFLOAT16, [1, 8])],
+            ),
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        stats_bf16 = _fold_redundant_casts(m_bf16.graph)
+        self.assertEqual(stats_bf16, {"total": 2, "identity": 0, "roundtrip": 2, "dedup": 0})
+        self.assertEqual([n.op_type for n in m_bf16.graph.node], ["Relu"])
+        self.assertEqual(list(m_bf16.graph.node[0].input), ["x"])
+
+        # 3. Multi-consumer intermediate MUST NOT fold round-trip because intermediate is still needed.
+        m_multi = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Cast", ["x"], ["x_f32"], to=TensorProto.FLOAT),
+                    helper.make_node("Abs", ["x_f32"], ["y_aux"]),
+                    helper.make_node("Cast", ["x_f32"], ["x_back"], to=TensorProto.FLOAT16),
+                    helper.make_node("Relu", ["x_back"], ["y"]),
+                ],
+                "sw13_rt_multi_consumer",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 8])],
+                [
+                    helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 8]),
+                    helper.make_tensor_value_info("y_aux", TensorProto.FLOAT, [1, 8]),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        stats_multi = _fold_redundant_casts(m_multi.graph)
+        self.assertEqual(stats_multi, {"total": 0, "identity": 0, "roundtrip": 0, "dedup": 0})
+        self.assertEqual(sum(1 for n in m_multi.graph.node if n.op_type == "Cast"), 2)
+
+    def test_dedup_fanout_duplicate_casts_and_chained_roundtrip(self) -> None:
+        # 1. Three sibling Cast(x, to=FLOAT) nodes -> deduplicated to the earliest 1 Cast.
+        nodes = [
+            helper.make_node("Cast", ["x"], ["c0"], to=TensorProto.FLOAT),
+            helper.make_node("Relu", ["c0"], ["r0"]),
+            helper.make_node("Cast", ["x"], ["c1"], to=TensorProto.FLOAT),
+            helper.make_node("Abs", ["c1"], ["r1"]),
+            helper.make_node("Cast", ["x"], ["c2"], to=TensorProto.FLOAT),
+            helper.make_node("Sigmoid", ["c2"], ["r2"]),
+            helper.make_node("Add", ["r0", "r1"], ["s01"]),
+            helper.make_node("Add", ["s01", "r2"], ["y"]),
+        ]
+        m_before = helper.make_model(
+            helper.make_graph(
+                nodes,
+                "sw13_fanout_dedup",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 16])],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 16])],
+            ),
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        m_after = onnx.ModelProto()
+        m_after.CopyFrom(m_before)
+        stats = _fold_redundant_casts(m_after.graph)
+        self.assertEqual(stats, {"total": 2, "identity": 0, "roundtrip": 0, "dedup": 2})
+        cast_nodes = [n for n in m_after.graph.node if n.op_type == "Cast"]
+        self.assertEqual(len(cast_nodes), 1)
+        self.assertEqual(list(cast_nodes[0].output), ["c0"])
+        for op in ("Relu", "Abs", "Sigmoid"):
+            nd = next(n for n in m_after.graph.node if n.op_type == op)
+            self.assertEqual(list(nd.input), ["c0"])
+        onnx.checker.check_model(m_after)
+
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        s_ref = ort.InferenceSession(m_before.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+        s_opt = ort.InferenceSession(m_after.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+        x_val = np.random.default_rng(1302).normal(size=(1, 16)).astype(np.float16)
+        np.testing.assert_array_equal(s_ref.run(None, {"x": x_val})[0], s_opt.run(None, {"x": x_val})[0])
+
+        # 2. Chained dedup + lossless round-trip: c1(FP16->FP32) feeds two identical c2/c3(FP32->FP16).
+        #    Dedup merges c3 into c2 (dedup=1), exposing sole-consumer c1->c2 which folds (roundtrip=2).
+        m_chain = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Cast", ["x"], ["mid"], to=TensorProto.FLOAT),
+                    helper.make_node("Cast", ["mid"], ["b0"], to=TensorProto.FLOAT16),
+                    helper.make_node("Cast", ["mid"], ["b1"], to=TensorProto.FLOAT16),
+                    helper.make_node("Add", ["b0", "b1"], ["y"]),
+                ],
+                "sw13_dedup_then_rt",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT16, [1, 8])],
+                [helper.make_tensor_value_info("y", TensorProto.FLOAT16, [1, 8])],
+            ),
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        stats_c = _fold_redundant_casts(m_chain.graph)
+        self.assertEqual(stats_c, {"total": 3, "identity": 0, "roundtrip": 2, "dedup": 1})
+        self.assertEqual([n.op_type for n in m_chain.graph.node], ["Add"])
+        self.assertEqual(list(m_chain.graph.node[0].input), ["x", "x"])
+
+    def test_negative_lossy_fp32_fp16_fp32_not_folded(self) -> None:
+        m_lossy = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Cast", ["x"], ["x_f16"], to=TensorProto.FLOAT16),
+                    helper.make_node("Cast", ["x_f16"], ["x_q32"], to=TensorProto.FLOAT),
+                    helper.make_node("Relu", ["x_q32"], ["y_f16_rt"]),
+                    helper.make_node("Cast", ["x"], ["x_bf16"], to=TensorProto.BFLOAT16),
+                    helper.make_node("Cast", ["x_bf16"], ["x_qb32"], to=TensorProto.FLOAT),
+                    helper.make_node("Relu", ["x_qb32"], ["y_bf16_rt"]),
+                ],
+                "sw13_lossy_negative",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+                [
+                    helper.make_tensor_value_info("y_f16_rt", TensorProto.FLOAT, [1, 4]),
+                    helper.make_tensor_value_info("y_bf16_rt", TensorProto.FLOAT, [1, 4]),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        before_bytes = m_lossy.SerializeToString()
+        stats = _fold_redundant_casts(m_lossy.graph)
+        self.assertEqual(stats, {"total": 0, "identity": 0, "roundtrip": 0, "dedup": 0})
+        self.assertEqual(sum(1 for n in m_lossy.graph.node if n.op_type == "Cast"), 4)
+        self.assertEqual(m_lossy.SerializeToString(), before_bytes)
+
+        # Verify FP16 quantization rounding is preserved in ORT.
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        sess = ort.InferenceSession(m_lossy.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+        x_prec = np.array([[1.0001234, 0.1234567, 1e-7, 2.7182818]], dtype=np.float32)
+        y_f16_rt = sess.run(["y_f16_rt"], {"x": x_prec})[0]
+        np.testing.assert_array_equal(y_f16_rt, x_prec.astype(np.float16).astype(np.float32))
+        self.assertFalse(np.array_equal(y_f16_rt, x_prec))
+
+    def test_graph_output_casts_and_wrapper_fused_litenpu_dtypes_preserved(self) -> None:
+        # 1. Identity & round-trip Casts whose output is a graph output MUST NOT be removed.
+        m_out_pin = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Cast", ["x_f32"], ["out_id"], to=TensorProto.FLOAT),
+                    helper.make_node("Cast", ["x_f16"], ["rt_mid"], to=TensorProto.FLOAT),
+                    helper.make_node("Cast", ["rt_mid"], ["out_rt"], to=TensorProto.FLOAT16),
+                    # Fan-out where first is graph output and second is non-output: 2nd dedups onto 1st.
+                    helper.make_node("Cast", ["x_f16"], ["out_fan0"], to=TensorProto.FLOAT),
+                    helper.make_node("Cast", ["x_f16"], ["fan1_dup"], to=TensorProto.FLOAT),
+                    helper.make_node("Relu", ["fan1_dup"], ["out_fan_use"]),
+                ],
+                "sw13_graph_out_preserve",
+                [
+                    helper.make_tensor_value_info("x_f32", TensorProto.FLOAT, [1, 4]),
+                    helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [1, 4]),
+                ],
+                [
+                    helper.make_tensor_value_info("out_id", TensorProto.FLOAT, [1, 4]),
+                    helper.make_tensor_value_info("out_rt", TensorProto.FLOAT16, [1, 4]),
+                    helper.make_tensor_value_info("out_fan0", TensorProto.FLOAT, [1, 4]),
+                    helper.make_tensor_value_info("out_fan_use", TensorProto.FLOAT, [1, 4]),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        # Note: `rt_mid` and `out_fan0` are both `Cast(x_f16, to=FLOAT)` so `out_fan0` is kept
+        # (pinned graph output) and `fan1_dup` deduplicates onto `rt_mid` (earliest topological Cast).
+        stats = _fold_redundant_casts(m_out_pin.graph)
+        self.assertEqual(stats["identity"], 0)
+        self.assertEqual(stats["roundtrip"], 0)
+        self.assertEqual(stats["dedup"], 1)
+        out_producers = {o: n.op_type for n in m_out_pin.graph.node for o in n.output if o}
+        self.assertEqual(out_producers["out_id"], "Cast")
+        self.assertEqual(out_producers["out_rt"], "Cast")
+        self.assertEqual(out_producers["out_fan0"], "Cast")
+        self.assertEqual(out_producers["out_fan_use"], "Relu")
+        onnx.checker.check_model(m_out_pin)
+
+        # 2. Wrapper-fused LiteNPUSubgraph outputting FP16 vs unfused outputting FP32.
+        m_npu = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node(
+                        LITENPU_CUSTOM_OP_NAME,
+                        ["x_f16"],
+                        ["npu_f16"],
+                        name="fused_isl",
+                        domain=LITENPU_CUSTOM_OP_DOMAIN,
+                        wrapper_fusion_version=1,
+                        wrapper_out_cast=int(TensorProto.FLOAT16),
+                    ),
+                    # Identity FP16 -> FP16 MUST fold; FP16 -> FP32 MUST NOT fold.
+                    helper.make_node("Cast", ["npu_f16"], ["npu_f16_id"], to=TensorProto.FLOAT16),
+                    helper.make_node("Relu", ["npu_f16_id"], ["y_f16"]),
+                    helper.make_node("Cast", ["npu_f16"], ["npu_to_f32"], to=TensorProto.FLOAT),
+                    helper.make_node("Relu", ["npu_to_f32"], ["y_f32"]),
+                    helper.make_node(
+                        LITENPU_CUSTOM_OP_NAME,
+                        ["y_f32"],
+                        ["npu_raw_f32"],
+                        name="unfused_isl",
+                        domain=LITENPU_CUSTOM_OP_DOMAIN,
+                    ),
+                    # Unfused LiteNPUSubgraph outputs FP32 -> identity Cast(FLOAT) folds!
+                    helper.make_node("Cast", ["npu_raw_f32"], ["npu_raw_id"], to=TensorProto.FLOAT),
+                    helper.make_node("Abs", ["npu_raw_id"], ["y_abs"]),
+                ],
+                "sw13_litenpu_dtypes",
+                [helper.make_tensor_value_info("x_f16", TensorProto.FLOAT16, [1, 4, 16])],
+                [
+                    helper.make_tensor_value_info("y_f16", TensorProto.FLOAT16, [1, 4, 16]),
+                    helper.make_tensor_value_info("y_abs", TensorProto.FLOAT, [1, 4, 16]),
+                ],
+            ),
+            opset_imports=[
+                helper.make_opsetid("", 17),
+                helper.make_opsetid(LITENPU_CUSTOM_OP_DOMAIN, 1),
+            ],
+            ir_version=8,
+        )
+        stats_npu = _fold_redundant_casts(m_npu.graph)
+        self.assertEqual(stats_npu, {"total": 2, "identity": 2, "roundtrip": 0, "dedup": 0})
+        rem_casts = [n for n in m_npu.graph.node if n.op_type == "Cast"]
+        self.assertEqual(len(rem_casts), 1)
+        self.assertEqual(list(rem_casts[0].output), ["npu_to_f32"])
+
+
+class TestLmHeadLastTokenSlice(unittest.TestCase):
+    """WP SW2.1: Prefill last-token hidden-state `Slice` before retained host `lm_head`."""
+
+    @staticmethod
+    def _build_lm_head_model(
+        *,
+        with_final_norm: bool,
+        norm_op: str = "SimplifiedLayerNormalization",
+        multi_consumer_norm: bool = False,
+        cast_before_lm: bool = False,
+        with_num_logits_to_keep: bool = False,
+        internal_logits_consumer: bool = False,
+        hidden: int = 32,
+        vocab: int = 64,
+    ) -> onnx.ModelProto:
+        rng = np.random.default_rng(2101)
+        w_lm = rng.normal(0.0, 0.15, size=(hidden, vocab)).astype(np.float16 if cast_before_lm else np.float32)
+        rms_w = rng.uniform(0.8, 1.2, size=(hidden,)).astype(np.float32)
+
+        nodes: list[onnx.NodeProto] = []
+        inits: list[onnx.TensorProto] = [numpy_helper.from_array(w_lm, "lm_w")]
+        inputs = [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, ["batch_size", "sequence_length", hidden]),
+        ]
+        outputs: list[onnx.ValueInfoProto] = []
+
+        cur = "x"
+        if with_final_norm:
+            inits.append(numpy_helper.from_array(rms_w, "final_rms_w"))
+            nodes.append(
+                helper.make_node(
+                    norm_op,
+                    [cur, "final_rms_w"],
+                    ["h_norm"],
+                    name="final_norm",
+                    axis=-1,
+                    epsilon=1e-6,
+                )
+            )
+            cur = "h_norm"
+            if multi_consumer_norm:
+                nodes.append(helper.make_node("Abs", ["h_norm"], ["aux_norm_abs"]))
+                outputs.append(
+                    helper.make_tensor_value_info(
+                        "aux_norm_abs", TensorProto.FLOAT, ["batch_size", "sequence_length", hidden]
+                    )
+                )
+
+        if with_num_logits_to_keep:
+            inputs.append(helper.make_tensor_value_info("num_logits_to_keep", TensorProto.INT64, []))
+            inits.extend([
+                numpy_helper.from_array(np.array([0], dtype=np.int64), "unsq_ax0"),
+                numpy_helper.from_array(np.array([9223372036854775807], dtype=np.int64), "slice_end"),
+                numpy_helper.from_array(np.array([1], dtype=np.int64), "slice_ax1"),
+            ])
+            nodes.append(helper.make_node("Neg", ["num_logits_to_keep"], ["nkeep_neg"]))
+            nodes.append(helper.make_node("Unsqueeze", ["nkeep_neg", "unsq_ax0"], ["nkeep_starts"]))
+            nodes.append(helper.make_node("Slice", [cur, "nkeep_starts", "slice_end", "slice_ax1"], ["h_nkeep"]))
+            cur = "h_nkeep"
+
+        if cast_before_lm:
+            nodes.append(helper.make_node("Cast", [cur], ["h_f16"], name="pre_lm_cast", to=TensorProto.FLOAT16))
+            nodes.append(helper.make_node("MatMul", ["h_f16", "lm_w"], ["logits_f16"], name="lm_head_mm"))
+            nodes.append(helper.make_node("Cast", ["logits_f16"], ["logits"], name="post_lm_cast", to=TensorProto.FLOAT))
+        else:
+            nodes.append(helper.make_node("MatMul", [cur, "lm_w"], ["logits"], name="lm_head_mm"))
+
+        seq_dim: str | int = "num_logits_to_keep" if with_num_logits_to_keep else "sequence_length"
+        outputs.insert(
+            0,
+            helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch_size", seq_dim, vocab]),
+        )
+        if internal_logits_consumer:
+            nodes.append(helper.make_node("ArgMax", ["logits"], ["top_tok"], axis=-1, keepdims=0))
+            outputs.append(
+                helper.make_tensor_value_info("top_tok", TensorProto.INT64, ["batch_size", seq_dim])
+            )
+
+        graph = helper.make_graph(nodes, "sw21_lm_head_test", inputs, outputs, initializer=inits)
+        return helper.make_model(
+            graph,
+            opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)],
+            ir_version=8,
+        )
+
+    def _assert_ort_exact_parity(
+        self,
+        m_unsliced: onnx.ModelProto,
+        m_sliced: onnx.ModelProto,
+        *,
+        hidden: int = 32,
+        vocab: int = 64,
+        has_aux: bool = False,
+        check_standard_onnx: bool = True,
+    ) -> None:
+        logits_vi = next(o for o in m_sliced.graph.output if o.name == "logits")
+        self.assertEqual(logits_vi.type.tensor_type.shape.dim[1].dim_value, 1)
+        if check_standard_onnx:
+            onnx.checker.check_model(m_sliced)
+            m_inf = shape_inference.infer_shapes(m_sliced, strict_mode=True)
+            inf_vi = next(o for o in m_inf.graph.output if o.name == "logits")
+            self.assertEqual(inf_vi.type.tensor_type.shape.dim[1].dim_value, 1)
+
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        s_ref = ort.InferenceSession(m_unsliced.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+        s_sl = ort.InferenceSession(m_sliced.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+
+        for seq_len in (1, 16, 32):
+            x = np.random.default_rng(2100 + seq_len).normal(0.0, 0.5, size=(1, seq_len, hidden)).astype(np.float32)
+            o_ref = s_ref.run(None, {"x": x})
+            o_sl = s_sl.run(None, {"x": x})
+            self.assertEqual(o_ref[0].shape, (1, seq_len, vocab))
+            self.assertEqual(o_sl[0].shape, (1, 1, vocab))
+            max_abs_diff = float(np.max(np.abs(o_sl[0][0, -1, :] - o_ref[0][0, -1, :])))
+            self.assertEqual(max_abs_diff, 0.0, f"S={seq_len} max_abs_diff={max_abs_diff}")
+            if has_aux:
+                self.assertEqual(o_sl[1].shape, (1, seq_len, hidden))
+                np.testing.assert_array_equal(o_sl[1], o_ref[1])
+
+    def test_slice_without_final_norm_ort_exact_parity(self) -> None:
+        m_ref = self._build_lm_head_model(with_final_norm=False)
+        m_sl = onnx.ModelProto()
+        m_sl.CopyFrom(m_ref)
+
+        sliced, note = _slice_lm_head_last_token(m_sl)
+        self.assertTrue(sliced, note)
+        self.assertIn("lm_head", note)
+        init_map = {t.name: numpy_helper.to_array(t) for t in m_sl.graph.initializer}
+        np.testing.assert_array_equal(init_map["__lnpu_lm_slice_starts"], np.array([-1], dtype=np.int64))
+        np.testing.assert_array_equal(
+            init_map["__lnpu_lm_slice_ends"], np.array([9223372036854775807], dtype=np.int64)
+        )
+        np.testing.assert_array_equal(init_map["__lnpu_lm_slice_axes"], np.array([1], dtype=np.int64))
+        self.assertEqual([n.op_type for n in m_sl.graph.node], ["Slice", "MatMul"])
+        self._assert_ort_exact_parity(m_ref, m_sl)
+
+        # Idempotence: second invocation skips cleanly without mutating the graph.
+        after_first = m_sl.SerializeToString()
+        sliced2, note2 = _slice_lm_head_last_token(m_sl)
+        self.assertFalse(sliced2)
+        self.assertIn("existing sequence-axis Slice", note2)
+        self.assertEqual(m_sl.SerializeToString(), after_first)
+
+    def test_slice_hoisted_before_sole_consumer_final_rmsnorm_and_multi_consumer_guard(self) -> None:
+        # 1. Sole-consumer final SimplifiedLayerNormalization + Cast -> Slice hoists BEFORE final norm!
+        m_ref = self._build_lm_head_model(
+            with_final_norm=True, norm_op="SimplifiedLayerNormalization", cast_before_lm=True
+        )
+        m_sl = onnx.ModelProto()
+        m_sl.CopyFrom(m_ref)
+        sliced, note = _slice_lm_head_last_token(m_sl)
+        self.assertTrue(sliced, note)
+        self.assertIn("SimplifiedLayerNormalization", note)
+        self.assertEqual(
+            [n.op_type for n in m_sl.graph.node],
+            ["Slice", "SimplifiedLayerNormalization", "Cast", "MatMul", "Cast"],
+        )
+        self.assertEqual(list(m_sl.graph.node[1].input)[0], "__lnpu_lm_slice_out")
+        self._assert_ort_exact_parity(m_ref, m_sl, check_standard_onnx=False)
+
+        # 1b. Standard opset-17 LayerNormalization -> passes strict onnx.checker + infer_shapes + ORT 0.0 diff.
+        m_ln_ref = self._build_lm_head_model(
+            with_final_norm=True, norm_op="LayerNormalization", cast_before_lm=True
+        )
+        m_ln_sl = onnx.ModelProto()
+        m_ln_sl.CopyFrom(m_ln_ref)
+        sliced_ln, note_ln = _slice_lm_head_last_token(m_ln_sl)
+        self.assertTrue(sliced_ln, note_ln)
+        self.assertIn("LayerNormalization", note_ln)
+        self.assertEqual(
+            [n.op_type for n in m_ln_sl.graph.node],
+            ["Slice", "LayerNormalization", "Cast", "MatMul", "Cast"],
+        )
+        self._assert_ort_exact_parity(m_ln_ref, m_ln_sl, check_standard_onnx=True)
+
+        # 2. Multi-consumer final RMSNorm -> Slice MUST stay AFTER final norm (directly before lm_head).
+        m_mc_ref = self._build_lm_head_model(
+            with_final_norm=True, norm_op="SimplifiedLayerNormalization", multi_consumer_norm=True
+        )
+        m_mc_sl = onnx.ModelProto()
+        m_mc_sl.CopyFrom(m_mc_ref)
+        sliced_mc, note_mc = _slice_lm_head_last_token(m_mc_sl)
+        self.assertTrue(sliced_mc, note_mc)
+        self.assertIn("directly before lm_head", note_mc)
+        self.assertEqual(
+            [n.op_type for n in m_mc_sl.graph.node],
+            ["SimplifiedLayerNormalization", "Abs", "Slice", "MatMul"],
+        )
+        self.assertEqual(list(m_mc_sl.graph.node[0].input)[0], "x")
+        self.assertEqual(list(m_mc_sl.graph.node[2].input)[0], "h_norm")
+        self.assertEqual(list(m_mc_sl.graph.node[3].input)[0], "__lnpu_lm_slice_out")
+        self._assert_ort_exact_parity(m_mc_ref, m_mc_sl, has_aux=True, check_standard_onnx=False)
+
+    def test_slice_skips_num_logits_to_keep_and_internal_logits_consumer_and_handles_embed_gather(self) -> None:
+        # 1. Existing num_logits_to_keep -> skip cleanly (no mutation, no error).
+        m_nkeep = self._build_lm_head_model(with_final_norm=True, with_num_logits_to_keep=True)
+        before_nkeep = m_nkeep.SerializeToString()
+        sliced, note = _slice_lm_head_last_token(m_nkeep)
+        self.assertFalse(sliced)
+        self.assertIn("num_logits_to_keep", note)
+        self.assertEqual(m_nkeep.SerializeToString(), before_nkeep)
+
+        # 2. `logits` consumed by an internal node -> skip cleanly.
+        m_int = self._build_lm_head_model(with_final_norm=False, internal_logits_consumer=True)
+        before_int = m_int.SerializeToString()
+        sliced_i, note_i = _slice_lm_head_last_token(m_int)
+        self.assertFalse(sliced_i)
+        self.assertIn("consumed by internal", note_i)
+        self.assertEqual(m_int.SerializeToString(), before_int)
+
+        # 3. Token embedding Gather(axis=0) before lm_head is NOT a sequence-axis slice -> slices cleanly!
+        rng = np.random.default_rng(2102)
+        m_emb = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Gather", ["embed_w", "input_ids"], ["h0"], axis=0),
+                    helper.make_node("MatMul", ["h0", "lm_w"], ["logits"]),
+                ],
+                "sw21_embed_gather",
+                [helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["B", "S"])],
+                [helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["B", "S", 64])],
+                initializer=[
+                    numpy_helper.from_array(rng.normal(0.0, 0.2, size=(64, 32)).astype(np.float32), "embed_w"),
+                    numpy_helper.from_array(rng.normal(0.0, 0.2, size=(32, 64)).astype(np.float32), "lm_w"),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        sliced_e, note_e = _slice_lm_head_last_token(m_emb)
+        self.assertTrue(sliced_e, note_e)
+        self.assertEqual([n.op_type for n in m_emb.graph.node], ["Gather", "Slice", "MatMul"])
+
+        # 4. Sequence-axis Gather(axis=1) before lm_head IS an existing sequence slice -> skip cleanly!
+        m_seq_g = helper.make_model(
+            helper.make_graph(
+                [
+                    helper.make_node("Gather", ["x", "last_idx"], ["h_last"], axis=1),
+                    helper.make_node("MatMul", ["h_last", "lm_w"], ["logits"]),
+                ],
+                "sw21_seq_gather",
+                [helper.make_tensor_value_info("x", TensorProto.FLOAT, ["B", "S", 32])],
+                [helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["B", 1, 64])],
+                initializer=[
+                    numpy_helper.from_array(np.array([-1], dtype=np.int64), "last_idx"),
+                    numpy_helper.from_array(rng.normal(0.0, 0.2, size=(32, 64)).astype(np.float32), "lm_w"),
+                ],
+            ),
+            opset_imports=[helper.make_opsetid("", 17)],
+            ir_version=8,
+        )
+        sliced_g, note_g = _slice_lm_head_last_token(m_seq_g)
+        self.assertFalse(sliced_g)
+        self.assertIn("Gather", note_g)
+
+    def test_rewrite_bundle_cli_manifest_and_e2e_sw13_sw21_mock(self) -> None:
+        if shutil.which("gcc") is None or shutil.which("make") is None:
+            self.skipTest("gcc/make unavailable")
+
+        # 1. CLI flag defaults & aliases.
+        args_def = _parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw"])
+        self.assertFalse(args_def.slice_lm_head_last_token)
+        args_a = _parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw", "--slice-lm-head-last-token"])
+        self.assertTrue(args_a.slice_lm_head_last_token)
+        args_b = _parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw", "--lm-head-last-token"])
+        self.assertTrue(args_b.slice_lm_head_last_token)
+
+        work = Path(get_build_dir()) / "test_onnx_llm_rewriter" / "sw13_sw21"
+        work.mkdir(parents=True, exist_ok=True)
+        fp16_onnx = _build_synthetic_onnx_llm(work / "src_fp16", mode="fp16_opset18")
+        mock_dir = ensure_mock_ort_plugin_build()
+        hw_cfg = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=65536,
+            features=HWFeature.FULL,
+        )
+
+        # 2. Rewrite FP16 dense LLM with lm_head_dtype="keep": unsliced vs sliced.
+        out_unsliced = work / "bundle_fp16_unsliced"
+        out_sliced = work / "bundle_fp16_sliced"
+        shutil.rmtree(out_unsliced, ignore_errors=True)
+        shutil.rmtree(out_sliced, ignore_errors=True)
+        man_un = rewrite_onnx_llm_bundle(
+            fp16_onnx,
+            hw_cfg,
+            out_unsliced,
+            prefill_m=32,
+            lm_head_dtype="keep",
+            slice_lm_head_last_token=False,
+            workers=1,
+            max_calib_prompts=1,
+            max_calib_tokens=4,
+            parallel_profile="serial",
+        )
+        man_sl = rewrite_onnx_llm_bundle(
+            fp16_onnx,
+            hw_cfg,
+            out_sliced,
+            prefill_m=32,
+            lm_head_dtype="keep",
+            slice_lm_head_last_token=True,
+            workers=1,
+            max_calib_prompts=1,
+            max_calib_tokens=4,
+            parallel_profile="serial",
+        )
+        self.assertFalse(man_un["lm_head_last_token_sliced"])
+        self.assertNotIn("lm_head_last_token_slice_note", man_un)
+        self.assertTrue(man_sl["lm_head_last_token_sliced"])
+        self.assertIn("lm_head", man_sl["lm_head_last_token_slice_note"])
+        self.assertIsInstance(man_sl["folded_cast_nodes"], int)
+        self.assertEqual(
+            set(man_sl["folded_cast_breakdown"].keys()),
+            {"identity", "roundtrip", "dedup"},
+        )
+
+        # 3. Verify ORT E2E exact 0.0 max abs diff on S=1, S=16, S=32 between unsliced and sliced bundles!
+        worker = (
+            "import os, sys, numpy as np, onnxruntime as ort\n"
+            "from pathlib import Path\n"
+            "b_un, b_sl, plug = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])\n"
+            "def mk_sess(bdir):\n"
+            "    os.environ['LITENPU_DEVICE_URI'] = 'mock://1?features=15&onchip_kb=64'\n"
+            "    os.environ['LITENPU_ORT_PKG_DIR'] = str(bdir / 'pkgs')\n"
+            "    so = ort.SessionOptions()\n"
+            "    so.register_custom_ops_library(str(plug))\n"
+            "    return ort.InferenceSession(str(bdir / 'model.onnx'), sess_options=so, providers=['CPUExecutionProvider'])\n"
+            "s_un = mk_sess(b_un)\n"
+            "s_sl = mk_sess(b_sl)\n"
+            "past0 = {inp.name: np.zeros((1, 2, 0, 32), dtype=np.float16) for inp in s_un.get_inputs() if 'past' in inp.name}\n"
+            "for seq_len in (1, 16, 32):\n"
+            "    ids = np.arange(3, 3 + seq_len, dtype=np.int64).reshape(1, seq_len)\n"
+            "    feeds = {'input_ids': ids, 'attention_mask': np.ones((1, seq_len), dtype=np.int64), **past0}\n"
+            "    o_un = s_un.run(None, feeds)\n"
+            "    o_sl = s_sl.run(None, feeds)\n"
+            "    assert o_un[0].shape == (1, seq_len, 256), o_un[0].shape\n"
+            "    assert o_sl[0].shape == (1, 1, 256), o_sl[0].shape\n"
+            "    diff = float(np.max(np.abs(o_sl[0][0, -1, :] - o_un[0][0, -1, :])))\n"
+            "    assert diff == 0.0, f'S={seq_len} diff={diff}'\n"
+            "    for k_un, k_sl in zip(o_un[1:], o_sl[1:]):\n"
+            "        np.testing.assert_array_equal(k_un, k_sl)\n"
+            "print('SW21_E2E_EXACT_OK')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(out_unsliced), str(out_sliced), str(mock_dir / "liblitenpu_ort.so")],
+            capture_output=True,
+            text=True,
+            env=get_tool_env(),
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"SW2.1 E2E parity failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("SW21_E2E_EXACT_OK", proc.stdout)
+
+        # 4. Inject redundant identity + lossless roundtrip + fanout Casts into source ONNX and verify manifest counts.
+        src_red_dir = work / "src_fp16_redundant_casts"
+        src_red_onnx = _build_synthetic_onnx_llm(src_red_dir, mode="fp16_opset18")
+        m_red = onnx.load(str(src_red_onnx), load_external_data=False)
+        # Insert redundant Casts right after `h_0` (FP16 embedding output):
+        #   - Identity Cast(FP16 -> FP16)
+        #   - Lossless roundtrip Cast(FP16 -> FP32) -> Cast(FP32 -> FP16)
+        #   - Duplicate fan-out Cast(h_0, to=FLOAT) x 2 (feeding dummy dead-free consumers or fused chain)
+        h0_idx = next(i for i, n in enumerate(m_red.graph.node) if n.output and n.output[0] == "h_0")
+        extra_nodes = [
+            helper.make_node("Cast", ["h_0"], ["h_0_id"], to=TensorProto.FLOAT16),
+            helper.make_node("Cast", ["h_0_id"], ["h_0_w32"], to=TensorProto.FLOAT),
+            helper.make_node("Cast", ["h_0_w32"], ["h_0_rt16"], to=TensorProto.FLOAT16),
+        ]
+        # Rewire all original consumers of `h_0` to consume `h_0_rt16`.
+        for nd in m_red.graph.node[h0_idx + 1 :]:
+            for i_idx, inp in enumerate(nd.input):
+                if inp == "h_0":
+                    nd.input[i_idx] = "h_0_rt16"
+        all_nodes = list(m_red.graph.node[: h0_idx + 1]) + extra_nodes + list(m_red.graph.node[h0_idx + 1 :])
+        m_red.graph.ClearField("node")
+        m_red.graph.node.extend(all_nodes)
+        onnx.save_model(m_red, str(src_red_onnx), save_as_external_data=False)
+
+        out_red = work / "bundle_fp16_redundant_casts"
+        shutil.rmtree(out_red, ignore_errors=True)
+        man_red = rewrite_onnx_llm_bundle(
+            src_red_onnx,
+            hw_cfg,
+            out_red,
+            prefill_m=16,
+            lm_head_dtype="keep",
+            workers=1,
+            max_calib_prompts=1,
+            max_calib_tokens=4,
+            parallel_profile="serial",
+        )
+        self.assertGreaterEqual(man_red["folded_cast_nodes"], 3)
+        self.assertGreaterEqual(man_red["folded_cast_breakdown"]["identity"], 1)
+        self.assertGreaterEqual(man_red["folded_cast_breakdown"]["roundtrip"], 2)
 
 
 if __name__ == "__main__":

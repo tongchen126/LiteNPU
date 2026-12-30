@@ -160,6 +160,11 @@ typedef struct litenpu_ort_ctx_slot {
     size_t                    tail_out_cap;
     uint8_t                  *shard_scratch_buf;
     size_t                    shard_scratch_cap;
+    litenpu_bo_t             *shard_shared_in_bo;
+    uint64_t                  shard_shared_in_bo_cap;
+    litenpu_device_t         *shard_shared_in_bo_dev;
+    uint8_t                  *shard_shared_q_buf;
+    size_t                    shard_shared_q_cap;
     float                    *wf_in_f32;
     size_t                    wf_in_f32_cap;
     float                    *wf_alpha_f32;
@@ -196,6 +201,9 @@ struct litenpu_ort_kernel {
     uint32_t                   num_shards;
     uint32_t                   engine_mask;
     uint32_t                   next_core_cursor;
+    bool                       supports_device_only_bo;
+    bool                       shard_shared_in_disabled_base;
+    bool                       shard_shared_in_disabled_tier[LITENPU_ORT_MAX_PREFILL_TIERS];
     ort_shard_desc_t           shards[LITENPU_ORT_MAX_SHARDS];
     ort_wrapper_fusion_cfg_t   wf;
     pthread_mutex_t            mu;
@@ -1086,6 +1094,17 @@ static void ort_destroy_single_slot(litenpu_ort_ctx_slot_t *slot)
         litenpu_context_destroy(slot->ctx);
         slot->ctx = NULL;
     }
+    if (slot->shard_shared_in_bo != NULL) {
+        if (slot->shard_shared_in_bo_dev != NULL) {
+            (void)litenpu_bo_free(slot->shard_shared_in_bo_dev, slot->shard_shared_in_bo);
+        }
+        slot->shard_shared_in_bo     = NULL;
+        slot->shard_shared_in_bo_cap = 0ULL;
+        slot->shard_shared_in_bo_dev = NULL;
+    }
+    free(slot->shard_shared_q_buf);
+    slot->shard_shared_q_buf = NULL;
+    slot->shard_shared_q_cap = 0u;
     free(slot->tail_in_buf);
     free(slot->tail_out_buf);
     free(slot->shard_scratch_buf);
@@ -4194,6 +4213,22 @@ static OrtStatus *ort_try_create_from_tensor_attr(
     return NULL;
 }
 
+static bool ort_query_supports_device_only_bo(litenpu_device_t *dev)
+{
+    litenpu_bo_alloc_caps_t caps;
+
+    if (dev == NULL) {
+        return false;
+    }
+    memset(&caps, 0, sizeof(caps));
+    if (litenpu_bo_alloc_caps(dev, &caps) != LITENPU_OK) {
+        return false;
+    }
+    return ((caps.supported_alloc_flags & (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY) != 0u) &&
+           ((caps.caps & (uint32_t)LITENPU_BO_CAP_DEVICE_ONLY_DIRECT_IO) != 0u) &&
+           ((caps.caps & (uint32_t)LITENPU_BO_CAP_BO_RW) != 0u);
+}
+
 static OrtStatus *ort_create_sharded_kernel_v2(
     const OrtApi              *api,
     const OrtKernelInfo       *info,
@@ -4303,6 +4338,7 @@ static OrtStatus *ort_create_sharded_kernel_v2(
     k->batch_split_max_chunk = batch_split_max_chunk;
     k->strip_batch_enable    = strip_batch_enable;
     k->num_shards            = num_shards;
+    k->supports_device_only_bo = ort_query_supports_device_only_bo(k->dev);
     k->dynamic_row_eligible  = true;
 
     for (s = 0u; s < num_shards; ++s) {
@@ -5755,6 +5791,206 @@ typedef struct ort_shard_scatter_op {
     size_t   slice_row_bytes;
 } ort_shard_scatter_op_t;
 
+/* Exact IEEE-754 ties-to-even FP32 -> INT8/UINT8 scalar quantization matching
+ * `lp_layout_quantize_f32_scalar` bit-for-bit (including NaN, +/-Inf, -0.0f,
+ * ties-to-even halfway rounding, zero-point addition, and saturation clamp). */
+static bool ort_f32_scale_valid(float scale)
+{
+    union {
+        uint32_t u;
+        float    f;
+    } v;
+    uint32_t sign;
+    uint32_t exp_raw;
+
+    v.f     = scale;
+    sign    = (v.u >> 31u) & 1u;
+    exp_raw = (v.u >> 23u) & 0xFFu;
+    if (exp_raw == 0xFFu || (v.u & 0x7FFFFFFFu) == 0u || sign != 0u) {
+        return false;
+    }
+    return true;
+}
+
+static int32_t ort_round_f32_to_i32_ties_even(float x)
+{
+    int32_t t;
+    float   frac;
+
+    if (x != x) {
+        return 0;
+    }
+    if (x >= 2147483520.0f) {
+        return 2147483647;
+    }
+    if (x <= (-2147483648.0f)) {
+        return (-2147483647 - 1);
+    }
+    t    = (int32_t)x;
+    frac = x - (float)t;
+    if (frac > 0.5f) {
+        t += 1;
+    } else if (frac < -0.5f) {
+        t -= 1;
+    } else if (frac == 0.5f) {
+        if ((t & 1) != 0) {
+            t += 1;
+        }
+    } else if (frac == -0.5f) {
+        if ((t & 1) != 0) {
+            t -= 1;
+        }
+    }
+    return t;
+}
+
+static void ort_quantize_f32_to_q8_ties_even(
+    const uint8_t *src_f32_bytes,
+    uint8_t       *dst_q,
+    size_t         num_elems,
+    float          scale,
+    int32_t        zero_point,
+    uint8_t        dst_dtype)
+{
+    size_t i;
+
+    if (dst_dtype == (uint8_t)LITENPU_DTYPE_UINT8) {
+        for (i = 0u; i < num_elems; ++i) {
+            float x;
+            int64_t q;
+            memcpy(&x, src_f32_bytes + i * sizeof(float), sizeof(float));
+            q = (int64_t)ort_round_f32_to_i32_ties_even(x / scale) + (int64_t)zero_point;
+            if (q < 0) {
+                q = 0;
+            } else if (q > 255) {
+                q = 255;
+            }
+            dst_q[i] = (uint8_t)q;
+        }
+    } else {
+        for (i = 0u; i < num_elems; ++i) {
+            float x;
+            int64_t q;
+            memcpy(&x, src_f32_bytes + i * sizeof(float), sizeof(float));
+            q = (int64_t)ort_round_f32_to_i32_ties_even(x / scale) + (int64_t)zero_point;
+            if (q < -128) {
+                q = -128;
+            } else if (q > 127) {
+                q = 127;
+            }
+            dst_q[i] = (uint8_t)(int8_t)q;
+        }
+    }
+}
+
+static bool ort_shard_shared_in_is_disabled(
+    const litenpu_ort_kernel_t *k,
+    int32_t                     tier_idx)
+{
+    const bool *flag = (tier_idx >= 0)
+                           ? &k->shard_shared_in_disabled_tier[(uint32_t)tier_idx]
+                           : &k->shard_shared_in_disabled_base;
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(flag, __ATOMIC_ACQUIRE);
+#else
+    return *flag;
+#endif
+}
+
+static void ort_shard_shared_in_mark_disabled(
+    litenpu_ort_kernel_t *k,
+    int32_t               tier_idx)
+{
+    bool *flag = (tier_idx >= 0)
+                     ? &k->shard_shared_in_disabled_tier[(uint32_t)tier_idx]
+                     : &k->shard_shared_in_disabled_base;
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(flag, true, __ATOMIC_RELEASE);
+#else
+    *flag = true;
+#endif
+}
+
+static bool ort_shard_shared_input_eligible(
+    const litenpu_ort_kernel_t *k,
+    int32_t                     tier_idx,
+    uint8_t *const             *node_in_ptrs,
+    const uint8_t              *node_in_dtypes,
+    const litenpu_io_info_t   **ref_in_out)
+{
+    const bool use_tier = (tier_idx >= 0);
+    const litenpu_io_info_t *ref_in = NULL;
+    int64_t raw_shape[4];
+    uint32_t s;
+
+    if (k == NULL || node_in_ptrs == NULL || node_in_dtypes == NULL || ref_in_out == NULL) {
+        return false;
+    }
+    *ref_in_out = NULL;
+    if (k->num_shards < 2u || k->dev == NULL || !k->supports_device_only_bo ||
+        k->fallback_policy == LITENPU_FALLBACK_FORCE_CPU ||
+        ort_shard_shared_in_is_disabled(k, tier_idx)) {
+        return false;
+    }
+    if (node_in_ptrs[0] == NULL) {
+        return false;
+    }
+
+    for (s = 0u; s < k->num_shards; ++s) {
+        const ort_shard_desc_t *sd = &k->shards[s];
+        const litenpu_io_info_t *in_infos =
+            use_tier ? sd->tiers[tier_idx].in_infos : sd->in_infos;
+        const litenpu_io_info_t *info;
+
+        if (sd->num_inputs != 1u || sd->in_node_indices == NULL ||
+            sd->in_node_indices[0] != 0u || in_infos == NULL) {
+            return false;
+        }
+        info = &in_infos[0];
+        if (s == 0u) {
+            ref_in = info;
+            if (ref_in->direction != (uint8_t)LITENPU_IO_DIR_INPUT ||
+                (ref_in->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+                 ref_in->dtype != (uint8_t)LITENPU_DTYPE_UINT8) ||
+                ref_in->layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+                ref_in->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
+                ref_in->arena_offset != 0u ||
+                ref_in->byte_size == 0u ||
+                ref_in->ndim == 0u || ref_in->ndim > 4u ||
+                !ort_f32_scale_valid(ref_in->scale) ||
+                !litenpu_adapter_io_raw_shape(ref_in, (uint32_t)ref_in->ndim, raw_shape)) {
+                return false;
+            }
+            if (node_in_dtypes[0] != (uint8_t)LITENPU_DTYPE_FP32 &&
+                node_in_dtypes[0] != ref_in->dtype) {
+                return false;
+            }
+        } else {
+            uint32_t d;
+            if (info->direction        != ref_in->direction ||
+                info->dtype            != ref_in->dtype ||
+                info->layout           != ref_in->layout ||
+                info->prepack_kind     != ref_in->prepack_kind ||
+                info->arena_offset     != ref_in->arena_offset ||
+                info->byte_size        != ref_in->byte_size ||
+                info->ndim             != ref_in->ndim ||
+                info->row_stride_bytes != ref_in->row_stride_bytes ||
+                info->zp               != ref_in->zp ||
+                info->scale            != ref_in->scale) {
+                return false;
+            }
+            for (d = 0u; d < (uint32_t)ref_in->ndim; ++d) {
+                if (info->shape[d] != ref_in->shape[d]) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    *ref_in_out = ref_in;
+    return true;
+}
+
 static int ort_run_sharded_group_once(
     litenpu_ort_kernel_t        *k,
     litenpu_ort_ctx_slot_t      *slot,
@@ -5776,6 +6012,8 @@ static int ort_run_sharded_group_once(
     size_t need_scratch = 0u;
     size_t scratch_off = 0u;
     bool use_tier = (tier_idx >= 0);
+    bool use_shared_in_bo = false;
+    const litenpu_io_info_t *shared_ref_in = NULL;
     uint32_t s, j;
     int rc;
 
@@ -5843,6 +6081,74 @@ static int ort_run_sharded_group_once(
         return LITENPU_ERR_NO_MEM;
     }
 
+    /* SW1.2 fastpath: single-pass quantize + single DEVICE_ONLY input BO upload shared across all shards. */
+    if (ort_shard_shared_input_eligible(k, tier_idx, node_in_ptrs, node_in_dtypes, &shared_ref_in)) {
+        const size_t in_bytes = (size_t)shared_ref_in->byte_size;
+        const uint64_t alloc_bytes = ((uint64_t)shared_ref_in->byte_size + 63ULL) & ~63ULL;
+
+        if (slot->shard_shared_in_bo == NULL ||
+            slot->shard_shared_in_bo_dev != k->dev ||
+            slot->shard_shared_in_bo_cap < alloc_bytes) {
+            litenpu_bo_t *new_bo = NULL;
+            if (slot->shard_shared_in_bo != NULL) {
+                if (slot->shard_shared_in_bo_dev != NULL) {
+                    (void)litenpu_bo_free(slot->shard_shared_in_bo_dev, slot->shard_shared_in_bo);
+                }
+                slot->shard_shared_in_bo     = NULL;
+                slot->shard_shared_in_bo_cap = 0ULL;
+                slot->shard_shared_in_bo_dev = NULL;
+            }
+            rc = litenpu_bo_alloc_ex(
+                k->dev, LITENPU_BO_INPUT, alloc_bytes, 64ULL,
+                (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY, &new_bo);
+            if (rc == LITENPU_OK && new_bo != NULL) {
+                slot->shard_shared_in_bo     = new_bo;
+                slot->shard_shared_in_bo_cap = alloc_bytes;
+                slot->shard_shared_in_bo_dev = k->dev;
+            } else if (rc == LITENPU_ERR_UNSUPPORTED_OP) {
+                ort_shard_shared_in_mark_disabled(k, tier_idx);
+            }
+        }
+
+        if (slot->shard_shared_in_bo != NULL &&
+            slot->shard_shared_in_bo_dev == k->dev &&
+            slot->shard_shared_in_bo_cap >= alloc_bytes) {
+            const void *q_src = node_in_ptrs[0];
+            if (node_in_dtypes[0] == (uint8_t)LITENPU_DTYPE_FP32) {
+                const int32_t eff_zp = (shared_ref_in->dtype == (uint8_t)LITENPU_DTYPE_UINT8)
+                                           ? (int32_t)((uint8_t)shared_ref_in->zp)
+                                           : (int32_t)shared_ref_in->zp;
+                if (!ort_ensure_tail_buf(&slot->shard_shared_q_buf, &slot->shard_shared_q_cap, in_bytes)) {
+                    if (err_out != NULL && err_out_cap > 0u) {
+                        snprintf(err_out, err_out_cap, "Out of memory allocating shared shard quant buffer");
+                    }
+                    return LITENPU_ERR_NO_MEM;
+                }
+                ort_quantize_f32_to_q8_ties_even(
+                    node_in_ptrs[0],
+                    slot->shard_shared_q_buf,
+                    in_bytes,
+                    shared_ref_in->scale,
+                    eff_zp,
+                    shared_ref_in->dtype);
+                q_src = slot->shard_shared_q_buf;
+            }
+            rc = litenpu_bo_write(
+                k->dev, slot->shard_shared_in_bo, 0ULL, q_src, (uint64_t)shared_ref_in->byte_size);
+            if (rc == LITENPU_OK) {
+                use_shared_in_bo = true;
+            } else if (rc == LITENPU_ERR_UNSUPPORTED_OP) {
+                ort_shard_shared_in_mark_disabled(k, tier_idx);
+            } else {
+                if (err_out != NULL && err_out_cap > 0u) {
+                    snprintf(err_out, err_out_cap, "shared shard input BO write failed: %s",
+                             ort_rc_text(rc));
+                }
+                return rc;
+            }
+        }
+    }
+
     /* Pass 2: configure per-shard input/output views (zero-copy whenever outer_rows == 1). */
     for (s = 0u; s < k->num_shards; ++s) {
         const ort_shard_desc_t *sd = &k->shards[s];
@@ -5851,10 +6157,24 @@ static int ort_run_sharded_group_once(
         const litenpu_io_info_t *out_infos =
             use_tier ? sd->tiers[tier_idx].out_infos : sd->out_infos;
 
-        for (j = 0u; j < sd->num_inputs; ++j) {
-            uint32_t nii = sd->in_node_indices[j];
-            ort_configure_strip_view(
-                &s_in[s][j], &in_infos[j], node_in_dtypes[nii], node_in_ptrs[nii]);
+        if (use_shared_in_bo) {
+            uint32_t d;
+            litenpu_tensor_view_init(&s_in[s][0]);
+            s_in[s][0].data      = NULL;
+            s_in[s][0].bo        = slot->shard_shared_in_bo;
+            s_in[s][0].bo_offset = 0ULL;
+            s_in[s][0].dtype     = shared_ref_in->dtype;
+            s_in[s][0].layout    = (uint8_t)LITENPU_IO_LAYOUT_RAW;
+            s_in[s][0].ndim      = (uint32_t)shared_ref_in->ndim;
+            for (d = 0u; d < s_in[s][0].ndim && d < LITENPU_TENSOR_MAX_DIMS; ++d) {
+                s_in[s][0].shape[d] = (int64_t)shared_ref_in->shape[d];
+            }
+        } else {
+            for (j = 0u; j < sd->num_inputs; ++j) {
+                uint32_t nii = sd->in_node_indices[j];
+                ort_configure_strip_view(
+                    &s_in[s][j], &in_infos[j], node_in_dtypes[nii], node_in_ptrs[nii]);
+            }
         }
         for (j = 0u; j < sd->num_outputs; ++j) {
             const ort_shard_out_binding_t *ob = &sd->out_bindings[j];
@@ -5951,6 +6271,18 @@ static int ort_run_sharded_group_once(
                     p_items[w0].inputs, p_items[w0].num_in,
                     p_items[w0].outputs, p_items[w0].num_out,
                     NULL);
+            }
+            if (rc == LITENPU_ERR_UNSUPPORTED_OP && use_shared_in_bo) {
+                ort_shard_shared_in_mark_disabled(k, tier_idx);
+                use_shared_in_bo = false;
+                for (s = w0; s < k->num_shards; ++s) {
+                    const ort_shard_desc_t *sd = &k->shards[s];
+                    const litenpu_io_info_t *in_infos =
+                        use_tier ? sd->tiers[tier_idx].in_infos : sd->in_infos;
+                    ort_configure_strip_view(
+                        &s_in[s][0], &in_infos[0], node_in_dtypes[0], node_in_ptrs[0]);
+                }
+                continue;
             }
             if (rc != LITENPU_OK) {
                 if (err_out != NULL && err_out_cap > 0u) {
@@ -8248,6 +8580,7 @@ static int ort_epc_create_sharded_kernel(
     k->strip_batch_enable    = (vt->strip_batch_enable != 0u);
     k->num_shards            = num_shards;
     k->engine_mask           = eff_engine_mask;
+    k->supports_device_only_bo = ort_query_supports_device_only_bo(k->dev);
     k->dynamic_row_eligible  = true;
 
     for (s = 0u; s < num_shards; ++s) {
