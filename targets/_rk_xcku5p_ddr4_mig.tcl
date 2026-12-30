@@ -16,7 +16,7 @@ set_property -dict [list \
     CONFIG.C0.DDR4_AxiSelection {true} \
     CONFIG.C0.DDR4_AxiDataWidth {256} \
     CONFIG.C0.DDR4_AxiAddressWidth {31} \
-    CONFIG.C0.DDR4_AxiIDWidth {1} \
+    CONFIG.C0.DDR4_AxiIDWidth {4} \
     CONFIG.C0.DDR4_AxiNarrowBurst {true} \
     CONFIG.C0.DDR4_DataMask {DM_NO_DBI} \
     CONFIG.C0.DDR4_MemoryVoltage {1.2V} \

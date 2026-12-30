@@ -117,8 +117,9 @@ _MIG_RT1_CLI_DEFAULTS = {
     "--pcie-bridge-fifo-depth":     (64, None),
     "--axi-cdc-data-depth":         (64, None),
     "--axi-cdc-cmd-depth":          (16, None),
+    "--mig-axi-id-width":           (4, [1, 4]),
     "--mig-burst-quantum":          (8, None),
-    "--mig-max-outstanding-reads":  (4, None),
+    "--mig-max-outstanding-reads":  (8, None),
     "--mig-max-outstanding-writes": (4, None),
 }
 _MIG_RT2_CLI_DEFAULTS = {
@@ -754,10 +755,10 @@ class TestTargetsContract(unittest.TestCase):
         self.assertEqual(csr.bank_offset("mem_status"), expected_mem_status_off)
         self.assertEqual(csr.reg_offset("mem_status_ready"), expected_mem_status_off)
 
-        # 2. MIG IP Tcl contract: AxiIDWidth=1, AxiNarrowBurst=true, 256-bit data, 31-bit address.
+        # 2. MIG IP Tcl contract: AxiIDWidth=4 (OPT-RT3 default), AxiNarrowBurst=true, 256-bit data, 31-bit address.
         tcl_text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(gateware.glob("*.tcl")))
         for key, value in (
-            ("C0.DDR4_AxiIDWidth",      "1"),
+            ("C0.DDR4_AxiIDWidth",      "4"),
             ("C0.DDR4_AxiNarrowBurst",  "true"),
             ("C0.DDR4_AxiDataWidth",    "256"),
             ("C0.DDR4_AxiAddressWidth", "31"),
@@ -768,19 +769,40 @@ class TestTargetsContract(unittest.TestCase):
                 f"{mig_stem}: expected CONFIG.{key} {{{value}}} in generated Tcl",
             )
 
-        # 3. MIGFairAXIInterconnect + MIGAXIAdapter multi-outstanding wiring in elaborated Verilog.
+        # 3. MIGMultiIDAXIInterconnect + multi-ID MIGAXIAdapter wiring in default elaborated Verilog.
         vlog_text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(gateware.glob("*.v")))
         for sym in (
+            "ar_grant",
+            "aw_grant",
+            "wr_aw_done",
+            "mig_ar_in_valid",
+            "mig_aw_in_valid",
+            "mig_oob_r_active",
+            "mig_oob_b_active",
+            "mig_ar_issue_q_smallregqueue0",
+            "mig_ar_issue_q_smallregqueue7",
+            "mig_aw_q_smallregqueue0",
+            "mig_aw_q_smallregqueue7",
+            "mig_wr_inflight_id_0",
+            "mig_wr_inflight_id_1",
+            "mig_wr_inflight_id_2",
+        ):
+            self.assertIn(sym, vlog_text, f"{mig_stem}: expected OPT-RT3 multi-ID symbol `{sym}` in elaborated Verilog")
+        for ch in ("ar", "aw", "r", "b"):
+            self.assertRegex(
+                vlog_text,
+                rf"\bwire\s+\[3:0\]\s+mig_mig_axi_{ch}_param_id\s*;",
+                f"{mig_stem}: expected 4-bit mig_mig_axi_{ch}_param_id in default elaborated Verilog",
+            )
+        for legacy_sym in (
             "axi_fabric_rd_burst_cnt_0",
             "axi_fabric_rd_yield_0",
-            "axi_fabric_wr_burst_cnt_0",
-            "axi_fabric_wr_yield_0",
             "mig_r_order_q_smallregqueue0",
-            "mig_r_order_q_smallregqueue3",
-            "mig_ar_issue_q_smallregqueue0",
-            "mig_ar_issue_q_smallregqueue3",
         ):
-            self.assertIn(sym, vlog_text, f"{mig_stem}: expected RW-1.1 symbol `{sym}` in elaborated Verilog")
+            self.assertNotIn(
+                legacy_sym, vlog_text,
+                f"{mig_stem}: unexpected legacy id_width=1 symbol `{legacy_sym}` in default AxiIDWidth=4 Verilog",
+            )
 
         # 4. Synchronous-read BRAM & URAM288 scratchpad contract (0 async reads on all tagged RAMs).
         ram_audit = _audit_verilog_ram_style_sync_reads(vlog_text)
@@ -812,6 +834,58 @@ class TestTargetsContract(unittest.TestCase):
             self.assertIn(pat, xdc_text, f"{mig_stem}: missing CDC XDC Gray-pointer constraint for `{pat}`")
         self.assertIn("BRAM/URAM async-FIFO", xdc_text)
 
+        # 6. Explicit `--mig-axi-id-width 1` rollback elaboration preserves legacy MIGFairAXIInterconnect.
+        mig_target = _TARGETS_DIR / f"{mig_stem}.py"
+        rb_out = get_build_dir("test_targets_contract", "rk_xcku5p_mig_id1_rollback")
+        if rb_out.exists():
+            shutil.rmtree(rb_out)
+        rb_out.mkdir(parents=True)
+        rb_proc = subprocess.run(
+            [
+                sys.executable, str(mig_target),
+                "--build", "--no-compile",
+                "--mig-axi-id-width", "1",
+                "--output-dir", str(rb_out),
+            ],
+            cwd=_REPO_ROOT, env=get_tool_env(), capture_output=True, text=True,
+            timeout=300, check=False,
+        )
+        self.assertEqual(
+            rb_proc.returncode, 0,
+            f"{mig_stem} --mig-axi-id-width 1 rollback failed:\n{rb_proc.stdout[-2000:]}\n{rb_proc.stderr[-2000:]}",
+        )
+        rb_gw = rb_out / "gateware"
+        rb_tcl = "\n".join(p.read_text(encoding="utf-8") for p in sorted(rb_gw.glob("*.tcl")))
+        self.assertRegex(
+            rb_tcl,
+            r"CONFIG\.C0\.DDR4_AxiIDWidth\s*\{\s*1\s*\}",
+            f"{mig_stem} rollback: expected CONFIG.C0.DDR4_AxiIDWidth {{1}} in generated Tcl",
+        )
+        rb_vlog = "\n".join(p.read_text(encoding="utf-8") for p in sorted(rb_gw.glob("*.v")))
+        for sym in (
+            "axi_fabric_rd_burst_cnt_0",
+            "axi_fabric_rd_yield_0",
+            "axi_fabric_wr_burst_cnt_0",
+            "axi_fabric_wr_yield_0",
+            "mig_r_order_q_smallregqueue0",
+            "mig_r_order_q_smallregqueue3",
+            "mig_ar_issue_q_smallregqueue0",
+            "mig_ar_issue_q_smallregqueue3",
+        ):
+            self.assertIn(sym, rb_vlog, f"{mig_stem} rollback: missing legacy RW-1.1 symbol `{sym}`")
+        for multi_sym in ("ar_grant", "aw_grant", "mig_oob_r_active", "mig_wr_inflight_id_0"):
+            self.assertNotIn(
+                multi_sym, rb_vlog,
+                f"{mig_stem} rollback: unexpected multi-ID symbol `{multi_sym}` under --mig-axi-id-width 1",
+            )
+        rb_ram_audit = _audit_verilog_ram_style_sync_reads(rb_vlog)
+        for style in ("block", "ultra"):
+            for item in rb_ram_audit[style]:
+                self.assertEqual(item["async_reads"], [], f"{mig_stem} rollback: async read on {item['name']}")
+        rb_block_dims = {(int(item["depth"]), int(item["width"])) for item in rb_ram_audit["block"]}
+        for dim in ((64, 293), (64, 263), (64, 130), (32, 258)):
+            self.assertIn(dim, rb_block_dims, f"{mig_stem} rollback: expected BRAM FIFO geometry {dim}")
+
     def test_05d_mig_pcie_rt1_cli_defaults_and_bounds(self) -> None:
         mig_target = _TARGETS_DIR / "rk_xcku5p_litenpu_mig_pcie.py"
         cli_args = _parse_target_cli_args(mig_target)
@@ -828,6 +902,7 @@ class TestTargetsContract(unittest.TestCase):
         # Valid fallback & max-outstanding=8 configurations construct LiteNPUPCIeSoC cleanly (no --build).
         for extra_args in (
             [
+                "--mig-axi-id-width", "1",
                 "--mig-burst-quantum", "0",
                 "--mig-max-outstanding-reads", "1",
                 "--mig-max-outstanding-writes", "1",
@@ -835,6 +910,7 @@ class TestTargetsContract(unittest.TestCase):
                 "--scratchpad-ram-style", "block",
             ],
             [
+                "--mig-axi-id-width", "4",
                 "--mig-burst-quantum", "16",
                 "--mig-max-outstanding-reads", "8",
                 "--mig-max-outstanding-writes", "8",
@@ -851,8 +927,10 @@ class TestTargetsContract(unittest.TestCase):
                     f"Valid CLI {extra_args} failed:\n{proc.stdout[-1500:]}\n{proc.stderr[-1500:]}",
                 )
 
-        # Out-of-bounds RT1 parameters fail deterministically.
+        # Out-of-bounds RT1/RT3 parameters fail deterministically.
         for bad_args in (
+            ["--mig-axi-id-width", "2"],
+            ["--mig-axi-id-width", "0"],
             ["--mig-burst-quantum", "17"],
             ["--mig-max-outstanding-reads", "0"],
             ["--mig-max-outstanding-writes", "17"],

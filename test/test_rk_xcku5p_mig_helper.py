@@ -178,7 +178,7 @@ class TestRKXCKU5PMIGHelperTclAndPins(unittest.TestCase):
             "C0.DDR4_AxiSelection":     "true",
             "C0.DDR4_AxiDataWidth":     "256",
             "C0.DDR4_AxiAddressWidth":  "31",
-            "C0.DDR4_AxiIDWidth":       "1",
+            "C0.DDR4_AxiIDWidth":       "4",
             "C0.DDR4_AxiNarrowBurst":   "true",
             "C0.DDR4_DataMask":         "DM_NO_DBI",
             "C0.DDR4_MemoryVoltage":    "1.2V",
@@ -211,9 +211,58 @@ class TestRKXCKU5PMIGHelperTclAndPins(unittest.TestCase):
         self.assertEqual(formatted, helper["get_rk_xcku5p_mig_ip_tcl_lines"]())
         joined = "\n".join(formatted)
         self.assertIn("CONFIG.C0.DDR4_MemoryPart {MT40A512M16LY-075}", joined)
+        self.assertIn("CONFIG.C0.DDR4_AxiIDWidth {4}", joined)
         self.assertIn("CONFIG.C0.DDR4_AxiNarrowBurst {true}", joined)
         self.assertNotIn("{{MT40A512M16LY-075}}", joined)
         self.assertFalse(any(line.strip().startswith("/") for line in formatted))
+
+    def test_01b_mig_ip_tcl_axi_id_width_rollback_and_validation(self):
+        helper = _helper()
+        get_lines = helper["get_rk_xcku5p_mig_ip_tcl_lines"]
+        add_tcl = helper["add_rk_xcku5p_mig_ip_tcl"]
+
+        class FakeToolchain:
+            def __init__(self):
+                self.pre_synthesis_commands = XilinxVivadoCommands()
+
+        class FakePlatform:
+            def __init__(self):
+                self.toolchain = FakeToolchain()
+
+        lines_id4 = get_lines()
+        self.assertEqual(lines_id4, get_lines(axi_id_width=4))
+        lines_id1 = get_lines(axi_id_width=1)
+        self.assertEqual(len(lines_id1), len(lines_id4))
+        self.assertIn("CONFIG.C0.DDR4_AxiIDWidth {4}", "\n".join(lines_id4))
+        self.assertIn("CONFIG.C0.DDR4_AxiIDWidth {1}", "\n".join(lines_id1))
+        self.assertNotIn("CONFIG.C0.DDR4_AxiIDWidth {4}", "\n".join(lines_id1))
+
+        # Only the DDR4_AxiIDWidth line differs between axi_id_width=4 and axi_id_width=1.
+        diffs = [(a, b) for a, b in zip(lines_id4, lines_id1) if a != b]
+        self.assertEqual(len(diffs), 1)
+        self.assertIn("CONFIG.C0.DDR4_AxiIDWidth {4}", diffs[0][0])
+        self.assertIn("CONFIG.C0.DDR4_AxiIDWidth {1}", diffs[0][1])
+
+        # Rollback add_rk_xcku5p_mig_ip_tcl(..., axi_id_width=1) escaping, idempotence & conflict guard.
+        platform_id1 = FakePlatform()
+        add_tcl(platform_id1, axi_id_width=1)
+        n_once = len(platform_id1.toolchain.pre_synthesis_commands)
+        add_tcl(platform_id1, axi_id_width=1)
+        self.assertEqual(len(platform_id1.toolchain.pre_synthesis_commands), n_once)
+        resolved = platform_id1.toolchain.pre_synthesis_commands.resolve({})
+        formatted = [line.format(build_name="helper_id1_top") for line in resolved]
+        self.assertEqual(formatted, lines_id1)
+        self.assertIn("CONFIG.C0.DDR4_AxiIDWidth {1}", "\n".join(formatted))
+        with self.assertRaises(ValueError):
+            add_tcl(platform_id1, axi_id_width=4)
+
+        # Invalid axi_id_width values are rejected cleanly by both helpers.
+        for bad in (0, 2, 3, 5, 8, -1, True, False, "4", None):
+            with self.subTest(bad_axi_id_width=bad):
+                with self.assertRaises(ValueError):
+                    get_lines(axi_id_width=bad)
+                with self.assertRaises(ValueError):
+                    add_tcl(FakePlatform(), axi_id_width=bad)
 
     @unittest.skipUnless(_has_rk_platform(), "litex_boards.platforms.aliexpress_rk_xcku5p not installed.")
     def test_02_pin_extension_shared_clk200_and_generated_verilog_xdc(self):

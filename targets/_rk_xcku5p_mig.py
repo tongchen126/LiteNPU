@@ -10,13 +10,16 @@
 # oscillator on T24/U24, MIG `c0_ddr4_*` logical pin order) live only here and in
 # `_rk_xcku5p_ddr4_mig.tcl`. This module provides:
 #   - `add_rk_xcku5p_mig_pins(platform)`: MIG-named `c0_ddr4` platform extension (idempotent).
-#   - `add_rk_xcku5p_mig_ip_tcl(platform)`: deterministic MIG IP generation Tcl.
+#   - `add_rk_xcku5p_mig_ip_tcl(platform, axi_id_width=4)`: deterministic MIG IP generation Tcl.
 #   - `MIGCRG`: board 200 MHz -> `USPMMCM` (`cd_sys`, optional async `cd_npu`) plus an
 #     independent MIG reset; no MIG-output clock feeds back into the LiteX MMCM.
 #   - `RKXCKU5PMIG`: MIG instance, UI clock/reset, AXI slave interface and checked 48->31-bit
-#     multi-outstanding address adapter (`MIGAXIAdapter`).
-#   - `MIGFairAXIInterconnect`: target-local burst-quantum fair wrapper around LiteX
-#     `AXIInterconnectShared` preventing drain-all multi-master starvation.
+#     multi-ID / multi-outstanding address adapter (`MIGAXIAdapter`).
+#   - `MIGMultiIDAXIInterconnect`: zero-drain-bubble work-conserving multi-ID AXI4 interconnect
+#     stamping `ID = master_idx` onto `AxiIDWidth=4` MIG while keeping upstream masters/CDCs at
+#     `id_width=1` (ADR-0025A RW-1.3).
+#   - `MIGFairAXIInterconnect`: legacy `AxiIDWidth=1` burst-quantum fair wrapper around LiteX
+#     `AXIInterconnectShared` preserved for `--mig-axi-id-width 1` rollback.
 #   - `MIGMemStatus`: synchronized readiness CSR (`ready`, top-level `mem_status`).
 #   - `CPUAXIMemoryBridge`: readiness-gated Wishbone -> 32-bit AXI -> 256-bit AXI main-memory path.
 #
@@ -24,6 +27,7 @@
 import importlib.util
 import inspect
 import os
+import re
 import sys
 
 _LITENPU_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -55,9 +59,10 @@ from litenpu.targets._cdc_xdc import _install_npu_cdc_xdc
 
 # Constants ----------------------------------------------------------------------------------------
 
-RK_XCKU5P_MIG_IP_MODULE = "rk_xcku5p_ddr4"
-RK_XCKU5P_MIG_PINS_ATTR = "_rk_xcku5p_mig_pins_added"
-RK_XCKU5P_MIG_TCL_ATTR  = "_rk_xcku5p_mig_ip_tcl_added"
+RK_XCKU5P_MIG_IP_MODULE   = "rk_xcku5p_ddr4"
+RK_XCKU5P_MIG_PINS_ATTR   = "_rk_xcku5p_mig_pins_added"
+RK_XCKU5P_MIG_TCL_ATTR    = "_rk_xcku5p_mig_ip_tcl_added"
+RK_XCKU5P_MIG_TCL_ID_ATTR = "_rk_xcku5p_mig_ip_tcl_axi_id_width"
 
 # 32-bit DDR4-2666 (TimePeriod=750 ps) PHY clock ratio 4:1 -> UI clock 333.25 MHz.
 RK_XCKU5P_MIG_UI_CLK_FREQ = 333.25e6
@@ -66,8 +71,11 @@ RK_XCKU5P_MIG_UI_CLK_FREQ = 333.25e6
 RK_XCKU5P_MAIN_RAM_BASE   = 0x4000_0000
 RK_XCKU5P_MAIN_RAM_SIZE   = 0x4000_0000
 
-# RW-1.1 MIGAXIAdapter multi-outstanding & burst-quantum fairness defaults/limits (ADR-0025A).
-RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_READS  = 4
+# RW-1.1 / RW-1.3 MIGAXIAdapter multi-ID, multi-outstanding & burst-quantum defaults/limits
+# (ADR-0025A / ADR-0025A RW-1.3).
+RK_XCKU5P_MIG_DEFAULT_AXI_ID_WIDTH           = 4
+RK_XCKU5P_MIG_SUPPORTED_AXI_ID_WIDTHS        = (1, 4)
+RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_READS  = 8
 RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_WRITES = 4
 RK_XCKU5P_MIG_MAX_OUTSTANDING_LIMIT          = 16
 RK_XCKU5P_MIG_DEFAULT_BURST_QUANTUM          = 8
@@ -125,23 +133,65 @@ def add_rk_xcku5p_mig_pins(platform):
 def _mig_tcl_path():
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), "_rk_xcku5p_ddr4_mig.tcl")
 
-def get_rk_xcku5p_mig_ip_tcl_lines():
-    """Return the local deterministic MIG IP Tcl lines."""
-    with open(_mig_tcl_path(), "r", encoding="utf-8") as f:
-        return f.read().splitlines()
+def _validate_axi_id_width(axi_id_width):
+    if isinstance(axi_id_width, bool) or not isinstance(axi_id_width, int):
+        raise ValueError(f"axi_id_width must be an integer, got {axi_id_width!r}.")
+    if axi_id_width not in RK_XCKU5P_MIG_SUPPORTED_AXI_ID_WIDTHS:
+        raise ValueError(
+            f"axi_id_width ({axi_id_width}) unsupported; expected one of "
+            f"{RK_XCKU5P_MIG_SUPPORTED_AXI_ID_WIDTHS}."
+        )
+    return int(axi_id_width)
 
-def add_rk_xcku5p_mig_ip_tcl(platform):
+def get_rk_xcku5p_mig_ip_tcl_lines(axi_id_width=RK_XCKU5P_MIG_DEFAULT_AXI_ID_WIDTH):
+    """Return the local deterministic MIG IP Tcl lines for `axi_id_width` (1 or 4)."""
+    axi_id_width = _validate_axi_id_width(axi_id_width)
+    with open(_mig_tcl_path(), "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    if axi_id_width != RK_XCKU5P_MIG_DEFAULT_AXI_ID_WIDTH:
+        replaced = False
+        out = []
+        for line in lines:
+            if "CONFIG.C0.DDR4_AxiIDWidth" in line:
+                new_line, count = re.subn(
+                    r"(CONFIG\.C0\.DDR4_AxiIDWidth\s*\{)\d+(\})",
+                    rf"\g<1>{axi_id_width}\2",
+                    line,
+                )
+                if count != 1:
+                    raise ValueError(f"Unexpected DDR4_AxiIDWidth line in MIG Tcl: {line!r}")
+                out.append(new_line)
+                replaced = True
+            else:
+                out.append(line)
+        if not replaced:
+            raise ValueError("Missing CONFIG.C0.DDR4_AxiIDWidth property in MIG Tcl.")
+        lines = out
+    return lines
+
+def add_rk_xcku5p_mig_ip_tcl(platform, axi_id_width=RK_XCKU5P_MIG_DEFAULT_AXI_ID_WIDTH):
     """Append the deterministic MIG IP Tcl to `platform.toolchain.pre_synthesis_commands`."""
+    axi_id_width = _validate_axi_id_width(axi_id_width)
     toolchain = getattr(platform, "toolchain", None)
     if toolchain is None or not hasattr(toolchain, "pre_synthesis_commands"):
         raise ValueError("RK-XCKU5P MIG IP Tcl requires a Vivado toolchain (pre_synthesis_commands).")
     if getattr(toolchain, RK_XCKU5P_MIG_TCL_ATTR, False):
+        prev_id_w = getattr(toolchain, RK_XCKU5P_MIG_TCL_ID_ATTR, None)
+        if prev_id_w is not None and prev_id_w != axi_id_width:
+            raise ValueError(
+                f"RK-XCKU5P MIG IP Tcl already added with axi_id_width={prev_id_w}, "
+                f"cannot re-add with axi_id_width={axi_id_width}."
+            )
         return
     # LiteX's Vivado `build_project()` runs `.format(build_name=...)` over every pre-synthesis
     # command string. Double the braces here so the final generated Tcl keeps valid Tcl lists.
-    escaped = [line.replace("{", "{{").replace("}", "}}") for line in get_rk_xcku5p_mig_ip_tcl_lines()]
+    escaped = [
+        line.replace("{", "{{").replace("}", "}}")
+        for line in get_rk_xcku5p_mig_ip_tcl_lines(axi_id_width=axi_id_width)
+    ]
     toolchain.pre_synthesis_commands += escaped
     setattr(toolchain, RK_XCKU5P_MIG_TCL_ATTR, True)
+    setattr(toolchain, RK_XCKU5P_MIG_TCL_ID_ATTR, axi_id_width)
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -342,31 +392,37 @@ class _SmallRegQueue(LiteXModule):
 
 
 class MIGAXIAdapter(LiteXModule):
-    """Checked 48-bit fabric AXI4 -> 31-bit MIG AXI4 multi-outstanding slave adapter (ADR-0025A).
+    """Checked 48-bit fabric AXI4 -> 31-bit MIG AXI4 multi-ID / multi-outstanding slave adapter.
 
-    Supports up to `max_outstanding_reads` in-flight AR/R transactions and
-    `max_outstanding_writes` in-flight AW/W/B transactions (default 4; configurable 1..16,
-    preserving `1` as single-outstanding fallback and `4`/`8` for pipelined multi-outstanding)
-    with `AxiIDWidth=1` and strictly in-order R and B completion (zero illegal same-ID beat
-    interleaving).
+    Supports both:
+      - `id_width == 1` (legacy Build-A/B single-ID rollback): up to `max_outstanding_reads`
+        in-flight AR/R and `max_outstanding_writes` in-flight AW/W/B transactions with strictly
+        in-order R and B completion.
+      - `id_width > 1` (ADR-0025A RW-1.3 multi-ID, e.g. `AxiIDWidth=4`): tracks `num_tracked_ids`
+        independent IDs (`0..num_tracked_ids-1`), each with up to `max_outstanding_reads` reads
+        and `max_outstanding_writes` writes, full-throughput `1.0 AR/cycle` and `1.0 AW/cycle`
+        registered input stages (zero combinational `VALID/ID/ADDR -> READY` paths), zero-latency
+        `1.0 beat/cycle` cross-ID out-of-order `R` beat interleaving and `B` completions, and
+        strict per-ID ordering for 48->31-bit `RESP_DECERR` responses.
 
     Addresses with any upper bit `[fabric_addr_width-1:mig_address_width]` set are never issued
-    to `m_axi` and preserve frozen `RESP_DECERR` semantics strictly in-order relative to prior
-    and subsequent in-flight in-range bursts:
+    to `m_axi` and preserve frozen `RESP_DECERR` semantics strictly in-order per ID relative to
+    prior and subsequent in-flight in-range bursts:
       - Out-of-range reads emit exactly `ARLEN + 1` error R beats (`RRESP = error_resp`,
         `RDATA = 0`, `RLAST = 1` on final beat).
       - Out-of-range writes consume all W beats through `WLAST` and emit one B response
         (`BRESP = error_resp`).
 
     Asserting `abort` stops accepting new `AR`/`AW` requests while cleanly draining all
-    already-committed in-flight reads and writes until `drained == 1` (`busy == 0`).
-    All control handshake outputs avoid combinational `VALID <-> READY` loops.
+    already-committed in-flight reads and writes across all tracked IDs until `drained == 1`
+    (`busy == 0`). All control handshake outputs avoid combinational `VALID <-> READY` loops.
     """
     def __init__(self, s_axi, m_axi,
                  error_resp             = RESP_DECERR,
                  clock_domain           = "sys",
                  max_outstanding_reads  = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_READS,
                  max_outstanding_writes = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_WRITES,
+                 num_tracked_ids        = None,
                  abort                  = None):
         mig_address_width = len(m_axi.aw.addr)
         fabric_address_width = len(s_axi.aw.addr)
@@ -376,7 +432,16 @@ class MIGAXIAdapter(LiteXModule):
             raise ValueError("MIGAXIAdapter read/write address widths must match.")
         if len(s_axi.w.data) != len(m_axi.w.data) or len(s_axi.r.data) != len(m_axi.r.data):
             raise ValueError("MIGAXIAdapter data widths must match.")
-        if len(s_axi.aw.id) != len(m_axi.aw.id) or len(s_axi.ar.id) != len(m_axi.ar.id):
+        id_width = len(s_axi.ar.id)
+        if (
+            len(s_axi.aw.id) != id_width
+            or len(m_axi.aw.id) != id_width
+            or len(m_axi.ar.id) != id_width
+            or len(s_axi.r.id) != id_width
+            or len(m_axi.r.id) != id_width
+            or len(s_axi.b.id) != id_width
+            or len(m_axi.b.id) != id_width
+        ):
             raise ValueError("MIGAXIAdapter ID widths must match.")
         if s_axi.version != "axi4" or m_axi.version != "axi4":
             raise ValueError("MIGAXIAdapter expects AXI4 interfaces.")
@@ -389,6 +454,18 @@ class MIGAXIAdapter(LiteXModule):
             "max_outstanding_writes", max_outstanding_writes,
             min_val=1, max_val=RK_XCKU5P_MIG_MAX_OUTSTANDING_LIMIT,
         )
+        if id_width == 1:
+            if num_tracked_ids is not None:
+                _validate_int_range("num_tracked_ids", num_tracked_ids, min_val=1)
+            tracked_ids = 1
+        else:
+            max_ids = 1 << id_width
+            if num_tracked_ids is None:
+                tracked_ids = min(max_ids, 8)
+            else:
+                tracked_ids = _validate_int_range(
+                    "num_tracked_ids", num_tracked_ids, min_val=1, max_val=max_ids,
+                )
 
         self.s_axi = s_axi
         self.m_axi = m_axi
@@ -396,15 +473,21 @@ class MIGAXIAdapter(LiteXModule):
         self.clock_domain = clock_domain
         self.mig_address_width = mig_address_width
         self.fabric_address_width = fabric_address_width
+        self.axi_id_width = id_width
+        self.num_tracked_ids = tracked_ids
         self.max_outstanding_reads = max_rd
         self.max_outstanding_writes = max_wr
 
         # Abort / drain observability interface.
-        self.abort       = Signal()
-        self.rd_inflight = Signal(max=max_rd + 1)
-        self.wr_inflight = Signal(max=max_wr + 1)
-        self.busy        = Signal()
-        self.drained     = Signal()
+        self.abort = Signal()
+        if id_width == 1:
+            self.rd_inflight = Signal(max=max_rd + 1)
+            self.wr_inflight = Signal(max=max_wr + 1)
+        else:
+            self.rd_inflight = Signal(max=tracked_ids * max_rd + 2)
+            self.wr_inflight = Signal(max=tracked_ids * max_wr + 2)
+        self.busy    = Signal()
+        self.drained = Signal()
         if abort is not None:
             self.comb += self.abort.eq(abort)
         self.comb += [
@@ -433,6 +516,13 @@ class MIGAXIAdapter(LiteXModule):
             m_axi.r.user.eq(0),
         ]
 
+        if id_width == 1:
+            self._build_single_id(s_axi, m_axi, error_resp, clock_domain, max_rd, max_wr)
+        else:
+            self._build_multi_id(s_axi, m_axi, error_resp, clock_domain, max_rd, max_wr, tracked_ids)
+
+    def _build_single_id(self, s_axi, m_axi, error_resp, clock_domain, max_rd, max_wr):
+        mig_address_width = self.mig_address_width
         sync = getattr(self.sync, clock_domain)
 
         # ------------------------------------------------------------------
@@ -655,6 +745,808 @@ class MIGAXIAdapter(LiteXModule):
                 self.wr_inflight.eq(self.wr_inflight - 1),
             )
         ]
+
+    def _build_multi_id(self, s_axi, m_axi, error_resp, clock_domain, max_rd, max_wr, tracked_ids):
+        mig_address_width = self.mig_address_width
+        sync = getattr(self.sync, clock_domain)
+
+        # ------------------------------------------------------------------
+        # Read Channel (full-throughput registered AR input -> per-ID order
+        # queues -> zero-latency cross-ID OOO R with strict per-ID DECERR)
+        # ------------------------------------------------------------------
+        ar_len_w = len(s_axi.ar.len)
+        ar_id_w  = len(s_axi.ar.id)
+        id_idx_max = max(tracked_ids, 2)
+
+        ar_issue_widths = [
+            mig_address_width,
+            ar_len_w,
+            len(s_axi.ar.size),
+            len(s_axi.ar.burst),
+            len(s_axi.ar.lock),
+            len(s_axi.ar.cache),
+            len(s_axi.ar.prot),
+            len(s_axi.ar.qos),
+            ar_id_w,
+        ]
+        r_order_widths = [1, ar_len_w]
+
+        r_order_qs = []
+        for k in range(tracked_ids):
+            q = _SmallRegQueue(sum(r_order_widths), max_rd, clock_domain=clock_domain)
+            setattr(self.submodules, f"r_order_q_id_{k}", q)
+            r_order_qs.append(q)
+        self.r_order_qs = r_order_qs
+
+        ar_issue_depth = max(max_rd, 8)
+        self.submodules.ar_issue_q = ar_issue_q = _SmallRegQueue(
+            sum(ar_issue_widths), ar_issue_depth, clock_domain=clock_domain,
+        )
+
+        # 1-entry registered AR input stage: s_axi.ar.ready depends ONLY on registers
+        # (zero comb path from s_axi.ar.valid/id/addr or m_axi.ar.ready) at 1.0 AR/cycle.
+        ar_in_valid = Signal()
+        ar_in_oob   = Signal()
+        ar_in_addr  = Signal(mig_address_width)
+        ar_in_len   = Signal(ar_len_w)
+        ar_in_size  = Signal(len(s_axi.ar.size))
+        ar_in_burst = Signal(len(s_axi.ar.burst))
+        ar_in_lock  = Signal(len(s_axi.ar.lock))
+        ar_in_cache = Signal(len(s_axi.ar.cache))
+        ar_in_prot  = Signal(len(s_axi.ar.prot))
+        ar_in_qos   = Signal(len(s_axi.ar.qos))
+        ar_in_id    = Signal(ar_id_w)
+
+        ar_in_id_idx = Signal(max=id_idx_max)
+        if tracked_ids < (1 << ar_id_w):
+            self.comb += ar_in_id_idx.eq(Mux(ar_in_id < tracked_ids, ar_in_id, 0))
+        else:
+            self.comb += ar_in_id_idx.eq(ar_in_id)
+
+        r_q_writables      = Array([q.writable for q in r_order_qs])
+        ar_in_can_dispatch = Signal()
+        ar_in_dispatch     = Signal()
+        ar_accept          = Signal()
+
+        rd_count_sum = ar_in_valid
+        for q in r_order_qs:
+            rd_count_sum = rd_count_sum + q.count
+
+        self.comb += [
+            self.rd_inflight.eq(rd_count_sum),
+            ar_in_can_dispatch.eq(r_q_writables[ar_in_id_idx] & (ar_in_oob | ar_issue_q.writable)),
+            ar_in_dispatch.eq(ar_in_valid & ar_in_can_dispatch),
+            s_axi.ar.ready.eq(~self.abort & (~ar_in_valid | ar_in_can_dispatch)),
+            ar_accept.eq(s_axi.ar.valid & s_axi.ar.ready),
+            ar_issue_q.we.eq(ar_in_dispatch & ~ar_in_oob),
+            ar_issue_q.din.eq(_pack_fields([
+                ar_in_addr, ar_in_len, ar_in_size, ar_in_burst,
+                ar_in_lock, ar_in_cache, ar_in_prot, ar_in_qos, ar_in_id,
+            ])),
+        ]
+        for k, q in enumerate(r_order_qs):
+            self.comb += [
+                q.we.eq(ar_in_dispatch & (ar_in_id_idx == k)),
+                q.din.eq(_pack_fields([ar_in_oob, ar_in_len])),
+            ]
+
+        sync += [
+            If(ar_accept,
+                ar_in_valid.eq(1),
+                ar_in_oob.eq(s_axi.ar.addr[mig_address_width:] != 0),
+                ar_in_addr.eq(s_axi.ar.addr[:mig_address_width]),
+                ar_in_len.eq(s_axi.ar.len),
+                ar_in_size.eq(s_axi.ar.size),
+                ar_in_burst.eq(s_axi.ar.burst),
+                ar_in_lock.eq(s_axi.ar.lock),
+                ar_in_cache.eq(s_axi.ar.cache),
+                ar_in_prot.eq(s_axi.ar.prot),
+                ar_in_qos.eq(s_axi.ar.qos),
+                ar_in_id.eq(s_axi.ar.id),
+            ).Elif(ar_in_dispatch,
+                ar_in_valid.eq(0),
+            )
+        ]
+
+        (
+            m_ar_addr, m_ar_len, m_ar_size, m_ar_burst,
+            m_ar_lock, m_ar_cache, m_ar_prot, m_ar_qos, m_ar_id,
+        ) = _unpack_fields(ar_issue_q.dout, ar_issue_widths)
+        self.comb += [
+            m_axi.ar.valid.eq(ar_issue_q.readable),
+            m_axi.ar.addr.eq(m_ar_addr),
+            m_axi.ar.len.eq(m_ar_len),
+            m_axi.ar.size.eq(m_ar_size),
+            m_axi.ar.burst.eq(m_ar_burst),
+            m_axi.ar.lock.eq(m_ar_lock),
+            m_axi.ar.cache.eq(m_ar_cache),
+            m_axi.ar.prot.eq(m_ar_prot),
+            m_axi.ar.qos.eq(m_ar_qos),
+            m_axi.ar.id.eq(m_ar_id),
+            ar_issue_q.re.eq(m_axi.ar.valid & m_axi.ar.ready),
+        ]
+
+        # Per-ID head decode for R channel.
+        r_id_oob_ready     = []
+        r_id_inrange_ready = []
+        r_head_lens        = []
+        for k, q in enumerate(r_order_qs):
+            h_oob, h_len = _unpack_fields(q.dout, r_order_widths)
+            oob_rdy = Signal(name=f"r_id_oob_ready_{k}")
+            inr_rdy = Signal(name=f"r_id_inrange_ready_{k}")
+            len_sig = Signal(ar_len_w, name=f"r_head_len_{k}")
+            self.comb += [
+                oob_rdy.eq(q.readable & h_oob),
+                inr_rdy.eq(q.readable & ~h_oob),
+                len_sig.eq(h_len),
+            ]
+            r_id_oob_ready.append(oob_rdy)
+            r_id_inrange_ready.append(inr_rdy)
+            r_head_lens.append(len_sig)
+
+        m_r_id_idx = Signal(max=id_idx_max)
+        if tracked_ids < (1 << ar_id_w):
+            self.comb += m_r_id_idx.eq(Mux(m_axi.r.id < tracked_ids, m_axi.r.id, 0))
+        else:
+            self.comb += m_r_id_idx.eq(m_axi.r.id)
+
+        r_id_oob_ready_arr     = Array(r_id_oob_ready)
+        r_id_inrange_ready_arr = Array(r_id_inrange_ready)
+        r_head_lens_arr        = Array(r_head_lens)
+
+        m_r_id_head_oob     = Signal()
+        m_r_id_head_inrange = Signal()
+        any_r_id_head_oob   = Signal()
+        chosen_oob_r_id     = Signal(max=id_idx_max)
+
+        oob_r_sel = Constant(0, len(chosen_oob_r_id))
+        for k in reversed(range(tracked_ids)):
+            oob_r_sel = Mux(r_id_oob_ready[k], Constant(k, len(chosen_oob_r_id)), oob_r_sel)
+
+        self.comb += [
+            m_r_id_head_oob.eq(r_id_oob_ready_arr[m_r_id_idx]),
+            m_r_id_head_inrange.eq(r_id_inrange_ready_arr[m_r_id_idx]),
+            any_r_id_head_oob.eq(Cat(*r_id_oob_ready) != 0),
+            # Prefer unblocking m_axi.r immediately if its returning ID is waiting on an OOB head.
+            chosen_oob_r_id.eq(Mux(m_axi.r.valid & m_r_id_head_oob, m_r_id_idx, oob_r_sel)),
+        ]
+
+        # Registered OOB R burst emitter: guarantees 100% AXI4 RVALID stability under arbitrary
+        # backpressure while normal in-range m_axi.r streams straight through at 1.0 beat/cycle.
+        oob_r_active    = Signal()
+        oob_r_id        = Signal(max=id_idx_max)
+        oob_r_beat      = Signal(ar_len_w)
+        oob_r_last      = Signal()
+        r_can_enter_oob = Signal()
+        normal_r_last   = Signal()
+        oob_r_last_fire = Signal()
+
+        self.comb += [
+            oob_r_last.eq(oob_r_beat == r_head_lens_arr[oob_r_id]),
+            r_can_enter_oob.eq(
+                ~oob_r_active
+                & any_r_id_head_oob
+                & (~m_axi.r.valid | ~m_r_id_head_inrange | (s_axi.r.ready & m_axi.r.last))
+            ),
+            If(oob_r_active,
+                s_axi.r.valid.eq(1),
+                s_axi.r.data.eq(0),
+                s_axi.r.resp.eq(error_resp),
+                s_axi.r.last.eq(oob_r_last),
+                s_axi.r.id.eq(oob_r_id),
+                m_axi.r.ready.eq(0),
+            ).Else(
+                s_axi.r.valid.eq(m_axi.r.valid & m_r_id_head_inrange),
+                s_axi.r.data.eq(m_axi.r.data),
+                s_axi.r.resp.eq(m_axi.r.resp),
+                s_axi.r.last.eq(m_axi.r.last),
+                s_axi.r.id.eq(m_axi.r.id),
+                m_axi.r.ready.eq(s_axi.r.ready & m_r_id_head_inrange),
+            ),
+            normal_r_last.eq(~oob_r_active & m_axi.r.valid & m_r_id_head_inrange & s_axi.r.ready & m_axi.r.last),
+            oob_r_last_fire.eq(oob_r_active & s_axi.r.ready & oob_r_last),
+        ]
+        for k, q in enumerate(r_order_qs):
+            self.comb += q.re.eq(
+                (normal_r_last & (m_r_id_idx == k)) | (oob_r_last_fire & (oob_r_id == k))
+            )
+
+        sync += [
+            If(oob_r_active,
+                If(s_axi.r.ready,
+                    If(oob_r_last,
+                        oob_r_active.eq(0),
+                        oob_r_beat.eq(0),
+                    ).Else(
+                        oob_r_beat.eq(oob_r_beat + 1),
+                    )
+                )
+            ).Elif(r_can_enter_oob,
+                oob_r_active.eq(1),
+                oob_r_id.eq(chosen_oob_r_id),
+                oob_r_beat.eq(0),
+            )
+        ]
+
+        # ------------------------------------------------------------------
+        # Write Channel (full-throughput registered AW input -> aw_q -> w_q
+        # -> per-ID b_order_q -> zero-latency cross-ID OOO B + per-ID DECERR)
+        # Conservation invariant per ID k:
+        #   entries_for_k(aw_q) + entries_for_k(w_q) + b_order_q_id_k.count
+        #   == wr_inflight_ids[k] <= max_wr (guarantees b_order_q_id_k never overflows).
+        # ------------------------------------------------------------------
+        aw_id_w = len(s_axi.aw.id)
+        aw_q_widths = [
+            1,
+            mig_address_width,
+            len(s_axi.aw.len),
+            len(s_axi.aw.size),
+            len(s_axi.aw.burst),
+            len(s_axi.aw.lock),
+            len(s_axi.aw.cache),
+            len(s_axi.aw.prot),
+            len(s_axi.aw.qos),
+            aw_id_w,
+        ]
+        w_meta_widths = [1, aw_id_w]
+        aw_w_depth = min(max(max_wr * 2, 8), RK_XCKU5P_MIG_MAX_OUTSTANDING_LIMIT)
+
+        self.submodules.aw_q = aw_q = _SmallRegQueue(sum(aw_q_widths),   aw_w_depth, clock_domain=clock_domain)
+        self.submodules.w_q  = w_q  = _SmallRegQueue(sum(w_meta_widths), aw_w_depth, clock_domain=clock_domain)
+
+        b_order_qs = []
+        wr_inflight_ids = []
+        wr_id_has_space = []
+        for k in range(tracked_ids):
+            bq = _SmallRegQueue(1, max_wr, clock_domain=clock_domain)
+            setattr(self.submodules, f"b_order_q_id_{k}", bq)
+            b_order_qs.append(bq)
+            cnt = Signal(max=max_wr + 1, name=f"wr_inflight_id_{k}")
+            wr_inflight_ids.append(cnt)
+            sp = Signal(name=f"wr_id_has_space_{k}")
+            self.comb += sp.eq(cnt != max_wr)
+            wr_id_has_space.append(sp)
+        self.b_order_qs = b_order_qs
+
+        # 1-entry registered AW input stage (zero comb path from s_axi.aw.* or m_axi.aw.ready).
+        aw_in_valid = Signal()
+        aw_in_oob   = Signal()
+        aw_in_addr  = Signal(mig_address_width)
+        aw_in_len   = Signal(len(s_axi.aw.len))
+        aw_in_size  = Signal(len(s_axi.aw.size))
+        aw_in_burst = Signal(len(s_axi.aw.burst))
+        aw_in_lock  = Signal(len(s_axi.aw.lock))
+        aw_in_cache = Signal(len(s_axi.aw.cache))
+        aw_in_prot  = Signal(len(s_axi.aw.prot))
+        aw_in_qos   = Signal(len(s_axi.aw.qos))
+        aw_in_id    = Signal(aw_id_w)
+
+        aw_in_id_idx = Signal(max=id_idx_max)
+        if tracked_ids < (1 << aw_id_w):
+            self.comb += aw_in_id_idx.eq(Mux(aw_in_id < tracked_ids, aw_in_id, 0))
+        else:
+            self.comb += aw_in_id_idx.eq(aw_in_id)
+
+        wr_id_has_space_arr = Array(wr_id_has_space)
+        aw_in_can_dispatch  = Signal()
+        aw_in_dispatch      = Signal()
+        aw_accept           = Signal()
+
+        wr_count_sum = aw_in_valid
+        for cnt in wr_inflight_ids:
+            wr_count_sum = wr_count_sum + cnt
+
+        self.comb += [
+            self.wr_inflight.eq(wr_count_sum),
+            aw_in_can_dispatch.eq(wr_id_has_space_arr[aw_in_id_idx] & aw_q.writable),
+            aw_in_dispatch.eq(aw_in_valid & aw_in_can_dispatch),
+            s_axi.aw.ready.eq(~self.abort & (~aw_in_valid | aw_in_can_dispatch)),
+            aw_accept.eq(s_axi.aw.valid & s_axi.aw.ready),
+            aw_q.we.eq(aw_in_dispatch),
+            aw_q.din.eq(_pack_fields([
+                aw_in_oob, aw_in_addr, aw_in_len, aw_in_size, aw_in_burst,
+                aw_in_lock, aw_in_cache, aw_in_prot, aw_in_qos, aw_in_id,
+            ])),
+        ]
+
+        sync += [
+            If(aw_accept,
+                aw_in_valid.eq(1),
+                aw_in_oob.eq(s_axi.aw.addr[mig_address_width:] != 0),
+                aw_in_addr.eq(s_axi.aw.addr[:mig_address_width]),
+                aw_in_len.eq(s_axi.aw.len),
+                aw_in_size.eq(s_axi.aw.size),
+                aw_in_burst.eq(s_axi.aw.burst),
+                aw_in_lock.eq(s_axi.aw.lock),
+                aw_in_cache.eq(s_axi.aw.cache),
+                aw_in_prot.eq(s_axi.aw.prot),
+                aw_in_qos.eq(s_axi.aw.qos),
+                aw_in_id.eq(s_axi.aw.id),
+            ).Elif(aw_in_dispatch,
+                aw_in_valid.eq(0),
+            )
+        ]
+
+        (
+            aw_head_oob, m_aw_addr, m_aw_len, m_aw_size, m_aw_burst,
+            m_aw_lock, m_aw_cache, m_aw_prot, m_aw_qos, aw_head_id,
+        ) = _unpack_fields(aw_q.dout, aw_q_widths)
+
+        aw_to_w = Signal()
+        self.comb += [
+            # Registered VALID output from aw_q count, aw_head_oob, and w_q count.
+            # w_q.we is driven solely by aw_to_w, so w_q.writable stays stable while m_axi.aw stalls.
+            m_axi.aw.valid.eq(aw_q.readable & ~aw_head_oob & w_q.writable),
+            m_axi.aw.addr.eq(m_aw_addr),
+            m_axi.aw.len.eq(m_aw_len),
+            m_axi.aw.size.eq(m_aw_size),
+            m_axi.aw.burst.eq(m_aw_burst),
+            m_axi.aw.lock.eq(m_aw_lock),
+            m_axi.aw.cache.eq(m_aw_cache),
+            m_axi.aw.prot.eq(m_aw_prot),
+            m_axi.aw.qos.eq(m_aw_qos),
+            m_axi.aw.id.eq(aw_head_id),
+            aw_to_w.eq(aw_q.readable & w_q.writable & Mux(aw_head_oob, 1, m_axi.aw.ready)),
+            aw_q.re.eq(aw_to_w),
+            w_q.we.eq(aw_to_w),
+            w_q.din.eq(_pack_fields([aw_head_oob, aw_head_id])),
+        ]
+
+        w_head_oob, w_head_id = _unpack_fields(w_q.dout, w_meta_widths)
+        w_head_id_idx = Signal(max=id_idx_max)
+        if tracked_ids < (1 << aw_id_w):
+            self.comb += w_head_id_idx.eq(Mux(w_head_id < tracked_ids, w_head_id, 0))
+        else:
+            self.comb += w_head_id_idx.eq(w_head_id)
+
+        w_to_b = Signal()
+        self.comb += [
+            m_axi.w.data.eq(s_axi.w.data),
+            m_axi.w.strb.eq(s_axi.w.strb),
+            m_axi.w.last.eq(s_axi.w.last),
+            m_axi.w.valid.eq(w_q.readable & ~w_head_oob & s_axi.w.valid),
+            s_axi.w.ready.eq(w_q.readable & Mux(w_head_oob, 1, m_axi.w.ready)),
+            w_to_b.eq(s_axi.w.valid & s_axi.w.ready & s_axi.w.last),
+            w_q.re.eq(w_to_b),
+        ]
+        for k, bq in enumerate(b_order_qs):
+            self.comb += [
+                bq.we.eq(w_to_b & (w_head_id_idx == k)),
+                bq.din.eq(w_head_oob),
+            ]
+
+        # Per-ID head decode for B channel.
+        b_id_oob_ready     = []
+        b_id_inrange_ready = []
+        for k, bq in enumerate(b_order_qs):
+            oob_rdy = Signal(name=f"b_id_oob_ready_{k}")
+            inr_rdy = Signal(name=f"b_id_inrange_ready_{k}")
+            self.comb += [
+                oob_rdy.eq(bq.readable & bq.dout[0]),
+                inr_rdy.eq(bq.readable & ~bq.dout[0]),
+            ]
+            b_id_oob_ready.append(oob_rdy)
+            b_id_inrange_ready.append(inr_rdy)
+
+        m_b_id_idx = Signal(max=id_idx_max)
+        if tracked_ids < (1 << aw_id_w):
+            self.comb += m_b_id_idx.eq(Mux(m_axi.b.id < tracked_ids, m_axi.b.id, 0))
+        else:
+            self.comb += m_b_id_idx.eq(m_axi.b.id)
+
+        b_id_oob_ready_arr     = Array(b_id_oob_ready)
+        b_id_inrange_ready_arr = Array(b_id_inrange_ready)
+
+        m_b_id_head_oob     = Signal()
+        m_b_id_head_inrange = Signal()
+        any_b_id_head_oob   = Signal()
+        chosen_oob_b_id     = Signal(max=id_idx_max)
+
+        oob_b_sel = Constant(0, len(chosen_oob_b_id))
+        for k in reversed(range(tracked_ids)):
+            oob_b_sel = Mux(b_id_oob_ready[k], Constant(k, len(chosen_oob_b_id)), oob_b_sel)
+
+        self.comb += [
+            m_b_id_head_oob.eq(b_id_oob_ready_arr[m_b_id_idx]),
+            m_b_id_head_inrange.eq(b_id_inrange_ready_arr[m_b_id_idx]),
+            any_b_id_head_oob.eq(Cat(*b_id_oob_ready) != 0),
+            chosen_oob_b_id.eq(Mux(m_axi.b.valid & m_b_id_head_oob, m_b_id_idx, oob_b_sel)),
+        ]
+
+        # Registered OOB B emitter: guarantees 100% AXI4 BVALID stability while normal in-range
+        # m_axi.b flows straight through at 1.0 B/cycle across out-of-order IDs.
+        oob_b_active    = Signal()
+        oob_b_id        = Signal(max=id_idx_max)
+        b_can_enter_oob = Signal()
+        normal_b_fire   = Signal()
+        oob_b_fire      = Signal()
+
+        self.comb += [
+            b_can_enter_oob.eq(
+                ~oob_b_active
+                & any_b_id_head_oob
+                & (~m_axi.b.valid | ~m_b_id_head_inrange | s_axi.b.ready)
+            ),
+            If(oob_b_active,
+                s_axi.b.valid.eq(1),
+                s_axi.b.resp.eq(error_resp),
+                s_axi.b.id.eq(oob_b_id),
+                m_axi.b.ready.eq(0),
+            ).Else(
+                s_axi.b.valid.eq(m_axi.b.valid & m_b_id_head_inrange),
+                s_axi.b.resp.eq(m_axi.b.resp),
+                s_axi.b.id.eq(m_axi.b.id),
+                m_axi.b.ready.eq(s_axi.b.ready & m_b_id_head_inrange),
+            ),
+            normal_b_fire.eq(~oob_b_active & m_axi.b.valid & m_b_id_head_inrange & s_axi.b.ready),
+            oob_b_fire.eq(oob_b_active & s_axi.b.ready),
+        ]
+
+        sync += [
+            If(oob_b_active,
+                If(s_axi.b.ready,
+                    oob_b_active.eq(0),
+                )
+            ).Elif(b_can_enter_oob,
+                oob_b_active.eq(1),
+                oob_b_id.eq(chosen_oob_b_id),
+            )
+        ]
+
+        for k, bq in enumerate(b_order_qs):
+            aw_push_k = Signal(name=f"aw_push_id_{k}")
+            b_pop_k   = Signal(name=f"b_pop_id_{k}")
+            self.comb += [
+                aw_push_k.eq(aw_in_dispatch & (aw_in_id_idx == k)),
+                b_pop_k.eq((normal_b_fire & (m_b_id_idx == k)) | (oob_b_fire & (oob_b_id == k))),
+                bq.re.eq(b_pop_k),
+            ]
+            sync += [
+                If(aw_push_k & ~b_pop_k,
+                    wr_inflight_ids[k].eq(wr_inflight_ids[k] + 1),
+                ).Elif(~aw_push_k & b_pop_k,
+                    wr_inflight_ids[k].eq(wr_inflight_ids[k] - 1),
+                )
+            ]
+
+
+class MIGMultiIDAXIInterconnect(LiteXModule):
+    """Zero-drain-bubble work-conserving multi-ID AXI4 interconnect (ADR-0025A RW-1.3).
+
+    Connects `N` upstream `id_width=1` AXI4 masters to a single multi-ID AXI4 slave
+    (`1 <= N <= (1 << len(slave.ar.id))`), stamping `ID = master_idx`:
+      - `AR`: registered AXI4-stable round-robin with optional `burst_quantum` and zero
+        drain bubbles (rotates immediately upon `AR` handshake or idle master while prior
+        masters' reads remain in flight in MIG).
+      - `R`: zero-FIFO non-blocking direct `RID` demux (`masters[i].r.id = 0`) supporting
+        `1.0 beat/cycle` cross-ID interleaving.
+      - `AW + W`: packet-atomic `AW -> WLAST` master lock (supporting `AW`-before-`W`,
+        simultaneous `AW + W`, and `W`-before-`AW`) with zero `B`-drain bubble.
+      - `B`: zero-FIFO non-blocking direct `BID` demux (`masters[i].b.id = 0`) supporting
+        `1.0 B/cycle` cross-ID out-of-order write completions.
+    """
+    def __init__(self, masters, slave, *,
+                 burst_quantum = RK_XCKU5P_MIG_DEFAULT_BURST_QUANTUM,
+                 clock_domain  = "ui"):
+        if not masters:
+            raise ValueError("MIGMultiIDAXIInterconnect requires at least one master.")
+        self.masters = list(masters)
+        self.slave = slave
+        self.clock_domain = clock_domain
+        self.burst_quantum = _validate_int_range(
+            "burst_quantum", burst_quantum,
+            min_val=0, max_val=RK_XCKU5P_MIG_MAX_BURST_QUANTUM,
+        )
+
+        n = len(self.masters)
+        slave_id_w = len(slave.ar.id)
+        if (
+            len(slave.aw.id) != slave_id_w
+            or len(slave.r.id) != slave_id_w
+            or len(slave.b.id) != slave_id_w
+        ):
+            raise ValueError("MIGMultiIDAXIInterconnect slave ID widths must match across all channels.")
+        if n > (1 << slave_id_w):
+            raise ValueError(
+                f"MIGMultiIDAXIInterconnect received {n} masters, exceeding slave ID capacity "
+                f"{1 << slave_id_w} (id_width={slave_id_w})."
+            )
+        if slave.version != "axi4" or slave.mode != "rw":
+            raise ValueError("MIGMultiIDAXIInterconnect expects a read/write AXI4 slave.")
+        for idx, m in enumerate(self.masters):
+            if m.version != "axi4" or m.mode != "rw":
+                raise ValueError(f"Master {idx} must be a read/write AXI4 interface.")
+            if m.data_width != slave.data_width or m.address_width != slave.address_width:
+                raise ValueError(
+                    f"Master {idx} geometry ({m.data_width}b/{m.address_width}b) does not match "
+                    f"slave ({slave.data_width}b/{slave.address_width}b)."
+                )
+
+        sync = getattr(self.sync, clock_domain)
+        eff_quantum = 1 if self.burst_quantum == 0 else self.burst_quantum
+        grant_max = max(n, 2)
+
+        def _make_rr_next(grant_sig, req_sigs):
+            other_req  = Signal()
+            next_grant = Signal(len(grant_sig))
+            if n <= 1:
+                self.comb += [
+                    other_req.eq(0),
+                    next_grant.eq(0),
+                ]
+                return other_req, next_grant
+            cases_other = {}
+            cases_next  = {}
+            for g in range(n):
+                others = [req_sigs[(g + off) % n] for off in range(1, n)]
+                cases_other[g] = other_req.eq(Cat(*others) != 0)
+                sel = Constant(g, len(grant_sig))
+                for off in reversed(range(1, n)):
+                    cand = (g + off) % n
+                    sel = Mux(req_sigs[cand], Constant(cand, len(grant_sig)), sel)
+                cases_next[g] = next_grant.eq(sel)
+            self.comb += [
+                Case(grant_sig, cases_other),
+                Case(grant_sig, cases_next),
+            ]
+            return other_req, next_grant
+
+        # ------------------------------------------------------------------
+        # AR Channel: Registered AXI4-Stable Zero-Drain-Bubble Round-Robin
+        # ------------------------------------------------------------------
+        self.ar_grant   = ar_grant = Signal(max=grant_max, name="ar_grant")
+        self.rd_grant   = ar_grant
+        self.ar_qcnt    = ar_qcnt  = Signal(max=max(eff_quantum, 2), name="ar_qcnt")
+        self.rd_ar_fire = [Signal(name=f"rd_ar_fire_{i}") for i in range(n)]
+
+        ar_valids = [m.ar.valid for m in self.masters]
+        ar_valids_arr = Array(ar_valids)
+        cur_ar_valid = Signal()
+        other_ar_req, next_ar_grant = _make_rr_next(ar_grant, ar_valids)
+
+        ar_cases = {}
+        for i, m in enumerate(self.masters):
+            ar_cases[i] = [
+                slave.ar.addr.eq(m.ar.addr),
+                slave.ar.len.eq(m.ar.len),
+                slave.ar.size.eq(m.ar.size),
+                slave.ar.burst.eq(m.ar.burst),
+                slave.ar.lock.eq(m.ar.lock),
+                slave.ar.cache.eq(m.ar.cache),
+                slave.ar.prot.eq(m.ar.prot),
+                slave.ar.qos.eq(m.ar.qos),
+            ]
+            self.comb += [
+                m.ar.ready.eq(slave.ar.ready & (ar_grant == i)),
+                self.rd_ar_fire[i].eq(m.ar.valid & m.ar.ready),
+            ]
+
+        self.comb += [
+            cur_ar_valid.eq(ar_valids_arr[ar_grant]),
+            Case(ar_grant, ar_cases),
+            slave.ar.id.eq(ar_grant),
+            slave.ar.region.eq(0),
+            slave.ar.dest.eq(0),
+            slave.ar.user.eq(0),
+            slave.ar.valid.eq(cur_ar_valid),
+        ]
+
+        if eff_quantum <= 1:
+            ar_rotate_on_fire = [
+                If(other_ar_req,
+                    ar_grant.eq(next_ar_grant),
+                ),
+                ar_qcnt.eq(0),
+            ]
+        else:
+            ar_rotate_on_fire = [
+                If(ar_qcnt >= (eff_quantum - 1),
+                    If(other_ar_req,
+                        ar_grant.eq(next_ar_grant),
+                        ar_qcnt.eq(0),
+                    ).Else(
+                        ar_qcnt.eq(eff_quantum - 1),
+                    )
+                ).Else(
+                    ar_qcnt.eq(ar_qcnt + 1),
+                )
+            ]
+
+        # ar_grant NEVER changes when cur_ar_valid & ~slave.ar.ready -> 100% AXI4 ARVALID stability.
+        sync += [
+            If(~cur_ar_valid,
+                If(other_ar_req,
+                    ar_grant.eq(next_ar_grant),
+                ),
+                ar_qcnt.eq(0),
+            ).Elif(slave.ar.ready,
+                *ar_rotate_on_fire,
+            )
+        ]
+
+        # ------------------------------------------------------------------
+        # R Channel: Zero-FIFO Non-Blocking Direct RID Demux
+        # ------------------------------------------------------------------
+        r_readys   = Array([m.r.ready for m in self.masters])
+        r_id_valid = Signal()
+        r_id_idx   = Signal(max=grant_max)
+        if n < (1 << slave_id_w):
+            self.comb += [
+                r_id_valid.eq(slave.r.id < n),
+                r_id_idx.eq(Mux(r_id_valid, slave.r.id, 0)),
+            ]
+        else:
+            self.comb += [
+                r_id_valid.eq(1),
+                r_id_idx.eq(slave.r.id),
+            ]
+        for i, m in enumerate(self.masters):
+            self.comb += [
+                m.r.valid.eq(slave.r.valid & (slave.r.id == i)),
+                m.r.data.eq(slave.r.data),
+                m.r.resp.eq(slave.r.resp),
+                m.r.last.eq(slave.r.last),
+                m.r.id.eq(0),
+                m.r.dest.eq(0),
+                m.r.user.eq(0),
+            ]
+        self.comb += slave.r.ready.eq(r_id_valid & r_readys[r_id_idx])
+
+        # ------------------------------------------------------------------
+        # AW + W Channel: Packet-Atomic AW -> WLAST Lock, Zero B-Drain Bubble
+        # ------------------------------------------------------------------
+        self.aw_grant   = aw_grant = Signal(max=grant_max, name="aw_grant")
+        self.wr_grant   = aw_grant
+        self.aw_qcnt    = aw_qcnt  = Signal(max=max(eff_quantum, 2), name="aw_qcnt")
+        self.wr_aw_fire = [Signal(name=f"wr_aw_fire_{i}") for i in range(n)]
+
+        wr_aw_done    = Signal(name="wr_aw_done")
+        wr_w_done     = Signal(name="wr_w_done")
+        wr_w_in_burst = Signal(name="wr_w_in_burst")
+        wr_locked     = Signal()
+        aw_allow      = Signal()
+        w_allow       = Signal()
+
+        aw_valids = [m.aw.valid for m in self.masters]
+        w_valids  = [m.w.valid  for m in self.masters]
+        wr_reqs   = []
+        for i in range(n):
+            req = Signal(name=f"wr_req_{i}")
+            self.comb += req.eq(aw_valids[i] | w_valids[i])
+            wr_reqs.append(req)
+
+        aw_valids_arr = Array(aw_valids)
+        w_valids_arr  = Array(w_valids)
+        cur_aw_valid  = Signal()
+        cur_w_valid   = Signal()
+        other_wr_req, next_wr_grant = _make_rr_next(aw_grant, wr_reqs)
+
+        aw_cases = {}
+        w_cases  = {}
+        for i, m in enumerate(self.masters):
+            aw_cases[i] = [
+                slave.aw.addr.eq(m.aw.addr),
+                slave.aw.len.eq(m.aw.len),
+                slave.aw.size.eq(m.aw.size),
+                slave.aw.burst.eq(m.aw.burst),
+                slave.aw.lock.eq(m.aw.lock),
+                slave.aw.cache.eq(m.aw.cache),
+                slave.aw.prot.eq(m.aw.prot),
+                slave.aw.qos.eq(m.aw.qos),
+            ]
+            w_cases[i] = [
+                slave.w.data.eq(m.w.data),
+                slave.w.strb.eq(m.w.strb),
+                slave.w.last.eq(m.w.last),
+            ]
+            self.comb += [
+                m.aw.ready.eq(slave.aw.ready & aw_allow & (aw_grant == i)),
+                m.w.ready.eq(slave.w.ready & w_allow & (aw_grant == i)),
+                self.wr_aw_fire[i].eq(m.aw.valid & m.aw.ready),
+            ]
+
+        wr_aw_fire  = Signal()
+        wr_w_fire   = Signal()
+        wr_w_last   = Signal()
+        wr_aw_fin   = Signal()
+        wr_w_fin    = Signal()
+        wr_pkt_done = Signal()
+
+        self.comb += [
+            wr_locked.eq(wr_aw_done | wr_w_done | wr_w_in_burst),
+            aw_allow.eq(~wr_aw_done),
+            w_allow.eq(~wr_w_done),
+            cur_aw_valid.eq(aw_valids_arr[aw_grant]),
+            cur_w_valid.eq(w_valids_arr[aw_grant]),
+            Case(aw_grant, aw_cases),
+            slave.aw.id.eq(aw_grant),
+            slave.aw.region.eq(0),
+            slave.aw.dest.eq(0),
+            slave.aw.user.eq(0),
+            slave.aw.valid.eq(cur_aw_valid & aw_allow),
+            Case(aw_grant, w_cases),
+            slave.w.id.eq(0),
+            slave.w.dest.eq(0),
+            slave.w.user.eq(0),
+            slave.w.valid.eq(cur_w_valid & w_allow),
+            wr_aw_fire.eq(slave.aw.valid & slave.aw.ready),
+            wr_w_fire.eq(slave.w.valid & slave.w.ready),
+            wr_w_last.eq(wr_w_fire & slave.w.last),
+            wr_aw_fin.eq(wr_aw_done | wr_aw_fire),
+            wr_w_fin.eq(wr_w_done | wr_w_last),
+            wr_pkt_done.eq(wr_aw_fin & wr_w_fin),
+        ]
+
+        if eff_quantum <= 1:
+            wr_rotate_on_done = [
+                If(other_wr_req,
+                    aw_grant.eq(next_wr_grant),
+                ),
+                aw_qcnt.eq(0),
+            ]
+        else:
+            wr_rotate_on_done = [
+                If(aw_qcnt >= (eff_quantum - 1),
+                    If(other_wr_req,
+                        aw_grant.eq(next_wr_grant),
+                        aw_qcnt.eq(0),
+                    ).Else(
+                        aw_qcnt.eq(eff_quantum - 1),
+                    )
+                ).Else(
+                    aw_qcnt.eq(aw_qcnt + 1),
+                )
+            ]
+
+        sync += [
+            If(wr_pkt_done,
+                wr_aw_done.eq(0),
+                wr_w_done.eq(0),
+                wr_w_in_burst.eq(0),
+                *wr_rotate_on_done,
+            ).Elif(wr_locked | wr_aw_fire | wr_w_fire,
+                If(wr_aw_fire,
+                    wr_aw_done.eq(1),
+                ),
+                If(wr_w_last,
+                    wr_w_done.eq(1),
+                ),
+                If(wr_w_fire & ~slave.w.last,
+                    wr_w_in_burst.eq(1),
+                ),
+            ).Elif(~cur_aw_valid & ~cur_w_valid,
+                If(other_wr_req,
+                    aw_grant.eq(next_wr_grant),
+                ),
+                aw_qcnt.eq(0),
+            )
+        ]
+
+        # ------------------------------------------------------------------
+        # B Channel: Zero-FIFO Non-Blocking Direct BID Demux
+        # ------------------------------------------------------------------
+        b_readys   = Array([m.b.ready for m in self.masters])
+        b_id_valid = Signal()
+        b_id_idx   = Signal(max=grant_max)
+        if n < (1 << slave_id_w):
+            self.comb += [
+                b_id_valid.eq(slave.b.id < n),
+                b_id_idx.eq(Mux(b_id_valid, slave.b.id, 0)),
+            ]
+        else:
+            self.comb += [
+                b_id_valid.eq(1),
+                b_id_idx.eq(slave.b.id),
+            ]
+        for i, m in enumerate(self.masters):
+            self.comb += [
+                m.b.valid.eq(slave.b.valid & (slave.b.id == i)),
+                m.b.resp.eq(slave.b.resp),
+                m.b.id.eq(0),
+                m.b.dest.eq(0),
+                m.b.user.eq(0),
+            ]
+        self.comb += slave.b.ready.eq(b_id_valid & b_readys[b_id_idx])
 
 
 class MIGFairAXIInterconnect(LiteXModule):
@@ -887,17 +1779,20 @@ class MIGFairAXIInterconnect(LiteXModule):
 class RKXCKU5PMIG(LiteXModule):
     """RK-XCKU5P Vivado DDR4 MIG IP wrapper.
 
-    Exposes `axi` (256-bit, 48-bit address, ID 1, AXI4 in the `ui` clock domain; address bounds
-    checked by `MIGAXIAdapter`) and `mig_axi` (raw 256-bit/31-bit MIG slave interface). The MIG
-    `c0_ddr4_aresetn` is released synchronously after `ui_clk_sync_rst`; `sys_rst` must come from
-    an independent reset (`MIGCRG.mig_sys_rst`). Target assigns `mem_status = mig.make_mem_status()`
-    at SoC top level to obtain `CSR_MEM_STATUS_BASE` / `mem_status_ready_read()`.
+    Exposes `axi` (256-bit, 48-bit address, configurable `axi_id_width` 4 default / 1 rollback,
+    AXI4 in the `ui` clock domain; address bounds checked by `MIGAXIAdapter`) and `mig_axi`
+    (raw 256-bit/31-bit MIG slave interface). The MIG `c0_ddr4_aresetn` is released synchronously
+    after `ui_clk_sync_rst`; `sys_rst` must come from an independent reset (`MIGCRG.mig_sys_rst`).
+    Target assigns `mem_status = mig.make_mem_status()` at SoC top level to obtain
+    `CSR_MEM_STATUS_BASE` / `mem_status_ready_read()`.
     """
     UI_CLK_FREQ = RK_XCKU5P_MIG_UI_CLK_FREQ
 
     def __init__(self, platform, *, clk200_i, sys_rst,
                  fabric_address_width   = 48,
                  mig_address_width      = 31,
+                 axi_id_width           = RK_XCKU5P_MIG_DEFAULT_AXI_ID_WIDTH,
+                 num_tracked_ids        = None,
                  error_resp             = RESP_DECERR,
                  max_outstanding_reads  = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_READS,
                  max_outstanding_writes = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_WRITES,
@@ -905,10 +1800,11 @@ class RKXCKU5PMIG(LiteXModule):
                  with_ip_tcl            = True):
         if mig_address_width != 31:
             raise ValueError("RKXCKU5PMIG expects the 31-bit MIG AXI address width.")
+        axi_id_width = _validate_axi_id_width(axi_id_width)
         if with_pins:
             add_rk_xcku5p_mig_pins(platform)
         if with_ip_tcl:
-            add_rk_xcku5p_mig_ip_tcl(platform)
+            add_rk_xcku5p_mig_ip_tcl(platform, axi_id_width=axi_id_width)
 
         self.platform = platform
         self.pads = pads = platform.request("c0_ddr4")
@@ -920,6 +1816,7 @@ class RKXCKU5PMIG(LiteXModule):
         self.ui_clk_freq = self.UI_CLK_FREQ
         self.fabric_address_width = int(fabric_address_width)
         self.mig_address_width = int(mig_address_width)
+        self.axi_id_width = axi_id_width
         self.max_outstanding_reads = _validate_int_range(
             "max_outstanding_reads", max_outstanding_reads,
             min_val=1, max_val=RK_XCKU5P_MIG_MAX_OUTSTANDING_LIMIT,
@@ -933,14 +1830,14 @@ class RKXCKU5PMIG(LiteXModule):
         self.axi = AXIInterface(
             data_width    = 256,
             address_width = fabric_address_width,
-            id_width      = 1,
+            id_width      = axi_id_width,
             version       = "axi4",
             clock_domain  = "ui",
         )
         mig_axi = AXIInterface(
             data_width    = 256,
             address_width = mig_address_width,
-            id_width      = 1,
+            id_width      = axi_id_width,
             version       = "axi4",
             clock_domain  = "ui",
         )
@@ -980,8 +1877,10 @@ class RKXCKU5PMIG(LiteXModule):
             clock_domain           = "ui",
             max_outstanding_reads  = self.max_outstanding_reads,
             max_outstanding_writes = self.max_outstanding_writes,
+            num_tracked_ids        = 1 if axi_id_width == 1 else num_tracked_ids,
         )
         self.submodules.axi_adapter = adapter
+        self.num_tracked_ids = adapter.num_tracked_ids
 
         self.specials += Instance(RK_XCKU5P_MIG_IP_MODULE,
             # Clock / reset.

@@ -21,12 +21,13 @@
 #     `AxiNarrowBurst=true` supports the 32-bit CPU and 128-bit PCIe DMA narrow transactions.
 #   - Flat AXI4 fabric (`ui` domain): CPU main memory (`CPUAXIMemoryBridge`: readiness-gated 32-bit
 #     Wishbone -> 32-bit AXI -> 256-bit AXI up-converter), PCIe host DMA (`VRAMDMAAXIBridge`: 128-bit
-#     AXI4 -> 256-bit AXI up-converter) and every LiteNPU core (256-bit AXI4 in `npu`/`sys`) are all
-#     normalised to 256-bit AXI4 / 48-bit byte addresses / ID width 1 and crossed into `ui` through
-#     `LiteNPUAXIClockDomainCrossing` (synchronous-read BRAM `AsyncFIFOBuffered` data channels) and
-#     registered AXI4 slices. `MIGFairAXIInterconnect` (burst-quantum fair non-interleave wrapper)
-#     arbitrates all masters onto the multi-outstanding `MIGAXIAdapter`/MIG AXI slave. No LiteDRAM
-#     `add_sdram`/`USPDDRPHY` is used.
+#     AXI4 -> 256-bit AXI up-converter) and every LiteNPU core (256-bit AXI4 in `npu`/`sys`) all stay
+#     at 256-bit AXI4 / 48-bit byte addresses / ID width 1 across `LiteNPUAXIClockDomainCrossing`
+#     (synchronous-read BRAM `AsyncFIFOBuffered` data channels) and registered AXI4 slices. By default
+#     (`--mig-axi-id-width 4`), `MIGMultiIDAXIInterconnect` stamps `ID = master_idx` with zero drain
+#     bubbles onto the multi-ID `MIGAXIAdapter`/MIG AXI slave; `--mig-axi-id-width 1` restores the
+#     legacy `MIGFairAXIInterconnect` single-ID rollback path. No LiteDRAM `add_sdram`/`USPDDRPHY` is
+#     used.
 #   - Minimal Cacheless Boot Micro-Core (`VexRiscv_Min`, `l2_size=0`, serial UART 115200): Executes
 #     auto-compiled `software/pcie_boot_rom/` from BRAM `integrated_rom`. The ROM polls the generic
 #     `mem_status.ready` CSR (slot 23 / BAR0 offset 0xB800) until MIG calibration completes and the UI
@@ -92,12 +93,15 @@ from litenpu.targets._rk_xcku5p_mig import (
     CPUAXIMemoryBridge,
     MIGCRG,
     MIGFairAXIInterconnect,
+    MIGMultiIDAXIInterconnect,
     RKXCKU5PMIG,
     RK_XCKU5P_MAIN_RAM_BASE,
     RK_XCKU5P_MAIN_RAM_SIZE,
+    RK_XCKU5P_MIG_DEFAULT_AXI_ID_WIDTH,
     RK_XCKU5P_MIG_DEFAULT_BURST_QUANTUM,
     RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_READS,
     RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_WRITES,
+    RK_XCKU5P_MIG_SUPPORTED_AXI_ID_WIDTHS,
 )
 
 # Constants ----------------------------------------------------------------------------------------
@@ -173,6 +177,7 @@ class LiteNPUPCIeSoC(SoCCore):
         pcie_bridge_fifo_depth     = 64,
         axi_cdc_data_depth         = 64,
         axi_cdc_cmd_depth          = 16,
+        mig_axi_id_width           = RK_XCKU5P_MIG_DEFAULT_AXI_ID_WIDTH,
         mig_burst_quantum          = RK_XCKU5P_MIG_DEFAULT_BURST_QUANTUM,
         mig_max_outstanding_reads  = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_READS,
         mig_max_outstanding_writes = RK_XCKU5P_MIG_DEFAULT_MAX_OUTSTANDING_WRITES,
@@ -224,10 +229,20 @@ class LiteNPUPCIeSoC(SoCCore):
             raise ValueError(
                 f"Unsupported dma_coalesce_rows={dma_coalesce_rows!r}; expected bool."
             )
+        if (
+            isinstance(mig_axi_id_width, bool)
+            or not isinstance(mig_axi_id_width, int)
+            or mig_axi_id_width not in RK_XCKU5P_MIG_SUPPORTED_AXI_ID_WIDTHS
+        ):
+            raise ValueError(
+                f"Unsupported mig_axi_id_width={mig_axi_id_width!r}; expected one of "
+                f"{RK_XCKU5P_MIG_SUPPORTED_AXI_ID_WIDTHS}."
+            )
         num_cores              = int(num_cores)
         pcie_bridge_fifo_depth = int(pcie_bridge_fifo_depth)
         engine_num_slots       = int(engine_num_slots)
         engine_prefetch_depth  = int(engine_prefetch_depth)
+        mig_axi_id_width       = int(mig_axi_id_width)
 
         platform = aliexpress_rk_xcku5p.Platform(toolchain=toolchain)
         self.with_std_bios = bool(with_standard_bios)
@@ -284,12 +299,16 @@ class LiteNPUPCIeSoC(SoCCore):
             raise ValueError("LiteNPUPCIeSoC requires external MIG DDR4 SDRAM (`integrated_main_ram_size == 0`).")
 
         # Vivado MIG DDR4-2666 (2 GiB Device-Local VRAM, 256-bit AXI4 slave in `ui` domain) --------
+        # Master count on the UI AXI fabric: cpu_mem_bridge + num_cores LiteNPU cores + vram_dma.
+        num_axi_masters = num_cores + 2
         self.mig = RKXCKU5PMIG(
             platform,
             clk200_i               = self.crg.mig_clk200_i,
             sys_rst                = self.crg.mig_sys_rst,
             fabric_address_width   = 48,
             mig_address_width      = 31,
+            axi_id_width           = mig_axi_id_width,
+            num_tracked_ids        = num_axi_masters if mig_axi_id_width > 1 else 1,
             max_outstanding_reads  = mig_max_outstanding_reads,
             max_outstanding_writes = mig_max_outstanding_writes,
         )
@@ -556,16 +575,26 @@ class LiteNPUPCIeSoC(SoCCore):
         )
         axi_masters.append(vram_axi_ui)
 
-        # Flat AXI4 Fabric (`ui` domain, 256-bit, 48-bit byte address, ID width 1) ------------------
-        # Burst-quantum fair non-interleave shared interconnect preventing drain-all multi-master
-        # starvation while preserving strict same-ID ordering onto `MIGAXIAdapter`.
-        self.axi_fabric = MIGFairAXIInterconnect(
-            masters        = axi_masters,
-            slaves         = [(lambda _addr: 1, self.mig.axi)],
-            burst_quantum  = mig_burst_quantum,
-            timeout_cycles = 1_000_000,
-            clock_domain   = "ui",
-        )
+        # Flat AXI4 Fabric (`ui` domain, 256-bit, 48-bit byte address; upstream masters stay ID=1) --
+        assert len(axi_masters) == num_axi_masters
+        if mig_axi_id_width > 1:
+            # Zero-drain-bubble work-conserving multi-ID interconnect (`ID = master_idx` onto
+            # `AxiIDWidth=4` MIG; ADR-0025A RW-1.3).
+            self.axi_fabric = MIGMultiIDAXIInterconnect(
+                masters       = axi_masters,
+                slave         = self.mig.axi,
+                burst_quantum = mig_burst_quantum,
+                clock_domain  = "ui",
+            )
+        else:
+            # Legacy Build-A/B single-ID (`AxiIDWidth=1`) burst-quantum fair rollback interconnect.
+            self.axi_fabric = MIGFairAXIInterconnect(
+                masters        = axi_masters,
+                slaves         = [(lambda _addr: 1, self.mig.axi)],
+                burst_quantum  = mig_burst_quantum,
+                timeout_cycles = 1_000_000,
+                clock_domain   = "ui",
+            )
 
         self.add_constant("LITENPU_PCIE_LANES",      4)
         self.add_constant("LITENPU_PCIE_BAR0_BYTES", 0x10_0000)
@@ -646,9 +675,10 @@ def main():
     parser.add_target_argument("--pcie-bridge-fifo-depth",     default=64, type=int,                                        help="VRAMDMAAXIBridge H2C/C2H stream FIFO depth.")
     parser.add_target_argument("--axi-cdc-data-depth",         default=64, type=int,                                        help="AXI4 CDC W/R data-channel AsyncFIFOBuffered depth (power of 2 >= 4).")
     parser.add_target_argument("--axi-cdc-cmd-depth",          default=16, type=int,                                        help="AXI4 CDC AW/B/AR command/response-channel FIFO depth (power of 2 >= 4).")
-    parser.add_target_argument("--mig-burst-quantum",          default=8, type=int,                                         help="MIGFairAXIInterconnect per-master burst quantum (0=disabled, 1..16).")
-    parser.add_target_argument("--mig-max-outstanding-reads",  default=4, type=int,                                         help="MIGAXIAdapter max in-flight same-ID reads (1..16; e.g. 1, 4, 8).")
-    parser.add_target_argument("--mig-max-outstanding-writes", default=4, type=int,                                         help="MIGAXIAdapter max in-flight same-ID writes (1..16; e.g. 1, 4, 8).")
+    parser.add_target_argument("--mig-axi-id-width",           default=4, type=int, choices=[1, 4],                         help="MIG DDR4 AXI ID width in bits (4=multi-ID interleaving default, 1=legacy Build-A/B single-ID rollback).")
+    parser.add_target_argument("--mig-burst-quantum",          default=8, type=int,                                         help="MIG AXI fabric per-master burst quantum (0=1-burst RR / disabled, 1..16).")
+    parser.add_target_argument("--mig-max-outstanding-reads",  default=8, type=int,                                         help="MIGAXIAdapter max in-flight reads per tracked ID (1..16; default 8).")
+    parser.add_target_argument("--mig-max-outstanding-writes", default=4, type=int,                                         help="MIGAXIAdapter max in-flight writes per tracked ID (1..16; default 4).")
     parser.add_target_argument("--engine-num-slots",           default=3, type=int, choices=[2, 3, 4],                      help="TileEngine K-tile buffer slots (2=legacy, 3=Build-B default, 4=quad; 0 extra RAMB36 on 32x32x32@256b).")
     parser.add_target_argument("--engine-prefetch-depth",      default=2, type=int, choices=[1, 2],                         help="TileEngine dense-GEMM cross-K prefetch depth (1=legacy fallback, 2=Build-B default).")
     parser.add_target_argument("--dma-pipelined-issue",        action="store_true",  dest="dma_pipelined_issue",            help="Enable TensorDMAAXI pipelined AR/AW/W command issue (Build-B default).")
@@ -713,6 +743,7 @@ def main():
         pcie_bridge_fifo_depth     = args.pcie_bridge_fifo_depth,
         axi_cdc_data_depth         = args.axi_cdc_data_depth,
         axi_cdc_cmd_depth          = args.axi_cdc_cmd_depth,
+        mig_axi_id_width           = args.mig_axi_id_width,
         mig_burst_quantum          = args.mig_burst_quantum,
         mig_max_outstanding_reads  = args.mig_max_outstanding_reads,
         mig_max_outstanding_writes = args.mig_max_outstanding_writes,

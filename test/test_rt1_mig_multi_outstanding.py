@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import json
 import re
 import runpy
 import shutil
@@ -36,6 +37,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from litenpu.common import get_build_dir
 from test.harness.axi4_mig_responder import (
     AXI4ProtocolMonitor,
     AXI4ResponderConfig,
@@ -151,6 +153,8 @@ def _drive_pipelined_axi_master(
     r_ready_sched: BackpressureSchedule | None = None,
     b_ready_sched: BackpressureSchedule | None = None,
     w_valid_sched: BackpressureSchedule | None = None,
+    r_elastic_period: int | None = None,
+    r_elastic_depth: int = 2,
     ar_start_cycle: int = 0,
     aw_start_cycle: int = 0,
     w_start_cycle: int = 0,
@@ -163,6 +167,9 @@ def _drive_pipelined_axi_master(
 
     `ar_cmds` / `aw_cmds` entries: `(addr, beats, size, axid)`.
     `w_beats` entries: `(data, strb, last)`.
+    When `r_elastic_period` is set (e.g. `2` for 1 beat / 2 UI cycles), models a symmetric
+    rate-matched elastic R skid FIFO (`r_elastic_depth` beats) whose registered fill level
+    drives `r.ready` with zero combinational `RVALID -> RREADY` path.
     """
     ar_q = list(ar_cmds)
     aw_q = list(aw_cmds)
@@ -179,6 +186,7 @@ def _drive_pipelined_axi_master(
 
     w_presenting = False
     w_cur = None
+    r_fifo_level = 0
 
     # Initialize outputs to idle.
     yield axi.ar.valid.eq(0)
@@ -226,7 +234,10 @@ def _drive_pipelined_axi_master(
         else:
             yield axi.w.valid.eq(0)
 
-        r_rdy_now = 1 if r_sched.next_allow(cycle) else 0
+        if r_elastic_period is not None:
+            r_rdy_now = 1 if (r_fifo_level < r_elastic_depth and r_sched.next_allow(cycle)) else 0
+        else:
+            r_rdy_now = 1 if r_sched.next_allow(cycle) else 0
         b_rdy_now = 1 if b_sched.next_allow(cycle) else 0
         yield axi.r.ready.eq(r_rdy_now)
         yield axi.b.ready.eq(b_rdy_now)
@@ -246,13 +257,19 @@ def _drive_pipelined_axi_master(
             w_presenting = False
             w_cur = None
 
+        r_accepted = False
         if r_rdy_now and int((yield axi.r.valid)):
+            r_accepted = True
             r_rx.append((
                 int((yield axi.r.data)),
                 int((yield axi.r.resp)),
                 int((yield axi.r.last)),
                 int((yield axi.r.id)),
             ))
+
+        if r_elastic_period is not None:
+            drained = 1 if ((cycle % r_elastic_period) == 0 and r_fifo_level > 0) else 0
+            r_fifo_level += int(r_accepted) - drained
 
         if b_rdy_now and int((yield axi.b.valid)):
             b_rx.append((
@@ -294,9 +311,9 @@ def _analyze_verilog_for_comb_loops_and_bram(verilog: str) -> dict:
       2. Zero combinational `VALID <-> READY` cycles across continuous `assign` and
          combinational `always @(*)` blocks.
     """
-    # 1. Check for `(* ram_style = "block" *)` arrays and verify none have async reads.
+    # 1. Check for `(* ram_style = "block"|"ultra" *)` arrays and verify none have async reads.
     block_ram_arrays = re.findall(
-        r'\(\*\s*ram_style\s*=\s*"block"\s*\*\)\s*reg\s+\[[^\]]+\]\s+(\w+)\s*\[[^\]]+\]',
+        r'\(\*\s*ram_style\s*=\s*"(?:block|ultra)"\s*\*\)\s*reg\s+\[[^\]]+\]\s+(\w+)\s*\[[^\]]+\]',
         verilog,
     )
     async_block_reads = []
@@ -321,32 +338,47 @@ def _analyze_verilog_for_comb_loops_and_bram(verilog: str) -> dict:
         rhs_ids = {t for t in ident_re.findall(rhs) if t not in kw and not t[0].isdigit()}
         deps.setdefault(lhs, set()).update(rhs_ids)
 
-    # Parse `always @(*)` blocks emitted by Migen.
+    # Parse `always @(*)` blocks emitted by Migen (including nested if/else and case/endcase).
     always_comb_blocks = re.finditer(
         r"always\s*@\s*\(\*\)\s*begin([\s\S]*?)^\s*end\b", verilog, re.M
     )
     for blk in always_comb_blocks:
         body = blk.group(1)
-        # Track active condition identifiers on simple nested if/else stack.
-        cond_stack: list[set[str]] = []
+        cond_stack: list[tuple[str, set[str]]] = []
         for raw_line in body.splitlines():
             line = raw_line.strip()
             if not line or line.startswith("//"):
                 continue
-            m_if = re.match(r"(?:else\s+)?if\s*\((.+)\)\s*(?:begin)?$", line)
-            if m_if:
-                c_ids = {t for t in ident_re.findall(m_if.group(1)) if t not in kw}
-                cond_stack.append(c_ids)
+            m_case = re.match(r"case\s*\((.+)\)$", line)
+            if m_case:
+                c_ids = {t for t in ident_re.findall(m_case.group(1)) if t not in kw}
+                cond_stack.append(("case", c_ids))
                 continue
-            if line == "end":
+            if line == "endcase":
+                while cond_stack and cond_stack[-1][0] != "case":
+                    cond_stack.pop()
                 if cond_stack:
                     cond_stack.pop()
                 continue
+            m_if = re.match(r"(?:else\s+)?if\s*\((.+)\)\s*(?:begin)?$", line)
+            if m_if:
+                c_ids = {t for t in ident_re.findall(m_if.group(1)) if t not in kw}
+                cond_stack.append(("if", c_ids))
+                continue
+            if line == "end":
+                if cond_stack and cond_stack[-1][0] == "if":
+                    cond_stack.pop()
+                continue
+            m_lbl = re.match(r"^(?:[0-9]+'d[0-9]+|default)\s*:\s*(.*)$", line)
+            if m_lbl:
+                line = m_lbl.group(1).strip()
+                if not line or line == "begin":
+                    continue
             m_asg = re.match(r"([A-Za-z_][A-Za-z0-9_]*)(?:\s*\[[^\]]+\])?\s*=\s*([^;]+);", line)
             if m_asg:
                 lhs, rhs = m_asg.group(1), m_asg.group(2)
                 rhs_ids = {t for t in ident_re.findall(rhs) if t not in kw}
-                for c_ids in cond_stack:
+                for _kind, c_ids in cond_stack:
                     rhs_ids |= c_ids
                 rhs_ids.discard(lhs)
                 deps.setdefault(lhs, set()).update(rhs_ids)
@@ -431,12 +463,28 @@ class TestRT1MIGMultiOutstandingAndFairness(unittest.TestCase):
         h = _helper()
         MIGAXIAdapter = h["MIGAXIAdapter"]
         MIGFairAXIInterconnect = h["MIGFairAXIInterconnect"]
+        MIGMultiIDAXIInterconnect = h["MIGMultiIDAXIInterconnect"]
 
         s = AXIInterface(data_width=256, address_width=48, id_width=1, version="axi4")
         m = AXIInterface(data_width=256, address_width=31, id_width=1, version="axi4")
         default_adapter = MIGAXIAdapter(s, m)
-        self.assertEqual(default_adapter.max_outstanding_reads, 4)
+        self.assertEqual(default_adapter.max_outstanding_reads, 8)
         self.assertEqual(default_adapter.max_outstanding_writes, 4)
+        self.assertEqual(default_adapter.axi_id_width, 1)
+        self.assertEqual(default_adapter.num_tracked_ids, 1)
+
+        s4 = AXIInterface(data_width=256, address_width=48, id_width=4, version="axi4")
+        m4 = AXIInterface(data_width=256, address_width=31, id_width=4, version="axi4")
+        default_adapter4 = MIGAXIAdapter(s4, m4)
+        self.assertEqual(default_adapter4.max_outstanding_reads, 8)
+        self.assertEqual(default_adapter4.max_outstanding_writes, 4)
+        self.assertEqual(default_adapter4.axi_id_width, 4)
+        self.assertEqual(default_adapter4.num_tracked_ids, 8)
+        custom_adapter4 = MIGAXIAdapter(s4, m4, num_tracked_ids=4)
+        self.assertEqual(custom_adapter4.num_tracked_ids, 4)
+        for bad_ids in (0, -1, 17, True, "4"):
+            with self.assertRaises(ValueError):
+                MIGAXIAdapter(s4, m4, num_tracked_ids=bad_ids)
 
         for bad in (0, -1, 17, True, False, "4"):
             with self.assertRaises(ValueError):
@@ -455,6 +503,22 @@ class TestRT1MIGMultiOutstandingAndFairness(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             MIGFairAXIInterconnect([], [(lambda _a: 1, sl)], clock_domain="sys")
+
+        sl4 = AXIInterface(data_width=256, address_width=48, id_width=4, version="axi4")
+        multi = MIGMultiIDAXIInterconnect([m0], sl4, clock_domain="sys")
+        self.assertEqual(multi.burst_quantum, 8)
+        for bad_q in (-1, 17, True, "8"):
+            with self.assertRaises(ValueError):
+                MIGMultiIDAXIInterconnect([m0], sl4, burst_quantum=bad_q, clock_domain="sys")
+        with self.assertRaises(ValueError):
+            MIGMultiIDAXIInterconnect([], sl4, clock_domain="sys")
+        with self.assertRaises(ValueError):
+            # 3 masters cannot fit into an id_width=1 (2-ID) slave.
+            m_extra = [
+                AXIInterface(data_width=256, address_width=48, id_width=1, version="axi4")
+                for _ in range(3)
+            ]
+            MIGMultiIDAXIInterconnect(m_extra, sl, clock_domain="sys")
 
     def test_02_multi_outstanding_reads_depth_1_4_8_and_throughput(self):
         from migen import run_simulation
@@ -1556,7 +1620,8 @@ class TestRT1MIGMultiOutstandingAndFairness(unittest.TestCase):
 
     def test_09_zero_hardcoded_absolute_paths(self):
         path_like = re.compile(r"(?<![\w:])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
-        for path in (_MIG_HELPER_PATH, Path(__file__).resolve()):
+        responder_path = _REPO_ROOT / "test" / "harness" / "axi4_mig_responder.py"
+        for path in (_MIG_HELPER_PATH, responder_path, Path(__file__).resolve()):
             text = path.read_text(encoding="utf-8")
             for lineno, line in enumerate(text.splitlines(), 1):
                 if line.startswith("#!"):
@@ -1573,6 +1638,841 @@ class TestRT1MIGMultiOutstandingAndFairness(unittest.TestCase):
                             f"{path.name}:{getattr(node, 'lineno', '?')} "
                             f"contains absolute path string literal {val!r}"
                         )
+
+    def test_10_rt3_dual_core_multi_id_throughput_ab(self):
+        """OPT-RT3 2-core concurrent streaming A/B: AxiIDWidth=4 vs AxiIDWidth=1 (<= 2000 cycles)."""
+        from migen import Module, passive, run_simulation
+        from litex.soc.interconnect.axi import AXIInterface
+
+        h = _helper()
+        MIGAXIAdapter = h["MIGAXIAdapter"]
+        MIGFairAXIInterconnect = h["MIGFairAXIInterconnect"]
+        MIGMultiIDAXIInterconnect = h["MIGMultiIDAXIInterconnect"]
+
+        master_names = ("cpu", "core0", "core1", "vram_dma")
+        bursts_per_core = 16
+        beats_per_burst = 4
+        dram_read_latency = 14
+        burst_quantum = 8
+        full_strb = (1 << 32) - 1
+
+        # Pre-populate disjoint DDR4 memory regions for core0 (ID=1) and core1 (ID=2).
+        init_mem = SparseByteMemory()
+        core_cmds: dict[int, list[tuple[int, int, int, int]]] = {1: [], 2: []}
+        core_expected_r: dict[int, list[tuple[int, int, int, int]]] = {1: [], 2: []}
+        for core_id in (1, 2):
+            base_region = 0x100000 * core_id
+            for k in range(bursts_per_core):
+                addr = base_region + k * 0x100
+                core_cmds[core_id].append((addr, beats_per_burst, 5, 0))
+                for b in range(beats_per_burst):
+                    w = _word_pattern(3000 * core_id + k, b)
+                    init_mem.write_word(addr + b * 32, w, full_strb, 32)
+                    core_expected_r[core_id].append(
+                        (w, AXI_RESP_OKAY, 1 if b == beats_per_burst - 1 else 0, 0)
+                    )
+
+        def run_dual_core_case(*, id_width: int, max_rd: int) -> dict:
+            class DualCoreSys(Module):
+                def __init__(self):
+                    self.masters = [
+                        AXIInterface(
+                            data_width=256, address_width=48, id_width=1,
+                            addressing="byte", version="axi4", name=n,
+                        )
+                        for n in master_names
+                    ]
+                    self.mig_s = AXIInterface(
+                        data_width=256, address_width=48, id_width=id_width,
+                        addressing="byte", version="axi4",
+                    )
+                    self.mig_m = AXIInterface(
+                        data_width=256, address_width=31, id_width=id_width,
+                        addressing="byte", version="axi4",
+                    )
+                    if id_width > 1:
+                        self.submodules.fabric = MIGMultiIDAXIInterconnect(
+                            masters=self.masters,
+                            slave=self.mig_s,
+                            burst_quantum=burst_quantum,
+                            clock_domain="sys",
+                        )
+                        self.submodules.adapter = MIGAXIAdapter(
+                            self.mig_s,
+                            self.mig_m,
+                            max_outstanding_reads=max_rd,
+                            max_outstanding_writes=4,
+                            num_tracked_ids=4,
+                        )
+                    else:
+                        self.submodules.fabric = MIGFairAXIInterconnect(
+                            masters=self.masters,
+                            slaves=[(lambda _a: 1, self.mig_s)],
+                            burst_quantum=burst_quantum,
+                            clock_domain="sys",
+                        )
+                        self.submodules.adapter = MIGAXIAdapter(
+                            self.mig_s,
+                            self.mig_m,
+                            max_outstanding_reads=max_rd,
+                            max_outstanding_writes=4,
+                        )
+
+            dut = DualCoreSys()
+            m_cfg = AXI4ResponderConfig(
+                addr_width=31,
+                mem_addr_bits=31,
+                data_width=256,
+                id_width=id_width,
+                max_rd_outstanding=(4 * max_rd) if id_width > 1 else max_rd,
+                max_wr_outstanding=16 if id_width > 1 else 4,
+                read_latency=dram_read_latency,
+                write_b_latency=2,
+                r_ooo_mode="rr_beat",
+                max_cycles=1600,
+            )
+            s_cfg = AXI4ResponderConfig(
+                addr_width=48,
+                mem_addr_bits=31,
+                data_width=256,
+                id_width=id_width,
+                max_rd_outstanding=(4 * max_rd + 2) if id_width > 1 else max_rd,
+                max_wr_outstanding=20 if id_width > 1 else 4,
+                max_cycles=1600,
+            )
+            m_resp = MigenAXI4MIGResponder(dut.mig_m, m_cfg, mem=init_mem.clone(), monitor_ref_mem=True)
+            s_mon = AXI4ProtocolMonitor(s_cfg, ref_mem=init_mem.clone())
+            master_mons = {}
+            for cid in (1, 2):
+                mc = AXI4ResponderConfig(
+                    addr_width=48,
+                    mem_addr_bits=31,
+                    data_width=256,
+                    id_width=1,
+                    max_rd_outstanding=max_rd + 1,
+                    max_wr_outstanding=5,
+                    max_cycles=1600,
+                )
+                master_mons[cid] = AXI4ProtocolMonitor(mc, ref_mem=init_mem.clone())
+
+            # Track cross-core drain bubbles after first AR fires:
+            # a drain-bubble event starts whenever both cores are active (at least one requesting
+            # AR), adapter s_axi.ar.ready=1, yet interconnect withholds s_axi.ar.valid=0.
+            bubble_stats = {
+                "started": False,
+                "in_bubble": False,
+                "events": 0,
+                "cycles": 0,
+            }
+
+            @passive
+            def watch_drain_bubbles():
+                while True:
+                    yield
+                    c1_req = int((yield dut.masters[1].ar.valid))
+                    c2_req = int((yield dut.masters[2].ar.valid))
+                    s_ar_v = int((yield dut.mig_s.ar.valid))
+                    s_ar_r = int((yield dut.mig_s.ar.ready))
+                    if s_ar_v and s_ar_r:
+                        bubble_stats["started"] = True
+                    if bubble_stats["started"] and (c1_req or c2_req) and s_ar_r and (not s_ar_v):
+                        bubble_stats["cycles"] += 1
+                        if not bubble_stats["in_bubble"]:
+                            bubble_stats["events"] += 1
+                            bubble_stats["in_bubble"] = True
+                    else:
+                        bubble_stats["in_bubble"] = False
+
+            res_c0: dict = {}
+            res_c1: dict = {}
+            # Symmetric NPU-to-UI rate-matched elastic R sink (1 beat per 2 UI cycles, 2-beat skid
+            # buffer) models two ~166 MHz NPU cores sharing a 333.25 MHz DDR4 MIG UI interface.
+            g_c0 = _drive_pipelined_axi_master(
+                dut.masters[1],
+                ar_cmds=core_cmds[1],
+                r_elastic_period=2,
+                r_elastic_depth=2,
+                expected_r_beats=len(core_expected_r[1]),
+                max_cycles=1400,
+                results=res_c0,
+            )
+            g_c1 = _drive_pipelined_axi_master(
+                dut.masters[2],
+                ar_cmds=core_cmds[2],
+                r_elastic_period=2,
+                r_elastic_depth=2,
+                expected_r_beats=len(core_expected_r[2]),
+                max_cycles=1400,
+                results=res_c1,
+            )
+            gens = [
+                g_c0,
+                g_c1,
+                m_resp.generator(),
+                _attach_s_axi_monitor(dut.mig_s, s_mon),
+                _attach_s_axi_monitor(dut.masters[1], master_mons[1]),
+                _attach_s_axi_monitor(dut.masters[2], master_mons[2]),
+                watch_drain_bubbles(),
+            ]
+            run_simulation(dut, gens, clocks={"sys": 10})
+
+            m_resp.responder.assert_clean_and_drained()
+            s_mon.assert_clean(check_drained=True)
+            for cid in (1, 2):
+                master_mons[cid].assert_clean(check_drained=True)
+
+            self.assertEqual(res_c0["remaining"], (0, 0, 0))
+            self.assertEqual(res_c1["remaining"], (0, 0, 0))
+            self.assertEqual(res_c0["r_rx"], core_expected_r[1])
+            self.assertEqual(res_c1["r_rx"], core_expected_r[2])
+
+            r_ids = [entry["id"] for entry in m_resp.responder.r_log]
+            cross_id_r_switches = sum(1 for a, b in zip(r_ids, r_ids[1:]) if a != b)
+            total_violations = (
+                len(m_resp.violations)
+                + len(s_mon.violations)
+                + sum(len(mon.violations) for mon in master_mons.values())
+            )
+            return {
+                "cycles": max(res_c0["cycles"], res_c1["cycles"]),
+                "core0_cycles": res_c0["cycles"],
+                "core1_cycles": res_c1["cycles"],
+                "drain_bubbles": bubble_stats["events"],
+                "drain_bubble_cycles": bubble_stats["cycles"],
+                "max_rd_outstanding": m_resp.responder.max_rd_outstanding_observed,
+                "cross_id_r_switches": cross_id_r_switches,
+                "protocol_violations": total_violations,
+            }
+
+        m_id1 = run_dual_core_case(id_width=1, max_rd=4)
+        m_id4 = run_dual_core_case(id_width=4, max_rd=8)
+
+        self.assertEqual(m_id1["protocol_violations"], 0)
+        self.assertEqual(m_id4["protocol_violations"], 0)
+        self.assertGreater(m_id1["drain_bubbles"], 0, "Expected cross-core drain bubbles on AxiIDWidth=1")
+        self.assertEqual(m_id4["drain_bubbles"], 0, f"Expected 0 cross-core drain bubbles on AxiIDWidth=4, got {m_id4}")
+        self.assertEqual(m_id4["drain_bubble_cycles"], 0)
+        self.assertGreaterEqual(m_id4["cross_id_r_switches"], 32, "Expected cross-ID R beat interleaving on AxiIDWidth=4")
+        self.assertGreater(m_id4["max_rd_outstanding"], m_id1["max_rd_outstanding"])
+
+        speedup = m_id1["cycles"] / m_id4["cycles"]
+        self.assertGreaterEqual(
+            speedup,
+            1.55,
+            f"Expected >= 1.55x dual-core read speedup (id1={m_id1['cycles']} cyc, "
+            f"id4={m_id4['cycles']} cyc, speedup={speedup:.3f}x)",
+        )
+
+        # Write schema-validated metrics report (zero hardcoded absolute paths).
+        metrics = {
+            "schema_version": 1,
+            "workload": {
+                "cores": 2,
+                "bursts_per_core": bursts_per_core,
+                "beats_per_burst": beats_per_burst,
+                "dram_read_latency_cycles": dram_read_latency,
+                "burst_quantum": burst_quantum,
+                "id1_max_outstanding_reads": 4,
+                "id4_max_outstanding_reads": 8,
+                "r_ooo_mode": "rr_beat",
+                "per_core_elastic_period_ui_cycles": 2,
+                "per_core_elastic_depth_beats": 2,
+            },
+            "id1_cycles": m_id1["cycles"],
+            "id4_cycles": m_id4["cycles"],
+            "speedup": round(speedup, 4),
+            "id1_drain_bubbles": m_id1["drain_bubbles"],
+            "id4_drain_bubbles": m_id4["drain_bubbles"],
+            "id1_drain_bubble_cycles": m_id1["drain_bubble_cycles"],
+            "id4_drain_bubble_cycles": m_id4["drain_bubble_cycles"],
+            "id1_max_rd_outstanding": m_id1["max_rd_outstanding"],
+            "id4_max_rd_outstanding": m_id4["max_rd_outstanding"],
+            "id4_cross_id_r_switches": m_id4["cross_id_r_switches"],
+            "protocol_violations": 0,
+        }
+        metrics_dir = get_build_dir("verify", "opt_rt3")
+        metrics_dir.mkdir(parents=True, exist_ok=True)
+        metrics_path = metrics_dir / "rt3_multi_id_sim_metrics.json"
+        metrics_text = json.dumps(metrics, indent=2, sort_keys=False) + "\n"
+        path_like = re.compile(r"(?<![\w:])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")
+        self.assertIsNone(path_like.search(metrics_text), "Metrics JSON must not contain absolute paths")
+        metrics_path.write_text(metrics_text, encoding="utf-8")
+
+        loaded = json.loads(metrics_path.read_text(encoding="utf-8"))
+        for key in (
+            "id1_cycles",
+            "id4_cycles",
+            "speedup",
+            "id1_drain_bubbles",
+            "id4_drain_bubbles",
+            "protocol_violations",
+        ):
+            self.assertIn(key, loaded)
+        self.assertEqual(loaded["protocol_violations"], 0)
+        self.assertEqual(loaded["id4_drain_bubbles"], 0)
+        self.assertGreaterEqual(loaded["speedup"], 1.55)
+
+    def test_11_rt3_four_master_mixed_inrange_oob_ooo_and_abort(self):
+        """4-master mixed valid + 48->31-bit OOB + cross-ID OOO R/B + AW/W orderings + abort/drain."""
+        from migen import Module, Signal, run_simulation
+        from litex.soc.interconnect.axi import AXIInterface
+
+        h = _helper()
+        MIGAXIAdapter = h["MIGAXIAdapter"]
+        MIGMultiIDAXIInterconnect = h["MIGMultiIDAXIInterconnect"]
+
+        master_names = ("cpu", "core0", "core1", "vram_dma")
+        full_strb = (1 << 32) - 1
+
+        # ------------------------------------------------------------------
+        # Part A: 4-Master Concurrent Mixed Valid + OOB + Random OOO R & B
+        # ------------------------------------------------------------------
+        init_mem = SparseByteMemory()
+
+        def seed_valid_read(addr: int, beats: int, size: int, tag: int) -> list[tuple[int, int, int, int]]:
+            beat_bytes = 1 << size
+            exp = []
+            for b in range(beats):
+                beat_addr = (addr & ~(beat_bytes - 1)) + b * beat_bytes
+                aligned = beat_addr & ~31
+                w = _word_pattern(tag, b)
+                if size == 5:
+                    init_mem.write_word(aligned, w, full_strb, 32)
+                elif size == 4:
+                    strb = 0x0000FFFF if ((beat_addr & 31) == 0) else 0xFFFF0000
+                    init_mem.write_word(aligned, w, strb, 32)
+                else:
+                    lane_off = beat_addr & 31
+                    strb = ((1 << beat_bytes) - 1) << lane_off
+                    init_mem.write_word(aligned, w, strb, 32)
+            for b in range(beats):
+                beat_addr = (addr & ~(beat_bytes - 1)) + b * beat_bytes
+                exp.append((
+                    init_mem.read_word(beat_addr, 32),
+                    AXI_RESP_OKAY,
+                    1 if b == beats - 1 else 0,
+                    0,
+                ))
+            return exp
+
+        def oob_read_exp(beats: int) -> list[tuple[int, int, int, int]]:
+            return [(0, AXI_RESP_DECERR, 1 if b == beats - 1 else 0, 0) for b in range(beats)]
+
+        ar_by_m: dict[int, list[tuple[int, int, int, int]]] = {0: [], 1: [], 2: [], 3: []}
+        exp_r_by_m: dict[int, list[tuple[int, int, int, int]]] = {0: [], 1: [], 2: [], 3: []}
+        aw_by_m: dict[int, list[tuple[int, int, int, int]]] = {0: [], 1: [], 2: [], 3: []}
+        w_by_m: dict[int, list[tuple[int, int, int]]] = {0: [], 1: [], 2: [], 3: []}
+        exp_b_by_m: dict[int, list[tuple[int, int]]] = {0: [], 1: [], 2: [], 3: []}
+        expected_mem_writes: list[tuple[int, int, int]] = []  # (beat_addr, word, strb)
+
+        def add_valid_rd(mid: int, addr: int, beats: int, size: int, tag: int) -> None:
+            ar_by_m[mid].append((addr, beats, size, 0))
+            exp_r_by_m[mid].extend(seed_valid_read(addr, beats, size, tag))
+
+        def add_oob_rd(mid: int, addr: int, beats: int, size: int = 5) -> None:
+            ar_by_m[mid].append((addr, beats, size, 0))
+            exp_r_by_m[mid].extend(oob_read_exp(beats))
+
+        def add_wr(mid: int, addr: int, beats: int, size: int, tag: int, *, is_oob: bool) -> None:
+            aw_by_m[mid].append((addr, beats, size, 0))
+            exp_b_by_m[mid].append((AXI_RESP_DECERR if is_oob else AXI_RESP_OKAY, 0))
+            beat_bytes = 1 << size
+            for b in range(beats):
+                w = _word_pattern(tag, b)
+                beat_addr = (addr & ~(beat_bytes - 1)) + b * beat_bytes
+                if size == 5:
+                    strb = full_strb
+                elif size == 4:
+                    strb = 0x0000FFFF if ((beat_addr & 31) == 0) else 0xFFFF0000
+                else:
+                    lane_off = beat_addr & 31
+                    strb = ((1 << beat_bytes) - 1) << lane_off
+                w_by_m[mid].append((w, strb, 1 if b == beats - 1 else 0))
+                if not is_oob:
+                    expected_mem_writes.append((beat_addr, w, strb))
+
+        # Master 0 (cpu, ID=0): AW-before-W + narrow 32-bit + OOB bit 31/47
+        add_valid_rd(0, 0x0010_0004, 1, 2, 4001)
+        add_oob_rd(0, (1 << 31) | 0x40, 2)
+        add_valid_rd(0, 0x0010_0040, 2, 5, 4002)
+        add_oob_rd(0, (1 << 47) | 0x80, 1)
+        add_wr(0, 0x0020_0004, 1, 2, 4101, is_oob=False)
+        add_wr(0, (1 << 31) | 0x40, 2, 5, 4102, is_oob=True)
+        add_wr(0, 0x0020_0040, 1, 5, 4103, is_oob=False)
+
+        # Master 1 (core0, ID=1): simultaneous AW+W + leading/middle OOB
+        add_oob_rd(1, (1 << 31) | 0x80, 3)
+        add_valid_rd(1, 0x0011_0000, 4, 5, 4011)
+        add_oob_rd(1, (1 << 47) | 0x20, 2)
+        add_valid_rd(1, 0x0011_0100, 2, 5, 4012)
+        add_wr(1, 0x0021_0000, 2, 5, 4111, is_oob=False)
+        add_wr(1, (1 << 31) | 0xC0, 3, 5, 4112, is_oob=True)
+        add_wr(1, 0x0021_0100, 2, 5, 4113, is_oob=False)
+
+        # Master 2 (core1, ID=2): W-before-AW + exact 2 GiB top boundary + OOB
+        add_valid_rd(2, 0x0012_0000, 2, 5, 4021)
+        add_valid_rd(2, 0x7FFF_FFC0, 1, 5, 4022)
+        add_oob_rd(2, (1 << 31) | 0x100, 4)
+        add_valid_rd(2, 0x0012_0100, 3, 5, 4023)
+        add_wr(2, 0x0022_0000, 2, 5, 4121, is_oob=False)
+        add_wr(2, (1 << 47) | 0x100, 2, 5, 4122, is_oob=True)
+        add_wr(2, 0x7FFF_FFE0, 1, 5, 4123, is_oob=False)
+
+        # Master 3 (vram_dma, ID=3): simultaneous AW+W + narrow 128-bit + leading OOB write
+        add_valid_rd(3, 0x0013_0000, 2, 4, 4031)
+        add_oob_rd(3, (1 << 31) | 0x200, 2)
+        add_valid_rd(3, 0x0013_0100, 2, 5, 4032)
+        add_wr(3, (1 << 31) | 0x140, 2, 5, 4131, is_oob=True)
+        add_wr(3, 0x0023_0000, 2, 4, 4132, is_oob=False)
+        add_wr(3, 0x0023_0100, 1, 5, 4133, is_oob=False)
+
+        class FourMasterSys(Module):
+            def __init__(self):
+                self.masters = [
+                    AXIInterface(
+                        data_width=256, address_width=48, id_width=1,
+                        addressing="byte", version="axi4", name=n,
+                    )
+                    for n in master_names
+                ]
+                self.mig_s = AXIInterface(
+                    data_width=256, address_width=48, id_width=4,
+                    addressing="byte", version="axi4",
+                )
+                self.mig_m = AXIInterface(
+                    data_width=256, address_width=31, id_width=4,
+                    addressing="byte", version="axi4",
+                )
+                self.abort = Signal()
+                self.submodules.fabric = MIGMultiIDAXIInterconnect(
+                    masters=self.masters,
+                    slave=self.mig_s,
+                    burst_quantum=1,
+                    clock_domain="sys",
+                )
+                self.submodules.adapter = MIGAXIAdapter(
+                    self.mig_s,
+                    self.mig_m,
+                    max_outstanding_reads=8,
+                    max_outstanding_writes=4,
+                    num_tracked_ids=4,
+                    abort=self.abort,
+                )
+
+        dut = FourMasterSys()
+        # Higher IDs get shorter latency so RID/BID overtaking happens across masters.
+        rd_lat_by_id = {0: 14, 1: 10, 2: 6, 3: 2}
+        wr_lat_by_id = {0: 24, 1: 16, 2: 8, 3: 1}
+        m_cfg = AXI4ResponderConfig(
+            addr_width=31,
+            mem_addr_bits=31,
+            data_width=256,
+            id_width=4,
+            max_rd_outstanding=32,
+            max_wr_outstanding=16,
+            read_latency=6,
+            write_b_latency=4,
+            read_latency_fn=lambda tx: rd_lat_by_id.get(int(tx["id"]), 4),
+            write_b_latency_fn=lambda aw: wr_lat_by_id.get(int(aw["id"]), 3),
+            r_ooo_mode="random_beat",
+            b_ooo_mode="random",
+            ooo_seed=77,
+            allow_narrow_bursts=True,
+            backpressure=ChannelBackpressure.random(seed=313, ready_prob=0.65),
+            max_cycles=1800,
+        )
+        s_cfg = AXI4ResponderConfig(
+            addr_width=48,
+            mem_addr_bits=31,
+            data_width=256,
+            id_width=4,
+            max_rd_outstanding=36,
+            max_wr_outstanding=20,
+            allow_narrow_bursts=True,
+            enforce_oob_resp_check=True,
+            max_cycles=1800,
+        )
+        m_resp = MigenAXI4MIGResponder(dut.mig_m, m_cfg, mem=init_mem.clone(), monitor_ref_mem=True)
+        s_mon = AXI4ProtocolMonitor(s_cfg, ref_mem=init_mem.clone())
+        master_mons = [
+            AXI4ProtocolMonitor(
+                AXI4ResponderConfig(
+                    addr_width=48,
+                    mem_addr_bits=31,
+                    data_width=256,
+                    id_width=1,
+                    max_rd_outstanding=9,
+                    max_wr_outstanding=5,
+                    allow_narrow_bursts=True,
+                    allow_w_before_aw=True,
+                    enforce_oob_resp_check=True,
+                    max_cycles=1800,
+                ),
+                ref_mem=init_mem.clone(),
+            )
+            for _ in master_names
+        ]
+
+        # Arrival timing per master:
+        # m0: AW-before-W (aw=0, w=6); m1: simultaneous (1, 1); m2: W-before-AW (aw=7, w=0); m3: simultaneous (2, 2)
+        aw_starts = (0, 1, 7, 2)
+        w_starts = (6, 1, 0, 2)
+        res_by_m = [dict() for _ in master_names]
+        gens = []
+        for mid in range(4):
+            gens.append(_drive_pipelined_axi_master(
+                dut.masters[mid],
+                ar_cmds=ar_by_m[mid],
+                aw_cmds=aw_by_m[mid],
+                w_beats=w_by_m[mid],
+                r_ready_sched=BackpressureSchedule("random", ready_prob=0.65, seed=500 + mid),
+                b_ready_sched=BackpressureSchedule("random", ready_prob=0.60, seed=550 + mid),
+                w_valid_sched=BackpressureSchedule("random", ready_prob=0.70, seed=600 + mid),
+                aw_start_cycle=aw_starts[mid],
+                w_start_cycle=w_starts[mid],
+                expected_r_beats=len(exp_r_by_m[mid]),
+                expected_b_count=len(exp_b_by_m[mid]),
+                max_cycles=1600,
+                results=res_by_m[mid],
+            ))
+            gens.append(_attach_s_axi_monitor(dut.masters[mid], master_mons[mid]))
+        gens.append(m_resp.generator())
+        gens.append(_attach_s_axi_monitor(dut.mig_s, s_mon))
+
+        run_simulation(dut, gens, clocks={"sys": 10})
+
+        m_resp.responder.assert_clean_and_drained()
+        s_mon.assert_clean(check_drained=True)
+        for mid, name in enumerate(master_names):
+            master_mons[mid].assert_clean(check_drained=True)
+            self.assertEqual(res_by_m[mid]["remaining"], (0, 0, 0), f"{name} did not finish")
+            self.assertEqual(res_by_m[mid]["r_rx"], exp_r_by_m[mid], f"{name} R mismatch")
+            self.assertEqual(res_by_m[mid]["b_rx"], exp_b_by_m[mid], f"{name} B mismatch")
+
+        # Zero OOB requests may ever reach m_axi, and zero truncated low addresses may be corrupted!
+        self.assertEqual(len(m_resp.responder.oob_ar_log), 0)
+        self.assertEqual(len(m_resp.responder.oob_aw_log), 0)
+        for aliased_addr in (0x40, 0x80, 0xC0, 0x100, 0x140):
+            self.assertEqual(m_resp.mem.read_word(aliased_addr, 32), 0)
+
+        # Verify every valid written byte landed accurately in backing memory.
+        expected_mem = init_mem.clone()
+        for beat_addr, word, strb in expected_mem_writes:
+            expected_mem.write_word(beat_addr, word, strb, 32)
+        for beat_addr, _word, _strb in expected_mem_writes:
+            aligned = beat_addr & ~31
+            self.assertEqual(m_resp.mem.read_word(aligned, 32), expected_mem.read_word(aligned, 32))
+
+        # Verify actual cross-ID R beat interleaving and cross-ID B reordering occurred.
+        r_ids = [entry["id"] for entry in m_resp.responder.r_log]
+        b_txs = [entry["tx"] for entry in m_resp.responder.b_log]
+        self.assertGreaterEqual(
+            sum(1 for a, b in zip(r_ids, r_ids[1:]) if a != b), 4,
+            f"Expected cross-ID R interleaving across masters, got RID sequence {r_ids}",
+        )
+        self.assertNotEqual(
+            b_txs, sorted(b_txs),
+            f"Expected cross-ID out-of-order B completions on m_axi, got tx order {b_txs}",
+        )
+
+        # ------------------------------------------------------------------
+        # Part B: Multi-ID Abort + Drain + Post-Abort Recovery across IDs 0..3
+        # ------------------------------------------------------------------
+        ab_dut = FourMasterSys()
+        ab_mem = SparseByteMemory()
+        for k in range(4):
+            addr = 0x300000 + k * 0x100
+            ab_mem.write_word(addr, _word_pattern(4500 + k, 0), full_strb, 32)
+            ab_mem.write_word(addr + 32, _word_pattern(4500 + k, 1), full_strb, 32)
+
+        ab_m_resp = MigenAXI4MIGResponder(
+            ab_dut.mig_m,
+            AXI4ResponderConfig(
+                addr_width=31,
+                mem_addr_bits=31,
+                data_width=256,
+                id_width=4,
+                max_rd_outstanding=32,
+                max_wr_outstanding=16,
+                read_latency=8,
+                write_b_latency=4,
+                r_ooo_mode="reverse_id",
+                b_ooo_mode="reverse_id",
+                max_cycles=600,
+            ),
+            mem=ab_mem.clone(),
+        )
+        ab_s_mon = AXI4ProtocolMonitor(
+            AXI4ResponderConfig(
+                addr_width=48,
+                mem_addr_bits=31,
+                data_width=256,
+                id_width=4,
+                max_rd_outstanding=36,
+                max_wr_outstanding=20,
+                enforce_oob_resp_check=True,
+                max_cycles=600,
+            )
+        )
+        ab_m_mons = [
+            AXI4ProtocolMonitor(
+                AXI4ResponderConfig(
+                    addr_width=48, mem_addr_bits=31, data_width=256, id_width=1,
+                    max_rd_outstanding=9, max_wr_outstanding=5,
+                    enforce_oob_resp_check=True, max_cycles=600,
+                )
+            )
+            for _ in master_names
+        ]
+
+        def tb_multi_id_abort():
+            for m in ab_dut.masters:
+                yield m.r.ready.eq(1)
+                yield m.b.ready.eq(1)
+
+            # Issue mixed valid + OOB reads across all 4 masters (IDs 0..3) and a valid write on core0.
+            def issue_ar_on(mid: int, addr: int, beats: int):
+                m = ab_dut.masters[mid]
+                yield m.ar.valid.eq(1)
+                yield m.ar.addr.eq(addr)
+                yield m.ar.len.eq(beats - 1)
+                yield m.ar.size.eq(5)
+                yield m.ar.burst.eq(AXI_BURST_INCR)
+                yield m.ar.id.eq(0)
+                for _ in range(30):
+                    yield
+                    if int((yield m.ar.ready)):
+                        break
+                else:
+                    raise AssertionError(f"AR timeout on master {mid}")
+                yield m.ar.valid.eq(0)
+
+            yield from issue_ar_on(0, 0x300000, 2)
+            yield from issue_ar_on(1, (1 << 31) | 0x40, 2)  # OOB on core0
+            yield from issue_ar_on(2, 0x300200, 2)
+            yield from issue_ar_on(3, (1 << 47) | 0x80, 2)  # OOB on vram_dma
+            yield from issue_ar_on(1, 0x300100, 2)          # Valid queued behind OOB on core0
+
+            # Start a 2-beat write on core0 (ID=1): AW accepted, W beats still pending when abort asserts!
+            m1 = ab_dut.masters[1]
+            yield m1.aw.valid.eq(1)
+            yield m1.aw.addr.eq(0x310000)
+            yield m1.aw.len.eq(1)
+            yield m1.aw.size.eq(5)
+            yield m1.aw.burst.eq(AXI_BURST_INCR)
+            yield m1.aw.id.eq(0)
+            for _ in range(30):
+                yield
+                if int((yield m1.aw.ready)):
+                    break
+            else:
+                raise AssertionError("AW timeout on core0")
+            yield m1.aw.valid.eq(0)
+
+            # Assert abort while multi-ID reads (valid + OOB) and core0 write are all in flight!
+            yield ab_dut.abort.eq(1)
+            yield
+            self.assertEqual(int((yield ab_dut.adapter.busy)), 1)
+            self.assertEqual(int((yield ab_dut.mig_s.ar.ready)), 0)
+            self.assertEqual(int((yield ab_dut.mig_s.aw.ready)), 0)
+
+            # Drain core0's 2 pending W beats with WSTRB=0 (legal abort drain) until adapter.drained==1.
+            w_left = [(0, 0, 0), (0, 0, 1)]
+            for _ in range(150):
+                if w_left:
+                    wd, ws, wl = w_left[0]
+                    yield m1.w.valid.eq(1)
+                    yield m1.w.data.eq(wd)
+                    yield m1.w.strb.eq(ws)
+                    yield m1.w.last.eq(wl)
+                else:
+                    yield m1.w.valid.eq(0)
+                yield
+                if w_left and int((yield m1.w.ready)):
+                    w_left.pop(0)
+                if (not w_left) and int((yield ab_dut.adapter.drained)) == 1:
+                    break
+            else:
+                raise AssertionError("Multi-ID adapter failed to drain under abort")
+            yield m1.w.valid.eq(0)
+            self.assertEqual(int((yield ab_dut.adapter.rd_inflight)), 0)
+            self.assertEqual(int((yield ab_dut.adapter.wr_inflight)), 0)
+            self.assertEqual(int((yield ab_dut.adapter.drained)), 1)
+
+            # Release abort and verify clean post-abort reads & writes across multiple IDs.
+            yield ab_dut.abort.eq(0)
+            yield
+            self.assertEqual(int((yield ab_dut.mig_s.ar.ready)), 1)
+            self.assertEqual(int((yield ab_dut.mig_s.aw.ready)), 1)
+
+            post_r2: dict = {}
+            yield from _drive_pipelined_axi_master(
+                ab_dut.masters[2],
+                ar_cmds=[(0x300200, 2, 5, 0)],
+                aw_cmds=[(0x320000, 1, 5, 0)],
+                w_beats=[(_word_pattern(4600, 0), full_strb, 1)],
+                expected_r_beats=2,
+                expected_b_count=1,
+                max_cycles=100,
+                results=post_r2,
+            )
+            self.assertEqual(
+                post_r2["r_rx"],
+                [
+                    (_word_pattern(4502, 0), AXI_RESP_OKAY, 0, 0),
+                    (_word_pattern(4502, 1), AXI_RESP_OKAY, 1, 0),
+                ],
+            )
+            self.assertEqual(post_r2["b_rx"], [(AXI_RESP_OKAY, 0)])
+            yield
+            self.assertEqual(int((yield ab_dut.adapter.drained)), 1)
+
+        ab_gens = [
+            tb_multi_id_abort(),
+            ab_m_resp.generator(),
+            _attach_s_axi_monitor(ab_dut.mig_s, ab_s_mon, abort_sig=ab_dut.abort),
+        ] + [_attach_s_axi_monitor(ab_dut.masters[i], ab_m_mons[i], abort_sig=ab_dut.abort) for i in range(4)]
+        run_simulation(ab_dut, ab_gens, clocks={"sys": 10})
+
+        ab_m_resp.responder.assert_clean_and_drained()
+        ab_s_mon.assert_clean(check_drained=True)
+        for mon in ab_m_mons:
+            mon.assert_clean(check_drained=True)
+        self.assertEqual(len(ab_m_resp.responder.oob_ar_log), 0)
+        self.assertEqual(len(ab_m_resp.responder.oob_aw_log), 0)
+        # Aborted write with WSTRB=0 must not corrupt 0x310000; post-abort write to 0x320000 must land.
+        self.assertEqual(ab_m_resp.mem.read_word(0x310000, 32), 0)
+        self.assertEqual(ab_m_resp.mem.read_word(0x320000, 32), _word_pattern(4600, 0))
+
+    def test_12_rt3_multi_id_elaborated_verilog_audit(self):
+        """Audit elaborated MIGMultiIDAXIInterconnect + MIGAXIAdapter(id_width=4) Verilog."""
+        from migen import Module, Signal
+        from migen.fhdl import verilog as migen_verilog
+        from litex.soc.interconnect.axi import AXIInterface
+
+        h = _helper()
+        MIGAXIAdapter = h["MIGAXIAdapter"]
+        MIGMultiIDAXIInterconnect = h["MIGMultiIDAXIInterconnect"]
+
+        def collect_axi_ios(axi):
+            ios = set()
+            for ch_name in ("aw", "w", "b", "ar", "r"):
+                ep = getattr(axi, ch_name)
+                ios.add(ep.valid)
+                ios.add(ep.ready)
+                for sig in ep.payload.flatten():
+                    ios.add(sig)
+                for sig in ep.param.flatten():
+                    ios.add(sig)
+                for attr in ("first", "last"):
+                    if hasattr(ep, attr):
+                        ios.add(getattr(ep, attr))
+            return ios
+
+        class StandaloneMultiIDAdapter(Module):
+            def __init__(self):
+                self.s_axi = AXIInterface(
+                    data_width=256, address_width=48, id_width=4, addressing="byte", version="axi4"
+                )
+                self.m_axi = AXIInterface(
+                    data_width=256, address_width=31, id_width=4, addressing="byte", version="axi4"
+                )
+                self.abort = Signal()
+                self.submodules.adapter = MIGAXIAdapter(
+                    self.s_axi,
+                    self.m_axi,
+                    max_outstanding_reads=8,
+                    max_outstanding_writes=4,
+                    num_tracked_ids=4,
+                    abort=self.abort,
+                )
+
+        class FullMultiIDFabricTop(Module):
+            def __init__(self):
+                self.masters = [
+                    AXIInterface(
+                        data_width=256, address_width=48, id_width=1,
+                        addressing="byte", version="axi4", name=f"m{i}",
+                    )
+                    for i in range(4)
+                ]
+                self.mig_s = AXIInterface(
+                    data_width=256, address_width=48, id_width=4, addressing="byte", version="axi4"
+                )
+                self.mig_m = AXIInterface(
+                    data_width=256, address_width=31, id_width=4, addressing="byte", version="axi4"
+                )
+                self.abort = Signal()
+                self.submodules.fabric = MIGMultiIDAXIInterconnect(
+                    masters=self.masters,
+                    slave=self.mig_s,
+                    burst_quantum=8,
+                    clock_domain="sys",
+                )
+                self.submodules.adapter = MIGAXIAdapter(
+                    self.mig_s,
+                    self.mig_m,
+                    max_outstanding_reads=8,
+                    max_outstanding_writes=4,
+                    num_tracked_ids=4,
+                    abort=self.abort,
+                )
+
+        verilog_blobs: list[tuple[str, str]] = []
+
+        # 1. Standalone multi-ID MIGAXIAdapter(id_width=4, num_tracked_ids=4).
+        ad_dut = StandaloneMultiIDAdapter()
+        ad_ios = collect_axi_ios(ad_dut.s_axi) | collect_axi_ios(ad_dut.m_axi) | {
+            ad_dut.abort,
+            ad_dut.adapter.busy,
+            ad_dut.adapter.drained,
+            ad_dut.adapter.rd_inflight,
+            ad_dut.adapter.wr_inflight,
+        }
+        ad_vsrc = str(migen_verilog.convert(ad_dut, ios=ad_ios, name="mig_axi_adapter_id4"))
+        ad_analysis = _analyze_verilog_for_comb_loops_and_bram(ad_vsrc)
+        self.assertGreater(ad_analysis["comb_nodes"], 30)
+        self.assertEqual(ad_analysis["async_block_reads"], [])
+        self.assertEqual(ad_analysis["comb_cycles"], [])
+        self.assertEqual(ad_analysis["handshake_cycles"], [])
+        verilog_blobs.append(("mig_axi_adapter_id4.v", ad_vsrc))
+
+        # 2. Full 4-master MIGMultiIDAXIInterconnect + MIGAXIAdapter(id_width=4).
+        top = FullMultiIDFabricTop()
+        top_ios = collect_axi_ios(top.mig_m) | {top.abort, top.adapter.drained}
+        for m in top.masters:
+            top_ios |= collect_axi_ios(m)
+        top_vsrc = str(migen_verilog.convert(top, ios=top_ios, name="mig_multi_id_fabric_4m_id4"))
+        top_analysis = _analyze_verilog_for_comb_loops_and_bram(top_vsrc)
+        self.assertGreater(top_analysis["comb_nodes"], 40)
+        self.assertEqual(top_analysis["async_block_reads"], [])
+        self.assertEqual(top_analysis["comb_cycles"], [])
+        self.assertEqual(top_analysis["handshake_cycles"], [])
+        for sym in ("ar_grant", "aw_grant", "wr_aw_done", "ar_in_valid", "aw_in_valid", "oob_r_active", "oob_b_active"):
+            self.assertIn(sym, top_vsrc, f"Expected multi-ID symbol `{sym}` in elaborated Verilog")
+        verilog_blobs.append(("mig_multi_id_fabric_4m_id4.v", top_vsrc))
+
+        # 3. Validate elaborated Verilog syntax with Vivado `xvlog` when available on PATH.
+        xvlog = shutil.which("xvlog")
+        if xvlog is not None:
+            with tempfile.TemporaryDirectory(prefix="litenpu_rt3_xvlog_") as tmpdir:
+                tmp_path = Path(tmpdir)
+                for fname, vsrc in verilog_blobs:
+                    vfile = tmp_path / fname
+                    vfile.write_text(vsrc, encoding="utf-8")
+                    proc = subprocess.run(
+                        [xvlog, "--nolog", str(vfile)],
+                        cwd=tmpdir,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        f"xvlog failed on {fname}:\n{proc.stdout}\n{proc.stderr}",
+                    )
 
 
 if __name__ == "__main__":

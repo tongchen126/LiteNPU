@@ -361,6 +361,11 @@ class AXI4ResponderConfig:
     b_error_rules: tuple[ErrorInjectionRule, ...] = ()
     r_resp_injector: Callable[[dict[str, Any], int], int | None] | None = None
     b_resp_injector: Callable[[dict[str, Any]], int | None] | None = None
+    r_ooo_mode: str = "fifo"
+    b_ooo_mode: str = "fifo"
+    ooo_seed: int = 0
+    read_latency_fn: Callable[[dict[str, Any]], int] | None = None
+    write_b_latency_fn: Callable[[dict[str, Any]], int] | None = None
 
     def __post_init__(self) -> None:
         if self.data_width not in VALID_DATA_WIDTHS:
@@ -384,6 +389,16 @@ class AXI4ResponderConfig:
             raise ValueError("read_latency and write_b_latency must be >= 0")
         if self.oob_resp not in (AXI_RESP_SLVERR, AXI_RESP_DECERR):
             raise ValueError(f"oob_resp ({self.oob_resp}) must be SLVERR (2) or DECERR (3)")
+        if self.r_ooo_mode not in ("fifo", "rr_beat", "reverse_id", "random_beat"):
+            raise ValueError(
+                f"r_ooo_mode ({self.r_ooo_mode!r}) must be one of "
+                "('fifo', 'rr_beat', 'reverse_id', 'random_beat')"
+            )
+        if self.b_ooo_mode not in ("fifo", "rr", "reverse_id", "random"):
+            raise ValueError(
+                f"b_ooo_mode ({self.b_ooo_mode!r}) must be one of "
+                "('fifo', 'rr', 'reverse_id', 'random')"
+            )
         if int(self.max_cycles) < 1:
             raise ValueError("max_cycles must be >= 1")
         if self.enforce_cycle_cap and int(self.max_cycles) > DEFAULT_MAX_CYCLES:
@@ -1376,6 +1391,11 @@ class AXI4MIGResponder:
         self._r_out: RSignals | None = None
         self._r_out_tx: dict[str, Any] | None = None
         self._b_out: BSignals | None = None
+        self._b_out_tx: dict[str, Any] | None = None
+        self._last_r_id: int = -1
+        self._last_b_id: int = -1
+        self._r_ooo_rng = random.Random(int(self.config.ooo_seed) + 101)
+        self._b_ooo_rng = random.Random(int(self.config.ooo_seed) + 202)
         self._max_w_buffer_beats: int = max(self.config.max_wr_outstanding * 256, 256)
 
         # Transaction & observability logs.
@@ -1443,14 +1463,77 @@ class AXI4MIGResponder:
         aligned_start = int(tx["addr"]) & ~(beat_bytes - 1)
         return aligned_start + beat_idx * beat_bytes
 
+    def _select_ready_r_tx(self) -> dict[str, Any] | None:
+        mode = self.config.r_ooo_mode
+        if mode == "fifo":
+            tx = self._ar_inflight[0]
+            return tx if self.cycles >= tx["release_cycle"] else None
+
+        # Only the oldest (head) transaction for each distinct AXI ID is eligible,
+        # strictly guaranteeing AXI4 same-ID in-order R completion.
+        seen_ids: set[int] = set()
+        ready: list[dict[str, Any]] = []
+        for tx in self._ar_inflight:
+            tid = int(tx["id"])
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            if self.cycles >= tx["release_cycle"]:
+                ready.append(tx)
+        if not ready:
+            return None
+        if mode == "rr_beat":
+            ready.sort(key=lambda t: int(t["id"]))
+            for tx in ready:
+                if int(tx["id"]) > self._last_r_id:
+                    return tx
+            return ready[0]
+        if mode == "reverse_id":
+            return max(ready, key=lambda t: int(t["id"]))
+        return self._r_ooo_rng.choice(ready)
+
+    def _select_ready_b_tx(self) -> tuple[int, dict[str, Any]] | None:
+        mode = self.config.b_ooo_mode
+        if mode == "fifo":
+            btx = self._b_pending[0]
+            return (0, btx) if self.cycles >= btx["release_cycle"] else None
+
+        # Only the oldest pending B for each distinct AXI ID is eligible, and only
+        # when it matches the oldest in-flight write for that ID.
+        wr_head_by_id: dict[int, int] = {}
+        for aw in self._wr_inflight:
+            tid = int(aw["id"])
+            if tid not in wr_head_by_id:
+                wr_head_by_id[tid] = int(aw["index"])
+        seen_ids: set[int] = set()
+        ready: list[tuple[int, dict[str, Any]]] = []
+        for pos, btx in enumerate(self._b_pending):
+            tid = int(btx["id"])
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            if wr_head_by_id.get(tid) == int(btx["index"]) and self.cycles >= btx["release_cycle"]:
+                ready.append((pos, btx))
+        if not ready:
+            return None
+        if mode == "rr":
+            ready.sort(key=lambda item: int(item[1]["id"]))
+            for item in ready:
+                if int(item[1]["id"]) > self._last_b_id:
+                    return item
+            return ready[0]
+        if mode == "reverse_id":
+            return max(ready, key=lambda item: int(item[1]["id"]))
+        return self._b_ooo_rng.choice(ready)
+
     def _compute_next_outputs(self) -> SlaveOutputs:
         cfg = self.config
 
         # R channel: preserve already-valid beat until accepted (AXI4 RVALID stability).
         if self._r_out is None:
             if (not self.hold_r) and self._ar_inflight:
-                tx = self._ar_inflight[0]
-                if self.cycles >= tx["release_cycle"] and self._bp.r.next_allow(self.cycles):
+                tx = self._select_ready_r_tx()
+                if tx is not None and self._bp.r.next_allow(self.cycles):
                     beat_idx = tx["beat_idx"]
                     if tx["is_oob"]:
                         data = 0
@@ -1470,13 +1553,15 @@ class AXI4MIGResponder:
                         tx_tag=tx["index"],
                     )
                     self._r_out_tx = tx
+                    self._last_r_id = int(tx["id"])
 
         # B channel: preserve already-valid response until accepted (AXI4 BVALID stability).
         if self._b_out is None:
             if (not self.hold_b) and self._b_pending:
-                btx = self._b_pending[0]
-                if self.cycles >= btx["release_cycle"] and self._bp.b.next_allow(self.cycles):
-                    self._b_pending.pop(0)
+                sel = self._select_ready_b_tx()
+                if sel is not None and self._bp.b.next_allow(self.cycles):
+                    b_pos, btx = sel
+                    self._b_pending.pop(b_pos)
                     self._b_out = BSignals(
                         valid=1,
                         ready=0,
@@ -1484,6 +1569,8 @@ class AXI4MIGResponder:
                         id=btx["id"],
                         tx_tag=btx["index"],
                     )
+                    self._b_out_tx = btx
+                    self._last_b_id = int(btx["id"])
 
         ar_ready = int(
             (not self.hold_ar)
@@ -1524,11 +1611,16 @@ class AXI4MIGResponder:
             aw["beat_idx"] += 1
             if beat_idx == (aw["beats"] - 1) or last:
                 self._aw_awaiting_w.pop(0)
+                b_lat = (
+                    cfg.write_b_latency
+                    if cfg.write_b_latency_fn is None
+                    else max(0, int(cfg.write_b_latency_fn(aw)))
+                )
                 self._b_pending.append({
                     "index": aw["index"],
                     "id": aw["id"],
                     "resp": self._resolve_b_resp(aw),
-                    "release_cycle": cycle + cfg.write_b_latency,
+                    "release_cycle": cycle + b_lat,
                     "is_oob": aw["is_oob"],
                 })
 
@@ -1622,13 +1714,21 @@ class AXI4MIGResponder:
             })
             tx["beat_idx"] += 1
             if sig.r.last:
-                self._ar_inflight.pop(0)
+                done_pos = next(
+                    i for i, cand in enumerate(self._ar_inflight) if cand["index"] == tx["index"]
+                )
+                self._ar_inflight.pop(done_pos)
             self._r_out = None
             self._r_out_tx = None
 
         # 2. B response handshake.
         if sig.b.valid and sig.b.ready:
-            done_aw = self._wr_inflight.pop(0)
+            assert self._b_out_tx is not None
+            btx = self._b_out_tx
+            done_pos = next(
+                i for i, aw in enumerate(self._wr_inflight) if aw["index"] == btx["index"]
+            )
+            done_aw = self._wr_inflight.pop(done_pos)
             self.b_log.append({
                 "cycle": cycle,
                 "tx": done_aw["index"],
@@ -1637,6 +1737,7 @@ class AXI4MIGResponder:
                 "is_oob": done_aw["is_oob"],
             })
             self._b_out = None
+            self._b_out_tx = None
 
         # 3. W beat handshake.
         if sig.w.valid and sig.w.ready:
@@ -1663,8 +1764,13 @@ class AXI4MIGResponder:
                 "id": sig.ar.id,
                 "is_oob": is_oob,
                 "beat_idx": 0,
-                "release_cycle": cycle + cfg.read_latency,
             }
+            rd_lat = (
+                cfg.read_latency
+                if cfg.read_latency_fn is None
+                else max(0, int(cfg.read_latency_fn(tx)))
+            )
+            tx["release_cycle"] = cycle + rd_lat
             self._next_ar_idx += 1
             self.ar_log.append(tx)
             if is_oob:
