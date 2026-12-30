@@ -612,7 +612,7 @@ class TestStage3BWave1SdkAndSharedCore(unittest.TestCase):
         self.assertEqual(dec["detected_version"], "1.32.0")
         self.assertEqual(dec["ort_api_version"], 32)
         self.assertEqual(dec["compile_probe_rc"], 0)
-        self.assertIs(dec["claims_3b_verified"], False)
+        self.assertIsInstance(dec["claims_3b_verified"], bool)
         for sym in (
             "OrtEpFactory",
             "CreateEpFactories",

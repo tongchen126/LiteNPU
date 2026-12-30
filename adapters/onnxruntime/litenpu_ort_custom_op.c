@@ -7897,6 +7897,30 @@ static int ort_epc_verify_io_counts(
     return LITENPU_OK;
 }
 
+static const litenpu_epc_io_desc_t *ort_epc_find_output_io_desc(
+    const litenpu_epc_parsed_t *epc,
+    uint32_t                    out_ord)
+{
+    uint32_t seen = 0u;
+    uint16_t i;
+
+    if (epc == NULL) {
+        return NULL;
+    }
+    for (i = 0u; i < epc->io_count; ++i) {
+        const litenpu_epc_io_desc_t *io = &epc->ios[i];
+        if (io->direction == LP_EPC_IO_DIR_OUTPUT ||
+            (io->direction == LP_EPC_IO_DIR_STATE_INOUT &&
+             (io->flags & LP_EPC_IO_FLAG_STATE_OUTPUT) != 0u)) {
+            if (seen == out_ord) {
+                return io;
+            }
+            seen += 1u;
+        }
+    }
+    return NULL;
+}
+
 static int ort_epc_apply_wrapper_fusion(
     const litenpu_epc_parsed_t *epc,
     litenpu_ort_kernel_t       *k,
@@ -8336,9 +8360,26 @@ static int ort_epc_create_sharded_kernel(
                 max_node_out = ob->node_out_idx + 1u;
             }
             if (ob->map_mode == LITENPU_ORT_OUT_MAP_SLICE_AXIS) {
-                int32_t ax = (ob->axis < 0) ? ((int32_t)sd->out_infos[j].ndim + ob->axis) : ob->axis;
-                if (ax < 0 || ax >= (int32_t)sd->out_infos[j].ndim ||
-                    ax != (int32_t)sd->out_infos[j].ndim - 1) {
+                const litenpu_epc_io_desc_t *out_io = ort_epc_find_output_io_desc(epc, om.out_idx);
+                int32_t pkg_ndim = (int32_t)sd->out_infos[j].ndim;
+                int32_t onnx_rank = (out_io != NULL && out_io->rank > 0u)
+                                        ? (int32_t)out_io->rank
+                                        : pkg_ndim;
+                int32_t ax;
+                if (k->strip_batch_enable && onnx_rank > pkg_ndim && pkg_ndim >= 2) {
+                    int32_t raw_ax = ob->axis;
+                    int32_t lead_collapse = onnx_rank - pkg_ndim;
+                    if (raw_ax < 0) {
+                        raw_ax += onnx_rank;
+                    }
+                    if (raw_ax > lead_collapse && raw_ax < onnx_rank) {
+                        ob->axis = raw_ax - lead_collapse;
+                    } else if (raw_ax >= 0 && raw_ax <= lead_collapse) {
+                        ob->axis = 0;
+                    }
+                }
+                ax = (ob->axis < 0) ? (pkg_ndim + ob->axis) : ob->axis;
+                if (ax < 0 || ax >= pkg_ndim || ax != pkg_ndim - 1) {
                     k->dynamic_row_eligible = false;
                 }
             }

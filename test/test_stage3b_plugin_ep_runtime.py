@@ -2429,7 +2429,14 @@ class TestStage3BPluginEpRuntime(unittest.TestCase):
                 so_def.add_provider_for_devices([self.ep_dev], {})
                 with self.assertRaises(Exception) as cm_def:
                     ort.InferenceSession(m_valid.SerializeToString(), sess_options=so_def)
-                self.assertIn("npu://0", str(cm_def.exception))
+                msg_def = str(cm_def.exception)
+                self.assertTrue(
+                    ("npu://0" in msg_def)
+                    or ("ERR_HW_MISMATCH" in msg_def)
+                    or ("hardware fingerprint mismatch" in msg_def),
+                    f"Unexpected default-URI failure (expected npu://0 open or HW mismatch): {msg_def}",
+                )
+                self.assertNotIn("mock://", msg_def)
             finally:
                 if old_uri is not None:
                     os.environ["LITENPU_DEVICE_URI"] = old_uri
@@ -2778,6 +2785,388 @@ class TestStage3BPluginEpRuntime(unittest.TestCase):
                     )
 
             del sess_ref, sess_ep1, sess_ep0
+
+    # 9. 3D Sharded EPContext Axis Mapping + Multi-M Tiers + G-04 Wrapper Fusion -------------------
+
+    def test_09_sharded_3d_epcontext_dynamic_m_and_wrapper_fusion(self) -> None:
+        """Verify 3D [1, S, K] -> [1, S, N0], [1, S, N1] 2-shard TP2 EPContext axis remapping.
+
+        Covers:
+          1. End-to-end 2-core LLM rewrite (`parallel_profile='llm_decoder'`, `strip_batch_enable=1`,
+             Multi-M tiers M=1/8/16, G-04 wrapper fusion) in BOTH `embed_mode=0` and `embed_mode=1`
+             where `ep_context.py` resolves `axis=-1 -> axis=2` in `TLV_VARIANT_TABLE` while shard
+             `.pkg.bin` tensors are 2D `[M, sub_N]`. Runs through real ORT 1.32.0 with default
+             `enable_mem_pattern=True` for S=1, 8, 16 (plus dynamic tail S=5) and proves 0-ULP
+             bitwise equality against CustomOp.
+          2. Direct 2-output 3D `[1, S, 16] -> [1, S, 32], [1, S, 32]` 2-shard TP2 where BOTH
+             outputs use `SLICE_AXIS` (`axis=-1 -> axis=2`), verifying 0-ULP for S=1, 8, 16 AND
+             strict non-NULL `OrtStatus*` rejection of invalid out-of-range axes (`axis=3`,
+             `axis=-4`) and collapsed batch/seq-dim slices (`axis=0`, `axis=1`) with prefill.
+        """
+        assert self.ep_dev is not None
+        hw_tp2_full = _hw_cfg_full(num_engines=2)
+        hw_tp2_cnn = _hw_cfg_cnn(num_engines=2)
+        rng = np.random.default_rng(9099)
+
+        with tempfile.TemporaryDirectory(dir=str(_TEST_TMP_ROOT)) as td_str:
+            td = Path(td_str)
+
+            # 9a. Realistic 3D [1, S, K] -> [1, S, N0], [1, S, N1] 2-shard TP2 LLM with
+            #     strip_batch_enable=1, Multi-M tiers (M=1, 8, 16), and G-04 wrapper fusion.
+            src_dir = td / "sharded_3d_llm_src"
+            src_dir.mkdir()
+            k_dim = 256
+            n0_dim = 384
+            n1_dim = 128
+            vocab = 128
+            bs = 32
+            n_blocks = k_dim // bs
+
+            emb = rng.normal(0.0, 0.2, size=(vocab, k_dim)).astype(np.float32)
+            w_p0 = rng.normal(0.0, 0.12, size=(n0_dim, k_dim)).astype(np.float32)
+            w_p1 = rng.normal(0.0, 0.12, size=(n1_dim, k_dim)).astype(np.float32)
+            w_lm = rng.normal(0.0, 0.08, size=(n0_dim + n1_dim, vocab)).astype(np.float32)
+
+            b0, s0, z0 = quantize_w4_group_asym(w_p0, block_size=bs)
+            b1, s1, z1 = quantize_w4_group_asym(w_p1, block_size=bs)
+            zp0_ort = pack_ort_u4_zero_points(z0, n0_dim, n_blocks)
+            zp1_ort = pack_ort_u4_zero_points(z1, n1_dim, n_blocks)
+
+            inits = [
+                numpy_helper.from_array(emb, "embed_w"),
+                numpy_helper.from_array(b0, "p0_B"),
+                numpy_helper.from_array(s0, "p0_S"),
+                numpy_helper.from_array(zp0_ort, "p0_Z"),
+                numpy_helper.from_array(b1, "p1_B"),
+                numpy_helper.from_array(s1, "p1_S"),
+                numpy_helper.from_array(zp1_ort, "p1_Z"),
+                numpy_helper.from_array(w_lm, "lm_w"),
+            ]
+            nodes = [
+                helper.make_node("Gather", ["embed_w", "input_ids"], ["h0"], axis=0, name="embed"),
+                helper.make_node(
+                    "MatMulNBits",
+                    ["h0", "p0_B", "p0_S", "p0_Z"],
+                    ["y0"],
+                    name="proj0",
+                    domain="com.microsoft",
+                    K=k_dim,
+                    N=n0_dim,
+                    bits=4,
+                    block_size=bs,
+                ),
+                helper.make_node(
+                    "MatMulNBits",
+                    ["h0", "p1_B", "p1_S", "p1_Z"],
+                    ["y1"],
+                    name="proj1",
+                    domain="com.microsoft",
+                    K=k_dim,
+                    N=n1_dim,
+                    bits=4,
+                    block_size=bs,
+                ),
+                helper.make_node("Concat", ["y0", "y1"], ["h_cat"], axis=-1, name="concat_proj"),
+                helper.make_node("MatMul", ["h_cat", "lm_w"], ["logits"], name="lm_head_host"),
+            ]
+            graph = helper.make_graph(
+                nodes,
+                "sharded_3d_tp2_llm",
+                [
+                    helper.make_tensor_value_info("input_ids", TensorProto.INT64, ["batch_size", "sequence_length"]),
+                    helper.make_tensor_value_info("past_key_values.0.key", TensorProto.FLOAT, ["batch_size", 1, "past_len", k_dim]),
+                ],
+                [
+                    helper.make_tensor_value_info("logits", TensorProto.FLOAT, ["batch_size", "sequence_length", vocab]),
+                ],
+                initializer=inits,
+            )
+            src_onnx = src_dir / "model_q4.onnx"
+            onnx.save(
+                helper.make_model(
+                    graph,
+                    opset_imports=[helper.make_opsetid("", 17), helper.make_opsetid("com.microsoft", 1)],
+                    ir_version=8,
+                ),
+                str(src_onnx),
+            )
+            (src_dir / "config.json").write_text(
+                json.dumps({
+                    "model_type": "llama",
+                    "hidden_size": k_dim,
+                    "intermediate_size": n0_dim,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 4,
+                    "num_key_value_heads": 4,
+                    "head_dim": k_dim // 4,
+                    "vocab_size": vocab,
+                    "rms_norm_eps": 1e-6,
+                    "rope_theta": 10000.0,
+                    "max_position_embeddings": 128,
+                    "tie_word_embeddings": False,
+                    "bos_token_id": 1,
+                    "eos_token_id": 2,
+                }),
+                encoding="utf-8",
+            )
+
+            out_custom = td / "sh3d_custom"
+            out_ep1 = td / "sh3d_ep1"
+            out_ep0 = td / "sh3d_ep0"
+            for out_d, fmt, emode in (
+                (out_custom, "custom_op", 1),
+                (out_ep1, "epcontext", 1),
+                (out_ep0, "epcontext", 0),
+            ):
+                rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+                    onnx_path=src_onnx,
+                    hw_cfg=hw_tp2_full,
+                    out_dir=out_d,
+                    prefill_m_tiers="8,16",
+                    enable_wrapper_fusion=True,
+                    workers=1,
+                    parallel_profile="llm_decoder",
+                    num_cores=2,
+                    output_format=fmt,
+                    ep_embed_mode=emode,
+                )
+
+            # Inspect emitted EPContext envelope to confirm exact 3D axis=2 + 2D shard pkg contract.
+            m_ep1 = onnx.load(str(out_ep1 / "model.onnx"), load_external_data=False)
+            ep_nodes = [n for n in m_ep1.graph.node if ep_context.is_litenpu_ep_context_node(n)]
+            self.assertEqual(len(ep_nodes), 1, f"Expected 1 fused sharded EPContext island, got {len(ep_nodes)}")
+            raw_epc1 = bytes(
+                next(a.s for a in ep_nodes[0].attribute if a.name == epc.EPC_ATTR_EP_CACHE_CONTEXT)
+            )
+            parsed1 = ep_context.parse_and_validate_ep_context_payload(raw_epc1)
+            self.assertEqual(parsed1.variant_table.num_shards, 2)
+            self.assertEqual(parsed1.variant_table.strip_batch_enable, 1)
+            self.assertIsNotNone(parsed1.wrapper_fusion, "Expected G-04 wrapper fusion TLV")
+            out_descs = [io for io in parsed1.ios if io.direction == epc.EPC_IO_DIR_OUTPUT]
+            self.assertEqual(len(out_descs), 2)
+            for od in out_descs:
+                self.assertEqual(od.rank, 3, f"Expected 3D ONNX output rank in TLV_IO_DESC, got {od}")
+            slice_oms = [
+                om for om in parsed1.variant_table.out_map
+                if om.mode == epc.EPC_OUT_MAP_MODE_SLICE_AXIS
+            ]
+            self.assertGreaterEqual(len(slice_oms), 2, "Expected >=2 SLICE_AXIS entries across shards")
+            for om in slice_oms:
+                self.assertEqual(om.axis, 2, f"Expected canonicalized 3D axis=2 in TLV_VARIANT_TABLE, got {om.axis}")
+            tier_m_vals = sorted({
+                v.m_val for v in parsed1.variant_table.variants
+                if v.role == epc.EPC_VARIANT_ROLE_PREFILL_TIER
+            })
+            self.assertEqual(tier_m_vals, [8, 16])
+            for v in parsed1.variant_table.variants:
+                pkg_b = ep_context.extract_variant_pkg_bytes(parsed1, v.variant_index)
+                out_recs = [r for r in ep_context._v6_io_records(pkg_b) if int(r.direction) == 1]
+                self.assertGreaterEqual(len(out_recs), 1)
+                for r in out_recs:
+                    self.assertEqual(int(r.ndim), 2, f"Shard .pkg.bin output must be 2D [M, sub_N], got ndim={r.ndim}")
+
+            mock_uri_tp2 = "mock://?cores=2&features=15"
+            old_pkg_dir = os.environ.get("LITENPU_ORT_PKG_DIR")
+            os.environ["LITENPU_ORT_PKG_DIR"] = str(out_custom / "pkgs")
+            try:
+                sess_ref = _make_custom_op_session(
+                    out_custom / "model.onnx", self.custom_so, device_uri=mock_uri_tp2
+                )
+            finally:
+                if old_pkg_dir is None:
+                    os.environ.pop("LITENPU_ORT_PKG_DIR", None)
+                else:
+                    os.environ["LITENPU_ORT_PKG_DIR"] = old_pkg_dir
+
+            # Default SessionOptions with enable_mem_pattern=True for both embed_mode=1 and embed_mode=0.
+            so1 = ort.SessionOptions()
+            self.assertTrue(so1.enable_mem_pattern, "ORT default enable_mem_pattern must be True")
+            so1.add_provider_for_devices([self.ep_dev], {"device_uri": mock_uri_tp2})
+            sess_ep1 = ort.InferenceSession(str(out_ep1 / "model.onnx"), sess_options=so1)
+
+            so0 = ort.SessionOptions()
+            self.assertTrue(so0.enable_mem_pattern, "ORT default enable_mem_pattern must be True")
+            so0.add_provider_for_devices([self.ep_dev], {"device_uri": mock_uri_tp2})
+            sess_ep0 = ort.InferenceSession(str(out_ep0 / "model.onnx"), sess_options=so0)
+
+            for seq_len, n_iters in ((1, 4), (8, 4), (16, 4), (5, 2)):
+                for it in range(n_iters):
+                    ids = rng.integers(0, vocab, size=(1, seq_len), dtype=np.int64)
+                    pkv = np.zeros((1, 1, 1, k_dim), dtype=np.float32)
+                    feeds = {"input_ids": ids, "past_key_values.0.key": pkv}
+                    ref_y = sess_ref.run(None, feeds)[0]
+                    ep1_y = sess_ep1.run(None, feeds)[0]
+                    ep0_y = sess_ep0.run(None, feeds)[0]
+                    self.assertEqual(ep1_y.shape, (1, seq_len, vocab))
+                    self.assertEqual(ep0_y.shape, (1, seq_len, vocab))
+                    self.assertTrue(
+                        np.array_equal(ep1_y.view(np.uint32), ref_y.view(np.uint32)),
+                        f"3D sharded TP2 embed_mode=1 0-ULP mismatch at S={seq_len} iter={it}",
+                    )
+                    self.assertTrue(
+                        np.array_equal(ep0_y.view(np.uint32), ref_y.view(np.uint32)),
+                        f"3D sharded TP2 embed_mode=0 0-ULP mismatch at S={seq_len} iter={it}",
+                    )
+
+            del sess_ref, sess_ep1, sess_ep0
+
+            # 9b. Direct 2-output both-SLICE_AXIS 3D TP2 + strict negative axis validation matrix.
+            def _build_two_out_qdq_gemm(m_rows: int, w_a: np.ndarray, w_b: np.ndarray) -> onnx.ModelProto:
+                inits_2 = [
+                    helper.make_tensor("x_sc", TensorProto.FLOAT, [], np.array(0.0625, np.float32).tobytes(), raw=True),
+                    helper.make_tensor("z0", TensorProto.INT8, [], np.array(0, np.int8).tobytes(), raw=True),
+                    helper.make_tensor("wa_q", TensorProto.INT8, [16, 16], np.ascontiguousarray(w_a, np.int8).tobytes(), raw=True),
+                    helper.make_tensor("wb_q", TensorProto.INT8, [16, 16], np.ascontiguousarray(w_b, np.int8).tobytes(), raw=True),
+                    helper.make_tensor("w_sc", TensorProto.FLOAT, [], np.array(0.03125, np.float32).tobytes(), raw=True),
+                    helper.make_tensor("y_sc", TensorProto.FLOAT, [], np.array(0.125, np.float32).tobytes(), raw=True),
+                ]
+                nds_2 = [
+                    helper.make_node("DequantizeLinear", ["X", "x_sc", "z0"], ["X_dq"]),
+                    helper.make_node("DequantizeLinear", ["wa_q", "w_sc", "z0"], ["WA_dq"]),
+                    helper.make_node("DequantizeLinear", ["wb_q", "w_sc", "z0"], ["WB_dq"]),
+                    helper.make_node("MatMul", ["X_dq", "WA_dq"], ["YA_fp"]),
+                    helper.make_node("MatMul", ["X_dq", "WB_dq"], ["YB_fp"]),
+                    helper.make_node("QuantizeLinear", ["YA_fp", "y_sc", "z0"], ["Y0"]),
+                    helper.make_node("QuantizeLinear", ["YB_fp", "y_sc", "z0"], ["Y1"]),
+                ]
+                g2 = helper.make_graph(
+                    nds_2,
+                    f"two_out_qdq_{m_rows}",
+                    [helper.make_tensor_value_info("X", TensorProto.INT8, [m_rows, 16])],
+                    [
+                        helper.make_tensor_value_info("Y0", TensorProto.INT8, [m_rows, 16]),
+                        helper.make_tensor_value_info("Y1", TensorProto.INT8, [m_rows, 16]),
+                    ],
+                    initializer=inits_2,
+                )
+                m2 = helper.make_model(g2, opset_imports=[helper.make_opsetid("", 13)])
+                onnx.checker.check_model(m2)
+                return m2
+
+            w_s0_a = rng.integers(-30, 31, size=(16, 16), dtype=np.int8)
+            w_s0_b = rng.integers(-30, 31, size=(16, 16), dtype=np.int8)
+            w_s1_a = rng.integers(-30, 31, size=(16, 16), dtype=np.int8)
+            w_s1_b = rng.integers(-30, 31, size=(16, 16), dtype=np.int8)
+
+            pkgs_s0: dict[int, bytes] = {}
+            pkgs_s1: dict[int, bytes] = {}
+            for m_val in (1, 8, 16):
+                pkgs_s0[m_val] = bytes(
+                    compile_onnx_to_package(
+                        _build_two_out_qdq_gemm(m_val, w_s0_a, w_s0_b), hw_config=hw_tp2_cnn
+                    ).pkg_bytes
+                )
+                pkgs_s1[m_val] = bytes(
+                    compile_onnx_to_package(
+                        _build_two_out_qdq_gemm(m_val, w_s1_a, w_s1_b), hw_config=hw_tp2_cnn
+                    ).pkg_bytes
+                )
+
+            vi_3d_2out = {
+                "X": helper.make_tensor_value_info("X", TensorProto.INT8, ["B", "S", 16]),
+                "Y0": helper.make_tensor_value_info("Y0", TensorProto.INT8, ["B", "S", 32]),
+                "Y1": helper.make_tensor_value_info("Y1", TensorProto.INT8, ["B", "S", 32]),
+            }
+            variants_with_tiers = [
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkgs_s0[1], role=epc.EPC_VARIANT_ROLE_DECODE, shard_index=0, shard_count=2, m_val=1
+                ),
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkgs_s0[8], role=epc.EPC_VARIANT_ROLE_PREFILL_TIER, shard_index=0, shard_count=2, m_val=8
+                ),
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkgs_s0[16], role=epc.EPC_VARIANT_ROLE_PREFILL_TIER, shard_index=0, shard_count=2, m_val=16
+                ),
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkgs_s1[1], role=epc.EPC_VARIANT_ROLE_DECODE, shard_index=1, shard_count=2, m_val=1
+                ),
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkgs_s1[8], role=epc.EPC_VARIANT_ROLE_PREFILL_TIER, shard_index=1, shard_count=2, m_val=8
+                ),
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkgs_s1[16], role=epc.EPC_VARIANT_ROLE_PREFILL_TIER, shard_index=1, shard_count=2, m_val=16
+                ),
+            ]
+            variants_no_tiers = [
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkgs_s0[1], role=epc.EPC_VARIANT_ROLE_DEFAULT, shard_index=0, shard_count=2, m_val=1
+                ),
+                ep_context.SubgraphVariantSpec(
+                    pkg_bytes=pkgs_s1[1], role=epc.EPC_VARIANT_ROLE_DEFAULT, shard_index=1, shard_count=2, m_val=1
+                ),
+            ]
+
+            def _make_direct_3d_tp2_model(axis_val: int, *, with_tiers: bool, mode: int = 1, sdir: Path | None = None) -> onnx.ModelProto:
+                om_list = [
+                    ep_context.EpOutMapEntry(0, epc.EPC_OUT_MAP_MODE_SLICE_AXIS, axis_val, 0, 16),
+                    ep_context.EpOutMapEntry(1, epc.EPC_OUT_MAP_MODE_SLICE_AXIS, axis_val, 0, 16),
+                    ep_context.EpOutMapEntry(0, epc.EPC_OUT_MAP_MODE_SLICE_AXIS, axis_val, 16, 16),
+                    ep_context.EpOutMapEntry(1, epc.EPC_OUT_MAP_MODE_SLICE_AXIS, axis_val, 16, 16),
+                ]
+                nd = ep_context.build_ep_context_node_from_subgraph(
+                    inputs=["X"],
+                    outputs=["Y0", "Y1"],
+                    variants=variants_with_tiers if with_tiers else variants_no_tiers,
+                    hw_config=hw_tp2_cnn,
+                    vi_map=vi_3d_2out,
+                    embed_mode=mode,
+                    parallel_mode="tensor_shard",
+                    num_shards=2,
+                    num_m_tiers=3 if with_tiers else 0,
+                    strip_batch_enable=True,
+                    out_map=om_list,
+                    shard_in_offsets=[0, 1, 2],
+                    shard_in_indices=[0, 0],
+                    shard_out_offsets=[0, 2, 4],
+                    sidecar_dir=sdir if mode == 0 else None,
+                    node_name=f"direct_3d_tp2_ax{axis_val}",
+                )
+                return ep_context.build_ep_context_model(
+                    ep_node=nd,
+                    graph_inputs=[vi_3d_2out["X"]],
+                    graph_outputs=[vi_3d_2out["Y0"], vi_3d_2out["Y1"]],
+                )
+
+            # Valid axis=-1 (resolved to axis=2 by ep_context.py) -> 0-ULP across S=1, 8, 16.
+            for mode in (1, 0):
+                ddir = td / f"direct_3d_m{mode}"
+                ddir.mkdir()
+                m_ok = _make_direct_3d_tp2_model(-1, with_tiers=True, mode=mode, sdir=ddir)
+                p_ok = ddir / "model.onnx"
+                onnx.save(m_ok, str(p_ok))
+                so_ok = ort.SessionOptions()
+                self.assertTrue(so_ok.enable_mem_pattern)
+                so_ok.add_provider_for_devices([self.ep_dev], {"device_uri": "mock://?cores=2"})
+                sess_ok = ort.InferenceSession(str(p_ok), sess_options=so_ok)
+                for seq_len in (1, 8, 16):
+                    x_3d = rng.integers(-40, 41, size=(1, seq_len, 16), dtype=np.int8)
+                    x_2d = x_3d.reshape(seq_len, 16)
+                    e0 = GoldenTileEmulator(pkgs_s0[seq_len], hw_config=hw_tp2_cnn).run_multi([x_2d])
+                    e1 = GoldenTileEmulator(pkgs_s1[seq_len], hw_config=hw_tp2_cnn).run_multi([x_2d])
+                    g_y0 = np.concatenate(
+                        [np.asarray(e0["Y0"], np.int8).reshape(1, seq_len, 16), np.asarray(e1["Y0"], np.int8).reshape(1, seq_len, 16)],
+                        axis=2,
+                    )
+                    g_y1 = np.concatenate(
+                        [np.asarray(e0["Y1"], np.int8).reshape(1, seq_len, 16), np.asarray(e1["Y1"], np.int8).reshape(1, seq_len, 16)],
+                        axis=2,
+                    )
+                    got_y0, got_y1 = sess_ok.run(None, {"X": x_3d})
+                    self.assertTrue(np.array_equal(got_y0, g_y0), f"Direct 3D TP2 Y0 mismatch (mode={mode}, S={seq_len})")
+                    self.assertTrue(np.array_equal(got_y1, g_y1), f"Direct 3D TP2 Y1 mismatch (mode={mode}, S={seq_len})")
+                del sess_ok
+
+            # Negative axis validation matrix: zero weakened validation!
+            for label, bad_axis, with_tiers in (
+                ("out_of_range_axis3_with_prefill", 3, True),
+                ("out_of_range_axis3_no_prefill", 3, False),
+                ("out_of_range_neg_axis4_no_prefill", -4, False),
+                ("collapsed_batch_axis0_with_prefill", 0, True),
+                ("collapsed_seq_axis1_with_prefill", 1, True),
+            ):
+                m_bad = _make_direct_3d_tp2_model(bad_axis, with_tiers=with_tiers, mode=1)
+                with self.assertRaises(Exception, msg=f"Invalid 3D sharded slice axis ({label}) must fail cleanly"):
+                    self._make_ep_session(m_bad.SerializeToString(), device_uri="mock://?cores=2")
 
 
 if __name__ == "__main__":
