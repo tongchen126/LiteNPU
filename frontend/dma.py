@@ -2607,7 +2607,12 @@ class TensorDMA(LiteXModule):
         scratchpad_ram_style:     str | None = None,
         pipelined_issue:          bool       = True,
         coalesce_contiguous_rows: bool       = True,
+        decoupled_onchip_rd:      bool       = True,
     ):
+        if not isinstance(decoupled_onchip_rd, bool):
+            raise ValueError(
+                f"TensorDMA decoupled_onchip_rd must be a bool (got {decoupled_onchip_rd!r})."
+            )
         if phys_addr_width is not None:
             phys_addr_bits = int(phys_addr_width)
         norm_mode = None if mode is None else str(mode).strip().lower()
@@ -2660,11 +2665,12 @@ class TensorDMA(LiteXModule):
         else:
             raise ValueError("TensorDMA requires `mode='axi'`/`m_axi`, `(rd_port, wr_port)`, or `wb_rd`.")
 
-        self.m_axi              = getattr(backend, "m_axi", None)
-        self.data_width         = dw = backend.data_width
-        self.onchip_arena_bytes = int(onchip_arena_bytes)
-        self.phys_addr_bits     = int(phys_addr_bits)
-        self.phys_addr_width    = int(phys_addr_bits)
+        self.m_axi               = getattr(backend, "m_axi", None)
+        self.data_width          = dw = backend.data_width
+        self.onchip_arena_bytes  = int(onchip_arena_bytes)
+        self.decoupled_onchip_rd = decoupled_onchip_rd
+        self.phys_addr_bits      = int(phys_addr_bits)
+        self.phys_addr_width     = int(phys_addr_bits)
         cmd_layout              = make_dma_cmd_layout(phys_addr_bits)
         self.rd_cmd             = stream.Endpoint(cmd_layout)
         self.rd_data            = stream.Endpoint([("data", dw)])
@@ -2797,13 +2803,12 @@ class TensorDMA(LiteXModule):
             rd_cmd_in = rd_skid.source
             wr_cmd_in = wr_skid.source
 
-            rd_flight_cnt   = Signal(4)
-            rd_cur_onchip   = Signal()
-            req_rd_onchip   = Signal()
-            rd_target_match = Signal()
-            rd_can_accept   = Signal()
-            rd_cmd_fire     = Signal()
-            rd_last_fire    = Signal()
+            rd_flight_cnt      = Signal(4)
+            self.rd_flight_cnt = rd_flight_cnt
+            req_rd_onchip      = Signal()
+            rd_can_accept      = Signal()
+            rd_cmd_fire        = Signal()
+            rd_last_fire       = Signal()
             # `SyncFIFO` exposes `.level` in the pinned LiteX stack; fall back to
             # `rd_data.valid` only if a ported FIFO wrapper lacks it.
             scratchpad_rd_fifo_pending = (
@@ -2819,11 +2824,9 @@ class TensorDMA(LiteXModule):
             wr_cmd_fire     = Signal()
             wr_last_fire    = Signal()
 
+            # Shared Read Command Routing (`cmd.onchip == 1` (`AddrSpaceID=7`) -> `scratchpad`, `0` -> `backend`).
             self.comb += [
-                # In-order Read Router (`cmd.onchip == 1` (`AddrSpaceID=7`) -> `scratchpad`, `0` -> `backend`).
                 req_rd_onchip.eq(rd_cmd_in.onchip),
-                rd_target_match.eq((rd_flight_cnt == 0) | (req_rd_onchip == rd_cur_onchip)),
-                rd_can_accept.eq(~backend.draining & rd_target_match & (rd_flight_cnt != 8)),
 
                 scratchpad.rd_cmd.base.eq(rd_cmd_in.base),
                 scratchpad.rd_cmd.row_bytes.eq(rd_cmd_in.row_bytes),
@@ -2843,22 +2846,96 @@ class TensorDMA(LiteXModule):
                     rd_can_accept & Mux(req_rd_onchip, scratchpad.rd_cmd.ready, backend.rd_cmd.ready)
                 ),
                 rd_cmd_fire.eq(rd_cmd_in.valid & rd_cmd_in.ready),
+            ]
 
-                If(rd_cur_onchip,
-                    self.rd_data.valid.eq(scratchpad.rd_data.valid & ~backend.draining),
-                    self.rd_data.first.eq(scratchpad.rd_data.first),
-                    self.rd_data.last.eq(scratchpad.rd_data.last),
-                    self.rd_data.data.eq(scratchpad.rd_data.data),
-                    scratchpad.rd_data.ready.eq(self.rd_data.ready & ~backend.draining),
-                    backend.rd_data.ready.eq(0),
-                ).Else(
-                    self.rd_data.valid.eq(backend.rd_data.valid & ~backend.draining),
-                    self.rd_data.first.eq(backend.rd_data.first),
-                    self.rd_data.last.eq(backend.rd_data.last),
-                    self.rd_data.data.eq(backend.rd_data.data),
-                    backend.rd_data.ready.eq(self.rd_data.ready & ~backend.draining),
-                    scratchpad.rd_data.ready.eq(0),
-                ),
+            if self.decoupled_onchip_rd:
+                # Decoupled ONCHIP+DDR Read Router (ADR-0025D RW-4.2):
+                # Pure flip-flop 8-entry command-order target queue (zero Memory / BRAM / LUTRAM).
+                # Allows back-to-back ONCHIP <-> DDR read commands to issue concurrently while
+                # returning `self.rd_data` in strict command order with zero target-switch bubble.
+                rd_tag_slots   = Array(Signal(name=f"rd_tag_onchip_{i}") for i in range(8))
+                rd_tag_wr_ptr  = Signal(3)
+                rd_tag_rd_ptr  = Signal(3)
+                rd_head_valid  = Signal()
+                rd_head_onchip = Signal()
+
+                self.comb += [
+                    rd_can_accept.eq(
+                        ~backend.draining & ~clr_req & ~self.dma_err & (rd_flight_cnt != 8)
+                    ),
+                    rd_head_valid.eq(rd_flight_cnt != 0),
+                    rd_head_onchip.eq(rd_tag_slots[rd_tag_rd_ptr]),
+
+                    self.rd_data.first.eq(
+                        Mux(rd_head_onchip, scratchpad.rd_data.first, backend.rd_data.first)
+                    ),
+                    self.rd_data.last.eq(
+                        Mux(rd_head_onchip, scratchpad.rd_data.last, backend.rd_data.last)
+                    ),
+                    self.rd_data.data.eq(
+                        Mux(rd_head_onchip, scratchpad.rd_data.data, backend.rd_data.data)
+                    ),
+                    If(rd_head_valid & rd_head_onchip,
+                        self.rd_data.valid.eq(scratchpad.rd_data.valid & ~backend.draining),
+                        scratchpad.rd_data.ready.eq(self.rd_data.ready & ~backend.draining),
+                        backend.rd_data.ready.eq(0),
+                    ).Elif(rd_head_valid & ~rd_head_onchip,
+                        self.rd_data.valid.eq(backend.rd_data.valid & ~backend.draining),
+                        backend.rd_data.ready.eq(self.rd_data.ready & ~backend.draining),
+                        scratchpad.rd_data.ready.eq(0),
+                    ).Else(
+                        self.rd_data.valid.eq(0),
+                        scratchpad.rd_data.ready.eq(0),
+                        backend.rd_data.ready.eq(0),
+                    ),
+                ]
+                rd_tag_reset_stmts = [
+                    rd_tag_wr_ptr.eq(0),
+                    rd_tag_rd_ptr.eq(0),
+                ]
+                rd_tag_step_stmts = [
+                    If(rd_cmd_fire,
+                        rd_tag_slots[rd_tag_wr_ptr].eq(req_rd_onchip),
+                        rd_tag_wr_ptr.eq(rd_tag_wr_ptr + 1),
+                    ),
+                    If(rd_last_fire,
+                        rd_tag_rd_ptr.eq(rd_tag_rd_ptr + 1),
+                    ),
+                ]
+            else:
+                # Legacy sequential read router (`decoupled_onchip_rd=False`) retained for
+                # A/B simulation attribution and rollback.
+                rd_cur_onchip   = Signal()
+                rd_target_match = Signal()
+
+                self.comb += [
+                    rd_target_match.eq((rd_flight_cnt == 0) | (req_rd_onchip == rd_cur_onchip)),
+                    rd_can_accept.eq(~backend.draining & rd_target_match & (rd_flight_cnt != 8)),
+
+                    If(rd_cur_onchip,
+                        self.rd_data.valid.eq(scratchpad.rd_data.valid & ~backend.draining),
+                        self.rd_data.first.eq(scratchpad.rd_data.first),
+                        self.rd_data.last.eq(scratchpad.rd_data.last),
+                        self.rd_data.data.eq(scratchpad.rd_data.data),
+                        scratchpad.rd_data.ready.eq(self.rd_data.ready & ~backend.draining),
+                        backend.rd_data.ready.eq(0),
+                    ).Else(
+                        self.rd_data.valid.eq(backend.rd_data.valid & ~backend.draining),
+                        self.rd_data.first.eq(backend.rd_data.first),
+                        self.rd_data.last.eq(backend.rd_data.last),
+                        self.rd_data.data.eq(backend.rd_data.data),
+                        backend.rd_data.ready.eq(self.rd_data.ready & ~backend.draining),
+                        scratchpad.rd_data.ready.eq(0),
+                    ),
+                ]
+                rd_tag_reset_stmts = []
+                rd_tag_step_stmts = [
+                    If(rd_cmd_fire,
+                        rd_cur_onchip.eq(req_rd_onchip),
+                    ),
+                ]
+
+            self.comb += [
                 rd_last_fire.eq(self.rd_data.valid & self.rd_data.ready & self.rd_data.last),
 
                 # In-order Write Router (`cmd.onchip == 1` (`AddrSpaceID=7`) -> `scratchpad`, `0` -> `backend`).
@@ -2931,10 +3008,9 @@ class TensorDMA(LiteXModule):
                 If(clr_req | self.dma_err,
                     rd_flight_cnt.eq(0),
                     wr_active.eq(0),
+                    *rd_tag_reset_stmts,
                 ).Else(
-                    If(rd_cmd_fire,
-                        rd_cur_onchip.eq(req_rd_onchip),
-                    ),
+                    *rd_tag_step_stmts,
                     If(rd_cmd_fire & ~rd_last_fire,
                         rd_flight_cnt.eq(rd_flight_cnt + 1),
                     ).Elif(~rd_cmd_fire & rd_last_fire & (rd_flight_cnt != 0),
