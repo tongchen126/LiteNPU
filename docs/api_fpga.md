@@ -14,7 +14,7 @@ Everything here is board-independent. A target never imports the compiler, runti
 they never import a target; the only interface between the two halves is the LiteX output directory
 (`csr.csv`, `soc.json`, `hw_manifest.json`).
 
-> **Project status:** Phases P1–P9 are committed (P1 `4dcd0dc` … P9 `c5d2920`); Phase 10 cleanup (P10.S1) and documentation closeout (P10.S2) are complete and staged for the final Phase 10 commit of this refactor series; final phase-exit verification (`V-STATIC-P10`/`V-SIM-P10`/`PERF-P10`) and the Phase 10 commit remain integrator-owned (see git history and phase reports; no P10 commit hash is claimed here). This guide covers the current v6-only hardware integration contract; current tree counts are 180 root `test/test_*.py`, 42 `driver/common/*.c`, 11 generated artifacts (`GENERATED_RELS=11`, including `adapters/onnxruntime/_ep_context_gen.py` and adapter-local `adapters/onnxruntime/_ep_context_gen.h`), 22 baseline entries, and `check_layers.py` `PASS: findings=98 baselined=98 non_baselined=0`. Hardware-config manifests use the canonical 23-field `HW_CONFIG_MANIFEST_KEYS` mapping (`serialize_hw_config_manifest`/`load_hw_config_from_dir`, legacy aliases preserved, malformed values rejected). Ownership/runtime/operator guard contracts and the P10.S1 dead-code/rule-dedup audit are in [`operator_support.md`](operator_support.md) §6, [`verification_guide.md`](verification_guide.md), and [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md). Verification is host/software-only; board-level hardware testing is out of scope and not claimed.
+> **Project status:** Phases P1–P9 are committed (P1 `4dcd0dc` … P9 `c5d2920`); Phase 10 cleanup (P10.S1) and documentation closeout (P10.S2) are complete and staged for the final Phase 10 commit of this refactor series; final phase-exit verification (`V-STATIC-P10`/`V-SIM-P10`/`PERF-P10`) and the Phase 10 commit remain integrator-owned (see git history and phase reports; no P10 commit hash is claimed here). This guide covers the current v6-only hardware integration contract; current tree counts are 193 root `test/test_*.py`, 42 `driver/common/*.c`, 11 generated artifacts (`GENERATED_RELS=11`, including `adapters/onnxruntime/_ep_context_gen.py` and adapter-local `adapters/onnxruntime/_ep_context_gen.h`), 22 baseline entries, and `check_layers.py` `PASS: findings=98 baselined=98 non_baselined=0`. Hardware-config manifests use the canonical 23-field `HW_CONFIG_MANIFEST_KEYS` mapping (`serialize_hw_config_manifest`/`load_hw_config_from_dir`, legacy aliases preserved, malformed values rejected). Ownership/runtime/operator guard contracts and the P10.S1 dead-code/rule-dedup audit are in [`operator_support.md`](operator_support.md) §6, [`verification_guide.md`](verification_guide.md), and [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md). Verification is host/software-only; board-level hardware testing is out of scope and not claimed.
 
 ---
 
@@ -960,3 +960,51 @@ model, tile-padding utilisation and measured end-to-end speedups are in
     Monitor exists, `add_litenpu_sysmon_constants()`; PCIe targets must also use
     `litenpu_pcie_csr_map()`. `test/test_targets_contract.py` elaborates every target and checks the
     resulting artifacts.
+
+---
+
+## 10. HBM Parameterization Audit & Future Target-Local Bring-Up Checklist
+
+**Status:** **`NOT_YET_IMPLEMENTED / FUTURE_TARGET_LOCAL`** — no HBM board target, HBM IP wrapper, or
+HBM silicon validation exists in this tree. The read-only Stage PF4 (`L5.1`) audit
+(`test/test_pf4_l5_1_hbm_parameterization_audit.py`) verifies what the generic RTL, SoC bridges, and
+driver/UAPI already parameterize cleanly for future multi-channel / HBM targets, and records the
+remaining architectural boundaries honestly.
+
+### 10.1 Motivation: Live Single-Channel DDR4 Saturation (RK-XCKU5P Build-B)
+
+Live silicon measurements on AliExpress RK-XCKU5P (`XCKU5P-FFVB676-2-I`, single 32-bit DDR4 MIG
+channel, `2048 MiB`, `256-bit` AXI, 2× `FULL` cores @ `200 MHz` NPU / `100 MHz` sys,
+`hw_config_id=0xa8404980`, PCIe Gen3 x1 downgraded link) running Qwen3.5-0.8B (`P32`: 32 prompt +
+32 generated tokens, 96 fused islands, 186 offloaded W4A8 projections) demonstrate why multi-channel
+or HBM bandwidth is the next scaling lever:
+
+| Build-B run (`qwen35_base`, `bs32`, `P32`) | Mean HW cycles/run | DMA stall ratio | TTFT (median) | Decode (median) | PCIe H2C bytes/run |
+|---|---:|---:|---:|---:|---:|
+| `1-core` (`buildB_base_1c_bs32_P32`) | 614.8M | **39.43%** (`~39.4%`) | 644.99 ms (`49.61 tok/s`) | 140.42 ms/tok (`7.12 tok/s`) | 38.2 MB |
+| `2-core` (`buildB_base_2c_bs32_P32`) | 1,219.3M | **68.85%** (`~68.8%–68.9%`) | 831.15 ms (`38.50 tok/s`) | 147.20 ms/tok (`6.79 tok/s`) | 50.8 MB (+33%) |
+
+Once Build-B's pipelined DMA issue, contiguous cross-row coalescing, and triple-buffered K-prefetch
+cut single-core DMA stalls from `73.04%` (Build-0) and `62.63%` (Build-A) down to `39.43%`, one core
+already approaches the streaming ceiling of a single 32-bit DDR4 channel; activating the second core
+pushes per-core stall ratio to `68.85%` (`68.74%` on `pf1_full_2c`) and regresses end-to-end
+throughput.
+
+### 10.2 Verified Generic Parameterization & Honest Boundaries
+
+| Pillar | Verified Ready (Read-Only Audit) | Honest Boundaries / Current Gaps |
+|---|---|---|
+| **1. AXI4 Address Width (`32..64-bit`)** | `TensorDMAAXI` (`frontend/dma.py`), `LiteNPUAXIClockDomainCrossing` (`soc/integration.py`), `TileEngine`, `CommandRingCSR`, and `HardwareConfig` elaborate cleanly across `phys_addr_width ∈ {32, 36, 40, 48, 64}` at `data_width=256` with zero 32-bit address truncation, 4 KiB burst splitting (`128` beats/page, `AxLEN <= 127`), 64-bit `BASE_REG[0..7]` / `ring_base` / `vram_bytes` CSRs, and verified sync-read BRAM FIFOs (`async_read=False`). | Per-`TILE` descriptor operand fields (`in_base`, `weight_base`, `epi_base`, `out_base`, `in2_base`, `in2_stride`) are 32-bit offsets relative to 64-bit `BASE_REG[space]` (a single `BASE_REG` window spans `4 GiB`; larger spans rebase via `OP_SET_BASE`). `TensorDMAAXI` emits single-ID (`ID=0`) AXI4 bursts (`<= 256` beats), whereas HBM2 pseudo-channels use AXI3 (`<= 16` beats), requiring a target-local AXI4→AXI3 converter. `dma_phys_offset` is a 64-bit SoC/manifest constant, not a live MMIO CSR. |
+| **2. PCIe Bridge + Width Conversion** | `VRAMDMAAXIBridge` (`soc/pcie_bridge.py`) enforces the fixed `128-bit` (16 B alignment) PCIe DMA contract with full 64-bit `h2c`/`c2h` base CSRs (`address_width` `32..64`) and sync-read BRAM FIFOs, bridging cleanly to `256-bit` memory fabrics via `AXIUpConverter(merge_bursts=True)`. | `h2c_length`/`c2h_length` are 32-bit per-batch CSRs (kernel `npu_pci.c` already chunks multi-GiB transfers into `256 MiB` windows). A single host bridge must connect through an HBM lateral switch or target-local multi-PC ingress demux on multi-channel HBM boards. |
+| **3. `>4 GiB` BO & 64-Bit Software/UAPI** | Public C11 API (`litenpu.h`, `litenpu_hw_info.h`), kernel UAPI v4 (`driver/kernel/include/uapi/litenpu.h`), freestanding `litenpu_reloc_binding.h` (`OP_SET_BASE` width64), `npu_mem.c` pool allocator, `npu_pci.c` H2C/C2H 64-bit CSR programming, and `mock://` sparse slabs preserve full `uint64_t` sizes/offsets/addresses (`>4 GiB` / `8 GiB` verified by C99 probe with zero wrap). | `spec/plan_contract.json` caps a single `.pkg.bin` `CONSTANTS` section at `2 GiB` (`max_constants_bytes`), and `litenpu_io_info_t.arena_offset`/`byte_size` are `uint32_t` (`>4 GiB` workloads span multiple BOs/packages/contexts). Kernel `npu_pci.c` manages one contiguous VRAM pool with no per-HBM-pseudo-channel partitioning or affinity API. Real silicon `>4 GiB` BO DMA is untested (RK-XCKU5P has 2 GiB DDR4). |
+| **4. Generic-Layer Purity** | `core/`, `frontend/`, `compiler/`, `driver/common/`, and `adapters/` contain zero board-name, HBM, Xilinx MIG, UltraScale, or 7-Series hardcoded conditionals (and `TensorDMAAXI` has zero `LiteDRAM` references). | Keep all vendor HBM IP, AXI4→AXI3 protocol conversion, SLR floorplanning, and multi-PC channel routing strictly inside future `targets/<board>_hbm*.py` modules. |
+
+### 10.3 Future Target-Local HBM Bring-Up Gate Checklist (`NOT_YET_IMPLEMENTED / FUTURE_TARGET_LOCAL`)
+
+Every item below is **future target-local work** and is **not implemented or claimed** today:
+
+1. **Target-local `256-bit` AXI4→AXI3 HBM pseudo-channel adapter (`targets/`)** — status: `NOT_YET_IMPLEMENTED / FUTURE_TARGET_LOCAL`. Instantiate vendor HBM2/HBM2E IP + per-PC AXI4-to-AXI3 burst splitters (`AxLEN <= 15` / `<= 16` beats per transaction), APB initialization/calibration, and `LiteNPUAXIClockDomainCrossing` (`bram_fifo=True`, `async_read=False`).
+2. **Per-core multi-channel HBM port assignment (`targets/`)** — status: `NOT_YET_IMPLEMENTED / FUTURE_TARGET_LOCAL`. Wire each `LiteNPUCore`'s `256-bit` `m_axi` to an independent HBM pseudo-channel (or dedicated weight/activation PC pair) so `2..N` cores scale without sharing one 32-bit DDR channel.
+3. **Host PCIe `VRAMDMAAXIBridge` (`128-bit`) → `AXIUpConverter` (`128→256`) → HBM ingress path (`targets/`)** — status: `NOT_YET_IMPLEMENTED / FUTURE_TARGET_LOCAL`. Connect the host DMA bridge into an HBM lateral-switch-capable PC (or target-local router) while preserving 16-byte PCIe alignment and 64-bit `h2c`/`c2h` addressing.
+4. **Vivado HBM IP timing, SLR floorplanning, and power/thermal closure** — status: `NOT_YET_IMPLEMENTED / FUTURE_TARGET_LOCAL`. Achieve `WNS >= 0`, `TNS = 0`, clean CDC constraints, and thermal validation on a physical HBM FPGA board.
+5. **Real silicon `>4 GiB` BO & multi-channel multi-core scaling verification** — status: `NOT_YET_IMPLEMENTED / FUTURE_TARGET_LOCAL`. Validate `>4 GiB` BO allocation/DMA, `OP_SET_BASE` 64-bit addressing above `0x1_0000_0000`, and multi-core stall reduction on live HBM silicon (plus an ADR-gated driver/UAPI review if NUMA/per-PC BO placement affinity is needed).

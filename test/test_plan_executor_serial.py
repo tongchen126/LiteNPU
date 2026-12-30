@@ -2426,7 +2426,12 @@ class TestPlanExecutorSerialPhase5Production(unittest.TestCase):
 
     def test_15_padded_row_reshape_compaction_ddr_and_onchip_0ulp(self) -> None:
         """D1 regression: explicit padded-row reshape compaction executes 0-ULP on DDR + ONCHIP."""
-        from litenpu.common import LayerFlags
+        from litenpu.common import (
+            LAYER_SPACE_IN_ONCHIP,
+            LAYER_SPACE_IN2_ONCHIP,
+            LAYER_SPACE_OUT_ONCHIP,
+            LayerFlags,
+        )
         from test.test_identity_layout_folding import (
             _flatten_layer,
             _gemm_layer,
@@ -2504,9 +2509,10 @@ class TestPlanExecutorSerialPhase5Production(unittest.TestCase):
         self.assertEqual(fields["expected_match"], "1")
         self.assertEqual(fields["mismatch_count"], "0")
 
-        # Same plan with slot-4 activation descriptors marked ONCHIP: the non-identity
-        # CPU reshape step must demote the slot to host-accessible DDR and still execute
-        # the compaction 0-ULP (never be skipped as a pure alias).
+        # Same plan with slot-4 activation descriptors marked ONCHIP:
+        # 1) Legacy 6-slot plan (templates still SPACE_ARENA, no explicit ONCHIP OpRecord
+        #    flags): the C runtime retains host-access demotion of slot 4 to DDR and
+        #    executes the non-identity compaction 0-ULP (never skipped as a pure alias).
         cfg_onchip = HardwareConfig(
             features=HWFeature.CORE_BASE, onchip_arena_bytes=64 * 1024,
         )
@@ -2524,21 +2530,6 @@ class TestPlanExecutorSerialPhase5Production(unittest.TestCase):
         ps.validate_plan(onchip_plan)
         onchip_pkg = ps.build_v6_package(onchip_plan)
         ps.parse_v6_package(onchip_pkg)
-        emu_on = GoldenTileEmulator(onchip_pkg, hw_config=cfg_onchip)
-        emu_on_out = np.asarray(
-            emu_on.run(np.frombuffer(input_bytes, dtype=np.int8)), dtype=np.int8,
-        ).reshape(-1).view(np.uint8).tobytes()
-        self.assertEqual(emu_on_out, expected)
-        mp_on = run_mock_plan(
-            onchip_pkg,
-            np.frombuffer(input_bytes, dtype=np.int8),
-            hw_config=cfg_onchip,
-            force_serial=True,
-        )
-        self.assertEqual(
-            np.asarray(mp_on.output, dtype=np.int8).reshape(-1).view(np.uint8).tobytes(),
-            expected,
-        )
         fields, _ = run_phase5_exec_probe(
             self.probe,
             onchip_pkg,
@@ -2549,6 +2540,58 @@ class TestPlanExecutorSerialPhase5Production(unittest.TestCase):
         )
         self.assertEqual(fields["expected_match"], "1")
         self.assertEqual(fields["mismatch_count"], "0")
+
+        # 2) ADR-0026 explicit-ONCHIP plan (OpRecords patched with matching
+        #    LAYER_SPACE_*_ONCHIP flags on every slot-4 operand): GoldenTileEmulator
+        #    and MockPlanRuntime validate and execute the compaction 0-ULP, while the
+        #    PF1.R C runtime deterministically rejects a non-pure-HW CPU reshape step
+        #    touching an explicitly committed ONCHIP slot 4.
+        const_hdr = pp.unpack_constants_header(plan.constants)
+        op_off = int(const_hdr.op_records_offset)
+        op_sz = int(const_hdr.op_records_size)
+        orig_ops = pp.unpack_op_records(plan.constants[op_off : op_off + op_sz])
+        patched_ops = []
+        for rec in orig_ops:
+            out_dt = int(rec.out_dtype)
+            if int(rec.input_slot) == 4:
+                out_dt |= int(LAYER_SPACE_IN_ONCHIP)
+            if int(rec.input2_slot) == 4:
+                out_dt |= int(LAYER_SPACE_IN2_ONCHIP)
+            if int(rec.output_slot) == 4:
+                out_dt |= int(LAYER_SPACE_OUT_ONCHIP)
+            patched_ops.append(replace(rec, out_dtype=out_dt))
+        patched_const = bytearray(plan.constants)
+        patched_const[op_off : op_off + op_sz] = pp.pack_op_records(patched_ops)
+        explicit_onchip_plan = replace(
+            onchip_plan, constants=bytes(patched_const),
+        )
+        ps.validate_plan(explicit_onchip_plan)
+        explicit_onchip_pkg = ps.build_v6_package(explicit_onchip_plan)
+        ps.parse_v6_package(explicit_onchip_pkg)
+        emu_on = GoldenTileEmulator(explicit_onchip_pkg, hw_config=cfg_onchip)
+        emu_on_out = np.asarray(
+            emu_on.run(np.frombuffer(input_bytes, dtype=np.int8)), dtype=np.int8,
+        ).reshape(-1).view(np.uint8).tobytes()
+        self.assertEqual(emu_on_out, expected)
+        mp_on = run_mock_plan(
+            explicit_onchip_pkg,
+            np.frombuffer(input_bytes, dtype=np.int8),
+            hw_config=cfg_onchip,
+            force_serial=True,
+        )
+        self.assertEqual(
+            np.asarray(mp_on.output, dtype=np.int8).reshape(-1).view(np.uint8).tobytes(),
+            expected,
+        )
+        rej_fields, _ = run_phase5_exec_probe(
+            self.probe,
+            explicit_onchip_pkg,
+            geom_fields=geom_fields_from_hw_geometry(serialized2.hw_geometry),
+            features=int(cfg_onchip.feature_mask),
+            mode="reject",
+            expect_rc=int(ps.LP_ERR_UNSUPPORTED_OP),
+        )
+        self.assertEqual(rej_fields["result"], "PASS")
 
     def test_16_bert_onchip_mockplan_and_c_mock_0ulp(self) -> None:
         """D2 regression: BERT ONCHIP plan is 0-ULP in emulator, mockplan and C mock."""

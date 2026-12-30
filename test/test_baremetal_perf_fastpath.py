@@ -344,7 +344,37 @@ int main(void)
         return 1;
     }
 
-    /* All-null-host run still issues one call/fence and skips cache maintenance. */
+    /* Same-slot all-null-host run coalesces to one range, issues one fence, and skips cache maintenance. */
+    litenpu_range_sync_plan_reset(&plan);
+    plan.ranges[0].bo = &bo_null;
+    plan.ranges[0].offset_bytes = 0ULL;
+    plan.ranges[0].size_bytes = 128ULL;
+    plan.ranges[0].dir = (uint32_t)LITENPU_SYNC_TO_DEV;
+    plan.ranges[0].slot = 0u;
+    plan.ranges[1].bo = &bo_null;
+    plan.ranges[1].offset_bytes = 128ULL;
+    plan.ranges[1].size_bytes = 64ULL;
+    plan.ranges[1].dir = (uint32_t)LITENPU_SYNC_TO_DEV;
+    plan.ranges[1].slot = 0u;
+    plan.range_count_before = 2ULL;
+    plan.count = 2u;
+    reset_counts();
+    rc = litenpu_range_sync_plan_execute(&plan, &metrics);
+    printf("NULLONLY rc=%d calls=%llu bytes=%llu ranges=%llu dcache=%u clean=%u l2=%u fence=%u\n",
+           rc,
+           (unsigned long long)metrics.bo_sync_calls,
+           (unsigned long long)metrics.bytes_synced,
+           (unsigned long long)metrics.range_count_after,
+           (unsigned)g_flush_dcache, (unsigned)g_clean_range,
+           (unsigned)g_l2_flush, (unsigned)g_fence);
+    if (rc != LITENPU_OK || metrics.bytes_synced != 192ULL ||
+        metrics.range_count_after != 1ULL || g_flush_dcache != 0u ||
+        g_clean_range != 0u || g_l2_flush != 0u || g_fence == 0u) {
+        printf("FAIL NULLONLY\n");
+        return 1;
+    }
+
+    /* Cross-slot adjacent ranges on one NULL-host BO must not coalesce (Stage 2A non-aliasing). */
     litenpu_range_sync_plan_reset(&plan);
     plan.ranges[0].bo = &bo_null;
     plan.ranges[0].offset_bytes = 0ULL;
@@ -360,16 +390,17 @@ int main(void)
     plan.count = 2u;
     reset_counts();
     rc = litenpu_range_sync_plan_execute(&plan, &metrics);
-    printf("NULLONLY rc=%d calls=%llu bytes=%llu ranges=%llu dcache=%u clean=%u l2=%u fence=%u\n",
+    printf("NULLXSLOT rc=%d calls=%llu bytes=%llu ranges=%llu dcache=%u clean=%u l2=%u fence=%u\n",
            rc,
            (unsigned long long)metrics.bo_sync_calls,
            (unsigned long long)metrics.bytes_synced,
            (unsigned long long)metrics.range_count_after,
            (unsigned)g_flush_dcache, (unsigned)g_clean_range,
            (unsigned)g_l2_flush, (unsigned)g_fence);
-    if (rc != LITENPU_OK || metrics.bytes_synced != 192ULL ||
-        metrics.range_count_after != 1ULL || g_fence == 0u) {
-        printf("FAIL NULLONLY\n");
+    if (rc != LITENPU_OK || metrics.range_count_after != 2ULL ||
+        metrics.bytes_synced != 192ULL || g_flush_dcache != 0u ||
+        g_clean_range != 0u || g_l2_flush != 0u || g_fence == 0u) {
+        printf("FAIL NULLXSLOT\n");
         return 1;
     }
     printf("PASS\n");

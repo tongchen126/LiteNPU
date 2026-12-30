@@ -2,7 +2,7 @@
 
 Use this guide to pick the smallest `--features` mask for a model family, see which architectures are verified bit-exact in host-tier checks, and check expected throughput on the reference `16×16 @ 133 MHz` array.
 
-Every supported row below has a compact ONNX proxy in [`test/model_matrix/`](../test/model_matrix/README.md) compiled for that mask and checked bit-for-bit across the canonical v6 host software tiers (`ir`, `emulator`, `mockplan`; see §2/§5 for the historical Phase 4 sweep record), extending the architecture study in local `doc/20261211_edge_model_feature_matrix.md` (not shipped in public checkouts). Phases P1–P9 are committed (P1 `4dcd0dc`, P2 `141e6cf`, P3 `3671062`, P4 `45b2a1b`, P5 `6fea21c`, P6 `81be8df`, P7 `2e5d7ab`, P8 `b785924`, P9 `c5d2920`); Phase 10 cleanup (P10.S1) and documentation closeout (P10.S2) are complete and staged for the final Phase 10 commit of this refactor series; final phase-exit verification and the Phase 10 commit remain integrator-owned (see git history and phase reports; no P10 commit hash is claimed here). Current tree: 180 root `test/test_*.py`, 22 baseline entries, `check_layers.py` `PASS: findings=98 baselined=98 non_baselined=0`; see [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md). RTL and board evidence is not claimed (software-stack verification is host-only).
+Every supported row below has a compact ONNX proxy in [`test/model_matrix/`](../test/model_matrix/README.md) compiled for that mask and checked bit-for-bit across the canonical v6 host software tiers (`ir`, `emulator`, `mockplan`; see §2/§5 for the historical Phase 4 sweep record), extending the architecture study in local `doc/20261211_edge_model_feature_matrix.md` (not shipped in public checkouts). Phases P1–P9 are committed (P1 `4dcd0dc`, P2 `141e6cf`, P3 `3671062`, P4 `45b2a1b`, P5 `6fea21c`, P6 `81be8df`, P7 `2e5d7ab`, P8 `b785924`, P9 `c5d2920`); Phase 10 cleanup (P10.S1) and documentation closeout (P10.S2) are complete and staged for the final Phase 10 commit of this refactor series; final phase-exit verification and the Phase 10 commit remain integrator-owned (see git history and phase reports; no P10 commit hash is claimed here). Current tree: 193 root `test/test_*.py`, 22 baseline entries, `check_layers.py` `PASS: findings=98 baselined=98 non_baselined=0`; see [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md). RTL and board evidence is not claimed (software-stack verification is host-only).
 
 > **Note on model accuracy:** A verified row means the architecture's ops map to hardware and run bit-exact—not that every INT8/W4 checkpoint or quantization recipe will meet your task accuracy target.
 
@@ -78,7 +78,7 @@ export/lowering detail, not a new feature bit.
 > `build/refactor/P4/WP5C/full/report.json` (one existing documented opt-in
 > `LITENPU_MATRIX_SIM` skip remains). `mockplan` implements full CPU/layout opcode coverage;
 > truly unknown/unsupported opcodes fail loudly rather than silently skipping. RTL and
-> hardware/board evidence is out of scope and not claimed. Current tree: 180 root
+> hardware/board evidence is out of scope and not claimed. Current tree: 193 root
 > `test/test_*.py`; Phase 10 cleanup (P10.S1) and documentation closeout (P10.S2) complete and staged for the final Phase 10 commit (final phase-exit verification integrator-owned; see
 > [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md)).
 
@@ -232,7 +232,7 @@ the two must not be conflated.
     `QUANTIZE_INPUT`/`DEQUANTIZE_OUTPUT`; truly unknown/unsupported opcodes fail loudly
     (`MockPlanUnsupportedError`), never silently skip. Independent Phase 4 verification PASSED
     (`build/refactor/verify/P4/`); this section records that historical Phase 4 tree, not the
-    later Phase 5–10 suite counts. Current tree has 180 root `test/test_*.py` files and one
+    later Phase 5–10 suite counts. Current tree has 193 root `test/test_*.py` files and one
     documented opt-in `LITENPU_MATRIX_SIM` skip; later phases preserved the frozen
     v6/golden/emulator bytes and revalidated required-5 3-tier 0-ULP (see
     [`software_stack_cleanup_audit.md`](software_stack_cleanup_audit.md)).

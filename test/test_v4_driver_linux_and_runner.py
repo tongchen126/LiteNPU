@@ -3222,17 +3222,23 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                 continue
             sym_type = parts[-2] if len(parts) >= 2 else ""
             sym_name = parts[-1]
-            if sym_type == "A" and sym_name == "LITENPU_1.0":
+            if sym_type == "A" and sym_name in ("LITENPU_1.0", "LITENPU_1.1"):
                 continue
-            self.assertTrue(
-                sym_name.endswith("@@LITENPU_1.0"),
-                f"Unexpected unversioned/foreign symbol exported in liblitenpu.so: {raw_line}",
-            )
-            base_sym = sym_name[: -len("@@LITENPU_1.0")]
-            self.assertIsNone(
-                forbidden_re.search(base_sym),
-                f"Forbidden internal symbol leaked in liblitenpu.so: {base_sym}",
-            )
+            if sym_name.endswith("@@LITENPU_1.0"):
+                base_sym = sym_name[: -len("@@LITENPU_1.0")]
+            elif sym_name.endswith("@@LITENPU_1.1"):
+                base_sym = sym_name[: -len("@@LITENPU_1.1")]
+            else:
+                self.fail(
+                    f"Unexpected unversioned/foreign symbol exported in liblitenpu.so: {raw_line}"
+                )
+            # `litenpu_bo_subview` is an intentional public ABI v1.1 symbol (Stage 1);
+            # keep `forbidden_re` strict for every other symbol.
+            if not (sym_name.endswith("@@LITENPU_1.1") and base_sym == "litenpu_bo_subview"):
+                self.assertIsNone(
+                    forbidden_re.search(base_sym),
+                    f"Forbidden internal symbol leaked in liblitenpu.so: {base_sym}",
+                )
             exported_syms.add(base_sym)
 
         self.assertEqual(
@@ -5523,19 +5529,37 @@ static void check_delegate_uri_policy(
     litenpu_delegate_destroy(dlg);
     dlg = NULL;
 
-    /* 4. LITENPU_ALLOW_MOCK_FALLBACK=1 enables mock:// fallback when no HW device exists. */
-    unsetenv("LITENPU_DEVICE_URI");
-    setenv("LITENPU_ALLOW_MOCK_FALLBACK", "1", 1);
-    rc = litenpu_delegate_init(NULL, pkg4, pkg4_sz, NULL, &dlg);
-    assert(rc == LITENPU_OK && dlg != NULL);
-    memset(out_fp, 0, sizeof(out_fp));
-    memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
-    assert(litenpu_delegate_execute(dlg, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats) ==
-           LITENPU_OK);
-    check_stats("delegate_fallback", &stats);
-    check_bytes_exact("delegate_fallback", out_fp, exp_fp_logical, sizeof(out_fp));
-    litenpu_delegate_destroy(dlg);
-    dlg = NULL;
+    /* 4. LITENPU_ALLOW_MOCK_FALLBACK=1 enables mock:// fallback when no HW device exists;
+     * when live npu:// HW is present, live npu:// takes priority over silent mock:// fallback. */
+    {
+        litenpu_device_t *probe_hw = NULL;
+        int has_live_hw = (litenpu_open_uri("npu://", NULL, &probe_hw) == LITENPU_OK &&
+                           probe_hw != NULL);
+        if (probe_hw != NULL) {
+            litenpu_close(probe_hw);
+            probe_hw = NULL;
+        }
+        unsetenv("LITENPU_DEVICE_URI");
+        setenv("LITENPU_ALLOW_MOCK_FALLBACK", "1", 1);
+        rc = litenpu_delegate_init(NULL, pkg4, pkg4_sz, NULL, &dlg);
+        if (!has_live_hw) {
+            assert(rc == LITENPU_OK && dlg != NULL);
+            memset(out_fp, 0, sizeof(out_fp));
+            memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+            assert(litenpu_delegate_execute(dlg, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats) ==
+                   LITENPU_OK);
+            check_stats("delegate_fallback", &stats);
+            check_bytes_exact("delegate_fallback", out_fp, exp_fp_logical, sizeof(out_fp));
+        } else {
+            assert((rc == LITENPU_OK && dlg != NULL) ||
+                   ((rc == LITENPU_ERR_HW_CAPS_MISMATCH ||
+                     rc == LITENPU_ERR_BAD_PACKAGE) && dlg == NULL));
+        }
+        if (dlg != NULL) {
+            litenpu_delegate_destroy(dlg);
+            dlg = NULL;
+        }
+    }
 
     unsetenv("LITENPU_ALLOW_MOCK_FALLBACK");
 }

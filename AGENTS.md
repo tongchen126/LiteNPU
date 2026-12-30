@@ -65,7 +65,7 @@
 8. **Refactor Program Status (P1–P10)**:
    - Phases P1–P9 are committed: P1 `4dcd0dc`, P2 `141e6cf`, P3 `3671062`, P4 `45b2a1b`, P5 `6fea21c`, P6 `81be8df`, P7 `2e5d7ab`, P8 `b785924`, P9 `c5d2920`. Phase 10 cleanup (P10.S1 guard/test/dead-code/rule-dedup) and documentation closeout (P10.S2) are complete and staged for the final Phase 10 commit of this refactor series; final phase-exit verification (`V-STATIC-P10`/`V-SIM-P10`/`PERF-P10`) and the Phase 10 commit remain integrator-owned (see git history and phase reports; no P10 commit hash is claimed here).
    - P10.S1 audit summary: dual-reviewed removal of zero-caller C/header/fixture and Python/harness/test dead code, dead `tools/check_layers.py` aliases/helpers, `tools/capture_baseline.py` duplicate fallback, and consolidation of repeated guard scans (canonical cached architecture gate + one CLI smoke, pure-data `test/harness/contract_literals.py`, shared C comment/string stripper, cached ownership/operator real-repo payloads, explicit targets-contract skip policy). Actual net change was −639 LOC (tracked-only −898 + new 259-line pure-data module) vs the plan estimate −1,500～−2,300; reasons and exact per-item kept/rejected dispositions are in [`docs/software_stack_cleanup_audit.md`](docs/software_stack_cleanup_audit.md).
-   - Current tree counts: 180 root `test/test_*.py`; 42 `driver/common/*.c`; informational raw `stride|STRIDED|PAD64` grep 25/42; profiling source-pattern audit 27 patterns across 9 files; 11 generated artifacts (`GENERATED_RELS=11`, including `adapters/onnxruntime/_ep_context_gen.py` and adapter-local `adapters/onnxruntime/_ep_context_gen.h`); `tools/architecture_baseline.json` 22 entries; `python3 tools/check_layers.py` `PASS: findings=98 baselined=98 non_baselined=0`; `python3 tools/gen_contracts.py --check` `Contract check OK`.
+   - Current tree counts: 193 root `test/test_*.py`; 42 `driver/common/*.c`; informational raw `stride|STRIDED|PAD64` grep 25/42; profiling source-pattern audit 27 patterns across 9 files; 11 generated artifacts (`GENERATED_RELS=11`, including `adapters/onnxruntime/_ep_context_gen.py` and adapter-local `adapters/onnxruntime/_ep_context_gen.h`); `tools/architecture_baseline.json` 22 entries; `python3 tools/check_layers.py` `PASS: findings=98 baselined=98 non_baselined=0`; `python3 tools/gen_contracts.py --check` `Contract check OK`.
 
 ---
 
@@ -180,7 +180,7 @@ LiteNPU/                                    # Package root (`import litenpu`)
     ├── model_matrix/                       # Feature-compatibility matrix (v6 3-tier verifier/runner/tests)
     ├── profiling/                          # Static structural/catalog/adapter/bare-metal profiling helpers
     ├── c_fixtures/                         # C11 ABI layout checks, mock LiteX headers, Phase 3A/4 v6 loader & mock-CommandRing probes
-    └── test_*.py                           # 180 canonical unittest suites (v6 ABI/compiler/oracle/loader/harness, runtime/ownership/operator guards, kernel/UAPI, RTL/DMA/SoC/E2E; see test/README.md index)
+    └── test_*.py                           # 193 canonical unittest suites (v6 ABI/compiler/oracle/loader/harness, runtime/ownership/operator guards, kernel/UAPI, RTL/DMA/SoC/E2E; see test/README.md index)
 ```
 
 ---

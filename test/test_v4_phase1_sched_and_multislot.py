@@ -359,7 +359,8 @@ _BAREMETAL_STATIC_C = r"""
 #define BM_EXPECT_JOB_SLOTS          32u
 #define BM_EXPECT_DEF_QUEUE_CAP      4u
 #define BM_EXPECT_DEF_DESC_CAP       0u
-#define BM_POOL_BUDGET_BYTES         16384u
+/* 16384u -> 20480u covers +1,248 B (17,632 B actual) Stage 1/2A/2B resident-BO mem_ext_ops, subview, and CommandRing v2 baremetal device fields while preserving a strict 20 KiB static pool ceiling. */
+#define BM_POOL_BUDGET_BYTES         20480u
 #define BM_WAIT_TIMEOUT_MS           1000u
 #define BM_POLL_SPIN_LIMIT           1000000u
 #define BM_MOCK_URI                  "mock://?cores=1&features=0xf&onchip_kb=0"

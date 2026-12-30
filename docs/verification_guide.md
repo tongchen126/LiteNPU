@@ -14,7 +14,7 @@ test is run or claimed).
 > cleanup (P10.S1 guard/test/dead-code/rule-dedup cleanup) and documentation closeout (P10.S2) are
 > complete and staged for the final Phase 10 commit of this refactor series; final phase-exit
 > verification (`V-STATIC-P10`/`V-SIM-P10`/`PERF-P10`) and the Phase 10 commit remain integrator-owned
-> (see git history and phase reports; no P10 commit hash is claimed here). Current tree: 180 root
+> (see git history and phase reports; no P10 commit hash is claimed here). Current tree: 193 root
 > `test/test_*.py`, 42 `driver/common/*.c`, raw `stride|STRIDED|PAD64` grep 25/42
 > (informational), profiling source-pattern audit 27 patterns across 9 files, 11 generated
 > artifacts (`GENERATED_RELS=11`, including `adapters/onnxruntime/_ep_context_gen.py` and
@@ -647,7 +647,7 @@ reports under `build/refactor/verify/P7/`; host-only, no board/hardware tests):
   `test_kernel_graph_cache.py`, `test_batch_flags_spread_group.py`,
   `test_batch_group_submission.py`, `test_mf22_kernel_queue.py`, `test_mf23_backend_kernel.py`,
   `test_mf23_runtime_session.py`, `test_baremetal_range_cache.py`, `test_baremetal_demo_mf25.py`)
-  plus extended contract/kernel/runtime suites; current tree root count is **180
+  plus extended contract/kernel/runtime suites; current tree root count is **193
   `test/test_*.py`** (including 13 Phase 7 suites, the 11 later performance/hardening suites,
   2 Phase 2 validator/loader suites, the P8.S7/P8.S8 `test_operator_registry.py`
   operator-registry parity/manual-mirror suite, and the RF-F1 regression
@@ -710,7 +710,7 @@ P10.S1 consolidates repeated guard/rule test scans without weakening fail-closed
 * **Test economy:** ownership/operator registry suites cache immutable real-repo
   `ownership_metrics` payloads test-locally (keyed by resolved repo root + stage, returning deep
   copies; synthetic temp roots are never cached) and retain one real P10.S1 CLI gate plus all
-  synthetic stage/tamper/threshold/CLI rc=1/rc=2 tests. Current-tree root test file count is 180
+  synthetic stage/tamper/threshold/CLI rc=1/rc=2 tests. Current-tree root test file count is 193
   (117 at P10.S1);
   `tools/check_layers.py` remains `PASS: findings=98 baselined=98 non_baselined=0` with 22
   baseline entries (no added exceptions).

@@ -744,13 +744,31 @@ int main(int argc, char **argv)
                 stride_in != NULL && stride_out != NULL, "allocate output buffers");
 
     /* Verify -DLITENPU_PROFILE_BAREMETAL=0 keeps Linux env var lookup active in delegate init. */
-    (void)unsetenv(PROBE_ENV_DEVICE_URI);
-    PROBE_CHECK(setenv(PROBE_ENV_ALLOW_MOCK, PROBE_ENV_TRUE, PROBE_ENV_OVERWRITE) == 0,
-                "setenv allow mock");
-    rc = litenpu_delegate_init(NULL, pkg, pkg_sz, NULL, &dlg);
-    PROBE_CHECK(rc == LITENPU_OK && dlg != NULL, "delegate init env mock fallback");
-    litenpu_delegate_destroy(dlg);
-    dlg = NULL;
+    {
+        litenpu_device_t *probe_hw = NULL;
+        int has_live_hw = (litenpu_open_uri("npu://", NULL, &probe_hw) == LITENPU_OK &&
+                           probe_hw != NULL);
+        if (probe_hw != NULL) {
+            litenpu_close(probe_hw);
+            probe_hw = NULL;
+        }
+        (void)unsetenv(PROBE_ENV_DEVICE_URI);
+        PROBE_CHECK(setenv(PROBE_ENV_ALLOW_MOCK, PROBE_ENV_TRUE, PROBE_ENV_OVERWRITE) == 0,
+                    "setenv allow mock");
+        rc = litenpu_delegate_init(NULL, pkg, pkg_sz, NULL, &dlg);
+        if (!has_live_hw) {
+            PROBE_CHECK(rc == LITENPU_OK && dlg != NULL, "delegate init env mock fallback");
+        } else {
+            PROBE_CHECK((rc == LITENPU_OK && dlg != NULL) ||
+                        ((rc == LITENPU_ERR_HW_CAPS_MISMATCH ||
+                          rc == LITENPU_ERR_BAD_PACKAGE) && dlg == NULL),
+                        "delegate init env mock fallback");
+        }
+        if (dlg != NULL) {
+            litenpu_delegate_destroy(dlg);
+            dlg = NULL;
+        }
+    }
 
     PROBE_CHECK(setenv(PROBE_ENV_ALLOW_MOCK, PROBE_ENV_FALSE, PROBE_ENV_OVERWRITE) == 0,
                 "clear allow mock");

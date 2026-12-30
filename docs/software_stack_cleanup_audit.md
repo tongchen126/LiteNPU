@@ -23,7 +23,7 @@ evidence logs live in the gitignored `build/` tree.
   (OE1), L3/L4 hardware-primitive governance (OE3), dynamic plugins/hooks/callback tables,
   opaque runtime creation API, or mandatory heap allocation. See
   [`operator_support.md`](operator_support.md) §6.
-- **Current tree counts:** 180 root `test/test_*.py` files; 42 `driver/common/*.c` modules;
+- **Current tree counts:** 193 root `test/test_*.py` files; 42 `driver/common/*.c` modules;
   informational raw `stride|STRIDED|PAD64` grep matches 25/42 modules; profiling source-pattern
   audit 27 patterns across 9 files; 11 generated contract artifacts (`GENERATED_RELS=11`,
   adding `adapters/onnxruntime/_ep_context_gen.py` and adapter-local
@@ -326,7 +326,7 @@ target changes).
 
 ## 6. Updated Test / Guard Index
 
-- Root tests: **180** `test/test_*.py` files in the current tree (117 at historical P10.S1;
+- Root tests: **193** `test/test_*.py` files in the current tree (117 at historical P10.S1;
   `test/harness/contract_literals.py` is a test-only helper module, not a root test file, and is
   not exported from `test.harness.__init__`). Full file map and commands are in
   [`../test/README.md`](../test/README.md).
