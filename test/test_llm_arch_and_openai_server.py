@@ -1864,11 +1864,12 @@ class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
                 unregister_exporter(builtin_name)
 
     def test_export_cli_mutual_exclusion_defaults_and_routing(self) -> None:
-        from litenpu.common import HardwareConfig
+        from litenpu.common import HWFeature, HardwareConfig
         from litenpu.software.llm.export import cli as export_cli
         from litenpu.software.llm.export import hf_exporter, onnx_exporter
 
         parser = export_cli.build_export_arg_parser()
+        full_hw = HardwareConfig(features=HWFeature.FULL)
 
         # 1. Reject neither --from-hf nor --from-onnx.
         with contextlib.redirect_stderr(io.StringIO()):
@@ -1899,7 +1900,7 @@ class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
         # 4. Local ONNX file routing & default lm_head_dtype='keep'.
         captured_rw_local: dict[str, Any] = {}
         with (
-            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=full_hw),
             mock.patch.object(
                 onnx_exporter,
                 "download_hf_onnx_llm",
@@ -1925,7 +1926,7 @@ class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
             onnx_file.write_bytes(b"")
             captured_rw_dir: dict[str, Any] = {}
             with (
-                mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+                mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=full_hw),
                 mock.patch.object(
                     onnx_exporter,
                     "download_hf_onnx_llm",
@@ -1953,7 +1954,7 @@ class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
             return dst_dir / "onnx" / "model_q4f16.onnx"
 
         with (
-            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=full_hw),
             mock.patch.object(onnx_exporter, "download_hf_onnx_llm", side_effect=_fake_dl_onnx),
             mock.patch.object(
                 onnx_exporter,
@@ -1976,7 +1977,7 @@ class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
         # 7. Local HF SafeTensors directory routing & default lm_head_dtype='fp16'.
         captured_hf_local: dict[str, Any] = {}
         with (
-            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=full_hw),
             mock.patch.object(
                 hf_exporter,
                 "download_hf_model",
@@ -2003,7 +2004,7 @@ class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
             return dst_dir
 
         with (
-            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=full_hw),
             mock.patch.object(hf_exporter, "download_hf_model", side_effect=_fake_dl_hf),
             mock.patch.object(
                 hf_exporter,
@@ -2022,6 +2023,195 @@ class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
         self.assertEqual(captured_hf_hub["repo_id"], "Qwen/Qwen3.5-0.8B")
         self.assertEqual(captured_hf_hub["lm_head_dtype"], "w4")
 
+    def test_w4_hw_support_fail_fast_rejects_non_lowbit_before_download_or_calib(self) -> None:
+        from litenpu.common import DType, HWFeature, HardwareConfig, serialize_hw_config_manifest
+        from litenpu.software.llm.common.quant_compile import validate_w4_hw_support
+        from litenpu.software.llm.export import cli as export_cli
+        from litenpu.software.llm.export import hf_exporter, onnx_exporter
+
+        vit_hw = HardwareConfig(features=HWFeature.VIT)
+        cnn_hw = HardwareConfig(features=HWFeature.CNN)
+        no_w4_dtype_hw = HardwareConfig(
+            features=HWFeature.FULL,
+            supported_dtypes=(DType.INT8, DType.UINT8),
+        )
+        full_hw = HardwareConfig(features=HWFeature.FULL)
+
+        # Positive check: LOWBIT + INT4/UINT4 passes.
+        validate_w4_hw_support(full_hw)
+
+        # Direct validator rejects non-LOWBIT and missing W4 dtypes with a clear LOWBIT ValueError.
+        for label, bad_hw in (
+            ("VIT", vit_hw),
+            ("CNN", cnn_hw),
+            ("FULL_without_w4_dtype", no_w4_dtype_hw),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError) as cm:
+                    validate_w4_hw_support(bad_hw, hw_dir=Path("build/fake_non_lowbit_hw"))
+                self.assertIn("LOWBIT", str(cm.exception))
+
+        # export_llm_bundle & rewrite_onnx_llm_bundle reject non-LOWBIT before touching files or calibrating.
+        with tempfile.TemporaryDirectory() as tmpd:
+            tmp_root = Path(tmpd)
+            out_hf = tmp_root / "should_not_exist_hf"
+            out_onnx = tmp_root / "should_not_exist_onnx"
+
+            with mock.patch.object(
+                hf_exporter,
+                "calibrate_llm_layers",
+                side_effect=AssertionError("must not calibrate on non-LOWBIT hardware"),
+            ):
+                with self.assertRaises(ValueError) as cm_hf:
+                    hf_exporter.export_llm_bundle(
+                        tmp_root / "missing_hf_dir",
+                        vit_hw,
+                        out_hf,
+                    )
+            self.assertIn("LOWBIT", str(cm_hf.exception))
+            self.assertFalse(out_hf.exists())
+
+            with mock.patch.object(
+                onnx_exporter,
+                "_calibrate_via_ort_taps",
+                side_effect=AssertionError("must not calibrate on non-LOWBIT hardware"),
+            ):
+                with self.assertRaises(ValueError) as cm_onnx:
+                    onnx_exporter.rewrite_onnx_llm_bundle(
+                        tmp_root / "missing_model.onnx",
+                        vit_hw,
+                        out_onnx,
+                    )
+            self.assertIn("LOWBIT", str(cm_onnx.exception))
+            self.assertFalse(out_onnx.exists())
+
+            # export_cli.main rejects non-LOWBIT BEFORE downloading for both --from-hf and --from-onnx.
+            for cli_argv in (
+                ["--from-hf", "Qwen/Qwen3.5-0.8B", "--hw-dir", "fake_vit_hw", "--out-dir", str(out_hf)],
+                ["--from-onnx", "onnx-community/Qwen3.5-0.8B-ONNX", "--hw-dir", "fake_vit_hw", "--out-dir", str(out_onnx)],
+            ):
+                with (
+                    mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=vit_hw),
+                    mock.patch.object(
+                        hf_exporter,
+                        "download_hf_model",
+                        side_effect=AssertionError("must not download HF model on non-LOWBIT hardware"),
+                    ),
+                    mock.patch.object(
+                        onnx_exporter,
+                        "download_hf_onnx_llm",
+                        side_effect=AssertionError("must not download ONNX model on non-LOWBIT hardware"),
+                    ),
+                ):
+                    with self.assertRaises(ValueError) as cm_cli:
+                        export_cli.main(cli_argv)
+                self.assertIn("LOWBIT", str(cm_cli.exception))
+
+            # Subprocess CLI smoke with a real non-LOWBIT hw_manifest.json fails fast without creating out_dir.
+            vit_hw_dir = tmp_root / "vit_hw_dir"
+            vit_hw_dir.mkdir(parents=True, exist_ok=True)
+            (vit_hw_dir / "hw_manifest.json").write_text(
+                json.dumps({"hw_config": serialize_hw_config_manifest(vit_hw)}, indent=2),
+                encoding="utf-8",
+            )
+            sub_out = tmp_root / "cli_vit_out"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "software/llm/export_llm.py",
+                    "--from-hf",
+                    "Qwen/Qwen3.5-0.8B",
+                    "--hw-dir",
+                    str(vit_hw_dir),
+                    "--out-dir",
+                    str(sub_out),
+                ],
+                cwd=str(_REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("LOWBIT", proc.stderr + proc.stdout)
+            self.assertFalse(sub_out.exists())
+
+    def test_validate_hf_exporter_config_rejects_unsupported_architectures(self) -> None:
+        from litenpu.software.llm.export.hf_exporter import validate_hf_exporter_config
+        from litenpu.software.llm.model.config import LlmConfig
+
+        def _base_qwen2_raw(**overrides: Any) -> dict[str, Any]:
+            raw: dict[str, Any] = {
+                "model_type": "qwen2",
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "vocab_size": 256,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 10000.0,
+                "max_position_embeddings": 512,
+                "hidden_act": "silu",
+            }
+            raw.update(overrides)
+            return raw
+
+        # Supported standard KV-only and Qwen3.5 hybrid GDN configs pass.
+        q2_raw = _base_qwen2_raw()
+        validate_hf_exporter_config(LlmConfig.from_hf_dict(q2_raw), q2_raw)
+        q35_raw = {
+            "model_type": "qwen3_5",
+            "text_config": {
+                **_base_qwen2_raw(model_type="qwen3_5_text"),
+                "attn_output_gate": True,
+                "layer_types": ["linear_attention", "full_attention"],
+                "linear_conv_kernel_dim": 4,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 16,
+                "linear_value_head_dim": 16,
+                "rope_parameters": {
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 0.25,
+                    "mrope_section": [2, 1, 1],
+                    "mrope_interleaved": True,
+                },
+            },
+        }
+        validate_hf_exporter_config(LlmConfig.from_hf_dict(q35_raw), q35_raw)
+
+        # Unsupported architectures fail fast with ValueError recommending --from-onnx.
+        unsupported_cases: list[tuple[str, dict[str, Any]]] = [
+            ("moe_num_experts", _base_qwen2_raw(num_experts=8)),
+            ("moe_nested_num_experts", {"model_type": "qwen3_5", "text_config": _base_qwen2_raw(model_type="qwen3_5_text", num_experts=8)}),
+            ("moe_model_type", _base_qwen2_raw(model_type="qwen3_moe")),
+            ("gemma3_model_type", _base_qwen2_raw(model_type="gemma3")),
+            ("gemma3_text_subconfig", {"model_type": "gemma3", "text_config": _base_qwen2_raw(model_type="gemma3_text")}),
+            ("attn_logit_softcapping", _base_qwen2_raw(attn_logit_softcapping=50.0)),
+            ("final_logit_softcapping", _base_qwen2_raw(final_logit_softcapping=30.0)),
+            ("query_pre_attn_scalar", _base_qwen2_raw(query_pre_attn_scalar=256)),
+            ("sliding_window", _base_qwen2_raw(sliding_window=4096)),
+            ("unsupported_activation", _base_qwen2_raw(hidden_act="gelu_pytorch_tanh")),
+            (
+                "invalid_linear_attn_geometry",
+                _base_qwen2_raw(
+                    layer_types=["linear_attention", "full_attention"],
+                    linear_conv_kernel_dim=1,
+                    linear_num_key_heads=2,
+                    linear_num_value_heads=4,
+                    linear_key_head_dim=16,
+                    linear_value_head_dim=16,
+                ),
+            ),
+        ]
+        for label, raw_cfg in unsupported_cases:
+            with self.subTest(case=label):
+                cfg = LlmConfig.from_hf_dict(raw_cfg)
+                with self.assertRaises(ValueError) as cm:
+                    validate_hf_exporter_config(cfg, raw_cfg)
+                self.assertIn("--from-onnx", str(cm.exception))
+
     def test_cli_help_contains_qwen35_demos_and_zero_abs_paths(self) -> None:
         from litenpu.tools import check_layers
 
@@ -2029,7 +2219,7 @@ class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
             (
                 "export_llm.py --help",
                 [sys.executable, "software/llm/export_llm.py", "--help"],
-                ("Qwen3.5-0.8B", "software/llm/export_llm.py", "--from-onnx", "--from-hf"),
+                ("Qwen3.5-0.8B", "software/llm/export_llm.py", "--from-onnx", "--from-hf", "LOWBIT"),
             ),
             (
                 "chat_llm.py --help",
@@ -2044,7 +2234,7 @@ class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
             (
                 "python3 -m litenpu.software.llm export --help",
                 [sys.executable, "-m", "litenpu.software.llm", "export", "--help"],
-                ("Qwen3.5-0.8B", "software/llm/export_llm.py", "--from-onnx", "--from-hf"),
+                ("Qwen3.5-0.8B", "software/llm/export_llm.py", "--from-onnx", "--from-hf", "LOWBIT"),
             ),
         ]
         for label, cmd, required_tokens in cases:

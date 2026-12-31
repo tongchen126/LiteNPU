@@ -52,6 +52,7 @@ from litenpu.compiler import plan_schema as ps
 from test.harness.llm_fixtures import (
     ensure_mock_ort_plugin_build,
     resolve_live_hw_ort_env,
+    write_minimal_hf_tokenizer,
     write_tp2_test_policy,
 )
 
@@ -131,6 +132,103 @@ def _create_tiny_hf_checkpoint(dst: Path) -> dict[str, object]:
         tensors[f"{p}.mlp.down_proj.weight"] = rng.normal(0.0, 0.1, size=(d_model, d_ffn)).astype(np.float32)
     _write_safetensors_bf16(dst / "model.safetensors", tensors)
     return cfg
+
+
+def _create_tiny_qwen35_hf_checkpoint(dst: Path) -> tuple[dict[str, object], dict[str, np.ndarray]]:
+    """Create a 2-layer synthetic Qwen3.5 SafeTensors checkpoint (`model.language_model.*`).
+
+    Layer 0 is `linear_attention` (Gated DeltaNet) and Layer 1 is `full_attention`
+    with `attn_output_gate=True`, `partial_rotary_factor=0.25`, `mrope_section=[2, 1, 1]`,
+    `mrope_interleaved=True`, `q_norm`/`k_norm`, and OffsetRMSNorm `(1+w)`.
+    """
+    rng = np.random.default_rng(35035)
+    d_model, d_ffn, vocab = 128, 256, 256
+    n_heads, n_kv, head_dim = 4, 2, 32
+    q_dim = n_heads * head_dim
+    kv_dim = n_kv * head_dim
+    hk, hv, dk, dv, conv_k = 2, 4, 16, 16, 4
+    key_dim, val_dim = hk * dk, hv * dv
+    conv_dim = 2 * key_dim + val_dim
+
+    cfg: dict[str, object] = {
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "tie_word_embeddings": True,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": d_model,
+            "intermediate_size": d_ffn,
+            "num_hidden_layers": 2,
+            "num_attention_heads": n_heads,
+            "num_key_value_heads": n_kv,
+            "head_dim": head_dim,
+            "attn_output_gate": True,
+            "vocab_size": vocab,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 512,
+            "tie_word_embeddings": True,
+            "bos_token_id": 1,
+            "eos_token_id": [2],
+            "hidden_act": "silu",
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_conv_kernel_dim": conv_k,
+            "linear_num_key_heads": hk,
+            "linear_num_value_heads": hv,
+            "linear_key_head_dim": dk,
+            "linear_value_head_dim": dv,
+            "rope_parameters": {
+                "rope_theta": 10000.0,
+                "partial_rotary_factor": 0.25,
+                "mrope_section": [2, 1, 1],
+                "mrope_interleaved": True,
+            },
+        },
+    }
+    dst.mkdir(parents=True, exist_ok=True)
+    (dst / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    write_minimal_hf_tokenizer(dst, vocab_size=vocab)
+
+    lm = "model.language_model"
+    # OffsetRMSNorm weights store zero-centered deltas `w` so effective scale is `1 + w`.
+    tensors: dict[str, np.ndarray] = {
+        f"{lm}.embed_tokens.weight": rng.normal(0.0, 0.25, size=(vocab, d_model)).astype(np.float32),
+        f"{lm}.norm.weight": rng.normal(0.0, 0.08, size=(d_model,)).astype(np.float32),
+    }
+
+    # Layer 0: linear_attention (Gated DeltaNet)
+    p0 = f"{lm}.layers.0"
+    tensors[f"{p0}.input_layernorm.weight"] = rng.normal(0.0, 0.08, size=(d_model,)).astype(np.float32)
+    tensors[f"{p0}.linear_attn.in_proj_qkv.weight"] = rng.normal(0.0, 0.08, size=(conv_dim, d_model)).astype(np.float32)
+    tensors[f"{p0}.linear_attn.in_proj_z.weight"] = rng.normal(0.0, 0.08, size=(val_dim, d_model)).astype(np.float32)
+    tensors[f"{p0}.linear_attn.in_proj_b.weight"] = rng.normal(0.0, 0.08, size=(hv, d_model)).astype(np.float32)
+    tensors[f"{p0}.linear_attn.in_proj_a.weight"] = rng.normal(0.0, 0.08, size=(hv, d_model)).astype(np.float32)
+    tensors[f"{p0}.linear_attn.conv1d.weight"] = rng.normal(0.0, 0.1, size=(conv_dim, 1, conv_k)).astype(np.float32)
+    tensors[f"{p0}.linear_attn.A_log"] = rng.uniform(-1.5, -0.2, size=(hv,)).astype(np.float32)
+    tensors[f"{p0}.linear_attn.dt_bias"] = rng.normal(0.0, 0.1, size=(hv,)).astype(np.float32)
+    # linear_attn.norm.weight is a standard (non-offset) RMSNorm weight.
+    tensors[f"{p0}.linear_attn.norm.weight"] = rng.uniform(0.8, 1.2, size=(dv,)).astype(np.float32)
+    tensors[f"{p0}.linear_attn.out_proj.weight"] = rng.normal(0.0, 0.08, size=(d_model, val_dim)).astype(np.float32)
+    tensors[f"{p0}.post_attention_layernorm.weight"] = rng.normal(0.0, 0.08, size=(d_model,)).astype(np.float32)
+    tensors[f"{p0}.mlp.gate_proj.weight"] = rng.normal(0.0, 0.08, size=(d_ffn, d_model)).astype(np.float32)
+    tensors[f"{p0}.mlp.up_proj.weight"] = rng.normal(0.0, 0.08, size=(d_ffn, d_model)).astype(np.float32)
+    tensors[f"{p0}.mlp.down_proj.weight"] = rng.normal(0.0, 0.08, size=(d_model, d_ffn)).astype(np.float32)
+
+    # Layer 1: full_attention with attn_output_gate=True + q_norm/k_norm + partial 3D MRoPE
+    p1 = f"{lm}.layers.1"
+    tensors[f"{p1}.input_layernorm.weight"] = rng.normal(0.0, 0.08, size=(d_model,)).astype(np.float32)
+    tensors[f"{p1}.self_attn.q_proj.weight"] = rng.normal(0.0, 0.08, size=(2 * q_dim, d_model)).astype(np.float32)
+    tensors[f"{p1}.self_attn.k_proj.weight"] = rng.normal(0.0, 0.08, size=(kv_dim, d_model)).astype(np.float32)
+    tensors[f"{p1}.self_attn.v_proj.weight"] = rng.normal(0.0, 0.08, size=(kv_dim, d_model)).astype(np.float32)
+    tensors[f"{p1}.self_attn.q_norm.weight"] = rng.normal(0.0, 0.08, size=(head_dim,)).astype(np.float32)
+    tensors[f"{p1}.self_attn.k_norm.weight"] = rng.normal(0.0, 0.08, size=(head_dim,)).astype(np.float32)
+    tensors[f"{p1}.self_attn.o_proj.weight"] = rng.normal(0.0, 0.08, size=(d_model, q_dim)).astype(np.float32)
+    tensors[f"{p1}.post_attention_layernorm.weight"] = rng.normal(0.0, 0.08, size=(d_model,)).astype(np.float32)
+    tensors[f"{p1}.mlp.gate_proj.weight"] = rng.normal(0.0, 0.08, size=(d_ffn, d_model)).astype(np.float32)
+    tensors[f"{p1}.mlp.up_proj.weight"] = rng.normal(0.0, 0.08, size=(d_ffn, d_model)).astype(np.float32)
+    tensors[f"{p1}.mlp.down_proj.weight"] = rng.normal(0.0, 0.08, size=(d_model, d_ffn)).astype(np.float32)
+
+    _write_safetensors_bf16(dst / "model.safetensors", tensors)
+    return cfg, tensors
 
 
 def _compile_7b_worker(args: tuple[bytes, HardwareConfig, str]) -> dict[str, int | str]:
@@ -251,6 +349,161 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
             "mock://2?features=15&onchip_kb=64",
             "mock",
         )
+
+    def test_tiny_qwen35_hf_safetensors_e2e_mock(self) -> None:
+        """Native Qwen3.5 SafeTensors export (GDN + gated full attn + MRoPE + OffsetRMSNorm)."""
+        hw_cfg = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=65536,
+            features=HWFeature.FULL,
+        )
+        qwen35_hf_dir = self.work / "tiny_qwen35_hf"
+        bundle_dir = self.work / "bundle_qwen35_hf_mock"
+        shutil.rmtree(qwen35_hf_dir, ignore_errors=True)
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        _cfg, raw_tensors = _create_tiny_qwen35_hf_checkpoint(qwen35_hf_dir)
+
+        manifest = export_llm_bundle(
+            qwen35_hf_dir,
+            hw_cfg,
+            bundle_dir,
+            prefill_m=32,
+            block_size=32,
+            smooth_alpha=0.5,
+            lm_head_dtype="fp16",
+            workers=2,
+            repo_id="tiny_qwen35_hf",
+        )
+
+        # 1. Verify 100% HW_ACCELERATED (0 non-HW steps) across manifest and all .pkg.bin files.
+        self.assertEqual(manifest["total_cpu_fallback_steps"], 0)
+        self.assertGreater(manifest["total_hw_steps"], 0)
+        pkg_files = sorted((bundle_dir / "pkgs").glob("*.pkg.bin"))
+        self.assertGreater(len(pkg_files), 0)
+        for pkg_path in pkg_files:
+            parsed = ps.parse_v6_package(pkg_path.read_bytes())
+            non_hw = [s for s in parsed.plan.steps if int(s.kind) != int(ps.StepKind.COMPUTE_HW)]
+            self.assertEqual(
+                len(non_hw),
+                0,
+                f"{pkg_path.name} had {len(non_hw)} non-HW step(s)",
+            )
+
+        # 2. Verify manifest["islands"] is populated for both GDN and full-attention layers.
+        self.assertIn("islands", manifest)
+        islands = manifest["islands"]
+        self.assertEqual(len(islands), 8)
+        self.assertEqual(
+            [rec["name"] for rec in islands],
+            [
+                "layer_00_qkv",
+                "layer_00_o",
+                "layer_00_gate_up",
+                "layer_00_down",
+                "layer_01_qkv",
+                "layer_01_o",
+                "layer_01_gate_up",
+                "layer_01_down",
+            ],
+        )
+
+        # Verify OffsetRMSNorm (1+w) applied to q_norm/k_norm/final_norm, and NOT to linear_attn.norm.
+        m_onnx = onnx.load(str(bundle_dir / "model.onnx"), load_external_data=True)
+        init_map = {t.name: onnx.numpy_helper.to_array(t) for t in m_onnx.graph.initializer}
+        np.testing.assert_allclose(
+            init_map["final_norm_w"],
+            1.0 + raw_tensors["model.language_model.norm.weight"],
+            atol=1e-2,
+        )
+        np.testing.assert_allclose(
+            init_map["l1_qnorm_w"],
+            1.0 + raw_tensors["model.language_model.layers.1.self_attn.q_norm.weight"],
+            atol=1e-2,
+        )
+        np.testing.assert_allclose(
+            init_map["l1_knorm_w"],
+            1.0 + raw_tensors["model.language_model.layers.1.self_attn.k_norm.weight"],
+            atol=1e-2,
+        )
+        np.testing.assert_allclose(
+            init_map["l0_gdn_norm_w"],
+            raw_tensors["model.language_model.layers.0.linear_attn.norm.weight"],
+            atol=1e-2,
+        )
+
+        # 3. Verify 0-ULP parity and LitenpuOrtRunner prefill (S=9) + multi-step decode (S=1).
+        plugin_so = self.mock_dir / "liblitenpu_ort.so"
+        mock_uri = "mock://2?features=15&onchip_kb=64"
+        worker = (
+            "import sys, numpy as np\n"
+            "from pathlib import Path\n"
+            "from litenpu.software.llm.common.quant_compile import verify_bundle_hw_parity\n"
+            "from litenpu.software.llm.backend.ort import LitenpuOrtRunner\n"
+            "bundle_dir, plugin_so, uri = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
+            "parity = verify_bundle_hw_parity(\n"
+            "    bundle_dir, plugin_so, None, uri, max_layers_check=2, seq_lens=(1, 9)\n"
+            ")\n"
+            "assert parity['verdict'] == 'PASS (0-ULP)', parity\n"
+            "assert parity['max_abs_diff'] == 0.0, parity\n"
+            "assert parity['cases_checked'] >= 16, parity\n"
+            "with LitenpuOrtRunner(bundle_dir, plugin_so, uri) as runner:\n"
+            "    assert runner.has_fixed_states, 'expected fixed GDN states'\n"
+            "    states = runner.init_states()\n"
+            "    for k in ('past_conv.0', 'past_recurrent.0', 'past_key_values.1.key', 'past_key_values.1.value'):\n"
+            "        assert k in states, f'missing state key {k}: {sorted(states)}'\n"
+            "    assert states['past_conv.0'].shape == (1, 128, 3), states['past_conv.0'].shape\n"
+            "    assert states['past_recurrent.0'].shape == (1, 4, 16, 16), states['past_recurrent.0'].shape\n"
+            "    assert states['past_key_values.1.key'].shape == (1, 2, 0, 32), states['past_key_values.1.key'].shape\n"
+            "    assert states['past_key_values.1.value'].shape == (1, 2, 0, 32), states['past_key_values.1.value'].shape\n"
+            "    conv0 = states['past_conv.0'].copy()\n"
+            "    rec0 = states['past_recurrent.0'].copy()\n"
+            "    prompt_ids = [3, 5, 7, 11, 13, 17, 19, 23, 29]\n"
+            "    logits, states = runner.run_step(prompt_ids, past_len=0, states=states)\n"
+            "    assert logits.shape == (256,) and np.isfinite(logits).all(), logits.shape\n"
+            "    assert states['past_conv.0'].shape == (1, 128, 3) and np.isfinite(states['past_conv.0']).all()\n"
+            "    assert states['past_recurrent.0'].shape == (1, 4, 16, 16) and np.isfinite(states['past_recurrent.0']).all()\n"
+            "    assert not np.array_equal(states['past_conv.0'], conv0), 'past_conv.0 did not update on prefill'\n"
+            "    assert not np.array_equal(states['past_recurrent.0'], rec0), 'past_recurrent.0 did not update on prefill'\n"
+            "    assert states['past_key_values.1.key'].shape == (1, 2, 9, 32) and np.isfinite(states['past_key_values.1.key']).all()\n"
+            "    assert states['past_key_values.1.value'].shape == (1, 2, 9, 32) and np.isfinite(states['past_key_values.1.value']).all()\n"
+            "    nxt = int(np.argmax(logits))\n"
+            "    assert 0 <= nxt < 256, nxt\n"
+            "    past_len = len(prompt_ids)\n"
+            "    decode_tokens = [nxt, (nxt + 7) % 256, (nxt + 19) % 256]\n"
+            "    for step, tok_id in enumerate(decode_tokens):\n"
+            "        prev_conv = states['past_conv.0'].copy()\n"
+            "        prev_rec = states['past_recurrent.0'].copy()\n"
+            "        logits, states = runner.run_step([tok_id], past_len=past_len, states=states)\n"
+            "        past_len += 1\n"
+            "        assert logits.shape == (256,) and np.isfinite(logits).all()\n"
+            "        assert states['past_conv.0'].shape == (1, 128, 3) and np.isfinite(states['past_conv.0']).all()\n"
+            "        assert states['past_recurrent.0'].shape == (1, 4, 16, 16) and np.isfinite(states['past_recurrent.0']).all()\n"
+            "        assert not np.array_equal(states['past_conv.0'], prev_conv), f'past_conv.0 static at decode {step}'\n"
+            "        assert not np.array_equal(states['past_recurrent.0'], prev_rec), f'past_recurrent.0 static at decode {step}'\n"
+            "        assert states['past_key_values.1.key'].shape == (1, 2, past_len, 32)\n"
+            "        assert states['past_key_values.1.value'].shape == (1, 2, past_len, 32)\n"
+            "        assert np.isfinite(states['past_key_values.1.key']).all()\n"
+            "        assert np.isfinite(states['past_key_values.1.value']).all()\n"
+            "        assert 0 <= int(np.argmax(logits)) < 256\n"
+            "print('QWEN35_HF_E2E_OK', parity['verdict'], parity['max_abs_diff'])\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", worker, str(bundle_dir), str(plugin_so), mock_uri],
+            capture_output=True,
+            text=True,
+            env=get_tool_env(),
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"synthetic Qwen3.5 HF E2E failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("QWEN35_HF_E2E_OK PASS (0-ULP) 0.0", proc.stdout)
 
     def test_tiny_llm_slice_lm_head_last_token_0ulp_mock(self) -> None:
         hw_cfg = HardwareConfig(

@@ -30,6 +30,7 @@ from litenpu.compiler.plan_payload import (
 from litenpu.software.llm.common.quant_compile import (
     SUPPORTED_W4_CALIB_MODES,
     SUPPORTED_W4_SCHEMES,
+    validate_w4_hw_support,
 )
 from litenpu.software.llm.export.base import LlmExportOptions
 from litenpu.software.llm.export.registry import create_exporter
@@ -58,6 +59,10 @@ _CLI_EPILOG = """Examples (Qwen3.5-0.8B):
     --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \\
     --out-dir build/llm_models/qwen35_0.8b_hf_bundle \\
     --prefill-m 32 --workers 4
+
+Notes:
+  * --hw-dir must enable HWFeature.LOWBIT (e.g. --features FULL or VIT+LOWBIT, not bare VIT).
+  * --from-hf supports text-decoder export; use --from-onnx if vision_encoder.onnx image input is needed.
 """
 
 _DEFAULT_ONNX_SUBPATH_CANDIDATES: tuple[str, ...] = (
@@ -401,6 +406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--onnx-subpath can only be used with --from-onnx")
 
     hw_cfg = load_hw_config_from_dir(args.hw_dir)
+    validate_w4_hw_support(hw_cfg, hw_dir=args.hw_dir)
 
     if args.from_onnx is not None:
         exporter = create_exporter("onnx")

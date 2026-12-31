@@ -41,7 +41,7 @@ from litenpu.adapters.parallel_policy import (
     ShardOutputBinding,
     encode_sharded_subgraph_attrs,
 )
-from litenpu.common import HardwareConfig, LOWBIT_GROUP_SIZES
+from litenpu.common import DType, HWFeature, HardwareConfig, LOWBIT_GROUP_SIZES
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
@@ -188,6 +188,40 @@ def dequant_w4_group_asym(
     sc = scales.reshape(n_dim, n_blocks, 1)
     zv = zp.reshape(n_dim, n_blocks, 1).astype(np.float32)
     return ((q - zv) * sc).reshape(n_dim, k_dim)
+
+
+def validate_w4_hw_support(
+    hw_cfg: HardwareConfig,
+    *,
+    hw_dir: Path | str | None = None,
+) -> None:
+    """Fail fast when target hardware lacks `HWFeature.LOWBIT` / 4-bit weight support."""
+    feat_mask = int(hw_cfg.features)
+    has_lowbit = bool(feat_mask & int(HWFeature.LOWBIT))
+    dtypes = tuple(hw_cfg.supported_dtypes)
+    has_w4_dtype = (DType.UINT4 in dtypes) or (DType.INT4 in dtypes)
+    if has_lowbit and has_w4_dtype:
+        return
+    hw_label = ""
+    if hw_dir is not None:
+        hw_p = Path(hw_dir)
+        if hw_p.is_absolute():
+            try:
+                hw_disp = str(hw_p.relative_to(Path.cwd()))
+            except ValueError:
+                hw_disp = hw_p.name
+        else:
+            hw_disp = str(hw_p)
+        hw_label = f" (hw_dir='{hw_disp}')"
+    feat_obj = HWFeature(feat_mask)
+    dtype_names = [dt.name for dt in dtypes]
+    raise ValueError(
+        f"Target hardware{hw_label} does not support W4A8 LLM export: "
+        f"features={feat_obj!r} (mask=0x{feat_mask:x}), supported_dtypes={dtype_names}. "
+        "W4A8 LLM export requires HWFeature.LOWBIT (INT4/UINT4 weight support, e.g. "
+        "--features FULL or VIT+LOWBIT, such as build/demo_pcie_xcku5p_16_2_FULL_200M "
+        "or build/rk_xcku5p_mig_pcie_full_2c_200m)."
+    )
 
 
 def validate_w4_block_size(
@@ -2399,5 +2433,6 @@ __all__ = [
     "unit_output_scale",
     "validate_relative_pkg_path",
     "validate_w4_block_size",
+    "validate_w4_hw_support",
     "verify_bundle_hw_parity",
 ]

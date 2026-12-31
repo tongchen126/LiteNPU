@@ -78,6 +78,7 @@ from litenpu.software.llm.common.quant_compile import (
     quantize_w4_group_calibrated,
     resolve_w4_calib_mode,
     validate_w4_block_size,
+    validate_w4_hw_support,
 )
 from litenpu.software.llm.common.tokenizer import load_hf_tokenizer
 from litenpu.software.llm.export.base import (
@@ -2158,6 +2159,7 @@ def rewrite_onnx_llm_bundle(
 ) -> dict[str, Any]:
     """Rewrite an existing ONNX LLM into a LiteNPU W4A8 + ORT bundle."""
     t0 = time.monotonic()
+    validate_w4_hw_support(hw_cfg, hw_dir=hw_dir)
     out_fmt = _ep_context.normalize_output_format(output_format)
     embed_mode_norm = _ep_context.validate_embed_mode(ep_embed_mode)
     norm_onchip = parse_onchip_io_staging_mode(onchip_io_staging)

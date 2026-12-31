@@ -95,10 +95,14 @@ make -C driver OUT_DIR=build/driver_mock LITENPU_ENABLE_MOCK_BACKEND=1 all ort_p
 
 ## 3. `Qwen3.5-0.8B` End-to-End Quickstart
 
-Copy-pasteable workflow matching `export_llm.py --help`, `chat_llm.py --help`, and `serve_llm.py --help` (using portable relative `build/...` paths):
+Copy-pasteable workflow matching `export_llm.py --help`, `chat_llm.py --help`, and `serve_llm.py --help` (using portable relative `build/...` paths).
+
+> **Hardware Requirement (`LOWBIT`)**: All W4A8 LLM exports (`--from-hf` and `--from-onnx`) require a `LOWBIT`-enabled `--hw-dir` (`--features FULL` or `...+LOWBIT`, supporting `INT4`/`UINT4` weights). Non-`LOWBIT` targets such as bare `VIT` or `CNN` are rejected upfront before downloading or calibrating.
+>
+> **Choosing `--from-hf` vs `--from-onnx` for `Qwen3.5`**: `--from-hf Qwen/Qwen3.5-0.8B` natively exports the `Qwen3.5` hybrid Gated DeltaNet text decoder directly from SafeTensors (`model.language_model.*`, OffsetRMSNorm, gated full attention, partial 3D MRoPE). For **multimodal image input** (`vision_encoder.onnx`), use `--from-onnx onnx-community/Qwen3.5-0.8B-ONNX`.
 
 ```bash
-# 1) Export Qwen3.5-0.8B from pre-exported ONNX repo (recommended for multimodal/GDN)
+# 1a) Export Qwen3.5-0.8B from pre-exported ONNX repo (recommended when multimodal vision_encoder.onnx is needed)
 python3 software/llm/export_llm.py \
   --from-onnx onnx-community/Qwen3.5-0.8B-ONNX \
   --onnx-subpath onnx/model_q4f16.onnx \
@@ -106,6 +110,13 @@ python3 software/llm/export_llm.py \
   --out-dir build/llm_models/qwen35_0.8b_bundle \
   --block-size 128 --prefill-m-tiers 8,16,32 \
   --parallel-profile llm_decoder --workers 4
+
+# 1b) Or export Qwen3.5-0.8B text decoder natively from HuggingFace / ModelScope SafeTensors
+python3 software/llm/export_llm.py \
+  --from-hf Qwen/Qwen3.5-0.8B \
+  --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \
+  --out-dir build/llm_models/qwen35_0.8b_hf_bundle \
+  --block-size 128 --prefill-m 32 --workers 4
 
 # 2a) Interactive multi-turn chat on FPGA (pure-ORT backend)
 python3 software/llm/chat_llm.py \
@@ -155,15 +166,23 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 
 A single unified CLI (`software/llm/export_llm.py`, also reachable via `python3 -m litenpu.software.llm export`) handles both SafeTensors sources (`--from-hf`, backed by `HfSafetensorsExporter`) and pre-exported ONNX LLM sources (`--from-onnx`, backed by `OnnxRewriteExporter`).
 
+- **`--hw-dir` `LOWBIT` Requirement**: W4A8 LLM export requires a `LOWBIT`-enabled hardware build (`--features FULL` or `...+LOWBIT`, exposing `INT4`/`UINT4` in `supported_dtypes`). Non-`LOWBIT` targets (e.g., bare `VIT` or `CNN`) fail fast with a `LOWBIT` error before any Hub download or calibration begins.
+
 ### From HuggingFace / ModelScope SafeTensors (`--from-hf`)
 
+`export_llm.py --from-hf` natively supports both:
+- Standard KV-only decoders (`Llama`, `Qwen2/2.5`, `Qwen3`, `Mistral`), and
+- `Qwen3.5` hybrid Gated DeltaNet text decoders (`model.language_model.*` SafeTensors prefix, OffsetRMSNorm `(1+w)`, gated full attention with `q_norm`/`k_norm`, and partial 3D MRoPE).
+
+For multimodal image input (`vision_encoder.onnx`), use `--from-onnx onnx-community/Qwen3.5-0.8B-ONNX`. Architectures with unsupported SafeTensors host ops (e.g., MoE, Gemma softcapping/sliding window) are rejected upfront with a message recommending `--from-onnx`.
+
 ```bash
-# Export Qwen3.5-0.8B (or any SafeTensors repo ID / local dir) via export_llm.py
+# Export Qwen3.5-0.8B text decoder natively from SafeTensors (repo ID or local dir)
 python3 software/llm/export_llm.py \
   --from-hf Qwen/Qwen3.5-0.8B \
   --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \
   --out-dir build/llm_models/qwen35_0.8b_hf_bundle \
-  --prefill-m 32 --workers 4
+  --block-size 128 --prefill-m 32 --workers 4
 
 # Or via the package module entrypoint
 python3 -m litenpu.software.llm export \
