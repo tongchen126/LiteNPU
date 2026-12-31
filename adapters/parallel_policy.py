@@ -8,7 +8,7 @@
 
 Single-source compile/partition-time policy reader shared by:
   * `adapters/onnxruntime/ep_partitioner.py` (general CNN / ViT / MLP ONNX models)
-  * `software/llm/export_llm_litenpu.py` and `rewrite_onnx_llm_litenpu.py`
+  * `software/llm/export_from_hf.py` and `export_from_onnx.py`
 
 All operator names referenced by `spec/parallel_policy.json` are validated against
 the single-source operator registry (`litenpu.compiler.operators.onnx_op_exists`).

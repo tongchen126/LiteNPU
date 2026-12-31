@@ -523,6 +523,31 @@ class TestArchitectureBoundaries(unittest.TestCase):
             [],
         )
 
+        benign_routes = (
+            "/" + "v1" + "/models",
+            "/" + "v1" + "/chat" + "/completions",
+            "/" + "v1" + "/completions",
+        )
+        for route in benign_routes:
+            with self.subTest(benign_route=route):
+                self.assertEqual(
+                    cl.find_absolute_paths_in_text(f'endpoint = "{route}"\n', "software/llm/fake.py"),
+                    [],
+                )
+
+        real_v1_paths = (
+            "/" + "tmp" + "/" + "v1" + "/models",
+            "/" + "root" + "/" + "v1" + "/chat",
+        )
+        for path_token in real_v1_paths:
+            with self.subTest(real_v1_path=path_token):
+                hits = cl.find_absolute_paths_in_text(
+                    f'path = "{path_token}"\n', "software/llm/fake.py"
+                )
+                self.assertEqual(len(hits), 1, hits)
+                self.assertEqual(hits[0].rule, cl.RULE_ABSOLUTE_PATH)
+                self.assertEqual(hits[0].symbol, path_token[1:])
+
     def test_05_synthetic_temp_tree_reports_all_rule_families(self):
         build_dir = (
             cl.REPO_ROOT / "build" / "refactor" / "P3B" / "guard_tests" / "test_arch_synthetic"

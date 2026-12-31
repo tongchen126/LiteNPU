@@ -59,8 +59,8 @@ from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.onnx_frontend.evaluator import evaluate_graph_ir_multi
-from litenpu.software.llm import export_llm_litenpu, rewrite_onnx_llm_litenpu
-from litenpu.software.llm.export_llm_litenpu import (
+from litenpu.software.llm import export_from_hf, export_from_onnx
+from litenpu.software.llm.export_from_hf import (
     SUPPORTED_W4_CALIB_MODES,
     SUPPORTED_W4_SCHEMES,
     build_linear_w4_island_onnx,
@@ -69,11 +69,11 @@ from litenpu.software.llm.export_llm_litenpu import (
     quantize_w4_group_calibrated,
     validate_w4_block_size,
 )
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm.common.quant_compile import (
     dequant_w4_group_asym,
     quantize_w4_group_asym,
 )
-from litenpu.software.llm.rewrite_onnx_llm_litenpu import (
+from litenpu.software.llm.export_from_onnx import (
     rewrite_onnx_llm_bundle,
 )
 from test.harness.llm_fixtures import (
@@ -273,7 +273,7 @@ class TestL26BlockSize64And128(unittest.TestCase):
     # ------------------------------------------------------------------ #
 
     def test_default_block_size_32_and_existing_cli_defaults_preserved(self) -> None:
-        rw_args = rewrite_onnx_llm_litenpu._parse_args(
+        rw_args = export_from_onnx._parse_args(
             ["--onnx-model", "model.onnx", "--hw-dir", "hw_dir"]
         )
         self.assertEqual(rw_args.block_size, 32)
@@ -290,8 +290,8 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertTrue(rw_args.slice_lm_head_last_token)
         self.assertEqual(rw_args.ep_embed_mode, 0)
 
-        # Verify opt-out CLI flags on rewrite_onnx_llm_litenpu.
-        rw_optout = rewrite_onnx_llm_litenpu._parse_args([
+        # Verify opt-out CLI flags on export_from_onnx.
+        rw_optout = export_from_onnx._parse_args([
             "--onnx-model", "model.onnx",
             "--hw-dir", "hw_dir",
             "--no-wrapper-fusion",
@@ -303,12 +303,12 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertEqual(rw_optout.onchip_io_staging, "off")
         self.assertEqual(rw_optout.internal_tile_blocked, "off")
         self.assertFalse(rw_optout.slice_lm_head_last_token)
-        rw_disable_alias = rewrite_onnx_llm_litenpu._parse_args([
+        rw_disable_alias = export_from_onnx._parse_args([
             "--onnx-model", "model.onnx", "--hw-dir", "hw_dir", "--disable-wrapper-fusion",
         ])
         self.assertFalse(rw_disable_alias.enable_wrapper_fusion)
 
-        exp_args = export_llm_litenpu._parse_args(
+        exp_args = export_from_hf._parse_args(
             ["--model-dir", "hf_dir", "--hw-dir", "hw_dir"]
         )
         self.assertEqual(exp_args.block_size, 32)
@@ -325,8 +325,8 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertTrue(exp_args.slice_lm_head_last_token)
         self.assertEqual(exp_args.ep_embed_mode, 0)
 
-        # Verify opt-out CLI flags on export_llm_litenpu.
-        exp_optout = export_llm_litenpu._parse_args([
+        # Verify opt-out CLI flags on export_from_hf.
+        exp_optout = export_from_hf._parse_args([
             "--model-dir", "hf_dir",
             "--hw-dir", "hw_dir",
             "--no-wrapper-fusion",
@@ -374,14 +374,14 @@ class TestL26BlockSize64And128(unittest.TestCase):
         # CLI main() forwarding preserves block_size=64/128 and OPT-SW3 defaults & opt-outs.
         captured_rw: dict[str, object] = {}
         with (
-            mock.patch.object(export_llm_litenpu, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(export_from_hf, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
             mock.patch.object(
-                rewrite_onnx_llm_litenpu,
+                export_from_onnx,
                 "rewrite_onnx_llm_bundle",
                 side_effect=lambda **kw: captured_rw.update(kw) or {},
             ),
         ):
-            rc = export_llm_litenpu.main(
+            rc = export_from_hf.main(
                 ["--onnx-model", "m.onnx", "--hw-dir", "hw", "--block-size", "128", "--w4-calib", "mse"]
             )
         self.assertEqual(rc, 0)
@@ -395,14 +395,14 @@ class TestL26BlockSize64And128(unittest.TestCase):
 
         captured_rw_off: dict[str, object] = {}
         with (
-            mock.patch.object(export_llm_litenpu, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(export_from_hf, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
             mock.patch.object(
-                rewrite_onnx_llm_litenpu,
+                export_from_onnx,
                 "rewrite_onnx_llm_bundle",
                 side_effect=lambda **kw: captured_rw_off.update(kw) or {},
             ),
         ):
-            rc = export_llm_litenpu.main([
+            rc = export_from_hf.main([
                 "--onnx-model", "m.onnx",
                 "--hw-dir", "hw",
                 "--no-wrapper-fusion",
@@ -418,14 +418,14 @@ class TestL26BlockSize64And128(unittest.TestCase):
 
         captured_exp: dict[str, object] = {}
         with (
-            mock.patch.object(export_llm_litenpu, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(export_from_hf, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
             mock.patch.object(
-                export_llm_litenpu,
+                export_from_hf,
                 "export_llm_bundle",
                 side_effect=lambda **kw: captured_exp.update(kw) or {},
             ),
         ):
-            rc = export_llm_litenpu.main(
+            rc = export_from_hf.main(
                 ["--model-dir", "hf_dir", "--hw-dir", "hw", "--onchip-io-staging", "auto"]
             )
         self.assertEqual(rc, 0)
@@ -437,14 +437,14 @@ class TestL26BlockSize64And128(unittest.TestCase):
 
         captured_exp_off: dict[str, object] = {}
         with (
-            mock.patch.object(export_llm_litenpu, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(export_from_hf, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
             mock.patch.object(
-                export_llm_litenpu,
+                export_from_hf,
                 "export_llm_bundle",
                 side_effect=lambda **kw: captured_exp_off.update(kw) or {},
             ),
         ):
-            rc = export_llm_litenpu.main([
+            rc = export_from_hf.main([
                 "--model-dir", "hf_dir",
                 "--hw-dir", "hw",
                 "--no-slice-lm-head-last-token",
@@ -828,12 +828,12 @@ class TestL26BlockSize64And128(unittest.TestCase):
         for bad_cli in ("17", "0", "256", "-32"):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as cm_rw:
-                    rewrite_onnx_llm_litenpu._parse_args(
+                    export_from_onnx._parse_args(
                         ["--onnx-model", "m.onnx", "--hw-dir", "hw", "--block-size", bad_cli]
                     )
                 self.assertEqual(cm_rw.exception.code, 2)
                 with self.assertRaises(SystemExit) as cm_exp:
-                    export_llm_litenpu._parse_args(
+                    export_from_hf._parse_args(
                         ["--model-dir", "m", "--hw-dir", "hw", "--block-size", bad_cli]
                     )
                 self.assertEqual(cm_exp.exception.code, 2)

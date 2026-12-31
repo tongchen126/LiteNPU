@@ -8,7 +8,7 @@
 
 Covers:
   * 3-entrypoint byte-identity across (1) `ep_partitioner.py`, (2) `run_ort_litenpu.py` CLI,
-    and (3) LLM `rewrite_onnx_llm_litenpu.py` / `export_llm_litenpu.py` shared helper
+    and (3) LLM `export_from_onnx.py` / `export_from_hf.py` shared helper
     (plus `session.py::partition_and_cache_onnx(..., output_format="epcontext")`):
     identical `ep_cache_context` payload bytes, identical standard `com.microsoft::EPContext`
     attributes, zero `ep_cache_context_content`, and zero host absolute paths.
@@ -66,9 +66,9 @@ from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
 from litenpu.compiler.packer import compile_onnx_to_package
 from litenpu.software.inference.onnx import session as ort_session
-from litenpu.software.llm import export_llm_litenpu
-from litenpu.software.llm import rewrite_onnx_llm_litenpu
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm import export_from_hf
+from litenpu.software.llm import export_from_onnx
+from litenpu.software.llm.common.quant_compile import (
     pack_ort_u4_zero_points,
     quantize_w4_group_asym,
 )
@@ -300,12 +300,12 @@ class TestStage3AEpContextSerializer(unittest.TestCase):
             parallel_profile="serial",
             output_format="custom_op",
         )
-        ep_model_3_rewrite = rewrite_onnx_llm_litenpu.emit_llm_ep_context_model(
+        ep_model_3_rewrite = export_from_onnx.emit_llm_ep_context_model(
             custom_model,
             hw_cfg=self.hw_cfg,
             embed_mode=1,
         )
-        ep_model_3_export = export_llm_litenpu.emit_llm_ep_context_model(
+        ep_model_3_export = export_from_hf.emit_llm_ep_context_model(
             custom_model,
             hw_cfg=self.hw_cfg,
             embed_mode=1,
@@ -328,7 +328,7 @@ class TestStage3AEpContextSerializer(unittest.TestCase):
             vi.name: vi
             for vi in list(custom_model.graph.input) + list(custom_model.graph.output)
         }
-        direct_node = export_llm_litenpu.emit_llm_ep_context_node(
+        direct_node = export_from_hf.emit_llm_ep_context_node(
             inputs=list(custom_node.input),
             outputs=list(custom_node.output),
             variants=[ep_context.SubgraphVariantSpec(pkg_bytes=compiled_pkg)],
@@ -415,7 +415,7 @@ class TestStage3AEpContextSerializer(unittest.TestCase):
         )
         self.assertEqual(rc_ext, 0)
         m_ext_2 = onnx.load(str(ext_dir_2 / "model.onnx"))
-        m_ext_3 = rewrite_onnx_llm_litenpu.emit_llm_ep_context_model(
+        m_ext_3 = export_from_onnx.emit_llm_ep_context_model(
             custom_model,
             hw_cfg=self.hw_cfg,
             embed_mode=0,
@@ -968,7 +968,7 @@ class TestStage3AEpContextSerializer(unittest.TestCase):
 
         # Default output_format="custom_op" non-regression.
         out_custom = self.tmpdir / "tiny_llm_custom"
-        man_custom = rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+        man_custom = export_from_onnx.rewrite_onnx_llm_bundle(
             onnx_path=src_onnx,
             hw_cfg=self.hw_cfg_full,
             out_dir=out_custom,
@@ -984,7 +984,7 @@ class TestStage3AEpContextSerializer(unittest.TestCase):
 
         # EPContext embed_mode=1 with M-tiers + wrapper fusion.
         out_ep_emb = self.tmpdir / "tiny_llm_ep_emb"
-        man_emb = rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+        man_emb = export_from_onnx.rewrite_onnx_llm_bundle(
             onnx_path=src_onnx,
             hw_cfg=self.hw_cfg_full,
             out_dir=out_ep_emb,
@@ -1013,7 +1013,7 @@ class TestStage3AEpContextSerializer(unittest.TestCase):
 
         # EPContext embed_mode=0 (external sidecars referencing pkgs/*.pkg.bin with zero absolute paths).
         out_ep_ext = self.tmpdir / "tiny_llm_ep_ext"
-        man_ext = rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+        man_ext = export_from_onnx.rewrite_onnx_llm_bundle(
             onnx_path=src_onnx,
             hw_cfg=self.hw_cfg_full,
             out_dir=out_ep_ext,
@@ -1190,19 +1190,19 @@ class TestStage3AEpContextSerializer(unittest.TestCase):
             1,
         )
 
-        args_rw = rewrite_onnx_llm_litenpu._parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw"])
+        args_rw = export_from_onnx._parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw"])
         self.assertEqual(args_rw.output_format, "custom_op")
         self.assertEqual(args_rw.ep_embed_mode, 0)
         self.assertEqual(
-            inspect.signature(rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle).parameters["ep_embed_mode"].default,
+            inspect.signature(export_from_onnx.rewrite_onnx_llm_bundle).parameters["ep_embed_mode"].default,
             0,
         )
 
-        args_ex = export_llm_litenpu._parse_args(["--model-dir", "m", "--hw-dir", "hw"])
+        args_ex = export_from_hf._parse_args(["--model-dir", "m", "--hw-dir", "hw"])
         self.assertEqual(args_ex.output_format, "custom_op")
         self.assertEqual(args_ex.ep_embed_mode, 0)
         self.assertEqual(
-            inspect.signature(export_llm_litenpu.export_llm_bundle).parameters["ep_embed_mode"].default,
+            inspect.signature(export_from_hf.export_llm_bundle).parameters["ep_embed_mode"].default,
             0,
         )
 

@@ -34,20 +34,15 @@ from litenpu.common import (
     load_hw_config_from_dir,
     serialize_hw_config_manifest,
 )
-from litenpu.software.llm import chat_common, llm_common, run_ort_llm_litenpu
-from litenpu.software.llm.chat_common import (
-    BaseChatSession,
-    ChatConfig,
+from litenpu.software.llm.backend import ort as ort_backend
+from litenpu.software.llm.common import telemetry
+from litenpu.software.llm.common.telemetry import (
     _HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC,
     _HW_INFO_FLAG_CLOCKS_VALID,
     _HW_INFO_FLAG_CONFIG_ID_VALID,
     _HW_INFO_FLAG_MONOTONIC_TELEMETRY,
     _HW_INFO_SIZE,
     _LitenpuHwInfo,
-    build_chat_arg_parser,
-    run_chat_cli,
-)
-from litenpu.software.llm.llm_common import (
     _LitenpuMonitorCore,
     _LitenpuMonitorSnapshot,
     _MONITOR_CORE_SIZE,
@@ -59,6 +54,15 @@ from litenpu.software.llm.llm_common import (
     sanitize_telemetry_path,
     summarize_hw_telemetry_delta,
     summarize_ort_profile_json,
+)
+from litenpu.software.llm.frontend import cli as llm_cli
+from litenpu.software.llm.frontend.chat_session import (
+    BaseChatSession,
+    ChatConfig,
+)
+from litenpu.software.llm.frontend.cli import (
+    build_unified_arg_parser,
+    run_chat_cli,
 )
 from test.harness.llm_fixtures import write_minimal_hf_tokenizer
 
@@ -267,7 +271,7 @@ def _write_tiny_cpu_llm_bundle(bundle_dir: Path) -> tuple[Path, str]:
 
 
 class _FakeChatBackend:
-    """Minimal chat backend fixture for `chat_common.BaseChatSession` tests."""
+    """Minimal chat backend fixture for `BaseChatSession` tests."""
 
     def __init__(
         self,
@@ -571,9 +575,8 @@ class TestPf0LlmTelemetry(unittest.TestCase):
             class _LegacyCdll:
                 pass
 
-            with mock.patch.object(chat_common.ctypes, "CDLL", return_value=_LegacyCdll()):
+            with mock.patch.object(telemetry.ctypes, "CDLL", return_value=_LegacyCdll()):
                 self.assertIsNone(query_device_hw_info(fake_so, "npu://"))
-            with mock.patch.object(llm_common.ctypes, "CDLL", return_value=_LegacyCdll()):
                 self.assertIsNone(query_monitor_telemetry(fake_so, "npu://"))
                 self.assertIsNone(query_device_telemetry(fake_so, "npu://"))
 
@@ -618,7 +621,7 @@ class TestPf0LlmTelemetry(unittest.TestCase):
                     s.cores[1].completed_jobs = 5
                     return 0
 
-            with mock.patch.object(llm_common.ctypes, "CDLL", return_value=_MonitorCdll()):
+            with mock.patch.object(telemetry.ctypes, "CDLL", return_value=_MonitorCdll()):
                 mon = query_monitor_telemetry(fake_so, "npu://")
                 self.assertIsNotNone(mon)
                 assert mon is not None
@@ -766,12 +769,16 @@ class TestPf0LlmTelemetry(unittest.TestCase):
             out_default_json = tmp / "default_metrics.json"
             stdout_default = io.StringIO()
             with (
-                mock.patch.object(run_ort_llm_litenpu.ort, "SessionOptions", _NoPluginSessionOptions),
-                mock.patch.object(run_ort_llm_litenpu, "query_device_telemetry", side_effect=_make_tele_iter()),
+                mock.patch.object(ort_backend.ort, "SessionOptions", _NoPluginSessionOptions),
+                mock.patch.object(ort_backend, "query_device_telemetry", side_effect=_make_tele_iter()),
                 contextlib.redirect_stdout(stdout_default),
             ):
-                rc_def = run_ort_llm_litenpu.main(
+                rc_def = llm_cli.main(
                     [
+                        "--backend",
+                        "ort",
+                        "--mode",
+                        "run",
                         "--bundle-dir",
                         str(bundle_dir),
                         "--plugin",
@@ -824,12 +831,16 @@ class TestPf0LlmTelemetry(unittest.TestCase):
             out_prof_json = tmp / "prof_metrics.json"
             stdout_prof = io.StringIO()
             with (
-                mock.patch.object(run_ort_llm_litenpu.ort, "SessionOptions", _NoPluginSessionOptions),
-                mock.patch.object(run_ort_llm_litenpu, "query_device_telemetry", return_value=None),
+                mock.patch.object(ort_backend.ort, "SessionOptions", _NoPluginSessionOptions),
+                mock.patch.object(ort_backend, "query_device_telemetry", return_value=None),
                 contextlib.redirect_stdout(stdout_prof),
             ):
-                rc_prof = run_ort_llm_litenpu.main(
+                rc_prof = llm_cli.main(
                     [
+                        "--backend",
+                        "ort",
+                        "--mode",
+                        "run",
                         "--bundle-dir",
                         str(bundle_dir),
                         "--plugin",
@@ -870,12 +881,16 @@ class TestPf0LlmTelemetry(unittest.TestCase):
             not_a_dir.write_text("blocker", encoding="utf-8")
             out_fail_setup = tmp / "fail_setup.json"
             with (
-                mock.patch.object(run_ort_llm_litenpu.ort, "SessionOptions", _NoPluginSessionOptions),
-                mock.patch.object(run_ort_llm_litenpu, "query_device_telemetry", return_value=None),
+                mock.patch.object(ort_backend.ort, "SessionOptions", _NoPluginSessionOptions),
+                mock.patch.object(ort_backend, "query_device_telemetry", return_value=None),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                rc_fail_setup = run_ort_llm_litenpu.main(
+                rc_fail_setup = llm_cli.main(
                     [
+                        "--backend",
+                        "ort",
+                        "--mode",
+                        "run",
                         "--bundle-dir",
                         str(bundle_dir),
                         "--plugin",
@@ -903,17 +918,21 @@ class TestPf0LlmTelemetry(unittest.TestCase):
             # 4. Non-fatal end_profiling() failure must still complete cleanly and scrub paths.
             out_fail_end = tmp / "fail_end.json"
             with (
-                mock.patch.object(run_ort_llm_litenpu.ort, "SessionOptions", _NoPluginSessionOptions),
-                mock.patch.object(run_ort_llm_litenpu, "query_device_telemetry", return_value=None),
+                mock.patch.object(ort_backend.ort, "SessionOptions", _NoPluginSessionOptions),
+                mock.patch.object(ort_backend, "query_device_telemetry", return_value=None),
                 mock.patch.object(
-                    run_ort_llm_litenpu,
+                    ort_backend,
                     "summarize_ort_profile_json",
                     side_effect=RuntimeError(f"boom reading {tmp / 'secret_trace.json'}"),
                 ),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
-                rc_fail_end = run_ort_llm_litenpu.main(
+                rc_fail_end = llm_cli.main(
                     [
+                        "--backend",
+                        "ort",
+                        "--mode",
+                        "run",
                         "--bundle-dir",
                         str(bundle_dir),
                         "--plugin",
@@ -964,7 +983,7 @@ class TestPf0LlmTelemetry(unittest.TestCase):
                 "SimplifiedLayerNormalization",
             ])
 
-    def test_chat_common_fingerprint_h2c_c2h_and_sanitized_json_report(self) -> None:
+    def test_chat_session_fingerprint_h2c_c2h_and_sanitized_json_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             bundle_dir, _ = _write_tiny_cpu_llm_bundle(tmp / "chat_bundle")
@@ -1031,7 +1050,7 @@ class TestPf0LlmTelemetry(unittest.TestCase):
                 },
             ]
             backend = _FakeChatBackend(manifest, telemetry_seq=tele_seq)
-            parser = build_chat_arg_parser("ort-fake", "PF0.2 chat test")
+            parser = build_unified_arg_parser()
             json_out = tmp / "chat_report.json"
 
             def _factory(args, cfg: ChatConfig) -> BaseChatSession:
@@ -1077,12 +1096,17 @@ class TestPf0LlmTelemetry(unittest.TestCase):
 
     def test_import_isolation_and_no_targets_import(self) -> None:
         llm_dir = _REPO_ROOT / "software" / "llm"
-        targets = ("chat_common", "llm_common", "run_ort_llm_litenpu")
-        all_siblings = {p.stem for p in llm_dir.glob("*.py") if p.name != "__init__.py"}
+        targets = (
+            "common/telemetry.py",
+            "common/streaming.py",
+            "common/quant_compile.py",
+            "backend/ort.py",
+            "frontend/cli.py",
+        )
 
-        for mod_name in targets:
-            src = (llm_dir / f"{mod_name}.py").read_text(encoding="utf-8")
-            tree = ast.parse(src, filename=f"{mod_name}.py")
+        for rel_path in targets:
+            src = (llm_dir / rel_path).read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=rel_path)
             imports: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -1093,26 +1117,30 @@ class TestPf0LlmTelemetry(unittest.TestCase):
             for imp in imports:
                 self.assertFalse(
                     imp == "targets" or imp.startswith("targets.") or ".targets" in imp,
-                    f"{mod_name} must never import targets/: {imp}",
+                    f"{rel_path} must never import targets/: {imp}",
                 )
-            sibs = {
+            llm_subpkgs = {
                 imp.split(".")[3]
                 for imp in imports
-                if imp.startswith("litenpu.software.llm.")
-                and len(imp.split(".")) >= 4
-                and imp.split(".")[3] in all_siblings
+                if imp.startswith("litenpu.software.llm.") and len(imp.split(".")) >= 4
             }
-            if mod_name == "chat_common":
-                self.assertEqual(sibs, set(), f"chat_common must stay a leaf module: {sibs}")
+            if rel_path in ("common/telemetry.py", "common/streaming.py"):
+                self.assertEqual(llm_subpkgs, set(), f"{rel_path} must stay a leaf module: {llm_subpkgs}")
                 for imp in imports:
                     self.assertNotIn("onnxruntime", imp)
-            elif mod_name == "llm_common":
-                self.assertTrue(sibs.issubset({"chat_common"}), f"unexpected llm_common siblings: {sibs}")
+            elif rel_path == "common/quant_compile.py":
+                self.assertTrue(
+                    llm_subpkgs.issubset({"common"}),
+                    f"unexpected {rel_path} subpackage imports: {llm_subpkgs}",
+                )
                 for imp in imports:
                     self.assertNotIn("onnxruntime_genai", imp)
-            elif mod_name == "run_ort_llm_litenpu":
+            elif rel_path == "backend/ort.py":
                 for imp in imports:
                     self.assertNotIn("genai", imp)
+            elif rel_path == "frontend/cli.py":
+                for imp in imports:
+                    self.assertNotIn("onnxruntime", imp)
 
 
 if __name__ == "__main__":

@@ -24,8 +24,8 @@ Covers:
     residual dynamic Add, non-scalar RMSNorm Mul, fan-out intermediates, BF16).
   * Frozen G-04 contract file (`${LITENPU_BUILD_DIR:-build}/verify/pf1/g04_llm_attrs_contract.json`)
     matches `build_g04_llm_attrs_contract()` and contains zero absolute paths.
-  * `llm_common.py` maintains an acyclic DAG (only `chat_common` sibling import;
-    zero `targets/` imports).
+  * `common/quant_compile.py` maintains an acyclic DAG (only `common/telemetry.py`
+    intra-common import; zero `targets/` imports).
 """
 
 from __future__ import annotations
@@ -47,9 +47,8 @@ from litenpu.adapters import LITENPU_CUSTOM_OP_DOMAIN, LITENPU_CUSTOM_OP_NAME
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
-from litenpu.software.llm import export_llm_litenpu, llm_common, rewrite_onnx_llm_litenpu
-from litenpu.software.llm.export_llm_litenpu import export_llm_bundle
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm import export_from_hf, export_from_onnx
+from litenpu.software.llm.common.quant_compile import (
     DEFAULT_MAX_M_TIERS,
     HARD_MAX_M_TIERS,
     WRAPPER_BIAS_ORDER_AFTER_CAST,
@@ -65,7 +64,8 @@ from litenpu.software.llm.llm_common import (
     parse_prefill_m_tiers,
     validate_relative_pkg_path,
 )
-from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+from litenpu.software.llm.export_from_hf import export_llm_bundle
+from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     write_minimal_hf_tokenizer,
@@ -228,7 +228,7 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
     # ------------------------------------------------------------------ #
 
     def test_cli_defaults_preserve_lm_head_keep_and_opt_in_off(self) -> None:
-        r_args = rewrite_onnx_llm_litenpu._parse_args(
+        r_args = export_from_onnx._parse_args(
             ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw"]
         )
         self.assertEqual(r_args.lm_head_dtype, "keep")
@@ -240,12 +240,12 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         self.assertEqual(r_args.internal_tile_blocked, "auto")
         self.assertTrue(r_args.slice_lm_head_last_token)
 
-        r_no_wf = rewrite_onnx_llm_litenpu._parse_args(
+        r_no_wf = export_from_onnx._parse_args(
             ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw", "--no-wrapper-fusion"]
         )
         self.assertFalse(r_no_wf.enable_wrapper_fusion)
 
-        e_args = export_llm_litenpu._parse_args(
+        e_args = export_from_hf._parse_args(
             ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw"]
         )
         self.assertIsNone(e_args.lm_head_dtype)
@@ -257,7 +257,7 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         self.assertEqual(e_args.internal_tile_blocked, "auto")
         self.assertTrue(e_args.slice_lm_head_last_token)
 
-        e_no_wf = export_llm_litenpu._parse_args(
+        e_no_wf = export_from_hf._parse_args(
             ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw", "--no-wrapper-fusion"]
         )
         self.assertFalse(e_no_wf.enable_wrapper_fusion)
@@ -857,9 +857,8 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
             "wrapper_out_bias_init",
         }.issubset(wf_names))
 
-    def test_llm_common_acyclic_dag_and_zero_targets_imports(self) -> None:
+    def test_quant_compile_acyclic_dag_and_zero_targets_imports(self) -> None:
         llm_dir = _REPO_ROOT / "software" / "llm"
-        sibling_names = {p.stem for p in llm_dir.glob("*.py") if p.stem != "__init__"}
 
         def _collect_imports(py_path: Path) -> set[str]:
             tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
@@ -869,24 +868,32 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
                     for alias in node.names:
                         mods.add(alias.name)
                 elif isinstance(node, ast.ImportFrom) and node.module:
-                    mods.add(node.module)
+                    if node.level > 0:
+                        mods.add(f".{node.module}")
+                    else:
+                        mods.add(node.module)
             return mods
 
-        common_imports = _collect_imports(llm_dir / "llm_common.py")
-        common_siblings = {
-            m.split(".")[-1]
-            for m in common_imports
-            if m.startswith("litenpu.software.llm.") or m in sibling_names
+        qc_imports = _collect_imports(llm_dir / "common" / "quant_compile.py")
+        qc_llm_deps = {
+            m
+            for m in qc_imports
+            if m.startswith("litenpu.software.llm.") or m.startswith(".")
         }
         self.assertTrue(
-            common_siblings.issubset({"chat_common"}),
-            f"llm_common.py must only import chat_common sibling, got {common_siblings}",
+            qc_llm_deps.issubset({".telemetry", "litenpu.software.llm.common.telemetry"}),
+            f"common/quant_compile.py must only import common.telemetry within software/llm, got {qc_llm_deps}",
         )
-        for fname in ("llm_common.py", "rewrite_onnx_llm_litenpu.py", "export_llm_litenpu.py"):
-            imps = _collect_imports(llm_dir / fname)
+        for rel in (
+            "common/telemetry.py",
+            "common/quant_compile.py",
+            "export_from_onnx.py",
+            "export_from_hf.py",
+        ):
+            imps = _collect_imports(llm_dir / rel)
             bad_targets = [m for m in imps if m == "targets" or m.startswith(("targets.", "litenpu.targets"))]
-            self.assertEqual(bad_targets, [], f"{fname} must not import targets/: {bad_targets}")
-        self.assertFalse(any("onnxruntime_genai" in m for m in common_imports))
+            self.assertEqual(bad_targets, [], f"{rel} must not import targets/: {bad_targets}")
+        self.assertFalse(any("onnxruntime_genai" in m for m in qc_imports))
 
 
 if __name__ == "__main__":

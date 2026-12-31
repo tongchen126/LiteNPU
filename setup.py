@@ -26,6 +26,7 @@ setup(
     ],
     extras_require                = {
         "doc": ["python-docx"],
+        "serve": ["fastapi>=0.100", "uvicorn>=0.23", "pydantic>=2.0"],
     },
     package_dir                   = {"litenpu": "."},
     packages                      = [
@@ -38,6 +39,10 @@ setup(
         "litenpu.soc",
         "litenpu.software",
         "litenpu.software.llm",
+        "litenpu.software.llm.common",
+        "litenpu.software.llm.model",
+        "litenpu.software.llm.backend",
+        "litenpu.software.llm.frontend",
         "litenpu.software.inference",
         "litenpu.software.inference.common",
         "litenpu.software.inference.et",

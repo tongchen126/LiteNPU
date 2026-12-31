@@ -12,7 +12,7 @@ exact prompt formatting, truthful unsupported `/effort` hints (no synthetic
 directives), response thinking separation (including open-prefix truncated
 reasoning and streaming filtering), per-turn setting persistence across KV
 rebuild/eviction, REPL command handling, CLI parser flags, and single-turn
-prompt formatting through `llm_common.format_chat_prompt`.
+prompt formatting through `common.tokenizer.format_chat_prompt`.
 """
 
 from __future__ import annotations
@@ -25,28 +25,32 @@ import tempfile
 import unittest
 
 from litenpu.common import get_build_dir
-from litenpu.software.llm.chat_common import (
-    BaseChatSession,
-    ChatConfig,
+from litenpu.software.llm.common.streaming import (
+    prefix_opens_thinking,
+    split_thinking_content,
+)
+from litenpu.software.llm.common.tokenizer import (
     ChatTemplateSpec,
-    ChatTurnRecord,
     EFFORT_TEMPLATE_UNSUPPORTED_HINT,
     EFFORT_UNSUPPORTED_HINT,
-    HELP_TEXT,
     THINKING_PREFIX_MODE_CLOSED_ON_FALSE,
     THINKING_PREFIX_MODE_OPEN_ON_TRUE,
     THINKING_UNSUPPORTED_HINT,
     _VALID_REASONING_EFFORTS,
-    build_chat_arg_parser,
     detect_chat_template,
-    handle_chat_command,
+    format_chat_prompt,
     normalize_reasoning_effort,
-    prefix_opens_thinking,
     resolve_capability_settings,
-    split_thinking_content,
     supports_reasoning_effort_control,
 )
-from litenpu.software.llm.llm_common import format_chat_prompt
+from litenpu.software.llm.frontend.chat_session import (
+    BaseChatSession,
+    ChatConfig,
+    ChatTurnRecord,
+    HELP_TEXT,
+    handle_chat_command,
+)
+from litenpu.software.llm.frontend.cli import build_unified_arg_parser
 
 
 QWEN35_TEMPLATE = (
@@ -780,7 +784,7 @@ class TestChatThinkingEffort(unittest.TestCase):
     # REPL commands, help, stats                                         #
     # ------------------------------------------------------------------ #
     def test_help_text_lists_thinking_and_effort(self) -> None:
-        self.assertIn("/thinking on|off|status", HELP_TEXT)
+        self.assertIn("/thinking on|off|show|hide|status", HELP_TEXT)
         self.assertIn("/effort low|medium|high|off|status", HELP_TEXT)
 
     def test_thinking_commands_supported_model(self) -> None:
@@ -969,7 +973,7 @@ class TestChatThinkingEffort(unittest.TestCase):
     # CLI parser & shared formatter                                      #
     # ------------------------------------------------------------------ #
     def test_build_chat_arg_parser_thinking_and_effort(self) -> None:
-        parser = build_chat_arg_parser("fake", "test parser")
+        parser = build_unified_arg_parser()
         base = ["--bundle-dir", str(self.tmp / "b"), "--plugin", str(self.tmp / "p.so")]
         args = parser.parse_args(base)
         self.assertIsNone(args.thinking)

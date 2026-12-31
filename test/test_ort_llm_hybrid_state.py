@@ -30,19 +30,20 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from litenpu.common import get_build_dir
-from litenpu.software.llm.chat_common import ChatConfig, handle_chat_command
-from litenpu.software.llm.chat_ort_litenpu import (
-    LitenpuOrtChatSession,
+from litenpu.software.llm.backend.ort import (
+    LitenpuOrtRunner,
     OrtMultiTurnBackend,
     OrtStateSnapshot,
-)
-from litenpu.software.llm.run_ort_llm_litenpu import (
-    LitenpuOrtRunner,
     build_state_specs,
     build_text_position_ids,
     is_fixed_state_name,
     prepare_position_ids,
     resolve_present_output_name,
+)
+from litenpu.software.llm.frontend.chat_session import (
+    ChatConfig,
+    LitenpuOrtChatSession,
+    handle_chat_command,
 )
 from test.harness.llm_fixtures import (
     ensure_mock_ort_plugin_build,

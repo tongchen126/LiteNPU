@@ -32,22 +32,26 @@ import unittest
 import numpy as np
 
 from litenpu.common import get_build_dir
-from litenpu.software.llm import qwen35_vision as qv
-from litenpu.software.llm.chat_common import (
+from litenpu.software.llm.common.tokenizer import (
+    ChatTemplateSpec,
+    IMAGE_CONTENT_PLACEHOLDER,
+    detect_chat_template,
+    format_chat_prompt,
+    image_unsupported_hint,
+)
+from litenpu.software.llm.frontend.chat_session import (
     BaseChatSession,
     ChatConfig,
     ChatImageRecord,
-    ChatTemplateSpec,
     HELP_TEXT,
-    IMAGE_CONTENT_PLACEHOLDER,
-    build_chat_arg_parser,
-    detect_chat_template,
+    LitenpuOrtChatSession,
     handle_chat_command,
-    image_unsupported_hint,
+)
+from litenpu.software.llm.frontend.cli import (
+    build_unified_arg_parser,
     run_chat_cli,
 )
-from litenpu.software.llm.chat_ort_litenpu import LitenpuOrtChatSession
-from litenpu.software.llm.llm_common import format_chat_prompt
+from litenpu.software.llm.model import qwen35_vision as qv
 from test.harness.llm_fixtures import ensure_mock_ort_plugin_build
 from test.test_qwen35_image_input import (
     _IMAGE_PAD_ID,
@@ -310,7 +314,7 @@ class TestChatImageCommandsAndTemplates(unittest.TestCase):
         return out.getvalue()
 
     def test_parser_image_args_and_invalid_max_pixels(self) -> None:
-        parser = build_chat_arg_parser("fake", "test parser")
+        parser = build_unified_arg_parser()
         base = ["--bundle-dir", str(self.bundle), "--plugin", str(self.tmp / "p.so")]
         defaults = parser.parse_args(base)
         self.assertIsNone(defaults.image)
@@ -331,9 +335,11 @@ class TestChatImageCommandsAndTemplates(unittest.TestCase):
             factory_called["v"] = True
             return _FakeChatSession(self.bundle, self.tmp / "p.so", "mock://", config=cfg)
 
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit):
-                run_chat_cli(_factory, parser, base + ["--image-max-pixels", "0"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = run_chat_cli(_factory, parser, base + ["--image-max-pixels", "0"])
+        self.assertEqual(rc, 2)
+        self.assertIn("image_max_pixels", err.getvalue())
         self.assertFalse(factory_called["v"])
 
     def test_help_text_lists_image_command(self) -> None:
@@ -398,7 +404,7 @@ class TestChatImageCommandsAndTemplates(unittest.TestCase):
             with self.assertRaises(ValueError):
                 other.format_first_turn("SYS", "hi", num_images=1)
 
-        # llm_common shared prompt formatter re-exports the same placeholder constant.
+        # common.tokenizer shared prompt formatter re-exports the same placeholder constant.
         qwen_bundle = _write_bundle_dir(self.tmp / "fmt", _QWEN35_TEMPLATE)
         prompt = format_chat_prompt("hi", qwen_bundle, num_images=1)
         self.assertIn(IMAGE_CONTENT_PLACEHOLDER + "hi", prompt)
@@ -553,7 +559,7 @@ class TestChatImageCommandsAndTemplates(unittest.TestCase):
             session.send("hi", stream=False, images=[self.img1])
 
     def test_run_chat_cli_initial_image_and_turn_events(self) -> None:
-        parser = build_chat_arg_parser("fake", "test parser")
+        parser = build_unified_arg_parser()
         base = ["--bundle-dir", str(self.bundle), "--plugin", str(self.tmp / "p.so")]
         backend = _FakeImageBackend(supported=True)
         json_path = self.tmp / "report.json"
@@ -633,7 +639,7 @@ class TestChatImageCommandsAndTemplates(unittest.TestCase):
         self.assertEqual(len(queue_events), 2)
 
     def test_run_chat_cli_unsupported_image_exits_truthfully(self) -> None:
-        parser = build_chat_arg_parser("fake", "test parser")
+        parser = build_unified_arg_parser()
         base = ["--bundle-dir", str(self.bundle), "--plugin", str(self.tmp / "p.so")]
         backend = _FakeImageBackend(supported=False)
         json_path = self.tmp / "report_bad.json"
@@ -641,7 +647,8 @@ class TestChatImageCommandsAndTemplates(unittest.TestCase):
             args.bundle_dir, args.plugin, args.uri, config=cfg, backend=backend
         )
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = run_chat_cli(
                 factory,
                 parser,
@@ -656,7 +663,7 @@ class TestChatImageCommandsAndTemplates(unittest.TestCase):
                 ],
             )
         self.assertEqual(rc, 2)
-        self.assertIn("unsupported", out.getvalue())
+        self.assertIn("unsupported", out.getvalue() + err.getvalue())
         report = json.loads(json_path.read_text(encoding="utf-8"))
         self.assertFalse(report["events"][0]["supported"])
         self.assertEqual(report["events"][0]["command"], "--image")
@@ -707,6 +714,7 @@ class TestOrtChatQwen35Image(unittest.TestCase):
             max_context_len=4096,
             temperature=0.0,
             repetition_penalty=1.0,
+            merge_pending_token=False,
         )
         kw.update(overrides)
         return ChatConfig(**kw)
@@ -723,10 +731,10 @@ class TestOrtChatQwen35Image(unittest.TestCase):
     def _expected_prompt(
         self, session: LitenpuOrtChatSession, text: str, *, num_images: int
     ) -> tuple[list[int], qv.ExpandedPrompt, np.ndarray, int]:
-        rendered = session.template.format_first_turn(
+        rendered = session.model_adapter.render_first_turn(
             session.cfg.system_prompt,
             text,
-            thinking=bool(session.cfg.thinking),
+            enable_thinking=bool(session.cfg.thinking),
             num_images=num_images,
         )
         base_ids = session.backend.encode(rendered)
@@ -830,8 +838,8 @@ class TestOrtChatQwen35Image(unittest.TestCase):
 
             # Text-only follow-up must use past_len + rope_delta for pending, prefill and decode.
             calls.clear()
-            next_text = session.template.format_next_turn(
-                "hello again", prev_closed=False, thinking=False, num_images=0
+            next_text = session.model_adapter.render_next_turn(
+                "hello again", prev_closed=False, enable_thinking=False, num_images=0
             )
             delta_ids = session.backend.encode(next_text)
             res2 = session.send("hello again", stream=False)
@@ -895,10 +903,10 @@ class TestOrtChatQwen35Image(unittest.TestCase):
             pre_mm = list(session.backend.mm_token_type_ids)
             calls.clear()
             # Third turn has a new image: backend recomputes full-sequence 3D MRoPE.
-            next_text = session.template.format_next_turn(
+            next_text = session.model_adapter.render_next_turn(
                 "Second image.",
                 prev_closed=session.backend.prev_turn_closed(session.turn_end_tok_id),
-                thinking=False,
+                enable_thinking=False,
                 num_images=1,
             )
             delta3_base = session.backend.encode(next_text)

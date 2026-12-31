@@ -62,7 +62,7 @@ from litenpu.adapters.parallel_policy import ShardOutputBinding
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir, get_tool_env
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm.common.quant_compile import (
     WRAPPER_BIAS_ORDER_AFTER_CAST,
     WRAPPER_BIAS_ORDER_BEFORE_CAST,
     WRAPPER_BIAS_ORDER_NONE,
@@ -75,7 +75,7 @@ from litenpu.software.llm.llm_common import (
     build_llm_island_subgraph_attrs,
     fuse_litenpu_island_wrappers,
 )
-from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     ensure_mock_ort_plugin_build,

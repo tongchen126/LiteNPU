@@ -85,29 +85,27 @@ from litenpu.compiler.plan_payload import (
     parse_internal_tile_blocked_mode,
     parse_onchip_io_staging_mode,
 )
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm.common.quant_compile import (
     CALIBRATION_PROMPTS,
     DEFAULT_HF_ENDPOINT,
-    LlmConfig,
     SUPPORTED_W4_CALIB_MODES,
     SUPPORTED_W4_SCHEMES,
     UNIT_INPUT_SCALE,
     WRAPPER_FUSION_VERSION,
-    build_genai_config_dict,
     compile_planned_w4_islands_batch,
     dequant_w4_group_asym,
     download_hub_file,
     evaluate_w4_quant_accuracy,
     fuse_litenpu_island_wrappers,
-    load_hf_tokenizer,
     parse_prefill_m_tiers,
     quantize_w4_group_asym,
     quantize_w4_group_calibrated,
-    resolve_text_config,
     resolve_w4_calib_mode,
     summarize_w4_accuracy_records,
     validate_w4_block_size,
 )
+from litenpu.software.llm.common.tokenizer import load_hf_tokenizer
+from litenpu.software.llm.model.config import LlmConfig, resolve_text_config
 
 
 _DEFAULT_ONNX_SUBPATH_CANDIDATES: tuple[str, ...] = (
@@ -2730,6 +2728,8 @@ def rewrite_onnx_llm_bundle(
                 chat_template_file = fname
 
     # Emit a portable `genai_config.json` matching `model.onnx` IO for direct `onnxruntime-genai` use.
+    from litenpu.software.llm.backend.genai import build_genai_config_dict
+
     src_genai_p = _find_meta_file(search_dirs, "genai_config.json")
     src_genai_cfg = json.loads(src_genai_p.read_text(encoding="utf-8")) if src_genai_p is not None else None
     genai_cfg = build_genai_config_dict(out_onnx, asdict(llm_cfg), existing_genai_cfg=src_genai_cfg)

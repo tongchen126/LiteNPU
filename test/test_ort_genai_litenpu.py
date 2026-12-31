@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Tests for `onnxruntime-genai` integration (`software/llm/run_genai_litenpu.py`).
+"""Tests for `onnxruntime-genai` integration (`software/llm/backend/genai.py` & `software/llm/chat_llm.py`).
 
 Covers:
   * Automatic portable `genai_config.json` generation (zero hardcoded
@@ -158,10 +158,8 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         self._td.cleanup()
 
     def test_genai_model_type_mapping_and_graph_aware_io(self) -> None:
-        from litenpu.software.llm.llm_common import (
-            build_genai_config_dict,
-            genai_model_type_for_config,
-        )
+        from litenpu.software.llm.backend.genai import build_genai_config_dict
+        from litenpu.software.llm.model.config import genai_model_type_for_config
 
         self.assertEqual(genai_model_type_for_config({"model_type": "qwen2"}), "qwen2")
         self.assertEqual(genai_model_type_for_config({"model_type": "qwen3"}), "qwen3")
@@ -214,7 +212,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         json.dumps(qc)
 
     def test_ensure_genai_config_repairs_stale_gemma3_preserving_valid_fields(self) -> None:
-        from litenpu.software.llm.run_genai_litenpu import ensure_genai_config
+        from litenpu.software.llm.backend.genai import ensure_genai_config
 
         stale = {
             "model": {
@@ -283,7 +281,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         self.assertEqual(dst.read_text(encoding="utf-8"), before)
 
     def test_ensure_genai_config_repairs_qwen35_stale_input_ids_to_inputs_embeds(self) -> None:
-        from litenpu.software.llm.run_genai_litenpu import ensure_genai_config
+        from litenpu.software.llm.backend.genai import ensure_genai_config
 
         stale = {
             "model": {
@@ -337,7 +335,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         self.assertEqual(dec["outputs"]["present_recurrent_names"], "present_recurrent.%d")
 
     def test_preflight_accepts_deepseek_gemma3_qwen2_qwen3(self) -> None:
-        from litenpu.software.llm.llm_common import inspect_genai_bundle
+        from litenpu.software.llm.backend.genai import inspect_genai_bundle
 
         bundles = [
             _write_fake_bundle(
@@ -375,7 +373,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
             self.assertEqual(compat.reasons, ())
 
     def test_preflight_rejects_unsupported_conditions_with_clear_reason(self) -> None:
-        from litenpu.software.llm.llm_common import (
+        from litenpu.software.llm.backend.genai import (
             GenaiUnsupportedBundleError,
             inspect_genai_bundle,
             require_genai_bundle_supported,
@@ -460,8 +458,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
             with self.assertRaises(GenaiUnsupportedBundleError) as ctx:
                 require_genai_bundle_supported(bdir)
             msg = str(ctx.exception)
-            self.assertIn("run_ort_llm_litenpu.py", msg)
-            self.assertIn("chat_ort_litenpu.py", msg)
+            self.assertIn("software/llm/chat_llm.py --backend ort", msg)
             self.assertNotIn("Traceback", msg)
         # Vision bundle hint explicitly mentions --image / pure-ORT fallback.
         self.assertIn("--image", str(inspect_genai_bundle(q35).reasons))
@@ -493,7 +490,10 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
             proc = subprocess.run(
                 [
                     sys.executable,
-                    "software/llm/chat_genai_litenpu.py",
+                    "software/llm/chat_llm.py",
+                    "--backend",
+                    "genai",
+                    "--chat",
                     "--bundle-dir",
                     str(bdir),
                     "--plugin",
@@ -512,13 +512,15 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
             combined = proc.stdout + proc.stderr
             self.assertNotIn("Traceback", combined)
             self.assertIn(expected, combined)
-            self.assertIn("run_ort_llm_litenpu.py", combined)
+            self.assertIn("software/llm/chat_llm.py --backend ort", combined)
 
     def test_runner_and_clis_fail_fast_before_genai_model_construction(self) -> None:
         from litenpu.common import get_tool_env
-        from litenpu.software.llm import run_genai_litenpu
-        from litenpu.software.llm.llm_common import GenaiUnsupportedBundleError
-        from litenpu.software.llm.run_genai_litenpu import LitenpuGenaiRunner
+        from litenpu.software.llm.backend import genai as genai_mod
+        from litenpu.software.llm.backend.genai import (
+            GenaiUnsupportedBundleError,
+            LitenpuGenaiRunner,
+        )
 
         q35 = _write_fake_bundle(
             self.tmp / "q35_cli",
@@ -543,7 +545,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         # Direct API: preflight rejects before importing onnxruntime_genai or og.Config/Model.
         runner = LitenpuGenaiRunner(q35, fake_plugin, "npu://")
         with mock.patch.object(
-            run_genai_litenpu,
+            genai_mod,
             "_import_og",
             side_effect=AssertionError("og must not be imported for unsupported bundles"),
         ) as import_mock:
@@ -551,16 +553,18 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
                 runner.__enter__()
             import_mock.assert_not_called()
         msg = str(ctx.exception)
-        self.assertIn("run_ort_llm_litenpu.py", msg)
+        self.assertIn("software/llm/chat_llm.py --backend ort", msg)
         self.assertIn("--image", msg)
         self.assertIn("inputs_embeds", msg)
 
-        # Single-turn CLI: clean non-zero exit + truthful ORT hint, zero traceback.
+        # Single-turn CLI: exit code 2 + truthful ORT hint, zero traceback.
         env = get_tool_env()
         proc = subprocess.run(
             [
                 sys.executable,
-                "software/llm/run_genai_litenpu.py",
+                "software/llm/chat_llm.py",
+                "--backend",
+                "genai",
                 "--bundle-dir",
                 str(q35),
                 "--plugin",
@@ -577,18 +581,20 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
             text=True,
             env=env,
         )
-        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.returncode, 2, f"{proc.stdout}\n{proc.stderr}")
         combined = proc.stdout + proc.stderr
         self.assertNotIn("Traceback", combined)
-        self.assertIn("run_ort_llm_litenpu.py", combined)
-        self.assertIn("chat_ort_litenpu.py", combined)
+        self.assertIn("software/llm/chat_llm.py --backend ort", combined)
         self.assertIn("hybrid", combined)
 
-        # Multi-turn chat CLI: same clean fail-fast behavior.
+        # Multi-turn chat CLI: same clean fail-fast exit code 2.
         proc_chat = subprocess.run(
             [
                 sys.executable,
-                "software/llm/chat_genai_litenpu.py",
+                "software/llm/chat_llm.py",
+                "--backend",
+                "genai",
+                "--chat",
                 "--bundle-dir",
                 str(q35),
                 "--plugin",
@@ -603,109 +609,208 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
             text=True,
             env=env,
         )
-        self.assertNotEqual(proc_chat.returncode, 0)
+        self.assertEqual(proc_chat.returncode, 2, f"{proc_chat.stdout}\n{proc_chat.stderr}")
         chat_combined = proc_chat.stdout + proc_chat.stderr
         self.assertNotIn("Traceback", chat_combined)
-        self.assertIn("run_ort_llm_litenpu.py", chat_combined)
+        self.assertIn("software/llm/chat_llm.py --backend ort", chat_combined)
         self.assertIn("inputs_embeds", chat_combined)
+
+        # Unsupported --image with --backend genai exits cleanly with code 2.
+        dummy_img = self.tmp / "dummy.png"
+        dummy_img.write_bytes(b"\x89PNG\r\n\x1a\ndummy")
+        std_bundle = _write_fake_bundle(
+            self.tmp / "std_for_img",
+            model_type="qwen2",
+            inputs=_STD_KV_INPUTS,
+            outputs=_STD_KV_OUTPUTS,
+        )
+        proc_img = subprocess.run(
+            [
+                sys.executable,
+                "software/llm/chat_llm.py",
+                "--backend",
+                "genai",
+                "--bundle-dir",
+                str(std_bundle),
+                "--plugin",
+                str(fake_plugin),
+                "--uri",
+                "npu://",
+                "--prompt",
+                "describe",
+                "--image",
+                str(dummy_img),
+            ],
+            cwd=str(_REPO_ROOT),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(proc_img.returncode, 2, f"{proc_img.stdout}\n{proc_img.stderr}")
+        img_combined = proc_img.stdout + proc_img.stderr
+        self.assertNotIn("Traceback", img_combined)
+        self.assertIn("unsupported", img_combined)
 
 
 class TestLlmDemoImportIsolationAst(unittest.TestCase):
     """Pure AST import-boundary & acyclic-DAG guard (never skips on missing optional deps)."""
 
     def test_llm_demo_ort_genai_import_isolation_and_acyclic_dag(self) -> None:
-        """Verify strict zero-cross-import isolation between ORT and GenAI files + acyclic DAG."""
+        """Verify strict zero-cross-import isolation between ORT and GenAI backends + acyclic DAG."""
         llm_dir = _REPO_ROOT / "software" / "llm"
-        # Old combined scripts must be deleted.
-        self.assertFalse((llm_dir / "run_llm_litenpu.py").exists())
-        self.assertFalse((llm_dir / "chat_llm_litenpu.py").exists())
-
-        py_files = sorted(p for p in llm_dir.glob("*.py") if p.name != "__init__.py")
-        names = {p.stem for p in py_files}
-        for required in (
-            "llm_common",
-            "chat_common",
-            "export_llm_litenpu",
-            "rewrite_onnx_llm_litenpu",
-            "run_ort_llm_litenpu",
-            "run_genai_litenpu",
-            "chat_ort_litenpu",
-            "chat_genai_litenpu",
+        # Legacy flat files must be deleted.
+        for legacy_name in (
+            "llm_common.py",
+            "chat_common.py",
+            "qwen35_vision.py",
+            "run_ort_llm_litenpu.py",
+            "run_genai_litenpu.py",
+            "chat_ort_litenpu.py",
+            "chat_genai_litenpu.py",
+            "chat_llm_litenpu.py",
         ):
-            self.assertIn(required, names, f"missing expected module {required}.py")
+            self.assertFalse(
+                (llm_dir / legacy_name).exists(),
+                f"deleted legacy flat module still exists: {legacy_name}",
+            )
 
+        py_files = sorted(llm_dir.rglob("*.py"))
+
+        def _mod_name(path: Path) -> str:
+            rel = path.relative_to(llm_dir).with_suffix("")
+            parts = list(rel.parts)
+            if parts and parts[-1] == "__init__":
+                parts = parts[:-1]
+            return ".".join(["litenpu", "software", "llm", *parts])
+
+        def _pkg_parts(path: Path) -> list[str]:
+            rel = path.relative_to(llm_dir).with_suffix("")
+            parts = list(rel.parts)
+            if parts and parts[-1] == "__init__":
+                return ["litenpu", "software", "llm", *parts[:-1]]
+            return ["litenpu", "software", "llm", *parts[:-1]]
+
+        all_mod_names = {_mod_name(p) for p in py_files}
         imports_by_mod: dict[str, set[str]] = {}
-        sibling_edges: dict[str, set[str]] = {}
-        pkg_parts = ["litenpu", "software", "llm"]
-        for p in py_files:
-            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        top_level_edges: dict[str, set[str]] = {}
+
+        def _extract_imports(nodes: list[ast.AST], pkg: list[str]) -> set[str]:
             mods: set[str] = set()
-            for node in ast.walk(tree):
+            for node in nodes:
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         mods.add(alias.name)
                 elif isinstance(node, ast.ImportFrom):
                     if node.level and node.level > 0:
-                        base = pkg_parts[: max(0, len(pkg_parts) - (node.level - 1))]
+                        base = pkg[: max(0, len(pkg) - (node.level - 1))]
                         if node.module:
                             mods.add(".".join([*base, node.module]))
+                            for alias in node.names:
+                                mods.add(".".join([*base, node.module, alias.name]))
                         else:
                             for alias in node.names:
                                 mods.add(".".join([*base, alias.name]))
                     elif node.module:
                         mods.add(node.module)
-                        if node.module == "litenpu.software.llm":
-                            for alias in node.names:
-                                mods.add(f"litenpu.software.llm.{alias.name}")
-            imports_by_mod[p.stem] = mods
-            sibs = set()
-            for m in mods:
-                if m.startswith("litenpu.software.llm."):
-                    sib = m.split(".")[3]
-                    if sib in names:
-                        sibs.add(sib)
-            sibling_edges[p.stem] = sibs
+                        for alias in node.names:
+                            mods.add(f"{node.module}.{alias.name}")
+            return mods
 
-        # 1. ORT scripts must never import onnxruntime_genai or genai modules.
-        for ort_mod in ("run_ort_llm_litenpu", "chat_ort_litenpu"):
-            for imp in imports_by_mod[ort_mod]:
-                self.assertNotIn("onnxruntime_genai", imp, f"{ort_mod} imported {imp}")
-                self.assertNotIn("genai", imp, f"{ort_mod} cross-imported {imp}")
+        def _iter_top_level_stmts(stmts: list[ast.stmt]) -> list[ast.AST]:
+            out: list[ast.AST] = []
+            for stmt in stmts:
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    out.append(stmt)
+                elif isinstance(stmt, (ast.If, ast.Try, ast.With)):
+                    for attr in ("body", "orelse", "finalbody"):
+                        sub = getattr(stmt, attr, None)
+                        if isinstance(sub, list):
+                            out.extend(_iter_top_level_stmts(sub))
+                    for handler in getattr(stmt, "handlers", []):
+                        out.extend(_iter_top_level_stmts(handler.body))
+            return out
 
-        # 2. GenAI scripts must never import onnxruntime or ort runner/chat modules.
-        for genai_mod in ("run_genai_litenpu", "chat_genai_litenpu"):
-            for imp in imports_by_mod[genai_mod]:
-                self.assertNotEqual(imp, "onnxruntime", f"{genai_mod} imported onnxruntime")
-                self.assertNotIn("run_ort_llm_litenpu", imp, f"{genai_mod} cross-imported {imp}")
-                self.assertNotIn("chat_ort_litenpu", imp, f"{genai_mod} cross-imported {imp}")
+        for p in py_files:
+            mname = _mod_name(p)
+            pkg = _pkg_parts(p)
+            tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+            all_mods = _extract_imports(list(ast.walk(tree)), pkg)
+            top_mods = _extract_imports(_iter_top_level_stmts(tree.body), pkg)
+            imports_by_mod[mname] = all_mods
+            top_level_edges[mname] = {
+                imp for imp in top_mods if imp in all_mod_names and imp != mname
+            }
 
-        # 3. Leaf modules must remain engine-neutral and import zero runner/chat modules.
-        self.assertEqual(sibling_edges["chat_common"], set())
-        self.assertTrue(
-            sibling_edges["llm_common"].issubset({"chat_common"}),
-            f"unexpected sibling imports from llm_common: {sibling_edges['llm_common']}",
-        )
-        for imp in imports_by_mod["chat_common"]:
-            self.assertNotIn("onnxruntime", imp, f"chat_common imported {imp}")
-        for imp in imports_by_mod["llm_common"]:
-            self.assertNotIn("onnxruntime_genai", imp, f"llm_common imported {imp}")
+        # 1. backend/ort.py must NEVER import onnxruntime_genai or backend.genai.
+        ort_mod = "litenpu.software.llm.backend.ort"
+        self.assertIn(ort_mod, imports_by_mod)
+        for imp in imports_by_mod[ort_mod]:
+            self.assertNotIn("onnxruntime_genai", imp, f"{ort_mod} imported {imp}")
+            self.assertFalse(
+                imp == "litenpu.software.llm.backend.genai"
+                or imp.startswith("litenpu.software.llm.backend.genai."),
+                f"{ort_mod} cross-imported {imp}",
+            )
 
-        # 4. Strictly acyclic DAG across all software/llm/*.py files.
-        state: dict[str, int] = {m: 0 for m in sibling_edges}
+        # 2. backend/genai.py must NEVER import onnxruntime or backend.ort.
+        genai_mod = "litenpu.software.llm.backend.genai"
+        self.assertIn(genai_mod, imports_by_mod)
+        for imp in imports_by_mod[genai_mod]:
+            self.assertFalse(
+                imp == "onnxruntime" or imp.startswith("onnxruntime."),
+                f"{genai_mod} imported {imp}",
+            )
+            self.assertFalse(
+                imp == "litenpu.software.llm.backend.ort"
+                or imp.startswith("litenpu.software.llm.backend.ort."),
+                f"{genai_mod} cross-imported {imp}",
+            )
+
+        # 3. Strict cross-layer DAG across ALL imports (including lazy function-level imports):
+        #    common < model < backend < frontend.
+        layer_rank = {"common": 0, "model": 1, "backend": 2, "frontend": 3}
+
+        def _layer_of(mod_name: str) -> str | None:
+            parts = mod_name.split(".")
+            if len(parts) >= 4 and parts[:3] == ["litenpu", "software", "llm"]:
+                if parts[3] in layer_rank:
+                    return parts[3]
+            return None
+
+        for mod_name, mods in imports_by_mod.items():
+            src_layer = _layer_of(mod_name)
+            if src_layer is None:
+                continue
+            for imp in mods:
+                dst_layer = _layer_of(imp)
+                if dst_layer is not None:
+                    self.assertLessEqual(
+                        layer_rank[dst_layer],
+                        layer_rank[src_layer],
+                        f"cross-layer DAG violation: {mod_name} ({src_layer}) imports {imp} ({dst_layer})",
+                    )
+
+        # 4. Strictly acyclic top-level import DAG across all software/llm/**/*.py files.
+        non_init_nodes = {
+            _mod_name(p) for p in py_files if p.name != "__init__.py"
+        }
+        state: dict[str, int] = {m: 0 for m in non_init_nodes}
 
         def _dfs(u: str) -> None:
             state[u] = 1
-            for v in sibling_edges[u]:
-                self.assertNotEqual(state[v], 1, f"import cycle detected: {u} -> {v}")
+            for v in sorted(top_level_edges[u]):
+                if v not in non_init_nodes:
+                    continue
+                self.assertNotEqual(state[v], 1, f"top-level import cycle detected: {u} -> {v}")
                 if state[v] == 0:
                     _dfs(v)
             state[u] = 2
 
-        for mod in sorted(sibling_edges):
+        for mod in sorted(non_init_nodes):
             if state[mod] == 0:
                 _dfs(mod)
 
-        # 5. Demo files must import LITENPU_CUSTOM_OP_* from top-level `litenpu.adapters` (never ep_partitioner)
+        # 4. Demo files must import LITENPU_CUSTOM_OP_* from top-level `litenpu.adapters` (never ep_partitioner)
         #    and importing top-level constants must stay lazy (zero eager partitioner imports).
         for mod_name, mods in imports_by_mod.items():
             for imp in mods:
@@ -778,8 +883,8 @@ class TestOrtGenaiLitenpu(unittest.TestCase):
         worker = (
             "import json, sys, numpy as np\n"
             "from pathlib import Path\n"
-            "from litenpu.software.llm.run_genai_litenpu import LitenpuGenaiRunner\n"
-            "from litenpu.software.llm.run_ort_llm_litenpu import LitenpuOrtRunner\n"
+            "from litenpu.software.llm.backend.genai import LitenpuGenaiRunner\n"
+            "from litenpu.software.llm.backend.ort import LitenpuOrtRunner\n"
             "bdir, plug, uri = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
             "# Prompt with >32 tokens (> prefill_m=32) to exercise strip-mining + tail + M=1 decode\n"
             "prompt = 'hello world fpga npu litenpu onnx genai fast tile'\n"
@@ -813,7 +918,7 @@ class TestOrtGenaiLitenpu(unittest.TestCase):
 
     def test_genai_runner_mock(self) -> None:
         from litenpu.common import HardwareConfig, HWFeature
-        from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+        from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
 
         hw_cfg = HardwareConfig(
             tile_m=16,
@@ -838,7 +943,7 @@ class TestOrtGenaiLitenpu(unittest.TestCase):
 
     def test_genai_runner_live_hw(self) -> None:
         from litenpu.common import load_hw_config_from_dir
-        from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+        from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
         from test.harness.llm_fixtures import resolve_live_hw_ort_env
 
         hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)

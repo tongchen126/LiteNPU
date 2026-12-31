@@ -8,8 +8,8 @@
 
 Covers:
   * A2.3: CLI default preservation (`--lm-head-dtype keep` on ONNX rewrite,
-    `fp16` on safetensors export) in `rewrite_onnx_llm_litenpu.py` and
-    `export_llm_litenpu.py`.
+    `fp16` on safetensors export) in `export_from_onnx.py` and
+    `export_from_hf.py`.
   * A2.3: `${LITENPU_BUILD_DIR:-build}/verify/pf1/lm_head_ab_matrix.json`
     Plan §5.4/§7.6 schema validity, zero hardcoded absolute paths, exact
     Qwen3.5-0.8B `-139 MiB` VRAM savings accounting, explicit non-claim of
@@ -21,7 +21,7 @@ Covers:
     `onnxruntime.InferenceSession` (with pre-bound contiguous host input buffer
     reuse + CPU output binding + dynamic shape rebind), 100% preservation of
     `2122e0f` async pipeline and `PF0.3` `CACHE_SCHEMA_VERSION=2` cache keys.
-  * A2.4: `run_ort_llm_litenpu.py --host-iobinding` default `False`, exact
+  * A2.4: `chat_llm.py --host-iobinding` default `False`, exact
     default stdout/JSON preservation when OFF, and 0-ULP bit-identical logits
     and KV/fixed states when ON across prefill + multi-step decode on real
     and mocked ORT sessions.
@@ -48,10 +48,11 @@ from litenpu.bench import perf_evidence
 from litenpu.common import HardwareConfig, get_build_dir
 from litenpu.software.inference.onnx import session as ort_session
 from litenpu.software.llm import (
-    export_llm_litenpu,
-    rewrite_onnx_llm_litenpu,
-    run_ort_llm_litenpu,
+    export_from_hf,
+    export_from_onnx,
 )
+from litenpu.software.llm.backend import ort as ort_backend
+from litenpu.software.llm.frontend import cli as llm_cli
 from test.harness.llm_fixtures import write_minimal_hf_tokenizer
 
 
@@ -222,21 +223,21 @@ class TestPf1A23LmHeadMatrixAndDefaults(unittest.TestCase):
     """WP A2.3: CLI default preservation and platform-segmented lm_head A/B matrix."""
 
     def test_rewrite_and_export_cli_default_lm_head_dtype_is_keep(self) -> None:
-        # 1. rewrite_onnx_llm_litenpu.py CLI & API default must remain "keep".
-        rw_args = rewrite_onnx_llm_litenpu._parse_args(
+        # 1. export_from_onnx.py CLI & API default must remain "keep".
+        rw_args = export_from_onnx._parse_args(
             ["--onnx-model", "model.onnx", "--hw-dir", "hw_dir"]
         )
         self.assertEqual(rw_args.lm_head_dtype, "keep")
-        rw_sig = inspect.signature(rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle)
+        rw_sig = inspect.signature(export_from_onnx.rewrite_onnx_llm_bundle)
         self.assertEqual(rw_sig.parameters["lm_head_dtype"].default, "keep")
 
-        # 2. export_llm_litenpu.py CLI default: raw None -> ONNX rewrite passes "keep",
+        # 2. export_from_hf.py CLI default: raw None -> ONNX rewrite passes "keep",
         #    safetensors path passes "fp16" (CPU host, NOT "w4").
-        exp_onnx_args = export_llm_litenpu._parse_args(
+        exp_onnx_args = export_from_hf._parse_args(
             ["--onnx-model", "model.onnx", "--hw-dir", "hw_dir"]
         )
         self.assertIsNone(exp_onnx_args.lm_head_dtype)
-        exp_sig = inspect.signature(export_llm_litenpu.export_llm_bundle)
+        exp_sig = inspect.signature(export_from_hf.export_llm_bundle)
         self.assertEqual(exp_sig.parameters["lm_head_dtype"].default, "fp16")
 
         captured_rw: dict[str, object] = {}
@@ -247,13 +248,13 @@ class TestPf1A23LmHeadMatrixAndDefaults(unittest.TestCase):
 
         with (
             mock.patch.object(
-                export_llm_litenpu, "load_hw_config_from_dir", return_value=HardwareConfig()
+                export_from_hf, "load_hw_config_from_dir", return_value=HardwareConfig()
             ),
             mock.patch.object(
-                rewrite_onnx_llm_litenpu, "rewrite_onnx_llm_bundle", side_effect=_fake_rewrite
+                export_from_onnx, "rewrite_onnx_llm_bundle", side_effect=_fake_rewrite
             ),
         ):
-            rc = export_llm_litenpu.main(["--onnx-model", "model.onnx", "--hw-dir", "hw_dir"])
+            rc = export_from_hf.main(["--onnx-model", "model.onnx", "--hw-dir", "hw_dir"])
         self.assertEqual(rc, 0)
         self.assertEqual(captured_rw["lm_head_dtype"], "keep")
 
@@ -265,13 +266,13 @@ class TestPf1A23LmHeadMatrixAndDefaults(unittest.TestCase):
 
         with (
             mock.patch.object(
-                export_llm_litenpu, "load_hw_config_from_dir", return_value=HardwareConfig()
+                export_from_hf, "load_hw_config_from_dir", return_value=HardwareConfig()
             ),
             mock.patch.object(
-                export_llm_litenpu, "export_llm_bundle", side_effect=_fake_export
+                export_from_hf, "export_llm_bundle", side_effect=_fake_export
             ),
         ):
-            rc2 = export_llm_litenpu.main(["--model-dir", "hf_dir", "--hw-dir", "hw_dir"])
+            rc2 = export_from_hf.main(["--model-dir", "hf_dir", "--hw-dir", "hw_dir"])
         self.assertEqual(rc2, 0)
         self.assertEqual(captured_exp["lm_head_dtype"], "fp16")
 
@@ -297,9 +298,9 @@ class TestPf1A23LmHeadMatrixAndDefaults(unittest.TestCase):
         # CLI defaults preserved.
         cli_pol = data["cli_default_policy"]
         self.assertTrue(cli_pol["cli_default_preserved"])
-        self.assertEqual(cli_pol["rewrite_onnx_llm_litenpu"]["cli_default"], "keep")
-        self.assertEqual(cli_pol["export_llm_litenpu"]["effective_onnx_rewrite_default"], "keep")
-        self.assertEqual(cli_pol["export_llm_litenpu"]["effective_safetensors_default"], "fp16")
+        self.assertEqual(cli_pol["export_from_onnx"]["cli_default"], "keep")
+        self.assertEqual(cli_pol["export_from_hf"]["effective_onnx_rewrite_default"], "keep")
+        self.assertEqual(cli_pol["export_from_hf"]["effective_safetensors_default"], "fp16")
 
         # Qwen3.5-0.8B exact VRAM savings arithmetic (~ -139 MiB).
         vram = data["anchor_model_vram_analysis"]
@@ -505,7 +506,7 @@ class TestPf1A24HostIoBindingSession(unittest.TestCase):
 
 
 class TestPf1A24LlmRunnerHostIoBinding(unittest.TestCase):
-    """WP A2.4: run_ort_llm_litenpu.py --host-iobinding flag (default OFF)."""
+    """WP A2.4: unified LLM CLI --host-iobinding flag (default OFF)."""
 
     def setUp(self) -> None:
         base_tmp = Path(get_build_dir()) / "test_tmp"
@@ -522,12 +523,13 @@ class TestPf1A24LlmRunnerHostIoBinding(unittest.TestCase):
         self._tmpdir_obj.cleanup()
 
     def test_cli_flag_defaults_to_false_and_enables_explicitly(self) -> None:
-        args_default = run_ort_llm_litenpu._parse_args(
+        parser = llm_cli.build_unified_arg_parser()
+        args_default = parser.parse_args(
             ["--bundle-dir", str(self.bundle_dir), "--plugin", str(self.fake_plugin)]
         )
-        self.assertFalse(args_default.host_iobinding)
+        self.assertFalse(args_default.use_host_iobinding)
 
-        args_on = run_ort_llm_litenpu._parse_args(
+        args_on = parser.parse_args(
             [
                 "--bundle-dir",
                 str(self.bundle_dir),
@@ -536,24 +538,24 @@ class TestPf1A24LlmRunnerHostIoBinding(unittest.TestCase):
                 "--host-iobinding",
             ]
         )
-        self.assertTrue(args_on.host_iobinding)
+        self.assertTrue(args_on.use_host_iobinding)
 
-        runner_sig = inspect.signature(run_ort_llm_litenpu.LitenpuOrtRunner.__init__)
+        runner_sig = inspect.signature(ort_backend.LitenpuOrtRunner.__init__)
         self.assertIs(runner_sig.parameters["use_host_iobinding"].default, False)
-        gen_sig = inspect.signature(run_ort_llm_litenpu.generate_text)
+        gen_sig = inspect.signature(ort_backend.generate_text)
         self.assertIs(gen_sig.parameters["use_host_iobinding"].default, False)
 
     def test_llm_runner_step_parity_and_cli_default_output_preserved(self) -> None:
         # 1. Step-level 0-ULP parity (prefill + 3 decode steps with growing KV + fixed conv state).
         with (
-            mock.patch.object(run_ort_llm_litenpu.ort, "SessionOptions", _NoPluginSessionOptions),
-            mock.patch.object(run_ort_llm_litenpu, "query_device_telemetry", return_value=None),
+            mock.patch.object(ort_backend.ort, "SessionOptions", _NoPluginSessionOptions),
+            mock.patch.object(ort_backend, "query_device_telemetry", return_value=None),
         ):
             with (
-                run_ort_llm_litenpu.LitenpuOrtRunner(
+                ort_backend.LitenpuOrtRunner(
                     self.bundle_dir, self.fake_plugin, "mock://2"
                 ) as r_leg,
-                run_ort_llm_litenpu.LitenpuOrtRunner(
+                ort_backend.LitenpuOrtRunner(
                     self.bundle_dir, self.fake_plugin, "mock://2", use_host_iobinding=True
                 ) as r_iob,
             ):
@@ -613,14 +615,14 @@ class TestPf1A24LlmRunnerHostIoBinding(unittest.TestCase):
             "4",
         ]
         with (
-            mock.patch.object(run_ort_llm_litenpu.ort, "SessionOptions", _NoPluginSessionOptions),
-            mock.patch.object(run_ort_llm_litenpu, "query_device_telemetry", return_value=None),
+            mock.patch.object(ort_backend.ort, "SessionOptions", _NoPluginSessionOptions),
+            mock.patch.object(ort_backend, "query_device_telemetry", return_value=None),
         ):
             with contextlib.redirect_stdout(stdout_off):
-                rc_off = run_ort_llm_litenpu.main([*base_argv, "--json-out", str(json_off)])
+                rc_off = llm_cli.main(["--backend", "ort", "--mode", "run", *base_argv, "--json-out", str(json_off)])
             with contextlib.redirect_stdout(stdout_on):
-                rc_on = run_ort_llm_litenpu.main(
-                    [*base_argv, "--host-iobinding", "--json-out", str(json_on)]
+                rc_on = llm_cli.main(
+                    ["--backend", "ort", "--mode", "run", *base_argv, "--host-iobinding", "--json-out", str(json_on)]
                 )
 
         self.assertEqual(rc_off, 0)
@@ -681,7 +683,7 @@ class TestPf1A24LlmRunnerHostIoBinding(unittest.TestCase):
                 assert iob is self.last_iob
 
         fake_sess = _FakeSession()
-        runner = object.__new__(run_ort_llm_litenpu.LitenpuOrtRunner)
+        runner = object.__new__(ort_backend.LitenpuOrtRunner)
         runner.sess = fake_sess
         runner.out_names = ["logits"]
         runner.logits_out_idx = 0

@@ -988,6 +988,8 @@ _ABS_PATH_RE = re.compile(
 )
 # Explicit benign non-filesystem allowlist (POSIX null device only; keep minimal).
 _BENIGN_ABSOLUTE_TOKENS = frozenset({"/" + "dev" + "/" + "null"})
+# Explicit minimal HTTP REST API version-prefix allowlist (OpenAI-compatible routes).
+_BENIGN_HTTP_ROUTE_PREFIXES = ("/" + "v1" + "/",)
 
 _INCLUDE_RE = re.compile(r"^\s*#\s*include\s*[<\"]([^>\"]+)[>\"]")
 _SHEBANG_ENV_TOKEN = "/" + "usr" + "/" + "bin" + "/" + "env"
@@ -14896,9 +14898,10 @@ def scan_source_lists_in_source(
 def find_absolute_paths_in_text(text: str, rel_path: str = "<memory>") -> list[Violation]:
     """Return violations for hardcoded slash-prefixed absolute filesystem paths in `text`.
 
-    Ignores shebang lines, URLs (`://`), relative paths / variable expansions, and the
-    explicit benign token allowlist (`/dev/null`). Baseline keys omit the leading slash
-    so baseline JSON contains no absolute path literal.
+    Ignores shebang lines, URLs (`://`), relative paths / variable expansions, the
+    explicit benign token allowlist (`/dev/null`), and explicit HTTP REST API version
+    route prefixes. Baseline keys omit the leading slash so baseline JSON contains no
+    absolute path literal.
     """
     findings: list[Violation] = []
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -14907,6 +14910,8 @@ def find_absolute_paths_in_text(text: str, rel_path: str = "<memory>") -> list[V
         for match in _ABS_PATH_RE.finditer(line):
             token = match.group(0)
             if token in _BENIGN_ABSOLUTE_TOKENS:
+                continue
+            if token.startswith(_BENIGN_HTTP_ROUTE_PREFIXES):
                 continue
             if token == _SHEBANG_ENV_TOKEN and _SHEBANG_ENV_MARK in line:
                 continue

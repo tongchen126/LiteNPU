@@ -26,8 +26,10 @@ Covers:
     `--ort-spin` / `allow_spinning`, `--cpu-affinity`): application to real
     `ort.SessionOptions` & `LitenpuOrtChatSession` plus graceful fallback on
     unsupported config entries or invalid CPU masks.
-  * AST isolation check confirming `chat_common.py` remains a strict leaf
-    module (0 sibling, ORT, NumPy, or `targets` imports).
+  * AST isolation check confirming pure-stdlib leaves (`common/streaming.py`,
+    `common/telemetry.py`), `frontend/chat_session.py`, and `backend/ort.py`
+    maintain strict dependency isolation (zero ORT/GenAI cross-imports or
+    `targets` imports).
 """
 
 from __future__ import annotations
@@ -48,26 +50,30 @@ from onnx import TensorProto, helper, numpy_helper
 import onnxruntime as ort
 
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir
-from litenpu.software.llm import qwen35_vision as qv
-from litenpu.software.llm.chat_common import (
-    BaseChatSession,
-    ChatConfig,
+from litenpu.software.llm.backend.base import (
     OrtExecutionOptions,
-    build_chat_arg_parser,
-    handle_chat_command,
     parse_cpu_affinity_spec,
     parse_ort_spin_flag,
-    run_chat_cli,
 )
-from litenpu.software.llm.chat_ort_litenpu import (
-    LitenpuOrtChatSession,
+from litenpu.software.llm.backend.ort import (
     OrtMultiTurnBackend,
     apply_ort_session_options,
     apply_process_cpu_affinity,
-    build_ort_chat_arg_parser,
     sample_token_ort,
 )
-from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+from litenpu.software.llm.frontend.chat_session import (
+    BaseChatSession,
+    ChatConfig,
+    LitenpuOrtChatSession,
+    handle_chat_command,
+)
+from litenpu.software.llm.frontend.cli import (
+    CliLlmFrontend,
+    build_unified_arg_parser,
+    run_chat_cli,
+)
+from litenpu.software.llm.model import qwen35_vision as qv
+from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     ensure_mock_ort_plugin_build,
@@ -137,15 +143,15 @@ def _spy_run_step(session: LitenpuOrtChatSession) -> list[dict]:
 
 
 class TestChatCommonLeafAst(unittest.TestCase):
-    """AST guard confirming `chat_common.py` remains a strict leaf module."""
+    """AST guard confirming leaf modules and backend/ort isolation boundaries."""
 
-    def test_chat_common_strict_leaf_and_chat_ort_isolation(self) -> None:
+    def test_streaming_telemetry_leaf_and_backend_ort_isolation(self) -> None:
         llm_dir = _REPO_ROOT / "software" / "llm"
-        siblings = {p.stem for p in llm_dir.glob("*.py") if p.name != "__init__.py"}
 
         def _collect_imports(path: Path) -> set[str]:
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.name)
-            pkg_parts = ["litenpu", "software", "llm"]
+            rel = path.relative_to(llm_dir).with_suffix("")
+            pkg_parts = ["litenpu", "software", "llm", *list(rel.parts)[:-1]]
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             mods: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -161,55 +167,81 @@ class TestChatCommonLeafAst(unittest.TestCase):
                                 mods.add(".".join([*base, alias.name]))
                     elif node.module:
                         mods.add(node.module)
-                        if node.module == "litenpu.software.llm":
+                        if node.module.startswith("litenpu.software.llm"):
                             for alias in node.names:
-                                mods.add(f"litenpu.software.llm.{alias.name}")
+                                mods.add(f"{node.module}.{alias.name}")
             return mods
 
-        chat_common_imports = _collect_imports(llm_dir / "chat_common.py")
-        for imp in chat_common_imports:
-            parts = imp.split(".")
-            self.assertFalse(
-                imp.startswith("litenpu.software.llm.")
-                and len(parts) >= 4
-                and parts[3] in siblings,
-                f"chat_common.py must not import sibling modules: {imp}",
-            )
-            self.assertNotIn("onnxruntime", imp, f"chat_common.py imported {imp}")
+        for leaf_rel in ("common/streaming.py", "common/telemetry.py"):
+            leaf_imports = _collect_imports(llm_dir / leaf_rel)
+            for imp in leaf_imports:
+                for forbidden in (
+                    "litenpu.software.llm.model",
+                    "litenpu.software.llm.backend",
+                    "litenpu.software.llm.frontend",
+                ):
+                    self.assertFalse(
+                        imp == forbidden or imp.startswith(forbidden + "."),
+                        f"{leaf_rel} must not import higher layer {imp}",
+                    )
+                self.assertNotIn("onnxruntime", imp, f"{leaf_rel} imported {imp}")
+                self.assertFalse(
+                    imp == "numpy" or imp.startswith("numpy."),
+                    f"{leaf_rel} must not import numpy: {imp}",
+                )
+                self.assertFalse(
+                    imp == "targets" or imp.startswith("targets.") or ".targets" in imp,
+                    f"{leaf_rel} must not import targets: {imp}",
+                )
+
+        session_imports = _collect_imports(llm_dir / "frontend" / "chat_session.py")
+        for imp in session_imports:
+            self.assertNotIn("onnxruntime", imp, f"frontend/chat_session.py imported {imp}")
             self.assertFalse(
                 imp == "numpy" or imp.startswith("numpy."),
-                f"chat_common.py must not import numpy: {imp}",
+                f"frontend/chat_session.py must not import numpy: {imp}",
+            )
+            self.assertFalse(
+                imp.startswith("litenpu.software.llm.backend.ort")
+                or imp.startswith("litenpu.software.llm.backend.genai"),
+                f"frontend/chat_session.py must not import concrete backend {imp}",
             )
             self.assertFalse(
                 imp == "targets" or imp.startswith("targets.") or ".targets" in imp,
-                f"chat_common.py must not import targets: {imp}",
+                f"frontend/chat_session.py must not import targets: {imp}",
             )
 
-        chat_ort_imports = _collect_imports(llm_dir / "chat_ort_litenpu.py")
-        for imp in chat_ort_imports:
+        ort_imports = _collect_imports(llm_dir / "backend" / "ort.py")
+        for imp in ort_imports:
             self.assertNotIn("onnxruntime_genai", imp)
-            self.assertNotIn("genai", imp)
+            self.assertFalse(
+                imp == "litenpu.software.llm.backend.genai"
+                or imp.startswith("litenpu.software.llm.backend.genai."),
+                f"backend/ort.py cross-imported {imp}",
+            )
             self.assertFalse(
                 imp == "targets" or imp.startswith("targets.") or ".targets" in imp,
-                f"chat_ort_litenpu.py must not import targets: {imp}",
+                f"backend/ort.py must not import targets: {imp}",
             )
 
 
 class TestDefaultFlagsAndCli(unittest.TestCase):
-    """Snapshot all defaults to guarantee 100% legacy default preservation."""
+    """Snapshot all defaults to guarantee unified config and CLI option preservation."""
 
     def test_default_config_and_parser_snapshot(self) -> None:
         cfg = ChatConfig()
         self.assertIs(cfg.merge_pending_token, True)
-        self.assertEqual(cfg.temperature, 0.0)
+        self.assertEqual(cfg.temperature, 0.7)
         self.assertEqual(cfg.top_p, 0.9)
-        self.assertEqual(cfg.top_k, 50)
+        self.assertEqual(cfg.top_k, 40)
         self.assertEqual(cfg.repetition_penalty, 1.05)
         self.assertEqual(cfg.max_new_tokens, 256)
         self.assertEqual(cfg.max_context_len, 2048)
         self.assertEqual(cfg.stop_strings, ())
         self.assertEqual(cfg.seed, 42)
-        self.assertIs(cfg.thinking, False)
+        self.assertIsNone(cfg.thinking)
+        self.assertIs(cfg.show_thinking, False)
+        self.assertIsNone(cfg.effort)
         self.assertIsNone(cfg.reasoning_effort)
         self.assertIsNone(cfg.image_max_pixels)
 
@@ -222,26 +254,26 @@ class TestDefaultFlagsAndCli(unittest.TestCase):
         self.assertFalse(opts.has_session_overrides)
 
         base = ["--bundle-dir", "bundle", "--plugin", "liblitenpu_ort.so"]
-        ort_parser = build_ort_chat_arg_parser()
-        ort_defaults = ort_parser.parse_args(base)
+        parser = build_unified_arg_parser()
+        ort_defaults = parser.parse_args(base)
+        self.assertEqual(ort_defaults.backend, "ort")
         self.assertIs(ort_defaults.merge_pending_token, True)
-        self.assertIsNone(ort_defaults.ort_intra_threads)
-        self.assertIsNone(ort_defaults.ort_inter_threads)
-        self.assertIsNone(ort_defaults.ort_spin)
+        self.assertIsNone(ort_defaults.intra_op_threads)
+        self.assertIsNone(ort_defaults.inter_op_threads)
+        self.assertIsNone(ort_defaults.allow_spinning)
         self.assertIsNone(ort_defaults.cpu_affinity)
-        self.assertEqual(ort_defaults.temperature, 0.0)
+        self.assertIsNone(ort_defaults.temperature)
         self.assertEqual(ort_defaults.top_p, 0.9)
-        self.assertEqual(ort_defaults.top_k, 50)
-        self.assertEqual(ort_defaults.repetition_penalty, 1.05)
+        self.assertIsNone(ort_defaults.top_k)
+        self.assertIsNone(ort_defaults.repetition_penalty)
 
-        genai_parser = build_chat_arg_parser("genai", "genai")
-        genai_defaults = genai_parser.parse_args(base)
+        genai_defaults = parser.parse_args(["--backend", "genai", *base])
+        self.assertEqual(genai_defaults.backend, "genai")
         self.assertIs(genai_defaults.merge_pending_token, True)
-        self.assertFalse(hasattr(genai_defaults, "ort_spin"))
 
     def test_explicit_cli_flags_and_validation(self) -> None:
         base = ["--bundle-dir", "bundle", "--plugin", "liblitenpu_ort.so"]
-        parser = build_ort_chat_arg_parser()
+        parser = build_unified_arg_parser()
 
         args = parser.parse_args(
             base
@@ -258,16 +290,16 @@ class TestDefaultFlagsAndCli(unittest.TestCase):
             ]
         )
         self.assertIs(args.merge_pending_token, True)
-        self.assertEqual(args.ort_intra_threads, 2)
-        self.assertEqual(args.ort_inter_threads, 3)
-        self.assertIs(args.ort_spin, False)
+        self.assertEqual(args.intra_op_threads, 2)
+        self.assertEqual(args.inter_op_threads, 3)
+        self.assertIs(args.allow_spinning, False)
         self.assertEqual(args.cpu_affinity, "0-1,3")
         self.assertEqual(parse_cpu_affinity_spec(args.cpu_affinity), (0, 1, 3))
 
         # Legacy --intra-threads alias stays supported.
         legacy = parser.parse_args(base + ["--intra-threads", "4", "--ort-spin", "1"])
-        self.assertEqual(legacy.ort_intra_threads, 4)
-        self.assertIs(legacy.ort_spin, True)
+        self.assertEqual(legacy.intra_op_threads, 4)
+        self.assertIs(legacy.allow_spinning, True)
 
         no_merge = parser.parse_args(base + ["--no-merge-pending-token"])
         self.assertIs(no_merge.merge_pending_token, False)
@@ -279,6 +311,9 @@ class TestDefaultFlagsAndCli(unittest.TestCase):
             def __init__(self, cfg: ChatConfig) -> None:
                 self.cfg = cfg
                 self.hw_dir = None
+                self.bundle_dir = Path("bundle")
+                self.engine = "ort"
+                self.uri = "mock://"
                 self.backend = type("_B", (), {"manifest": {"repo_id": "dummy"}})()
 
             def __enter__(self):
@@ -332,22 +367,17 @@ class TestDefaultFlagsAndCli(unittest.TestCase):
         with self.assertRaises(ValueError):
             OrtExecutionOptions(inter_op_num_threads=-2)
 
-        # run_chat_cli rejects bad ORT flags before constructing a session.
-        called = {"n": 0}
-
-        def _factory(a, cfg):
-            called["n"] += 1
-            raise AssertionError("factory should not be called on invalid CLI args")
-
+        # CliLlmFrontend.run rejects bad ORT flags cleanly with exit code 2 before constructing a session.
+        cli = CliLlmFrontend()
         for bad_flags in (
             ["--ort-intra-threads", "0"],
             ["--ort-inter-threads", "0"],
             ["--cpu-affinity", "5-2"],
         ):
-            with contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit):
-                    run_chat_cli(_factory, parser, base + bad_flags)
-        self.assertEqual(called["n"], 0)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = cli.run(parser.parse_args(base + bad_flags))
+            self.assertEqual(rc, 2, f"expected rc=2 for {bad_flags}, stderr={err.getvalue()}")
 
 
 class TestGreedySamplingFastpath(unittest.TestCase):

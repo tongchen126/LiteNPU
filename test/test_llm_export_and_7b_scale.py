@@ -34,12 +34,12 @@ import unittest
 import numpy as np
 import onnx
 
-from litenpu.software.llm.export_llm_litenpu import (
+from litenpu.software.llm.export_from_hf import (
     LlmConfig,
     build_linear_w4_island_onnx,
     export_llm_bundle,
 )
-from litenpu.software.llm.llm_common import assert_pure_hw_package
+from litenpu.software.llm.common.quant_compile import assert_pure_hw_package
 from litenpu.common import (
     HardwareConfig,
     HWFeature,
@@ -185,7 +185,7 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
         worker = (
             "import json, os, sys, numpy as np, onnxruntime as ort\n"
             "from pathlib import Path\n"
-            "from litenpu.software.llm.llm_common import verify_bundle_hw_parity\n"
+            "from litenpu.software.llm.common.quant_compile import verify_bundle_hw_parity\n"
             "bundle_dir, plugin_so, uri = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
             "parity = verify_bundle_hw_parity(bundle_dir, plugin_so, None, uri, max_layers_check=2, seq_lens=(1, 35))\n"
             "assert parity['verdict'] == 'PASS (0-ULP)', parity\n"
@@ -434,7 +434,7 @@ class TestLlmExportAnd7BScale(unittest.TestCase):
         worker = (
             "import json, os, sys, numpy as np, onnxruntime as ort\n"
             "from pathlib import Path\n"
-            "from litenpu.software.llm.llm_common import verify_bundle_hw_parity\n"
+            "from litenpu.software.llm.common.quant_compile import verify_bundle_hw_parity\n"
             "ser_d, tp2_d, plug, uri = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]\n"
             "parity = verify_bundle_hw_parity(tp2_d, plug, None, uri, max_layers_check=2, seq_lens=(1, 35))\n"
             "assert parity['verdict'] == 'PASS (0-ULP)', parity\n"

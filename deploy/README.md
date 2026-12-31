@@ -45,7 +45,7 @@ python3 software/inference/library/run_classification.py       # direct libliten
 python3 software/inference/library/run_classification.py --synthetic
 ```
 
-See [`software/inference/README.md`](../software/inference/README.md) for real asset sources/licenses and cache paths, model constraints and latencies, live GUI controls, CLI options, and verification commands. For userspace W4A8 LLM export and chat demos, see [`software/llm/README.md`](../software/llm/README.md).
+See [`software/inference/README.md`](../software/inference/README.md) for real asset sources/licenses and cache paths, model constraints and latencies, live GUI controls, CLI options, and verification commands. For userspace W4A8 LLM export (`software/llm/export_from_hf.py`, `software/llm/export_from_onnx.py`), unified ORT/GenAI inference & chat (`software/llm/chat_llm.py`), and OpenAI-compatible HTTP/SSE serving (`software/llm/serve_llm.py`), see [`software/llm/README.md`](../software/llm/README.md).
 
 ## Shared Userspace ABI, Device URIs & Framework Adapters
 

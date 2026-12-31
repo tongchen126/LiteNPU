@@ -13,11 +13,11 @@ Verifies:
      asserting 0-ULP exact equality against `GoldenTileEmulator`.
   2. Realistic mini-LLM decoder ONNX graph (embedding + RMSNorm/Cast wrapper + sibling W4
      `MatMulNBits` QKV/MLP islands + stateful KV-cache attention + residual adds + LM head)
-     rewritten via `software/llm/rewrite_onnx_llm_litenpu.py` into `custom_op`,
+     rewritten via `software/llm/export_from_onnx.py` into `custom_op`,
      `epcontext (embed_mode=1)`, and `epcontext (embed_mode=0)` and executed through
-     `software/llm/run_ort_llm_litenpu.py` (`LitenpuOrtRunner`) with 0-ULP parity across
+     `software/llm/backend/ort.py` (`LitenpuOrtRunner`) with 0-ULP parity across
      prefill (`M=8`), decode (`M=1`), greedy `generate()`, and `--ort-profile`.
-  3. Default `custom_op` non-regression across `run_ort_litenpu.py` and `run_ort_llm_litenpu.py`,
+  3. Default `custom_op` non-regression across `run_ort_litenpu.py` and `chat_llm.py`,
      plus simultaneous CustomOp + Plugin EP dual-export coexistence from `liblitenpu_ort_ep.so`.
   4. Reproducible host-scope (`mock://`) benchmark comparing:
        (a) `custom_op_cpu` (`liblitenpu_ort.so`, `com.litenpu::LiteNPUSubgraph`, CPU tensors),
@@ -42,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import onnx
@@ -54,11 +55,13 @@ from litenpu.adapters.onnxruntime import ep_context, ep_partitioner, run_ort_lit
 from litenpu.common import HWFeature, HardwareConfig, get_build_dir
 from litenpu.compiler import compile_onnx_to_package
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.software.llm import rewrite_onnx_llm_litenpu, run_ort_llm_litenpu
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm import export_from_onnx
+from litenpu.software.llm.backend import ort as ort_backend
+from litenpu.software.llm.common.quant_compile import (
     pack_ort_u4_zero_points,
     quantize_w4_group_asym,
 )
+from litenpu.software.llm.frontend import cli as llm_cli
 from litenpu.tools import check_layers
 from test.harness.llm_fixtures import write_minimal_hf_tokenizer
 
@@ -931,7 +934,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
             b_ep_emb1 = td / "bundle_ep_emb1"
             b_ep_emb0 = td / "bundle_ep_emb0"
 
-            rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+            export_from_onnx.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_custom,
@@ -941,7 +944,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
                 parallel_profile="serial",
                 output_format="custom_op",
             )
-            rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+            export_from_onnx.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_ep_emb1,
@@ -952,7 +955,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
                 output_format="epcontext",
                 ep_embed_mode=1,
             )
-            rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+            export_from_onnx.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_ep_emb0,
@@ -976,13 +979,13 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
 
             prof_dir = td / "ort_prof_ep"
             with (
-                run_ort_llm_litenpu.LitenpuOrtRunner(
+                ort_backend.LitenpuOrtRunner(
                     b_custom,
                     self.custom_so,
                     uri,
                     execution_provider="custom_op",
                 ) as r_custom,
-                run_ort_llm_litenpu.LitenpuOrtRunner(
+                ort_backend.LitenpuOrtRunner(
                     b_ep_emb1,
                     None,
                     uri,
@@ -992,7 +995,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
                     enable_ort_profile=True,
                     ort_profile_dir=prof_dir,
                 ) as r_ep1,
-                run_ort_llm_litenpu.LitenpuOrtRunner(
+                ort_backend.LitenpuOrtRunner(
                     b_ep_emb0,
                     self.custom_so,  # omit ep_plugin_so -> auto-resolve sibling liblitenpu_ort_ep.so
                     uri,
@@ -1099,7 +1102,9 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
             cli_json = td / "llm_ep_cli.json"
             cli_out = io.StringIO()
             with contextlib.redirect_stdout(cli_out):
-                rc_cli = run_ort_llm_litenpu.main([
+                rc_cli = llm_cli.main([
+                    "--backend", "ort",
+                    "--mode", "run",
                     "--bundle-dir", str(b_ep_emb0),
                     "--execution-provider", "plugin_ep",
                     "--ep-plugin", str(self.ep_so),
@@ -1130,21 +1135,29 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
         self.assertFalse(args_run.device_iobinding)
         self.assertIsNone(args_run.ep_plugin)
 
-        args_llm = run_ort_llm_litenpu._parse_args([
+        llm_parser = llm_cli.build_unified_arg_parser()
+        args_llm = llm_parser.parse_args([
             "--bundle-dir", "bundle",
             "--plugin", "liblitenpu_ort.so",
         ])
         self.assertEqual(args_llm.execution_provider, "custom_op")
         self.assertIsNone(args_llm.ep_plugin)
-        self.assertFalse(args_llm.host_iobinding)
+        self.assertFalse(args_llm.use_host_iobinding)
 
-        # Missing --plugin still errors in default custom_op mode, but is allowed in plugin_ep mode.
-        with self.assertRaises(SystemExit) as cm_req:
-            with contextlib.redirect_stderr(io.StringIO()):
-                run_ort_llm_litenpu._parse_args(["--bundle-dir", "bundle"])
-        self.assertEqual(cm_req.exception.code, 2)
+        # Missing --plugin still errors (rc=2) in default custom_op mode when no plugin
+        # can be auto-resolved, while plugin_ep mode allows omitting --plugin.
+        with (
+            mock.patch.object(
+                llm_cli,
+                "resolve_custom_op_plugin_path",
+                side_effect=FileNotFoundError("plugin not found"),
+            ),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            rc_missing = llm_cli.main(["--backend", "ort", "--mode", "run", "--bundle-dir", "bundle"])
+        self.assertEqual(rc_missing, 2)
 
-        args_llm_ep = run_ort_llm_litenpu._parse_args([
+        args_llm_ep = llm_parser.parse_args([
             "--bundle-dir", "bundle",
             "--execution-provider", "plugin_ep",
             "--ep-plugin", "liblitenpu_ort_ep.so",
@@ -1153,11 +1166,11 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
         self.assertIsNone(args_llm_ep.plugin)
 
         self.assertEqual(
-            inspect.signature(run_ort_llm_litenpu.LitenpuOrtRunner.__init__).parameters["execution_provider"].default,
+            inspect.signature(ort_backend.LitenpuOrtRunner.__init__).parameters["execution_provider"].default,
             "custom_op",
         )
         self.assertEqual(
-            inspect.signature(run_ort_llm_litenpu.generate_text).parameters["execution_provider"].default,
+            inspect.signature(ort_backend.generate_text).parameters["execution_provider"].default,
             "custom_op",
         )
         self.assertEqual(
@@ -1453,7 +1466,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
             b_custom = td / "bundle_custom"
             b_ep = td / "bundle_ep"
 
-            rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+            export_from_onnx.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_custom,
@@ -1463,7 +1476,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
                 parallel_profile="serial",
                 output_format="custom_op",
             )
-            rewrite_onnx_llm_litenpu.rewrite_onnx_llm_bundle(
+            export_from_onnx.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_ep,
@@ -1500,7 +1513,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
 import ctypes, json, sys
 from pathlib import Path
 import numpy as np
-from litenpu.software.llm import run_ort_llm_litenpu
+from litenpu.software.llm.backend import ort as ort_backend
 
 custom_so, ep_so, b_custom, b_ep, prof_dir = sys.argv[1:6]
 lib = ctypes.CDLL(None)
@@ -1530,12 +1543,12 @@ def measure(runner):
         "sync_calls": int(arr[4] + arr[6] + arr[8]),
     }
 
-with run_ort_llm_litenpu.LitenpuOrtRunner(
+with ort_backend.LitenpuOrtRunner(
     Path(b_custom), Path(custom_so), uri, execution_provider="custom_op"
 ) as r_c:
     lg_c, io_c = measure(r_c)
 
-with run_ort_llm_litenpu.LitenpuOrtRunner(
+with ort_backend.LitenpuOrtRunner(
     Path(b_ep), None, uri,
     execution_provider="plugin_ep",
     ep_plugin_so=Path(ep_so),

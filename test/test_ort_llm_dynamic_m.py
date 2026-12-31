@@ -43,7 +43,7 @@ from litenpu.common import (
 )
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.software.llm.llm_common import assert_pure_hw_package
+from litenpu.software.llm.common.quant_compile import assert_pure_hw_package
 from test.harness.llm_fixtures import (
     ensure_mock_ort_plugin_build,
     resolve_live_hw_ort_env,

@@ -13,8 +13,8 @@ attributes:
 
   1. Library API: `adapters/onnxruntime/ep_partitioner.py`
   2. CLI: `adapters/onnxruntime/run_ort_litenpu.py`
-  3. LLM rewrite/export: `software/llm/rewrite_onnx_llm_litenpu.py` &
-     `software/llm/export_llm_litenpu.py`
+  3. LLM rewrite/export: `software/llm/export_from_onnx.py` &
+     `software/llm/export_from_hf.py`
   (Plus optional `software/inference/onnx/session.py` cache wiring.)
 
 All EPContext wire constants, standard/forbidden attribute names, TLV tags/versions,
@@ -2987,7 +2987,7 @@ def build_ep_context_node_from_subgraph(
     """Single canonical builder turning any compiled subgraph into a `com.microsoft::EPContext` node.
 
     All three Stage 3A entrypoints (`ep_partitioner.py`, `run_ort_litenpu.py`, and LLM
-    `rewrite_onnx_llm_litenpu.py` / `export_llm_litenpu.py`) delegate to this function so
+    `export_from_onnx.py` / `export_from_hf.py`) delegate to this function so
     the same ONNX subgraph + compiled v6 package(s) yield byte-identical payloads and attributes.
     """
     mode = validate_embed_mode(embed_mode)

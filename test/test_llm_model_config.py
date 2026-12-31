@@ -12,7 +12,7 @@ Covers:
     top-level Gemma3 text-only configs.
   * `ModelCapabilities` summaries (hybrid GDN state layout, vision metadata,
     sliding-window/softcap fields) and JSON serializability.
-  * `rewrite_onnx_llm_litenpu._infer_llm_config()` consuming nested
+  * `export_from_onnx._infer_llm_config()` consuming nested
     `config.json` (including the cached Qwen3.5 config when present).
 """
 
@@ -28,18 +28,18 @@ import onnx
 from onnx import TensorProto, helper
 
 from litenpu.common import get_build_dir
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm.backend.genai import build_genai_config_dict
+from litenpu.software.llm.model.config import (
     LlmConfig,
     ModelCapabilities,
     STATE_LAYOUT_HYBRID_GDN,
     STATE_LAYOUT_KV_ONLY,
-    build_genai_config_dict,
     detect_model_capabilities,
     normalize_model_type,
     resolve_model_types,
     resolve_text_config,
 )
-from litenpu.software.llm.rewrite_onnx_llm_litenpu import _infer_llm_config
+from litenpu.software.llm.export_from_onnx import _infer_llm_config
 
 
 _CACHED_QWEN35_SRC = Path(get_build_dir("llm_models", "onnx-community__Qwen3.5-0.8B-ONNX-OPT-ONNX", "src"))

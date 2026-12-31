@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Tests for off-the-shelf ONNX LLM rewrite & compile (`rewrite_onnx_llm_litenpu.py`).
+"""Tests for off-the-shelf ONNX LLM rewrite & compile (`export_from_onnx.py`).
 
 Covers:
   * Opset-14 `com.microsoft::MatMulNBits` LLM (`bits=4, block_size=32`, 3-input
@@ -36,8 +36,8 @@ from onnx import TensorProto, helper, numpy_helper, shape_inference
 import onnxruntime as ort
 
 from litenpu.adapters import LITENPU_CUSTOM_OP_DOMAIN, LITENPU_CUSTOM_OP_NAME
-from litenpu.software.llm.llm_common import build_genai_config_dict
-from litenpu.software.llm.rewrite_onnx_llm_litenpu import (
+from litenpu.software.llm.backend.genai import build_genai_config_dict
+from litenpu.software.llm.export_from_onnx import (
     _fold_redundant_casts,
     _parse_args,
     _slice_lm_head_last_token,
@@ -86,7 +86,7 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         worker = (
             "import json, os, sys, numpy as np, onnxruntime as ort\n"
             "from pathlib import Path\n"
-            "from litenpu.software.llm.llm_common import verify_bundle_hw_parity\n"
+            "from litenpu.software.llm.common.quant_compile import verify_bundle_hw_parity\n"
             "orig_p, bdir, plug, uri = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]\n"
             "expect_f16 = (sys.argv[5] == '1')\n"
             "min_cos = float(sys.argv[6])\n"
@@ -548,7 +548,7 @@ class TestOnnxLlmRewriter(unittest.TestCase):
         worker = (
             "import os, sys, numpy as np, onnxruntime as ort\n"
             "from pathlib import Path\n"
-            "from litenpu.software.llm.llm_common import verify_bundle_hw_parity\n"
+            "from litenpu.software.llm.common.quant_compile import verify_bundle_hw_parity\n"
             "from test.harness.llm_fixtures import query_device_telemetry\n"
             "ser_d, tp2_d, plug, uri, is_live = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], (sys.argv[5] == '1')\n"
             "lib_so = plug.parent / 'liblitenpu.so'\n"

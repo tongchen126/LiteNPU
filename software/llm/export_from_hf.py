@@ -81,22 +81,19 @@ from litenpu.compiler.plan_payload import (
     parse_internal_tile_blocked_mode,
     parse_onchip_io_staging_mode,
 )
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm.common.quant_compile import (
     CALIBRATION_PROMPTS as _CALIBRATION_PROMPTS,
     DEFAULT_HF_ENDPOINT,
-    LlmConfig,
     SUPPORTED_W4_CALIB_MODES,
     SUPPORTED_W4_SCHEMES,
     UNIT_INPUT_SCALE,
     WRAPPER_FUSION_VERSION,
-    build_genai_config_dict,
     build_prepacked_w4_island_onnx,
     compile_planned_w4_islands_batch,
     dequant_w4_group_asym as _dequant_w4_group_asym,
     download_hub_file as _download_file,
     evaluate_w4_quant_accuracy,
     fuse_litenpu_island_wrappers,
-    load_hf_tokenizer,
     make_llm_policy_signal_model,
     parse_prefill_m_tiers,
     quantize_w4_group_asym,
@@ -106,6 +103,8 @@ from litenpu.software.llm.llm_common import (
     unit_output_scale as _unit_output_scale,
     validate_w4_block_size,
 )
+from litenpu.software.llm.common.tokenizer import load_hf_tokenizer
+from litenpu.software.llm.model.config import LlmConfig
 
 
 # --------------------------------------------------------------------------- #
@@ -1405,6 +1404,8 @@ def export_llm_bundle(
         if src.is_file():
             (out_dir / fname).write_bytes(src.read_bytes())
 
+    from litenpu.software.llm.backend.genai import build_genai_config_dict
+
     eff_max_seq_len = min(int(cfg.max_position_embeddings), int(max_seq_len))
     genai_cfg = build_genai_config_dict(onnx_path, asdict(cfg), max_seq_len=eff_max_seq_len)
     (out_dir / "genai_config.json").write_text(json.dumps(genai_cfg, indent=2), encoding="utf-8")
@@ -1642,7 +1643,7 @@ def main(argv: list[str] | None = None) -> int:
     hw_cfg = load_hw_config_from_dir(args.hw_dir)
 
     if args.onnx_model is not None or args.onnx_subpath is not None:
-        from litenpu.software.llm.rewrite_onnx_llm_litenpu import (
+        from litenpu.software.llm.export_from_onnx import (
             download_hf_onnx_llm,
             rewrite_onnx_llm_bundle,
         )

@@ -26,23 +26,26 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir
-from litenpu.software.llm import qwen35_vision as qv
-from litenpu.software.llm.chat_common import detect_chat_template
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm.backend.ort import (
+    LitenpuOrtRunner,
+    build_text_position_ids,
+)
+from litenpu.software.llm.common.tokenizer import (
     IMAGE_CONTENT_PLACEHOLDER,
+    detect_chat_template,
     encode_hf_ids,
     format_chat_prompt,
     load_hf_tokenizer,
 )
-from litenpu.software.llm.rewrite_onnx_llm_litenpu import (
+from litenpu.software.llm.frontend.cli import (
+    CliLlmFrontend,
+    build_unified_arg_parser,
+)
+from litenpu.software.llm.model import qwen35_vision as qv
+from litenpu.software.llm.export_from_onnx import (
     _copy_onnx_sidecar_with_external_data,
     _find_vision_encoder_model,
     rewrite_onnx_llm_bundle,
-)
-from litenpu.software.llm.run_ort_llm_litenpu import (
-    LitenpuOrtRunner,
-    _parse_args,
-    build_text_position_ids,
 )
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
@@ -539,7 +542,7 @@ def _pattern_rgb(height: int, width: int) -> np.ndarray:
 
 class TestQwen35VisionPureHelpers(unittest.TestCase):
     def test_module_is_leaf_and_import_safe(self) -> None:
-        path = _REPO_ROOT / "software" / "llm" / "qwen35_vision.py"
+        path = _REPO_ROOT / "software" / "llm" / "model" / "qwen35_vision.py"
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         top_imports: list[str] = []
         for node in tree.body:
@@ -549,11 +552,13 @@ class TestQwen35VisionPureHelpers(unittest.TestCase):
                 top_imports.append(node.module)
         self.assertNotIn("cv2", top_imports, "cv2 must remain a lazy optional import")
         self.assertNotIn("onnxruntime", top_imports, "onnxruntime must remain lazy")
+        self.assertNotIn("onnxruntime_genai", top_imports, "onnxruntime_genai must never be imported")
         for mod in top_imports:
-            self.assertFalse(
-                mod.startswith("litenpu.software.llm"),
-                f"leaf vision module imported sibling {mod}",
-            )
+            if mod.startswith("litenpu.software.llm."):
+                self.assertTrue(
+                    mod.startswith("litenpu.software.llm.model."),
+                    f"model/qwen35_vision.py must only import model.* siblings, got {mod}",
+                )
 
     def test_smart_resize_rules_and_caps(self) -> None:
         self.assertEqual(
@@ -869,8 +874,11 @@ class TestQwen35ImageRunner(unittest.TestCase):
         cls.uri = "mock://2?features=15&onchip_kb=64"
 
     def test_cli_image_args(self) -> None:
-        args = _parse_args(
+        parser = build_unified_arg_parser()
+        args = parser.parse_args(
             [
+                "--backend",
+                "ort",
                 "--bundle-dir",
                 str(self.bundle),
                 "--plugin",
@@ -883,40 +891,51 @@ class TestQwen35ImageRunner(unittest.TestCase):
                 "1048576",
             ]
         )
-        self.assertEqual(args.image, [self.image_path, Path("second.png")])
+        self.assertEqual(args.image, [str(self.image_path), "second.png"])
         self.assertEqual(args.image_max_pixels, 1048576)
-        defaults = _parse_args(
+        defaults = parser.parse_args(
             ["--bundle-dir", str(self.bundle), "--plugin", str(self.plugin_so)]
         )
         self.assertIsNone(defaults.image)
         self.assertIsNone(defaults.image_max_pixels)
+
+        cli = CliLlmFrontend()
         buf = io.StringIO()
+        raw_args = parser.parse_args(
+            [
+                "--backend",
+                "ort",
+                "--bundle-dir",
+                str(self.bundle),
+                "--plugin",
+                str(self.plugin_so),
+                "--image",
+                str(self.image_path),
+                "--raw-prompt",
+            ]
+        )
         with contextlib.redirect_stderr(buf):
-            with self.assertRaises(SystemExit):
-                _parse_args(
-                    [
-                        "--bundle-dir",
-                        str(self.bundle),
-                        "--plugin",
-                        str(self.plugin_so),
-                        "--image",
-                        str(self.image_path),
-                        "--raw-prompt",
-                    ]
-                )
+            rc = cli.run(raw_args)
+        self.assertEqual(rc, 2)
         self.assertIn("--image cannot be combined with --raw-prompt", buf.getvalue())
-        with contextlib.redirect_stderr(io.StringIO()):
-            with self.assertRaises(SystemExit):
-                _parse_args(
-                    [
-                        "--bundle-dir",
-                        str(self.bundle),
-                        "--plugin",
-                        str(self.plugin_so),
-                        "--image-max-pixels",
-                        "0",
-                    ]
-                )
+
+        buf_px = io.StringIO()
+        bad_px_args = parser.parse_args(
+            [
+                "--backend",
+                "ort",
+                "--bundle-dir",
+                str(self.bundle),
+                "--plugin",
+                str(self.plugin_so),
+                "--image-max-pixels",
+                "0",
+            ]
+        )
+        with contextlib.redirect_stderr(buf_px):
+            rc_px = cli.run(bad_px_args)
+        self.assertEqual(rc_px, 2)
+        self.assertIn("--image-max-pixels", buf_px.getvalue())
 
     def test_text_only_generate_unchanged(self) -> None:
         with LitenpuOrtRunner(
@@ -1127,7 +1146,9 @@ class TestQwen35ImageRunner(unittest.TestCase):
 
         base = [
             sys.executable,
-            "software/llm/run_ort_llm_litenpu.py",
+            "software/llm/chat_llm.py",
+            "--backend",
+            "ort",
             "--plugin",
             str(self.plugin_so),
             "--uri",

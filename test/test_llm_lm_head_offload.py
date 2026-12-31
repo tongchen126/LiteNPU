@@ -48,14 +48,14 @@ from litenpu.adapters.parallel_policy import (
     resolve_parallel_profile,
 )
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir, get_tool_env
-from litenpu.software.llm.export_llm_litenpu import export_llm_bundle
-from litenpu.software.llm.llm_common import (
+from litenpu.software.llm.export_from_hf import export_llm_bundle
+from litenpu.software.llm.common.quant_compile import (
     compile_planned_w4_islands_batch,
     make_llm_policy_signal_model,
     verify_bundle_hw_parity,
     _w4_island_min_shards,
 )
-from litenpu.software.llm.rewrite_onnx_llm_litenpu import (
+from litenpu.software.llm.export_from_onnx import (
     _scan_linear_candidates,
     rewrite_onnx_llm_bundle,
 )
@@ -191,7 +191,7 @@ class TestLlmLmHeadOffload(unittest.TestCase):
         return proc.stdout
 
     def test_parity_island_selection_includes_lm_head_not_duplicated(self) -> None:
-        from litenpu.software.llm.llm_common import _select_manifest_island_records
+        from litenpu.software.llm.common.quant_compile import _select_manifest_island_records
 
         decoder = [
             {"name": f"island_{i:03d}", "outputs": [{"orig_output": f"o{i}"}]}

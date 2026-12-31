@@ -287,7 +287,7 @@ def build_synthetic_onnx_llm(
     import onnx
     from onnx import TensorProto, helper, numpy_helper
 
-    from litenpu.software.llm.llm_common import (
+    from litenpu.software.llm.common.quant_compile import (
         pack_ort_u4_zero_points,
         quantize_w4_group_asym,
     )

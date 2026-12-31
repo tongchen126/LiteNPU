@@ -4,37 +4,33 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Qwen3.5 image preprocessing, host ORT vision encoder, and 3D MRoPE helpers.
+"""Qwen3.5 image preprocessing, host ORT vision encoder, 3D MRoPE, and VisionAdapter.
 
-This is a pure leaf module for the single-turn ORT runner (zero sibling imports;
-no dependency on `chat_common`, `llm_common`, or any runner). It implements the
-validated Qwen3.5-0.8B image-input contract:
+Clean port of `software/llm/qwen35_vision.py` plus `Qwen35VisionAdapter(BaseVisionAdapter)`
+and data-URI / base64 / raw-bytes decoding helpers for OpenAI API and CLI/chat use.
 
-  * ``smart_resize`` (factor 32, shortest/longest-edge limits, aspect guard).
-  * RGB decode/resize/normalize + merge-block patchify to
-    ``pixel_values [num_patches, C*temporal*patch*patch]`` and
-    ``image_grid_thw [num_images, 3]``.
-  * Lazy host ORT CPU ``vision_encoder*.onnx`` wrapper (``image_features [N, H]``).
-  * Chat-prompt image placeholder expansion (one ``<|image_pad|>`` per image
-    expanded to ``(t*h*w)/(merge_size**2)`` tokens), 3D MRoPE ``position_ids
-    [3, S]`` + ``rope_delta``, and image-feature embedding merge.
-
-Pure helper functions (geometry, patchify, MRoPE, merge) only need numpy;
-``cv2`` is imported lazily by image decode/resize and ``onnxruntime`` lazily by
-the vision encoder session so importing this module stays lightweight and safe.
+Strict lazy dependency contract:
+  * Module-level imports are ONLY stdlib, `numpy`, and `litenpu.software.llm.model.*`.
+  * `cv2` is imported lazily inside image decode/resize functions only.
+  * `onnxruntime` is imported lazily inside `Qwen35VisionEncoder._ensure_session()` only.
 """
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 import json
 import math
 import os
 from pathlib import Path
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import unquote, urlparse
 
 import numpy as np
+
+from litenpu.software.llm.model.base import BaseVisionAdapter
+from litenpu.software.llm.model.config import LlmModelConfig
 
 
 # --------------------------------------------------------------------------- #
@@ -109,13 +105,7 @@ class VisionProcessorConfig:
         return 3 * int(self.temporal_patch_size) * int(self.patch_size) * int(self.patch_size)
 
     def effective_max_pixels(self, requested: int | None = None) -> int:
-        """Return the pixel cap used for resize, bounded by processor config.
-
-        ``requested=None`` uses ``min(config longest_edge, DEFAULT_IMAGE_MAX_PIXELS)``
-        so 1080p photos cannot explode into thousands of visual tokens. An explicit
-        request is capped to ``config_max_pixels`` and rejected if below the
-        processor's ``min_pixels`` (which would otherwise force upscaling).
-        """
+        """Return the pixel cap used for resize, bounded by processor config."""
         config_max = int(self.config_max_pixels)
         min_px = int(self.min_pixels)
         if requested is None:
@@ -149,7 +139,6 @@ class VisionProcessorConfig:
             if max_pixels is None:
                 max_pixels = size.get("longest_edge", size.get("max_pixels"))
         elif isinstance(size, (int, float)) and not isinstance(size, bool):
-            # A square image size: derive equal pixel bounds if not set explicitly.
             px = int(size) * int(size)
             if min_pixels is None:
                 min_pixels = px
@@ -181,6 +170,10 @@ class VisionProcessorConfig:
                 src.get("rescale_factor", raw.get("rescale_factor", QWEN35_RESCALE_FACTOR))
             ),
         )
+
+
+# Explicit alias matching architecture docs/refactor naming.
+Qwen35VisionConfig = VisionProcessorConfig
 
 
 def _manifest_file_reference(manifest: Mapping[str, Any], key: str) -> str | None:
@@ -259,12 +252,7 @@ def load_vision_processor_config(
     *,
     required: bool = False,
 ) -> VisionProcessorConfig:
-    """Load and merge ``processor_config.json`` + ``preprocessor_config.json``.
-
-    Both files are optional; when neither exists the Qwen3.5 defaults are used
-    (or ``FileNotFoundError`` when ``required=True``). A manifest reference that
-    points at a missing file always raises.
-    """
+    """Load and merge ``processor_config.json`` + ``preprocessor_config.json``."""
     bundle_dir = Path(bundle_dir)
     manifest = manifest or {}
     merged: dict[str, Any] = {}
@@ -285,17 +273,24 @@ def load_vision_processor_config(
             raise ValueError(f"Vision config '{path}' must contain a JSON object.")
         nested = raw.get("image_processor")
         src = nested if isinstance(nested, Mapping) else raw
-        merged.update({k: v for k, v in src.items() if k in {
-            "size",
-            "min_pixels",
-            "max_pixels",
-            "patch_size",
-            "temporal_patch_size",
-            "merge_size",
-            "image_mean",
-            "image_std",
-            "rescale_factor",
-        }})
+        merged.update(
+            {
+                k: v
+                for k, v in src.items()
+                if k
+                in {
+                    "size",
+                    "min_pixels",
+                    "max_pixels",
+                    "patch_size",
+                    "temporal_patch_size",
+                    "merge_size",
+                    "image_mean",
+                    "image_std",
+                    "rescale_factor",
+                }
+            }
+        )
     if not found_paths and required:
         raise FileNotFoundError(
             f"No processor_config.json / preprocessor_config.json found for bundle '{bundle_dir}'."
@@ -304,7 +299,7 @@ def load_vision_processor_config(
 
 
 # --------------------------------------------------------------------------- #
-# Image Geometry, Decode, Resize & Merge-Block Patchify                      #
+# Image Geometry, Decode, Data-URI/Base64, Resize & Merge-Block Patchify      #
 # --------------------------------------------------------------------------- #
 
 def smart_resize(
@@ -360,9 +355,56 @@ def _require_cv2() -> Any:
     return cv2
 
 
+def _decode_encoded_image_buffer(buf: np.ndarray, label: str = "<memory>") -> np.ndarray:
+    cv2 = _require_cv2()
+    img = cv2.imdecode(buf, cv2.IMREAD_UNCHANGED)
+    if img is None:
+        raise ValueError(f"Failed to decode image '{label}'.")
+    if img.ndim == 2:
+        rgb = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
+    elif img.ndim == 3 and img.shape[2] == 4:
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGRA2RGB)
+    elif img.ndim == 3 and img.shape[2] == 3:
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    elif img.ndim == 3 and img.shape[2] == 2:
+        rgb = cv2.cvtColor(img[:, :, 0], cv2.COLOR_GRAY2RGB)
+    else:
+        raise ValueError(f"Unsupported decoded image shape {img.shape} for '{label}'.")
+    return np.ascontiguousarray(rgb)
+
+
+def load_rgb_image_bytes(data: bytes | bytearray | memoryview) -> np.ndarray:
+    """Decode encoded image bytes (PNG/JPEG/WebP/etc.) to contiguous RGB uint8 `[H, W, 3]`."""
+    raw = np.frombuffer(bytes(data), dtype=np.uint8)
+    if raw.size == 0:
+        raise ValueError("Image byte payload is empty.")
+    return _decode_encoded_image_buffer(raw, label="<bytes>")
+
+
+def decode_data_uri_or_base64(source: str) -> bytes:
+    """Decode a `data:image/...;base64,...` URI or raw base64 payload into bytes."""
+    text = str(source).strip()
+    if text.startswith("data:"):
+        comma = text.find(",")
+        if comma < 0:
+            raise ValueError("Malformed data URI: missing ',' separator.")
+        header = text[5:comma].lower()
+        payload = text[comma + 1 :]
+        if ";base64" not in header:
+            raise ValueError("Only base64-encoded image data URIs are supported.")
+        try:
+            return base64.b64decode(payload, validate=True)
+        except Exception as exc:
+            raise ValueError(f"Failed to decode base64 data URI: {exc}") from exc
+    try:
+        return base64.b64decode(text, validate=True)
+    except Exception as exc:
+        raise ValueError(f"Failed to decode base64 image payload: {exc}") from exc
+
+
 def load_rgb_image(path: str | Path) -> np.ndarray:
     """Decode an image file to contiguous RGB uint8 ``[H, W, 3]`` using cv2."""
-    cv2 = _require_cv2()
+    _require_cv2()
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"Image file not found: {p}")
@@ -370,21 +412,37 @@ def load_rgb_image(path: str | Path) -> np.ndarray:
         raw = np.fromfile(str(p), dtype=np.uint8)
     except OSError as exc:
         raise OSError(f"Failed to read image file '{p}': {exc}") from exc
-    img = cv2.imdecode(raw, cv2.IMREAD_UNCHANGED)
-    if img is None:
-        raise ValueError(f"Failed to decode image file '{p}'.")
-    if img.ndim == 2:
-        rgb = cv2.cvtColor(img, cv2.COLOR_GRAY2RGB)
-    elif img.ndim == 3 and img.shape[2] == 4:
-        # Drop alpha channel (matches PIL RGB conversion semantics).
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGRA2RGB)
-    elif img.ndim == 3 and img.shape[2] == 3:
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    elif img.ndim == 3 and img.shape[2] == 2:
-        rgb = cv2.cvtColor(img[:, :, 0], cv2.COLOR_GRAY2RGB)
-    else:
-        raise ValueError(f"Unsupported decoded image shape {img.shape} for '{p}'.")
-    return np.ascontiguousarray(rgb)
+    return _decode_encoded_image_buffer(raw, label=str(p))
+
+
+def load_rgb_image_any(
+    source: str | Path | bytes | bytearray | memoryview | np.ndarray,
+) -> tuple[np.ndarray, str | None]:
+    """Load RGB `[H, W, 3]` uint8 from a path, `file://` URI, `data:` URI, bytes, or array."""
+    if isinstance(source, np.ndarray):
+        arr = np.asarray(source)
+        if arr.ndim != 3 or arr.shape[2] != 3:
+            raise ValueError(f"Expected RGB image [H, W, 3], got shape {arr.shape}.")
+        return np.ascontiguousarray(arr), None
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        return load_rgb_image_bytes(source), None
+    if isinstance(source, Path):
+        return load_rgb_image(source), str(source)
+    if isinstance(source, str):
+        text = source.strip()
+        if text.startswith("data:"):
+            return load_rgb_image_bytes(decode_data_uri_or_base64(text)), "data:image"
+        if text.startswith("file://"):
+            parsed = urlparse(text)
+            local_path = unquote(parsed.path)
+            return load_rgb_image(local_path), local_path
+        if text.startswith(("http://", "https://")):
+            raise ValueError(
+                "Remote HTTP(S) image URLs are not fetched automatically; "
+                "pass a local file path or a base64 'data:image/...;base64,...' URI."
+            )
+        return load_rgb_image(text), text
+    raise TypeError(f"Unsupported image source type: {type(source).__name__}.")
 
 
 def patchify_image(
@@ -513,6 +571,21 @@ def preprocess_image(
     )
 
 
+def preprocess_image_any(
+    source: str | Path | bytes | bytearray | memoryview | np.ndarray | PreprocessedImage,
+    *,
+    config: VisionProcessorConfig | None = None,
+    max_pixels: int | None = None,
+) -> PreprocessedImage:
+    """Preprocess any supported image input (path, data URI, bytes, RGB array, or PreprocessedImage)."""
+    if isinstance(source, PreprocessedImage):
+        return source
+    rgb, src_label = load_rgb_image_any(source)
+    return preprocess_rgb_array(
+        rgb, config=config, max_pixels=max_pixels, source_path=src_label
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Host ORT CPU Vision Encoder Wrapper                                        #
 # --------------------------------------------------------------------------- #
@@ -541,7 +614,6 @@ def resolve_vision_encoder_model_path(
         base = bundle_dir / p.name
         if base.is_file():
             return base
-        # Non-absolute path from CWD (e.g. test fixture root).
         if not p.is_absolute() and p.is_file():
             return p
         return None
@@ -616,6 +688,50 @@ def resolve_vision_encoder_model_path(
             if tag in hit.name.lower():
                 return hit
     return candidates[0]
+
+
+def resolve_embed_tokens_model_path(
+    bundle_dir: Path,
+    manifest: Mapping[str, Any] | None = None,
+) -> Path | None:
+    """Resolve optional `embed_tokens*.onnx` sidecar path, returning None if absent."""
+    bundle_dir = Path(bundle_dir)
+    manifest = manifest or {}
+    containers: list[Mapping[str, Any]] = [manifest]
+    for key in ("artifacts", "files", "models", "extra_models"):
+        sub = manifest.get(key)
+        if isinstance(sub, Mapping):
+            containers.append(sub)
+    for cont in containers:
+        for key in (
+            "embed_tokens_model",
+            "embed_tokens",
+            "embedding_model",
+            "embed_model",
+            "embed_path",
+        ):
+            raw_s = _manifest_file_reference(cont, key)
+            if raw_s is None:
+                continue
+            p = Path(raw_s)
+            candidates = [p] if p.is_absolute() else [bundle_dir / p, p, bundle_dir / p.name]
+            for cand in candidates:
+                if cand.is_file():
+                    return cand
+    search_dirs = [
+        bundle_dir,
+        bundle_dir / "onnx",
+        bundle_dir.parent / "onnx",
+        bundle_dir.parent / "source" / "onnx",
+    ]
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for pattern in ("embed_tokens*.onnx", "embedding*.onnx", "embed*.onnx"):
+            hits = sorted(p for p in d.glob(pattern) if p.is_file())
+            if hits:
+                return hits[0]
+    return None
 
 
 class Qwen35VisionEncoder:
@@ -812,14 +928,24 @@ class VisionTokenIds:
     vision_end_token_id: int
 
 
-def vision_token_ids_from_llm_config(llm_config: Mapping[str, Any]) -> VisionTokenIds:
-    """Read vision special token IDs from manifest ``llm_config``; error if absent."""
-    if not isinstance(llm_config, Mapping):
-        raise TypeError("llm_config must be a mapping.")
+def vision_token_ids_from_llm_config(
+    llm_config: Mapping[str, Any] | LlmModelConfig,
+) -> VisionTokenIds:
+    """Read vision special token IDs from manifest ``llm_config`` or `LlmModelConfig`."""
+    if isinstance(llm_config, LlmModelConfig):
+        cfg_map: Mapping[str, Any] = {
+            "image_token_id": llm_config.image_token_id,
+            "vision_start_token_id": llm_config.vision_start_token_id,
+            "vision_end_token_id": llm_config.vision_end_token_id,
+        }
+    elif isinstance(llm_config, Mapping):
+        cfg_map = llm_config
+    else:
+        raise TypeError("llm_config must be a mapping or LlmModelConfig.")
     missing = [
         key
         for key in ("image_token_id", "vision_start_token_id", "vision_end_token_id")
-        if llm_config.get(key) is None
+        if cfg_map.get(key) is None
     ]
     if missing:
         raise ValueError(
@@ -827,9 +953,9 @@ def vision_token_ids_from_llm_config(llm_config: Mapping[str, Any]) -> VisionTok
             f"image input requires Qwen3.5 multimodal config metadata."
         )
     return VisionTokenIds(
-        image_token_id=int(llm_config["image_token_id"]),
-        vision_start_token_id=int(llm_config["vision_start_token_id"]),
-        vision_end_token_id=int(llm_config["vision_end_token_id"]),
+        image_token_id=int(cfg_map["image_token_id"]),
+        vision_start_token_id=int(cfg_map["vision_start_token_id"]),
+        vision_end_token_id=int(cfg_map["vision_end_token_id"]),
     )
 
 
@@ -932,15 +1058,7 @@ def build_mrope_position_ids(
     *,
     spatial_merge_size: int = QWEN35_MERGE_SIZE,
 ) -> tuple[np.ndarray, int]:
-    """Compute Qwen3.5 3D MRoPE ``position_ids [3, S]`` and ``rope_delta``.
-
-    Text runs increment all three axes by ``current_pos + arange(L)``. Image
-    runs consume the next ``(t, h, w)`` grid and emit
-    ``(current_pos + t, current_pos + h, current_pos + w)`` in
-    ``(t, h_merged, w_merged)`` row-major order with ``w`` fastest, then advance
-    ``current_pos`` to ``max(vision positions) + 1``. ``rope_delta`` is
-    ``max(all positions) + 1 - S`` for decode positioning ``past_len + delta``.
-    """
+    """Compute Qwen3.5 3D MRoPE ``position_ids [3, S]`` and ``rope_delta``."""
     ids_len = len(token_ids)
     mm = [int(x) for x in mm_token_type_ids]
     if ids_len != len(mm):
@@ -1015,13 +1133,7 @@ def merge_image_embeddings(
     *,
     image_token_id: int = QWEN35_IMAGE_TOKEN_ID,
 ) -> np.ndarray:
-    """Replace expanded image placeholder embedding rows with vision features.
-
-    ``token_embeddings`` is ``[1, S, H]`` (or ``[S, H]``); ``image_features`` is
-    either one concatenated ``[N_total, H]`` array or a per-image sequence whose
-    rows sum to ``N_total``. Features are written sequentially into placeholder
-    positions in token order and cast to the embedding dtype.
-    """
+    """Replace expanded image placeholder embedding rows with vision features."""
     emb = np.asarray(token_embeddings)
     if emb.ndim == 2:
         emb = emb[None, :, :]
@@ -1071,3 +1183,403 @@ def merge_image_embeddings(
         out[0, rows, :] = arr.astype(out.dtype, copy=False)
         cursor += n
     return np.ascontiguousarray(out)
+
+
+# --------------------------------------------------------------------------- #
+# Qwen3.5 Vision Adapter (Clean Facade over Vision Encoder + MRoPE)           #
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class Qwen35VisionArtifacts:
+    """Resolved Qwen3.5 vision bundle artifacts."""
+
+    vision_encoder_path: Path
+    processor_config: VisionProcessorConfig
+    token_ids: VisionTokenIds
+    embed_tokens_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class PreparedVisionInputs:
+    """Multimodal prefill inputs produced by `Qwen35VisionAdapter.prepare_inputs_embeds`."""
+
+    inputs_embeds: np.ndarray
+    position_ids: np.ndarray
+    rope_delta: int
+    expanded: ExpandedPrompt
+    image_grid_thw: np.ndarray
+    encoded_images: tuple[tuple[PreprocessedImage, np.ndarray], ...]
+    max_pixels_used: int
+    preprocess_s: float
+    encode_s: float
+
+    @property
+    def position_ids_3d(self) -> np.ndarray:
+        """Return rank-3 `[3, 1, S]` MRoPE position tensor for decoder graphs."""
+        return np.ascontiguousarray(self.position_ids[:, None, :])
+
+
+class Qwen35VisionAdapter(BaseVisionAdapter):
+    """Concrete `BaseVisionAdapter` wrapping `Qwen35VisionEncoder` and MRoPE helpers."""
+
+    name: str = "qwen3.5_vision"
+
+    def __init__(
+        self,
+        *,
+        model_config: LlmModelConfig | None = None,
+        intra_op_num_threads: int | None = None,
+        log_severity_level: int = 3,
+    ) -> None:
+        self.model_config: LlmModelConfig | None = model_config
+        self.intra_op_num_threads: int | None = intra_op_num_threads
+        self.log_severity_level: int = int(log_severity_level)
+        self._encoder: Qwen35VisionEncoder | None = None
+        self._encoder_path: Path | None = None
+        self._feature_cache: dict[tuple[Any, ...], tuple[PreprocessedImage, np.ndarray]] = {}
+
+    @property
+    def encoder(self) -> Qwen35VisionEncoder | None:
+        return self._encoder
+
+    @staticmethod
+    def _load_bundle_manifest(
+        bundle_dir: Path, manifest: Mapping[str, Any] | None
+    ) -> Mapping[str, Any]:
+        if manifest is not None:
+            return manifest
+        mp = Path(bundle_dir) / "llm_manifest.json"
+        if mp.is_file():
+            try:
+                raw = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(raw, Mapping):
+                    return raw
+            except Exception:
+                return {}
+        return {}
+
+    def _resolve_token_ids(
+        self,
+        bundle_dir: Path,
+        manifest: Mapping[str, Any],
+    ) -> VisionTokenIds:
+        lcfg = manifest.get("llm_config")
+        if isinstance(lcfg, Mapping):
+            try:
+                return vision_token_ids_from_llm_config(lcfg)
+            except ValueError:
+                pass
+        if self.model_config is not None:
+            try:
+                return vision_token_ids_from_llm_config(self.model_config)
+            except ValueError:
+                pass
+        cfg_path = Path(bundle_dir) / "config.json"
+        if cfg_path.is_file():
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, Mapping):
+                return vision_token_ids_from_llm_config(raw)
+        raise ValueError(
+            "Model manifest llm_config is missing vision token id(s) "
+            "['image_token_id', 'vision_start_token_id', 'vision_end_token_id']; "
+            "image input requires Qwen3.5 multimodal config metadata."
+        )
+
+    def probe_bundle(
+        self,
+        bundle_dir: Path,
+        *,
+        manifest: Mapping[str, Any] | None = None,
+        max_pixels: int | None = None,
+    ) -> dict[str, Any]:
+        """Probe vision bundle readiness; never raises."""
+        bdir = Path(bundle_dir)
+        man = self._load_bundle_manifest(bdir, manifest)
+        if man and not man.get("vision_encoder_model"):
+            return {
+                "supported": False,
+                "reason": (
+                    "bundle manifest has no 'vision_encoder_model' "
+                    "(not a Qwen3.5 image-capable bundle)"
+                ),
+            }
+        try:
+            vision_path = resolve_vision_encoder_model_path(bdir, man)
+        except Exception as exc:
+            return {
+                "supported": False,
+                "reason": f"vision encoder asset unavailable: {exc}",
+            }
+        try:
+            self._resolve_token_ids(bdir, man)
+        except Exception as exc:
+            return {"supported": False, "reason": str(exc)}
+        try:
+            cfg = load_vision_processor_config(bdir, man)
+            eff_max_pixels = cfg.effective_max_pixels(max_pixels)
+        except Exception as exc:
+            return {
+                "supported": False,
+                "reason": f"vision processor config error: {exc}",
+            }
+        return {
+            "supported": True,
+            "reason": None,
+            "max_pixels": int(eff_max_pixels),
+            "vision_model": vision_path.name,
+        }
+
+    def supports_bundle(
+        self,
+        bundle_dir: Path,
+        *,
+        manifest: Mapping[str, Any] | None = None,
+    ) -> bool:
+        return bool(self.probe_bundle(bundle_dir, manifest=manifest)["supported"])
+
+    def resolve_artifacts(
+        self,
+        bundle_dir: Path,
+        *,
+        manifest: Mapping[str, Any] | None = None,
+        explicit_vision_model: str | Path | None = None,
+    ) -> Qwen35VisionArtifacts:
+        bdir = Path(bundle_dir)
+        man = self._load_bundle_manifest(bdir, manifest)
+        vision_path = resolve_vision_encoder_model_path(
+            bdir, man, explicit_path=explicit_vision_model
+        )
+        proc_cfg = load_vision_processor_config(bdir, man)
+        tok_ids = self._resolve_token_ids(bdir, man)
+        embed_path = resolve_embed_tokens_model_path(bdir, man)
+        return Qwen35VisionArtifacts(
+            vision_encoder_path=vision_path,
+            processor_config=proc_cfg,
+            token_ids=tok_ids,
+            embed_tokens_path=embed_path,
+        )
+
+    def format_image_placeholder(self, num_tokens: int = 1) -> str:
+        n = int(num_tokens)
+        if n <= 0:
+            raise ValueError(f"num_tokens must be positive, got {num_tokens}.")
+        return f"<|vision_start|>{'<|image_pad|>' * n}<|vision_end|>"
+
+    def _get_encoder(
+        self,
+        artifacts: Qwen35VisionArtifacts,
+        manifest: Mapping[str, Any],
+    ) -> Qwen35VisionEncoder:
+        if self._encoder is None or self._encoder_path != artifacts.vision_encoder_path:
+            hidden: int | None = None
+            lcfg = manifest.get("llm_config")
+            if isinstance(lcfg, Mapping) and lcfg.get("hidden_size"):
+                hidden = int(lcfg["hidden_size"])
+            elif self.model_config is not None and self.model_config.hidden_size > 0:
+                hidden = int(self.model_config.hidden_size)
+            self._encoder = Qwen35VisionEncoder(
+                artifacts.vision_encoder_path,
+                intra_op_num_threads=self.intra_op_num_threads,
+                log_severity_level=self.log_severity_level,
+                expected_hidden_size=hidden,
+                spatial_merge_size=artifacts.processor_config.merge_size,
+            )
+            self._encoder_path = artifacts.vision_encoder_path
+        return self._encoder
+
+    def validate_placeholders(
+        self,
+        token_ids: Sequence[int],
+        num_images: int,
+        *,
+        token_ids_spec: VisionTokenIds,
+    ) -> VisionTokenIds:
+        """Validate one `<|vision_start|><|image_pad|><|vision_end|>` per supplied image."""
+        placeholder_positions = [
+            i for i, tid in enumerate(token_ids) if int(tid) == int(token_ids_spec.image_token_id)
+        ]
+        if len(placeholder_positions) != int(num_images):
+            raise ValueError(
+                f"Formatted prompt contains {len(placeholder_positions)} image "
+                f"placeholder token(s) but {int(num_images)} image(s) were supplied."
+            )
+        for pos_idx in placeholder_positions:
+            if (
+                pos_idx <= 0
+                or pos_idx + 1 >= len(token_ids)
+                or int(token_ids[pos_idx - 1]) != int(token_ids_spec.vision_start_token_id)
+                or int(token_ids[pos_idx + 1]) != int(token_ids_spec.vision_end_token_id)
+            ):
+                raise ValueError(
+                    "Image placeholder token is not wrapped by "
+                    "<|vision_start|>...<|vision_end|> in the tokenized prompt."
+                )
+        return token_ids_spec
+
+    def encode_images(
+        self,
+        images: Sequence[str | Path | bytes | bytearray | memoryview | np.ndarray | PreprocessedImage],
+        *,
+        bundle_dir: Path,
+        manifest: Mapping[str, Any] | None = None,
+        max_pixels: int | None = None,
+    ) -> tuple[
+        list[tuple[PreprocessedImage, np.ndarray]],
+        VisionProcessorConfig,
+        int,
+        float,
+        float,
+    ]:
+        """Preprocess and encode one or more images (with path-keyed feature caching)."""
+        bdir = Path(bundle_dir)
+        man = self._load_bundle_manifest(bdir, manifest)
+        artifacts = self.resolve_artifacts(bdir, manifest=man)
+        cfg = artifacts.processor_config
+        cap = cfg.effective_max_pixels(max_pixels)
+
+        results: list[tuple[PreprocessedImage, np.ndarray] | None] = [None] * len(images)
+        pending: list[tuple[int, tuple[Any, ...] | None, PreprocessedImage]] = []
+        t_pre0 = time.monotonic()
+        for idx, item in enumerate(images):
+            cache_key: tuple[Any, ...] | None = None
+            if isinstance(item, (str, Path)):
+                raw_s = str(item).strip()
+                if not raw_s.startswith(("data:", "http://", "https://")):
+                    local_s = unquote(urlparse(raw_s).path) if raw_s.startswith("file://") else raw_s
+                    p = Path(local_s)
+                    if not p.is_file():
+                        raise FileNotFoundError(f"Image file not found: {p}")
+                    st = p.stat()
+                    cache_key = (
+                        str(p.resolve()),
+                        int(st.st_mtime_ns),
+                        int(st.st_size),
+                        int(cap),
+                        int(cfg.patch_size),
+                        int(cfg.temporal_patch_size),
+                        int(cfg.merge_size),
+                        tuple(float(x) for x in cfg.image_mean),
+                        tuple(float(x) for x in cfg.image_std),
+                        float(cfg.rescale_factor),
+                    )
+                    cached = self._feature_cache.get(cache_key)
+                    if cached is not None:
+                        results[idx] = cached
+                        continue
+            pre = preprocess_image_any(item, config=cfg, max_pixels=cap)
+            pending.append((idx, cache_key, pre))
+        preprocess_s = time.monotonic() - t_pre0
+
+        encode_s = 0.0
+        if pending:
+            t_enc0 = time.monotonic()
+            encoder = self._get_encoder(artifacts, man)
+            feats_list = encode_preprocessed_images(
+                encoder, [pre for _, _, pre in pending]
+            )
+            encode_s = time.monotonic() - t_enc0
+            for (idx, cache_key, pre), feats in zip(pending, feats_list):
+                pair = (pre, feats)
+                results[idx] = pair
+                if cache_key is not None:
+                    self._feature_cache[cache_key] = pair
+
+        final_results: list[tuple[PreprocessedImage, np.ndarray]] = []
+        for entry in results:
+            if entry is None:
+                raise RuntimeError("Internal error: missing encoded image result.")
+            final_results.append(entry)
+        return final_results, cfg, int(cap), float(preprocess_s), float(encode_s)
+
+    def encode_image(
+        self,
+        image: str | Path | bytes | bytearray | memoryview | np.ndarray | PreprocessedImage,
+        *,
+        bundle_dir: Path,
+        manifest: Mapping[str, Any] | None = None,
+        max_pixels: int | None = None,
+    ) -> tuple[PreprocessedImage, np.ndarray]:
+        encoded, _, _, _, _ = self.encode_images(
+            [image],
+            bundle_dir=bundle_dir,
+            manifest=manifest,
+            max_pixels=max_pixels,
+        )
+        return encoded[0]
+
+    def prepare_inputs_embeds(
+        self,
+        token_ids: Sequence[int],
+        images: Sequence[str | Path | bytes | bytearray | memoryview | np.ndarray | PreprocessedImage],
+        *,
+        embed_fn: Callable[[Sequence[int]], np.ndarray],
+        bundle_dir: Path,
+        manifest: Mapping[str, Any] | None = None,
+        max_pixels: int | None = None,
+        encoded_images: Sequence[tuple[PreprocessedImage, np.ndarray]] | None = None,
+    ) -> PreparedVisionInputs:
+        """Expand placeholders, compute 3D MRoPE positions, and merge vision embeddings."""
+        bdir = Path(bundle_dir)
+        man = self._load_bundle_manifest(bdir, manifest)
+        artifacts = self.resolve_artifacts(bdir, manifest=man)
+        cfg = artifacts.processor_config
+        tok_spec = artifacts.token_ids
+
+        if encoded_images is not None:
+            encoded = list(encoded_images)
+            cap = cfg.effective_max_pixels(max_pixels)
+            preprocess_s = 0.0
+            encode_s = 0.0
+        else:
+            encoded, cfg, cap, preprocess_s, encode_s = self.encode_images(
+                images,
+                bundle_dir=bdir,
+                manifest=man,
+                max_pixels=max_pixels,
+            )
+
+        self.validate_placeholders(token_ids, len(encoded), token_ids_spec=tok_spec)
+        grids = np.concatenate([pre.image_grid_thw for pre, _ in encoded], axis=0)
+        expanded = expand_image_placeholders(
+            token_ids,
+            grids,
+            image_token_id=tok_spec.image_token_id,
+            spatial_merge_size=cfg.merge_size,
+        )
+        total_rows = int(sum(feat.shape[0] for _, feat in encoded))
+        if expanded.num_image_tokens != total_rows:
+            raise RuntimeError(
+                f"Expanded image tokens {expanded.num_image_tokens} != vision feature "
+                f"rows {total_rows}."
+            )
+        pos_flat, rope_delta = build_mrope_position_ids(
+            expanded.input_ids,
+            expanded.mm_token_type_ids,
+            grids,
+            spatial_merge_size=cfg.merge_size,
+        )
+        token_embeds = embed_fn(expanded.input_ids.tolist())
+        merged_embeds = merge_image_embeddings(
+            token_embeds,
+            [feat for _, feat in encoded],
+            expanded.input_ids,
+            image_token_id=tok_spec.image_token_id,
+        )
+        return PreparedVisionInputs(
+            inputs_embeds=merged_embeds,
+            position_ids=pos_flat,
+            rope_delta=int(rope_delta),
+            expanded=expanded,
+            image_grid_thw=grids,
+            encoded_images=tuple(encoded),
+            max_pixels_used=int(cap),
+            preprocess_s=float(preprocess_s),
+            encode_s=float(encode_s),
+        )
+
+    def close(self) -> None:
+        if self._encoder is not None:
+            self._encoder.close()
+            self._encoder = None
+        self._encoder_path = None
+        self._feature_cache.clear()
