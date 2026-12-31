@@ -33,7 +33,7 @@ import tempfile
 import unittest
 
 from litenpu.common import get_build_dir
-from litenpu.demo.app_common.llm.chat_common import (
+from litenpu.software.llm.chat_common import (
     BaseChatSession,
     ChatConfig,
     ChatTemplateSpec,
@@ -43,7 +43,7 @@ from litenpu.demo.app_common.llm.chat_common import (
     handle_chat_command,
     split_thinking_content,
 )
-from litenpu.demo.app_common.llm.llm_common import encode_hf_ids, format_chat_prompt
+from litenpu.software.llm.llm_common import encode_hf_ids, format_chat_prompt
 
 
 # Representative official Gemma3 `tokenizer_config.json` template shape:

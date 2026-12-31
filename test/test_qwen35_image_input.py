@@ -26,20 +26,20 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir
-from litenpu.demo.app_common.llm import qwen35_vision as qv
-from litenpu.demo.app_common.llm.chat_common import detect_chat_template
-from litenpu.demo.app_common.llm.llm_common import (
+from litenpu.software.llm import qwen35_vision as qv
+from litenpu.software.llm.chat_common import detect_chat_template
+from litenpu.software.llm.llm_common import (
     IMAGE_CONTENT_PLACEHOLDER,
     encode_hf_ids,
     format_chat_prompt,
     load_hf_tokenizer,
 )
-from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import (
+from litenpu.software.llm.rewrite_onnx_llm_litenpu import (
     _copy_onnx_sidecar_with_external_data,
     _find_vision_encoder_model,
     rewrite_onnx_llm_bundle,
 )
-from litenpu.demo.app_common.llm.run_ort_llm_litenpu import (
+from litenpu.software.llm.run_ort_llm_litenpu import (
     LitenpuOrtRunner,
     _parse_args,
     build_text_position_ids,
@@ -539,7 +539,7 @@ def _pattern_rgb(height: int, width: int) -> np.ndarray:
 
 class TestQwen35VisionPureHelpers(unittest.TestCase):
     def test_module_is_leaf_and_import_safe(self) -> None:
-        path = _REPO_ROOT / "demo" / "app_common" / "llm" / "qwen35_vision.py"
+        path = _REPO_ROOT / "software" / "llm" / "qwen35_vision.py"
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         top_imports: list[str] = []
         for node in tree.body:
@@ -551,7 +551,7 @@ class TestQwen35VisionPureHelpers(unittest.TestCase):
         self.assertNotIn("onnxruntime", top_imports, "onnxruntime must remain lazy")
         for mod in top_imports:
             self.assertFalse(
-                mod.startswith("litenpu.demo.app_common.llm"),
+                mod.startswith("litenpu.software.llm"),
                 f"leaf vision module imported sibling {mod}",
             )
 
@@ -1127,7 +1127,7 @@ class TestQwen35ImageRunner(unittest.TestCase):
 
         base = [
             sys.executable,
-            "demo/app_common/llm/run_ort_llm_litenpu.py",
+            "software/llm/run_ort_llm_litenpu.py",
             "--plugin",
             str(self.plugin_so),
             "--uri",

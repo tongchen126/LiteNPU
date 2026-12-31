@@ -32,8 +32,8 @@ import unittest
 import numpy as np
 
 from litenpu.common import get_build_dir
-from litenpu.demo.app_common.llm import qwen35_vision as qv
-from litenpu.demo.app_common.llm.chat_common import (
+from litenpu.software.llm import qwen35_vision as qv
+from litenpu.software.llm.chat_common import (
     BaseChatSession,
     ChatConfig,
     ChatImageRecord,
@@ -46,8 +46,8 @@ from litenpu.demo.app_common.llm.chat_common import (
     image_unsupported_hint,
     run_chat_cli,
 )
-from litenpu.demo.app_common.llm.chat_ort_litenpu import LitenpuOrtChatSession
-from litenpu.demo.app_common.llm.llm_common import format_chat_prompt
+from litenpu.software.llm.chat_ort_litenpu import LitenpuOrtChatSession
+from litenpu.software.llm.llm_common import format_chat_prompt
 from test.harness.llm_fixtures import ensure_mock_ort_plugin_build
 from test.test_qwen35_image_input import (
     _IMAGE_PAD_ID,

@@ -32,7 +32,7 @@ import numpy as np
 import onnx
 from onnx import helper, numpy_helper
 
-from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
 from litenpu.common import (
     HardwareConfig,
     HWFeature,
@@ -142,13 +142,13 @@ class TestChatMultiTurn(unittest.TestCase):
         worker = (
             "import sys\n"
             "from pathlib import Path\n"
-            "from litenpu.demo.app_common.llm.chat_common import ChatConfig, handle_chat_command\n"
-            "from litenpu.demo.app_common.llm.chat_ort_litenpu import LitenpuOrtChatSession\n"
+            "from litenpu.software.llm.chat_common import ChatConfig, handle_chat_command\n"
+            "from litenpu.software.llm.chat_ort_litenpu import LitenpuOrtChatSession\n"
             "b_ser, b_tp2, plug, uri = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]\n"
             "check_genai = (sys.argv[5] == '1')\n"
             "session_ctors = [('ort', LitenpuOrtChatSession)]\n"
             "if check_genai:\n"
-            "    from litenpu.demo.app_common.llm.chat_genai_litenpu import LitenpuGenaiChatSession\n"
+            "    from litenpu.software.llm.chat_genai_litenpu import LitenpuGenaiChatSession\n"
             "    session_ctors.append(('genai', LitenpuGenaiChatSession))\n"
             "turn_ids_by_key = {}\n"
             "stop_followup_by_engine = {}\n"

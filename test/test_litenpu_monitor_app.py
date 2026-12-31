@@ -34,7 +34,7 @@ if str(_REPO_ROOT) not in sys.path:
 from litenpu.common import get_build_dir, get_tool_env  # noqa: E402
 from tools import check_layers as cl  # noqa: E402
 
-_APP_REL = Path("demo") / "app_common" / "monitor" / "litenpu_monitor_main.c"
+_APP_REL = Path("software") / "monitor" / "litenpu_monitor_main.c"
 
 _FAKE_MONITOR_C = r'''/* Deterministic fake implementation of the seven public monitor API functions. */
 #include <stdbool.h>
@@ -706,8 +706,8 @@ class TestMonitorApp(unittest.TestCase):
         self.assertNotIn("litenpu_get_hw_info", text)
         self.assertEqual(cl.find_absolute_paths_in_text(text, _APP_REL.as_posix()), [])
 
-        pcie_mk = (_REPO_ROOT / "demo" / "pcie_linux" / "Makefile").read_text(encoding="utf-8")
-        rv_mk = (_REPO_ROOT / "demo" / "riscv_linux" / "Makefile").read_text(encoding="utf-8")
+        pcie_mk = (_REPO_ROOT / "deploy" / "pcie_linux" / "Makefile").read_text(encoding="utf-8")
+        rv_mk = (_REPO_ROOT / "deploy" / "riscv_linux" / "Makefile").read_text(encoding="utf-8")
         self.assertIn("APP_MONITOR", pcie_mk)
         self.assertIn("litenpu_monitor", pcie_mk)
         self.assertIn("TARGET_MONITOR", rv_mk)
@@ -718,7 +718,7 @@ class TestMonitorApp(unittest.TestCase):
             self.skipTest("make unavailable")
         out_dir = self.work / "make_dry_run"
         pcie_dry = subprocess.run(
-            [make, "-n", "-C", str(_REPO_ROOT / "demo" / "pcie_linux"),
+            [make, "-n", "-C", str(_REPO_ROOT / "deploy" / "pcie_linux"),
              f"OUT_DIR={out_dir}", "apps"],
             cwd=str(_REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=60, check=False,
@@ -727,7 +727,7 @@ class TestMonitorApp(unittest.TestCase):
         self.assertIn("litenpu_monitor", pcie_dry.stdout)
         self.assertIn("litenpu_monitor_main.c", pcie_dry.stdout)
         rv_dry = subprocess.run(
-            [make, "-n", "-C", str(_REPO_ROOT / "demo" / "riscv_linux"),
+            [make, "-n", "-C", str(_REPO_ROOT / "deploy" / "riscv_linux"),
              f"DRIVER_DIR={out_dir / 'driver'}", f"OUT_DIR={out_dir / 'rv'}", "all"],
             cwd=str(_REPO_ROOT), env=self.env, capture_output=True, text=True,
             timeout=60, check=False,

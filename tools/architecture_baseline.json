@@ -33,21 +33,21 @@
     },
     {
       "rule": "absolute_path",
-      "path": "demo/pcie_linux/Makefile",
+      "path": "deploy/pcie_linux/Makefile",
       "matches": [
         "lib/modules/"
       ]
     },
     {
       "rule": "absolute_path",
-      "path": "demo/pcie_linux/build.sh",
+      "path": "deploy/pcie_linux/build.sh",
       "matches": [
         "lib/modules/"
       ]
     },
     {
       "rule": "absolute_path",
-      "path": "demo/riscv_linux/build.sh",
+      "path": "deploy/riscv_linux/build.sh",
       "matches": [
         "usr/lib",
         "usr/share/litenpu/model.pkg.bin"
@@ -55,14 +55,14 @@
     },
     {
       "rule": "absolute_path",
-      "path": "demo/riscv_linux/build_system_images.sh",
+      "path": "deploy/riscv_linux/build_system_images.sh",
       "matches": [
         "lib/ld-musl-riscv32-sf.so.1"
       ]
     },
     {
       "rule": "absolute_path",
-      "path": "demo/app_common/demo_linux/demo_linux_main.c",
+      "path": "software/demo_linux/demo_linux_main.c",
       "matches": [
         "usr/share/litenpu/model.pkg.bin",
         "usr/share/litenpu/samples.bin"
@@ -70,7 +70,7 @@
     },
     {
       "rule": "absolute_path",
-      "path": "demo/app_common/post_linux/post_linux_main.c",
+      "path": "software/post_linux/post_linux_main.c",
       "matches": [
         "usr/share/litenpu/post"
       ]

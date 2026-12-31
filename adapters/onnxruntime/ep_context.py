@@ -13,9 +13,9 @@ attributes:
 
   1. Library API: `adapters/onnxruntime/ep_partitioner.py`
   2. CLI: `adapters/onnxruntime/run_ort_litenpu.py`
-  3. LLM rewrite/export: `demo/app_common/llm/rewrite_onnx_llm_litenpu.py` &
-     `demo/app_common/llm/export_llm_litenpu.py`
-  (Plus optional `demo/app_common/inference/onnx/session.py` cache wiring.)
+  3. LLM rewrite/export: `software/llm/rewrite_onnx_llm_litenpu.py` &
+     `software/llm/export_llm_litenpu.py`
+  (Plus optional `software/inference/onnx/session.py` cache wiring.)
 
 All EPContext wire constants, standard/forbidden attribute names, TLV tags/versions,
 struct formats, enums, hard limits, and status codes are imported exclusively from

@@ -47,9 +47,9 @@ from litenpu.adapters import LITENPU_CUSTOM_OP_DOMAIN, LITENPU_CUSTOM_OP_NAME
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
-from litenpu.demo.app_common.llm import export_llm_litenpu, llm_common, rewrite_onnx_llm_litenpu
-from litenpu.demo.app_common.llm.export_llm_litenpu import export_llm_bundle
-from litenpu.demo.app_common.llm.llm_common import (
+from litenpu.software.llm import export_llm_litenpu, llm_common, rewrite_onnx_llm_litenpu
+from litenpu.software.llm.export_llm_litenpu import export_llm_bundle
+from litenpu.software.llm.llm_common import (
     DEFAULT_MAX_M_TIERS,
     HARD_MAX_M_TIERS,
     WRAPPER_BIAS_ORDER_AFTER_CAST,
@@ -65,7 +65,7 @@ from litenpu.demo.app_common.llm.llm_common import (
     parse_prefill_m_tiers,
     validate_relative_pkg_path,
 )
-from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     write_minimal_hf_tokenizer,
@@ -858,7 +858,7 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         }.issubset(wf_names))
 
     def test_llm_common_acyclic_dag_and_zero_targets_imports(self) -> None:
-        llm_dir = _REPO_ROOT / "demo" / "app_common" / "llm"
+        llm_dir = _REPO_ROOT / "software" / "llm"
         sibling_names = {p.stem for p in llm_dir.glob("*.py") if p.stem != "__init__"}
 
         def _collect_imports(py_path: Path) -> set[str]:
@@ -876,7 +876,7 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         common_siblings = {
             m.split(".")[-1]
             for m in common_imports
-            if m.startswith("litenpu.demo.app_common.llm.") or m in sibling_names
+            if m.startswith("litenpu.software.llm.") or m in sibling_names
         }
         self.assertTrue(
             common_siblings.issubset({"chat_common"}),

@@ -176,7 +176,7 @@ class TestSoCU7(unittest.TestCase):
             self.assertEqual(issues, [], f"{script_name} reported issues: {issues}")
 
         # Enforce zero Python `import` coupling to `targets/` across all library/deploy/bench/test modules.
-        scan_dirs   = ("adapters", "compiler", "core", "frontend", "soc", "software", "driver", "demo", "deploy", "bench", "test")
+        scan_dirs   = ("adapters", "compiler", "core", "frontend", "soc", "software", "driver", "deploy", "bench", "test")
         target_stems = _target_module_stems()
         self.assertIn("xc7k70t_litenpu_baremetal", target_stems)
         self.assertIn("rk_xcku5p_litenpu_baremetal", target_stems)

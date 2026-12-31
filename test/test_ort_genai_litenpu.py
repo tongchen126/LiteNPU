@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Tests for `onnxruntime-genai` integration (`demo/app_common/llm/run_genai_litenpu.py`).
+"""Tests for `onnxruntime-genai` integration (`software/llm/run_genai_litenpu.py`).
 
 Covers:
   * Automatic portable `genai_config.json` generation (zero hardcoded
@@ -158,7 +158,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         self._td.cleanup()
 
     def test_genai_model_type_mapping_and_graph_aware_io(self) -> None:
-        from litenpu.demo.app_common.llm.llm_common import (
+        from litenpu.software.llm.llm_common import (
             build_genai_config_dict,
             genai_model_type_for_config,
         )
@@ -214,7 +214,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         json.dumps(qc)
 
     def test_ensure_genai_config_repairs_stale_gemma3_preserving_valid_fields(self) -> None:
-        from litenpu.demo.app_common.llm.run_genai_litenpu import ensure_genai_config
+        from litenpu.software.llm.run_genai_litenpu import ensure_genai_config
 
         stale = {
             "model": {
@@ -283,7 +283,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         self.assertEqual(dst.read_text(encoding="utf-8"), before)
 
     def test_ensure_genai_config_repairs_qwen35_stale_input_ids_to_inputs_embeds(self) -> None:
-        from litenpu.demo.app_common.llm.run_genai_litenpu import ensure_genai_config
+        from litenpu.software.llm.run_genai_litenpu import ensure_genai_config
 
         stale = {
             "model": {
@@ -337,7 +337,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         self.assertEqual(dec["outputs"]["present_recurrent_names"], "present_recurrent.%d")
 
     def test_preflight_accepts_deepseek_gemma3_qwen2_qwen3(self) -> None:
-        from litenpu.demo.app_common.llm.llm_common import inspect_genai_bundle
+        from litenpu.software.llm.llm_common import inspect_genai_bundle
 
         bundles = [
             _write_fake_bundle(
@@ -375,7 +375,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
             self.assertEqual(compat.reasons, ())
 
     def test_preflight_rejects_unsupported_conditions_with_clear_reason(self) -> None:
-        from litenpu.demo.app_common.llm.llm_common import (
+        from litenpu.software.llm.llm_common import (
             GenaiUnsupportedBundleError,
             inspect_genai_bundle,
             require_genai_bundle_supported,
@@ -493,7 +493,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
             proc = subprocess.run(
                 [
                     sys.executable,
-                    "demo/app_common/llm/chat_genai_litenpu.py",
+                    "software/llm/chat_genai_litenpu.py",
                     "--bundle-dir",
                     str(bdir),
                     "--plugin",
@@ -516,9 +516,9 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
 
     def test_runner_and_clis_fail_fast_before_genai_model_construction(self) -> None:
         from litenpu.common import get_tool_env
-        from litenpu.demo.app_common.llm import run_genai_litenpu
-        from litenpu.demo.app_common.llm.llm_common import GenaiUnsupportedBundleError
-        from litenpu.demo.app_common.llm.run_genai_litenpu import LitenpuGenaiRunner
+        from litenpu.software.llm import run_genai_litenpu
+        from litenpu.software.llm.llm_common import GenaiUnsupportedBundleError
+        from litenpu.software.llm.run_genai_litenpu import LitenpuGenaiRunner
 
         q35 = _write_fake_bundle(
             self.tmp / "q35_cli",
@@ -560,7 +560,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         proc = subprocess.run(
             [
                 sys.executable,
-                "demo/app_common/llm/run_genai_litenpu.py",
+                "software/llm/run_genai_litenpu.py",
                 "--bundle-dir",
                 str(q35),
                 "--plugin",
@@ -588,7 +588,7 @@ class TestGenaiConfigAndPreflight(unittest.TestCase):
         proc_chat = subprocess.run(
             [
                 sys.executable,
-                "demo/app_common/llm/chat_genai_litenpu.py",
+                "software/llm/chat_genai_litenpu.py",
                 "--bundle-dir",
                 str(q35),
                 "--plugin",
@@ -615,7 +615,7 @@ class TestLlmDemoImportIsolationAst(unittest.TestCase):
 
     def test_llm_demo_ort_genai_import_isolation_and_acyclic_dag(self) -> None:
         """Verify strict zero-cross-import isolation between ORT and GenAI files + acyclic DAG."""
-        llm_dir = _REPO_ROOT / "demo" / "app_common" / "llm"
+        llm_dir = _REPO_ROOT / "software" / "llm"
         # Old combined scripts must be deleted.
         self.assertFalse((llm_dir / "run_llm_litenpu.py").exists())
         self.assertFalse((llm_dir / "chat_llm_litenpu.py").exists())
@@ -636,7 +636,7 @@ class TestLlmDemoImportIsolationAst(unittest.TestCase):
 
         imports_by_mod: dict[str, set[str]] = {}
         sibling_edges: dict[str, set[str]] = {}
-        pkg_parts = ["litenpu", "demo", "app_common", "llm"]
+        pkg_parts = ["litenpu", "software", "llm"]
         for p in py_files:
             tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
             mods: set[str] = set()
@@ -654,14 +654,14 @@ class TestLlmDemoImportIsolationAst(unittest.TestCase):
                                 mods.add(".".join([*base, alias.name]))
                     elif node.module:
                         mods.add(node.module)
-                        if node.module == "litenpu.demo.app_common.llm":
+                        if node.module == "litenpu.software.llm":
                             for alias in node.names:
-                                mods.add(f"litenpu.demo.app_common.llm.{alias.name}")
+                                mods.add(f"litenpu.software.llm.{alias.name}")
             imports_by_mod[p.stem] = mods
             sibs = set()
             for m in mods:
-                if m.startswith("litenpu.demo.app_common.llm."):
-                    sib = m.split(".")[4]
+                if m.startswith("litenpu.software.llm."):
+                    sib = m.split(".")[3]
                     if sib in names:
                         sibs.add(sib)
             sibling_edges[p.stem] = sibs
@@ -690,7 +690,7 @@ class TestLlmDemoImportIsolationAst(unittest.TestCase):
         for imp in imports_by_mod["llm_common"]:
             self.assertNotIn("onnxruntime_genai", imp, f"llm_common imported {imp}")
 
-        # 4. Strictly acyclic DAG across all demo/app_common/llm/*.py files.
+        # 4. Strictly acyclic DAG across all software/llm/*.py files.
         state: dict[str, int] = {m: 0 for m in sibling_edges}
 
         def _dfs(u: str) -> None:
@@ -778,8 +778,8 @@ class TestOrtGenaiLitenpu(unittest.TestCase):
         worker = (
             "import json, sys, numpy as np\n"
             "from pathlib import Path\n"
-            "from litenpu.demo.app_common.llm.run_genai_litenpu import LitenpuGenaiRunner\n"
-            "from litenpu.demo.app_common.llm.run_ort_llm_litenpu import LitenpuOrtRunner\n"
+            "from litenpu.software.llm.run_genai_litenpu import LitenpuGenaiRunner\n"
+            "from litenpu.software.llm.run_ort_llm_litenpu import LitenpuOrtRunner\n"
             "bdir, plug, uri = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]\n"
             "# Prompt with >32 tokens (> prefill_m=32) to exercise strip-mining + tail + M=1 decode\n"
             "prompt = 'hello world fpga npu litenpu onnx genai fast tile'\n"
@@ -813,7 +813,7 @@ class TestOrtGenaiLitenpu(unittest.TestCase):
 
     def test_genai_runner_mock(self) -> None:
         from litenpu.common import HardwareConfig, HWFeature
-        from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+        from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
 
         hw_cfg = HardwareConfig(
             tile_m=16,
@@ -838,7 +838,7 @@ class TestOrtGenaiLitenpu(unittest.TestCase):
 
     def test_genai_runner_live_hw(self) -> None:
         from litenpu.common import load_hw_config_from_dir
-        from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+        from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
         from test.harness.llm_fixtures import resolve_live_hw_ort_env
 
         hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)

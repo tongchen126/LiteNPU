@@ -14,7 +14,7 @@ Compiles ``test/profiling/baremetal_runner_probe.c`` with
   forcing shared ``driver/common`` (BO/scheduler/runner) onto its static bare-metal pools,
 * the in-tree ``backend_mock.c`` + ``mock_tile_exec.c`` backend executes the tile
   work on the host (no MMIO, CSR, kernel, or FPGA needed),
-* the probe runs the same runner-centric flow as ``demo/baremetal/main.c``:
+* the probe runs the same runner-centric flow as ``deploy/baremetal/main.c``:
   ``litenpu_open_uri("mock://") -> litenpu_runner_create ->
   litenpu_bo_alloc -> litenpu_runner_run -> litenpu_runner_run_batch_bo`` with
   raw quantized tensors and 64B-aligned BOs.
@@ -163,7 +163,7 @@ def run_baremetal_runner_probe(
         ),
         "note": (
             "Shared driver/common runner/BO static-pool path + raw quantized views, mirroring "
-            "demo/baremetal/main.c; mock_tile_exec replaces backend_baremetal hardware execution."
+            "deploy/baremetal/main.c; mock_tile_exec replaces backend_baremetal hardware execution."
         ),
     }
     try:

@@ -25,7 +25,7 @@ if str(_REPO_ROOT) not in sys.path:
 from litenpu.common import get_build_dir, get_tool_env  # noqa: E402
 from tools.check_layers import find_absolute_paths_in_text  # noqa: E402
 
-_RISCV_LINUX_DIR = _REPO_ROOT / "demo" / "riscv_linux"
+_RISCV_LINUX_DIR = _REPO_ROOT / "deploy" / "riscv_linux"
 _CONFIGS_DIR     = _RISCV_LINUX_DIR / "configs"
 _GEN_DTS_PATH    = _RISCV_LINUX_DIR / "gen_dts.py"
 
@@ -592,7 +592,7 @@ class TestD2B2ACmaDtsAndKconfig(unittest.TestCase):
                 f"{cma_cfg_path.name} must keep {disabled_sym} disabled",
             )
 
-        # Policy audit across ALL production config fragments under demo/riscv_linux/configs/
+        # Policy audit across ALL production config fragments under deploy/riscv_linux/configs/
         forbidden_prefixes = (
             "CONFIG_DRM",
             "CONFIG_MEDIA_SUPPORT",
@@ -648,10 +648,10 @@ class TestD2B2ACmaDtsAndKconfig(unittest.TestCase):
 
         # Canonical zero-hardcoded-absolute-path audit on new/modified non-baselined files
         for rel in (
-            "demo/riscv_linux/gen_dts.py",
-            "demo/riscv_linux/configs/linux_rv32_litex.config",
-            "demo/riscv_linux/configs/linux_rv32_litex_cma_dmabuf.config",
-            "demo/riscv_linux/README.md",
+            "deploy/riscv_linux/gen_dts.py",
+            "deploy/riscv_linux/configs/linux_rv32_litex.config",
+            "deploy/riscv_linux/configs/linux_rv32_litex_cma_dmabuf.config",
+            "deploy/riscv_linux/README.md",
             "test/test_d2b_2a_cma_dts_kconfig.py",
         ):
             text = (_REPO_ROOT / rel).read_text(encoding="utf-8")

@@ -8,7 +8,7 @@
 
 Consolidates:
   * Standalone public-API `liblitenpu.so` device telemetry query (decouples
-    non-LLM adapter tests from `demo/app_common/llm/`).
+    non-LLM adapter tests from `software/llm/`).
   * Race-safe shared mock driver + ORT CustomOp plugin build helper.
   * Synthetic off-the-shelf ONNX LLM builder (`q4_opset14` & `fp16_opset18`).
   * Minimal self-contained HuggingFace BPE tokenizer writer for offline tests.
@@ -287,7 +287,7 @@ def build_synthetic_onnx_llm(
     import onnx
     from onnx import TensorProto, helper, numpy_helper
 
-    from litenpu.demo.app_common.llm.llm_common import (
+    from litenpu.software.llm.llm_common import (
         pack_ort_u4_zero_points,
         quantize_w4_group_asym,
     )

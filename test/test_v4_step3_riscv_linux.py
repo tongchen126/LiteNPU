@@ -31,8 +31,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from litenpu.common import get_build_dir, get_tool_env  # noqa: E402
 
-_RISCV_LINUX_DIR = _REPO_ROOT / "demo" / "riscv_linux"
-_APP_COMMON_DIR  = _REPO_ROOT / "demo" / "app_common"
+_RISCV_LINUX_DIR = _REPO_ROOT / "deploy" / "riscv_linux"
+_SOFTWARE_DIR    = _REPO_ROOT / "software"
 _DRIVER_DIR      = _REPO_ROOT / "driver"
 
 
@@ -464,8 +464,8 @@ class TestStep3RISCVLinux(unittest.TestCase):
             text=True,
         )
 
-        # Build demo_post from demo/app_common/post_linux/post_linux_main.c using ONLY -I driver/include + -llitenpu
-        demo_post_bin = sw_dir / "demo_post"
+        # Build litenpu_post from software/post_linux/post_linux_main.c using ONLY -I driver/include + -llitenpu
+        post_bin = sw_dir / "litenpu_post"
         subprocess.run(
             [
                 cc,
@@ -481,14 +481,14 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 "-Wextra",
                 "-Werror",
                 f"-I{_DRIVER_DIR / 'include'}",
-                str(_APP_COMMON_DIR / "post_linux" / "post_linux_main.c"),
+                str(_SOFTWARE_DIR / "post_linux" / "post_linux_main.c"),
                 f"-L{sw_dir}",
                 "-Wl,-rpath,$ORIGIN",
                 "-llitenpu",
                 "-pthread",
                 "-lm",
                 "-o",
-                str(demo_post_bin),
+                str(post_bin),
             ],
             check=True,
             capture_output=True,
@@ -547,10 +547,10 @@ class TestStep3RISCVLinux(unittest.TestCase):
             f"Missing public symbols in liblitenpu.so: {allowed_public_syms - exported_syms}",
         )
 
-        # Assert litenpu_diag and demo_post are dynamically linked against liblitenpu.so
+        # Assert litenpu_diag and litenpu_post are dynamically linked against liblitenpu.so
         readelf_bin = shutil.which("readelf")
         if readelf_bin is not None:
-            for bin_check in (sw_dir / "litenpu_diag", demo_post_bin):
+            for bin_check in (sw_dir / "litenpu_diag", post_bin):
                 rd_proc = subprocess.run(
                     [readelf_bin, "-d", str(bin_check)],
                     capture_output=True,
@@ -567,7 +567,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
             )
             self.assertIn("liblitenpu.so", ldd_proc.stdout)
 
-        # Build demo_riscv_linux dynamically against liblitenpu.so
+        # Build litenpu_demo, litenpu_post, and litenpu_monitor dynamically against liblitenpu.so
         subprocess.run(
             [
                 "make",
@@ -614,7 +614,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
 
         for uri, expected_cores in (("mock://", 1), ("mock://?cores=2", 2)):
             proc = subprocess.run(
-                [str(demo_post_bin), "--uri", uri, "--post-dir", str(post_dir), "--perf", "off"],
+                [str(post_bin), "--uri", uri, "--post-dir", str(post_dir), "--perf", "off"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -625,7 +625,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
             self.assertEqual(
                 proc.returncode,
                 0,
-                f"demo_post uri={uri} failed (rc={proc.returncode}):\n{combined}",
+                f"litenpu_post uri={uri} failed (rc={proc.returncode}):\n{combined}",
             )
             self.assertIn(f"[POST] device mock uri={uri} cores={expected_cores}", combined)
             for name, expected_checked in per_workload_checked.items():
@@ -636,13 +636,13 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 )
                 self.assertIsNotNone(
                     match,
-                    f"demo_post uri={uri} missing 0-ULP PASS line for {name}:\n{combined}",
+                    f"litenpu_post uri={uri} missing 0-ULP PASS line for {name}:\n{combined}",
                 )
                 assert match is not None
                 self.assertEqual(
                     int(match.group(1)),
                     expected_checked,
-                    f"demo_post uri={uri} checked bytes mismatch for {name}",
+                    f"litenpu_post uri={uri} checked bytes mismatch for {name}",
                 )
             self.assertIn(
                 f"[POST] summary passed={len(func_entries)} skipped=0 failed=0 "
@@ -666,11 +666,11 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertIn("cores=2", diag_proc.stdout)
         self.assertIn("[MEMTEST] PASS:", diag_proc.stdout)
 
-        # Run demo_riscv_linux on a v6 model bundle (--zero-copy, --user-buf, --batch, --async).
+        # Run litenpu_demo on a v6 model bundle (--zero-copy, --user-buf, --batch, --async).
         pkg_path, samples_path = _build_v6_gemm_pkg_and_samples(
             self._work_root / "v6_demo_bundle", num_samples=4
         )
-        demo_bin = sw_dir / "demo_riscv_linux"
+        demo_bin = sw_dir / "litenpu_demo"
         gemm_num_samples, _g_in, _g_out, _g_in_bytes, gemm_out_bytes = _lnsm_io_bytes(samples_path)
         batch_n = 4
         iters_n = 4
@@ -748,7 +748,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
             )
             _assert_demo_pass(
                 dproc,
-                f"demo_riscv_linux {' '.join(extra_args)}",
+                f"litenpu_demo {' '.join(extra_args)}",
                 expected_samples,
                 expected_samples * gemm_out_bytes,
             )
@@ -776,7 +776,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertEqual(
             cpu_proc.returncode,
             0,
-            f"demo_riscv_linux --cpu-only failed (rc={cpu_proc.returncode}):\n{cpu_combined}",
+            f"litenpu_demo --cpu-only failed (rc={cpu_proc.returncode}):\n{cpu_combined}",
         )
         self.assertIn("cpu_only=on", cpu_combined)
         self.assertIn("RESULT: PASS (0-ULP)", cpu_combined)
@@ -797,7 +797,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertNotEqual(conflict_proc.returncode, 0)
         self.assertIn("mutually exclusive", conflict_proc.stderr)
 
-        # Also run demo_riscv_linux against a prepare_model_bundle CNN v6 package.
+        # Also run litenpu_demo against a prepare_model_bundle CNN v6 package.
         prep = _load_prepare_model_bundle()
         cnn_dir = self._work_root / "asan_cnn_bundle"
         cnn_dir.mkdir(parents=True, exist_ok=True)
@@ -833,7 +833,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
         )
         _assert_demo_pass(
             cproc,
-            "CNN demo_riscv_linux",
+            "CNN litenpu_demo",
             cnn_num_samples,
             cnn_num_samples * cnn_out_bytes,
         )
@@ -871,15 +871,15 @@ class TestStep3RISCVLinux(unittest.TestCase):
     def test_05_build_sh_help_skip_linux_smoke_and_no_hardcoded_paths(self) -> None:
         build_sh = _RISCV_LINUX_DIR / "build.sh"
         sys_sh   = _RISCV_LINUX_DIR / "build_system_images.sh"
-        self.assertTrue(os.access(build_sh, os.X_OK), "demo/riscv_linux/build.sh must be +x")
-        self.assertTrue(os.access(sys_sh, os.X_OK), "demo/riscv_linux/build_system_images.sh must be +x")
+        self.assertTrue(os.access(build_sh, os.X_OK), "deploy/riscv_linux/build.sh must be +x")
+        self.assertTrue(os.access(sys_sh, os.X_OK), "deploy/riscv_linux/build_system_images.sh must be +x")
         self.assertTrue(
             os.access(_RISCV_LINUX_DIR / "prepare_post_packages.py", os.X_OK),
-            "demo/riscv_linux/prepare_post_packages.py must be +x",
+            "deploy/riscv_linux/prepare_post_packages.py must be +x",
         )
         self.assertTrue(
             os.access(_RISCV_LINUX_DIR / "rootfs_overlay" / "init", os.X_OK),
-            "demo/riscv_linux/rootfs_overlay/init must be +x",
+            "deploy/riscv_linux/rootfs_overlay/init must be +x",
         )
 
         tool_env = get_tool_env(include_vivado=False)
@@ -933,7 +933,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
             0,
             f"build.sh --skip-linux-image smoke failed:\n{smoke_proc.stdout}\n{smoke_proc.stderr}",
         )
-        for name in ("liblitenpu.so", "liblitenpu.a", "litenpu_diag", "demo_post", "demo_riscv_linux"):
+        for name in ("liblitenpu.so", "liblitenpu.a", "litenpu_diag", "litenpu_post", "litenpu_demo", "litenpu_monitor"):
             self.assertTrue((out_dir / name).is_file(), f"Missing {name} in {out_dir}")
         self.assertTrue((out_dir / "post" / "manifest.txt").is_file(), f"Missing post/manifest.txt in {out_dir}")
 
@@ -942,16 +942,16 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertIn('cp -f "${REPO_ROOT}/driver/include/litenpu.h" "${ROOTFS_DIR}/usr/include/litenpu/"', build_sh_text)
         self.assertIn("${ROOTFS_DIR}/usr/share/litenpu/post", build_sh_text)
 
-        # Zero hardcoded host paths across demo/riscv_linux/ and shared demo/app_common/ userspace apps
+        # Zero hardcoded host paths across deploy/riscv_linux/ and shared software/ userspace apps
         host_files = [
             _RISCV_LINUX_DIR / "build.sh",
             _RISCV_LINUX_DIR / "build_system_images.sh",
             _RISCV_LINUX_DIR / "gen_dts.py",
             _RISCV_LINUX_DIR / "prepare_model_bundle.py",
             _RISCV_LINUX_DIR / "prepare_post_packages.py",
-            _APP_COMMON_DIR / "demo_linux" / "demo_linux_main.c",
-            _APP_COMMON_DIR / "post_linux" / "post_linux_main.c",
-            _APP_COMMON_DIR / "post_host" / "post_host_main.c",
+            _SOFTWARE_DIR / "demo_linux" / "demo_linux_main.c",
+            _SOFTWARE_DIR / "post_linux" / "post_linux_main.c",
+            _SOFTWARE_DIR / "post_host" / "post_host_main.c",
             _RISCV_LINUX_DIR / "Makefile",
             _RISCV_LINUX_DIR / "README.md",
             _RISCV_LINUX_DIR / "configs" / "linux_rv32_litex.config",
@@ -962,7 +962,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
             ("host /tmp/", re.compile(r"(?<![A-Za-z0-9_}${])/tmp/")),
             (
                 "host /usr/bin/",
-                re.compile(r"(?<![A-Za-z0-9_}${])/usr/bin/(?!env\b|demo_post\b|litenpu_diag\b|demo_riscv_linux\b)"),
+                re.compile(r"(?<![A-Za-z0-9_}${])/usr/bin/(?!env\b|litenpu_post\b|litenpu_diag\b|litenpu_demo\b|litenpu_monitor\b)"),
             ),
         ]
         for fpath in host_files:
@@ -973,14 +973,14 @@ class TestStep3RISCVLinux(unittest.TestCase):
                     m,
                     f"Hardcoded {label} path '{m.group(0) if m else ''}' found in {fpath.relative_to(_REPO_ROOT)}",
                 )
-        # Platform directories keep only build assets/docs; all userspace program sources live in app_common.
-        self.assertTrue((_REPO_ROOT / "demo" / "pcie_linux" / "README.md").exists())
-        self.assertTrue((_REPO_ROOT / "demo" / "zynq_linux" / "README.md").exists())
+        # Platform directories keep only build assets/docs; all userspace program sources live in software/.
+        self.assertTrue((_REPO_ROOT / "deploy" / "pcie_linux" / "README.md").exists())
+        self.assertTrue((_REPO_ROOT / "deploy" / "zynq_linux" / "README.md").exists())
         self.assertFalse((_RISCV_LINUX_DIR / "demo_riscv_linux.c").exists())
         self.assertFalse((_RISCV_LINUX_DIR / "post_linux_main.c").exists())
-        self.assertTrue((_APP_COMMON_DIR / "demo_linux" / "demo_linux_main.c").is_file())
-        self.assertTrue((_APP_COMMON_DIR / "post_linux" / "post_linux_main.c").is_file())
-        self.assertTrue((_APP_COMMON_DIR / "post_host" / "post_host_main.c").is_file())
+        self.assertTrue((_SOFTWARE_DIR / "demo_linux" / "demo_linux_main.c").is_file())
+        self.assertTrue((_SOFTWARE_DIR / "post_linux" / "post_linux_main.c").is_file())
+        self.assertTrue((_SOFTWARE_DIR / "post_host" / "post_host_main.c").is_file())
 
 
 if __name__ == "__main__":

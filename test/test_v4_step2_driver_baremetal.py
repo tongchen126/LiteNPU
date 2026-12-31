@@ -1159,7 +1159,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         int_dir = Path(get_driver_internal_include_dir())
         com_dir = Path(get_driver_common_dir())
         bak_dir = Path(get_driver_backends_dir())
-        suite_dir = _REPO_ROOT / "demo" / "app_common"
+        suite_dir = _REPO_ROOT / "software"
 
         mock_dir = self._work_root / "mock_harness"
         mock_dir.mkdir(parents=True, exist_ok=True)
@@ -1331,7 +1331,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
 
         # 1) Run Mode 3b CPU-less Wishbone Master doorbell --sim (< 600 cycles, 0-ULP)
         # and bare-metal 2-core demo bundle build concurrently.
-        doorbell_py = _REPO_ROOT / "demo" / "baremetal" / "hw_wishbone_doorbell_demo.py"
+        doorbell_py = _REPO_ROOT / "deploy" / "baremetal" / "hw_wishbone_doorbell_demo.py"
         soc_dir = self._work_root / "soc_2c"
         target_py = _REPO_ROOT / "targets" / "xc7k70t_litenpu_baremetal.py"
         elab_proc = subprocess.run(
@@ -1361,7 +1361,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         )
 
         bundle_dir = self._work_root / "bm_bundle"
-        build_sh = _REPO_ROOT / "demo" / "baremetal" / "build.sh"
+        build_sh = _REPO_ROOT / "deploy" / "baremetal" / "build.sh"
         bm_env = dict(env)
         bm_env.setdefault("MAKEFLAGS", f"-j{os.cpu_count() or 4}")
 
@@ -1410,7 +1410,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         self.assertEqual(
             bm_proc.returncode,
             0,
-            f"demo/baremetal/build.sh failed:\nSTDOUT:\n{bm_proc.stdout}\nSTDERR:\n{bm_proc.stderr}",
+            f"deploy/baremetal/build.sh failed:\nSTDOUT:\n{bm_proc.stdout}\nSTDERR:\n{bm_proc.stderr}",
         )
 
         demo_bin = bundle_dir / "demo_baremetal.bin"
@@ -1540,7 +1540,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         )
         self.assertEqual(comp_s.returncode, 0, f"probe_start.S compile failed:\n{comp_s.stderr}")
         elf_path = probe_dir / "probe.elf"
-        linker_ld = _REPO_ROOT / "demo" / "baremetal" / "linker.ld"
+        linker_ld = _REPO_ROOT / "deploy" / "baremetal" / "linker.ld"
         link = subprocess.run(
             [
                 rv_gcc, *common, "-nostdlib", "-nodefaultlibs", "-no-pie",
@@ -1719,7 +1719,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         )
         self.assertEqual(comp_s.returncode, 0, f"guard_start.S compile failed:\n{comp_s.stderr}")
         elf_path = probe_dir / "guard_probe.elf"
-        linker_ld = _REPO_ROOT / "demo" / "baremetal" / "linker.ld"
+        linker_ld = _REPO_ROOT / "deploy" / "baremetal" / "linker.ld"
         link = subprocess.run(
             [
                 rv_gcc, *common, "-nostdlib", "-nodefaultlibs", "-no-pie",

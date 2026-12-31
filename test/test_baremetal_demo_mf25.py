@@ -20,9 +20,9 @@ from litenpu.common import get_build_dir, get_tool_env
 from tools import check_layers as cl
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_MAIN_C = _REPO_ROOT / "demo" / "baremetal" / "main.c"
-_BUILD_SH = _REPO_ROOT / "demo" / "baremetal" / "build.sh"
-_SUITE_C = _REPO_ROOT / "demo" / "app_common" / "litenpu_demo_suite.c"
+_MAIN_C = _REPO_ROOT / "deploy" / "baremetal" / "main.c"
+_BUILD_SH = _REPO_ROOT / "deploy" / "baremetal" / "build.sh"
+_SUITE_C = _REPO_ROOT / "software" / "litenpu_demo_suite.c"
 
 _STUB_CSR_H = r"""#ifndef STUB_CSR_H
 #define STUB_CSR_H
@@ -970,7 +970,7 @@ def _include_flags(stub_dir: Path) -> list[str]:
         "-I", str(_REPO_ROOT / "driver" / "include"),
         "-I", str(_REPO_ROOT / "driver" / "include" / "internal"),
         "-I", str(_REPO_ROOT / "driver" / "common"),
-        "-I", str(_REPO_ROOT / "demo" / "app_common"),
+        "-I", str(_REPO_ROOT / "software"),
     ]
 
 
@@ -1025,7 +1025,7 @@ class TestBaremetalDemoMf25(unittest.TestCase):
         probe_c = self._work / f"{name}.c"
         probe_bin = self._work / name
         probe_c.write_text(
-            '#define main demo_firmware_main\n#include "demo/baremetal/main.c"\n'
+            '#define main demo_firmware_main\n#include "deploy/baremetal/main.c"\n'
             + _PROBE_TAIL,
             encoding="utf-8",
         )

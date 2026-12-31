@@ -24,7 +24,7 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
   - `driver/kernel/core/` and `driver/kernel/bus/` do not include user-space
     backend/common runner/session/compiler/adapter code (shared minimal BO/scheduler
     contract allowed).
-  - production/demo/adapters/deploy/bench/tools/compiler/driver/core/targets/software/
+  - production/adapters/deploy/bench/tools/compiler/driver/core/targets/software/
     frontend/soc source, build, and Markdown files (`docs/*.md`, root `README.md`/`AGENTS.md`,
     package README Markdown, `test/README.md`) must not reference removed legacy LXSL/direct
     surfaces (`LXSL`, `legacy_lxsl`, `software/src`, `litenpu_scheduler_fw`/`scheduler_fw`,
@@ -33,7 +33,7 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
     symbols), or removed legacy helper names; no transitional helper exemptions are
     permitted. Historical `doc/` and test code/fixtures stay outside this scan; legitimate
     Vivado `xsim` simulator tool-name prose remains allowed.
-  - production/demo/adapters/deploy/bench/tools/compiler/driver source, Markdown docs, and
+  - production/adapters/deploy/bench/tools/compiler/driver source, Markdown docs, and
     help text must not reference removed legacy URI aliases (`npu_dev://`, `soc://`,
     `litex://`); canonical schemes are `npu://`, `baremetal://`, and test-only opt-in
     `mock://`.
@@ -147,7 +147,7 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
 * Phase 6 single-emitter / descriptor-contract / kernel guard rules:
   - `litenpu_emit_*` C op->`HWTileDesc` emitter definitions, declarations, and calls
     are forbidden outside the sole compiler emitter `compiler/plan_emitter.py`
-    (source scan covers `driver/`, `demo/`, `test/`, and other production packages;
+    (source scan covers `driver/`, `software/`, `deploy/`, `test/`, and other production packages;
     historical docs/build artifacts excluded);
   - hand-written mirrored `HWTileDesc` bitfield/field constants, opcode encoders,
     literal bitfield extraction/composition, and duplicate descriptor packers are
@@ -392,7 +392,7 @@ RULE_NAMES = frozenset({
 
 TOP_LEVEL_PACKAGES = frozenset({
     "compiler", "core", "soc", "software", "driver", "frontend", "adapters",
-    "targets", "deploy", "bench", "test", "demo", "tools",
+    "targets", "deploy", "bench", "test", "tools",
 })
 
 COMPILER_FORBIDDEN_PREFIXES = (
@@ -634,12 +634,12 @@ TARGETS_FORBIDDEN_DEPENDENCY_PREFIXES = (
 
 PRODUCTION_DIRS = frozenset({
     "compiler", "core", "soc", "software", "driver", "frontend", "adapters",
-    "targets", "deploy", "bench", "demo",
+    "targets", "deploy", "bench",
 })
 
 TARGETS_SCAN_DIRS = frozenset({
     "compiler", "core", "soc", "software", "driver", "frontend", "adapters",
-    "demo", "deploy", "bench", "test",
+    "deploy", "bench", "test",
 })
 
 # Fixed header/API sets used in addition to dynamically discovered internal headers.
@@ -911,7 +911,7 @@ _LEGACY_URI_ALIAS_RE = re.compile(
 )
 _LEGACY_SCAN_PREFIXES = (
     "compiler/", "core/", "soc/", "software/", "driver/", "frontend/",
-    "adapters/", "targets/", "deploy/", "bench/", "demo/", "tools/",
+    "adapters/", "targets/", "deploy/", "bench/", "tools/",
     "firmware/",
 )
 _LEGACY_SCAN_ROOT_FILES = frozenset({
@@ -2456,7 +2456,7 @@ PHASE3A_LAYOUT_PYTHON_MODULE_NAME_PREFIXES = ("layout", "lp_layout")
 
 _PHASE3A_SOURCE_SCAN_PREFIXES = (
     "compiler/", "core/", "soc/", "software/", "driver/", "frontend/",
-    "adapters/", "targets/", "deploy/", "bench/", "demo/",
+    "adapters/", "targets/", "deploy/", "bench/",
     "test/harness/", "tools/",
 )
 _PHASE3A_SOURCE_SCAN_SUFFIXES = frozenset({
@@ -2576,7 +2576,7 @@ _OVERLAP_FALSE_RE = re.compile(
 
 _PHASE4_V6_ONLY_SCAN_PREFIXES = (
     "compiler/", "core/", "soc/", "software/", "driver/", "frontend/",
-    "adapters/", "targets/", "deploy/", "bench/", "demo/", "tools/",
+    "adapters/", "targets/", "deploy/", "bench/", "tools/",
     "spec/", "firmware/",
 )
 _PHASE4_V6_ONLY_ROOT_FILES = frozenset({
@@ -5205,7 +5205,7 @@ def scan_phase4_v6_only_references(
 _DESC_EMITTER_OWNER_REL = "compiler/plan_emitter.py"
 _DESC_EMITTER_TOKEN_RE = re.compile(r"\blitenpu_emit_[A-Za-z0-9_]*\b")
 _DESC_EMITTER_SCAN_PREFIXES = (
-    "compiler/", "driver/", "demo/", "test/", "adapters/", "bench/", "deploy/",
+    "compiler/", "driver/", "test/", "adapters/", "bench/", "deploy/",
     "soc/", "frontend/", "software/", "tools/", "core/", "targets/",
 )
 _DESC_EMITTER_SOURCE_SUFFIXES = frozenset({
@@ -5238,10 +5238,10 @@ _HWD_FROZEN_PUBLIC_EXEMPT_RELS = frozenset({
 # Legacy standalone bare-metal Wishbone feeder simulation demo (hand-packs a micro-tile
 # only for its self-contained RTL simulation; not a runtime/backend/compiler path).
 _HWD_LEGACY_DEMO_EXEMPT_RELS = frozenset({
-    "demo/baremetal/fpga_img_batch_feeder.py",
+    "deploy/baremetal/fpga_img_batch_feeder.py",
 })
 _HWD_DESC_MIRROR_SCAN_PREFIXES = (
-    "compiler/", "driver/", "demo/", "adapters/", "soc/", "frontend/",
+    "compiler/", "driver/", "adapters/", "soc/", "frontend/",
     "deploy/", "bench/", "tools/", "software/", "core/",
 )
 _HWD_DESC_SOURCE_SUFFIXES = frozenset({

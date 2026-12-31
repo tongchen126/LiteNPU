@@ -13,9 +13,9 @@ Verifies:
      asserting 0-ULP exact equality against `GoldenTileEmulator`.
   2. Realistic mini-LLM decoder ONNX graph (embedding + RMSNorm/Cast wrapper + sibling W4
      `MatMulNBits` QKV/MLP islands + stateful KV-cache attention + residual adds + LM head)
-     rewritten via `demo/app_common/llm/rewrite_onnx_llm_litenpu.py` into `custom_op`,
+     rewritten via `software/llm/rewrite_onnx_llm_litenpu.py` into `custom_op`,
      `epcontext (embed_mode=1)`, and `epcontext (embed_mode=0)` and executed through
-     `demo/app_common/llm/run_ort_llm_litenpu.py` (`LitenpuOrtRunner`) with 0-ULP parity across
+     `software/llm/run_ort_llm_litenpu.py` (`LitenpuOrtRunner`) with 0-ULP parity across
      prefill (`M=8`), decode (`M=1`), greedy `generate()`, and `--ort-profile`.
   3. Default `custom_op` non-regression across `run_ort_litenpu.py` and `run_ort_llm_litenpu.py`,
      plus simultaneous CustomOp + Plugin EP dual-export coexistence from `liblitenpu_ort_ep.so`.
@@ -54,8 +54,8 @@ from litenpu.adapters.onnxruntime import ep_context, ep_partitioner, run_ort_lit
 from litenpu.common import HWFeature, HardwareConfig, get_build_dir
 from litenpu.compiler import compile_onnx_to_package
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.demo.app_common.llm import rewrite_onnx_llm_litenpu, run_ort_llm_litenpu
-from litenpu.demo.app_common.llm.llm_common import (
+from litenpu.software.llm import rewrite_onnx_llm_litenpu, run_ort_llm_litenpu
+from litenpu.software.llm.llm_common import (
     pack_ort_u4_zero_points,
     quantize_w4_group_asym,
 )
@@ -1500,7 +1500,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
 import ctypes, json, sys
 from pathlib import Path
 import numpy as np
-from litenpu.demo.app_common.llm import run_ort_llm_litenpu
+from litenpu.software.llm import run_ort_llm_litenpu
 
 custom_so, ep_so, b_custom, b_ep, prof_dir = sys.argv[1:6]
 lib = ctypes.CDLL(None)

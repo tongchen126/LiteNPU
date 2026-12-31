@@ -131,13 +131,20 @@ LiteNPU/                                    # Package root (`import litenpu`)
 ├── frontend/                               # [U5] `litenpu.frontend`: 2D strided `TensorDMA`
 │   ├── __init__.py
 │   └── dma.py
-├── software/                               # [U6] `litenpu.software`: retained production headers & PCIe boot ROM (`get_include_dir()` / `get_boot_rom_dir()`)
+├── software/                               # [U6] `litenpu.software`: production headers, PCIe boot ROM (`get_include_dir()` / `get_boot_rom_dir()`), and shared userspace apps
 │   ├── __init__.py
 │   ├── include/                            # Retained production ABI/HAL headers (`litenpu_abi.h`, `litenpu_hal.h`)
-│   └── pcie_boot_rom/                      # Freestanding RV32 PCIe DDR2 calibration & CommandRing v2 self-test ROM (production)
+│   ├── pcie_boot_rom/                      # Freestanding RV32 PCIe DDR2 calibration & CommandRing v2 self-test ROM (production)
+│   ├── demo_linux/                         # Shared Linux inference runner (`demo_linux_main.c` -> `litenpu_demo`)
+│   ├── post_linux/                         # Shared dynamic Linux POST (`post_linux_main.c` -> `litenpu_post`)
+│   ├── post_host/                          # Static/BIOS-style host POST (`post_host_main.c` -> `demo_post`)
+│   ├── monitor/                            # Live telemetry monitor (`litenpu_monitor_main.c` -> `litenpu_monitor`)
+│   ├── inference/                          # Python video inference & live GUI demos (`onnx/`, `et/`, `library/`)
+│   ├── llm/                                # Userspace W4A8 LLM export, rewrite, ORT/GenAI runners & multi-turn chat
+│   ├── gen_demo_models.py                  # Build-time `generated_demo_pkgs.h` generator for POST suite
+│   └── litenpu_demo_suite.{c,h}            # Shared POST workload suite
 ├── adapters/                               # `litenpu.adapters`: ORT/ET thin C/C++ adapters; shared pure header-only IO helpers in `common/litenpu_adapter_io.h`
 ├── driver/                                 # `litenpu.driver`: Unified C driver & hardware backends
-├── demo/                                   # `litenpu.demo`: Multi-platform demos & `litenpu_demo_suite`
 ├── soc/                                    # [U7] `litenpu.soc`: `LiteNPUCore` & `add_litenpu(soc)`
 │   ├── __init__.py
 │   └── integration.py
@@ -151,11 +158,16 @@ LiteNPU/                                    # Package root (`import litenpu`)
 │   ├── rk_xcku5p_litenpu_pcie.py           # AliExpress RK-XCKU5P PCIe Gen3/Gen2 x4 DMA/MMIO bridge target
 │   ├── rk_xcku5p_litenpu_riscv_linux.py    # AliExpress RK-XCKU5P Linux-capable RISC-V SoC target
 │   └── zynq_litenpu_axi.py                 # Zynq PS/PL AXI integration target
-├── deploy/                                 # [U7] Core FPGA build, deployment bundler & host transport scripts
+├── deploy/                                 # [U7] Deployment tooling (`build_hw.py`, `bundle.py`, `transport.py`, `pcie_reload.sh`) & target runtime/OS packages
 │   ├── __init__.py
+│   ├── README.md                           # Platform deployment matrix & shared userspace program layout
 │   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`: bitstream + BIOS + optional boot ROM + hw_manifest.json builder
 │   ├── bundle.py                           # [File 2] `python3 deploy/bundle.py`: production deployment bundle builder
-│   └── transport.py                        # `python3 deploy/transport.py`: SFL/JTAG/UART debug transport & manual bring-up helpers
+│   ├── transport.py                        # `python3 deploy/transport.py`: SFL/JTAG/UART debug transport & manual bring-up helpers
+│   ├── pcie_linux/                         # Linux host PCIe build scripts, Makefile, `run_onnx.py` & guide
+│   ├── riscv_linux/                        # RISC-V soft-core Linux image builder, DTS/rootfs overlay & guide
+│   ├── baremetal/                          # Freestanding VexRiscv bare-metal firmware, Wishbone batch feeder & guide
+│   └── zynq_linux/                         # Zynq / ZynqMP AXI4 export build script & guide
 ├── bench/                                  # [U7] Modular benchmark, profiler & Level 1–3 model suite (`bench/README.md`)
 │   ├── __init__.py
 │   ├── README.md                           # `bench/` subpackage guide, Level 1–3 model zoo & CLI commands
@@ -190,7 +202,7 @@ LiteNPU/                                    # Package root (`import litenpu`)
 1. **LiteX Style** (upstream `litex/doc/{coding_style.md,architectural_style.md}`):
    - BSD-2-Clause header, `# Section ---` banners, `# # #` separator inside `LiteXModule.__init__`, named `CSRField` descriptions, explicit bit-widths on sums/shifts/products, and zero combinational `sink.ready <- sink.valid` loops.
 2. **Board Target Decoupling**:
-   - Never `import` anything from `targets/` inside `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `driver/`, `demo/`, `deploy/`, `bench/`, or `test/`. Always pass the LiteX build `--output-dir` (`csr.csv` / `hw_manifest.json`) between stages.
+   - Never `import` anything from `targets/` inside `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `driver/`, `deploy/`, `bench/`, or `test/`. Always pass the LiteX build `--output-dir` (`csr.csv` / `hw_manifest.json`) between stages.
 3. **Test Runner & Reusable Verification Harness** (see [`test/README.md`](./test/README.md) for full details & Stage B usage):
    ```sh
    source env.sh

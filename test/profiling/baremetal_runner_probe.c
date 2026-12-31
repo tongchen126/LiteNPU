@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Host mock-backend probe for the CURRENT bare-metal main path
- * (`demo/baremetal/main.c` + shared `driver/common` + `LITENPU_PROFILE_BAREMETAL=1`).
+ * (`deploy/baremetal/main.c` + shared `driver/common` + `LITENPU_PROFILE_BAREMETAL=1`).
  *
  * This binary is compiled WITHOUT `driver/backends/linux_platform.c` or
  * `linux_file_io.c` and with `-DLITENPU_PROFILE_BAREMETAL=1`, so:
@@ -16,7 +16,7 @@
  *   - the real in-tree `driver/backends/backend_mock.c` + `mock_tile_exec.c`
  *     stand in for `backend_baremetal.c` (no MMIO / CSR / FPGA required).
  *
- * It exercises the same runner-centric flow as `demo/baremetal/main.c`:
+ * It exercises the same runner-centric flow as `deploy/baremetal/main.c`:
  *   open device -> runner_create -> BO alloc -> runner_run (raw quantized views)
  *   -> runner_run_batch_bo (raw batch BO path).
  * Output JSON is emitted on stdout; all timings are host wall-clock only.
@@ -358,7 +358,7 @@ int main(int argc, char **argv)
                 bo_sync_rc |= litenpu_bo_sync(dev, out_bo, LITENPU_SYNC_FROM_DEV);
                 bo_sync_ns += bp_now_ns() - t0;
 
-                /* Batch BO path (like demo/baremetal Phase 3 WB batch loop). */
+                /* Batch BO path (like deploy/baremetal Phase 3 WB batch loop). */
                 in_frame_stride  = (uint32_t)((in_bytes + 63u) & ~63u);
                 out_frame_stride = (uint32_t)((out_bytes + 63u) & ~63u);
                 uint32_t batch_in_alloc  = batch_size * in_frame_stride;

@@ -59,8 +59,8 @@ from litenpu.adapters.onnxruntime import ep_context, ep_partitioner
 from litenpu.common import HWFeature, HardwareConfig, get_build_dir
 from litenpu.compiler import compile_onnx_to_package
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.demo.app_common.llm import rewrite_onnx_llm_litenpu
-from litenpu.demo.app_common.llm.llm_common import (
+from litenpu.software.llm import rewrite_onnx_llm_litenpu
+from litenpu.software.llm.llm_common import (
     pack_ort_u4_zero_points,
     quantize_w4_group_asym,
 )

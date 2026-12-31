@@ -115,7 +115,7 @@ class TestPhase6LintRules(unittest.TestCase):
 
         for rel in (
             "driver/include/internal/probe.h",
-            "demo/app_common/probe.c",
+            "software/probe.c",
             "test/c_fixtures/probe.c",
             "compiler/probe.py",
         ):
@@ -144,7 +144,7 @@ class TestPhase6LintRules(unittest.TestCase):
                 f"/* {gemm} historical comment only */\n",
             ),
             (
-                "demo/app_common/clean.py",
+                "software/clean.py",
                 f'"""Historical {gemm} docstring only."""\n',
             ),
         )
@@ -174,7 +174,7 @@ class TestPhase6LintRules(unittest.TestCase):
         pool = _emit("pool2d")
         files = {
             "driver/common/probe.c": f"void f(void) {{ {gemm}(0); }}\n",
-            "demo/app_common/probe.py": f"def g():\n    return {conv}(0)\n",
+            "software/probe.py": f"def g():\n    return {conv}(0)\n",
             "test/test_probe.py": f"{pool}(0)\n",
             "compiler/plan_emitter.py": f"# sole emitter mention {gemm}\n",
             "doc/history.md": f"Historical {gemm}\n",
@@ -192,7 +192,7 @@ class TestPhase6LintRules(unittest.TestCase):
             {v.path for v in emit_findings},
             {
                 "driver/common/probe.c",
-                "demo/app_common/probe.py",
+                "software/probe.py",
                 "test/test_probe.py",
             },
         )
@@ -410,7 +410,7 @@ class TestPhase6LintRules(unittest.TestCase):
             "software/include/litenpu_abi.h",
             "software/include/litenpu_hal.h",
             "software/pcie_boot_rom/main.c",
-            "demo/baremetal/fpga_img_batch_feeder.py",
+            "deploy/baremetal/fpga_img_batch_feeder.py",
         )
         self.assertEqual(len(gc.GENERATED_RELS), 11)
         self.assertEqual(
@@ -652,7 +652,7 @@ class TestPhase6LintRules(unittest.TestCase):
             probe_emit_c: (
                 f"void f(void) {{ {gemm}(0); }}\n"
             ),
-            "demo/app_common/probe_emit.py": (
+            "software/probe_emit.py": (
                 f"def g():\n"
                 f"    return {conv}(0)\n"
             ),
@@ -702,7 +702,7 @@ class TestPhase6LintRules(unittest.TestCase):
             {v.path for v in new_findings},
             {
                 probe_emit_c,
-                "demo/app_common/probe_emit.py",
+                "software/probe_emit.py",
                 "test/test_probe_emit.py",
                 probe_mirror_c,
                 "compiler/probe_mirror.py",

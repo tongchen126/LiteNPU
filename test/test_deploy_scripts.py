@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 
-"""Offline checks for `deploy/pcie_reload.sh` and `demo/pcie_linux/build.sh` safety logic.
+"""Offline checks for `deploy/pcie_reload.sh` and `deploy/pcie_linux/build.sh` safety logic.
 
 Every `pcie_reload.sh` run is `--dry-run` against a fixture sysfs tree (`LITENPU_SYSFS_PCI_ROOT`), except
 the "no cable" error path, which fails during argument resolution before any side effect and is still
@@ -26,7 +26,7 @@ from litenpu.common import get_build_dir
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _RELOAD_SH = _REPO_ROOT / "deploy" / "pcie_reload.sh"
-_BUILD_SH  = _REPO_ROOT / "demo" / "pcie_linux" / "build.sh"
+_BUILD_SH  = _REPO_ROOT / "deploy" / "pcie_linux" / "build.sh"
 
 _BASH = shutil.which("bash")
 
@@ -227,7 +227,7 @@ class PcieReloadScriptTests(unittest.TestCase):
 
 @unittest.skipIf(_BASH is None, "bash not available")
 class PcieLinuxBuildKmodDecisionTests(unittest.TestCase):
-    """`demo/pcie_linux/build.sh::kmod_build_decision` picks native/cross-build/cross-skip from the compiler."""
+    """`deploy/pcie_linux/build.sh::kmod_build_decision` picks native/cross-build/cross-skip from the compiler."""
 
     @classmethod
     def setUpClass(cls) -> None:

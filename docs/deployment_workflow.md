@@ -250,15 +250,15 @@ The preflight validates `bundle_manifest.json`, checks hardware capability metad
 
 ### 5.2 RISC-V Linux
 
-Build the Linux image and use `liblitenpu` (`npu://`, the sole Linux production backend; test-only `mock://` is opt-in with `LITENPU_ENABLE_MOCK_BACKEND=1`) — see [`api_software.md`](api_software.md) and [`demo/riscv_linux/README.md`](../demo/riscv_linux/README.md).
+Build the Linux image and use `liblitenpu` (`npu://`, the sole Linux production backend; test-only `mock://` is opt-in with `LITENPU_ENABLE_MOCK_BACKEND=1`) — see [`api_software.md`](api_software.md) and [`deploy/riscv_linux/README.md`](../deploy/riscv_linux/README.md).
 
 ### 5.3 PCIe host
 
-Build the PCIe target (which builds the production boot ROM from `software/pcie_boot_rom/`), load the bitstream, `insmod litenpu_npu.ko`, and open `npu://<bdf>` from host apps — see [`demo/pcie_linux/README.md`](../demo/pcie_linux/README.md).
+Build the PCIe target (which builds the production boot ROM from `software/pcie_boot_rom/`), load the bitstream, `insmod litenpu_npu.ko`, and open `npu://<bdf>` from host apps — see [`deploy/pcie_linux/README.md`](../deploy/pcie_linux/README.md).
 
 ### 5.4 Bare-metal
 
-Use the self-contained bare-metal demo flow in [`demo/baremetal/README.md`](../demo/baremetal/README.md): the demo targets build the bitstream + BIOS + freestanding `driver/` firmware and exercise the public API over `baremetal://`. Demo POST workloads are compiled into deterministic v6 packages at build/test time by `demo/app_common/gen_demo_models.py` into a generated header under `build/` (wired into `demo/baremetal/Makefile`, `demo/pcie_linux/build.sh --with-legacy-post`, and `demo/zynq_linux/build.sh`); no generated binaries/headers are committed.
+Use the self-contained bare-metal deployment flow in [`deploy/baremetal/README.md`](../deploy/baremetal/README.md): the target build generates the bitstream + BIOS + freestanding `driver/` firmware and exercises the public API over `baremetal://`. Demo POST workloads are compiled into deterministic v6 packages at build/test time by `software/gen_demo_models.py` into a generated header under `build/` (wired into `deploy/baremetal/Makefile`, `deploy/pcie_linux/build.sh --with-legacy-post`, and `deploy/zynq_linux/build.sh`); no generated binaries/headers are committed.
 
 ---
 

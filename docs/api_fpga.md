@@ -783,7 +783,7 @@ expected feature/dtype masks from the canonical `features`/`supported_dtypes` ke
 | Consumer | Reads | Entry point |
 |---|---|---|
 | Compiler | `csr.csv` / `hw_manifest.json` | `compiler/cli.py --hw-dir <dir>` → `load_hw_config_from_dir()` |
-| Bare-metal demo / firmware | generated `csr.h` / `soc.h` (`LITENPU_*` macros) | `demo/baremetal/` (`driver/` public API over `baremetal://`) |
+| Bare-metal demo / firmware | generated `csr.h` / `soc.h` (`LITENPU_*` macros) | `deploy/baremetal/` (`driver/` public API over `baremetal://`) |
 | Board hardware builder | target `--output-dir`, then `csr.csv` + `build_info.json` | `deploy/build_hw.py --target`/`--soc-dir` |
 | Bundle generator | `hw_manifest.json` + package | `deploy/bundle.py` |
 | Bench / transport | `hw_manifest.json`, `csr.csv` constants (`jtag_cable`, `xadc_hwmon_*`) | `bench/run_hw_test.py`, `deploy/transport.py` |
@@ -799,7 +799,7 @@ expected feature/dtype masks from the canonical `features`/`supported_dtypes` ke
 > `get_boot_rom_dir()`. Device URIs are canonical: `npu://` (Linux), `baremetal://` (bare-metal),
 > and test-only opt-in `mock://`.
 
-> **Hard rule:** `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `driver/`, `demo/`, `deploy/`,
+> **Hard rule:** `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `driver/`, `deploy/`,
 > `bench/` and `test/` never import a `targets/` module. Targets may import each other and
 > `litenpu.soc`. `test/test_soc_u7.py` statically enforces this for `import`,
 > `from … import`, `importlib.import_module` and `spec_from_file_location`.

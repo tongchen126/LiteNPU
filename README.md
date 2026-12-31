@@ -66,10 +66,10 @@ Each demo ships a `build.sh` covering bitstream, model package, and runtime arti
 
 | Scenario | Entry point | Summary |
 |---|---|---|
-| **Bare-metal FPGA SoC** | [`demo/baremetal`](demo/baremetal/README.md) | Freestanding C99 runtime (`baremetal://`) on VexRiscv with optional RTL batch feeder. |
-| **RISC-V Linux on FPGA** | [`demo/riscv_linux`](demo/riscv_linux/README.md) | VexRiscv-SMP running Linux with `litenpu_npu.ko` (`npu://`), `liblitenpu.so`, and framework adapters. |
-| **Linux host over PCIe** | [`demo/pcie_linux`](demo/pcie_linux/README.md) | Host x86/ARM over LitePCIe DMA/MSI, boot ROM (`0x4c4e5052` handshake), and `litenpu_npu.ko` (64 KiB BAR0 window). |
-| **Zynq / AXI IP export** | [`demo/zynq_linux/build.sh`](demo/zynq_linux/build.sh) | Standalone AXI4 Verilog IP export plus static `liblitenpu.a` ([`demo/README.md`](demo/README.md)). |
+| **Bare-metal FPGA SoC** | [`deploy/baremetal`](deploy/baremetal/README.md) | Freestanding C99 runtime (`baremetal://`) on VexRiscv with optional RTL batch feeder. |
+| **RISC-V Linux on FPGA** | [`deploy/riscv_linux`](deploy/riscv_linux/README.md) | VexRiscv-SMP running Linux with `litenpu_npu.ko` (`npu://`), `liblitenpu.so`, and framework adapters. |
+| **Linux host over PCIe** | [`deploy/pcie_linux`](deploy/pcie_linux/README.md) | Host x86/ARM over LitePCIe DMA/MSI, boot ROM (`0x4c4e5052` handshake), and `litenpu_npu.ko` (64 KiB BAR0 window). |
+| **Zynq / AXI IP export** | [`deploy/zynq_linux/build.sh`](deploy/zynq_linux/build.sh) | Standalone AXI4 Verilog IP export plus static `liblitenpu.a` ([`deploy/README.md`](deploy/README.md)). |
 | **No FPGA (host only)** | [`bench/`](bench/README.md) / [`test/`](test/README.md) | Clean-room Python `GoldenTileEmulator` and opt-in C `mock://` backend (`LITENPU_ENABLE_MOCK_BACKEND=1`). |
 
 # Getting started
@@ -131,13 +131,13 @@ python3 test/verify_harness.py --tiers ir,emulator,mockplan \
   --models micro_gemm_odd_m1 --features FULL --work-dir build/harness_run
 ```
 
-Next, open the demo matching your hardware in [`demo/`](demo/README.md) (`demo/baremetal`, `demo/riscv_linux`, `demo/pcie_linux`, or `demo/zynq_linux`) and run its `build.sh`.
+Next, open the deployment package matching your hardware in [`deploy/`](deploy/README.md) (`deploy/baremetal`, `deploy/riscv_linux`, `deploy/pcie_linux`, or `deploy/zynq_linux`) and run its `build.sh`.
 
 # Where to go next
 
 | | |
 |---|---|
-| **Run & deploy** | [Demos overview](demo/README.md), [Deployment workflow](docs/deployment_workflow.md), [Bare-metal demo](demo/baremetal/README.md), [RISC-V Linux demo](demo/riscv_linux/README.md), [PCIe Linux demo](demo/pcie_linux/README.md), [Troubleshooting](docs/deployment_workflow.md#7-troubleshooting) |
+| **Run & deploy** | [Deployment overview](deploy/README.md), [Deployment workflow](docs/deployment_workflow.md), [Bare-metal](deploy/baremetal/README.md), [RISC-V Linux](deploy/riscv_linux/README.md), [PCIe Linux](deploy/pcie_linux/README.md), [Troubleshooting](docs/deployment_workflow.md#7-troubleshooting) |
 | **Hardware & SoC** | [FPGA & SoC API](docs/api_fpga.md), [Tile engine (`core/`)](core/README.md), [SoC integration (`soc/`)](soc/README.md), [Targets & board porting](targets/README.md), [Architecture diagram](docs/arch.md) |
 | **Software & ML** | [Software & C runtime API](docs/api_software.md), [Driver & kernel module (`driver/`)](driver/README.md), [Feature compatibility matrix](docs/feature_compatibility_matrix.md), [Operator support](docs/operator_support.md) |
 | **Performance & verification** | [Performance estimation](docs/performance_estimation.md), [Profiling & RTL duty](docs/software_stack_profiling_and_rtl_duty.md), [Benchmarks & model zoo](bench/README.md), [Verification guide](docs/verification_guide.md), [Test suite (`test/`)](test/README.md) |

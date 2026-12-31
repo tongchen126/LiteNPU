@@ -8,8 +8,8 @@
 
 Primary focus is the **current bare-metal main path**:
 
-* ``demo/baremetal/main.c`` (+ ``Makefile``, ``linker.ld``, ``default_model_pkg.py``,
-  ``demo/app_common/litenpu_demo_suite.c``) — POST, model 0-ULP self-test, and
+* ``deploy/baremetal/main.c`` (+ ``Makefile``, ``linker.ld``, ``default_model_pkg.py``,
+  ``software/litenpu_demo_suite.c``) — POST, model 0-ULP self-test, and
   Wishbone batch bridge/double-buffer service loop;
 * shared ``driver/common/*.c`` with ``LITENPU_PROFILE_BAREMETAL=1`` static pools
   (runner/session/BO/job slots, raw quantized views, zero host heap);
@@ -24,7 +24,7 @@ Host-runnable hooks (no FPGA, no kernel, no full RTL simulation):
     exercising the same runner-centric flow with static bare-metal profile pools,
   * low-priority demo helper source metrics (static only; no simulation).
 
-Scope note: only the current bare-metal main path (``demo/baremetal/main.c``)
+Scope note: only the current bare-metal main path (``deploy/baremetal/main.c``)
 and shared ``driver/common`` + ``backend_baremetal.c`` stack are audited here;
 Linux-only paths are reported separately.
 """
@@ -63,7 +63,7 @@ BO_DEFAULT_SLOTS_BAREMETAL = 64
 JOB_DEFAULT_SLOTS_BAREMETAL = 32
 
 OUT_OF_SCOPE_NOTE = (
-    "Only the current bare-metal main path (`demo/baremetal/main.c`) and the shared "
+    "Only the current bare-metal main path (`deploy/baremetal/main.c`) and the shared "
     "`driver/common` + `backend_baremetal.c` stack are audited here; Linux-only paths "
     "are reported separately."
 )
@@ -237,18 +237,18 @@ def baremetal_topology() -> dict[str, Any]:
         },
         "current_baremetal_main_path": {
             "description": (
-                "Current bare-metal main: demo/baremetal/main.c + shared driver/common "
+                "Current bare-metal main: deploy/baremetal/main.c + shared driver/common "
                 "(LITENPU_PROFILE_BAREMETAL=1 static pools, raw quantized views) + "
                 "driver/backends/backend_baremetal.c; no Linux kernel driver."
             ),
             "entrypoint": [
-                "demo/baremetal/main.c",
-                "demo/baremetal/Makefile",
-                "demo/baremetal/build.sh",
-                "demo/baremetal/linker.ld",
-                "demo/baremetal/default_model_pkg.py",
-                "demo/baremetal/README.md",
-                "demo/app_common/litenpu_demo_suite.c",
+                "deploy/baremetal/main.c",
+                "deploy/baremetal/Makefile",
+                "deploy/baremetal/build.sh",
+                "deploy/baremetal/linker.ld",
+                "deploy/baremetal/default_model_pkg.py",
+                "deploy/baremetal/README.md",
+                "software/litenpu_demo_suite.c",
             ],
             "shared_common_library": shared_common,
             "backend": [
@@ -272,11 +272,11 @@ def baremetal_topology() -> dict[str, Any]:
         "demo_low_priority": {
             "description": (
                 "Low-priority reference demo/feeder helpers (not per-model inference bottlenecks); "
-                "current bare-metal main itself lives in demo/baremetal/main.c."
+                "current bare-metal main itself lives in deploy/baremetal/main.c."
             ),
             "files": [
-                "demo/baremetal/fpga_img_batch_feeder.py",
-                "demo/baremetal/hw_wishbone_doorbell_demo.py",
+                "deploy/baremetal/fpga_img_batch_feeder.py",
+                "deploy/baremetal/hw_wishbone_doorbell_demo.py",
             ],
             "priority": "low",
         },
@@ -338,12 +338,12 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
                 meta["bucket"] = k
                 file_groups[group_name].append(meta)
 
-    # --- Current bare-metal main (`demo/baremetal/main.c`) ------------------------------------
-    main_c = _read_text(root / "demo/baremetal/main.c")
-    main_make = _read_text(root / "demo/baremetal/Makefile")
-    main_linker = _read_text(root / "demo/baremetal/linker.ld")
-    main_build = _read_text(root / "demo/baremetal/build.sh")
-    demo_suite = _read_text(root / "demo/app_common/litenpu_demo_suite.c")
+    # --- Current bare-metal main (`deploy/baremetal/main.c`) ------------------------------------
+    main_c = _read_text(root / "deploy/baremetal/main.c")
+    main_make = _read_text(root / "deploy/baremetal/Makefile")
+    main_linker = _read_text(root / "deploy/baremetal/linker.ld")
+    main_build = _read_text(root / "deploy/baremetal/build.sh")
+    demo_suite = _read_text(root / "software/litenpu_demo_suite.c")
     main_clean = cl._strip_c_comments_and_strings(main_c)
     main_make_paths = _parse_makefile_paths(main_make)
     bridge_slots = 2 if ("CSR_NPU_BRIDGE_IN_BUF_ADDR1_ADDR" in main_c and "DEMO_BM_BRIDGE_SLOTS 2u" in main_c) else 1
@@ -368,7 +368,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     }
     current_main_static = {
         "files": [_file_meta(root / p) for p in topo["current_baremetal_main_path"]["entrypoint"]],
-        "main_c": _file_meta(root / "demo/baremetal/main.c"),
+        "main_c": _file_meta(root / "deploy/baremetal/main.c"),
         "makefile_paths": main_make_paths,
         "makefile_sets_profile_baremetal": "LITENPU_PROFILE_BAREMETAL=1" in main_make,
         "makefile_zero_malloc_flags": "-ffunction-sections" in main_make and "-fdata-sections" in main_make,
@@ -673,8 +673,8 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     }
 
     # --- Low-priority demo/feeder helper static metrics ----------------------------------------
-    feeder_py = _read_text(root / "demo/baremetal/fpga_img_batch_feeder.py")
-    doorbell_py = _read_text(root / "demo/baremetal/hw_wishbone_doorbell_demo.py")
+    feeder_py = _read_text(root / "deploy/baremetal/fpga_img_batch_feeder.py")
+    doorbell_py = _read_text(root / "deploy/baremetal/hw_wishbone_doorbell_demo.py")
     demo_low_priority_static = {
         "files": [_file_meta(root / p) for p in topo["demo_low_priority"]["files"]],
         "wishbone_batch_feeder_script_present": bool(feeder_py.strip()),
@@ -682,7 +682,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "demo_priority": "low",
         "note": (
             "Feeder/doorbell scripts are low-priority integration helpers; current bare-metal "
-            "main (`demo/baremetal/main.c`) is profiled above as the primary bare-metal path."
+            "main (`deploy/baremetal/main.c`) is profiled above as the primary bare-metal path."
         ),
     }
 
@@ -725,7 +725,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "out_of_scope_note": OUT_OF_SCOPE_NOTE,
         "scope_labels": {
             "linux": "Linux kernel driver + Linux-specific library + ORT/ExecuTorch runtime adapters (path_relevance=linux)",
-            "baremetal_main": "Current bare-metal main: demo/baremetal/main.c + shared driver/common + backend_baremetal.c (LITENPU_PROFILE_BAREMETAL=1)",
+            "baremetal_main": "Current bare-metal main: deploy/baremetal/main.c + shared driver/common + backend_baremetal.c (LITENPU_PROFILE_BAREMETAL=1)",
             "shared": "Compiler/lowering/package format, shared driver/common library, model artifacts",
         },
     }
@@ -1016,13 +1016,13 @@ def analyze_baremetal(
                 (
                     f"Configured L2 size={l2_bytes} B. backend_baremetal.c performs CPU D-Cache maintenance "
                     "at CPU<->DMA sync boundaries; the dual CPU D-cache + L2 flush cost and the "
-                    "demo/baremetal/main.c zero_copy_coherent disable gate apply only when CONFIG_L2_SIZE>0."
+                    "deploy/baremetal/main.c zero_copy_coherent disable gate apply only when CONFIG_L2_SIZE>0."
                 ),
                 active=l2_enabled,
             ),
             _b(
                 "baremetal_main_wishbone_bridge_doorbell_double_buffer",
-                "baremetal_only", "demo/baremetal/main.c",
+                "baremetal_only", "deploy/baremetal/main.c",
                 "Current bare-metal main Phase 3 runs a Wishbone batch bridge: 1-2 buffer ping-pong slots, "
                 "doorbell IRQ/WFI (or spin) wait, runner_run_batch_bo, WB checksum, cache syncs and completion "
                 "spin. This drives batch/zero-copy behavior on bare-metal targets.",
@@ -1038,7 +1038,7 @@ def analyze_baremetal(
             ),
             _b(
                 "baremetal_main_demo_feeder_low_priority",
-                "baremetal_only", "demo/baremetal/fpga_img_batch_feeder.py, demo/baremetal/hw_wishbone_doorbell_demo.py",
+                "baremetal_only", "deploy/baremetal/fpga_img_batch_feeder.py, deploy/baremetal/hw_wishbone_doorbell_demo.py",
                 "Reference feeder/doorbell scripts are low-priority integration helpers; host simulations are "
                 "opt-in and not part of per-model sweeps.",
                 active=False,
@@ -1092,7 +1092,7 @@ def analyze_baremetal(
         },
         "current_baremetal_main_path": {
             "uri": "baremetal://0",
-            "entrypoint": "demo/baremetal/main.c",
+            "entrypoint": "deploy/baremetal/main.c",
             "requires_kernel_driver": False,
             "uses_driver_common_runner": True,
             "uses_backend_baremetal": True,
@@ -1171,7 +1171,7 @@ def analyze_baremetal(
         "scope_note": (
             "kernel_driver + linux_specific_library are Linux-only; current bare-metal main has no kernel "
             "driver. Bare-metal attribution uses baremetal_specific_code (backend_baremetal.c / "
-            "demo/baremetal/main.c) and shared_common_library:driver/common with path_relevance=baremetal_main."
+            "deploy/baremetal/main.c) and shared_common_library:driver/common with path_relevance=baremetal_main."
         ),
     }
 

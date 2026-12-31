@@ -30,13 +30,13 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from litenpu.common import get_build_dir
-from litenpu.demo.app_common.llm.chat_common import ChatConfig, handle_chat_command
-from litenpu.demo.app_common.llm.chat_ort_litenpu import (
+from litenpu.software.llm.chat_common import ChatConfig, handle_chat_command
+from litenpu.software.llm.chat_ort_litenpu import (
     LitenpuOrtChatSession,
     OrtMultiTurnBackend,
     OrtStateSnapshot,
 )
-from litenpu.demo.app_common.llm.run_ort_llm_litenpu import (
+from litenpu.software.llm.run_ort_llm_litenpu import (
     LitenpuOrtRunner,
     build_state_specs,
     build_text_position_ids,

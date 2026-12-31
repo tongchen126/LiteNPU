@@ -40,7 +40,7 @@ and D1.5 remain cleanly decoupled):
      - Compiles with `-std=c99 -ffreestanding -march=rv32im -mabi=ilp32 -Wall -Wextra -Werror`
        in both section and non-section modes and with signed LiteX `MAIN_RAM_BASE`/`SIZE`.
      - Zero heap/libc/64-bit-division undefined symbols via `riscv64-unknown-elf-nm`.
-     - Links cleanly with `demo/baremetal/linker.ld` keeping `_fdata == _fdata_rom`.
+     - Links cleanly with `deploy/baremetal/linker.ld` keeping `_fdata == _fdata_rom`.
 """
 
 from __future__ import annotations
@@ -1115,7 +1115,7 @@ int main(void)
                     else:
                         self.assertIn("litenpu_reg_backend_mem_ext", sec_proc.stdout)
 
-        # Verify `backend_baremetal.o` links cleanly with `demo/baremetal/linker.ld`
+        # Verify `backend_baremetal.o` links cleanly with `deploy/baremetal/linker.ld`
         # (orphan RO section `litenpu_reg_backend_mem_ext` preserves `_fdata == _fdata_rom`).
         gen_dir = rv_dir / "generated"
         gen_dir.mkdir(parents=True, exist_ok=True)
@@ -1173,7 +1173,7 @@ int main(void)
         self.assertEqual(s_proc.returncode, 0, f"RV32 start.S compile failed:\n{s_proc.stderr}")
 
         elf_path = rv_dir / "rv32_bm_mem_ext.elf"
-        linker_ld = _REPO_ROOT / "demo" / "baremetal" / "linker.ld"
+        linker_ld = _REPO_ROOT / "deploy" / "baremetal" / "linker.ld"
         ld_proc = self._run([
             self.rv_gcc, *common_rv,
             "-nostdlib", "-nodefaultlibs", "-no-pie",

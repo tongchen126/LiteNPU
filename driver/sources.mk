@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Unified driver source manifest shared by `driver/Makefile`, `driver/kernel/Makefile`,
-# and `demo/baremetal/Makefile` (`demo/pcie_linux/Makefile` tracks it as a dependency).
+# and `deploy/baremetal/Makefile` (`deploy/pcie_linux/Makefile` tracks it as a dependency).
 # All paths are resolved from this manifest's own directory so `include` works from any
 # working directory or `make -C`.
 #

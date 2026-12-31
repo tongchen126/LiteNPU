@@ -46,8 +46,8 @@ import onnxruntime as ort
 
 from litenpu.bench import perf_evidence
 from litenpu.common import HardwareConfig, get_build_dir
-from litenpu.demo.app_common.inference.onnx import session as ort_session
-from litenpu.demo.app_common.llm import (
+from litenpu.software.inference.onnx import session as ort_session
+from litenpu.software.llm import (
     export_llm_litenpu,
     rewrite_onnx_llm_litenpu,
     run_ort_llm_litenpu,

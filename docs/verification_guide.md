@@ -540,14 +540,14 @@ reports under `build/refactor/verify/P6/`; no board tests):
   0-ULP and all hook allocations released. Disclosed one-time allocations remain cold staging
   256 B, lazy >16 context capacity growth 544/768 B, and one-time async slot tracking 7616 B;
   no "zero on every first call" claim is made.
-* **Demo/test v6 package migration** — `demo/app_common/gen_demo_models.py` compiles deterministic
+* **Demo/test v6 package migration** — `software/gen_demo_models.py` compiles deterministic
   small ONNX models (mlp/mc/cnn/vit/post_gemm/post_w4) into v6 packages with clean-room
   `GoldenTileEmulator` golden vectors embedded in a generated header under `build/` (never
-  committed); `demo/app_common/litenpu_demo_suite.c` executes them through
+  committed); `software/litenpu_demo_suite.c` executes them through
   `litenpu_model_load_buffer` + `litenpu_context_*`/runner APIs (no `litenpu_cmd_builder_t`/
-  `litenpu_emit_*`/raw graph submission). Build wiring: `demo/baremetal/Makefile` (plus mock
+  `litenpu_emit_*`/raw graph submission). Build wiring: `deploy/baremetal/Makefile` (plus mock
   harness fixture generation in `test/test_v4_step2_driver_baremetal.py`),
-  `demo/pcie_linux/build.sh --with-legacy-post`, `demo/zynq_linux/build.sh`; local test logs
+  `deploy/pcie_linux/build.sh --with-legacy-post`, `deploy/zynq_linux/build.sh`; local test logs
   retain 0-ULP, multi-core >4GB, fault-recovery, and >2500-descriptor ring-streaming coverage.
 * **Golden provenance** — historical single-file provenance refreezes after the Phase 6 grouped
   `IM2COL_NEEDED` change (`44a003d4…`) and later post-Phase-7 hardening (`1ebb6ee5…`; mixed
@@ -632,7 +632,7 @@ reports under `build/refactor/verify/P7/`; host-only, no board/hardware tests):
   hash BO lookup (2048 BOs ~1.16–1.21 probes/lookup), zero-size `BO_SYNC` skip, per-BO lifecycle
   unchanged at 3 ioctls + 1 mmap (disclosed), runtime/session rollback; MF-24 baremetal range-aware
   cache with full-flush fallback on current LiteX VexRiscv and optional L2 range/`flush_l2_cache`;
-  MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate, multi-IO fixes.
+  MF-25 deploy/baremetal 64B stride/BO, range sync, L2 policy, POST gate, multi-IO fixes.
 * **Measured §5.7 host/mock targets (board timing not claimed):** pure 1-seg 3 sync runs 13
   ioctl-class (1 create+3 submit+3 wait+6 sync; baseline 15); hybrid 3-seg 3 runs 39
   (3+9+9+18; baseline 45); 3-item batch cold core 9 / warm 8; real-backend cold total 19 includes

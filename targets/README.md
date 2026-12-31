@@ -150,4 +150,4 @@ python3 -m unittest test.test_targets_contract -v
 
 Treat the XC7K70T and Zynq target files as implementation examples: physical address offsets, cache policy, DMA address width, clocks, reset sequencing, and interrupt semantics must be set for the target system.
 
-For SoC API details see [`../soc/README.md`](../soc/README.md); for deployment guides see [`../demo/README.md`](../demo/README.md).
+For SoC API details see [`../soc/README.md`](../soc/README.md); for deployment guides see [`../deploy/README.md`](../deploy/README.md).

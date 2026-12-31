@@ -77,7 +77,7 @@ from litenpu.compiler.frontend_onnx import (  # noqa: E402
 from litenpu.compiler.layout_normalize import buffer_slot_space_id  # noqa: E402
 from test.harness.mock_plan_runtime import run_mock_plan  # noqa: E402
 
-_DEMO_DIR = _REPO_ROOT / "demo" / "riscv_linux"
+_DEMO_DIR = _REPO_ROOT / "deploy" / "riscv_linux"
 _WORK_DIR = Path(get_build_dir("refactor", "P5", "FIX_MIXED_ONCHIP", "test"))
 _ONCHIP_BYTES = 64 * 1024
 

@@ -22,7 +22,7 @@ files are modified; all toolkit code lives under `test/profiling/`.
 | `catalog.py` | Manifest-driven model catalog/filters (`test/onnx_models/manifest.json`), `baseline`/`sensitivity` geometry presets, and `build_hw_config()`. |
 | `structural.py` | `compile_entry()` + `profile_structure()`: compiles ONNX into a `CompiledPackage`, reports per-layer op/dtype/shape/padding/quant metadata, execution class, fallback/hybrid reasons, runner-plan segmentation, logical/padded ops, and memory footprint. |
 | `adapter_analysis.py` | Host-side ORT/ExecuTorch partitioner analysis, static boundary IO layout/FP32/copy model, static runner/session fast-path and direct-IO eligibility, and a source-pattern audit over current adapter/driver sources (`adapters/...`, `driver/common/...`). |
-| `baremetal_analysis.py` | Current bare-metal main static audit (`demo/baremetal/main.c`, shared `driver/common`, `backend_baremetal.c`), cached RV32 freestanding cross-compile/zero-heap audit, and model-level blocker/path comparison. |
+| `baremetal_analysis.py` | Current bare-metal main static audit (`deploy/baremetal/main.c`, shared `driver/common`, `backend_baremetal.c`), cached RV32 freestanding cross-compile/zero-heap audit, and model-level blocker/path comparison. |
 | `baremetal_runner_probe.py` / `.c` | Compiles and runs a host `mock://` runner/batch probe using the `driver/common` glob + `driver/sources.mk` `LITENPU_DRIVER_BACKEND_MOCK_SRCS` (no duplicated backend list) with `-DLITENPU_PROFILE_BAREMETAL=1` static pools, checking runner/batch 0-ULP output against a golden vector. |
 
 > **P10.S1 note (D8 shared C comment/string stripper):** `baremetal_analysis.py` and four test
@@ -42,7 +42,7 @@ files are modified; all toolkit code lives under `test/profiling/`.
 - **Linux production path**: kernel driver + Linux-specific library + shared
   `driver/common` session/runner + ORT/ExecuTorch adapters, canonical URI `npu://`
   (`backend_npu_dev.c`).
-- **Current bare-metal main path**: `demo/baremetal/main.c` + shared `driver/common`
+- **Current bare-metal main path**: `deploy/baremetal/main.c` + shared `driver/common`
   (with `LITENPU_PROFILE_BAREMETAL=1` static pools and raw quantized views) +
   `driver/backends/backend_baremetal.c`, canonical URI `baremetal://0`.
 - **Host probe**: test-only opt-in `mock://` backend via `backend_mock.c` +

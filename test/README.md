@@ -117,7 +117,7 @@ test/
 ├── test_mf23_backend_kernel.py          # Phase 7 MF-23 backend scratch reuse/hash BO lookup/zero-size sync + runtime §5.7 metrics + kernel queue/mem real BO group batch
 ├── test_mf23_runtime_session.py         # Phase 7 MF-23 runtime/session metrics, grow rollback, allocation-failure sweep, missing submit_batch_ext serial fallback
 ├── test_baremetal_range_cache.py        # Phase 7 MF-24 baremetal range-aware D-cache/L2/fence matrix, capability fallback, custom arena + RV32 compile
-├── test_baremetal_demo_mf25.py          # Phase 7 MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate/scope, multi-IO, CRC protocol + RV32 compile
+├── test_baremetal_demo_mf25.py          # Phase 7 MF-25 deploy/baremetal 64B stride/BO, range sync, L2 policy, POST gate/scope, multi-IO, CRC protocol + RV32 compile
 ├── test_plan_cache_warm.py             # Immutable plan/decode cache warm counters, cached inspect_plan, plan-cache attach
 ├── test_exec_sync_cache.py             # Static-binding exact-range sync schedule cache, per-workspace sidecar ownership/reset, warm counter stability, stateless executor guard, P6.S2/P6.S3 runtime.h full types + narrow accessor/mutator declarations and accessor-only sidecar/probe use, generation invalidation/recovery, grow/reinit counters, pure-HW fast path
 ├── test_prepack_copy_fusion.py         # Bulk row copy, fused prepack/FP32 view path, native prepacked storage BO, session sync/async/batch 0-ULP
@@ -146,7 +146,7 @@ test/
 ├── test_soc_u7.py                      # Target parser style, zero-`targets`-import AST check, Wishbone SoC & deployment pipeline
 ├── test_targets_contract.py            # Board-target contract checks across `targets/*.py`; explicit dependency-skip warnings/reasons (class SkipTest only when all targets skipped with no failures, pcie-only explicit skip, missing `.github/scripts` warns+skips)
 ├── test_targets_rk_xcku5p.py           # AliExpress RK-XCKU5P target elaboration checks
-├── test_deploy_scripts.py              # Offline safety checks for `deploy/pcie_reload.sh` and `demo/pcie_linux/build.sh`
+├── test_deploy_scripts.py              # Offline safety checks for `deploy/pcie_reload.sh` and `deploy/pcie_linux/build.sh`
 ├── test_mnist_demo.py                  # MNIST MLP & Conv+BN-fused CNN training + INT8 QDQ ONNX export
 ├── test_multi_output_e2e.py            # Multi-output & edge-case E2E verification suite (v6 package/IO/clean-reject; no slow `migen.sim`)
 ├── test_e2e_operator_matrix.py         # Canonical multi-scale × 6-distribution × fallback 0-ULP matrix (`ir`/`emulator`)

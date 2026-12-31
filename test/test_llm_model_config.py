@@ -28,7 +28,7 @@ import onnx
 from onnx import TensorProto, helper
 
 from litenpu.common import get_build_dir
-from litenpu.demo.app_common.llm.llm_common import (
+from litenpu.software.llm.llm_common import (
     LlmConfig,
     ModelCapabilities,
     STATE_LAYOUT_HYBRID_GDN,
@@ -39,7 +39,7 @@ from litenpu.demo.app_common.llm.llm_common import (
     resolve_model_types,
     resolve_text_config,
 )
-from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import _infer_llm_config
+from litenpu.software.llm.rewrite_onnx_llm_litenpu import _infer_llm_config
 
 
 _CACHED_QWEN35_SRC = Path(get_build_dir("llm_models", "onnx-community__Qwen3.5-0.8B-ONNX-OPT-ONNX", "src"))

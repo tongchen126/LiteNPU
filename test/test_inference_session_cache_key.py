@@ -41,7 +41,7 @@ from litenpu.adapters.onnxruntime.ep_partitioner import (
     LITENPU_CUSTOM_OP_NAME,
 )
 from litenpu.common import HardwareConfig, get_build_dir
-from litenpu.demo.app_common.inference.onnx import session as ort_session
+from litenpu.software.inference.onnx import session as ort_session
 
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")

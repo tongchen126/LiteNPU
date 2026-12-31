@@ -204,7 +204,7 @@ def _write_fixtures() -> dict[str, object]:
     # declared per-core reservation to 32 KiB so two co-resident contexts fill 64 KiB.
     prep_spec = importlib.util.spec_from_file_location(
         "prepare_model_bundle_onchip_mixed_mod",
-        _REPO_ROOT / "demo" / "riscv_linux" / "prepare_model_bundle.py",
+        _REPO_ROOT / "deploy" / "riscv_linux" / "prepare_model_bundle.py",
     )
     assert prep_spec is not None and prep_spec.loader is not None
     prep_mod = importlib.util.module_from_spec(prep_spec)

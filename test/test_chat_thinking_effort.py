@@ -25,7 +25,7 @@ import tempfile
 import unittest
 
 from litenpu.common import get_build_dir
-from litenpu.demo.app_common.llm.chat_common import (
+from litenpu.software.llm.chat_common import (
     BaseChatSession,
     ChatConfig,
     ChatTemplateSpec,
@@ -46,7 +46,7 @@ from litenpu.demo.app_common.llm.chat_common import (
     split_thinking_content,
     supports_reasoning_effort_control,
 )
-from litenpu.demo.app_common.llm.llm_common import format_chat_prompt
+from litenpu.software.llm.llm_common import format_chat_prompt
 
 
 QWEN35_TEMPLATE = (

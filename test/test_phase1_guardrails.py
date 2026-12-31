@@ -66,7 +66,7 @@ class TestPhase1Guardrails(unittest.TestCase):
             "deleted legacy PCIe backend file must remain absent",
         )
 
-        roots = "compiler,core,soc,software,driver,frontend,adapters,targets,deploy,bench,demo".split(",")
+        roots = "compiler,core,soc,software,driver,frontend,adapters,targets,deploy,bench".split(",")
         root_files = "setup.py,common.py,__init__.py".split(",")
         source_suffixes = {
             ".py", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".sh", ".mk", ".ld", ".toml",
@@ -222,7 +222,7 @@ class TestPhase1Guardrails(unittest.TestCase):
                 "LITENPU_DRIVER_BACKEND_MOCK_SRCS",
                 "LITENPU_ENABLE_MOCK_BACKEND",
             ),
-            "demo/baremetal/Makefile": (
+            "deploy/baremetal/Makefile": (
                 "LITENPU_DRIVER_COMMON_SRCS",
                 "LITENPU_DRIVER_BACKEND_BAREMETAL_SRCS",
             ),
@@ -251,7 +251,7 @@ class TestPhase1Guardrails(unittest.TestCase):
         self.assertNotIn("backend_mock.c", driver_mk)
         self.assertNotIn("mock_tile_exec.c", driver_mk)
 
-        demo_bm_mk = (_REPO_ROOT / "demo" / "baremetal" / "Makefile").read_text(encoding="utf-8")
+        demo_bm_mk = (_REPO_ROOT / "deploy" / "baremetal" / "Makefile").read_text(encoding="utf-8")
         self.assertNotIn("driver/common/litenpu_bo.c", demo_bm_mk)
         self.assertNotIn("backend_baremetal.c", demo_bm_mk)
 
@@ -504,11 +504,21 @@ int main(void)
         self.assertIsInstance(software_patterns, list)
         self.assertEqual(
             sorted(software_patterns),
-            [
+            sorted([
                 "include/litenpu_abi.h",
                 "include/litenpu_hal.h",
                 "pcie_boot_rom/*",
-            ],
+                "*.c",
+                "*.h",
+                "demo_linux/*.c",
+                "post_linux/*.c",
+                "post_host/*.c",
+                "monitor/*.c",
+                "monitor/README.md",
+                "inference/README.md",
+                "inference/et/*.cpp",
+                "llm/README.md",
+            ]),
         )
         software_dir = _REPO_ROOT / "software"
         matched_software_files: set[str] = set()
@@ -538,10 +548,21 @@ int main(void)
         allowed_software_files = {
             "include/litenpu_abi.h",
             "include/litenpu_hal.h",
+            "litenpu_demo_suite.c",
+            "litenpu_demo_suite.h",
         }
+        allowed_software_prefixes = (
+            "pcie_boot_rom/",
+            "demo_linux/",
+            "post_linux/",
+            "post_host/",
+            "monitor/",
+            "inference/",
+            "llm/",
+        )
         for rel in matched_software_files:
             self.assertTrue(
-                rel in allowed_software_files or rel.startswith("pcie_boot_rom/"),
+                rel in allowed_software_files or rel.startswith(allowed_software_prefixes),
                 f"unexpected legacy file packaged under litenpu.software: {rel}",
             )
 

@@ -75,7 +75,7 @@ if (model) litenpu_model_destroy(model);
 if (dev) litenpu_close(dev);
 ```
 
-See `demo/app_common/demo_linux/demo_linux_main.c`, `demo/app_common/post_linux/post_linux_main.c`, and `demo/app_common/` for complete buffer binding, batching, accuracy checking, and statistics examples. Detailed function declarations and struct layouts are in `include/litenpu.h`.
+See `software/demo_linux/demo_linux_main.c`, `software/post_linux/post_linux_main.c`, and `software/` for complete buffer binding, batching, accuracy checking, and statistics examples. Detailed function declarations and struct layouts are in `include/litenpu.h`.
 
 ## Device URI schemes
 
@@ -107,4 +107,4 @@ The adapters do not make every framework operator available on the tile. Their p
 
 ## Driver integration references
 
-The PCIe Linux reference demo shows host DMA, MSI, kernel attachment, multi-card selection and userspace sessions. The RISC-V Linux reference demo shows platform driver binding, reserved memory and cache maintenance. The AXI reference demo builds a static library for processor/FPGA integration. These guides show particular integration examples; adapt their memory, interrupt, and platform configuration to the target system. Start at [`../demo/README.md`](../demo/README.md).
+The PCIe Linux reference deployment shows host DMA, MSI, kernel attachment, multi-card selection and userspace sessions. The RISC-V Linux reference deployment shows platform driver binding, reserved memory and cache maintenance. The AXI reference deployment builds a static library for processor/FPGA integration. These guides show particular integration examples; adapt their memory, interrupt, and platform configuration to the target system. Start at [`../deploy/README.md`](../deploy/README.md).

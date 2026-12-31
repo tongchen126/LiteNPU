@@ -59,8 +59,8 @@ from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.onnx_frontend.evaluator import evaluate_graph_ir_multi
-from litenpu.demo.app_common.llm import export_llm_litenpu, rewrite_onnx_llm_litenpu
-from litenpu.demo.app_common.llm.export_llm_litenpu import (
+from litenpu.software.llm import export_llm_litenpu, rewrite_onnx_llm_litenpu
+from litenpu.software.llm.export_llm_litenpu import (
     SUPPORTED_W4_CALIB_MODES,
     SUPPORTED_W4_SCHEMES,
     build_linear_w4_island_onnx,
@@ -69,11 +69,11 @@ from litenpu.demo.app_common.llm.export_llm_litenpu import (
     quantize_w4_group_calibrated,
     validate_w4_block_size,
 )
-from litenpu.demo.app_common.llm.llm_common import (
+from litenpu.software.llm.llm_common import (
     dequant_w4_group_asym,
     quantize_w4_group_asym,
 )
-from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import (
+from litenpu.software.llm.rewrite_onnx_llm_litenpu import (
     rewrite_onnx_llm_bundle,
 )
 from test.harness.llm_fixtures import (

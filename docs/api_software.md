@@ -152,7 +152,7 @@ Include paths by API layer:
 |---|---|---|
 | Public API | `-I driver/include` | `-llitenpu` (shared or static) |
 | Internal/driver API (static link only) | `-I driver/include -I driver/include/internal` (add `-I driver/common` only when touching `litenpu_internal.h` internals) | `${LITENPU_BUILD_DIR:-build}/driver/liblitenpu.a` |
-| Bare-metal firmware (RV32 demo) | `-I driver/include -I driver/include/internal -I driver/common -I <soc>/software/include -I <soc>/software/include/generated` | `driver/common/*.c` + `driver/backends/backend_baremetal.c` (see `demo/baremetal/Makefile`) |
+| Bare-metal firmware (RV32 demo) | `-I driver/include -I driver/include/internal -I driver/common -I <soc>/software/include -I <soc>/software/include/generated` | `driver/common/*.c` + `driver/backends/backend_baremetal.c` (see `deploy/baremetal/Makefile`) |
 | ORT plugin | `-I driver/include -I adapters/onnxruntime` (+ `ORT_INCLUDE_DIR` if headers must be found manually) | `-llitenpu_ort -llitenpu` |
 
 ### 2.2 Kernel module
@@ -176,7 +176,7 @@ make -C adapters/onnxruntime OUT_DIR=build/rv32_ort DRV_DIR=build/rv32_drv CC=..
 `adapters/onnxruntime/Makefile` targets: `all`, `plugin`, `runner_c`, `runner_cpp`, `clean`
 (`OUT_DIR` defaults to `${LITENPU_BUILD_DIR}/ort_adapter`, `DRV_DIR` defaults to `OUT_DIR`).
 ExecuTorch's runtime archive plus its runner are produced by `adapters/executorch/build_et_runtime.sh`
-(`demo/pcie_linux/README.md`, Stage F).
+(`deploy/pcie_linux/README.md`, Stage F).
 
 ---
 
@@ -556,7 +556,7 @@ uint32_t litenpu_get_num_cores(const litenpu_device_t *dev);
   cannot be separated perfectly, so those deltas may be discarded or attributed at the
   observation boundary. `litenpu_monitor_query()` and `litenpu_monitor_query_clients()` preserve
   TGID/open-fd aggregation. P2a consumer migration queries the runtime NPU clock via
-  `litenpu_get_hw_info()` in `demo_linux`, `post_linux`, `litenpu_demo_suite`, bare-metal
+  `litenpu_get_hw_info()` in `litenpu_demo` (`software/demo_linux`), `litenpu_post` (`software/post_linux`), `litenpu_demo_suite`, bare-metal
   `main.c`, `run_onnx.py`, and `litenpu_diag`, with `LITENPU_NPU_HZ` only an explicit
   override/legacy fallback; demos/post use the resolved clock for timing telemetry while
   `litenpu_diag` prints it only when `CLOCKS_VALID` is set (bare-metal falls back to its
@@ -1310,8 +1310,8 @@ int  litenpu_monitor_query_clients(litenpu_monitor_t *mon,
   kernel-attributed cumulative busy total per core; see §3.4.2/§9 for the attribution rules and
   same-core multi-client limitation. `max_clients == 0` with `clients_out == NULL` is the
   count-only query.
-* The single-source CLI `demo/app_common/monitor/litenpu_monitor_main.c` (version `1.1.0`, built as
-  `litenpu_monitor` by `demo/pcie_linux/Makefile` and `demo/riscv_linux/Makefile` into their
+* The single-source CLI `software/monitor/litenpu_monitor_main.c` (version `1.1.0`, built as
+  `litenpu_monitor` by `deploy/pcie_linux/Makefile` and `deploy/riscv_linux/Makefile` into their
   respective `OUT_DIR`) consumes only these public monitor APIs. It reports headless text,
   interactive TUI, and JSON `schema_version: 2`: `overall_util_pct` is the mean of clamped per-core
   utilization (0..100), `aggregate_util_pct` is the sum of clamped per-core utilization
@@ -1337,7 +1337,7 @@ int  litenpu_monitor_query_clients(litenpu_monitor_t *mon,
   `npu_hz_estimated`, and `npu_hz_source` (`"cli"|"env"|"hw-info"|"assumed"`), while top-level
   `npu_hz`/`npu_hz_estimated` mirror the first device for compatibility and are not authoritative
   for other devices. Full CLI, TUI, JSON schema, and limitation documentation:
-  [`demo/app_common/monitor/README.md`](../demo/app_common/monitor/README.md).
+  [`software/monitor/README.md`](../software/monitor/README.md).
 
 ---
 
@@ -1545,7 +1545,7 @@ Build (firmware is produced by the demo target wrapper, which compiles `driver/c
 `driver/backends/backend_baremetal.c` with the LiteX `generated/` headers):
 
 ```sh
-./demo/baremetal/build.sh --target "${TARGET:?Set TARGET to your bare-metal target script, for example targets/rk_xcku5p_litenpu_baremetal.py}" \
+./deploy/baremetal/build.sh --target "${TARGET:?Set TARGET to your bare-metal target script, for example targets/rk_xcku5p_litenpu_baremetal.py}" \
     --features CNN --onnx path/to/model_int8_qdq.onnx
 openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" "${LITENPU_BUILD_DIR:-build}/demo_baremetal/fpga.bit"
 litex_term "${UART_PORT:?Set UART_PORT to your serial device path}" --speed "${UART_BAUD:-115200}" \
@@ -1553,7 +1553,7 @@ litex_term "${UART_PORT:?Set UART_PORT to your serial device path}" --speed "${U
 ```
 
 The bare-metal demo links only `driver/common` + `driver/backends/backend_baremetal.c` (see
-`demo/baremetal/Makefile`). `demo/baremetal/main.c` additionally uses the internal, allocator-free
+`deploy/baremetal/Makefile`). `deploy/baremetal/main.c` additionally uses the internal, allocator-free
 `litenpu_runner_*` API for its zero-copy batch path: `litenpu_runner_create()`,
 `litenpu_runner_run()`, `litenpu_runner_run_multi()`, `litenpu_runner_run_batch_bo()`
 (`driver/include/internal/litenpu_runner.h:221-340`). Those symbols exist only in
@@ -1562,7 +1562,7 @@ The bare-metal demo links only `driver/common` + `driver/backends/backend_bareme
 ### 6.2 RISC-V Linux (`npu://`)
 
 ```sh
-./demo/riscv_linux/build.sh --target "${TARGET:?Set TARGET to your RISC-V Linux target script, for example targets/rk_xcku5p_litenpu_riscv_linux.py}" \
+./deploy/riscv_linux/build.sh --target "${TARGET:?Set TARGET to your RISC-V Linux target script, for example targets/rk_xcku5p_litenpu_riscv_linux.py}" \
     --features CNN --num-cores 1 --onnx path/to/model_int8_qdq.onnx
 openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" "${LITENPU_BUILD_DIR:-build}/demo_riscv_linux/fpga.bit"
 litex_term "${UART_PORT:?Set UART_PORT to your serial device path}" --speed "${UART_BAUD:-115200}" \
@@ -1572,9 +1572,9 @@ litex_term "${UART_PORT:?Set UART_PORT to your serial device path}" --speed "${U
 At the on-board shell (stage the model in the image and point `MODEL_PATH` at it):
 
 ```sh
-demo_riscv_linux --uri npu://                 # zero-copy BO path, IRQs enabled
-demo_riscv_linux --uri npu:// --user-buf      # plain heap buffers, runtime stages/syncs
-demo_riscv_linux --uri npu:// --async --batch 4
+litenpu_demo --uri npu://                 # zero-copy BO path, IRQs enabled
+litenpu_demo --uri npu:// --user-buf      # plain heap buffers, runtime stages/syncs
+litenpu_demo --uri npu:// --async --batch 4
 litenpu_diag --uri npu://
 ```
 
@@ -1606,14 +1606,14 @@ python3 "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk
     --output-dir "${LITENPU_BUILD_DIR:-build}/pcie_soc"
 
 # 2. Kernel module + userspace
-./demo/pcie_linux/build.sh --reuse-soc-dir "${LITENPU_BUILD_DIR:-build}/pcie_soc"
+./deploy/pcie_linux/build.sh --reuse-soc-dir "${LITENPU_BUILD_DIR:-build}/pcie_soc"
 sudo insmod "${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/litenpu_npu.ko"
 
 # 3. Enumerate, self-test, run
 "${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/litenpu_diag" --list
 "${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/litenpu_diag" --uri npu://0
-"${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/post_linux"   --uri npu://0 --post-dir "${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/post"
-"${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/demo_pcie_linux" --uri npu://0 \
+"${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/litenpu_post" --uri npu://0 --post-dir "${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/post"
+"${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/litenpu_demo" --uri npu://0 \
     --pkg "${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/models/model.pkg.bin" \
     --samples "${LITENPU_BUILD_DIR:-build}/demo_pcie_linux/models/samples.bin" \
     --zero-copy --async --group-wait --batch 4 --iters 50
@@ -2337,7 +2337,7 @@ and `NPU_IOC_QUERY_CLIENTS` are pure reads and do not advance attribution or mut
 counters. Same-core multi-client overlap and jobs completing without wait/poll observation remain
 best-effort. See §3.4.2 and §3.8 for full semantics and the monitor JSON schema v2 guide
 (P2 additive per-device `npu_hz`/`npu_hz_estimated`/`npu_hz_source` with top-level mirror) in
-`demo/app_common/monitor/README.md`.
+`software/monitor/README.md`.
 
 Fixed limits: `NPU_UAPI_ABI_VERSION` = 4, 8 cores, 8 space bindings, 65536 descriptors, 4096
 relocations, 1024 submits/batch, 4096 repeats. Bindable spaces are 1..6 (`WEIGHTS`, `ARENA`, `INPUT`,
@@ -2358,9 +2358,9 @@ the driver validates and rewrites descriptors.
 
 These are the places where existing docs described something different from what the code compiles.
 They are listed here so readers are not misled; item 1 was corrected in the Phase 2 documentation
-update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`).
+update (`deploy/riscv_linux/README.md` now uses public `litenpu_get_device_info()`).
 
-1. **`demo/riscv_linux/README.md` formerly used internal-only API names (corrected).**
+1. **`deploy/riscv_linux/README.md` formerly used internal-only API names (corrected).**
    It previously documented `litenpu_get_core_caps()`, `litenpu_bo_dev_addr()` and a
    `litenpu_tensor_view_t.phys_addr` / `LITENPU_DEV_ADDR_INVALID` field. None of these exist in the
    public `driver/include/litenpu.h`: the public view exposes the same 8 bytes as the opaque
@@ -2370,7 +2370,7 @@ update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`
    `litenpu_get_device_info()`/`litenpu_get_num_cores()`; internal `litenpu_get_core_caps()` is
    static-link only and not in `liblitenpu.so`/`driver/liblitenpu.map`. The demo itself includes only
    `litenpu.h` and never calls `litenpu_get_core_caps()` — only the internally-linked
-   `demo/app_common/litenpu_demo_suite.c` does.
+   `software/litenpu_demo_suite.c` does.
 
 2. **Former Linux bring-up URI wording is obsolete after ADR-0004.**
    The former Linux bring-up backend sources were deleted in Phase 1; historical notes describing
@@ -2392,7 +2392,7 @@ update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`
    `OP_SET_BASE`/`OP_NOP_FENCE` binding and kernel/user scheduler consistency are covered by the
    kernel/runtime test suites; kernel ONCHIP space-7 binding is not implemented and not claimed here.
 
-4. **`demo/baremetal/README.md` `litenpu_bo_sync()` call (corrected in Phase 3B docs update).**
+4. **`deploy/baremetal/README.md` `litenpu_bo_sync()` call (corrected in Phase 3B docs update).**
    The handshake description now passes the device handle first:
    `litenpu_bo_sync(dev, in_bo, LITENPU_SYNC_FROM_DEV)` /
    `litenpu_bo_sync(dev, out_bo, LITENPU_SYNC_TO_DEV)`, matching
@@ -2400,8 +2400,8 @@ update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`
    (`driver/include/litenpu.h:535`, implementation `driver/common/litenpu_bo.c:1759-1762`).
 
 Items that were checked and found **consistent** (no action needed): the `npu://` URI forms in
-`driver/README.md` and `demo/README.md` match `backend_npu_dev.c:420-520` exactly (including
+`driver/README.md` and `deploy/README.md` match `backend_npu_dev.c:420-520` exactly (including
 `npu://npuN` and `bdf=` forms); `driver/README.md` matches the Makefile's
 `${LITENPU_BUILD_DIR:-build}/driver` default; and the `npu://`-only IRQ/MSI claim in
-`demo/pcie_linux/README.md` matches `backend_npu_dev.c` using the kernel ops table
+`deploy/pcie_linux/README.md` matches `backend_npu_dev.c` using the kernel ops table
 (`driver/backends/backend_npu_dev.c:2667-2687`).

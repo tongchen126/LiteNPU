@@ -372,7 +372,7 @@ def _module_prefix_forbidden(module: str, forbidden: tuple[str, ...]) -> str | N
 
 _ORACLE_TOP_LEVEL_PACKAGES: frozenset[str] = frozenset({
     "compiler", "core", "soc", "software", "driver", "frontend", "adapters",
-    "targets", "deploy", "bench", "test", "demo", "tools",
+    "targets", "deploy", "bench", "test", "tools",
 })
 
 

@@ -34,8 +34,8 @@ from litenpu.common import (
     load_hw_config_from_dir,
     serialize_hw_config_manifest,
 )
-from litenpu.demo.app_common.llm import chat_common, llm_common, run_ort_llm_litenpu
-from litenpu.demo.app_common.llm.chat_common import (
+from litenpu.software.llm import chat_common, llm_common, run_ort_llm_litenpu
+from litenpu.software.llm.chat_common import (
     BaseChatSession,
     ChatConfig,
     _HW_INFO_FLAG_CLOCK_DOMAIN_ASYNC,
@@ -47,7 +47,7 @@ from litenpu.demo.app_common.llm.chat_common import (
     build_chat_arg_parser,
     run_chat_cli,
 )
-from litenpu.demo.app_common.llm.llm_common import (
+from litenpu.software.llm.llm_common import (
     _LitenpuMonitorCore,
     _LitenpuMonitorSnapshot,
     _MONITOR_CORE_SIZE,
@@ -1076,7 +1076,7 @@ class TestPf0LlmTelemetry(unittest.TestCase):
             _assert_no_absolute_paths(self, rep, forbidden_roots=(tmp, _REPO_ROOT))
 
     def test_import_isolation_and_no_targets_import(self) -> None:
-        llm_dir = _REPO_ROOT / "demo" / "app_common" / "llm"
+        llm_dir = _REPO_ROOT / "software" / "llm"
         targets = ("chat_common", "llm_common", "run_ort_llm_litenpu")
         all_siblings = {p.stem for p in llm_dir.glob("*.py") if p.name != "__init__.py"}
 
@@ -1096,11 +1096,11 @@ class TestPf0LlmTelemetry(unittest.TestCase):
                     f"{mod_name} must never import targets/: {imp}",
                 )
             sibs = {
-                imp.split(".")[4]
+                imp.split(".")[3]
                 for imp in imports
-                if imp.startswith("litenpu.demo.app_common.llm.")
-                and len(imp.split(".")) >= 5
-                and imp.split(".")[4] in all_siblings
+                if imp.startswith("litenpu.software.llm.")
+                and len(imp.split(".")) >= 4
+                and imp.split(".")[3] in all_siblings
             }
             if mod_name == "chat_common":
                 self.assertEqual(sibs, set(), f"chat_common must stay a leaf module: {sibs}")

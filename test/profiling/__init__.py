@@ -18,7 +18,7 @@ Public modules:
   * :mod:`test.profiling.adapter_analysis` -- ORT/ET partitioner, boundary IO and static
     driver/session analysis for production adapter/driver sources.
   * :mod:`test.profiling.baremetal_analysis` -- current bare-metal main path
-    (``demo/baremetal/main.c`` + shared ``driver/common`` + ``backend_baremetal.c``)
+    (``deploy/baremetal/main.c`` + shared ``driver/common`` + ``backend_baremetal.c``)
     static audit, RV32 freestanding compile audit, and blocker classification.
   * :mod:`test.profiling.baremetal_runner_probe` -- host ``mock://`` static-profile
     runner/batch probe for the shared driver/common current bare-metal main path.

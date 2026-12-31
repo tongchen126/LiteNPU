@@ -74,7 +74,7 @@ def _parse_c_byte_array(header_text: str, symbol: str) -> bytes:
 
 
 class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
-    """End-to-end RTL simulation & packaging tests for `demo/baremetal` Wishbone components."""
+    """End-to-end RTL simulation & packaging tests for `deploy/baremetal` Wishbone components."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -90,7 +90,7 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
 
     def test_01_wb_feeder_3batch_0ulp_rtl_sim(self) -> None:
         """Verify 3-batch external Wishbone master feeder RTL sim: CSR doorbell, TileEngine, 0-ULP & CRC."""
-        feeder_py = _REPO_ROOT / "demo" / "baremetal" / "fpga_img_batch_feeder.py"
+        feeder_py = _REPO_ROOT / "deploy" / "baremetal" / "fpga_img_batch_feeder.py"
         proc = subprocess.run(
             [
                 sys.executable,
@@ -137,7 +137,7 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
         """Verify `default_model_pkg.py` `gen-default` & `compile-onnx` LNOX 64B alignment & 0-ULP."""
         from demo.baremetal import default_model_pkg
 
-        pkg_tool_py = _REPO_ROOT / "demo" / "baremetal" / "default_model_pkg.py"
+        pkg_tool_py = _REPO_ROOT / "deploy" / "baremetal" / "default_model_pkg.py"
         pkg_work = self._work_root / "default_model_pkg"
         pkg_work.mkdir(parents=True, exist_ok=True)
         env = _tool_env()
@@ -338,7 +338,7 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
 
     def test_03_hw_wishbone_doorbell_mode3b_0ulp_sim(self) -> None:
         """Verify existing Mode 3b CPU-less pure-hardware Wishbone doorbell demo passes 0-ULP."""
-        doorbell_py = _REPO_ROOT / "demo" / "baremetal" / "hw_wishbone_doorbell_demo.py"
+        doorbell_py = _REPO_ROOT / "deploy" / "baremetal" / "hw_wishbone_doorbell_demo.py"
         proc = subprocess.run(
             [sys.executable, str(doorbell_py), "--sim", "--max-cycles", "600"],
             cwd=str(_REPO_ROOT),
@@ -368,7 +368,7 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
 
     def test_04_wb_feeder_v2_bidirectional_irq_and_pingpong_rtl_sim(self) -> None:
         """Verify v2 bidirectional IRQ + Slot 0/1 Ping-Pong double-buffering 0-ULP & RTL CRC."""
-        feeder_py = _REPO_ROOT / "demo" / "baremetal" / "fpga_img_batch_feeder.py"
+        feeder_py = _REPO_ROOT / "deploy" / "baremetal" / "fpga_img_batch_feeder.py"
         proc = subprocess.run(
             [
                 sys.executable,
@@ -794,7 +794,7 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
             run_simulation(dut, tb_wd())
             self.assertLess(cycles[0], 200)
 
-        # 3. Fixed `demo/baremetal/main.c` reset sequence during stalled RING_CSR and stalled WRITE_IN.
+        # 3. Fixed `deploy/baremetal/main.c` reset sequence during stalled RING_CSR and stalled WRITE_IN.
         for stall_state in ("RING_CSR", "WRITE_IN"):
             with self.subTest(case=f"main_c_reset_during_{stall_state}"):
                 dut = _FeederTB()

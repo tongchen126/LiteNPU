@@ -60,8 +60,8 @@ from onnx import TensorProto, helper, numpy_helper
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir, get_tool_env
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.demo.app_common.llm.llm_common import assert_pure_hw_package
-from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+from litenpu.software.llm.llm_common import assert_pure_hw_package
+from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     ensure_mock_ort_plugin_build,

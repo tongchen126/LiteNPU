@@ -1671,14 +1671,13 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "targets/probe.py",
             "deploy/probe.py",
             "bench/probe.py",
-            "demo/probe.py",
             "firmware/probe.c",
             "AGENTS.md",
             "README.md",
             "docs/api_software.md",
             "docs/README.md",
             "driver/README.md",
-            "demo/README.md",
+            "deploy/README.md",
             "bench/README.md",
             "core/README.md",
             "test/README.md",
@@ -1716,7 +1715,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "test/README.md": "Former c_sw tier removed.\n",
             "AGENTS.md": "No migen_sim tier.\n",
             "driver/README.md": "No LITENPU_SERIAL_SYNC.\n",
-            "demo/README.md": "Legacy LXSL scheduler\n",
+            "deploy/README.md": "Legacy LXSL scheduler\n",
             "bench/README.md": "No parse_scheduler_serial_log.\n",
             "firmware/legacy_lxsl/firmware/main.c": 'const char *p = "LXSL";\n',
             "doc/history.py": 'LEGACY = "LXSL"\n',
@@ -1749,7 +1748,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 "test/README.md",
                 "AGENTS.md",
                 "driver/README.md",
-                "demo/README.md",
+                "deploy/README.md",
                 "bench/README.md",
                 "firmware/legacy_lxsl/firmware/main.c",
             },
@@ -1828,7 +1827,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
 
         for rel in (
             "driver/probe.c",
-            "demo/probe.py",
+            "software/probe.py",
             "tools/probe.py",
             "bench/probe.py",
             "adapters/probe.py",
@@ -1839,7 +1838,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "docs/api_software.md",
             "docs/README.md",
             "driver/README.md",
-            "demo/README.md",
+            "deploy/README.md",
             "bench/README.md",
             "core/README.md",
             "test/README.md",
@@ -1863,7 +1862,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         files = {
             "driver/probe.c": '#include <stddef.h>\nconst char *uri = "soc://";\n',
             "tools/probe.py": 'HELP = "npu_dev://0"\n',
-            "demo/probe.py": 'URI = "litex://"\n',
+            "software/probe.py": 'URI = "litex://"\n',
             "docs/guide.md": "Removed alias litex:// here.\n",
             "README.md": "Do not use npu_dev:// anywhere.\n",
             "test/README.md": "Canonical npu://; removed soc://.\n",
@@ -1873,7 +1872,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "test/test_alias.py": 'URI = "soc://"\n',
             "test/test_alias.md": "Historical soc:// alias\n",
             "test/profiling/README.md": "Historical litex:// alias\n",
-            "demo/README.md": "npu_dev:// soc:// litex://\n",
+            "deploy/README.md": "npu_dev:// soc:// litex://\n",
         }
         with _synthetic_tree(files) as root:
             result = cl.check_repo(
@@ -1889,11 +1888,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             {
                 "driver/probe.c",
                 "tools/probe.py",
-                "demo/probe.py",
+                "software/probe.py",
                 "docs/guide.md",
                 "README.md",
                 "test/README.md",
-                "demo/README.md",
+                "deploy/README.md",
             },
         )
         flagged_paths = {v.path for v in result.non_baselined}
@@ -3095,7 +3094,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "driver/common/" + "litenpu_cpu_step.h",
             "driver/common/" + "litenpu_cpu_step_helpers.h",
             "test/" + "test_cpu_fallback_probe.c",
-            "demo/" + "litenpu_cpu_step_demo.c",
+            "software/" + "litenpu_cpu_step_demo.c",
             "build/" + "litenpu_cpu_step_generated.c",
         ):
             self.assertFalse(cl.is_cpu_fallback_freeze_scan_target(rel), rel)

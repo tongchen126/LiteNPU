@@ -48,8 +48,8 @@ from onnx import TensorProto, helper, numpy_helper
 import onnxruntime as ort
 
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir
-from litenpu.demo.app_common.llm import qwen35_vision as qv
-from litenpu.demo.app_common.llm.chat_common import (
+from litenpu.software.llm import qwen35_vision as qv
+from litenpu.software.llm.chat_common import (
     BaseChatSession,
     ChatConfig,
     OrtExecutionOptions,
@@ -59,7 +59,7 @@ from litenpu.demo.app_common.llm.chat_common import (
     parse_ort_spin_flag,
     run_chat_cli,
 )
-from litenpu.demo.app_common.llm.chat_ort_litenpu import (
+from litenpu.software.llm.chat_ort_litenpu import (
     LitenpuOrtChatSession,
     OrtMultiTurnBackend,
     apply_ort_session_options,
@@ -67,7 +67,7 @@ from litenpu.demo.app_common.llm.chat_ort_litenpu import (
     build_ort_chat_arg_parser,
     sample_token_ort,
 )
-from litenpu.demo.app_common.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
+from litenpu.software.llm.rewrite_onnx_llm_litenpu import rewrite_onnx_llm_bundle
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     ensure_mock_ort_plugin_build,
@@ -140,12 +140,12 @@ class TestChatCommonLeafAst(unittest.TestCase):
     """AST guard confirming `chat_common.py` remains a strict leaf module."""
 
     def test_chat_common_strict_leaf_and_chat_ort_isolation(self) -> None:
-        llm_dir = _REPO_ROOT / "demo" / "app_common" / "llm"
+        llm_dir = _REPO_ROOT / "software" / "llm"
         siblings = {p.stem for p in llm_dir.glob("*.py") if p.name != "__init__.py"}
 
         def _collect_imports(path: Path) -> set[str]:
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.name)
-            pkg_parts = ["litenpu", "demo", "app_common", "llm"]
+            pkg_parts = ["litenpu", "software", "llm"]
             mods: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -161,18 +161,18 @@ class TestChatCommonLeafAst(unittest.TestCase):
                                 mods.add(".".join([*base, alias.name]))
                     elif node.module:
                         mods.add(node.module)
-                        if node.module == "litenpu.demo.app_common.llm":
+                        if node.module == "litenpu.software.llm":
                             for alias in node.names:
-                                mods.add(f"litenpu.demo.app_common.llm.{alias.name}")
+                                mods.add(f"litenpu.software.llm.{alias.name}")
             return mods
 
         chat_common_imports = _collect_imports(llm_dir / "chat_common.py")
         for imp in chat_common_imports:
             parts = imp.split(".")
             self.assertFalse(
-                imp.startswith("litenpu.demo.app_common.llm.")
-                and len(parts) >= 5
-                and parts[4] in siblings,
+                imp.startswith("litenpu.software.llm.")
+                and len(parts) >= 4
+                and parts[3] in siblings,
                 f"chat_common.py must not import sibling modules: {imp}",
             )
             self.assertNotIn("onnxruntime", imp, f"chat_common.py imported {imp}")

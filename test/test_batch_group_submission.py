@@ -123,7 +123,7 @@ def _make_nchw_model():
 def _load_prepare_model_bundle():
     spec = importlib.util.spec_from_file_location(
         "prepare_model_bundle_bgs_mod",
-        _REPO_ROOT / "demo" / "riscv_linux" / "prepare_model_bundle.py",
+        _REPO_ROOT / "deploy" / "riscv_linux" / "prepare_model_bundle.py",
     )
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

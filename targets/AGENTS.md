@@ -21,7 +21,7 @@ Compiler, runtime, scheduler firmware, deploy tools, benchmarks and the kernel d
      `soc/`, `software/`, `driver/`, `deploy/`, `bench/`; hardcoding board-specific scaling factors
      or memory maps downstream.
 2. **Never import a target from downstream code** (`compiler/`, `core/`, `frontend/`, `soc/`,
-   `software/`, `driver/`, `demo/`, `deploy/`, `bench/`, `test/`). Enforced by
+   `software/`, `driver/`, `deploy/`, `bench/`, `test/`). Enforced by
    `test/test_soc_u7.py`. Targets **may** import each other (e.g. `*_riscv_linux.py` and `*_pcie.py`
    subclassing `*_baremetal.py`), but keep `if __name__ == "__main__": main()` guards.
 3. **Board facts flow through LiteX outputs, not code**:
