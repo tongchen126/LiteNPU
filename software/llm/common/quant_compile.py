@@ -1768,8 +1768,8 @@ def build_g04_llm_attrs_contract() -> dict[str, Any]:
         },
         "producers": [
             "software/llm/common/quant_compile.py",
-            "software/llm/export_from_onnx.py",
-            "software/llm/export_from_hf.py",
+            "software/llm/export/onnx_exporter.py",
+            "software/llm/export/hf_exporter.py",
         ],
         "consumers": [
             "adapters/onnxruntime/litenpu_ort_custom_op.c",

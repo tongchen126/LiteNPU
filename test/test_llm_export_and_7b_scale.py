@@ -34,11 +34,11 @@ import unittest
 import numpy as np
 import onnx
 
-from litenpu.software.llm.export_from_hf import (
-    LlmConfig,
+from litenpu.software.llm.export.hf_exporter import (
     build_linear_w4_island_onnx,
     export_llm_bundle,
 )
+from litenpu.software.llm.model.config import LlmConfig
 from litenpu.software.llm.common.quant_compile import assert_pure_hw_package
 from litenpu.common import (
     HardwareConfig,

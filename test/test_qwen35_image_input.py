@@ -42,7 +42,7 @@ from litenpu.software.llm.frontend.cli import (
     build_unified_arg_parser,
 )
 from litenpu.software.llm.model import qwen35_vision as qv
-from litenpu.software.llm.export_from_onnx import (
+from litenpu.software.llm.export.onnx_exporter import (
     _copy_onnx_sidecar_with_external_data,
     _find_vision_encoder_model,
     rewrite_onnx_llm_bundle,

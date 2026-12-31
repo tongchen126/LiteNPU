@@ -32,7 +32,7 @@ import numpy as np
 import onnx
 from onnx import helper, numpy_helper
 
-from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
+from litenpu.software.llm.export.onnx_exporter import rewrite_onnx_llm_bundle
 from litenpu.common import (
     HardwareConfig,
     HWFeature,

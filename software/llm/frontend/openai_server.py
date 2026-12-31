@@ -1653,6 +1653,24 @@ def _parse_optional_int_auto(val: str | None) -> int | None:
     return int(text, 0)
 
 
+_SERVE_LLM_EPILOG = r"""Examples:
+  1. Launch OpenAI-compatible HTTP/SSE server for Qwen3.5-0.8B (multi-slot host-RAM LRU KV cache):
+     python3 software/llm/serve_llm.py \
+       --backend ort \
+       --bundle-dir build/llm_models/qwen35_0.8b_bundle \
+       --plugin build/live_hw_driver/liblitenpu_ort.so \
+       --uri npu:// \
+       --host 0.0.0.0 --port 8000 \
+       --model-id Qwen3.5-0.8B \
+       --max-kv-slots 8
+
+  2. Send a streaming chat request via curl:
+     curl -N http://127.0.0.1:8000/v1/chat/completions \
+       -H "Content-Type: application/json" \
+       -d '{"model":"Qwen3.5-0.8B","user":"alice","stream":true,"temperature":0,"max_tokens":128,"messages":[{"role":"user","content":"Explain what an FPGA is in two sentences."}]}'
+"""
+
+
 def build_arg_parser(
     parser: argparse.ArgumentParser | None = None,
 ) -> argparse.ArgumentParser:
@@ -1660,7 +1678,9 @@ def build_arg_parser(
     p = parser or argparse.ArgumentParser(
         prog="serve_llm",
         description="Serve a LiteNPU LLM bundle via an OpenAI-compatible HTTP/SSE API.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    p.epilog = _SERVE_LLM_EPILOG
     p.add_argument(
         "--bundle-dir",
         type=Path,

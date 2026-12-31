@@ -61,7 +61,7 @@ from litenpu.common import HardwareConfig, HWFeature, get_build_dir, get_tool_en
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.software.llm.common.quant_compile import assert_pure_hw_package
-from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
+from litenpu.software.llm.export.onnx_exporter import rewrite_onnx_llm_bundle
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     ensure_mock_ort_plugin_build,

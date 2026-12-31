@@ -75,7 +75,7 @@ from litenpu.software.llm.common.quant_compile import (
     build_llm_island_subgraph_attrs,
     fuse_litenpu_island_wrappers,
 )
-from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
+from litenpu.software.llm.export.onnx_exporter import rewrite_onnx_llm_bundle
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     ensure_mock_ort_plugin_build,

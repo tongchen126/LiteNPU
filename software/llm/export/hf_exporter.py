@@ -1,11 +1,10 @@
-#!/usr/bin/env python3
 #
 # This file is part of LiteNPU.
 #
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Export HuggingFace Decoder-Only LLMs to LiteNPU W4A8 + ONNX Runtime Bundles.
+"""Export HuggingFace Decoder-Only LLMs (SafeTensors) to LiteNPU W4A8 + ORT Bundles.
 
 Architecture ("1-Homogeneous Per-Token Dynamic W4A8 4-Island Split"):
   * Modern LLMs exhibit "Massive Activations" (BOS attention sinks reaching
@@ -25,24 +24,21 @@ Architecture ("1-Homogeneous Per-Token Dynamic W4A8 4-Island Split"):
     `RMSNorm` + `Q/K/V` and `Gate/Up`, and bounded unit-input output scales.
   * Each island compiles `{M=1, M=prefill_m}` sibling `.pkg.bin` files sharing
     `1x` read-only weight/epilogue VRAM BOs via `litenpu_model_load_buffer_shared`.
-  * Pure-NumPy memory-mapped `.safetensors` reader (no `torch` dependency),
-    layer-streaming export, external `model.onnx.data`, and external per-island
-    `.pkg.bin` files scale cleanly from `135M` to `7B+` models.
+  * Pure-NumPy memory-mapped `.safetensors` reader (no `torch` or `onnxruntime`
+    dependency), layer-streaming export, external `model.onnx.data`, and
+    external per-island `.pkg.bin` files scale cleanly from `135M` to `7B+`.
 """
 
 from __future__ import annotations
 
-import argparse
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
-import importlib.util
 import json
 import math
 import mmap
 import os
 from pathlib import Path
 import struct
-import sys
 import time
 from typing import Any, Sequence
 
@@ -50,45 +46,22 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
-_LLM_DIR = Path(__file__).resolve().parent
-_LITENPU_ROOT = _LLM_DIR.parents[1]
-if str(_LITENPU_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(_LITENPU_ROOT.parent))
-if importlib.util.find_spec("litenpu") is None:
-    _spec = importlib.util.spec_from_file_location(
-        "litenpu", str(_LITENPU_ROOT / "__init__.py"), submodule_search_locations=[str(_LITENPU_ROOT)]
-    )
-    if _spec is not None and _spec.loader is not None:
-        _mod = importlib.util.module_from_spec(_spec)
-        sys.modules["litenpu"] = _mod
-        _spec.loader.exec_module(_mod)
-
 from litenpu.adapters import (
     LITENPU_CUSTOM_OP_DOMAIN,
     LITENPU_CUSTOM_OP_NAME,
 )
 from litenpu.adapters.onnxruntime import ep_context as _ep_context
 from litenpu.adapters.parallel_policy import resolve_parallel_profile
-from litenpu.common import (
-    HardwareConfig,
-    LOWBIT_GROUP_SIZES,
-    get_build_dir,
-    load_hw_config_from_dir,
-)
+from litenpu.common import HardwareConfig
 from litenpu.compiler.plan_payload import (
-    INTERNAL_TILE_BLOCKED_MODES,
-    ONCHIP_IO_STAGING_MODES,
     parse_internal_tile_blocked_mode,
     parse_onchip_io_staging_mode,
 )
 from litenpu.software.llm.common.quant_compile import (
     CALIBRATION_PROMPTS as _CALIBRATION_PROMPTS,
     DEFAULT_HF_ENDPOINT,
-    SUPPORTED_W4_CALIB_MODES,
     SUPPORTED_W4_SCHEMES,
     UNIT_INPUT_SCALE,
-    WRAPPER_FUSION_VERSION,
-    build_prepacked_w4_island_onnx,
     compile_planned_w4_islands_batch,
     dequant_w4_group_asym as _dequant_w4_group_asym,
     download_hub_file as _download_file,
@@ -99,11 +72,21 @@ from litenpu.software.llm.common.quant_compile import (
     quantize_w4_group_asym,
     quantize_w4_group_calibrated,
     resolve_w4_calib_mode,
-    summarize_w4_accuracy_records,
     unit_output_scale as _unit_output_scale,
     validate_w4_block_size,
 )
 from litenpu.software.llm.common.tokenizer import load_hf_tokenizer
+from litenpu.software.llm.export.base import (
+    BaseLlmExporter,
+    LlmExportOptions,
+    attach_optional_manifest_fields,
+    build_hw_geometry_dict,
+    copy_bundle_metadata_files,
+    emit_llm_ep_context_model,
+    emit_llm_ep_context_node,
+    emit_portable_genai_config,
+    write_llm_manifest,
+)
 from litenpu.software.llm.model.config import LlmConfig
 
 
@@ -225,6 +208,7 @@ def download_hf_model(
 # --------------------------------------------------------------------------- #
 # Per-Token Dynamic Calibration Helpers                                       #
 # --------------------------------------------------------------------------- #
+
 
 def _rmsnorm_np(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
     rms = np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + np.float32(eps))
@@ -560,8 +544,9 @@ def calibrate_llm_layers(
 
 
 # --------------------------------------------------------------------------- #
-# Pure-Linear 1-Homogeneous W4A8 Island Builder & Parallel Compiler           #
+# Pure-Linear 1-Homogeneous W4A8 Island Builder                               #
 # --------------------------------------------------------------------------- #
+
 
 def build_linear_w4_island_onnx(
     m_rows: int,
@@ -645,6 +630,7 @@ def build_linear_w4_island_onnx(
 # --------------------------------------------------------------------------- #
 # Stateful KV-Cache Top-Level ONNX Graph Builder                              #
 # --------------------------------------------------------------------------- #
+
 
 def _add_rmsnorm_opset17(
     nodes: list[onnx.NodeProto],
@@ -1012,42 +998,8 @@ def build_stateful_llm_onnx(
 
 
 # --------------------------------------------------------------------------- #
-# End-to-End Export Driver                                                    #
+# End-to-End SafeTensors Export Driver                                        #
 # --------------------------------------------------------------------------- #
-
-def emit_llm_ep_context_model(
-    model_proto: onnx.ModelProto,
-    *,
-    hw_cfg: HardwareConfig,
-    embed_mode: int = 1,
-    out_dir: Path | str | None = None,
-    pkgs_dir: Path | str | None = None,
-    sidecar_subdir: str = "epctx",
-    onnx_model_filename: str = "",
-    ep_sdk_version: str | None = None,
-    notes: str = "",
-    hw_config_id: int = 0,
-    max_size: int | None = None,
-) -> onnx.ModelProto:
-    """Convert LLM `LiteNPUSubgraph` nodes into canonical `com.microsoft::EPContext` nodes via `ep_context.py`."""
-    return _ep_context.convert_litenpu_model_to_ep_context(
-        model_proto,
-        hw_config=hw_cfg,
-        embed_mode=embed_mode,
-        sidecar_dir=out_dir,
-        pkgs_dir=pkgs_dir,
-        sidecar_subdir=sidecar_subdir,
-        onnx_model_filename=onnx_model_filename,
-        ep_sdk_version=ep_sdk_version,
-        notes=notes,
-        hw_config_id=hw_config_id,
-        max_size=max_size,
-    )
-
-
-def emit_llm_ep_context_node(**kwargs: Any) -> onnx.NodeProto:
-    """Emit one canonical `com.microsoft::EPContext` node via the single `ep_context.py` serializer."""
-    return _ep_context.build_ep_context_node_from_subgraph(**kwargs)
 
 
 def export_llm_bundle(
@@ -1399,16 +1351,15 @@ def export_llm_bundle(
         size_threshold=4096,
     )
 
-    for fname in ("tokenizer.json", "tokenizer_config.json", "generation_config.json", "config.json", "special_tokens_map.json"):
-        src = model_dir / fname
-        if src.is_file():
-            (out_dir / fname).write_bytes(src.read_bytes())
-
-    from litenpu.software.llm.backend.genai import build_genai_config_dict
+    copy_bundle_metadata_files([model_dir], out_dir)
 
     eff_max_seq_len = min(int(cfg.max_position_embeddings), int(max_seq_len))
-    genai_cfg = build_genai_config_dict(onnx_path, asdict(cfg), max_seq_len=eff_max_seq_len)
-    (out_dir / "genai_config.json").write_text(json.dumps(genai_cfg, indent=2), encoding="utf-8")
+    emit_portable_genai_config(
+        onnx_path,
+        asdict(cfg),
+        out_dir,
+        max_seq_len=eff_max_seq_len,
+    )
 
     lm_head_last_token_sliced = bool(slice_lm_head_last_token and lm_head_dtype != "w4")
     lm_head_slice_note: str | None = None
@@ -1439,16 +1390,7 @@ def export_llm_bundle(
         "parallel_profile": par_prof.name,
         "target_cores": int(eff_cores),
         "sharded_islands": int(sharded_island_count),
-        "hw_geometry": {
-            "tile_m": hw_cfg.tile_m,
-            "tile_n": hw_cfg.tile_n,
-            "tile_k": hw_cfg.tile_k,
-            "simd_k": hw_cfg.simd_k,
-            "lanes_n": hw_cfg.lanes_n,
-            "dma_bus_width": hw_cfg.dma_bus_width,
-            "onchip_arena_bytes": hw_cfg.onchip_arena_bytes,
-            "feature_mask": int(hw_cfg.feature_mask),
-        },
+        "hw_geometry": build_hw_geometry_dict(hw_cfg),
         "total_hw_steps": int(total_hw_steps),
         "total_cpu_fallback_steps": 0,
         "estimated_vram_1x_bytes": int(total_vram_1x),
@@ -1457,28 +1399,24 @@ def export_llm_bundle(
         "export_elapsed_s": round(time.monotonic() - t0, 2),
         "layers": layer_stats,
     }
-    if lm_head_slice_note is not None:
-        manifest["lm_head_last_token_slice_note"] = lm_head_slice_note
-    if resolved_tiers is not None:
-        manifest["prefill_m_tiers"] = [int(m) for m in resolved_tiers]
-    if enable_wrapper_fusion and wrapper_fusion_stats is not None:
-        manifest["wrapper_fusion_enabled"] = True
-        manifest["wrapper_fusion_version"] = int(WRAPPER_FUSION_VERSION)
-        manifest["wrapper_fusion_stats"] = wrapper_fusion_stats
-    if out_fmt == "epcontext":
-        manifest["output_format"] = "epcontext"
-        manifest["ep_embed_mode"] = int(embed_mode_norm)
-    if record_calib_meta:
-        manifest["w4_quant_calibration"] = summarize_w4_accuracy_records(
-            quant_acc_records,
-            block_size=eff_bs,
-            scheme=eff_scheme,
-            calib_requested=str(w4_calib).strip().lower(),
-            calib_effective=eff_calib_mode,
-        )
+    attach_optional_manifest_fields(
+        manifest,
+        lm_head_slice_note=lm_head_slice_note,
+        resolved_tiers=resolved_tiers,
+        enable_wrapper_fusion=enable_wrapper_fusion,
+        wrapper_fusion_stats=wrapper_fusion_stats,
+        output_format=out_fmt,
+        ep_embed_mode=embed_mode_norm,
+        record_calib_meta=record_calib_meta,
+        quant_acc_records=quant_acc_records,
+        block_size=eff_bs,
+        scheme=eff_scheme,
+        calib_requested=str(w4_calib).strip().lower(),
+        calib_effective=eff_calib_mode,
+    )
     if lm_head_manifest is not None:
         manifest["lm_head_island"] = lm_head_manifest
-    (out_dir / "llm_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    write_llm_manifest(out_dir, manifest)
     print(
         f"[export] DONE in {manifest['export_elapsed_s']:.1f}s -> {out_dir} "
         f"(model.onnx={manifest['onnx_proto_bytes'] / 1024:.1f} KiB, "
@@ -1488,244 +1426,64 @@ def export_llm_bundle(
     return manifest
 
 
-def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Export HuggingFace LLM (safetensors or existing ONNX) to LiteNPU W4A8 bundle.")
-    src = p.add_mutually_exclusive_group(required=True)
-    src.add_argument("--hf-repo", type=str, help="HuggingFace/ModelScope repo id (downloaded via HF_ENDPOINT).")
-    src.add_argument("--model-dir", type=Path, help="Local directory with config.json + model.safetensors.")
-    src.add_argument("--onnx-model", type=Path, help="Local pre-exported ONNX LLM `.onnx` file to rewrite & compile.")
-    p.add_argument(
-        "--onnx-subpath",
-        type=str,
-        default=None,
-        help="When paired with --hf-repo, download & rewrite this ONNX subpath (e.g. onnx/model_q4.onnx) instead of safetensors.",
-    )
-    p.add_argument("--hw-dir", type=Path, required=True, help="Hardware build directory containing csr.csv / hw_manifest.json.")
-    p.add_argument("--out-dir", type=Path, default=None, help="Output bundle directory (defaults under build/llm_models/).")
-    p.add_argument("--tokenizer-dir", type=Path, default=None, help="Optional tokenizer/config dir when using --onnx-model.")
-    p.add_argument("--hf-endpoint", type=str, default=None, help="Model hub URL (default: $HF_ENDPOINT or https://modelscope.cn/models).")
-    p.add_argument("--prefill-m", type=int, default=32, help="Prefill strip token count M (default: 32; 1 disables prefill sibling).")
-    p.add_argument(
-        "--prefill-m-tiers",
-        type=str,
-        default=None,
-        help=(
-            "Opt-in comma-separated sorted prefill M tiers (recommended for production multi-length "
-            "LLM serving: --prefill-m-tiers 8,16,32 or 1,8,16,32; default cap <=4 total tiers "
-            "including M=1; unset preserves legacy single --prefill-m export)."
-        ),
-    )
-    p.add_argument(
-        "--allow-more-tiers",
-        action="store_true",
-        default=False,
-        help="Allow >4 total M-tiers with --prefill-m-tiers (up to hard limit 8).",
-    )
-    p.add_argument(
-        "--enable-wrapper-fusion",
-        dest="enable_wrapper_fusion",
-        action="store_true",
-        help="Enable adapter-local per-island wrapper fusion attribute emission (default: enabled).",
-    )
-    p.add_argument(
-        "--no-wrapper-fusion",
-        "--disable-wrapper-fusion",
-        dest="enable_wrapper_fusion",
-        action="store_false",
-        help="Disable adapter-local per-island wrapper fusion attribute emission.",
-    )
-    p.add_argument(
-        "--onchip-io-staging",
-        choices=ONCHIP_IO_STAGING_MODES,
-        default="force_m1",
-        help=(
-            "ONCHIP scratchpad graph-IO staging policy for compiled islands: "
-            "force_m1 (default, stage M=1 and M>1 inputs when ONCHIP arena fits), "
-            "auto (stage M>1 inputs only), or off (disable ONCHIP IO staging)."
-        ),
-    )
-    p.add_argument(
-        "--internal-tile-blocked",
-        choices=INTERNAL_TILE_BLOCKED_MODES,
-        default="auto",
-        help="Internal tile-blocked activation layout policy: auto (default) or off.",
-    )
-    p.add_argument(
-        "--block-size",
-        type=int,
-        choices=LOWBIT_GROUP_SIZES,
-        default=32,
-        help="W4A8 group size in {16, 32, 64, 128} (must be a multiple of hardware tile_k; default: 32).",
-    )
-    p.add_argument(
-        "--w4-calib",
-        choices=SUPPORTED_W4_CALIB_MODES,
-        default="auto",
-        help=(
-            "Vectorized W4 weight calibration mode: auto (minmax for <=32, awq_mse/mse for >=64), "
-            "minmax, mse, or awq_mse (default: auto)."
-        ),
-    )
-    p.add_argument(
-        "--w4-scheme",
-        choices=SUPPORTED_W4_SCHEMES,
-        default="asym",
-        help="W4 per-group quantization scheme: asym (UINT4 per-group zp) or sym (zp=8) (default: asym).",
-    )
-    p.add_argument(
-        "--reblock-nbits",
-        action="store_true",
-        default=False,
-        help="When rewriting pre-quantized ONNX MatMulNBits models, force re-quantization to --block-size even if source block_size differs at 32.",
-    )
-    p.add_argument("--smooth-alpha", type=float, default=0.5, help="SmoothQuant migration alpha in [0, 1] (default: 0.5).")
-    p.add_argument(
-        "--lm-head-dtype",
-        choices=("fp16", "w4", "keep"),
-        default=None,
-        help=(
-            "LM head mode: fp16/w4 for safetensors (default: fp16; w4 compiles a pure-HW W4A8 NPU "
-            "`lm_head` island with calibrated per-token unit output scaling), keep/w4 for ONNX rewrite "
-            "(default: keep; w4 offloads dense or existing MatMulNBits LM head to NPU)."
-        ),
-    )
-    p.add_argument(
-        "--slice-lm-head-last-token",
-        "--lm-head-last-token",
-        dest="slice_lm_head_last_token",
-        action="store_true",
-        help=(
-            "When retaining a host lm_head (--lm-head-dtype fp16 for safetensors or keep for ONNX "
-            "rewrite), insert a last-token Slice ([B, S, H] -> [B, 1, H]) before final_norm / "
-            "lm_head (default: enabled)."
-        ),
-    )
-    p.add_argument(
-        "--no-slice-lm-head-last-token",
-        dest="slice_lm_head_last_token",
-        action="store_false",
-        help="Disable automatic last-token Slice insertion before retained host lm_head.",
-    )
-    p.set_defaults(enable_wrapper_fusion=True, slice_lm_head_last_token=True)
-    p.add_argument("--max-layers", type=int, default=None, help="Optional layer cap for fast smoke tests.")
-    p.add_argument("--max-seq-len", type=int, default=2048, help="Max precomputed RoPE sequence length.")
-    p.add_argument(
-        "--parallel-profile",
-        choices=("auto", "serial", "llm_decoder"),
-        default=None,
-        help="Multi-core parallel policy profile from spec/parallel_policy.json (default: policy default_profile).",
-    )
-    p.add_argument(
-        "--num-cores",
-        type=int,
-        default=None,
-        help="Override target core count for sharding (default: auto-detected from --hw-dir csr.csv).",
-    )
-    p.add_argument(
-        "--output-format",
-        choices=_ep_context.OUTPUT_FORMATS,
-        default=_ep_context.DEFAULT_OUTPUT_FORMAT,
-        help="Subgraph output format: custom_op (default) or epcontext (standard com.microsoft::EPContext).",
-    )
-    p.add_argument(
-        "--ep-embed-mode",
-        type=int,
-        choices=(0, 1),
-        default=0,
-        help="EPContext payload mode when --output-format=epcontext: 0=relative sidecar (default for LLM bundles), 1=embedded raw bytes.",
-    )
-    p.add_argument("--workers", type=int, default=4, help="Parallel island compile workers (default: 4).")
-    return p.parse_args(argv)
+class HfSafetensorsExporter(BaseLlmExporter):
+    """HuggingFace / ModelScope SafeTensors exporter (`name='hf'`, default `lm_head_dtype='fp16'`)."""
 
+    name: str = "hf"
+    default_lm_head_dtype: str = "fp16"
+    description: str = (
+        "HuggingFace / ModelScope SafeTensors -> LiteNPU W4A8 stateful "
+        "ONNX bundle exporter (pure NumPy, zero torch/ORT dependency)."
+    )
 
-def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
-    hw_cfg = load_hw_config_from_dir(args.hw_dir)
-
-    if args.onnx_model is not None or args.onnx_subpath is not None:
-        from litenpu.software.llm.export_from_onnx import (
-            download_hf_onnx_llm,
-            rewrite_onnx_llm_bundle,
-        )
-
-        lm_mode = "w4" if args.lm_head_dtype == "w4" else "keep"
-        if args.onnx_model is not None:
-            onnx_path = args.onnx_model
-            out_dir = args.out_dir or (Path(get_build_dir()) / "llm_models" / f"{onnx_path.stem}_litenpu" / "bundle")
-            tok_dir = args.tokenizer_dir
-        else:
-            assert args.hf_repo is not None
-            slug = args.hf_repo.replace("/", "__") + "-ONNX"
-            base_dir = Path(get_build_dir()) / "llm_models" / slug
-            onnx_path = download_hf_onnx_llm(
-                args.hf_repo, base_dir / "src", onnx_subpath=args.onnx_subpath, hf_endpoint=args.hf_endpoint
-            )
-            out_dir = args.out_dir or (base_dir / "bundle")
-            tok_dir = args.tokenizer_dir or (base_dir / "src")
-        rewrite_onnx_llm_bundle(
-            onnx_path=onnx_path,
+    def export(
+        self,
+        source: Path | str,
+        hw_cfg: HardwareConfig,
+        out_dir: Path,
+        options: LlmExportOptions | None = None,
+    ) -> dict[str, Any]:
+        opts = options or LlmExportOptions()
+        lm_head_dtype = self.resolve_lm_head_dtype(opts.lm_head_dtype)
+        return export_llm_bundle(
+            model_dir=Path(source),
             hw_cfg=hw_cfg,
-            out_dir=out_dir,
-            prefill_m=args.prefill_m,
-            prefill_m_tiers=args.prefill_m_tiers,
-            allow_more_tiers=args.allow_more_tiers,
-            enable_wrapper_fusion=args.enable_wrapper_fusion,
-            onchip_io_staging=args.onchip_io_staging,
-            internal_tile_blocked=args.internal_tile_blocked,
-            block_size=args.block_size,
-            w4_calib=args.w4_calib,
-            w4_scheme=args.w4_scheme,
-            reblock_nbits=args.reblock_nbits,
-            lm_head_dtype=lm_mode,
-            slice_lm_head_last_token=args.slice_lm_head_last_token,
-            tokenizer_dir=tok_dir,
-            workers=args.workers,
-            repo_id=args.hf_repo,
-            parallel_profile=args.parallel_profile,
-            num_cores=args.num_cores,
-            hw_dir=args.hw_dir,
-            output_format=args.output_format,
-            ep_embed_mode=args.ep_embed_mode,
+            out_dir=Path(out_dir),
+            prefill_m=opts.prefill_m,
+            prefill_m_tiers=opts.prefill_m_tiers,
+            allow_more_tiers=opts.allow_more_tiers,
+            enable_wrapper_fusion=opts.enable_wrapper_fusion,
+            onchip_io_staging=opts.onchip_io_staging,
+            internal_tile_blocked=opts.internal_tile_blocked,
+            block_size=opts.block_size,
+            w4_calib=opts.w4_calib,
+            w4_scheme=opts.w4_scheme,
+            smooth_alpha=opts.smooth_alpha,
+            max_layers=opts.max_layers,
+            max_seq_len=opts.max_seq_len,
+            lm_head_dtype=lm_head_dtype,
+            slice_lm_head_last_token=opts.slice_lm_head_last_token,
+            workers=opts.workers,
+            repo_id=opts.repo_id,
+            parallel_profile=opts.parallel_profile,
+            num_cores=opts.num_cores,
+            hw_dir=opts.hw_dir,
+            policy_path=opts.policy_path,
+            output_format=opts.output_format,
+            ep_embed_mode=opts.ep_embed_mode,
         )
-        return 0
-
-    if args.hf_repo:
-        slug = args.hf_repo.replace("/", "__")
-        base_dir = Path(get_build_dir()) / "llm_models" / slug
-        model_dir = download_hf_model(args.hf_repo, base_dir / "hf", hf_endpoint=args.hf_endpoint)
-        out_dir = args.out_dir or (base_dir / "bundle")
-    else:
-        model_dir = args.model_dir
-        out_dir = args.out_dir or (Path(get_build_dir()) / "llm_models" / model_dir.name / "bundle")
-
-    export_llm_bundle(
-        model_dir=model_dir,
-        hw_cfg=hw_cfg,
-        out_dir=out_dir,
-        prefill_m=args.prefill_m,
-        prefill_m_tiers=args.prefill_m_tiers,
-        allow_more_tiers=args.allow_more_tiers,
-        enable_wrapper_fusion=args.enable_wrapper_fusion,
-        onchip_io_staging=args.onchip_io_staging,
-        internal_tile_blocked=args.internal_tile_blocked,
-        block_size=args.block_size,
-        w4_calib=args.w4_calib,
-        w4_scheme=args.w4_scheme,
-        smooth_alpha=args.smooth_alpha,
-        max_layers=args.max_layers,
-        max_seq_len=args.max_seq_len,
-        lm_head_dtype="w4" if args.lm_head_dtype == "w4" else "fp16",
-        slice_lm_head_last_token=args.slice_lm_head_last_token,
-        workers=args.workers,
-        repo_id=args.hf_repo,
-        parallel_profile=args.parallel_profile,
-        num_cores=args.num_cores,
-        hw_dir=args.hw_dir,
-        output_format=args.output_format,
-        ep_embed_mode=args.ep_embed_mode,
-    )
-    return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+__all__ = [
+    "HfSafetensorsExporter",
+    "LayerCalibData",
+    "SafeTensorsStore",
+    "build_linear_w4_island_onnx",
+    "build_stateful_llm_onnx",
+    "calibrate_llm_layers",
+    "download_hf_model",
+    "emit_llm_ep_context_model",
+    "emit_llm_ep_context_node",
+    "export_llm_bundle",
+    "quantize_w4_group_asym",
+]

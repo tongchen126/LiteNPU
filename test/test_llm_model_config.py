@@ -12,7 +12,7 @@ Covers:
     top-level Gemma3 text-only configs.
   * `ModelCapabilities` summaries (hybrid GDN state layout, vision metadata,
     sliding-window/softcap fields) and JSON serializability.
-  * `export_from_onnx._infer_llm_config()` consuming nested
+  * `export.onnx_exporter._infer_llm_config()` consuming nested
     `config.json` (including the cached Qwen3.5 config when present).
 """
 
@@ -39,7 +39,7 @@ from litenpu.software.llm.model.config import (
     resolve_model_types,
     resolve_text_config,
 )
-from litenpu.software.llm.export_from_onnx import _infer_llm_config
+from litenpu.software.llm.export.onnx_exporter import _infer_llm_config
 
 
 _CACHED_QWEN35_SRC = Path(get_build_dir("llm_models", "onnx-community__Qwen3.5-0.8B-ONNX-OPT-ONNX", "src"))

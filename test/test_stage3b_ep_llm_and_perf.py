@@ -13,7 +13,7 @@ Verifies:
      asserting 0-ULP exact equality against `GoldenTileEmulator`.
   2. Realistic mini-LLM decoder ONNX graph (embedding + RMSNorm/Cast wrapper + sibling W4
      `MatMulNBits` QKV/MLP islands + stateful KV-cache attention + residual adds + LM head)
-     rewritten via `software/llm/export_from_onnx.py` into `custom_op`,
+     rewritten via `software/llm/export/onnx_exporter.py` into `custom_op`,
      `epcontext (embed_mode=1)`, and `epcontext (embed_mode=0)` and executed through
      `software/llm/backend/ort.py` (`LitenpuOrtRunner`) with 0-ULP parity across
      prefill (`M=8`), decode (`M=1`), greedy `generate()`, and `--ort-profile`.
@@ -55,7 +55,7 @@ from litenpu.adapters.onnxruntime import ep_context, ep_partitioner, run_ort_lit
 from litenpu.common import HWFeature, HardwareConfig, get_build_dir
 from litenpu.compiler import compile_onnx_to_package
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.software.llm import export_from_onnx
+from litenpu.software.llm.export import onnx_exporter
 from litenpu.software.llm.backend import ort as ort_backend
 from litenpu.software.llm.common.quant_compile import (
     pack_ort_u4_zero_points,
@@ -934,7 +934,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
             b_ep_emb1 = td / "bundle_ep_emb1"
             b_ep_emb0 = td / "bundle_ep_emb0"
 
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_custom,
@@ -944,7 +944,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
                 parallel_profile="serial",
                 output_format="custom_op",
             )
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_ep_emb1,
@@ -955,7 +955,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
                 output_format="epcontext",
                 ep_embed_mode=1,
             )
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_ep_emb0,
@@ -1466,7 +1466,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
             b_custom = td / "bundle_custom"
             b_ep = td / "bundle_ep"
 
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_custom,
@@ -1476,7 +1476,7 @@ class TestStage3BEpLlmAndPerf(unittest.TestCase):
                 parallel_profile="serial",
                 output_format="custom_op",
             )
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx,
                 hw_cfg=hw_cfg,
                 out_dir=b_ep,

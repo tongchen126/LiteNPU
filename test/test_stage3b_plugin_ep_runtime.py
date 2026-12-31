@@ -59,7 +59,7 @@ from litenpu.adapters.onnxruntime import ep_context, ep_partitioner
 from litenpu.common import HWFeature, HardwareConfig, get_build_dir
 from litenpu.compiler import compile_onnx_to_package
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.software.llm import export_from_onnx
+from litenpu.software.llm.export import onnx_exporter
 from litenpu.software.llm.common.quant_compile import (
     pack_ort_u4_zero_points,
     quantize_w4_group_asym,
@@ -1979,7 +1979,7 @@ class TestStage3BPluginEpRuntime(unittest.TestCase):
             llm_src_onnx = _build_tiny_llm_nbits_onnx(llm_src_dir / "model_q4.onnx")
 
             out_custom = td / "llm_custom"
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=llm_src_onnx,
                 hw_cfg=hw_full,
                 out_dir=out_custom,
@@ -1990,7 +1990,7 @@ class TestStage3BPluginEpRuntime(unittest.TestCase):
                 output_format="custom_op",
             )
             out_ep_emb = td / "llm_ep_emb"
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=llm_src_onnx,
                 hw_cfg=hw_full,
                 out_dir=out_ep_emb,
@@ -2002,7 +2002,7 @@ class TestStage3BPluginEpRuntime(unittest.TestCase):
                 ep_embed_mode=1,
             )
             out_ep_ext = td / "llm_ep_ext"
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=llm_src_onnx,
                 hw_cfg=hw_full,
                 out_dir=out_ep_ext,
@@ -2719,17 +2719,17 @@ class TestStage3BPluginEpRuntime(unittest.TestCase):
             out_custom = td / "b_custom"
             out_ep_emb1 = td / "b_ep1"
             out_ep_emb0 = td / "b_ep0"
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx, hw_cfg=hw_full, out_dir=out_custom,
                 prefill_m_tiers="4", enable_wrapper_fusion=True, workers=1,
                 parallel_profile="serial", output_format="custom_op",
             )
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx, hw_cfg=hw_full, out_dir=out_ep_emb1,
                 prefill_m_tiers="4", enable_wrapper_fusion=True, workers=1,
                 parallel_profile="serial", output_format="epcontext", ep_embed_mode=1,
             )
-            export_from_onnx.rewrite_onnx_llm_bundle(
+            onnx_exporter.rewrite_onnx_llm_bundle(
                 onnx_path=src_onnx, hw_cfg=hw_full, out_dir=out_ep_emb0,
                 prefill_m_tiers="4", enable_wrapper_fusion=True, workers=1,
                 parallel_profile="serial", output_format="epcontext", ep_embed_mode=0,
@@ -2918,7 +2918,7 @@ class TestStage3BPluginEpRuntime(unittest.TestCase):
                 (out_ep1, "epcontext", 1),
                 (out_ep0, "epcontext", 0),
             ):
-                export_from_onnx.rewrite_onnx_llm_bundle(
+                onnx_exporter.rewrite_onnx_llm_bundle(
                     onnx_path=src_onnx,
                     hw_cfg=hw_tp2_full,
                     out_dir=out_d,

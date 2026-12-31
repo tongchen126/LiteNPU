@@ -140,7 +140,7 @@ LiteNPU/                                    # Package root (`import litenpu`)
 │   ├── post_host/                          # Static/BIOS-style host POST (`post_host_main.c` -> `demo_post`)
 │   ├── monitor/                            # Live telemetry monitor (`litenpu_monitor_main.c` -> `litenpu_monitor`)
 │   ├── inference/                          # Python video inference & live GUI demos (`onnx/`, `et/`, `library/`)
-│   ├── llm/                                # Userspace W4A8 LLM toolchain (`common/`, `model/`, `backend/`, `frontend/`), HF/ONNX exporters (`export_from_hf.py`, `export_from_onnx.py`), unified CLI (`chat_llm.py`), & OpenAI HTTP/SSE server (`serve_llm.py`)
+│   ├── llm/                                # Userspace W4A8 LLM toolchain (`common/`, `model/`, `export/` [`BaseLlmExporter`, `HfSafetensorsExporter`, `OnnxRewriteExporter`], `backend/`, `frontend/`), unified exporter (`export_llm.py --from-hf|--from-onnx`), unified CLI (`chat_llm.py`), & OpenAI HTTP/SSE server (`serve_llm.py`)
 │   ├── gen_demo_models.py                  # Build-time `generated_demo_pkgs.h` generator for POST suite
 │   └── litenpu_demo_suite.{c,h}            # Shared POST workload suite
 ├── adapters/                               # `litenpu.adapters`: ORT/ET thin C/C++ adapters; shared pure header-only IO helpers in `common/litenpu_adapter_io.h`

@@ -25,16 +25,20 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from typing import Any, Callable, Mapping, Sequence
 import zlib
 
@@ -449,6 +453,7 @@ class TestLlmArchDagAndLazyImports(unittest.TestCase):
         "run_genai_litenpu",
         "chat_ort_litenpu",
         "chat_genai_litenpu",
+        *(f"export_from_{src}" for src in ("hf", "onnx")),
     )
 
     @staticmethod
@@ -523,25 +528,56 @@ class TestLlmArchDagAndLazyImports(unittest.TestCase):
             }
 
         layer_rank = {"common": 0, "model": 1, "backend": 2, "frontend": 3}
+        all_layers = set(layer_rank) | {"export"}
 
         def _layer_of(mod_name: str) -> str | None:
             parts = mod_name.split(".")
             if len(parts) >= 4 and parts[:3] == ["litenpu", "software", "llm"]:
-                if parts[3] in layer_rank:
+                if parts[3] in all_layers:
                     return parts[3]
             return None
 
-        # 1. Cross-layer DAG across ALL imports (including function-level lazy imports).
+        # 1. Cross-layer DAG across ALL imports (including function-level lazy imports):
+        #    common <- model <- backend <- frontend
+        #    common <- model <- export (with sole lazy helper export.base -> backend.genai)
         for mod_name, imps in imports_by_mod.items():
             src_layer = _layer_of(mod_name)
+            top_imps_for_mod = top_level_edges[mod_name]
             for imp in imps:
                 dst_layer = _layer_of(imp)
                 if src_layer is not None and dst_layer is not None:
-                    self.assertLessEqual(
-                        layer_rank[dst_layer],
-                        layer_rank[src_layer],
-                        f"Layer violation: {mod_name} ({src_layer}) -> {imp} ({dst_layer})",
-                    )
+                    if src_layer == "export":
+                        self.assertNotEqual(
+                            dst_layer,
+                            "frontend",
+                            f"Layer violation: export module {mod_name} imported frontend {imp}",
+                        )
+                        if dst_layer == "backend":
+                            self.assertEqual(
+                                mod_name,
+                                "litenpu.software.llm.export.base",
+                                f"Only export.base may lazily import backend.genai, got {mod_name} -> {imp}",
+                            )
+                            self.assertTrue(
+                                imp == "litenpu.software.llm.backend.genai"
+                                or imp.startswith("litenpu.software.llm.backend.genai."),
+                                f"export.base may only import backend.genai helper, got {imp}",
+                            )
+                            self.assertNotIn(
+                                imp,
+                                top_imps_for_mod,
+                                f"export.base must not import {imp} at top level",
+                            )
+                    elif dst_layer == "export":
+                        self.fail(
+                            f"Layer violation: {mod_name} ({src_layer}) must not import export ({imp})"
+                        )
+                    else:
+                        self.assertLessEqual(
+                            layer_rank[dst_layer],
+                            layer_rank[src_layer],
+                            f"Layer violation: {mod_name} ({src_layer}) -> {imp} ({dst_layer})",
+                        )
 
                 # Zero imports of `targets` anywhere under software/llm/.
                 imp_parts = imp.split(".")
@@ -551,7 +587,7 @@ class TestLlmArchDagAndLazyImports(unittest.TestCase):
                     f"{mod_name} must not import board targets ({imp})",
                 )
 
-                # Zero imports of the 7 deleted legacy flat modules.
+                # Zero imports of the deleted legacy flat modules.
                 for legacy in self._DELETED_LEGACY_FLAT_STEMS:
                     self.assertNotIn(
                         legacy,
@@ -568,6 +604,30 @@ class TestLlmArchDagAndLazyImports(unittest.TestCase):
                     or imp.startswith("software.llm.qwen35_vision."),
                     f"{mod_name} imported deleted flat qwen35_vision path: {imp}",
                 )
+
+        # 1b. Export package dependency isolation (no ORT in lightweight/HF modules, no GenAI/FastAPI anywhere).
+        for exp_light in (
+            "litenpu.software.llm.export",
+            "litenpu.software.llm.export.base",
+            "litenpu.software.llm.export.registry",
+            "litenpu.software.llm.export.cli",
+            "litenpu.software.llm.export.hf_exporter",
+        ):
+            self.assertIn(exp_light, imports_by_mod)
+            for imp in imports_by_mod[exp_light]:
+                top_pkg = imp.split(".")[0]
+                self.assertNotIn(
+                    top_pkg,
+                    ("onnxruntime", "onnxruntime_genai", "fastapi", "uvicorn"),
+                    f"{exp_light} must not import {imp}",
+                )
+        for imp in imports_by_mod["litenpu.software.llm.export.onnx_exporter"]:
+            top_pkg = imp.split(".")[0]
+            self.assertNotIn(
+                top_pkg,
+                ("onnxruntime_genai", "fastapi", "uvicorn"),
+                f"export.onnx_exporter must not import {imp}",
+            )
 
         # 2. Backend ORT vs GenAI strict isolation.
         ort_imps = imports_by_mod["litenpu.software.llm.backend.ort"]
@@ -675,6 +735,18 @@ class TestLlmArchDagAndLazyImports(unittest.TestCase):
             "forbidden = {'fastapi', 'uvicorn', 'onnxruntime', 'onnxruntime_genai'}; "
             "loaded = sorted(k for k in sys.modules if k.split('.')[0] in forbidden); "
             "assert not loaded, f'eager frontend deps loaded: {loaded}'"
+        )
+
+    def test_fresh_interpreter_lazy_export_import(self) -> None:
+        self._run_fresh_import_probe(
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "import litenpu.software.llm.export as ex; "
+            "assert ex.list_exporters() == ['hf', 'onnx'], ex.list_exporters(); "
+            "forbidden = {'onnxruntime', 'onnxruntime_genai', 'fastapi', 'uvicorn'}; "
+            "loaded = sorted(k for k in sys.modules if k.split('.')[0] in forbidden); "
+            "assert not loaded, f'eager export deps loaded: {loaded}'; "
+            "assert 'litenpu.software.llm.export.hf_exporter' not in sys.modules; "
+            "assert 'litenpu.software.llm.export.onnx_exporter' not in sys.modules"
         )
 
 
@@ -1708,6 +1780,291 @@ class TestOpenAIServerEndpointsAndUvicorn(unittest.TestCase):
             server.should_exit = True
             thread.join(timeout=5.0)
             self.assertFalse(thread.is_alive(), "uvicorn server thread did not shut down cleanly")
+
+
+# --------------------------------------------------------------------------- #
+# Section 6: Exporter Registry, Unified Export CLI & Help Demo Verification   #
+# --------------------------------------------------------------------------- #
+
+
+class TestExporterRegistryCliAndHelpDemos(unittest.TestCase):
+    """Verify `software/llm/export/` registry, unified `export_llm` CLI, and `--help` demos."""
+
+    def test_builtin_exporters_and_custom_registration(self) -> None:
+        from litenpu.common import HardwareConfig
+        from litenpu.software.llm.export import (
+            BaseLlmExporter,
+            LlmExportOptions,
+            create_exporter,
+            get_exporter_class,
+            get_exporter_spec,
+            list_exporters,
+            register_exporter,
+            unregister_exporter,
+        )
+        from litenpu.software.llm.export.hf_exporter import HfSafetensorsExporter
+        from litenpu.software.llm.export.onnx_exporter import OnnxRewriteExporter
+
+        self.assertEqual(list_exporters(), ["hf", "onnx"])
+        self.assertEqual(get_exporter_spec("hf").default_lm_head_dtype, "fp16")
+        self.assertEqual(get_exporter_spec("onnx").default_lm_head_dtype, "keep")
+        self.assertIs(get_exporter_class("hf"), HfSafetensorsExporter)
+        self.assertIs(get_exporter_class("onnx"), OnnxRewriteExporter)
+        self.assertTrue(issubclass(HfSafetensorsExporter, BaseLlmExporter))
+        self.assertTrue(issubclass(OnnxRewriteExporter, BaseLlmExporter))
+
+        self.assertEqual(HfSafetensorsExporter.resolve_lm_head_dtype(None), "fp16")
+        self.assertEqual(HfSafetensorsExporter.resolve_lm_head_dtype("fp16"), "fp16")
+        self.assertEqual(HfSafetensorsExporter.resolve_lm_head_dtype("w4"), "w4")
+        self.assertEqual(OnnxRewriteExporter.resolve_lm_head_dtype(None), "keep")
+        self.assertEqual(OnnxRewriteExporter.resolve_lm_head_dtype("keep"), "keep")
+        self.assertEqual(OnnxRewriteExporter.resolve_lm_head_dtype("w4"), "w4")
+        with self.assertRaises(ValueError):
+            HfSafetensorsExporter.resolve_lm_head_dtype("int8")
+
+        custom_name = "custom_toy_exporter_v1"
+        self.addCleanup(unregister_exporter, custom_name)
+
+        @register_exporter(custom_name)
+        class _ToyExporter(BaseLlmExporter):
+            name = custom_name
+            default_lm_head_dtype = "w4"
+            description = "Toy custom exporter for unit tests"
+
+            def export(
+                self,
+                source: Path | str,
+                hw_cfg: HardwareConfig,
+                out_dir: Path,
+                options: LlmExportOptions | None = None,
+            ) -> dict[str, Any]:
+                return {
+                    "exporter": self.name,
+                    "source": str(source),
+                    "out_dir": str(out_dir),
+                    "tile_m": hw_cfg.tile_m,
+                    "lm_head_dtype": self.resolve_lm_head_dtype(
+                        options.lm_head_dtype if options else None
+                    ),
+                }
+
+        self.assertEqual(list_exporters(), ["hf", "onnx", custom_name])
+        inst = create_exporter(custom_name)
+        self.assertIsInstance(inst, _ToyExporter)
+        res = inst.export("dummy_src", HardwareConfig(), Path("dummy_out"))
+        self.assertEqual(res["exporter"], custom_name)
+        self.assertEqual(res["lm_head_dtype"], "w4")
+
+        unregister_exporter(custom_name)
+        self.assertEqual(list_exporters(), ["hf", "onnx"])
+        with self.assertRaises(KeyError):
+            create_exporter(custom_name)
+        for builtin_name in ("hf", "onnx"):
+            with self.assertRaises(ValueError):
+                unregister_exporter(builtin_name)
+
+    def test_export_cli_mutual_exclusion_defaults_and_routing(self) -> None:
+        from litenpu.common import HardwareConfig
+        from litenpu.software.llm.export import cli as export_cli
+        from litenpu.software.llm.export import hf_exporter, onnx_exporter
+
+        parser = export_cli.build_export_arg_parser()
+
+        # 1. Reject neither --from-hf nor --from-onnx.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm_none:
+                parser.parse_args(["--hw-dir", "hw_dir"])
+        self.assertEqual(cm_none.exception.code, 2)
+
+        # 2. Reject both --from-hf and --from-onnx.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm_both:
+                parser.parse_args([
+                    "--from-hf", "Qwen/Qwen3.5-0.8B",
+                    "--from-onnx", "model.onnx",
+                    "--hw-dir", "hw_dir",
+                ])
+        self.assertEqual(cm_both.exception.code, 2)
+
+        # 3. Reject --from-hf combined with --onnx-subpath.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm_subpath:
+                export_cli.main([
+                    "--from-hf", "Qwen/Qwen3.5-0.8B",
+                    "--onnx-subpath", "onnx/model_q4f16.onnx",
+                    "--hw-dir", "hw_dir",
+                ])
+        self.assertEqual(cm_subpath.exception.code, 2)
+
+        # 4. Local ONNX file routing & default lm_head_dtype='keep'.
+        captured_rw_local: dict[str, Any] = {}
+        with (
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+            mock.patch.object(
+                onnx_exporter,
+                "download_hf_onnx_llm",
+                side_effect=AssertionError("should not download local .onnx"),
+            ),
+            mock.patch.object(
+                onnx_exporter,
+                "rewrite_onnx_llm_bundle",
+                side_effect=lambda **kw: captured_rw_local.update(kw) or {},
+            ),
+        ):
+            rc = export_cli.main(["--from-onnx", "local_model.onnx", "--hw-dir", "hw_dir"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_rw_local["onnx_path"], Path("local_model.onnx"))
+        self.assertEqual(captured_rw_local["lm_head_dtype"], "keep")
+        self.assertIsNone(captured_rw_local["repo_id"])
+
+        # 5. Local ONNX directory routing (auto-resolves onnx/model_q4f16.onnx).
+        with tempfile.TemporaryDirectory() as tmpd:
+            local_onnx_dir = Path(tmpd)
+            onnx_file = local_onnx_dir / "onnx" / "model_q4f16.onnx"
+            onnx_file.parent.mkdir(parents=True, exist_ok=True)
+            onnx_file.write_bytes(b"")
+            captured_rw_dir: dict[str, Any] = {}
+            with (
+                mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+                mock.patch.object(
+                    onnx_exporter,
+                    "download_hf_onnx_llm",
+                    side_effect=AssertionError("should not download local ONNX directory"),
+                ),
+                mock.patch.object(
+                    onnx_exporter,
+                    "rewrite_onnx_llm_bundle",
+                    side_effect=lambda **kw: captured_rw_dir.update(kw) or {},
+                ),
+            ):
+                rc = export_cli.main(["--from-onnx", str(local_onnx_dir), "--hw-dir", "hw_dir"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_rw_dir["onnx_path"], onnx_file)
+            self.assertEqual(captured_rw_dir["tokenizer_dir"], local_onnx_dir)
+            self.assertIsNone(captured_rw_dir["repo_id"])
+            self.assertEqual(captured_rw_dir["lm_head_dtype"], "keep")
+
+        # 6. Hub ONNX repo ID routing -> calls download_hf_onnx_llm with onnx_subpath.
+        captured_rw_hub: dict[str, Any] = {}
+        dl_onnx_calls: list[dict[str, Any]] = []
+
+        def _fake_dl_onnx(repo_id: str, dst_dir: Path, **kw: Any) -> Path:
+            dl_onnx_calls.append({"repo_id": repo_id, "dst_dir": dst_dir, **kw})
+            return dst_dir / "onnx" / "model_q4f16.onnx"
+
+        with (
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+            mock.patch.object(onnx_exporter, "download_hf_onnx_llm", side_effect=_fake_dl_onnx),
+            mock.patch.object(
+                onnx_exporter,
+                "rewrite_onnx_llm_bundle",
+                side_effect=lambda **kw: captured_rw_hub.update(kw) or {},
+            ),
+        ):
+            rc = export_cli.main([
+                "--from-onnx", "onnx-community/Qwen3.5-0.8B-ONNX",
+                "--onnx-subpath", "onnx/model_q4f16.onnx",
+                "--hw-dir", "hw_dir",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(dl_onnx_calls), 1)
+        self.assertEqual(dl_onnx_calls[0]["repo_id"], "onnx-community/Qwen3.5-0.8B-ONNX")
+        self.assertEqual(dl_onnx_calls[0]["onnx_subpath"], "onnx/model_q4f16.onnx")
+        self.assertEqual(captured_rw_hub["repo_id"], "onnx-community/Qwen3.5-0.8B-ONNX")
+        self.assertEqual(captured_rw_hub["lm_head_dtype"], "keep")
+
+        # 7. Local HF SafeTensors directory routing & default lm_head_dtype='fp16'.
+        captured_hf_local: dict[str, Any] = {}
+        with (
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+            mock.patch.object(
+                hf_exporter,
+                "download_hf_model",
+                side_effect=AssertionError("should not download local HF dir"),
+            ),
+            mock.patch.object(
+                hf_exporter,
+                "export_llm_bundle",
+                side_effect=lambda **kw: captured_hf_local.update(kw) or {},
+            ),
+        ):
+            rc = export_cli.main(["--from-hf", "local_hf_dir", "--hw-dir", "hw_dir"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured_hf_local["model_dir"], Path("local_hf_dir"))
+        self.assertEqual(captured_hf_local["lm_head_dtype"], "fp16")
+        self.assertIsNone(captured_hf_local["repo_id"])
+
+        # 8. Hub HF SafeTensors repo ID routing & explicit --lm-head-dtype w4 override.
+        captured_hf_hub: dict[str, Any] = {}
+        dl_hf_calls: list[dict[str, Any]] = []
+
+        def _fake_dl_hf(repo_id: str, dst_dir: Path, **kw: Any) -> Path:
+            dl_hf_calls.append({"repo_id": repo_id, "dst_dir": dst_dir, **kw})
+            return dst_dir
+
+        with (
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()),
+            mock.patch.object(hf_exporter, "download_hf_model", side_effect=_fake_dl_hf),
+            mock.patch.object(
+                hf_exporter,
+                "export_llm_bundle",
+                side_effect=lambda **kw: captured_hf_hub.update(kw) or {},
+            ),
+        ):
+            rc = export_cli.main([
+                "--from-hf", "Qwen/Qwen3.5-0.8B",
+                "--hw-dir", "hw_dir",
+                "--lm-head-dtype", "w4",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(dl_hf_calls), 1)
+        self.assertEqual(dl_hf_calls[0]["repo_id"], "Qwen/Qwen3.5-0.8B")
+        self.assertEqual(captured_hf_hub["repo_id"], "Qwen/Qwen3.5-0.8B")
+        self.assertEqual(captured_hf_hub["lm_head_dtype"], "w4")
+
+    def test_cli_help_contains_qwen35_demos_and_zero_abs_paths(self) -> None:
+        from litenpu.tools import check_layers
+
+        cases = [
+            (
+                "export_llm.py --help",
+                [sys.executable, "software/llm/export_llm.py", "--help"],
+                ("Qwen3.5-0.8B", "software/llm/export_llm.py", "--from-onnx", "--from-hf"),
+            ),
+            (
+                "chat_llm.py --help",
+                [sys.executable, "software/llm/chat_llm.py", "--help"],
+                ("Qwen3.5-0.8B", "software/llm/chat_llm.py"),
+            ),
+            (
+                "serve_llm.py --help",
+                [sys.executable, "software/llm/serve_llm.py", "--help"],
+                ("Qwen3.5-0.8B", "software/llm/serve_llm.py"),
+            ),
+            (
+                "python3 -m litenpu.software.llm export --help",
+                [sys.executable, "-m", "litenpu.software.llm", "export", "--help"],
+                ("Qwen3.5-0.8B", "software/llm/export_llm.py", "--from-onnx", "--from-hf"),
+            ),
+        ]
+        for label, cmd, required_tokens in cases:
+            with self.subTest(cmd=label):
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(_REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"{label} exited {proc.returncode}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+                )
+                for tok in required_tokens:
+                    self.assertIn(tok, proc.stdout, f"{label} missing {tok!r} in --help output")
+                abs_hits = check_layers.find_absolute_paths_in_text(proc.stdout, rel_path=label)
+                self.assertEqual(abs_hits, [], f"{label} --help contains absolute paths: {abs_hits}")
 
 
 if __name__ == "__main__":

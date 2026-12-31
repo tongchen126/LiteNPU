@@ -16,11 +16,12 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-_LAZY_SUBPACKAGES = frozenset({"common", "model", "backend", "frontend"})
+_LAZY_SUBPACKAGES = frozenset({"common", "model", "backend", "frontend", "export"})
 
 __all__ = [
     "backend",
     "common",
+    "export",
     "frontend",
     "model",
 ]

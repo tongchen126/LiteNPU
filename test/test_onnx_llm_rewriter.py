@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Tests for off-the-shelf ONNX LLM rewrite & compile (`export_from_onnx.py`).
+"""Tests for off-the-shelf ONNX LLM rewrite & compile (`export/onnx_exporter.py`).
 
 Covers:
   * Opset-14 `com.microsoft::MatMulNBits` LLM (`bits=4, block_size=32`, 3-input
@@ -37,9 +37,9 @@ import onnxruntime as ort
 
 from litenpu.adapters import LITENPU_CUSTOM_OP_DOMAIN, LITENPU_CUSTOM_OP_NAME
 from litenpu.software.llm.backend.genai import build_genai_config_dict
-from litenpu.software.llm.export_from_onnx import (
+from litenpu.software.llm.export.cli import _parse_args
+from litenpu.software.llm.export.onnx_exporter import (
     _fold_redundant_casts,
-    _parse_args,
     _slice_lm_head_last_token,
     rewrite_onnx_llm_bundle,
 )
@@ -1243,17 +1243,17 @@ class TestLmHeadLastTokenSlice(unittest.TestCase):
             self.skipTest("gcc/make unavailable")
 
         # 1. CLI flag defaults, compatibility aliases & opt-out flags.
-        args_def = _parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw"])
+        args_def = _parse_args(["--from-onnx", "m.onnx", "--hw-dir", "hw"])
         self.assertTrue(args_def.slice_lm_head_last_token)
         self.assertTrue(args_def.enable_wrapper_fusion)
         self.assertEqual(args_def.onchip_io_staging, "force_m1")
         self.assertEqual(args_def.internal_tile_blocked, "auto")
-        args_a = _parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw", "--slice-lm-head-last-token"])
+        args_a = _parse_args(["--from-onnx", "m.onnx", "--hw-dir", "hw", "--slice-lm-head-last-token"])
         self.assertTrue(args_a.slice_lm_head_last_token)
-        args_b = _parse_args(["--onnx-model", "m.onnx", "--hw-dir", "hw", "--lm-head-last-token"])
+        args_b = _parse_args(["--from-onnx", "m.onnx", "--hw-dir", "hw", "--lm-head-last-token"])
         self.assertTrue(args_b.slice_lm_head_last_token)
         args_off = _parse_args([
-            "--onnx-model", "m.onnx",
+            "--from-onnx", "m.onnx",
             "--hw-dir", "hw",
             "--no-slice-lm-head-last-token",
             "--no-wrapper-fusion",

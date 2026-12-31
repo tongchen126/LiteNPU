@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 #
 # This file is part of LiteNPU.
 #
@@ -37,15 +36,12 @@ a hardware-ready LiteNPU bundle (`model.onnx` + `model.onnx.data` +
 
 from __future__ import annotations
 
-import argparse
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
-import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
-import sys
 import time
 from typing import Any, Mapping, Sequence
 
@@ -53,19 +49,6 @@ import numpy as np
 import onnx
 from onnx import TensorProto, external_data_helper, helper, numpy_helper
 import onnxruntime as ort
-
-_LLM_DIR = Path(__file__).resolve().parent
-_LITENPU_ROOT = _LLM_DIR.parents[1]
-if str(_LITENPU_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(_LITENPU_ROOT.parent))
-if importlib.util.find_spec("litenpu") is None:
-    _spec = importlib.util.spec_from_file_location(
-        "litenpu", str(_LITENPU_ROOT / "__init__.py"), submodule_search_locations=[str(_LITENPU_ROOT)]
-    )
-    if _spec is not None and _spec.loader is not None:
-        _mod = importlib.util.module_from_spec(_spec)
-        sys.modules["litenpu"] = _mod
-        _spec.loader.exec_module(_mod)
 
 from litenpu.adapters import (
     LITENPU_CUSTOM_OP_DOMAIN,
@@ -76,22 +59,15 @@ from litenpu.adapters.parallel_policy import resolve_parallel_profile
 from litenpu.common import (
     HardwareConfig,
     LOWBIT_GROUP_SIZES,
-    get_build_dir,
-    load_hw_config_from_dir,
 )
 from litenpu.compiler.plan_payload import (
-    INTERNAL_TILE_BLOCKED_MODES,
-    ONCHIP_IO_STAGING_MODES,
     parse_internal_tile_blocked_mode,
     parse_onchip_io_staging_mode,
 )
 from litenpu.software.llm.common.quant_compile import (
     CALIBRATION_PROMPTS,
     DEFAULT_HF_ENDPOINT,
-    SUPPORTED_W4_CALIB_MODES,
     SUPPORTED_W4_SCHEMES,
-    UNIT_INPUT_SCALE,
-    WRAPPER_FUSION_VERSION,
     compile_planned_w4_islands_batch,
     dequant_w4_group_asym,
     download_hub_file,
@@ -101,10 +77,20 @@ from litenpu.software.llm.common.quant_compile import (
     quantize_w4_group_asym,
     quantize_w4_group_calibrated,
     resolve_w4_calib_mode,
-    summarize_w4_accuracy_records,
     validate_w4_block_size,
 )
 from litenpu.software.llm.common.tokenizer import load_hf_tokenizer
+from litenpu.software.llm.export.base import (
+    BaseLlmExporter,
+    LlmExportOptions,
+    attach_optional_manifest_fields,
+    build_hw_geometry_dict,
+    copy_bundle_metadata_files,
+    emit_llm_ep_context_model,
+    emit_llm_ep_context_node,
+    emit_portable_genai_config,
+    write_llm_manifest,
+)
 from litenpu.software.llm.model.config import LlmConfig, resolve_text_config
 
 
@@ -145,6 +131,7 @@ _ORT_TYPE_TO_NP: dict[str, Any] = {
 # --------------------------------------------------------------------------- #
 # Hub Downloader for Pre-Exported Online ONNX LLMs                            #
 # --------------------------------------------------------------------------- #
+
 
 def download_hf_onnx_llm(
     repo_id: str,
@@ -218,6 +205,7 @@ def download_hf_onnx_llm(
 # --------------------------------------------------------------------------- #
 # Tensor Loading & Linear Projection Discovery                                #
 # --------------------------------------------------------------------------- #
+
 
 def _load_init_array(tp: onnx.TensorProto, base_dir: Path) -> np.ndarray:
     """Decode one `TensorProto` initializer (handling external data and BF16)."""
@@ -684,6 +672,7 @@ def _discover_linear_candidates(
 # --------------------------------------------------------------------------- #
 # Streaming-Safe ORT Tap Calibration & Metadata Inference                     #
 # --------------------------------------------------------------------------- #
+
 
 def _find_meta_file(search_dirs: list[Path], filename: str) -> Path | None:
     for d in search_dirs:
@@ -2028,6 +2017,7 @@ def _slice_lm_head_last_token(
 # Unused Initializer & Dead Constant-Helper Garbage Collection                #
 # --------------------------------------------------------------------------- #
 
+
 def _collect_subgraph_inputs(graph: onnx.GraphProto) -> set[str]:
     used: set[str] = set()
     for nd in graph.node:
@@ -2086,8 +2076,9 @@ def _prune_dead_const_nodes_and_inits(graph: onnx.GraphProto) -> tuple[int, int]
 
 
 # --------------------------------------------------------------------------- #
-# End-to-End ONNX LLM Rewrite & Compile Driver                                #
+# Sidecar Copying & End-to-End ONNX LLM Rewrite Driver                        #
 # --------------------------------------------------------------------------- #
+
 
 def _copy_onnx_sidecar_with_external_data(model_path: Path, out_dir: Path) -> str:
     """Copy an ONNX sidecar plus referenced external data files into `out_dir`.
@@ -2133,41 +2124,6 @@ def _copy_onnx_sidecar_with_external_data(model_path: Path, out_dir: Path) -> st
 def _copy_embed_tokens_sidecar(embed_path: Path, out_dir: Path) -> str:
     """Copy `embed_tokens*.onnx` plus referenced external data files into `out_dir`."""
     return _copy_onnx_sidecar_with_external_data(embed_path, out_dir)
-
-
-def emit_llm_ep_context_model(
-    model_proto: onnx.ModelProto,
-    *,
-    hw_cfg: HardwareConfig,
-    embed_mode: int = 1,
-    out_dir: Path | str | None = None,
-    pkgs_dir: Path | str | None = None,
-    sidecar_subdir: str = "epctx",
-    onnx_model_filename: str = "",
-    ep_sdk_version: str | None = None,
-    notes: str = "",
-    hw_config_id: int = 0,
-    max_size: int | None = None,
-) -> onnx.ModelProto:
-    """Convert LLM `LiteNPUSubgraph` nodes into canonical `com.microsoft::EPContext` nodes via `ep_context.py`."""
-    return _ep_context.convert_litenpu_model_to_ep_context(
-        model_proto,
-        hw_config=hw_cfg,
-        embed_mode=embed_mode,
-        sidecar_dir=out_dir,
-        pkgs_dir=pkgs_dir,
-        sidecar_subdir=sidecar_subdir,
-        onnx_model_filename=onnx_model_filename,
-        ep_sdk_version=ep_sdk_version,
-        notes=notes,
-        hw_config_id=hw_config_id,
-        max_size=max_size,
-    )
-
-
-def emit_llm_ep_context_node(**kwargs: Any) -> onnx.NodeProto:
-    """Emit one canonical `com.microsoft::EPContext` node via the single `ep_context.py` serializer."""
-    return _ep_context.build_ep_context_node_from_subgraph(**kwargs)
 
 
 def rewrite_onnx_llm_bundle(
@@ -2676,10 +2632,7 @@ def rewrite_onnx_llm_bundle(
         size_threshold=4096,
     )
 
-    for fname in ("tokenizer.json", "tokenizer_config.json", "generation_config.json", "config.json", "special_tokens_map.json"):
-        src_f = _find_meta_file(search_dirs, fname)
-        if src_f is not None:
-            (out_dir / fname).write_bytes(src_f.read_bytes())
+    copy_bundle_metadata_files(search_dirs, out_dir)
 
     # Copy external embed_tokens sidecar when the decoder graph consumes `inputs_embeds`.
     embed_tokens_model: str | None = None
@@ -2705,7 +2658,7 @@ def rewrite_onnx_llm_bundle(
             f"[rewrite] copied vision sidecar {vision_path} -> {out_dir / vision_encoder_model}",
             flush=True,
         )
-        for manifest_key, fname, dst_attr in (
+        for _manifest_key, fname, dst_attr in (
             ("processor_config", "processor_config.json", "processor_config"),
             ("preprocessor_config", "preprocessor_config.json", "preprocessor_config"),
             ("chat_template", "chat_template.jinja", "chat_template"),
@@ -2728,12 +2681,14 @@ def rewrite_onnx_llm_bundle(
                 chat_template_file = fname
 
     # Emit a portable `genai_config.json` matching `model.onnx` IO for direct `onnxruntime-genai` use.
-    from litenpu.software.llm.backend.genai import build_genai_config_dict
-
     src_genai_p = _find_meta_file(search_dirs, "genai_config.json")
     src_genai_cfg = json.loads(src_genai_p.read_text(encoding="utf-8")) if src_genai_p is not None else None
-    genai_cfg = build_genai_config_dict(out_onnx, asdict(llm_cfg), existing_genai_cfg=src_genai_cfg)
-    (out_dir / "genai_config.json").write_text(json.dumps(genai_cfg, indent=2), encoding="utf-8")
+    emit_portable_genai_config(
+        out_onnx,
+        asdict(llm_cfg),
+        out_dir,
+        existing_genai_cfg=src_genai_cfg,
+    )
 
     manifest: dict[str, Any] = {
         "schema_version": 2,
@@ -2755,16 +2710,7 @@ def rewrite_onnx_llm_bundle(
         "parallel_profile": par_prof.name,
         "target_cores": int(eff_cores),
         "sharded_islands": int(sharded_island_count),
-        "hw_geometry": {
-            "tile_m": hw_cfg.tile_m,
-            "tile_n": hw_cfg.tile_n,
-            "tile_k": hw_cfg.tile_k,
-            "simd_k": hw_cfg.simd_k,
-            "lanes_n": hw_cfg.lanes_n,
-            "dma_bus_width": hw_cfg.dma_bus_width,
-            "onchip_arena_bytes": hw_cfg.onchip_arena_bytes,
-            "feature_mask": int(hw_cfg.feature_mask),
-        },
+        "hw_geometry": build_hw_geometry_dict(hw_cfg),
         "total_offloaded_projections": len(candidates) + (1 if lm_head_cand is not None else 0),
         "total_fused_islands": len(groups),
         "folded_cast_nodes": int(cast_fold_stats["total"]),
@@ -2783,25 +2729,21 @@ def rewrite_onnx_llm_bundle(
         "export_elapsed_s": round(time.monotonic() - t0, 2),
         "islands": island_records,
     }
-    if lm_head_slice_note is not None:
-        manifest["lm_head_last_token_slice_note"] = lm_head_slice_note
-    if resolved_tiers is not None:
-        manifest["prefill_m_tiers"] = [int(m) for m in resolved_tiers]
-    if enable_wrapper_fusion and wrapper_fusion_stats is not None:
-        manifest["wrapper_fusion_enabled"] = True
-        manifest["wrapper_fusion_version"] = int(WRAPPER_FUSION_VERSION)
-        manifest["wrapper_fusion_stats"] = wrapper_fusion_stats
-    if out_fmt == "epcontext":
-        manifest["output_format"] = "epcontext"
-        manifest["ep_embed_mode"] = int(embed_mode_norm)
-    if record_calib_meta:
-        manifest["w4_quant_calibration"] = summarize_w4_accuracy_records(
-            quant_acc_records,
-            block_size=eff_target_bs,
-            scheme=eff_scheme,
-            calib_requested=str(w4_calib).strip().lower(),
-            calib_effective=eff_calib_mode,
-        )
+    attach_optional_manifest_fields(
+        manifest,
+        lm_head_slice_note=lm_head_slice_note,
+        resolved_tiers=resolved_tiers,
+        enable_wrapper_fusion=enable_wrapper_fusion,
+        wrapper_fusion_stats=wrapper_fusion_stats,
+        output_format=out_fmt,
+        ep_embed_mode=embed_mode_norm,
+        record_calib_meta=record_calib_meta,
+        quant_acc_records=quant_acc_records,
+        block_size=eff_target_bs,
+        scheme=eff_scheme,
+        calib_requested=str(w4_calib).strip().lower(),
+        calib_effective=eff_calib_mode,
+    )
     if embed_tokens_model is not None:
         manifest["embed_tokens_model"] = embed_tokens_model
     if vision_encoder_model is not None:
@@ -2812,7 +2754,7 @@ def rewrite_onnx_llm_bundle(
         manifest["preprocessor_config"] = preprocessor_config_file
     if chat_template_file is not None:
         manifest["chat_template"] = chat_template_file
-    (out_dir / "llm_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    write_llm_manifest(out_dir, manifest)
     print(
         f"[rewrite] DONE in {manifest['export_elapsed_s']:.1f}s -> {out_dir} "
         f"(islands={len(groups)}, pruned_inits={rm_inits}, "
@@ -2824,207 +2766,114 @@ def rewrite_onnx_llm_bundle(
     return manifest
 
 
-def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(
-        description="Rewrite & compile an existing online/local ONNX LLM into a LiteNPU W4A8 bundle."
-    )
-    src = p.add_mutually_exclusive_group(required=True)
-    src.add_argument("--onnx-model", type=Path, help="Local path to an existing ONNX LLM `.onnx` file.")
-    src.add_argument("--hf-repo", type=str, help="Hub repo id containing pre-exported ONNX LLM files.")
-    p.add_argument(
-        "--onnx-subpath",
-        type=str,
-        default=None,
-        help="Optional ONNX file subpath inside --hf-repo (e.g. onnx/model_q4.onnx or onnx/model_q4f16.onnx).",
-    )
-    p.add_argument("--hw-dir", type=Path, required=True, help="Hardware build directory containing csr.csv / hw_manifest.json.")
-    p.add_argument("--out-dir", type=Path, default=None, help="Output bundle directory (defaults under build/llm_models/).")
-    p.add_argument("--tokenizer-dir", type=Path, default=None, help="Optional directory containing tokenizer.json / config.json.")
-    p.add_argument("--hf-endpoint", type=str, default=None, help="Model hub URL (default: $HF_ENDPOINT or ModelScope mirror).")
-    p.add_argument("--prefill-m", type=int, default=32, help="Prefill strip token count M (default: 32; 1 disables prefill sibling).")
-    p.add_argument(
-        "--prefill-m-tiers",
-        type=str,
-        default=None,
-        help=(
-            "Opt-in comma-separated sorted prefill M tiers (recommended for production multi-length "
-            "LLM serving: --prefill-m-tiers 8,16,32 or 1,8,16,32; default cap <=4 total tiers "
-            "including M=1; unset preserves legacy single --prefill-m export)."
-        ),
-    )
-    p.add_argument(
-        "--allow-more-tiers",
-        action="store_true",
-        default=False,
-        help="Allow >4 total M-tiers with --prefill-m-tiers (up to hard limit 8).",
-    )
-    p.add_argument(
-        "--enable-wrapper-fusion",
-        dest="enable_wrapper_fusion",
-        action="store_true",
-        help="Enable adapter-local per-island wrapper fusion attribute emission (default: enabled).",
-    )
-    p.add_argument(
-        "--no-wrapper-fusion",
-        "--disable-wrapper-fusion",
-        dest="enable_wrapper_fusion",
-        action="store_false",
-        help="Disable adapter-local per-island wrapper fusion attribute emission.",
-    )
-    p.add_argument(
-        "--onchip-io-staging",
-        choices=ONCHIP_IO_STAGING_MODES,
-        default="force_m1",
-        help=(
-            "ONCHIP scratchpad graph-IO staging policy for compiled islands: "
-            "force_m1 (default, stage M=1 and M>1 inputs when ONCHIP arena fits), "
-            "auto (stage M>1 inputs only), or off (disable ONCHIP IO staging)."
-        ),
-    )
-    p.add_argument(
-        "--internal-tile-blocked",
-        choices=INTERNAL_TILE_BLOCKED_MODES,
-        default="auto",
-        help="Internal tile-blocked activation layout policy: auto (default) or off.",
-    )
-    p.add_argument(
-        "--block-size",
-        type=int,
-        choices=LOWBIT_GROUP_SIZES,
-        default=32,
-        help=(
-            "Target W4A8 group size in {16, 32, 64, 128} (must be a multiple of hardware tile_k; "
-            "default: 32; passing 64 or 128 re-quantizes MatMulNBits and dense weights to that block_size)."
-        ),
-    )
-    p.add_argument(
-        "--w4-calib",
-        choices=SUPPORTED_W4_CALIB_MODES,
-        default="auto",
-        help=(
-            "Vectorized W4 weight calibration mode: auto (minmax for <=32, awq_mse/mse for >=64), "
-            "minmax, mse, or awq_mse (default: auto)."
-        ),
-    )
-    p.add_argument(
-        "--w4-scheme",
-        choices=SUPPORTED_W4_SCHEMES,
-        default="asym",
-        help="W4 per-group quantization scheme: asym (UINT4 per-group zp) or sym (zp=8) (default: asym).",
-    )
-    p.add_argument(
-        "--reblock-nbits",
-        action="store_true",
-        default=False,
-        help="Force re-quantization of pre-quantized ONNX MatMulNBits nodes to --block-size even when --block-size is 32.",
-    )
-    p.add_argument(
-        "--lm-head-dtype",
-        choices=("keep", "w4"),
-        default="keep",
-        help=(
-            "LM head mode: keep existing host node untouched (`keep`, default), or compile the LM head "
-            "as a pure-HW W4A8 NPU island (`w4`: quantizes dense FP16/FP32 weights, or offloads an existing "
-            "MatMulNBits LM head with its prepacked weights and per-token unit output scaling)."
-        ),
-    )
-    p.add_argument(
-        "--slice-lm-head-last-token",
-        "--lm-head-last-token",
-        dest="slice_lm_head_last_token",
-        action="store_true",
-        help=(
-            "When --lm-head-dtype keep, insert a last-token Slice ([B, S, H] -> [B, 1, H]) before "
-            "the retained host lm_head (hoisting past sole-consumer final norm/Cast when safe) to "
-            "eliminate wasted prefill lm_head work (default: enabled; skipped automatically if "
-            "num_logits_to_keep or a pre-lm_head sequence-axis Slice/Gather already exists)."
-        ),
-    )
-    p.add_argument(
-        "--no-slice-lm-head-last-token",
-        dest="slice_lm_head_last_token",
-        action="store_false",
-        help="Disable automatic last-token Slice insertion before retained host lm_head.",
-    )
-    p.set_defaults(enable_wrapper_fusion=True, slice_lm_head_last_token=True)
-    p.add_argument("--max-offload-out-features", type=int, default=65536, help="Exclude projections with N >= limit (LM head guard).")
-    p.add_argument("--calib-prompts", type=int, default=6, help="Number of ORT tap calibration prompts (default: 6).")
-    p.add_argument("--max-calib-tokens", type=int, default=64, help="Max tokens per calibration prompt (default: 64).")
-    p.add_argument(
-        "--parallel-profile",
-        choices=("auto", "serial", "llm_decoder"),
-        default=None,
-        help="Multi-core parallel policy profile from spec/parallel_policy.json (default: policy default_profile).",
-    )
-    p.add_argument(
-        "--num-cores",
-        type=int,
-        default=None,
-        help="Override target core count for sharding (default: auto-detected from --hw-dir csr.csv).",
-    )
-    p.add_argument(
-        "--output-format",
-        choices=_ep_context.OUTPUT_FORMATS,
-        default=_ep_context.DEFAULT_OUTPUT_FORMAT,
-        help="Subgraph output format: custom_op (default) or epcontext (standard com.microsoft::EPContext).",
-    )
-    p.add_argument(
-        "--ep-embed-mode",
-        type=int,
-        choices=(0, 1),
-        default=0,
-        help="EPContext payload mode when --output-format=epcontext: 0=relative sidecar (default for LLM bundles), 1=embedded raw bytes.",
-    )
-    p.add_argument("--workers", type=int, default=4, help="Parallel island compile workers (default: 4).")
-    return p.parse_args(argv)
+class OnnxRewriteExporter(BaseLlmExporter):
+    """Pre-exported ONNX LLM rewriter/compiler (`name='onnx'`, default `lm_head_dtype='keep'`)."""
 
+    name: str = "onnx"
+    default_lm_head_dtype: str = "keep"
+    description: str = (
+        "Pre-exported ONNX LLM -> LiteNPU W4A8 bundle rewriter and compiler "
+        "(preserves host ORT fused kernels and multimodal/GDN sidecars)."
+    )
 
-def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(argv)
-    hw_cfg = load_hw_config_from_dir(args.hw_dir)
-    if args.hf_repo:
-        slug = args.hf_repo.replace("/", "__") + "-ONNX"
-        base_dir = Path(get_build_dir()) / "llm_models" / slug
-        onnx_path = download_hf_onnx_llm(
-            args.hf_repo, base_dir / "src", onnx_subpath=args.onnx_subpath, hf_endpoint=args.hf_endpoint
+    def export(
+        self,
+        source: Path | str,
+        hw_cfg: HardwareConfig,
+        out_dir: Path,
+        options: LlmExportOptions | None = None,
+    ) -> dict[str, Any]:
+        opts = options or LlmExportOptions()
+        lm_head_dtype = self.resolve_lm_head_dtype(opts.lm_head_dtype)
+        src_path = Path(source)
+        tok_dir = opts.tokenizer_dir
+        if src_path.is_dir():
+            resolved: Path | None = None
+            for rel in _DEFAULT_ONNX_SUBPATH_CANDIDATES:
+                cand = src_path / rel
+                if cand.is_file():
+                    resolved = cand
+                    break
+            if resolved is None:
+                found: list[Path] = []
+                for sub in (src_path, src_path / "onnx"):
+                    if sub.is_dir():
+                        found.extend(sorted(p for p in sub.glob("*.onnx") if p.is_file()))
+                non_sidecar = [
+                    p
+                    for p in found
+                    if not p.name.lower().startswith(("embed_tokens", "vision_encoder", "vision_model"))
+                ]
+                if non_sidecar:
+                    resolved = non_sidecar[0]
+                elif found:
+                    resolved = found[0]
+            if resolved is None:
+                raise FileNotFoundError(
+                    f"No `.onnx` file found inside directory '{src_path}'."
+                )
+            if tok_dir is None:
+                tok_dir = src_path
+            src_path = resolved
+
+        return rewrite_onnx_llm_bundle(
+            onnx_path=src_path,
+            hw_cfg=hw_cfg,
+            out_dir=Path(out_dir),
+            prefill_m=opts.prefill_m,
+            prefill_m_tiers=opts.prefill_m_tiers,
+            allow_more_tiers=opts.allow_more_tiers,
+            enable_wrapper_fusion=opts.enable_wrapper_fusion,
+            onchip_io_staging=opts.onchip_io_staging,
+            internal_tile_blocked=opts.internal_tile_blocked,
+            block_size=opts.block_size,
+            w4_calib=opts.w4_calib,
+            w4_scheme=opts.w4_scheme,
+            reblock_nbits=opts.reblock_nbits,
+            lm_head_dtype=lm_head_dtype,
+            slice_lm_head_last_token=opts.slice_lm_head_last_token,
+            max_offload_out_features=opts.max_offload_out_features,
+            max_calib_prompts=opts.calib_prompts,
+            max_calib_tokens=opts.max_calib_tokens,
+            tokenizer_dir=tok_dir,
+            workers=opts.workers,
+            repo_id=opts.repo_id,
+            parallel_profile=opts.parallel_profile,
+            num_cores=opts.num_cores,
+            hw_dir=opts.hw_dir,
+            policy_path=opts.policy_path,
+            output_format=opts.output_format,
+            ep_embed_mode=opts.ep_embed_mode,
         )
-        out_dir = args.out_dir or (base_dir / "bundle")
-        tok_dir = args.tokenizer_dir or (base_dir / "src")
-    else:
-        onnx_path = args.onnx_model
-        out_dir = args.out_dir or (Path(get_build_dir()) / "llm_models" / f"{onnx_path.stem}_litenpu" / "bundle")
-        tok_dir = args.tokenizer_dir
-
-    rewrite_onnx_llm_bundle(
-        onnx_path=onnx_path,
-        hw_cfg=hw_cfg,
-        out_dir=out_dir,
-        prefill_m=args.prefill_m,
-        prefill_m_tiers=args.prefill_m_tiers,
-        allow_more_tiers=args.allow_more_tiers,
-        enable_wrapper_fusion=args.enable_wrapper_fusion,
-        onchip_io_staging=args.onchip_io_staging,
-        internal_tile_blocked=args.internal_tile_blocked,
-        block_size=args.block_size,
-        w4_calib=args.w4_calib,
-        w4_scheme=args.w4_scheme,
-        reblock_nbits=args.reblock_nbits,
-        lm_head_dtype=args.lm_head_dtype,
-        slice_lm_head_last_token=args.slice_lm_head_last_token,
-        max_offload_out_features=args.max_offload_out_features,
-        max_calib_prompts=args.calib_prompts,
-        max_calib_tokens=args.max_calib_tokens,
-        tokenizer_dir=tok_dir,
-        workers=args.workers,
-        repo_id=args.hf_repo,
-        parallel_profile=args.parallel_profile,
-        num_cores=args.num_cores,
-        hw_dir=args.hw_dir,
-        output_format=args.output_format,
-        ep_embed_mode=args.ep_embed_mode,
-    )
-    return 0
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+__all__ = [
+    "OnnxRewriteExporter",
+    "_DEFAULT_ONNX_SUBPATH_CANDIDATES",
+    "_EmbedTokensRunner",
+    "_LinearCandidate",
+    "_calibrate_via_ort_taps",
+    "_calibration_position_ids_for_input",
+    "_calibration_scalar_for_input",
+    "_cand_needs_reblock",
+    "_copy_embed_tokens_sidecar",
+    "_copy_onnx_sidecar_with_external_data",
+    "_dequant_nbits_weight_nk",
+    "_discover_linear_candidates",
+    "_extract_prepacked_w4",
+    "_find_embed_tokens_model",
+    "_find_vision_encoder_model",
+    "_fold_redundant_casts",
+    "_infer_llm_config",
+    "_initial_state_array_for_input",
+    "_initial_state_shape_for_input",
+    "_is_state_input_name",
+    "_prune_dead_const_nodes_and_inits",
+    "_scan_linear_candidates",
+    "_slice_lm_head_last_token",
+    "download_hf_onnx_llm",
+    "emit_llm_ep_context_model",
+    "emit_llm_ep_context_node",
+    "quantize_w4_group_asym",
+    "rewrite_onnx_llm_bundle",
+]

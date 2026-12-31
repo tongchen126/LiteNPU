@@ -47,7 +47,7 @@ from litenpu.adapters import LITENPU_CUSTOM_OP_DOMAIN, LITENPU_CUSTOM_OP_NAME
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
-from litenpu.software.llm import export_from_hf, export_from_onnx
+from litenpu.software.llm.export import cli as export_cli
 from litenpu.software.llm.common.quant_compile import (
     DEFAULT_MAX_M_TIERS,
     HARD_MAX_M_TIERS,
@@ -64,8 +64,14 @@ from litenpu.software.llm.common.quant_compile import (
     parse_prefill_m_tiers,
     validate_relative_pkg_path,
 )
-from litenpu.software.llm.export_from_hf import export_llm_bundle
-from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
+from litenpu.software.llm.export.hf_exporter import (
+    HfSafetensorsExporter,
+    export_llm_bundle,
+)
+from litenpu.software.llm.export.onnx_exporter import (
+    OnnxRewriteExporter,
+    rewrite_onnx_llm_bundle,
+)
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     write_minimal_hf_tokenizer,
@@ -228,10 +234,13 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
     # ------------------------------------------------------------------ #
 
     def test_cli_defaults_preserve_lm_head_keep_and_opt_in_off(self) -> None:
-        r_args = export_from_onnx._parse_args(
-            ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw"]
+        r_args = export_cli._parse_args(
+            ["--from-onnx", "dummy.onnx", "--hw-dir", "dummy_hw"]
         )
-        self.assertEqual(r_args.lm_head_dtype, "keep")
+        self.assertIsNone(r_args.lm_head_dtype)
+        self.assertEqual(
+            OnnxRewriteExporter.resolve_lm_head_dtype(r_args.lm_head_dtype), "keep"
+        )
         self.assertEqual(r_args.prefill_m, 32)
         self.assertIsNone(r_args.prefill_m_tiers)
         self.assertFalse(r_args.allow_more_tiers)
@@ -240,15 +249,18 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         self.assertEqual(r_args.internal_tile_blocked, "auto")
         self.assertTrue(r_args.slice_lm_head_last_token)
 
-        r_no_wf = export_from_onnx._parse_args(
-            ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw", "--no-wrapper-fusion"]
+        r_no_wf = export_cli._parse_args(
+            ["--from-onnx", "dummy.onnx", "--hw-dir", "dummy_hw", "--no-wrapper-fusion"]
         )
         self.assertFalse(r_no_wf.enable_wrapper_fusion)
 
-        e_args = export_from_hf._parse_args(
-            ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw"]
+        e_args = export_cli._parse_args(
+            ["--from-hf", "dummy_hf", "--hw-dir", "dummy_hw"]
         )
         self.assertIsNone(e_args.lm_head_dtype)
+        self.assertEqual(
+            HfSafetensorsExporter.resolve_lm_head_dtype(e_args.lm_head_dtype), "fp16"
+        )
         self.assertEqual(e_args.prefill_m, 32)
         self.assertIsNone(e_args.prefill_m_tiers)
         self.assertFalse(e_args.allow_more_tiers)
@@ -257,8 +269,8 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         self.assertEqual(e_args.internal_tile_blocked, "auto")
         self.assertTrue(e_args.slice_lm_head_last_token)
 
-        e_no_wf = export_from_hf._parse_args(
-            ["--onnx-model", "dummy.onnx", "--hw-dir", "dummy_hw", "--no-wrapper-fusion"]
+        e_no_wf = export_cli._parse_args(
+            ["--from-hf", "dummy_hf", "--hw-dir", "dummy_hw", "--no-wrapper-fusion"]
         )
         self.assertFalse(e_no_wf.enable_wrapper_fusion)
 
@@ -887,8 +899,12 @@ class TestPF1A31A41aMTierAndWrapperFusion(unittest.TestCase):
         for rel in (
             "common/telemetry.py",
             "common/quant_compile.py",
-            "export_from_onnx.py",
-            "export_from_hf.py",
+            "export/base.py",
+            "export/registry.py",
+            "export/cli.py",
+            "export/onnx_exporter.py",
+            "export/hf_exporter.py",
+            "export_llm.py",
         ):
             imps = _collect_imports(llm_dir / rel)
             bad_targets = [m for m in imps if m == "targets" or m.startswith(("targets.", "litenpu.targets"))]

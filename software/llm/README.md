@@ -6,26 +6,31 @@ This directory contains the zero-PyTorch **userspace W4A8 LLM toolchain, unified
 
 ## 1. Modular Architecture & Dependency DAG
 
-`software/llm/` is organized as four layered subpackages enforcing a **strict acyclic DAG**:
+`software/llm/` is organized as five layered subpackages enforcing a **strict acyclic DAG**:
 
 ```text
-common/  ──▶  model/  ──▶  backend/  ──▶  frontend/
+common/  ──▶  model/   ──▶  backend/  ──▶  frontend/
+   └───────▶  export/  (lazily emits genai_config via backend/genai.py)
 ```
 
-- **Strict import direction**: lower layers never import upper layers, `backend/ort.py` and `backend/genai.py` have **zero cross-imports**, and no module under `software/llm/` imports `targets/`.
-- **Lazy optional dependencies**: importing `litenpu.software.llm`, `common`, `model`, `backend`, or `frontend` (and querying registries) never eagerly imports `onnxruntime`, `onnxruntime_genai`, `cv2`, `fastapi`, or `uvicorn`. Heavy runtimes are loaded on demand only when the selected backend, vision path, or HTTP server is invoked.
+- **Strict import direction**: lower layers never import upper layers, `backend/ort.py` and `backend/genai.py` have **zero cross-imports**, `export/` never imports `frontend/`, and no module under `software/llm/` imports `targets/`.
+- **Lazy optional dependencies**: importing `litenpu.software.llm`, `common`, `model`, `export`, `backend`, or `frontend` (and querying registries such as `list_exporters()`, `list_backends()`, `list_model_adapters()`, `list_frontends()`) never eagerly imports `hf_exporter`, `onnx_exporter`, `onnxruntime`, `onnxruntime_genai`, `cv2`, `fastapi`, or `uvicorn`. Heavy runtimes and exporters are loaded on demand only when the selected exporter, backend, vision path, or HTTP server is invoked.
 - **Zero-copy public-ABI NPU execution**: `adapters/` depends strictly on public `driver/include/litenpu.h` (including `litenpu_run_parallel_group()`) and `adapters/common/litenpu_adapter_io.h`, sharing one process-wide refcounted `litenpu_device_t` and `1x` weight/epilogue BOs across `{M=1, M=32}` (or `--prefill-m-tiers`) siblings via `litenpu_model_load_buffer_shared()`.
 
 ### Directory & Component Overview
 
 | Path | Layer | Role |
 |---|---|---|
-| `software/llm/__init__.py` | Package root | PEP 562 lazy exports of `common`, `model`, `backend`, `frontend` |
-| `software/llm/__main__.py` | Package CLI | `python3 -m litenpu.software.llm [chat\|serve] ...` dispatcher (`run` alias also supported; `serve` lazily imported only on `serve`) |
-| `software/llm/export_from_hf.py` | Compiler CLI | SafeTensors / ONNX -> LiteNPU W4A8 bundle exporter (`--parallel-profile auto\|serial\|llm_decoder`) |
-| `software/llm/export_from_onnx.py` | Compiler CLI | Pre-exported ONNX LLM -> LiteNPU W4A8 bundle exporter/rewriter (`--parallel-profile auto\|serial\|llm_decoder`) |
+| `software/llm/__init__.py` | Package root | PEP 562 lazy exports of `common`, `model`, `export`, `backend`, `frontend` |
+| `software/llm/__main__.py` | Package CLI | `python3 -m litenpu.software.llm [export\|chat\|serve] ...` dispatcher (`run` alias also supported; `export` and `serve` lazily imported only on subcommand) |
+| `software/llm/export_llm.py` | Exporter CLI | Thin launcher for the unified SafeTensors (`--from-hf`) / pre-exported ONNX (`--from-onnx`) W4A8 bundle exporter (`--parallel-profile auto\|serial\|llm_decoder`) |
 | `software/llm/chat_llm.py` | Unified CLI | Thin launcher for single-turn inference and multi-turn chat (`--backend ort\|genai`) |
 | `software/llm/serve_llm.py` | HTTP Server CLI | Thin launcher for the OpenAI-compatible FastAPI + Uvicorn HTTP/SSE server |
+| `software/llm/export/base.py` | `export` (contract) | `BaseLlmExporter`, `ExporterSpec`, `LlmExportOptions`, shared EPContext / `genai_config.json` / manifest helpers |
+| `software/llm/export/registry.py` | `export` (lazy) | `@register_exporter`, `list_exporters`, `get_exporter_spec`, `get_exporter_class`, `create_exporter`, `unregister_exporter` |
+| `software/llm/export/hf_exporter.py` | `export` (lazy `numpy`/`onnx`) | `HfSafetensorsExporter` (`hf`): pure-NumPy SafeTensors -> LiteNPU W4A8 stateful ONNX bundle exporter (zero `torch`/ORT dependency) |
+| `software/llm/export/onnx_exporter.py` | `export` (lazy `onnx`/`onnxruntime`) | `OnnxRewriteExporter` (`onnx`): pre-exported ONNX LLM -> LiteNPU W4A8 bundle rewriter/compiler (preserves fused ORT kernels, GDN state, and vision sidecars) |
+| `software/llm/export/cli.py` | `export` (CLI) | Unified `export_llm` argument parser (`--from-hf` / `--from-onnx`), Hub download helpers, and lazy exporter dispatch |
 | `software/llm/common/streaming.py` | `common` (stdlib leaf) | `ThinkingStreamFilter`, `<think>` split, stop-string holdback, UTF-8 safe delta helpers |
 | `software/llm/common/telemetry.py` | `common` (stdlib leaf) | Public C ABI telemetry probes, HW fingerprint, plugin auto-resolution, portable path sanitization |
 | `software/llm/common/tokenizer.py` | `common` (lazy `tokenizers`) | HuggingFace Rust tokenizer loader, EOS resolution, UTF-8 stream decode helpers |
@@ -88,31 +93,115 @@ make -C driver OUT_DIR=build/driver_mock LITENPU_ENABLE_MOCK_BACKEND=1 all ort_p
 
 ---
 
-## 3. Export / Rewrite & Dual-Core Compile
+## 3. `Qwen3.5-0.8B` End-to-End Quickstart
 
-### From HuggingFace / ModelScope SafeTensors (`export_from_hf.py`)
+Copy-pasteable workflow matching `export_llm.py --help`, `chat_llm.py --help`, and `serve_llm.py --help` (using portable relative `build/...` paths):
 
 ```bash
-python3 software/llm/export_from_hf.py \
-  --hf-repo Qwen/Qwen2.5-0.5B-Instruct \
+# 1) Export Qwen3.5-0.8B from pre-exported ONNX repo (recommended for multimodal/GDN)
+python3 software/llm/export_llm.py \
+  --from-onnx onnx-community/Qwen3.5-0.8B-ONNX \
+  --onnx-subpath onnx/model_q4f16.onnx \
+  --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \
+  --out-dir build/llm_models/qwen35_0.8b_bundle \
+  --block-size 128 --prefill-m-tiers 8,16,32 \
+  --parallel-profile llm_decoder --workers 4
+
+# 2a) Interactive multi-turn chat on FPGA (pure-ORT backend)
+python3 software/llm/chat_llm.py \
+  --backend ort \
+  --bundle-dir build/llm_models/qwen35_0.8b_bundle \
+  --plugin build/live_hw_driver/liblitenpu_ort.so \
+  --uri npu:// \
+  --max-new-tokens 256 --temperature 0.7
+
+# 2b) Single-turn greedy prompt
+python3 software/llm/chat_llm.py \
+  --backend ort \
+  --bundle-dir build/llm_models/qwen35_0.8b_bundle \
+  --plugin build/live_hw_driver/liblitenpu_ort.so \
+  --uri npu:// \
+  --temperature 0 --max-new-tokens 128 \
+  --prompt "Explain what an FPGA is in two sentences."
+
+# 2c) Multimodal image input (vision bundle)
+python3 software/llm/chat_llm.py \
+  --backend ort \
+  --bundle-dir build/llm_models/qwen35_0.8b_bundle \
+  --plugin build/live_hw_driver/liblitenpu_ort.so \
+  --uri npu:// \
+  --image path/to/image.png \
+  --prompt "Describe what is in this image."
+
+# 3a) Launch OpenAI-compatible HTTP/SSE server (8-slot host-RAM LRU KV cache)
+python3 software/llm/serve_llm.py \
+  --backend ort \
+  --bundle-dir build/llm_models/qwen35_0.8b_bundle \
+  --plugin build/live_hw_driver/liblitenpu_ort.so \
+  --uri npu:// \
+  --host 0.0.0.0 --port 8000 \
+  --model-id Qwen3.5-0.8B \
+  --max-kv-slots 8
+
+# 3b) Stream a chat completion via curl
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Qwen3.5-0.8B","user":"alice","stream":true,"temperature":0,"max_tokens":128,"messages":[{"role":"user","content":"Explain what an FPGA is in two sentences."}]}'
+```
+
+---
+
+## 4. Export / Rewrite & Dual-Core Compile (`export_llm.py`)
+
+A single unified CLI (`software/llm/export_llm.py`, also reachable via `python3 -m litenpu.software.llm export`) handles both SafeTensors sources (`--from-hf`, backed by `HfSafetensorsExporter`) and pre-exported ONNX LLM sources (`--from-onnx`, backed by `OnnxRewriteExporter`).
+
+### From HuggingFace / ModelScope SafeTensors (`--from-hf`)
+
+```bash
+# Export Qwen3.5-0.8B (or any SafeTensors repo ID / local dir) via export_llm.py
+python3 software/llm/export_llm.py \
+  --from-hf Qwen/Qwen3.5-0.8B \
+  --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \
+  --out-dir build/llm_models/qwen35_0.8b_hf_bundle \
+  --prefill-m 32 --workers 4
+
+# Or via the package module entrypoint
+python3 -m litenpu.software.llm export \
+  --from-hf Qwen/Qwen2.5-0.5B-Instruct \
   --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \
   --parallel-profile auto \
   --prefill-m 32 --workers 4
 ```
 
-### From Pre-Exported ONNX LLMs (`export_from_onnx.py`)
+### From Pre-Exported ONNX LLMs (`--from-onnx`)
 
 ```bash
+# Export directly from a Hub ONNX repo (recommended for Qwen3.5-0.8B multimodal/GDN)
+python3 software/llm/export_llm.py \
+  --from-onnx onnx-community/Qwen3.5-0.8B-ONNX \
+  --onnx-subpath onnx/model_q4f16.onnx \
+  --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \
+  --out-dir build/llm_models/qwen35_0.8b_bundle \
+  --block-size 128 --prefill-m-tiers 8,16,32 \
+  --parallel-profile llm_decoder --workers 4
+
+# Export from a local pre-exported ONNX file (Qwen3.5-0.8B)
+python3 software/llm/export_llm.py \
+  --from-onnx build/llm_models/onnx-community__Qwen3.5-0.8B-ONNX/src/onnx/model_q4f16.onnx \
+  --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \
+  --out-dir build/llm_models/qwen35_0.8b_bundle \
+  --block-size 128 --prefill-m 32 --workers 4
+
 # Dual-core sharded bundle (auto detects litenpu_num_cores=2 from csr.csv -> llm_decoder)
-python3 software/llm/export_from_onnx.py \
-  --onnx-model build/llm_models/onnx-community__Qwen2.5-0.5B-Instruct-ONNX/src/onnx/model_q4f16.onnx \
+python3 software/llm/export_llm.py \
+  --from-onnx build/llm_models/onnx-community__Qwen2.5-0.5B-Instruct-ONNX/src/onnx/model_q4f16.onnx \
   --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \
   --out-dir build/llm_models/onnx-community__Qwen2.5-0.5B-Instruct-ONNX/bundle_tp2 \
   --parallel-profile llm_decoder --prefill-m 32 --workers 4
 
 # Single-core baseline bundle for A/B comparison (--parallel-profile serial)
-python3 software/llm/export_from_onnx.py \
-  --onnx-model build/llm_models/onnx-community__Qwen2.5-0.5B-Instruct-ONNX/src/onnx/model_q4f16.onnx \
+python3 software/llm/export_llm.py \
+  --from-onnx build/llm_models/onnx-community__Qwen2.5-0.5B-Instruct-ONNX/src/onnx/model_q4f16.onnx \
   --hw-dir build/demo_pcie_xcku5p_16_2_FULL_200M \
   --out-dir build/llm_models/onnx-community__Qwen2.5-0.5B-Instruct-ONNX/bundle \
   --parallel-profile serial --prefill-m 32 --workers 4
@@ -120,7 +209,7 @@ python3 software/llm/export_from_onnx.py \
 
 ### Optimal LLM Export & Chat Defaults
 
-Both `export_from_hf.py` and `export_from_onnx.py` enable optimal LLM export defaults out of the box (each with an explicit opt-out flag):
+Both `--from-hf` (`HfSafetensorsExporter`) and `--from-onnx` (`OnnxRewriteExporter`) in `export_llm.py` enable optimal LLM export defaults out of the box (each with an explicit opt-out flag):
 
 - **`--ep-embed-mode 0` (LLM tools only)**: Under `--output-format epcontext`, LLM bundles default to relative external sidecars (`epctx/` / `pkgs/`) instead of embedding multi-hundred-MB payloads into `model.onnx` (avoids the 2 GiB protobuf limit; generic non-LLM tools keep `--ep-embed-mode 1`). Pass `--ep-embed-mode 1` to embed bytes directly.
 - **`--slice-lm-head-last-token` (`slice_lm_head_last_token=True`)**: When retaining a host LM head (`--lm-head-dtype fp16` for SafeTensors export or `--lm-head-dtype keep` for ONNX rewrite), inserts an opset-17 last-token `Slice` (`[B, S, H] -> [B, 1, H]`) before `final_norm` / `lm_head` to eliminate wasted prefill LM-head compute with 0-ULP last-token equivalence (`--no-slice-lm-head-last-token` to disable).
@@ -132,13 +221,13 @@ Both `export_from_hf.py` and `export_from_onnx.py` enable optimal LLM export def
 
 ### Pure-HW LM-Head Offload (`--lm-head-dtype w4`)
 
-Both `export_from_onnx.py --lm-head-dtype w4` (default `keep`) and `export_from_hf.py --lm-head-dtype w4` (default `fp16`) compile the LM head as a dedicated pure-HW W4A8 NPU `lm_head` island with **0 CPU fallback steps**: dense FP16/FP32 weights are quantized with a calibrated per-token unit output scale, while an existing packed `MatMulNBits` LM head is offloaded with its prepacked weights and zero re-quantization loss. The manifest records `lm_head_island` (export) or the `lm_head` island entry (rewrite), and `verify_bundle_hw_parity` checks it alongside the decoder islands.
+Both `export_llm.py --from-onnx ... --lm-head-dtype w4` (default `keep`) and `export_llm.py --from-hf ... --lm-head-dtype w4` (default `fp16`) compile the LM head as a dedicated pure-HW W4A8 NPU `lm_head` island with **0 CPU fallback steps**: dense FP16/FP32 weights are quantized with a calibrated per-token unit output scale, while an existing packed `MatMulNBits` LM head is offloaded with its prepacked weights and zero re-quantization loss. The manifest records `lm_head_island` (export) or the `lm_head` island entry (rewrite), and `verify_bundle_hw_parity` checks it alongside the decoder islands.
 
 Large vocabularies are auto-sharded to satisfy v6 plan limits (64-byte templates capped at 64 KiB per step, plus uint16 `out_c`/output headers): `compile_planned_w4_islands_batch` raises each island's shard count to `max(policy shards, auto-min shards)`. For example, Qwen3.5's `N=248320` at `tile_n=32` uses **8 shards** (the plugin cap is `LITENPU_ORT_MAX_SHARDS=8`), while geometries needing more shards fail deterministically with a clear error.
 
 ---
 
-## 4. Unified Inference & Multi-Turn Chat CLI (`chat_llm.py`)
+## 5. Unified Inference & Multi-Turn Chat CLI (`chat_llm.py`)
 
 A single CLI (`software/llm/chat_llm.py` or `python3 -m litenpu.software.llm chat`, with `run` alias) drives both backends (`--backend ort` default, or `--backend genai`) and both execution modes (`--mode auto|run|chat`, where `auto` selects `chat` on `--chat`/`--turn` or when no `--prompt` is passed, and `run` on `--prompt`):
 
@@ -191,7 +280,7 @@ python3 software/llm/chat_llm.py --inspect-only --bundle-dir <bundle_dir>
 
 ### Qwen3.5 Image Input (Single-Turn & Multi-Turn ORT)
 
-`export_from_onnx.py` copies vision sidecars (`vision_encoder*.onnx` + external `.onnx_data`, `processor_config.json`, `preprocessor_config.json`, `chat_template.jinja`) into the bundle and records `vision_encoder_model` / `processor_config` / `preprocessor_config` (+ `chat_template`) in `llm_manifest.json` when present. `Qwen35VisionAdapter` runs the host ORT CPU vision encoder lazily and merges image features into decoder `inputs_embeds` with 3D MRoPE positions on the NPU:
+`export_llm.py --from-onnx` (`OnnxRewriteExporter`) copies vision sidecars (`vision_encoder*.onnx` + external `.onnx_data`, `processor_config.json`, `preprocessor_config.json`, `chat_template.jinja`) into the bundle and records `vision_encoder_model` / `processor_config` / `preprocessor_config` (+ `chat_template`) in `llm_manifest.json` when present. `Qwen35VisionAdapter` runs the host ORT CPU vision encoder lazily and merges image features into decoder `inputs_embeds` with 3D MRoPE positions on the NPU:
 
 ```bash
 # Single-turn multimodal inference (pure ORT)
@@ -238,7 +327,7 @@ Shared REPL slash commands (`ChatSession`):
 
 ---
 
-## 5. OpenAI-Compatible HTTP Serving (`serve_llm.py`)
+## 6. OpenAI-Compatible HTTP Serving (`serve_llm.py`)
 
 `software/llm/serve_llm.py` (also reachable via `python3 -m litenpu.software.llm serve`) wraps any compiled LiteNPU LLM bundle behind a FastAPI + Uvicorn OpenAI-compatible HTTP/SSE API.
 
@@ -317,9 +406,60 @@ Because FPGA inference executes on a shared device while host RAM is abundant, t
 
 ---
 
-## 6. Extension Guides
+## 7. Extension Guides
 
-### A. Adding a New Execution Backend
+### A. Adding a New LLM Exporter
+
+Built-in exporters are registered lazily in `software/llm/export/registry.py` (`hf` -> `HfSafetensorsExporter`, `onnx` -> `OnnxRewriteExporter`) so querying `list_exporters()` / `get_exporter_spec()` never imports `onnxruntime` or heavy exporter modules until `create_exporter()` is called.
+
+To add a new exporter (e.g., GGUF or custom checkpoint format), subclass `BaseLlmExporter` from `litenpu.software.llm.export.base` and register it via `@register_exporter`:
+
+```python
+from pathlib import Path
+from typing import Any
+
+from litenpu.common import HardwareConfig
+from litenpu.software.llm.export.base import (
+    BaseLlmExporter,
+    LlmExportOptions,
+    attach_optional_manifest_fields,
+    build_hw_geometry_dict,
+    write_llm_manifest,
+)
+from litenpu.software.llm.export.registry import register_exporter
+
+
+@register_exporter("my_format", default_lm_head_dtype="fp16")
+class MyFormatExporter(BaseLlmExporter):
+    name = "my_format"
+    default_lm_head_dtype = "fp16"
+    description = "Custom checkpoint format -> LiteNPU W4A8 bundle exporter."
+
+    def export(
+        self,
+        source: Path | str,
+        hw_cfg: HardwareConfig,
+        out_dir: Path,
+        options: LlmExportOptions | None = None,
+    ) -> dict[str, Any]:
+        opts = options or LlmExportOptions()
+        lm_head_dtype = self.resolve_lm_head_dtype(opts.lm_head_dtype)
+        # Compile islands into out_dir / "pkgs", write model.onnx, then finalize manifest:
+        manifest: dict[str, Any] = {
+            "source_model_id": str(source),
+            "lm_head_dtype": lm_head_dtype,
+            "hw_geometry": build_hw_geometry_dict(hw_cfg),
+        }
+        attach_optional_manifest_fields(
+            manifest,
+            output_format=opts.output_format,
+            ep_embed_mode=opts.ep_embed_mode,
+        )
+        write_llm_manifest(out_dir, manifest)
+        return manifest
+```
+
+### B. Adding a New Execution Backend
 
 Implement `BaseLlmRunner` and `BaseMultiTurnBackend` from `litenpu.software.llm.backend.base`, then register via `@register_backend` (or register lazily with `module_path` in `software/llm/backend/registry.py` so heavy runtime libraries are never imported until requested):
 
@@ -357,7 +497,7 @@ class MyMultiTurnBackend(BaseMultiTurnBackend):
     def prefill_and_decode(self, delta_ids: list[int], *, stop_strings, stream, images=None, on_delta=None) -> dict: ...
 ```
 
-### B. Adding a New Model or Vision Adapter
+### C. Adding a New Model or Vision Adapter
 
 **9 Built-In Model Adapters** (auto-detected by `detect_model_adapter()` or selected via `--template`):
 
@@ -408,7 +548,7 @@ class MyModelAdapter(BaseModelAdapter):
     def render_messages(self, messages, *, add_generation_prompt=True, enable_thinking=None, effort="off") -> str: ...
 ```
 
-### C. Adding a New Frontend
+### D. Adding a New Frontend
 
 Subclass `BaseLlmFrontend` and register via `@register_frontend` (the built-in frontends are `cli` -> `CliLlmFrontend` and `openai` -> `OpenAIServerFrontend`):
 
@@ -435,7 +575,7 @@ class GrpcLlmFrontend(BaseLlmFrontend):
 
 ---
 
-## 7. Measured Live RK-XCKU5P Dual-Core Performance (`2x 200 MHz`, `FULL`, `npu://`)
+## 8. Measured Live RK-XCKU5P Dual-Core Performance (`2x 200 MHz`, `FULL`, `npu://`)
 
 | Workload / Mode | Single-Core / 1-Shard Baseline | Dual-Core Parallel (`spec/parallel_policy.json`) | Speedup | Parity / Errors |
 |---|---:|---:|---:|:---:|
@@ -450,7 +590,7 @@ class GrpcLlmFrontend(BaseLlmFrontend):
 
 ---
 
-## 8. Scaling Guide (`135M` to `7B+` on `16 GiB` VRAM)
+## 9. Scaling Guide (`135M` to `7B+` on `16 GiB` VRAM)
 
 | Scale | Example Model | Layers / `D` / `FFN` | Est. 1x NPU Weight VRAM | Recommended `--lm-head-dtype` |
 |-------|---------------|----------------------|-------------------------|-------------------------------|
@@ -461,7 +601,7 @@ class GrpcLlmFrontend(BaseLlmFrontend):
 
 ---
 
-## 9. Verification Suites
+## 10. Verification Suites
 
 ```bash
 LITENPU_HW_URI=npu:// LITENPU_HW_BUILD_DIR=build/demo_pcie_xcku5p_16_2_FULL_200M \
@@ -486,11 +626,11 @@ LITENPU_HW_URI=npu:// LITENPU_HW_BUILD_DIR=build/demo_pcie_xcku5p_16_2_FULL_200M
 
 ---
 
-## 10. Future Optimization Reference: Zero-Copy In-Place KV-Cache (`GroupQueryAttention`)
+## 11. Future Optimization Reference: Zero-Copy In-Place KV-Cache (`GroupQueryAttention`)
 
 > **Reference Note Only (Not Implemented):** This section records an optional future optimization direction for host-side KV-cache and attention execution; no code changes are implied at present.
 
 - **Zero Hardware / Driver / Compiler Changes**: No modifications are needed in FPGA RTL (`core/`), the C driver (`driver/`), or the v6 compiler (`compiler/`).
-- **Pure-Python Graph-Level Switch (`~100–200 LOC`)**: Add an optional flag in `export_from_hf.py` / `export_from_onnx.py` that lowers the decomposed host ONNX Attention subgraph (`Concat` + `Tile` + `MatMul` + `Softmax` + `MatMul`) into ONNX Runtime CPU's native fused `com.microsoft::GroupQueryAttention` operator and enables `"past_present_share_buffer": true` (pre-allocated in-place KV-cache buffer sharing in `genai_config.json` / ORT IO binding).
+- **Pure-Python Graph-Level Switch (`~100–200 LOC`)**: Add an optional flag in `software/llm/export_llm.py` (`software/llm/export/{hf_exporter,onnx_exporter}.py`) that lowers the decomposed host ONNX Attention subgraph (`Concat` + `Tile` + `MatMul` + `Softmax` + `MatMul`) into ONNX Runtime CPU's native fused `com.microsoft::GroupQueryAttention` operator and enables `"past_present_share_buffer": true` (pre-allocated in-place KV-cache buffer sharing in `genai_config.json` / ORT IO binding).
 - **Key Benefit**: Directly reuses upstream ONNX Runtime's mature zero-copy in-place KV-cache management and AVX-512 FlashAttention CPU kernels, while keeping LiteNPU's hardware tile engine, compiler, and C runtime minimal and cleanly decoupled.
-- **核心思路备忘**：完全不用动 FPGA RTL、C 驱动或 v6 编译器——只需在 Python 导出/改写器（`export_from_hf.py` / `export_from_onnx.py`）里加一个可选开关，把 Host 侧的散装 Attention 子图生成为 ORT CPU 原生加速的 `com.microsoft::GroupQueryAttention` 并打开 `"past_present_share_buffer": true`。这样用一两百行纯 Python 图改写代码，就能直接复用工业界成熟的零拷贝原地 KV-Cache + AVX-512 FlashAttention 加速，同时保持 LiteNPU 硬件与驱动的纯粹和简洁。
+- **核心思路备忘**：完全不用动 FPGA RTL、C 驱动或 v6 编译器——只需在 Python 导出/改写器（`software/llm/export_llm.py` / `software/llm/export/{hf_exporter,onnx_exporter}.py`）里加一个可选开关，把 Host 侧的散装 Attention 子图生成为 ORT CPU 原生加速的 `com.microsoft::GroupQueryAttention` 并打开 `"past_present_share_buffer": true`。这样用一两百行纯 Python 图改写代码，就能直接复用工业界成熟的零拷贝原地 KV-Cache + AVX-512 FlashAttention 加速，同时保持 LiteNPU 硬件与驱动的纯粹和简洁。

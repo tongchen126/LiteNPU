@@ -918,7 +918,7 @@ class TestOrtGenaiLitenpu(unittest.TestCase):
 
     def test_genai_runner_mock(self) -> None:
         from litenpu.common import HardwareConfig, HWFeature
-        from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
+        from litenpu.software.llm.export.onnx_exporter import rewrite_onnx_llm_bundle
 
         hw_cfg = HardwareConfig(
             tile_m=16,
@@ -943,7 +943,7 @@ class TestOrtGenaiLitenpu(unittest.TestCase):
 
     def test_genai_runner_live_hw(self) -> None:
         from litenpu.common import load_hw_config_from_dir
-        from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
+        from litenpu.software.llm.export.onnx_exporter import rewrite_onnx_llm_bundle
         from test.harness.llm_fixtures import resolve_live_hw_ort_env
 
         hw_uri, hw_path, plugin_so = resolve_live_hw_ort_env(self)

@@ -73,7 +73,7 @@ from litenpu.software.llm.frontend.cli import (
     run_chat_cli,
 )
 from litenpu.software.llm.model import qwen35_vision as qv
-from litenpu.software.llm.export_from_onnx import rewrite_onnx_llm_bundle
+from litenpu.software.llm.export.onnx_exporter import rewrite_onnx_llm_bundle
 from test.harness.llm_fixtures import (
     build_synthetic_onnx_llm,
     ensure_mock_ort_plugin_build,

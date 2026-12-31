@@ -115,6 +115,43 @@ def resolve_cli_mode(args: argparse.Namespace) -> str:
     return "chat"
 
 
+_CHAT_LLM_EPILOG = r"""Examples:
+  1. Interactive multi-turn chat on FPGA (Qwen3.5-0.8B, ORT backend):
+     python3 software/llm/chat_llm.py \
+       --backend ort \
+       --bundle-dir build/llm_models/qwen35_0.8b_bundle \
+       --plugin build/live_hw_driver/liblitenpu_ort.so \
+       --uri npu:// \
+       --max-new-tokens 256 --temperature 0.7
+
+  2. Single-turn greedy prompt (Qwen3.5-0.8B):
+     python3 software/llm/chat_llm.py \
+       --backend ort \
+       --bundle-dir build/llm_models/qwen35_0.8b_bundle \
+       --plugin build/live_hw_driver/liblitenpu_ort.so \
+       --uri npu:// \
+       --temperature 0 --max-new-tokens 128 \
+       --prompt "Explain what an FPGA is in two sentences."
+
+  3. Multimodal image input (Qwen3.5-0.8B vision bundle):
+     python3 software/llm/chat_llm.py \
+       --backend ort \
+       --bundle-dir build/llm_models/qwen35_0.8b_bundle \
+       --plugin build/live_hw_driver/liblitenpu_ort.so \
+       --uri npu:// \
+       --image path/to/image.png \
+       --prompt "Describe what is in this image."
+
+  4. onnxruntime-genai backend (standard KV-only bundles like Qwen2.5):
+     python3 software/llm/chat_llm.py \
+       --backend genai \
+       --bundle-dir build/llm_models/onnx-community__Qwen2.5-0.5B-Instruct-ONNX/bundle_tp2 \
+       --plugin build/live_hw_driver/liblitenpu_ort.so \
+       --uri npu:// \
+       --prompt "What is 2+2? Answer briefly."
+"""
+
+
 def build_unified_arg_parser() -> argparse.ArgumentParser:
     """Build the unified LiteNPU LLM CLI parser covering ORT/GenAI & run/chat modes."""
     p = argparse.ArgumentParser(
@@ -123,6 +160,8 @@ def build_unified_arg_parser() -> argparse.ArgumentParser:
             "Unified LiteNPU LLM runner & multi-turn chat CLI "
             "(supports pure ONNX Runtime and onnxruntime-genai backends)."
         ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=_CHAT_LLM_EPILOG,
     )
 
     # Backend & mode selection

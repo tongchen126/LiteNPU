@@ -59,21 +59,22 @@ from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.onnx_frontend.evaluator import evaluate_graph_ir_multi
-from litenpu.software.llm import export_from_hf, export_from_onnx
-from litenpu.software.llm.export_from_hf import (
+from litenpu.software.llm.export import cli as export_cli
+from litenpu.software.llm.export import hf_exporter, onnx_exporter
+from litenpu.software.llm.export.hf_exporter import (
+    build_linear_w4_island_onnx,
+    export_llm_bundle,
+)
+from litenpu.software.llm.common.quant_compile import (
     SUPPORTED_W4_CALIB_MODES,
     SUPPORTED_W4_SCHEMES,
-    build_linear_w4_island_onnx,
+    dequant_w4_group_asym,
     evaluate_w4_quant_accuracy,
-    export_llm_bundle,
+    quantize_w4_group_asym,
     quantize_w4_group_calibrated,
     validate_w4_block_size,
 )
-from litenpu.software.llm.common.quant_compile import (
-    dequant_w4_group_asym,
-    quantize_w4_group_asym,
-)
-from litenpu.software.llm.export_from_onnx import (
+from litenpu.software.llm.export.onnx_exporter import (
     rewrite_onnx_llm_bundle,
 )
 from test.harness.llm_fixtures import (
@@ -273,14 +274,18 @@ class TestL26BlockSize64And128(unittest.TestCase):
     # ------------------------------------------------------------------ #
 
     def test_default_block_size_32_and_existing_cli_defaults_preserved(self) -> None:
-        rw_args = export_from_onnx._parse_args(
-            ["--onnx-model", "model.onnx", "--hw-dir", "hw_dir"]
+        rw_args = export_cli._parse_args(
+            ["--from-onnx", "model.onnx", "--hw-dir", "hw_dir"]
         )
         self.assertEqual(rw_args.block_size, 32)
         self.assertEqual(rw_args.w4_calib, "auto")
         self.assertEqual(rw_args.w4_scheme, "asym")
         self.assertFalse(rw_args.reblock_nbits)
-        self.assertEqual(rw_args.lm_head_dtype, "keep")
+        self.assertIsNone(rw_args.lm_head_dtype)
+        self.assertEqual(
+            onnx_exporter.OnnxRewriteExporter.resolve_lm_head_dtype(rw_args.lm_head_dtype),
+            "keep",
+        )
         self.assertEqual(rw_args.prefill_m, 32)
         self.assertIsNone(rw_args.prefill_m_tiers)
         self.assertFalse(rw_args.allow_more_tiers)
@@ -290,9 +295,9 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertTrue(rw_args.slice_lm_head_last_token)
         self.assertEqual(rw_args.ep_embed_mode, 0)
 
-        # Verify opt-out CLI flags on export_from_onnx.
-        rw_optout = export_from_onnx._parse_args([
-            "--onnx-model", "model.onnx",
+        # Verify opt-out CLI flags on unified export_llm (--from-onnx).
+        rw_optout = export_cli._parse_args([
+            "--from-onnx", "model.onnx",
             "--hw-dir", "hw_dir",
             "--no-wrapper-fusion",
             "--onchip-io-staging", "off",
@@ -303,19 +308,23 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertEqual(rw_optout.onchip_io_staging, "off")
         self.assertEqual(rw_optout.internal_tile_blocked, "off")
         self.assertFalse(rw_optout.slice_lm_head_last_token)
-        rw_disable_alias = export_from_onnx._parse_args([
-            "--onnx-model", "model.onnx", "--hw-dir", "hw_dir", "--disable-wrapper-fusion",
+        rw_disable_alias = export_cli._parse_args([
+            "--from-onnx", "model.onnx", "--hw-dir", "hw_dir", "--disable-wrapper-fusion",
         ])
         self.assertFalse(rw_disable_alias.enable_wrapper_fusion)
 
-        exp_args = export_from_hf._parse_args(
-            ["--model-dir", "hf_dir", "--hw-dir", "hw_dir"]
+        exp_args = export_cli._parse_args(
+            ["--from-hf", "hf_dir", "--hw-dir", "hw_dir"]
         )
         self.assertEqual(exp_args.block_size, 32)
         self.assertEqual(exp_args.w4_calib, "auto")
         self.assertEqual(exp_args.w4_scheme, "asym")
         self.assertFalse(exp_args.reblock_nbits)
         self.assertIsNone(exp_args.lm_head_dtype)
+        self.assertEqual(
+            hf_exporter.HfSafetensorsExporter.resolve_lm_head_dtype(exp_args.lm_head_dtype),
+            "fp16",
+        )
         self.assertEqual(exp_args.prefill_m, 32)
         self.assertIsNone(exp_args.prefill_m_tiers)
         self.assertFalse(exp_args.allow_more_tiers)
@@ -325,9 +334,9 @@ class TestL26BlockSize64And128(unittest.TestCase):
         self.assertTrue(exp_args.slice_lm_head_last_token)
         self.assertEqual(exp_args.ep_embed_mode, 0)
 
-        # Verify opt-out CLI flags on export_from_hf.
-        exp_optout = export_from_hf._parse_args([
-            "--model-dir", "hf_dir",
+        # Verify opt-out CLI flags on unified export_llm (--from-hf).
+        exp_optout = export_cli._parse_args([
+            "--from-hf", "hf_dir",
             "--hw-dir", "hw_dir",
             "--no-wrapper-fusion",
             "--onchip-io-staging", "off",
@@ -374,15 +383,15 @@ class TestL26BlockSize64And128(unittest.TestCase):
         # CLI main() forwarding preserves block_size=64/128 and OPT-SW3 defaults & opt-outs.
         captured_rw: dict[str, object] = {}
         with (
-            mock.patch.object(export_from_hf, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
             mock.patch.object(
-                export_from_onnx,
+                onnx_exporter,
                 "rewrite_onnx_llm_bundle",
                 side_effect=lambda **kw: captured_rw.update(kw) or {},
             ),
         ):
-            rc = export_from_hf.main(
-                ["--onnx-model", "m.onnx", "--hw-dir", "hw", "--block-size", "128", "--w4-calib", "mse"]
+            rc = export_cli.main(
+                ["--from-onnx", "m.onnx", "--hw-dir", "hw", "--block-size", "128", "--w4-calib", "mse"]
             )
         self.assertEqual(rc, 0)
         self.assertEqual(captured_rw["block_size"], 128)
@@ -395,15 +404,15 @@ class TestL26BlockSize64And128(unittest.TestCase):
 
         captured_rw_off: dict[str, object] = {}
         with (
-            mock.patch.object(export_from_hf, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
             mock.patch.object(
-                export_from_onnx,
+                onnx_exporter,
                 "rewrite_onnx_llm_bundle",
                 side_effect=lambda **kw: captured_rw_off.update(kw) or {},
             ),
         ):
-            rc = export_from_hf.main([
-                "--onnx-model", "m.onnx",
+            rc = export_cli.main([
+                "--from-onnx", "m.onnx",
                 "--hw-dir", "hw",
                 "--no-wrapper-fusion",
                 "--onchip-io-staging", "off",
@@ -418,15 +427,15 @@ class TestL26BlockSize64And128(unittest.TestCase):
 
         captured_exp: dict[str, object] = {}
         with (
-            mock.patch.object(export_from_hf, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
             mock.patch.object(
-                export_from_hf,
+                hf_exporter,
                 "export_llm_bundle",
                 side_effect=lambda **kw: captured_exp.update(kw) or {},
             ),
         ):
-            rc = export_from_hf.main(
-                ["--model-dir", "hf_dir", "--hw-dir", "hw", "--onchip-io-staging", "auto"]
+            rc = export_cli.main(
+                ["--from-hf", "hf_dir", "--hw-dir", "hw", "--onchip-io-staging", "auto"]
             )
         self.assertEqual(rc, 0)
         self.assertTrue(captured_exp["enable_wrapper_fusion"])
@@ -437,15 +446,15 @@ class TestL26BlockSize64And128(unittest.TestCase):
 
         captured_exp_off: dict[str, object] = {}
         with (
-            mock.patch.object(export_from_hf, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
+            mock.patch.object(export_cli, "load_hw_config_from_dir", return_value=_hw_rk_xcku5p()),
             mock.patch.object(
-                export_from_hf,
+                hf_exporter,
                 "export_llm_bundle",
                 side_effect=lambda **kw: captured_exp_off.update(kw) or {},
             ),
         ):
-            rc = export_from_hf.main([
-                "--model-dir", "hf_dir",
+            rc = export_cli.main([
+                "--from-hf", "hf_dir",
                 "--hw-dir", "hw",
                 "--no-slice-lm-head-last-token",
                 "--ep-embed-mode", "1",
@@ -828,13 +837,13 @@ class TestL26BlockSize64And128(unittest.TestCase):
         for bad_cli in ("17", "0", "256", "-32"):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as cm_rw:
-                    export_from_onnx._parse_args(
-                        ["--onnx-model", "m.onnx", "--hw-dir", "hw", "--block-size", bad_cli]
+                    export_cli._parse_args(
+                        ["--from-onnx", "m.onnx", "--hw-dir", "hw", "--block-size", bad_cli]
                     )
                 self.assertEqual(cm_rw.exception.code, 2)
                 with self.assertRaises(SystemExit) as cm_exp:
-                    export_from_hf._parse_args(
-                        ["--model-dir", "m", "--hw-dir", "hw", "--block-size", bad_cli]
+                    export_cli._parse_args(
+                        ["--from-hf", "m", "--hw-dir", "hw", "--block-size", bad_cli]
                     )
                 self.assertEqual(cm_exp.exception.code, 2)
 

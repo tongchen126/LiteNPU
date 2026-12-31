@@ -40,7 +40,7 @@ from onnx import TensorProto, helper, numpy_helper
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir, get_tool_env
 from litenpu.software.llm.common.quant_compile import plan_llm_w4_island_shards
 from litenpu.software.llm.model.config import LlmConfig
-from litenpu.software.llm.export_from_onnx import (
+from litenpu.software.llm.export.onnx_exporter import (
     _EmbedTokensRunner,
     _calibrate_via_ort_taps,
     _calibration_position_ids_for_input,

@@ -42,6 +42,7 @@ setup(
         "litenpu.software.llm.common",
         "litenpu.software.llm.model",
         "litenpu.software.llm.backend",
+        "litenpu.software.llm.export",
         "litenpu.software.llm.frontend",
         "litenpu.software.inference",
         "litenpu.software.inference.common",

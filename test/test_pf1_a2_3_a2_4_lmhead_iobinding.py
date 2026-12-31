@@ -7,9 +7,8 @@
 """Stage PF1 WP A2.3 & A2.4 unit tests.
 
 Covers:
-  * A2.3: CLI default preservation (`--lm-head-dtype keep` on ONNX rewrite,
-    `fp16` on safetensors export) in `export_from_onnx.py` and
-    `export_from_hf.py`.
+  * A2.3: CLI default preservation (`--lm-head-dtype keep` on `--from-onnx`,
+    `fp16` on `--from-hf`) in unified `export_llm.py` (`software/llm/export/`).
   * A2.3: `${LITENPU_BUILD_DIR:-build}/verify/pf1/lm_head_ab_matrix.json`
     Plan §5.4/§7.6 schema validity, zero hardcoded absolute paths, exact
     Qwen3.5-0.8B `-139 MiB` VRAM savings accounting, explicit non-claim of
@@ -47,9 +46,10 @@ import onnxruntime as ort
 from litenpu.bench import perf_evidence
 from litenpu.common import HardwareConfig, get_build_dir
 from litenpu.software.inference.onnx import session as ort_session
-from litenpu.software.llm import (
-    export_from_hf,
-    export_from_onnx,
+from litenpu.software.llm.export import (
+    cli as export_cli,
+    hf_exporter,
+    onnx_exporter,
 )
 from litenpu.software.llm.backend import ort as ort_backend
 from litenpu.software.llm.frontend import cli as llm_cli
@@ -223,21 +223,28 @@ class TestPf1A23LmHeadMatrixAndDefaults(unittest.TestCase):
     """WP A2.3: CLI default preservation and platform-segmented lm_head A/B matrix."""
 
     def test_rewrite_and_export_cli_default_lm_head_dtype_is_keep(self) -> None:
-        # 1. export_from_onnx.py CLI & API default must remain "keep".
-        rw_args = export_from_onnx._parse_args(
-            ["--onnx-model", "model.onnx", "--hw-dir", "hw_dir"]
+        # 1. Unified export_llm CLI raw default is None, resolving to "keep" on
+        #    --from-onnx and "fp16" on --from-hf (CPU host, NOT "w4").
+        rw_args = export_cli._parse_args(
+            ["--from-onnx", "model.onnx", "--hw-dir", "hw_dir"]
         )
-        self.assertEqual(rw_args.lm_head_dtype, "keep")
-        rw_sig = inspect.signature(export_from_onnx.rewrite_onnx_llm_bundle)
+        self.assertIsNone(rw_args.lm_head_dtype)
+        self.assertEqual(
+            onnx_exporter.OnnxRewriteExporter.resolve_lm_head_dtype(rw_args.lm_head_dtype),
+            "keep",
+        )
+        rw_sig = inspect.signature(onnx_exporter.rewrite_onnx_llm_bundle)
         self.assertEqual(rw_sig.parameters["lm_head_dtype"].default, "keep")
 
-        # 2. export_from_hf.py CLI default: raw None -> ONNX rewrite passes "keep",
-        #    safetensors path passes "fp16" (CPU host, NOT "w4").
-        exp_onnx_args = export_from_hf._parse_args(
-            ["--onnx-model", "model.onnx", "--hw-dir", "hw_dir"]
+        exp_hf_args = export_cli._parse_args(
+            ["--from-hf", "hf_dir", "--hw-dir", "hw_dir"]
         )
-        self.assertIsNone(exp_onnx_args.lm_head_dtype)
-        exp_sig = inspect.signature(export_from_hf.export_llm_bundle)
+        self.assertIsNone(exp_hf_args.lm_head_dtype)
+        self.assertEqual(
+            hf_exporter.HfSafetensorsExporter.resolve_lm_head_dtype(exp_hf_args.lm_head_dtype),
+            "fp16",
+        )
+        exp_sig = inspect.signature(hf_exporter.export_llm_bundle)
         self.assertEqual(exp_sig.parameters["lm_head_dtype"].default, "fp16")
 
         captured_rw: dict[str, object] = {}
@@ -248,13 +255,13 @@ class TestPf1A23LmHeadMatrixAndDefaults(unittest.TestCase):
 
         with (
             mock.patch.object(
-                export_from_hf, "load_hw_config_from_dir", return_value=HardwareConfig()
+                export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()
             ),
             mock.patch.object(
-                export_from_onnx, "rewrite_onnx_llm_bundle", side_effect=_fake_rewrite
+                onnx_exporter, "rewrite_onnx_llm_bundle", side_effect=_fake_rewrite
             ),
         ):
-            rc = export_from_hf.main(["--onnx-model", "model.onnx", "--hw-dir", "hw_dir"])
+            rc = export_cli.main(["--from-onnx", "model.onnx", "--hw-dir", "hw_dir"])
         self.assertEqual(rc, 0)
         self.assertEqual(captured_rw["lm_head_dtype"], "keep")
 
@@ -266,13 +273,13 @@ class TestPf1A23LmHeadMatrixAndDefaults(unittest.TestCase):
 
         with (
             mock.patch.object(
-                export_from_hf, "load_hw_config_from_dir", return_value=HardwareConfig()
+                export_cli, "load_hw_config_from_dir", return_value=HardwareConfig()
             ),
             mock.patch.object(
-                export_from_hf, "export_llm_bundle", side_effect=_fake_export
+                hf_exporter, "export_llm_bundle", side_effect=_fake_export
             ),
         ):
-            rc2 = export_from_hf.main(["--model-dir", "hf_dir", "--hw-dir", "hw_dir"])
+            rc2 = export_cli.main(["--from-hf", "hf_dir", "--hw-dir", "hw_dir"])
         self.assertEqual(rc2, 0)
         self.assertEqual(captured_exp["lm_head_dtype"], "fp16")
 
@@ -298,9 +305,10 @@ class TestPf1A23LmHeadMatrixAndDefaults(unittest.TestCase):
         # CLI defaults preserved.
         cli_pol = data["cli_default_policy"]
         self.assertTrue(cli_pol["cli_default_preserved"])
-        self.assertEqual(cli_pol["export_from_onnx"]["cli_default"], "keep")
-        self.assertEqual(cli_pol["export_from_hf"]["effective_onnx_rewrite_default"], "keep")
-        self.assertEqual(cli_pol["export_from_hf"]["effective_safetensors_default"], "fp16")
+        self.assertEqual(cli_pol["export_llm"]["script"], "software/llm/export_llm.py")
+        self.assertIsNone(cli_pol["export_llm"]["cli_raw_default"])
+        self.assertEqual(cli_pol["export_llm"]["from_onnx_default"], "keep")
+        self.assertEqual(cli_pol["export_llm"]["from_hf_default"], "fp16")
 
         # Qwen3.5-0.8B exact VRAM savings arithmetic (~ -139 MiB).
         vram = data["anchor_model_vram_analysis"]

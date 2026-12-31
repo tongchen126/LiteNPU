@@ -7,8 +7,9 @@
 """Package CLI dispatcher for `python3 -m litenpu.software.llm`.
 
 Subcommands:
-  * `chat [args...]`  — unified single-turn runner & multi-turn chat CLI (default; `run` alias also supported)
-  * `serve [args...]` — OpenAI-compatible HTTP/SSE server (lazily imported ONLY on `serve`)
+  * `chat [args...]`   — unified single-turn runner & multi-turn chat CLI (default; `run` alias also supported)
+  * `serve [args...]`  — OpenAI-compatible HTTP/SSE server (lazily imported ONLY on `serve`)
+  * `export [args...]` — unified SafeTensors / pre-exported ONNX LLM exporter (lazily imported ONLY on `export`)
 
 When no subcommand is given or the first argument starts with `-`, defaults to `chat`.
 """
@@ -21,6 +22,12 @@ import sys
 
 def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
+
+    if raw_args and raw_args[0] == "export":
+        rest = raw_args[1:]
+        from litenpu.software.llm.export_llm import main as export_main
+
+        return int(export_main(rest))
 
     if raw_args and raw_args[0] == "serve":
         rest = raw_args[1:]
