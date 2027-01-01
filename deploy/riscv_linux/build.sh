@@ -9,8 +9,9 @@
 #   - Elaborates/synthesizes any LiteX RISC-V Linux `--target` (or `--reuse-soc-dir`)
 #   - Builds/reuses cached RV32IMA musl toolchain, OpenSBI, Linux 6.6 kernel,
 #     and BusyBox via `build_system_images.sh`
-#   - Cross-compiles `liblitenpu.so`, `liblitenpu.a`, `litenpu_diag`,
-#     `litenpu_post`, `litenpu_demo`, and `litenpu_monitor`
+#   - Cross-compiles `liblitenpu.so`, `liblitenpu.a`, `liblitenpu_ort.so`,
+#     `liblitenpu_ort_ep.so`, `liblitenpu_et.a`, `ort_plugin_runner_c`,
+#     `litenpu_diag`, `litenpu_post`, `litenpu_demo`, and `litenpu_monitor`
 #   - Compiles quantized ONNX/representative model + golden samples (`samples.bin`)
 #   - Packs `rootfs.cpio.gz`, patches & compiles `rv32.dts` -> `rv32.dtb`, and
 #     writes `boot.json` for `litex_term --serial-boot --images`
@@ -56,9 +57,10 @@ Usage: $(basename "$0") --target <PATH> [OPTIONS...] [EXTRA_TARGET_ARGS...]
        $(basename "$0") --reuse-soc-dir <DIR> [OPTIONS...]
 
 Build a complete LiteNPU RISC-V Soft-Core Linux (VexRiscvSMP) deployment bundle
-into <OUT_DIR> (fpga.bit, bios.bin, opensbi.bin, Image, rv32.dtb,
-rootfs.cpio.gz, boot.json, liblitenpu.so, litenpu_post, litenpu_diag,
-litenpu_demo, litenpu_monitor, and staged model bundle).
+into <OUT_DIR> (fpga.bit, fpga.bin when available, bios.bin, opensbi.bin, Image,
+rv32.dtb, rootfs.cpio.gz, boot.json, liblitenpu.so, liblitenpu_ort.so,
+liblitenpu_ort_ep.so, liblitenpu_et.a, ort_plugin_runner_c, litenpu_post,
+litenpu_diag, litenpu_demo, litenpu_monitor, and staged model bundle).
 
 Board-Swapping & Target Selection:
   --target <PATH>              LiteX RISC-V Linux SoC target Python script
@@ -66,7 +68,8 @@ Board-Swapping & Target Selection:
                                Example: --target targets/xc7k70t_litenpu_riscv_linux.py
   --reuse-soc-dir <DIR>        Skip target elaboration/synthesis and reuse an
                                existing LiteX SoC build directory (copies
-                               csr.csv, soc.json, bios.bin, fpga.bit if present).
+                               csr.csv, soc.json, bios.bin, fpga.bit/fpga.bin
+                               if present).
   --output-dir <DIR>           Build output directory
                                (default: ${DEFAULT_OUT_DIR}, or \$OUTPUT_DIR).
   --no-compile-gateware        Elaborate SoC Verilog + csr.csv + soc.json only;
@@ -114,6 +117,13 @@ Software Build Environment Variables:
   CROSS_CC / CC                Compiler used when --skip-linux-image is set
                                (default: \${CC:-gcc}).
   CROSS_AR / AR                Archiver used when --skip-linux-image is set.
+  CROSS_CXX / CXX              C++ compiler used when --skip-linux-image is set
+                               (default: derived from CROSS_CC or \${CXX:-g++}).
+  RV32_CXX / RV32_CXXFLAGS     Optional RV32IMA C++ compiler/sysroot flags override
+                               for liblitenpu_et.a (default: derived from RV32_CC).
+  ORT_INCLUDE_DIR              ONNX Runtime SDK include dir for liblitenpu_ort_ep.so
+                               (default: auto-detected from pkg-config/env.sh).
+  ORT_LIB_DIR                  ONNX Runtime SDK lib dir (default: auto-detected).
   LITENPU_ENABLE_MOCK_BACKEND  Set to 1 for an opt-in host/test mock backend build
                                (default: 0; excluded from the production library).
   LITENPU_RISCV_*              System image cache overrides (see build_system_images.sh).
@@ -317,6 +327,47 @@ copy_if_distinct() {
     return 1
 }
 
+build_adapters() {
+    local out_dir="$1"
+    local cc="$2"
+    local cxx="$3"
+    local ar="$4"
+    local mock="$5"
+    local extra_cxxflags="${6:-}"
+
+    echo "[build.sh] Building liblitenpu_ort.so with CC=${cc}"
+    make -C "${REPO_ROOT}/driver" OUT_DIR="${out_dir}" CC="${cc}" AR="${ar}" \
+        LITENPU_ENABLE_MOCK_BACKEND="${mock}" \
+        ORT_INCLUDE_DIR="${ORT_INCLUDE_DIR:-}" ORT_LIB_DIR="${ORT_LIB_DIR:-}" ort_plugin
+
+    local ort_ep_api_available
+    ort_ep_api_available="$(make -s --no-print-directory -C "${REPO_ROOT}/driver" \
+        OUT_DIR="${out_dir}" CC="${cc}" AR="${ar}" \
+        LITENPU_ENABLE_MOCK_BACKEND="${mock}" \
+        ORT_INCLUDE_DIR="${ORT_INCLUDE_DIR:-}" ORT_LIB_DIR="${ORT_LIB_DIR:-}" \
+        print_ort_ep_api 2>/dev/null || true)"
+    if [[ "${ort_ep_api_available}" == "1" ]]; then
+        echo "[build.sh] Building liblitenpu_ort_ep.so with CC=${cc}"
+        make -C "${REPO_ROOT}/driver" OUT_DIR="${out_dir}" CC="${cc}" AR="${ar}" \
+            LITENPU_ENABLE_MOCK_BACKEND="${mock}" \
+            ORT_INCLUDE_DIR="${ORT_INCLUDE_DIR:-}" ORT_LIB_DIR="${ORT_LIB_DIR:-}" ort_plugin_ep
+    else
+        echo "[build.sh] Notice: ONNX Runtime >= 1.23.0 EP headers (onnxruntime_ep_c_api.h) not found; skipping liblitenpu_ort_ep.so (set ORT_INCLUDE_DIR or 'source env.sh')."
+    fi
+
+    if [[ -n "${cxx}" ]] && command -v "${cxx}" >/dev/null 2>&1; then
+        echo "[build.sh] Building liblitenpu_et.a with CXX=${cxx}"
+        make -C "${REPO_ROOT}/driver" OUT_DIR="${out_dir}" CC="${cc}" CXX="${cxx}" AR="${ar}" \
+            LITENPU_ENABLE_MOCK_BACKEND="${mock}" EXTRA_CXXFLAGS="${extra_cxxflags}" et_backend
+    else
+        echo "[build.sh] Notice: C++ compiler '${cxx}' not found on PATH; skipping liblitenpu_et.a."
+    fi
+
+    echo "[build.sh] Building ort_plugin_runner_c with CC=${cc}"
+    make -C "${REPO_ROOT}/adapters/onnxruntime" OUT_DIR="${out_dir}" CC="${cc}" AR="${ar}" \
+        ORT_INCLUDE_DIR="${ORT_INCLUDE_DIR:-}" ORT_LIB_DIR="${ORT_LIB_DIR:-}" runner_c
+}
+
 # 1. Stage or Elaborate/Synthesize SoC -------------------------------------------------------------
 
 if [[ -n "${REUSE_SOC_DIR}" ]]; then
@@ -340,6 +391,21 @@ if [[ -n "${REUSE_SOC_DIR}" ]]; then
     BIT_CAND="$(find "${REUSE_SOC_DIR}" -maxdepth 3 -type f -name '*.bit' | sort | head -n 1 || true)"
     if [[ -n "${BIT_CAND}" && -f "${BIT_CAND}" ]]; then
         copy_if_distinct "${BIT_CAND}" "${OUT_DIR}/fpga.bit"
+    fi
+    BIN_CAND=""
+    for bin_dir in "${REUSE_SOC_DIR}/gateware" "${REUSE_SOC_DIR}/soc/gateware"; do
+        if [[ -d "${bin_dir}" ]]; then
+            BIN_CAND="$(find "${bin_dir}" -maxdepth 1 -type f -name '*.bin' | sort | head -n 1 || true)"
+            if [[ -n "${BIN_CAND}" ]]; then
+                break
+            fi
+        fi
+    done
+    if [[ -z "${BIN_CAND}" && -f "${REUSE_SOC_DIR}/fpga.bin" ]]; then
+        BIN_CAND="${REUSE_SOC_DIR}/fpga.bin"
+    fi
+    if [[ -n "${BIN_CAND}" && -f "${BIN_CAND}" ]]; then
+        copy_if_distinct "${BIN_CAND}" "${OUT_DIR}/fpga.bin"
     fi
 else
     if [[ "${WANT_GATEWARE}" -eq 1 ]] && ! command -v vivado >/dev/null 2>&1; then
@@ -381,6 +447,10 @@ else
         if [[ -n "${BIT_CAND}" && -f "${BIT_CAND}" ]]; then
             copy_if_distinct "${BIT_CAND}" "${OUT_DIR}/fpga.bit"
         fi
+        BIN_CAND="$(find "${OUT_DIR}/gateware" -maxdepth 1 -type f -name '*.bin' | sort | head -n 1 || true)"
+        if [[ -n "${BIN_CAND}" && -f "${BIN_CAND}" ]]; then
+            copy_if_distinct "${BIN_CAND}" "${OUT_DIR}/fpga.bin"
+        fi
     fi
 fi
 
@@ -396,6 +466,13 @@ if [[ "${SKIP_LINUX_IMAGE}" -eq 1 ]]; then
         else
             BUILD_AR="${AR:-ar}"
         fi
+        if [[ -n "${CROSS_CXX:-}" ]]; then
+            BUILD_CXX="${CROSS_CXX}"
+        elif [[ -n "${CROSS_CC:-}" ]] && command -v "${CROSS_CC%-gcc}-g++" >/dev/null 2>&1; then
+            BUILD_CXX="${CROSS_CC%-gcc}-g++"
+        else
+            BUILD_CXX="${CXX:-g++}"
+        fi
 
         if command -v "${BUILD_CC}" >/dev/null 2>&1; then
             echo "[build.sh] Building liblitenpu.{a,so}, litenpu_diag, litenpu_post, litenpu_demo, litenpu_monitor with CC=${BUILD_CC} (mock backend: ${LITENPU_ENABLE_MOCK_BACKEND:-0})"
@@ -406,6 +483,8 @@ if [[ "${SKIP_LINUX_IMAGE}" -eq 1 ]]; then
                 DRIVER_DIR="${OUT_DIR}" \
                 OUT_DIR="${OUT_DIR}" \
                 all
+            build_adapters "${OUT_DIR}" "${BUILD_CC}" "${BUILD_CXX}" "${BUILD_AR}" \
+                "${LITENPU_ENABLE_MOCK_BACKEND:-0}"
         else
             echo "[build.sh] Warning: compiler '${BUILD_CC}' not found on PATH; skipping software build." >&2
         fi
@@ -502,6 +581,35 @@ make -C "${REPO_ROOT}/deploy/riscv_linux" \
     EXTRA_LDFLAGS='-Wl,-rpath,\$$ORIGIN:\$$ORIGIN/../lib' \
     clean all
 
+RV32_CXX="${CROSS_CXX:-${RV32_CXX:-}}"
+RV32_CXXFLAGS="${RV32_CXXFLAGS:-}"
+if [[ -z "${RV32_CXX}" ]]; then
+    for cand in "${RV32_CC%-gcc}-g++" riscv32-amd-linux-gnu-g++; do
+        if command -v "${cand}" >/dev/null 2>&1; then
+            RV32_CXX="${cand}"
+            break
+        fi
+    done
+fi
+if [[ -n "${RV32_CXX}" && -z "${RV32_CXXFLAGS}" && \
+    "${RV32_CXX##*/}" == "riscv32-amd-linux-gnu-g++" ]]; then
+    # rv32ima/ilp32 has no multilib; point at the shared C++ config headers explicitly.
+    RV32_MULTIARCH="$("${RV32_CXX}" -print-multiarch 2>/dev/null || true)"
+    if [[ -z "${RV32_MULTIARCH}" ]]; then
+        RV32_MULTIARCH="$("${RV32_CXX}" -dumpmachine 2>/dev/null | cut -d- -f1-3 || true)"
+    fi
+    RV32_CXX_INC="$("${RV32_CXX}" -E -x c++ -v /dev/null 2>&1 \
+        | sed -n '/#include <...> search starts here:/,/End of search list./p' \
+        | sed -n 's|^ \([^ ]*/usr/include/c++/[^ ]*\)$|\1|p' | head -n 1 || true)"
+    if [[ -n "${RV32_MULTIARCH}" && -n "${RV32_CXX_INC}" && -d "${RV32_CXX_INC}/${RV32_MULTIARCH}" ]]; then
+        RV32_CXXFLAGS="-march=rv32ima -mabi=ilp32 -mno-relax -isystem ${RV32_CXX_INC}/${RV32_MULTIARCH}"
+    else
+        RV32_CXXFLAGS="-march=rv32ima -mabi=ilp32 -mno-relax"
+    fi
+fi
+build_adapters "${TARGET_SW_DIR}" "${RV32_CC}" "${RV32_CXX}" "${RV32_AR}" \
+    "${LITENPU_ENABLE_MOCK_BACKEND:-0}" "${RV32_CXXFLAGS}"
+
 # 5. Prepare Model & Golden Samples Bundle ---------------------------------------------------------
 
 MODEL_CMD=(
@@ -593,21 +701,40 @@ fi
 
 cp -f "${TARGET_SW_DIR}/liblitenpu.so" "${ROOTFS_DIR}/usr/lib/liblitenpu.so"
 cp -f "${TARGET_SW_DIR}/liblitenpu.a" "${ROOTFS_DIR}/usr/lib/liblitenpu.a"
+for lib_name in liblitenpu_ort.so liblitenpu_ort_ep.so liblitenpu_et.a; do
+    if [[ -f "${TARGET_SW_DIR}/${lib_name}" ]]; then
+        cp -f "${TARGET_SW_DIR}/${lib_name}" "${ROOTFS_DIR}/usr/lib/${lib_name}"
+    fi
+done
 cp -f "${REPO_ROOT}/driver/include/litenpu.h" "${ROOTFS_DIR}/usr/include/litenpu/"
 
 for bin_name in litenpu_post litenpu_diag litenpu_demo litenpu_monitor; do
     cp -f "${TARGET_SW_DIR}/${bin_name}" "${ROOTFS_DIR}/usr/bin/${bin_name}"
     chmod 0755 "${ROOTFS_DIR}/usr/bin/${bin_name}"
 done
+if [[ -f "${TARGET_SW_DIR}/ort_plugin_runner_c" ]]; then
+    cp -f "${TARGET_SW_DIR}/ort_plugin_runner_c" "${ROOTFS_DIR}/usr/bin/ort_plugin_runner_c"
+    chmod 0755 "${ROOTFS_DIR}/usr/bin/ort_plugin_runner_c"
+fi
 
 if command -v "${RV32_STRIP}" >/dev/null 2>&1; then
-    "${RV32_STRIP}" --strip-unneeded \
-        "${ROOTFS_DIR}/lib/libc.so" \
-        "${ROOTFS_DIR}/usr/lib/liblitenpu.so" \
-        "${ROOTFS_DIR}/usr/bin/litenpu_post" \
-        "${ROOTFS_DIR}/usr/bin/litenpu_diag" \
-        "${ROOTFS_DIR}/usr/bin/litenpu_demo" \
-        "${ROOTFS_DIR}/usr/bin/litenpu_monitor" 2>/dev/null || true
+    RV32_STRIP_FILES=(
+        "${ROOTFS_DIR}/lib/libc.so"
+        "${ROOTFS_DIR}/usr/lib/liblitenpu.so"
+        "${ROOTFS_DIR}/usr/bin/litenpu_post"
+        "${ROOTFS_DIR}/usr/bin/litenpu_diag"
+        "${ROOTFS_DIR}/usr/bin/litenpu_demo"
+        "${ROOTFS_DIR}/usr/bin/litenpu_monitor"
+    )
+    for lib_name in liblitenpu_ort.so liblitenpu_ort_ep.so; do
+        if [[ -f "${ROOTFS_DIR}/usr/lib/${lib_name}" ]]; then
+            RV32_STRIP_FILES+=("${ROOTFS_DIR}/usr/lib/${lib_name}")
+        fi
+    done
+    if [[ -f "${ROOTFS_DIR}/usr/bin/ort_plugin_runner_c" ]]; then
+        RV32_STRIP_FILES+=("${ROOTFS_DIR}/usr/bin/ort_plugin_runner_c")
+    fi
+    "${RV32_STRIP}" --strip-unneeded "${RV32_STRIP_FILES[@]}" 2>/dev/null || true
 fi
 
 for mf in model.onnx model.pkg.bin samples.bin model_info.json; do
@@ -648,6 +775,11 @@ copy_if_distinct "${OPENSBI_BIN}" "${OUT_DIR}/opensbi.bin"
 copy_if_distinct "${KERNEL_IMAGE}" "${OUT_DIR}/Image"
 for art in liblitenpu.so liblitenpu.a litenpu_post litenpu_diag litenpu_demo litenpu_monitor; do
     copy_if_distinct "${TARGET_SW_DIR}/${art}" "${OUT_DIR}/${art}"
+done
+for art in liblitenpu_ort.so liblitenpu_ort_ep.so liblitenpu_et.a ort_plugin_runner_c; do
+    if [[ -f "${TARGET_SW_DIR}/${art}" ]]; then
+        copy_if_distinct "${TARGET_SW_DIR}/${art}" "${OUT_DIR}/${art}"
+    fi
 done
 
 # 8. Generate Device Tree (.dts/.dtb) & Validate Memory Layout + Write boot.json -------------------

@@ -7,8 +7,11 @@
 #
 # Host PCIe x86/ARM64 Linux FPGA accelerator build script:
 #   - Elaborates/synthesizes any LiteX PCIe `--target` (or `--reuse-soc-dir`)
-#   - Builds `liblitenpu.{so,a}`, `litenpu_diag`, `litenpu_demo`, `litenpu_post`,
-#     `litenpu_monitor`, and optional `litenpu_npu.ko` via `deploy/pcie_linux/Makefile`
+#   - Builds `liblitenpu.{so,a}`, `liblitenpu_ort.so`, `liblitenpu_ort_ep.so`,
+#     `liblitenpu_et.a`, `ort_plugin_runner_c`, `litenpu_diag`, `litenpu_demo`,
+#     `litenpu_post`, `litenpu_monitor`, and optional `litenpu_npu.ko` via
+#     `deploy/pcie_linux/Makefile`, `driver/Makefile`, and
+#     `adapters/onnxruntime/Makefile`
 #   - Stages capability-filtered POST packages (`post/`) and ONNX/representative
 #     model bundle (`models/`) into `<OUT_DIR>`
 #
@@ -94,7 +97,8 @@ Usage: $(basename "$0") --target <PATH> [OPTIONS...] [EXTRA_TARGET_ARGS...]
        $(basename "$0") --reuse-soc-dir <DIR> [OPTIONS...]
 
 Build a LiteNPU PCIe Linux FPGA accelerator bundle (csr.csv, soc.json, optional
-fpga.bit, liblitenpu.{so,a}, litenpu_diag, litenpu_demo, litenpu_post,
+fpga.bit/fpga.bin, liblitenpu.{so,a}, liblitenpu_ort.so, liblitenpu_ort_ep.so,
+liblitenpu_et.a, ort_plugin_runner_c, litenpu_diag, litenpu_demo, litenpu_post,
 litenpu_monitor, optional litenpu_npu.ko, and staged post/ + models/ packages)
 into <OUT_DIR>.
 
@@ -104,8 +108,8 @@ Board-Swapping & Target Selection:
                                Example: --target targets/xc7k70t_litenpu_pcie.py
   --reuse-soc-dir <DIR>        Skip target elaboration/synthesis and reuse an
                                existing LiteX PCIe build directory (copies
-                               csr.csv, soc.json, fpga.bit if present, then
-                               builds the PCIe Linux software/package bundle).
+                               csr.csv, soc.json, fpga.bit/fpga.bin if present,
+                               then builds the PCIe Linux software/package bundle).
   --output-dir <DIR>           Build output directory
                                (default: ${DEFAULT_OUT_DIR}, or \$OUTPUT_DIR).
   --no-compile-gateware        Elaborate PCIe SoC Verilog + csr.csv + soc.json
@@ -115,8 +119,8 @@ Board-Swapping & Target Selection:
   --skip-kmod                  Skip building kernel module litenpu_npu.ko.
   --skip-packages              Skip generating post/ and models/ packages.
   --with-legacy-post           Also build legacy static demo_post binary (defaults
-                               to `--uri npu://`; use an opt-in mock library build
-                               for `--uri mock://`).
+                               to \`--uri npu://\`; use an opt-in mock library build
+                               for \`--uri mock://\`).
 
 Model & Package Options:
   --onnx <PATH>                Optional quantized .onnx or precompiled .pkg.bin
@@ -161,6 +165,11 @@ Software Build Environment Variables:
   CROSS_CC / CC                C compiler for driver and apps (default:
                                \${CC:-gcc}; e.g. CROSS_CC=aarch64-linux-gnu-gcc).
   CROSS_AR / AR                Archiver tool (default: derived or \${AR:-ar}).
+  CROSS_CXX / CXX              C++ compiler for liblitenpu_et.a (default: derived
+                               from CROSS_CC or \${CXX:-g++}).
+  ORT_INCLUDE_DIR              ONNX Runtime SDK include dir for liblitenpu_ort_ep.so
+                               (default: auto-detected from pkg-config/env.sh).
+  ORT_LIB_DIR                  ONNX Runtime SDK lib dir (default: auto-detected).
   KDIR                         Kernel headers/build dir for kmod (default:
                                /lib/modules/\$(uname -r)/build).
   ARCH / CROSS_COMPILE         Kernel cross-build settings. When the C compiler
@@ -168,9 +177,9 @@ Software Build Environment Variables:
                                module is built only if KDIR and (ARCH or CROSS_COMPILE)
                                are set; otherwise it is skipped (never host-arch).
   LITENPU_ENABLE_MOCK_BACKEND  Set to 1 to build the opt-in host/test mock backend
-                               (`mock://`) into liblitenpu.{a,so} and legacy
+                               (\`mock://\`) into liblitenpu.{a,so} and legacy
                                demo_post; default 0 builds the production library
-                               exposing only `npu://`.
+                               exposing only \`npu://\`.
 
 Examples:
   $(basename "$0") --target targets/xc7k70t_litenpu_pcie.py --features CNN --no-compile-gateware
@@ -346,6 +355,47 @@ copy_if_distinct() {
     return 1
 }
 
+build_adapters() {
+    local out_dir="$1"
+    local cc="$2"
+    local cxx="$3"
+    local ar="$4"
+    local mock="$5"
+    local extra_cxxflags="${6:-}"
+
+    echo "[build.sh] Building liblitenpu_ort.so with CC=${cc}"
+    make -C "${REPO_ROOT}/driver" OUT_DIR="${out_dir}" CC="${cc}" AR="${ar}" \
+        LITENPU_ENABLE_MOCK_BACKEND="${mock}" \
+        ORT_INCLUDE_DIR="${ORT_INCLUDE_DIR:-}" ORT_LIB_DIR="${ORT_LIB_DIR:-}" ort_plugin
+
+    local ort_ep_api_available
+    ort_ep_api_available="$(make -s --no-print-directory -C "${REPO_ROOT}/driver" \
+        OUT_DIR="${out_dir}" CC="${cc}" AR="${ar}" \
+        LITENPU_ENABLE_MOCK_BACKEND="${mock}" \
+        ORT_INCLUDE_DIR="${ORT_INCLUDE_DIR:-}" ORT_LIB_DIR="${ORT_LIB_DIR:-}" \
+        print_ort_ep_api 2>/dev/null || true)"
+    if [[ "${ort_ep_api_available}" == "1" ]]; then
+        echo "[build.sh] Building liblitenpu_ort_ep.so with CC=${cc}"
+        make -C "${REPO_ROOT}/driver" OUT_DIR="${out_dir}" CC="${cc}" AR="${ar}" \
+            LITENPU_ENABLE_MOCK_BACKEND="${mock}" \
+            ORT_INCLUDE_DIR="${ORT_INCLUDE_DIR:-}" ORT_LIB_DIR="${ORT_LIB_DIR:-}" ort_plugin_ep
+    else
+        echo "[build.sh] Notice: ONNX Runtime >= 1.23.0 EP headers (onnxruntime_ep_c_api.h) not found; skipping liblitenpu_ort_ep.so (set ORT_INCLUDE_DIR or 'source env.sh')."
+    fi
+
+    if [[ -n "${cxx}" ]] && command -v "${cxx}" >/dev/null 2>&1; then
+        echo "[build.sh] Building liblitenpu_et.a with CXX=${cxx}"
+        make -C "${REPO_ROOT}/driver" OUT_DIR="${out_dir}" CC="${cc}" CXX="${cxx}" AR="${ar}" \
+            LITENPU_ENABLE_MOCK_BACKEND="${mock}" EXTRA_CXXFLAGS="${extra_cxxflags}" et_backend
+    else
+        echo "[build.sh] Notice: C++ compiler '${cxx}' not found on PATH; skipping liblitenpu_et.a."
+    fi
+
+    echo "[build.sh] Building ort_plugin_runner_c with CC=${cc}"
+    make -C "${REPO_ROOT}/adapters/onnxruntime" OUT_DIR="${out_dir}" CC="${cc}" AR="${ar}" \
+        ORT_INCLUDE_DIR="${ORT_INCLUDE_DIR:-}" ORT_LIB_DIR="${ORT_LIB_DIR:-}" runner_c
+}
+
 if [[ -n "${REUSE_SOC_DIR}" ]]; then
     if [[ ! -d "${REUSE_SOC_DIR}" ]]; then
         echo "Error: --reuse-soc-dir directory does not exist: ${REUSE_SOC_DIR}" >&2
@@ -361,6 +411,21 @@ if [[ -n "${REUSE_SOC_DIR}" ]]; then
     BIT_CAND="$(find "${REUSE_SOC_DIR}" -maxdepth 3 -type f -name '*.bit' | sort | head -n 1 || true)"
     if [[ -n "${BIT_CAND}" && -f "${BIT_CAND}" ]]; then
         copy_if_distinct "${BIT_CAND}" "${OUT_DIR}/fpga.bit"
+    fi
+    BIN_CAND=""
+    for bin_dir in "${REUSE_SOC_DIR}/gateware" "${REUSE_SOC_DIR}/soc/gateware"; do
+        if [[ -d "${bin_dir}" ]]; then
+            BIN_CAND="$(find "${bin_dir}" -maxdepth 1 -type f -name '*.bin' | sort | head -n 1 || true)"
+            if [[ -n "${BIN_CAND}" ]]; then
+                break
+            fi
+        fi
+    done
+    if [[ -z "${BIN_CAND}" && -f "${REUSE_SOC_DIR}/fpga.bin" ]]; then
+        BIN_CAND="${REUSE_SOC_DIR}/fpga.bin"
+    fi
+    if [[ -n "${BIN_CAND}" && -f "${BIN_CAND}" ]]; then
+        copy_if_distinct "${BIN_CAND}" "${OUT_DIR}/fpga.bin"
     fi
 else
     if [[ "${WANT_GATEWARE}" -eq 1 ]] && ! command -v vivado >/dev/null 2>&1; then
@@ -399,6 +464,10 @@ else
         if [[ -n "${BIT_CAND}" && -f "${BIT_CAND}" ]]; then
             copy_if_distinct "${BIT_CAND}" "${OUT_DIR}/fpga.bit"
         fi
+        BIN_CAND="$(find "${OUT_DIR}/gateware" -maxdepth 1 -type f -name '*.bin' | sort | head -n 1 || true)"
+        if [[ -n "${BIN_CAND}" && -f "${BIN_CAND}" ]]; then
+            copy_if_distinct "${BIN_CAND}" "${OUT_DIR}/fpga.bin"
+        fi
     fi
 fi
 
@@ -411,11 +480,21 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
     else
         BUILD_AR="${AR:-ar}"
     fi
+    if [[ -n "${CROSS_CXX:-}" ]]; then
+        BUILD_CXX="${CROSS_CXX}"
+    elif [[ -n "${CROSS_CC:-}" ]] && command -v "${CROSS_CC%-gcc}-g++" >/dev/null 2>&1; then
+        BUILD_CXX="${CROSS_CC%-gcc}-g++"
+    else
+        BUILD_CXX="${CXX:-g++}"
+    fi
 
     if command -v "${BUILD_CC}" >/dev/null 2>&1; then
         echo "[build.sh] Building liblitenpu.{so,a}, litenpu_diag, litenpu_demo, litenpu_post, litenpu_monitor with CC=${BUILD_CC} (mock backend: ${LITENPU_ENABLE_MOCK_BACKEND:-0})"
         make -C "${SCRIPT_DIR}" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" \
             LITENPU_ENABLE_MOCK_BACKEND="${LITENPU_ENABLE_MOCK_BACKEND:-0}" driver apps
+
+        build_adapters "${OUT_DIR}" "${BUILD_CC}" "${BUILD_CXX}" "${BUILD_AR}" \
+            "${LITENPU_ENABLE_MOCK_BACKEND:-0}"
 
         KDIR_PATH="${KDIR:-/lib/modules/$(uname -r)/build}"
         if [[ "${SKIP_KMOD}" -eq 0 ]]; then

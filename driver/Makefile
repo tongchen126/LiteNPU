@@ -95,7 +95,7 @@ ET_BACKEND_SRC := $(REPO_ROOT)/adapters/executorch/litenpu_et_backend.cpp
 ET_BACKEND_OBJ := $(OBJ_DIR)/adapter_litenpu_et_backend.o
 ET_BACKEND_LIB := $(OUT_DIR)/liblitenpu_et.a
 
-.PHONY: all tools ort_plugin ort_plugin_ep et_backend adapters clean FORCE
+.PHONY: all tools ort_plugin ort_plugin_ep et_backend adapters print_ort_ep_api clean FORCE
 
 all: $(LIB_STATIC) $(LIB_SHARED) $(DIAG_BIN)
 
@@ -116,6 +116,10 @@ endif
 et_backend: $(ET_BACKEND_LIB)
 
 adapters: ort_plugin et_backend
+
+# Print 1 when ONNX Runtime >= 1.23.0 Plugin EP headers are available (deploy scripts probe this).
+print_ort_ep_api:
+	@printf '%s\n' "$(HAS_ORT_EP_API)"
 
 $(OBJ_DIR) $(OUT_DIR):
 	@mkdir -p $@
