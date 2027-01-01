@@ -59,6 +59,7 @@ setup(
         "litenpu.bench.fixtures",
         "litenpu.bench.fixtures.mnist",
         "litenpu.bench.models",
+        "litenpu.bench.onnx_llm",
         "litenpu.bench.profiler",
         "litenpu.bench.runners",
         "litenpu.deploy",
@@ -150,6 +151,7 @@ setup(
         ],
         "litenpu.bench": [
             "README.md",
+            "onnx_llm/README.md",
         ],
         "litenpu.bench.fixtures.mnist": [
             "README.md",

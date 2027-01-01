@@ -15,6 +15,10 @@ bench/
 ├── run_hw_test.py              # [File 3] Deployment bundle preflight, GoldenTileEmulator checks & cycle/GOPS report
 ├── analyze_bottlenecks.py      # Level 1–3 model benchmark and offline roofline/bottleneck CLI
 ├── workloads.py                # Parametric synthetic `.pkg.bin` microbenchmark builders
+├── onnx_llm/                   # Generalized real-LLM benchmark over `software/llm/serve_llm.py`
+│   ├── bench.py                # Managed server, prefill/decode/opentpu/stream/concurrency suites, JSON/MD reports
+│   ├── cli.py                  # Standalone CLI (`python3 bench/onnx_llm/cli.py`)
+│   └── README.md               # Usage & metric definitions
 ├── fixtures/
 │   └── mnist/                  # [U0] Shared MNIST fixture/CLI package (`dataset.py`, `train_export.py`)
 ├── profiler/                   # Generic cycle-share decomposition, analytical Roofline & XADC helpers
@@ -79,6 +83,18 @@ python3 bench/run_hw_test.py \
 ```
 
 `run_hw_test.py` validates `bundle_manifest.json` artifacts, checks hardware capability metadata, reconstructs expected outputs with `GoldenTileEmulator`, and records preflight/cycle/GOPS metadata. Use canonical `npu://` or `baremetal://` (`mock://` is test-only and requires `--allow-mock`). Without `--bundle`, the tool can assemble a benchmark bundle from `--hw-dir` / `--csr-csv` (or `--onnx`), and `--bundle-only` stops after bundle assembly and preflight.
+
+### Real-LLM Throughput Benchmark (`bench/onnx_llm`)
+
+```sh
+python3 bench/onnx_llm/cli.py \
+  --bundle-dir build/llm_models/qwen35_0.8b_hf_bundle \
+  --hw-dir build/demo_pcie_mig_xcku5p_16_2_FULL_220M \
+  --uri npu://0 \
+  --out-dir build/llm_benchmark
+```
+
+Runs prefill, decode, openTPU-style 512p/64t reference, stream TTFT, and concurrency suites against the production OpenAI-compatible LLM server (managed ephemeral server per `--bundle-dir`, or attach to an existing `--endpoint`).
 
 ### Model Suite & Offline Roofline Analysis
 
