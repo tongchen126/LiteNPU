@@ -1467,6 +1467,7 @@ OWNERSHIP_MANIFEST = {
             "driver/common/litenpu_range_sync.c",
         }),
         "plan_cache": frozenset({
+            "driver/common/litenpu_gemm_builder.c",
             "driver/common/litenpu_plan_cache.c",
             "driver/common/litenpu_plan_decode.c",
             "driver/common/litenpu_plan_loader.c",

@@ -243,6 +243,24 @@ typedef struct {
     uint32_t                     num_out;
 } litenpu_batch_item_t;
 
+#ifndef LITENPU_BATCH_ITEM_EXT_T_DEFINED
+#define LITENPU_BATCH_ITEM_EXT_T_DEFINED
+typedef enum {
+    LITENPU_BATCH_EXT_FLAG_OVERRIDE_CONST = (1u << 0),
+    LITENPU_BATCH_EXT_FLAG_OVERRIDE_EPI   = (1u << 1)
+} litenpu_batch_item_ext_flag_t;
+
+typedef struct {
+    litenpu_batch_item_t  base;            /* Standard per-item IO bindings (in/out) */
+    litenpu_bo_t         *const_bo;        /* Optional override WEIGHTS/CONST BO (NULL = model default) */
+    uint64_t              const_bo_offset; /* Byte offset inside const_bo (must be 64B aligned) */
+    litenpu_bo_t         *epi_bo;          /* Optional override EPILOGUE BO (NULL = model default) */
+    uint64_t              epi_bo_offset;   /* Byte offset inside epi_bo (must be 64B aligned) */
+    uint32_t              flags;           /* Bitmask of litenpu_batch_item_ext_flag_t */
+    uint32_t              reserved0;
+} litenpu_batch_item_ext_t;
+#endif
+
 #ifndef LITENPU_PARALLEL_ITEM_T_DEFINED
 #define LITENPU_PARALLEL_ITEM_T_DEFINED
 typedef struct {
@@ -343,6 +361,13 @@ LITENPU_API int litenpu_context_run_batch(
     uint32_t                    num_items,
     uint32_t                    flags,
     litenpu_run_stats_t        *stats_out);
+LITENPU_API void litenpu_batch_item_ext_init_default(
+    litenpu_batch_item_ext_t   *item);
+LITENPU_API int litenpu_context_run_batch_ext(
+    litenpu_context_t              *ctx,
+    const litenpu_batch_item_ext_t *items,
+    uint32_t                        num_items,
+    litenpu_run_stats_t            *stats_out);
 LITENPU_API int litenpu_run_parallel_group(
     const litenpu_parallel_item_t *items,
     uint32_t                       num_items,

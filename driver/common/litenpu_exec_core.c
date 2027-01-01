@@ -2842,6 +2842,358 @@ int litenpu_exec_core_context_run_batch(
     return rc;
 }
 
+#define LITENPU_BATCH_EXT_MAX_ITEMS      1024u
+#define LITENPU_BATCH_EXT_LOCAL_ITEMS    16u
+#define LITENPU_BATCH_EXT_LOCAL_IOS      32u
+
+static int ctx_batch_ext_prepare_io_view(
+    litenpu_exec_core_t         *core,
+    const litenpu_io_info_t     *info,
+    const litenpu_tensor_view_t *view,
+    bool                         is_output,
+    litenpu_bo_t               **bo_out,
+    litenpu_bo_t               **subview_out,
+    void                       **data_out,
+    uint32_t                    *bytes_out)
+{
+    litenpu_session_view_info_t va;
+    const char *err_msg = NULL;
+    int rc;
+
+    *bo_out      = NULL;
+    *subview_out = NULL;
+    *data_out    = NULL;
+    *bytes_out   = 0u;
+
+    rc = litenpu_session_analyze_io_view(info, view, &va, &err_msg);
+    if (rc != LITENPU_OK) {
+        litenpu_exec_error_context_set(
+            core, (err_msg != NULL) ? err_msg : "Invalid tensor view in batch_ext", rc);
+        return rc;
+    }
+    if (!va.is_contiguous || va.needs_quant ||
+        va.layout_xform != (uint8_t)LITENPU_EXEC_LAYOUT_XFORM_NONE) {
+        litenpu_exec_error_context_set(
+            core, "litenpu_context_run_batch_ext requires dense native-dtype views",
+            LITENPU_ERR_UNSUPPORTED_OP);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+    if (view->bo != NULL) {
+        uint64_t bo_sz = litenpu_bo_size(view->bo);
+        if ((view->bo_offset & 63ULL) != 0ULL) {
+            litenpu_exec_error_context_set(
+                core, "IO tensor bo_offset must be 64B aligned", LITENPU_ERR_ALIGNMENT);
+            return LITENPU_ERR_ALIGNMENT;
+        }
+        if (view->bo_offset > bo_sz ||
+            va.view_span_bytes > (bo_sz - view->bo_offset)) {
+            litenpu_exec_error_context_set(
+                core, "IO tensor view exceeds BO bounds", LITENPU_ERR_BOUNDS);
+            return LITENPU_ERR_BOUNDS;
+        }
+        if (view->bo_offset > 0ULL) {
+            uint64_t sub_bytes = (va.view_span_bytes > 0ULL)
+                ? va.view_span_bytes : (uint64_t)va.model_byte_size;
+            if (sub_bytes == 0ULL) {
+                sub_bytes = bo_sz - view->bo_offset;
+            }
+            rc = litenpu_bo_subview(
+                core->dev, view->bo, view->bo_offset, sub_bytes, subview_out);
+            if (rc != LITENPU_OK) {
+                litenpu_exec_error_context_set(
+                    core, "Failed to create IO BO subview", rc);
+                return rc;
+            }
+            *bo_out = *subview_out;
+        } else {
+            *bo_out = view->bo;
+        }
+        if (view->data != NULL) {
+            *data_out = view->data;
+        } else {
+            void *hptr = litenpu_bo_host_ptr(*bo_out);
+            *data_out = hptr;
+        }
+    } else if (view->data != NULL) {
+        *data_out = view->data;
+    } else {
+        litenpu_exec_error_context_set(
+            core, is_output ? "NULL output data/BO in batch_ext"
+                            : "NULL input data/BO in batch_ext",
+            LITENPU_ERR_NULL_PTR);
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *bytes_out = va.model_byte_size;
+    return LITENPU_OK;
+}
+
+int litenpu_exec_core_context_run_batch_ext(
+    litenpu_exec_core_t            *core,
+    const litenpu_batch_item_ext_t *items,
+    uint32_t                        num_items,
+    litenpu_run_stats_t            *stats_out)
+{
+    litenpu_runner_batch_ext_item_t local_ritems[LITENPU_BATCH_EXT_LOCAL_ITEMS];
+    litenpu_runner_in_t             local_ins[LITENPU_BATCH_EXT_LOCAL_IOS];
+    litenpu_runner_out_t            local_outs[LITENPU_BATCH_EXT_LOCAL_IOS];
+    litenpu_bo_t                   *local_subs[LITENPU_BATCH_EXT_LOCAL_IOS * 2u];
+    litenpu_runner_batch_ext_item_t *ritems = local_ritems;
+    litenpu_runner_in_t             *rins   = local_ins;
+    litenpu_runner_out_t            *routs  = local_outs;
+    litenpu_bo_t                   **subs   = local_subs;
+    void                           *heap_blk = NULL;
+    uint32_t                        num_subs = 0u;
+    uint32_t                        num_in;
+    uint32_t                        num_out;
+    uint64_t                        total_in64 = 0ULL;
+    uint64_t                        total_out64 = 0ULL;
+    uint32_t                        i;
+    int                             rc = LITENPU_OK;
+    const uint32_t                  allowed_flags =
+        (uint32_t)LITENPU_BATCH_EXT_FLAG_OVERRIDE_CONST |
+        (uint32_t)LITENPU_BATCH_EXT_FLAG_OVERRIDE_EPI;
+
+    if (stats_out != NULL) {
+        litenpu_drv_memzero(stats_out, sizeof(*stats_out));
+    }
+    if (core == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (!ctx_try_begin(core)) {
+        litenpu_exec_error_context_set(
+            core, "Context already has an in-flight or concurrent request", LITENPU_ERR_BUSY);
+        return LITENPU_ERR_BUSY;
+    }
+    core->busy_handle = 0ULL;
+
+    if (items == NULL) {
+        litenpu_exec_error_context_set(
+            core, "NULL items array in litenpu_context_run_batch_ext", LITENPU_ERR_NULL_PTR);
+        ctx_end(core);
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (num_items == 0u || num_items > (uint32_t)LITENPU_BATCH_EXT_MAX_ITEMS) {
+        litenpu_exec_error_context_set(
+            core, "Invalid num_items in litenpu_context_run_batch_ext", LITENPU_ERR_INVALID_ARG);
+        ctx_end(core);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (core->dev == NULL || core->runner == NULL) {
+        litenpu_exec_error_context_set(core, "Invalid execution core state", LITENPU_ERR_INVALID_ARG);
+        ctx_end(core);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    num_in  = core->num_inputs;
+    num_out = core->num_outputs;
+    if (!ctx_mul_u64_safe((uint64_t)num_items, (uint64_t)num_in, &total_in64) ||
+        !ctx_mul_u64_safe((uint64_t)num_items, (uint64_t)num_out, &total_out64)) {
+        litenpu_exec_error_context_set(core, "Batch IO count overflow", LITENPU_ERR_BOUNDS);
+        ctx_end(core);
+        return LITENPU_ERR_BOUNDS;
+    }
+
+    /* Validate per-item extended flags & override pointers before allocating scratch. */
+    for (i = 0u; i < num_items; ++i) {
+        if (items[i].reserved0 != 0u ||
+            (items[i].flags & ~allowed_flags) != 0u) {
+            litenpu_exec_error_context_set(
+                core, "Invalid flags or non-zero reserved0 in litenpu_batch_item_ext_t",
+                LITENPU_ERR_INVALID_ARG);
+            ctx_end(core);
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if ((items[i].flags & (uint32_t)LITENPU_BATCH_EXT_FLAG_OVERRIDE_CONST) != 0u &&
+            items[i].const_bo == NULL) {
+            litenpu_exec_error_context_set(
+                core, "OVERRIDE_CONST flag set with NULL const_bo", LITENPU_ERR_NULL_PTR);
+            ctx_end(core);
+            return LITENPU_ERR_NULL_PTR;
+        }
+        if (items[i].const_bo == NULL && items[i].const_bo_offset != 0ULL) {
+            litenpu_exec_error_context_set(
+                core, "Non-zero const_bo_offset with NULL const_bo", LITENPU_ERR_INVALID_ARG);
+            ctx_end(core);
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if ((items[i].flags & (uint32_t)LITENPU_BATCH_EXT_FLAG_OVERRIDE_EPI) != 0u &&
+            items[i].epi_bo == NULL) {
+            litenpu_exec_error_context_set(
+                core, "OVERRIDE_EPI flag set with NULL epi_bo", LITENPU_ERR_NULL_PTR);
+            ctx_end(core);
+            return LITENPU_ERR_NULL_PTR;
+        }
+        if (items[i].epi_bo == NULL && items[i].epi_bo_offset != 0ULL) {
+            litenpu_exec_error_context_set(
+                core, "Non-zero epi_bo_offset with NULL epi_bo", LITENPU_ERR_INVALID_ARG);
+            ctx_end(core);
+            return LITENPU_ERR_INVALID_ARG;
+        }
+    }
+
+    if (num_items > (uint32_t)LITENPU_BATCH_EXT_LOCAL_ITEMS ||
+        total_in64 > (uint64_t)LITENPU_BATCH_EXT_LOCAL_IOS ||
+        total_out64 > (uint64_t)LITENPU_BATCH_EXT_LOCAL_IOS) {
+        uint64_t ritems_b = 0ULL;
+        uint64_t rins_b   = 0ULL;
+        uint64_t routs_b  = 0ULL;
+        uint64_t subs_b   = 0ULL;
+        uint64_t total_b  = 0ULL;
+        uint64_t max_subs = total_in64 + total_out64;
+
+        if (!ctx_mul_u64_safe((uint64_t)num_items, sizeof(*ritems), &ritems_b) ||
+            !ctx_mul_u64_safe(total_in64, sizeof(*rins), &rins_b) ||
+            !ctx_mul_u64_safe(total_out64, sizeof(*routs), &routs_b) ||
+            !ctx_mul_u64_safe(max_subs, sizeof(*subs), &subs_b)) {
+            litenpu_exec_error_context_set(core, "Batch ext scratch size overflow", LITENPU_ERR_BOUNDS);
+            ctx_end(core);
+            return LITENPU_ERR_BOUNDS;
+        }
+        ritems_b = (ritems_b + 7ULL) & ~7ULL;
+        rins_b   = (rins_b   + 7ULL) & ~7ULL;
+        routs_b  = (routs_b  + 7ULL) & ~7ULL;
+        if (ritems_b > (UINT64_MAX - rins_b) ||
+            (ritems_b + rins_b) > (UINT64_MAX - routs_b) ||
+            (ritems_b + rins_b + routs_b) > (UINT64_MAX - subs_b)) {
+            litenpu_exec_error_context_set(core, "Batch ext scratch size overflow", LITENPU_ERR_BOUNDS);
+            ctx_end(core);
+            return LITENPU_ERR_BOUNDS;
+        }
+        total_b = ritems_b + rins_b + routs_b + subs_b;
+        if (total_b > (uint64_t)(~(size_t)0u)) {
+            litenpu_exec_error_context_set(core, "Batch ext scratch size overflow", LITENPU_ERR_BOUNDS);
+            ctx_end(core);
+            return LITENPU_ERR_BOUNDS;
+        }
+        if (core->dev->hooks.host_alloc == NULL || core->dev->hooks.host_free == NULL) {
+            litenpu_exec_error_context_set(
+                core, "Batch ext items exceed static capacity without host_alloc",
+                LITENPU_ERR_POOL_EXHAUSTED);
+            ctx_end(core);
+            return LITENPU_ERR_POOL_EXHAUSTED;
+        }
+        heap_blk = core->dev->hooks.host_alloc(core->dev->hooks.user_ctx, (size_t)total_b, 8u);
+        if (heap_blk == NULL) {
+            litenpu_exec_error_context_set(
+                core, "Failed to allocate batch ext scratch", LITENPU_ERR_NO_MEM);
+            ctx_end(core);
+            return LITENPU_ERR_NO_MEM;
+        }
+        ritems = (litenpu_runner_batch_ext_item_t *)heap_blk;
+        rins   = (litenpu_runner_in_t *)(void *)((uint8_t *)heap_blk + (size_t)ritems_b);
+        routs  = (litenpu_runner_out_t *)(void *)((uint8_t *)heap_blk + (size_t)(ritems_b + rins_b));
+        subs   = (litenpu_bo_t **)(void *)((uint8_t *)heap_blk + (size_t)(ritems_b + rins_b + routs_b));
+    }
+
+    for (i = 0u; i < num_items; ++i) {
+        litenpu_batch_item_t resolved_base;
+        litenpu_runner_in_t  *item_ins  = (num_in > 0u) ? &rins[(size_t)i * (size_t)num_in] : NULL;
+        litenpu_runner_out_t *item_outs = (num_out > 0u) ? &routs[(size_t)i * (size_t)num_out] : NULL;
+        uint32_t j;
+
+        litenpu_drv_memzero(&resolved_base, sizeof(resolved_base));
+        rc = ctx_resolve_batch_item(core, &items[i].base, &resolved_base);
+        if (rc != LITENPU_OK) {
+            goto cleanup;
+        }
+        if (resolved_base.num_in != num_in || resolved_base.num_out != num_out) {
+            rc = LITENPU_ERR_INVALID_ARG;
+            litenpu_exec_error_context_set(core, "IO count mismatch in batch_ext item", rc);
+            goto cleanup;
+        }
+
+        for (j = 0u; j < num_in; ++j) {
+            const litenpu_io_info_t *info = ltr_runner_input_info(core->runner, j);
+            litenpu_bo_t *bo_use = NULL;
+            litenpu_bo_t *sub_bo = NULL;
+            void         *data_p = NULL;
+            uint32_t      nbytes = 0u;
+
+            if (info == NULL) {
+                rc = LITENPU_ERR_INVALID_ARG;
+                goto cleanup;
+            }
+            rc = ctx_batch_ext_prepare_io_view(
+                core, info, &resolved_base.inputs[j], false,
+                &bo_use, &sub_bo, &data_p, &nbytes);
+            if (rc != LITENPU_OK) {
+                goto cleanup;
+            }
+            if (sub_bo != NULL) {
+                subs[num_subs++] = sub_bo;
+            }
+            litenpu_drv_memzero(&item_ins[j], sizeof(item_ins[j]));
+            item_ins[j].data      = data_p;
+            item_ins[j].byte_size = nbytes;
+            item_ins[j].bo_opt    = bo_use;
+        }
+
+        for (j = 0u; j < num_out; ++j) {
+            const litenpu_io_info_t *info = ltr_runner_output_info(core->runner, j);
+            litenpu_bo_t *bo_use = NULL;
+            litenpu_bo_t *sub_bo = NULL;
+            void         *data_p = NULL;
+            uint32_t      nbytes = 0u;
+
+            if (info == NULL) {
+                rc = LITENPU_ERR_INVALID_ARG;
+                goto cleanup;
+            }
+            rc = ctx_batch_ext_prepare_io_view(
+                core, info, &resolved_base.outputs[j], true,
+                &bo_use, &sub_bo, &data_p, &nbytes);
+            if (rc != LITENPU_OK) {
+                goto cleanup;
+            }
+            if (sub_bo != NULL) {
+                subs[num_subs++] = sub_bo;
+            }
+            litenpu_drv_memzero(&item_outs[j], sizeof(item_outs[j]));
+            item_outs[j].data      = data_p;
+            item_outs[j].byte_size = nbytes;
+            item_outs[j].bo_opt    = bo_use;
+        }
+
+        litenpu_drv_memzero(&ritems[i], sizeof(ritems[i]));
+        ritems[i].inputs          = item_ins;
+        ritems[i].num_inputs      = num_in;
+        ritems[i].outputs         = item_outs;
+        ritems[i].num_outputs     = num_out;
+        ritems[i].const_bo        = items[i].const_bo;
+        ritems[i].const_bo_offset = items[i].const_bo_offset;
+        ritems[i].epi_bo          = items[i].epi_bo;
+        ritems[i].epi_bo_offset   = items[i].epi_bo_offset;
+    }
+
+    core_lock_impl(core);
+    if (litenpu_exec_async_has_inflight(core)) {
+        rc = LITENPU_ERR_BUSY;
+        litenpu_exec_error_context_set(
+            core, "Context already has an in-flight async request", rc);
+        core_unlock_impl(core);
+        goto cleanup;
+    }
+    rc = litenpu_runner_run_batch_ext(core->runner, ritems, num_items, 0u, stats_out);
+    core_unlock_impl(core);
+    if (rc == LITENPU_OK) {
+        litenpu_exec_error_context_clear(core);
+    } else {
+        litenpu_exec_error_context_set(core, "Context batch_ext failed", rc);
+    }
+
+cleanup:
+    for (i = 0u; i < num_subs; ++i) {
+        if (subs[i] != NULL) {
+            (void)litenpu_bo_free(core->dev, subs[i]);
+        }
+    }
+    if (heap_blk != NULL) {
+        core->dev->hooks.host_free(core->dev->hooks.user_ctx, heap_blk);
+    }
+    ctx_end(core);
+    return rc;
+}
+
 int litenpu_exec_core_run_parallel_group(
     const litenpu_parallel_item_t *items,
     uint32_t                       num_items,

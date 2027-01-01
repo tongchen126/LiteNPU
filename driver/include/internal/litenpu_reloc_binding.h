@@ -54,6 +54,8 @@ extern "C" {
 #define LP_RELOC_BINDING_ERR_INVALID    (-1)
 #define LP_RELOC_BINDING_ERR_BOUNDS     (-2)
 #define LP_RELOC_BINDING_ERR_OVERLAP    (-3)
+#define LP_RELOC_BINDING_ERR_ALIGNMENT  (-4)
+#define LP_RELOC_BINDING_ERR_READONLY   (-5)
 
 /* Structural relocation record checks:
  *   - width in {32, 64};
@@ -700,6 +702,126 @@ static inline uint8_t lp_reloc_binding_binding_flags_for_space(
             ? (uint8_t)LP_RELOC_BINDING_FLAG_NO_SYNC : 0u;
     }
     return lp_reloc_binding_binding_flags(space_access[space_id], mem_is_device_local);
+}
+
+/* Single-authority space override / binding validation (alignment, overflow-safe
+ * bounds, 64-bit dev_addr+offset+span address-width fit, and read-only guard). */
+static inline int lp_reloc_binding_validate_space_override(
+    uint32_t  space_id,
+    uint64_t  offset,
+    uint64_t  bo_size,
+    uint64_t  dev_addr,
+    uint8_t   phys_addr_bits,
+    uint64_t  min_bytes,
+    uint64_t  max_delta,
+    uint8_t   space_access_flags,
+    uint8_t   require_readonly,
+    uint64_t *span_out)
+{
+    uint64_t span = 0ULL;
+    uint64_t eff_addr;
+
+    if (span_out != 0) {
+        *span_out = 0ULL;
+    }
+    if (!lp_reloc_binding_space_bindable(space_id)) {
+        return LP_RELOC_BINDING_ERR_INVALID;
+    }
+    if (require_readonly != 0u &&
+        (space_access_flags & (uint8_t)LP_RELOC_BINDING_FLAG_WRITE) != 0u) {
+        return LP_RELOC_BINDING_ERR_READONLY;
+    }
+    if ((offset & 63ULL) != 0ULL) {
+        return LP_RELOC_BINDING_ERR_ALIGNMENT;
+    }
+    if (lp_reloc_binding_span_bytes(min_bytes, max_delta, &span) !=
+        LP_RELOC_BINDING_OK) {
+        return LP_RELOC_BINDING_ERR_BOUNDS;
+    }
+    if (lp_reloc_binding_bounds_check(offset, bo_size, min_bytes, max_delta) !=
+        LP_RELOC_BINDING_OK) {
+        return LP_RELOC_BINDING_ERR_BOUNDS;
+    }
+    if (offset > (~(uint64_t)0ULL - dev_addr)) {
+        return LP_RELOC_BINDING_ERR_BOUNDS;
+    }
+    eff_addr = dev_addr + offset;
+    if (!lp_reloc_binding_addr_fits(eff_addr, span, phys_addr_bits)) {
+        return LP_RELOC_BINDING_ERR_BOUNDS;
+    }
+    if (span_out != 0) {
+        *span_out = span;
+    }
+    return LP_RELOC_BINDING_OK;
+}
+
+/* Evaluate a contiguous array of 64B descriptor templates using the generated
+ * `lp_hwd_eval_desc_ex()` rules to derive per-space READ/WRITE access flags,
+ * conservative minimum byte spans, and used space bitmask. */
+static inline int lp_reloc_binding_eval_templates_space_access(
+    const uint8_t               *templates,
+    uint32_t                     templates_bytes,
+    const lp_hwd_eval_inputs_t  *eval_inputs,
+    uint8_t                      space_access_out[LP_RELOC_BINDING_SPACE_COUNT],
+    uint64_t                     min_space_bytes_out[LP_RELOC_BINDING_SPACE_COUNT],
+    uint32_t                    *used_space_mask_out)
+{
+    uint32_t num_descs;
+    uint32_t used_mask = 0u;
+    uint32_t i;
+    uint32_t sp;
+
+    if (space_access_out != 0) {
+        for (sp = 0u; sp < (uint32_t)LP_RELOC_BINDING_SPACE_COUNT; ++sp) {
+            space_access_out[sp] = 0u;
+        }
+    }
+    if (min_space_bytes_out != 0) {
+        for (sp = 0u; sp < (uint32_t)LP_RELOC_BINDING_SPACE_COUNT; ++sp) {
+            min_space_bytes_out[sp] = 0ULL;
+        }
+    }
+    if (used_space_mask_out != 0) {
+        *used_space_mask_out = 0u;
+    }
+    if (eval_inputs == 0) {
+        return LP_RELOC_BINDING_ERR_INVALID;
+    }
+    if (templates_bytes == 0u) {
+        return LP_RELOC_BINDING_OK;
+    }
+    if (templates == 0 || (templates_bytes % (uint32_t)LP_HWD_BYTES) != 0u) {
+        return LP_RELOC_BINDING_ERR_INVALID;
+    }
+    num_descs = templates_bytes / (uint32_t)LP_HWD_BYTES;
+    for (i = 0u; i < num_descs; ++i) {
+        uint32_t words[LP_HWD_FIELD_COUNT];
+        lp_hwd_eval_result_t res;
+        int rc;
+
+        lp_hwd_desc_unpack(templates + (size_t)i * (size_t)LP_HWD_BYTES, words);
+        rc = lp_hwd_eval_desc_ex(words, eval_inputs, &res, 0u);
+        if (rc != LP_HWD_RULE_OK) {
+            return (rc == LP_HWD_RULE_ERR_EACCES)
+                ? LP_RELOC_BINDING_ERR_BOUNDS
+                : LP_RELOC_BINDING_ERR_INVALID;
+        }
+        used_mask |= res.used_space_mask;
+        if (space_access_out != 0) {
+            lp_reloc_binding_note_descriptor_access(space_access_out, &res);
+        }
+        if (min_space_bytes_out != 0) {
+            for (sp = 1u; sp <= (uint32_t)LP_HWD_ACCOUNT_BINDABLE_SPACE_MAX; ++sp) {
+                if (res.min_space_bytes[sp] > min_space_bytes_out[sp]) {
+                    min_space_bytes_out[sp] = res.min_space_bytes[sp];
+                }
+            }
+        }
+    }
+    if (used_space_mask_out != 0) {
+        *used_space_mask_out = used_mask;
+    }
+    return LP_RELOC_BINDING_OK;
 }
 
 /* Table-Level Validation (canonical structural reloc records, external helper) -------------- */

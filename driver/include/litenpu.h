@@ -552,6 +552,24 @@ typedef struct {
     uint32_t                     num_out;
 } litenpu_batch_item_t;
 
+#ifndef LITENPU_BATCH_ITEM_EXT_T_DEFINED
+#define LITENPU_BATCH_ITEM_EXT_T_DEFINED
+typedef enum {
+    LITENPU_BATCH_EXT_FLAG_OVERRIDE_CONST = (1u << 0),
+    LITENPU_BATCH_EXT_FLAG_OVERRIDE_EPI   = (1u << 1)
+} litenpu_batch_item_ext_flag_t;
+
+typedef struct {
+    litenpu_batch_item_t  base;            /* Standard per-item IO bindings (in/out) */
+    litenpu_bo_t         *const_bo;        /* Optional override WEIGHTS/CONST BO (NULL = model default) */
+    uint64_t              const_bo_offset; /* Byte offset inside const_bo (must be 64B aligned) */
+    litenpu_bo_t         *epi_bo;          /* Optional override EPILOGUE BO (NULL = model default) */
+    uint64_t              epi_bo_offset;   /* Byte offset inside epi_bo (must be 64B aligned) */
+    uint32_t              flags;           /* Bitmask of litenpu_batch_item_ext_flag_t */
+    uint32_t              reserved0;
+} litenpu_batch_item_ext_t;
+#endif
+
 #ifndef LITENPU_PARALLEL_ITEM_T_DEFINED
 #define LITENPU_PARALLEL_ITEM_T_DEFINED
 typedef struct {
@@ -786,6 +804,20 @@ LITENPU_API int         litenpu_context_run_batch(
     uint32_t                    num_items,
     uint32_t                    flags,
     litenpu_run_stats_t        *stats_out);
+LITENPU_API void        litenpu_batch_item_ext_init_default(
+    litenpu_batch_item_ext_t   *item);
+/*
+ * Submit a batch of items referencing one template model with optional per-item
+ * read-only WEIGHTS (`const_bo + const_bo_offset`) and EPILOGUE (`epi_bo +
+ * epi_bo_offset`) overrides in a single CommandRing v2 batch + single trailing
+ * hardware Fence. Overrides apply only to their item and never mutate the
+ * model's default weight/epilogue BOs.
+ */
+LITENPU_API int         litenpu_context_run_batch_ext(
+    litenpu_context_t              *ctx,
+    const litenpu_batch_item_ext_t *items,
+    uint32_t                        num_items,
+    litenpu_run_stats_t            *stats_out);
 /*
  * Submit a heterogeneous group of distinct execution contexts on the same
  * device as one parallel multi-core batch (one kernel SUBMIT_BATCH ioctl +
@@ -857,6 +889,46 @@ LITENPU_API void        litenpu_delegate_destroy(litenpu_delegate_t *dlg);
 LITENPU_API const char *litenpu_delegate_last_error(const litenpu_delegate_t *dlg);
 LITENPU_API uint32_t    litenpu_delegate_num_inputs(const litenpu_delegate_t *dlg);
 LITENPU_API uint32_t    litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
+
+/* Freestanding Single-GEMM v6 Package Builder Public APIs -------------------------------------- */
+
+typedef enum {
+    LITENPU_GEMM_PKG_FLAG_NONE        = 0u,
+    LITENPU_GEMM_PKG_FLAG_PER_CHANNEL = (1u << 0),
+    LITENPU_GEMM_PKG_FLAG_REUSE_EPI   = (1u << 1)
+} litenpu_gemm_pkg_flag_t;
+
+typedef struct {
+    uint32_t                 m;                    /* Logical rows (M >= 1) */
+    uint32_t                 k;                    /* Logical inner dimension (K >= 1) */
+    uint32_t                 n;                    /* Logical output columns (N >= 1) */
+    uint8_t                  in_dtype;             /* LITENPU_DTYPE_INT8 or UINT8 */
+    uint8_t                  w_dtype;              /* LITENPU_DTYPE_INT8, INT4, or UINT4 */
+    uint8_t                  out_dtype;            /* LITENPU_DTYPE_INT8, UINT8, or INT32 */
+    uint8_t                  use_onchip_in;        /* 0 = DDR input; 1 = stage input to ONCHIP if supported & fits */
+    uint16_t                 group_size;           /* 0 (none) or 32/64/128 for 4-bit group quantization */
+    uint8_t                  tile_blocked_out;     /* 0 = row-major (must be 0 for INT32 output) */
+    uint8_t                  asym_w_zp;            /* 0/1 asymmetric weight zero-point flag */
+    uint8_t                  has_external_weights; /* 1 = omit inline weight bytes from CONSTANTS (external/shared BO) */
+    uint8_t                  flags;                /* Bitmask of `litenpu_gemm_pkg_flag_t` */
+    uint8_t                  reserved0[2];         /* Reserved (must be zero) */
+    int32_t                  out_zp;               /* Output zero-point (INT8/UINT8 output only) */
+    int32_t                  clamp_min;            /* Output clamp min (INT8/UINT8 output only) */
+    int32_t                  clamp_max;            /* Output clamp max (INT8/UINT8 output only) */
+    uint32_t                 max_k_chunk;          /* Optional K-chunk cap in elements (0 = default 65536) */
+    const void              *weights_data;         /* Optional inline packed hardware weights (NULL => zero/external) */
+    size_t                   weights_bytes;        /* Weight buffer byte length (0 => derived when NULL/external) */
+    const void              *epi_data;             /* Optional inline epilogue records (must be NULL for INT32 output) */
+    size_t                   epi_bytes;            /* Epilogue byte length (must be 0 for INT32 output) */
+    const litenpu_hw_info_t *hw_info;              /* Required target hardware geometry & capabilities */
+} litenpu_gemm_pkg_spec_t;
+
+LITENPU_API void        litenpu_gemm_pkg_spec_init_default(litenpu_gemm_pkg_spec_t *spec);
+LITENPU_API int         litenpu_gemm_build_pkg(
+    const litenpu_gemm_pkg_spec_t *spec,
+    void                          *out_buf,
+    size_t                         out_cap,
+    size_t                        *out_size_required);
 
 /* Monitoring Public APIs ----------------------------------------------------------------------- */
 

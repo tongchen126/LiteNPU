@@ -137,6 +137,25 @@ int litenpu_context_run_batch(
         items, num_items, flags, stats_out);
 }
 
+void litenpu_batch_item_ext_init_default(litenpu_batch_item_ext_t *item)
+{
+    if (item == NULL) {
+        return;
+    }
+    litenpu_drv_memzero(item, sizeof(*item));
+}
+
+int litenpu_context_run_batch_ext(
+    litenpu_context_t              *ctx,
+    const litenpu_batch_item_ext_t *items,
+    uint32_t                        num_items,
+    litenpu_run_stats_t            *stats_out)
+{
+    return litenpu_exec_core_context_run_batch_ext(
+        (ctx != NULL) ? ctx->core : NULL,
+        items, num_items, stats_out);
+}
+
 int litenpu_run_parallel_group(
     const litenpu_parallel_item_t *items,
     uint32_t                       num_items,

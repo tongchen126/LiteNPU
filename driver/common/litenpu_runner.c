@@ -662,6 +662,34 @@ void litenpu_runner_destroy(litenpu_runner_t *runner)
     }
     /* Release all cached/active kernel graph handles after async drain, exactly once. */
     runner_kg_release_all(runner);
+    /* Release cached `run_batch_ext()` staging BOs BEFORE workspace scratch teardown. */
+    if (dev != NULL && runner->ws_ready) {
+        runner_io_cache_t *c = runner_cache_ptr(runner);
+        if (c != NULL &&
+            c->magic == (uint32_t)LITENPU_RUNNER_CACHE_MAGIC &&
+            c->version == (uint32_t)LITENPU_RUNNER_CACHE_VERSION) {
+            if (c->batch_out_stage_bo != NULL) {
+                if (c->batch_out_stage_bo->in_use != 0u &&
+                    c->batch_out_stage_gen != 0u &&
+                    c->batch_out_stage_bo->generation == c->batch_out_stage_gen) {
+                    (void)litenpu_bo_free(dev, c->batch_out_stage_bo);
+                }
+                c->batch_out_stage_bo    = NULL;
+                c->batch_out_stage_bytes = 0ULL;
+                c->batch_out_stage_gen   = 0u;
+            }
+            if (c->batch_in_stage_bo != NULL) {
+                if (c->batch_in_stage_bo->in_use != 0u &&
+                    c->batch_in_stage_gen != 0u &&
+                    c->batch_in_stage_bo->generation == c->batch_in_stage_gen) {
+                    (void)litenpu_bo_free(dev, c->batch_in_stage_bo);
+                }
+                c->batch_in_stage_bo    = NULL;
+                c->batch_in_stage_bytes = 0ULL;
+                c->batch_in_stage_gen   = 0u;
+            }
+        }
+    }
     if (runner->ws_dynamic && runner->ws_dyn != NULL) {
         litenpu_rt_workspace_destroy(runner->ws_dyn);
     } else if (runner->ws_ready && runner->ws == &runner->ws_owned) {

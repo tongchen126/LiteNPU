@@ -346,6 +346,24 @@ int litenpu_submit_graph(
     litenpu_fence_t               *fence_out);
 
 /*
+ * Single-fence multi-item CommandRing v2 batch submission item.
+ * All `num_items` execute sequentially on 1 compatible core in a single
+ * ring push (`OP_SET_BASE` emitted only for changed spaces between items)
+ * terminated by 1 trailing `IRQ_FENCE` and 1 `REG_CMDQ_WPTR` doorbell write.
+ */
+typedef struct {
+    const litenpu_cmd_graph_t     *graph;
+    const litenpu_binding_table_t *bindings;
+} litenpu_graph_batch_item_t;
+
+int litenpu_submit_graph_batch(
+    litenpu_device_t                 *dev,
+    const litenpu_graph_batch_item_t *items,
+    uint32_t                          num_items,
+    const litenpu_submit_opts_t      *opts,
+    litenpu_fence_t                  *fence_out);
+
+/*
  * Submit a raw array of `num_descs` 64-byte `litenpu_hw_tile_desc_t` descriptors with optional
  * `bindings` (`NULL` if descriptors already use `SPACE_RAW` or pre-bound `OP_SET_BASE`s).
  * Automatically ensures a trailing `IRQ_FENCE` completion barrier and returns `fence_out`.

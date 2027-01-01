@@ -3244,6 +3244,453 @@ int litenpu_submit_graph(
     );
 }
 
+int litenpu_submit_graph_batch(
+    litenpu_device_t                 *dev,
+    const litenpu_graph_batch_item_t *items,
+    uint32_t                          num_items,
+    const litenpu_submit_opts_t      *opts,
+    litenpu_fence_t                  *fence_out)
+{
+    litenpu_submit_opts_t eff_opts;
+    litenpu_core_state_t *core;
+    litenpu_sched_job_slot_t *slot;
+    litenpu_bo_t *pin_uniq[LITENPU_NUM_BINDABLE_SPACES];
+    uint32_t pin_n_uniq = 0u;
+    int32_t pin_set_idx = -1;
+    uint32_t req_features = 0u;
+    uint32_t core_id = 0u;
+    uint32_t slot_idx = 0u;
+    uint32_t max_ring_usable;
+    uint32_t total_needed = 0u;
+    uint32_t free_slots;
+    uint64_t job_id;
+    uint32_t start_wptr;
+    uint32_t cur_wptr;
+    uint32_t emit_count;
+    uint32_t relocs_applied = 0u;
+    litenpu_hw_tile_desc_t *last_emitted_dst = NULL;
+    sched_ring_reuse_dev_slot_t *rslot;
+    bool has_onchip = false;
+    uint32_t onchip_core = 0u;
+    uint32_t k;
+    int rc;
+
+    if (dev == NULL || items == NULL || fence_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (num_items == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (num_items == 1u) {
+        return litenpu_submit_graph(
+            dev, items[0].graph, items[0].bindings, opts, fence_out);
+    }
+
+    if (opts != NULL) {
+        litenpu_drv_memcpy(&eff_opts, opts, sizeof(eff_opts));
+    } else {
+        litenpu_submit_opts_init_default(&eff_opts);
+    }
+    if ((int)eff_opts.priority < (int)LITENPU_PRIO_LOW ||
+        (int)eff_opts.priority > (int)LITENPU_PRIO_HIGH) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    for (k = 0u; k < num_items; ++k) {
+        const litenpu_cmd_graph_t *g = items[k].graph;
+        uint32_t r;
+
+        if (g == NULL) {
+            return LITENPU_ERR_NULL_PTR;
+        }
+        if (!g->finalized) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (g->num_descs > 0u && g->descs == NULL) {
+            return LITENPU_ERR_NULL_PTR;
+        }
+        if (g->num_relocs > 0u && g->relocs == NULL) {
+            return LITENPU_ERR_NULL_PTR;
+        }
+        for (r = 0u; r < g->num_relocs; ++r) {
+            if (g->relocs[r].desc_index >= g->num_descs ||
+                !lp_reloc_binding_space_set_base_valid(
+                    (uint32_t)g->relocs[r].space_id)) {
+                return LITENPU_ERR_INVALID_ARG;
+            }
+        }
+        req_features |= g->required_features;
+    }
+
+    if (litenpu_get_kernel_backend_ops(dev->ops) != NULL) {
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    litenpu_dev_lock(dev);
+
+    /* 1. Validate bindings & gather unique BO pins across all items. */
+    for (k = 0u; k < num_items; ++k) {
+        litenpu_bo_t *item_uniq[LITENPU_NUM_BINDABLE_SPACES];
+        uint32_t item_n_uniq = 0u;
+        bool item_has_onchip = false;
+        uint32_t item_onchip_core = 0u;
+        uint32_t u;
+
+        rc = sched_validate_bindings_locked(
+            dev, items[k].bindings, &item_has_onchip, &item_onchip_core,
+            item_uniq, &item_n_uniq);
+        if (rc != LITENPU_OK) {
+            litenpu_dev_unlock(dev);
+            return rc;
+        }
+        if (item_has_onchip) {
+            if (has_onchip && item_onchip_core != onchip_core) {
+                litenpu_dev_unlock(dev);
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            has_onchip = true;
+            onchip_core = item_onchip_core;
+        }
+        for (u = 0u; u < item_n_uniq; ++u) {
+            uint32_t j;
+            for (j = 0u; j < pin_n_uniq; ++j) {
+                if (pin_uniq[j] == item_uniq[u]) {
+                    break;
+                }
+            }
+            if (j == pin_n_uniq) {
+                if (pin_n_uniq >= (uint32_t)LITENPU_NUM_BINDABLE_SPACES) {
+                    litenpu_dev_unlock(dev);
+                    return LITENPU_ERR_POOL_EXHAUSTED;
+                }
+                pin_uniq[pin_n_uniq++] = item_uniq[u];
+            }
+        }
+    }
+
+    if (has_onchip) {
+        if (eff_opts.preferred_core != LITENPU_CORE_ANY &&
+            eff_opts.preferred_core != onchip_core) {
+            litenpu_dev_unlock(dev);
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        eff_opts.preferred_core = onchip_core;
+    }
+
+    rc = sched_select_core_locked(dev, eff_opts.preferred_core, req_features, &core_id);
+    if (rc != LITENPU_OK) {
+        litenpu_dev_unlock(dev);
+        return rc;
+    }
+    core = &dev->cores[core_id];
+
+    /* 2. Validate bound spaces, address-width fit, and compute conservative ring slots. */
+    {
+        litenpu_dev_addr_t sim_addrs[LITENPU_NUM_BASE_REG_SPACES];
+        uint8_t sim_valid = core->cached_base_valid_mask;
+        uint32_t s;
+        bool last_may_be_set_base = true;
+
+        for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+            sim_addrs[s] = core->cached_base_addrs[s];
+        }
+
+        for (k = 0u; k < num_items; ++k) {
+            const litenpu_cmd_graph_t *g = items[k].graph;
+            const litenpu_binding_table_t *bt = items[k].bindings;
+            bool item_keep = (k == 0u)
+                ? ((eff_opts.flags & LITENPU_SUBMIT_FLAG_KEEP_BASES) != 0u)
+                : true;
+            uint32_t item_slots = 0u;
+
+            if (bt != NULL &&
+                (bt->valid_mask & sched_space_bit(LP_HWD_SPACE_ONCHIP)) != 0u &&
+                bt->bo_refs[LP_HWD_SPACE_ONCHIP] != NULL &&
+                bt->bo_refs[LP_HWD_SPACE_ONCHIP]->owner_core != core_id) {
+                litenpu_dev_unlock(dev);
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            for (s = 1u; s < LITENPU_NUM_BINDABLE_SPACES; ++s) {
+                uint8_t bit = (uint8_t)(1u << s);
+                if ((g->used_space_mask & (uint32_t)bit) != 0u) {
+                    bool bound_now = (bt != NULL) && ((bt->valid_mask & bit) != 0u);
+                    bool cached_ok = (s < LITENPU_NUM_BASE_REG_SPACES) &&
+                                     ((sim_valid & bit) != 0u);
+                    if (!bound_now && !cached_ok) {
+                        litenpu_dev_unlock(dev);
+                        return LITENPU_ERR_INVALID_ARG;
+                    }
+                }
+            }
+            if (bt != NULL) {
+                for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+                    if ((bt->valid_mask & (uint8_t)(1u << s)) != 0u) {
+                        if (!sched_addr_fits_core(core, bt->base_addrs[s], 0ULL)) {
+                            litenpu_dev_unlock(dev);
+                            return LITENPU_ERR_BOUNDS;
+                        }
+                    }
+                }
+            }
+
+            if ((bt == NULL ||
+                 (bt->valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) == 0u) &&
+                (sim_valid & sched_space_bit(LP_HWD_SPACE_RAW)) != 0u &&
+                (!item_keep || sim_addrs[0] != 0ULL)) {
+                item_slots += 1u;
+                sim_addrs[0] = 0ULL;
+                sim_valid = (uint8_t)(sim_valid | sched_space_bit(LP_HWD_SPACE_RAW));
+            }
+            if (bt != NULL) {
+                for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+                    uint8_t bit = (uint8_t)(1u << s);
+                    if ((bt->valid_mask & bit) != 0u) {
+                        if (!item_keep ||
+                            (sim_valid & bit) == 0u ||
+                            sim_addrs[s] != bt->base_addrs[s]) {
+                            item_slots += 1u;
+                            sim_addrs[s] = bt->base_addrs[s];
+                            sim_valid = (uint8_t)(sim_valid | bit);
+                        }
+                    }
+                }
+            }
+            if (g->num_descs > (UINT32_MAX - item_slots)) {
+                litenpu_dev_unlock(dev);
+                return LITENPU_ERR_BOUNDS;
+            }
+            item_slots += g->num_descs;
+            if (total_needed > (UINT32_MAX - item_slots)) {
+                litenpu_dev_unlock(dev);
+                return LITENPU_ERR_BOUNDS;
+            }
+            total_needed += item_slots;
+
+            if (g->num_descs > 0u) {
+                last_may_be_set_base =
+                    (sched_desc_opcode(&g->descs[g->num_descs - 1u]) ==
+                     (uint8_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) ||
+                    (g->num_relocs > 0u);
+            }
+            if (g->num_relocs > 0u) {
+                /* Conservative upper bound when inline reloc may mutate base regs. */
+                sim_valid = 0u;
+            }
+        }
+        if (last_may_be_set_base) {
+            if (total_needed == UINT32_MAX) {
+                litenpu_dev_unlock(dev);
+                return LITENPU_ERR_BOUNDS;
+            }
+            total_needed += 1u;
+        }
+    }
+
+    max_ring_usable = (core->ring_size > 1u) ? (core->ring_size - 1u) : 0u;
+    if (max_ring_usable == 0u || total_needed > max_ring_usable) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_BOUNDS;
+    }
+
+    if (core->stream_active || sched_core_has_deferred_locked(dev, core_id)) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_BUSY;
+    }
+
+    free_slots = sched_core_ring_free_slots(core);
+    if (free_slots < total_needed) {
+        (void)sched_refresh_core_locked(dev, core_id);
+        free_slots = sched_core_ring_free_slots(core);
+        if (free_slots < total_needed ||
+            core->stream_active ||
+            sched_core_has_deferred_locked(dev, core_id)) {
+            litenpu_dev_unlock(dev);
+            return LITENPU_ERR_BUSY;
+        }
+    }
+
+    /* 3. Acquire pin set and 1 job slot for the entire batch. */
+    rc = sched_acquire_pin_set_uniq_locked(dev, pin_uniq, pin_n_uniq, &pin_set_idx);
+    if (rc != LITENPU_OK) {
+        litenpu_dev_unlock(dev);
+        return rc;
+    }
+
+    slot = sched_alloc_job_slot_locked(dev, &slot_idx);
+    if (slot == NULL) {
+        uint32_t c;
+        for (c = 0u; c < dev->num_cores; ++c) {
+            (void)sched_refresh_core_locked(dev, c);
+        }
+        slot = sched_alloc_job_slot_locked(dev, &slot_idx);
+        if (slot == NULL) {
+            sched_pin_set_release_locked(dev, pin_set_idx);
+            litenpu_dev_unlock(dev);
+            return LITENPU_ERR_JOB_TABLE_FULL;
+        }
+    }
+
+    job_id = dev->next_job_id;
+    dev->next_job_id += 1ULL;
+
+    litenpu_drv_memzero(slot, sizeof(*slot));
+    slot->job_id         = job_id;
+    slot->submit_time_us = dev->ops->now_us(dev->bctx);
+    slot->core_id        = core_id;
+    slot->reset_epoch    = core->reset_epoch;
+    slot->status_rc      = LITENPU_POLL_PENDING;
+    slot->priority       = (uint8_t)eff_opts.priority;
+    slot->in_use         = 1u;
+    litenpu_job_slot_set_pin_set(slot, pin_set_idx);
+    litenpu_sched_active_bit_set(dev, slot_idx);
+
+    if (core->active_jobs == 0u) {
+        core->wd_last_rptr        = core->hw_rptr;
+        core->wd_last_perf_cyc    = dev->ops->reg_read32(dev->bctx, core_id, LITENPU_REG_PERF_CYCLES);
+        core->wd_last_progress_us = slot->submit_time_us;
+    }
+    core->active_jobs += 1u;
+    if (core->active_jobs > core->stats.peak_active_jobs) {
+        core->stats.peak_active_jobs = core->active_jobs;
+    }
+
+    /* 4. Emit all items contiguously into CommandRing v2 with 1 trailing IRQ_FENCE. */
+    start_wptr = core->sw_wptr;
+    cur_wptr   = start_wptr;
+    sched_ring_reuse_invalidate_core_locked(dev, core_id);
+
+    for (k = 0u; k < num_items; ++k) {
+        const litenpu_cmd_graph_t *g = items[k].graph;
+        const litenpu_binding_table_t *bt = items[k].bindings;
+        bool item_keep = (k == 0u)
+            ? ((eff_opts.flags & LITENPU_SUBMIT_FLAG_KEEP_BASES) != 0u)
+            : true;
+        uint32_t s;
+        uint32_t i;
+
+        if ((bt == NULL ||
+             (bt->valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) == 0u) &&
+            (core->cached_base_valid_mask & sched_space_bit(LP_HWD_SPACE_RAW)) != 0u &&
+            (!item_keep || core->cached_base_addrs[0] != 0ULL)) {
+            litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
+            lp_reloc_binding_emit_set_base((uint32_t *)(void *)dst,
+                                           (uint8_t)LP_HWD_SPACE_RAW, 0ULL, 0u);
+            core->cached_base_addrs[0]   = 0ULL;
+            core->cached_base_valid_mask = (uint8_t)(core->cached_base_valid_mask |
+                                                     sched_space_bit(LP_HWD_SPACE_RAW));
+            last_emitted_dst = dst;
+            cur_wptr += 1u;
+        }
+        if (bt != NULL) {
+            for (s = 0u; s < LITENPU_NUM_BASE_REG_SPACES; ++s) {
+                uint8_t bit = (uint8_t)(1u << s);
+                if ((bt->valid_mask & bit) != 0u) {
+                    if (!item_keep ||
+                        (core->cached_base_valid_mask & bit) == 0u ||
+                        core->cached_base_addrs[s] != bt->base_addrs[s]) {
+                        litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
+                        lp_reloc_binding_emit_set_base(
+                            (uint32_t *)(void *)dst, (uint8_t)s,
+                            bt->base_addrs[s], 0u);
+                        core->cached_base_addrs[s]   = bt->base_addrs[s];
+                        core->cached_base_valid_mask = (uint8_t)(core->cached_base_valid_mask | bit);
+                        last_emitted_dst = dst;
+                        cur_wptr += 1u;
+                    }
+                }
+            }
+        }
+        for (i = 0u; i < g->num_descs; ++i) {
+            litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
+
+            rc = sched_prepare_payload_desc(
+                core, g->descs, i, g, bt, dst, &relocs_applied);
+            if (rc != LITENPU_OK) {
+                core->cached_base_valid_mask = 0u;
+                sched_release_slot_pin_set_locked(dev, slot);
+                if (core->active_jobs > 0u) {
+                    core->active_jobs -= 1u;
+                }
+                sched_free_slot_to_head_locked(dev, slot, slot_idx);
+                litenpu_dev_unlock(dev);
+                return rc;
+            }
+            sched_desc_set_irq_fence(dst, false);
+            sched_track_inline_set_base(core, dst);
+            last_emitted_dst = dst;
+            cur_wptr += 1u;
+        }
+    }
+
+    if (last_emitted_dst == NULL ||
+        sched_desc_opcode(last_emitted_dst) == (uint8_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+        litenpu_hw_tile_desc_t *dst = &core->ring_host[cur_wptr & core->ring_mask];
+        sched_desc_make_nop_fence(dst, true);
+        cur_wptr += 1u;
+    } else {
+        sched_desc_set_irq_fence(last_emitted_dst, true);
+    }
+
+    emit_count = cur_wptr - start_wptr;
+    rc = sched_sync_ring_range_locked(dev, core, start_wptr, emit_count);
+    if (rc != LITENPU_OK) {
+        core->cached_base_valid_mask = 0u;
+        sched_release_slot_pin_set_locked(dev, slot);
+        if (core->active_jobs > 0u) {
+            core->active_jobs -= 1u;
+        }
+        sched_free_slot_to_head_locked(dev, slot, slot_idx);
+        litenpu_dev_unlock(dev);
+        return rc;
+    }
+
+    core->sw_wptr          = cur_wptr;
+    core->next_fence_seq  += 1u;
+
+    slot->start_wptr       = start_wptr;
+    slot->end_wptr         = cur_wptr;
+    slot->target_seq       = core->next_fence_seq;
+    slot->reserved[0]      = LITENPU_JOB_SLOT_DISPATCHED;
+
+    core->stats.submitted_descs += (uint64_t)emit_count;
+    sched_update_inflight_locked(core);
+
+    rslot = sched_ring_reuse_slot_get(dev, false, false);
+    if (rslot != NULL) {
+        uint64_t sync_bytes = (uint64_t)emit_count * (uint64_t)LP_HWD_BYTES;
+        rslot->counters.ring_rebuilds       += 1ULL;
+        rslot->counters.ring_relocs_applied += (uint64_t)relocs_applied;
+        rslot->counters.ring_h2c_bytes      += sync_bytes;
+        rslot->counters.staging_bytes       += sync_bytes;
+    }
+
+    if ((eff_opts.flags & LITENPU_SUBMIT_FLAG_SINGLE_TILE) != 0u) {
+        uint32_t step;
+        for (step = 1u; step <= emit_count; ++step) {
+            dev->ops->reg_write32(dev->bctx, core_id, LITENPU_REG_CMDQ_WPTR, start_wptr + step);
+        }
+    } else {
+        dev->ops->reg_write32(dev->bctx, core_id, LITENPU_REG_CMDQ_WPTR, cur_wptr);
+    }
+    if (rslot != NULL) {
+        litenpu_drv_spin_lock(&g_sched_ring_reuse_spin);
+        rslot->sync_stats.ring_submits += 1ULL;
+        litenpu_drv_spin_unlock(&g_sched_ring_reuse_spin);
+    }
+
+    core->stats.submitted_jobs += 1ULL;
+    dev->total_submitted_jobs  += 1ULL;
+
+    fence_out->core_id     = core_id;
+    fence_out->target_seq  = slot->target_seq;
+    fence_out->job_id      = job_id;
+    fence_out->reset_epoch = slot->reset_epoch;
+    fence_out->reserved    = slot_idx + 1u;
+
+    litenpu_dev_unlock(dev);
+    return LITENPU_OK;
+}
+
 int litenpu_submit_descs(
     litenpu_device_t              *dev,
     const litenpu_hw_tile_desc_t  *descs,

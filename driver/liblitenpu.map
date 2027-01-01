@@ -78,3 +78,11 @@ LITENPU_1.1 {
         litenpu_bo_alloc_caps;
         litenpu_bo_import_userptr;
 } LITENPU_1.0;
+
+LITENPU_1.2 {
+    global:
+        litenpu_gemm_pkg_spec_init_default;
+        litenpu_gemm_build_pkg;
+        litenpu_batch_item_ext_init_default;
+        litenpu_context_run_batch_ext;
+} LITENPU_1.1;

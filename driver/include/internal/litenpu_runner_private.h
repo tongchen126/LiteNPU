@@ -557,6 +557,15 @@ struct runner_io_cache {
     runner_cache_live_entry_t   live_cache[LITENPU_RUNNER_LIVE_CACHE_SLOTS];
     runner_cache_direct_entry_t direct_cache[LITENPU_RUNNER_DIRECT_CACHE_SLOTS];
     runner_cache_binding_entry_t binding_cache[LITENPU_RUNNER_BINDING_CACHE_SLOTS];
+    /* Reusable high-water-mark staging BOs for `litenpu_runner_run_batch_ext()`
+     * host-pointer IO (freed in `litenpu_runner_destroy()` before workspace
+     * scratch teardown; guarded by BO incarnation `generation`). */
+    litenpu_bo_t               *batch_in_stage_bo;
+    litenpu_bo_t               *batch_out_stage_bo;
+    uint64_t                    batch_in_stage_bytes;
+    uint64_t                    batch_out_stage_bytes;
+    uint32_t                    batch_in_stage_gen;
+    uint32_t                    batch_out_stage_gen;
 };
 
 /* Runner Scratch / Batch Layout Alignment & Capacity Constants ------------------------------- */

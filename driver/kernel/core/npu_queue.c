@@ -1935,16 +1935,32 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 		max_delta = g->max_reloc_delta[b->space_id];
 		if (lp_reloc_binding_bounds_check(b->offset, bo->size,
 						  min_bytes, max_delta) !=
+		    LP_RELOC_BINDING_OK ||
+		    lp_reloc_binding_span_bytes(min_bytes, max_delta,
+						&sync_len) !=
 		    LP_RELOC_BINDING_OK) {
 			npu_bo_put(bo);
 			err = -EACCES;
 			goto err_refs;
 		}
-		if (lp_reloc_binding_span_bytes(min_bytes, max_delta,
-						&sync_len) != LP_RELOC_BINDING_OK) {
-			npu_bo_put(bo);
-			err = -EACCES;
-			goto err_refs;
+		{
+			u8 access_flags = (g->space_access_valid != 0u) ?
+					  g->space_access_flags[b->space_id] : 0u;
+			u8 req_ro = (b->space_id == NPU_SPACE_WEIGHTS ||
+				     b->space_id == NPU_SPACE_LUT) ? 1u : 0u;
+			int vrc;
+
+			vrc = lp_reloc_binding_validate_space_override(
+				b->space_id, b->offset, bo->size, bo->dev_addr,
+				nd->phys_addr_bits, min_bytes, max_delta,
+				access_flags, req_ro, &sync_len);
+			if (vrc != LP_RELOC_BINDING_OK) {
+				npu_bo_put(bo);
+				err = (vrc == LP_RELOC_BINDING_ERR_ALIGNMENT ||
+				       vrc == LP_RELOC_BINDING_ERR_INVALID)
+					? -EINVAL : -EACCES;
+				goto err_refs;
+			}
 		}
 
 		refs[i].bo         = bo;
@@ -2397,28 +2413,155 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 		if (rc)
 			goto err_unwind;
 
-		/* Phase 2: submit every prepared item into the shared group fence. */
+		/* Phase 2: submit every prepared item into the shared group fence.
+		 * Coalesce multi-item repeat=1 batches into 1 CommandRing v2 push
+		 * + 1 trailing IRQ_FENCE when all items fit in the ring.
+		 * On multi-core devices (`nd->num_cores > 1`), only coalesce homogeneous
+		 * same-graph batches (e.g. `litenpu_context_run_batch_ext`); distinct
+		 * graph handles (e.g. `litenpu_run_parallel_group` / `TENSOR_SHARD`)
+		 * dispatch per item so the scheduler fans them out across cores. */
 		{
-			u32 bo_cursor = 0u;
+			bool can_coalesce = (ioc.num_submits > 1u);
+			bool coalesced_done = false;
+			u32 batch_prio = subs[0].priority;
+			u32 batch_flags = subs[0].flags;
+			u32 batch_graph_handle = subs[0].graph_handle;
 
-			for (i = 0u; i < ioc.num_submits; ++i) {
-				struct npu_graph *g = group_graphs[i];
-				u32 repeat = npu_submit_effective_repeat(&subs[i]);
-				const struct npu_fence_bo_ref *refs_slice =
-					(subs[i].num_bindings > 0u) ?
-					&group_fe->bo_refs[bo_cursor] : NULL;
+			for (i = 0u; can_coalesce && i < ioc.num_submits; ++i) {
+				if (npu_submit_effective_repeat(&subs[i]) != 1u ||
+				    subs[i].priority != batch_prio ||
+				    (subs[i].flags & NPU_SUBMIT_FLAG_SINGLE_TILE) != 0u)
+					can_coalesce = false;
+				if (nd->num_cores > 1u &&
+				    subs[i].graph_handle != batch_graph_handle)
+					can_coalesce = false;
+			}
 
-				group_graphs[i] = NULL;
-				rc = npu_submit_graph_repeat(
-					nd, nf, g, &group_bts[i], refs_slice,
-					subs[i].num_bindings, &subs[i],
-					repeat, &group_fe->hw_fences[hf_pos]);
-				npu_graph_put(g);
-				if (rc)
-					goto err_unwind;
-				bo_cursor += subs[i].num_bindings;
-				hf_pos += repeat;
-				group_fe->num_hw_fences = hf_pos;
+			if (can_coalesce) {
+				litenpu_graph_batch_item_t batch_inline[NPU_BATCH_INLINE_SUBMITS];
+				litenpu_graph_batch_item_t *batch_items = batch_inline;
+				bool batch_heap = false;
+				litenpu_submit_opts_t opts;
+				litenpu_fence_t hwf;
+				u64 pre_hw[NPU_UAPI_MAX_CORES];
+				u64 pre_st[NPU_UAPI_MAX_CORES];
+				u64 seq_before;
+				bool deferred_point1;
+				int brc;
+
+				if (ioc.num_submits > NPU_BATCH_INLINE_SUBMITS) {
+					batch_items = kvcalloc(ioc.num_submits,
+							       sizeof(*batch_items),
+							       GFP_KERNEL);
+					if (batch_items)
+						batch_heap = true;
+				}
+				if (batch_items) {
+					for (i = 0u; i < ioc.num_submits; ++i) {
+						batch_items[i].graph    = &group_graphs[i]->cmd_graph;
+						batch_items[i].bindings = &group_bts[i];
+					}
+					litenpu_submit_opts_init_default(&opts);
+					opts.preferred_core = LITENPU_CORE_ANY;
+					opts.priority       = (litenpu_sched_prio_t)batch_prio;
+					if (batch_flags & NPU_SUBMIT_FLAG_KEEP_BASES)
+						opts.flags |= LITENPU_SUBMIT_FLAG_KEEP_BASES;
+
+					npu_queue_configure_sched_sync_caps(nd);
+					seq_before = nd->mem_backend.sync_stats.ring_sync_seq;
+					deferred_point1 = npu_queue_scheduler_owns_point1_to_dev(nd);
+					npu_prepare_core_cycle_baseline(nd, pre_hw, pre_st);
+
+					brc = litenpu_submit_graph_batch(
+						nd->ldev, batch_items,
+						ioc.num_submits, &opts, &hwf);
+					if (batch_heap)
+						kvfree(batch_items);
+
+					if (brc == LITENPU_OK) {
+						u32 cid = hwf.core_id;
+
+						nd->mem_backend.sync_stats.submit_count += 1ULL;
+						if (deferred_point1 &&
+						    nd->mem_backend.sync_stats.ring_sync_seq == seq_before &&
+						    !npu_queue_core_has_queued_descs(nd, cid)) {
+							u32 eligible = 0u;
+							u64 total_bytes = 0ULL;
+							const struct npu_fence_bo_ref *first =
+								npu_find_first_sync_ref(
+									group_fe->bo_refs, bo_pos,
+									NPU_BIND_READ,
+									&eligible, &total_bytes);
+
+							if (first && eligible > 0u) {
+								int sync_err = npu_mem_prep_for_device(
+									nd, first->bo, first->offset,
+									first->len, LITENPU_SYNC_TO_DEV);
+
+								if (!sync_err) {
+									nd->mem_backend.sync_stats.whole_cache_flush_to_dev          += 1ULL;
+									nd->mem_backend.sync_stats.point1_ring_inputs_to_dev_flushes += 1ULL;
+									nd->mem_backend.sync_stats.bo_sync_calls                     += 1ULL;
+									nd->mem_backend.sync_stats.bo_sync_to_dev_calls              += 1ULL;
+									nd->mem_backend.sync_stats.bo_sync_bytes                     += total_bytes;
+								}
+							}
+						}
+
+						group_fe->hw_fences[0].fence              = hwf;
+						group_fe->hw_fences[0].done               = false;
+						group_fe->hw_fences[0].status             = 0;
+						group_fe->hw_fences[0].end_hw_cycles      = 0ULL;
+						group_fe->hw_fences[0].end_stall_cycles   = 0ULL;
+						group_fe->hw_fences[0].hw_cycles          = 0ULL;
+						group_fe->hw_fences[0].stall_cycles       = 0ULL;
+						group_fe->hw_fences[0].start_hw_cycles    =
+							(cid < nd->num_cores && cid < NPU_UAPI_MAX_CORES)
+								? pre_hw[cid] : 0ULL;
+						group_fe->hw_fences[0].start_stall_cycles =
+							(cid < nd->num_cores && cid < NPU_UAPI_MAX_CORES)
+								? pre_st[cid] : 0ULL;
+						group_fe->num_hw_fences = 1u;
+						if (nf)
+							atomic64_inc(&nf->submitted_jobs);
+						for (i = 0u; i < ioc.num_submits; ++i) {
+							npu_graph_put(group_graphs[i]);
+							group_graphs[i] = NULL;
+						}
+						coalesced_done = true;
+					} else if (brc != LITENPU_ERR_BOUNDS &&
+						   brc != LITENPU_ERR_BUSY &&
+						   brc != LITENPU_ERR_HW_CAPS_MISMATCH &&
+						   brc != LITENPU_ERR_INVALID_ARG &&
+						   brc != LITENPU_ERR_POOL_EXHAUSTED) {
+						rc = npu_errno_from_litenpu(brc);
+						goto err_unwind;
+					}
+				}
+			}
+
+			if (!coalesced_done) {
+				u32 bo_cursor = 0u;
+
+				for (i = 0u; i < ioc.num_submits; ++i) {
+					struct npu_graph *g = group_graphs[i];
+					u32 repeat = npu_submit_effective_repeat(&subs[i]);
+					const struct npu_fence_bo_ref *refs_slice =
+						(subs[i].num_bindings > 0u) ?
+						&group_fe->bo_refs[bo_cursor] : NULL;
+
+					group_graphs[i] = NULL;
+					rc = npu_submit_graph_repeat(
+						nd, nf, g, &group_bts[i], refs_slice,
+						subs[i].num_bindings, &subs[i],
+						repeat, &group_fe->hw_fences[hf_pos]);
+					npu_graph_put(g);
+					if (rc)
+						goto err_unwind;
+					bo_cursor += subs[i].num_bindings;
+					hf_pos += repeat;
+					group_fe->num_hw_fences = hf_pos;
+				}
 			}
 		}
 

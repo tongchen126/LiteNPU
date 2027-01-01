@@ -514,6 +514,29 @@ int      litenpu_runner_run_batch_bo(
     uint32_t             flags,
     litenpu_run_stats_t *stats_out);
 
+/*
+ * Single-fence extended batch item with optional per-item read-only WEIGHTS
+ * (`const_bo + const_bo_offset`) and EPILOGUE (`epi_bo + epi_bo_offset`)
+ * overrides for `OP_SET_BASE` dispatch.
+ */
+typedef struct {
+    const litenpu_runner_in_t  *inputs;
+    uint32_t                    num_inputs;
+    litenpu_runner_out_t       *outputs;
+    uint32_t                    num_outputs;
+    litenpu_bo_t               *const_bo;
+    uint64_t                    const_bo_offset;
+    litenpu_bo_t               *epi_bo;
+    uint64_t                    epi_bo_offset;
+} litenpu_runner_batch_ext_item_t;
+
+int      litenpu_runner_run_batch_ext(
+    litenpu_runner_t                      *runner,
+    const litenpu_runner_batch_ext_item_t *items,
+    uint32_t                               num_items,
+    uint32_t                               flags,
+    litenpu_run_stats_t                   *stats_out);
+
 #ifdef __cplusplus
 }
 #endif
