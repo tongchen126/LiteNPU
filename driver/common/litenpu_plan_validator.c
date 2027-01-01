@@ -1377,8 +1377,13 @@ static int lp_pv_validate_v6_package_ctx_diag(
                 uint64_t exp_val = 0ULL;
                 uint64_t act_val = (uint64_t)eval_rc;
                 if (desc_rc == LITENPU_ERR_HW_CAPS_MISMATCH) {
-                    exp_val = (uint64_t)eres.required_features;
-                    act_val = (uint64_t)ctx->available_features;
+                    if ((eres.required_features & ~ctx->available_features) != 0u) {
+                        exp_val = (uint64_t)eres.required_features;
+                        act_val = (uint64_t)ctx->available_features;
+                    } else {
+                        exp_val = (uint64_t)(1u << LP_HWD_DTYPE_INT32);
+                        act_val = (uint64_t)ctx->dtype_mask;
+                    }
                 }
                 return lp_ldi_fail(diag, desc_rc, LP_SECTION_ID_TEMPLATES,
                                    owner, i,

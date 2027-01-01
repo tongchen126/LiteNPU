@@ -794,6 +794,7 @@ def derive_dtypes_for_features(features: HWFeature) -> tuple[DType, ...]:
     dtypes = [DType.INT8]
     if HWFeature.POINTWISE in features:
         dtypes.append(DType.UINT8)
+    dtypes.append(DType.INT32)
     if HWFeature.LOWBIT in features:
         dtypes.extend([DType.INT4, DType.UINT4])
     return tuple(dtypes)

@@ -973,9 +973,9 @@ def onnx_op_supported_dtypes(
     cap = ONNX_OP_CAPABILITIES.get(str(op_name))
     if cap is None:
         return ()
-    base = _hw_config_supported_dtypes(hw_config)
+    base = tuple(dt for dt in _hw_config_supported_dtypes(hw_config) if dt != DType.INT32)
     if cap.op_name in _W4_DTYPE_CAPABLE_ONNX_OPS:
-        return tuple(base)
+        return base
     return tuple(dt for dt in base if dt not in (DType.INT4, DType.UINT4))
 
 

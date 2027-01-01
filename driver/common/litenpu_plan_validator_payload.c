@@ -46,6 +46,13 @@ static int lp_pv_act_dtype_valid(uint8_t dt)
             dt == (uint8_t)LITENPU_DTYPE_UINT8) ? 1 : 0;
 }
 
+static int lp_pv_gemm_out_dtype_valid(uint8_t dt)
+{
+    return (dt == (uint8_t)LITENPU_DTYPE_INT8 ||
+            dt == (uint8_t)LITENPU_DTYPE_UINT8 ||
+            dt == (uint8_t)LITENPU_DTYPE_INT32) ? 1 : 0;
+}
+
 static int lp_pv_w_dtype_valid(uint8_t dt)
 {
     return (dt == (uint8_t)LITENPU_DTYPE_INT8 ||
@@ -102,6 +109,7 @@ static int lp_pv_validate_gemm_record(
     uint32_t min_row_stride;
     uint64_t epi_bytes;
     uint64_t weight_rows;
+    int      out_is_i32;
 
     if (gp->version != LP_DEC_GEMM_PARAMS_VERSION) {
         return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
@@ -131,16 +139,17 @@ static int lp_pv_validate_gemm_record(
             params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, m_padded),
             gp->m, gp->m_padded);
     }
+    out_is_i32 = (gp->out_dtype == (uint8_t)LITENPU_DTYPE_INT32) ? 1 : 0;
     if ((gp->flags & (uint16_t)(~LP_DEC_GEMM_FLAG_ALL_MASK)) != 0u) {
         return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
             params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, flags),
             (uint64_t)LP_DEC_GEMM_FLAG_ALL_MASK, gp->flags);
     }
-    if ((gp->flags & LP_DEC_GEMM_FLAG_PER_CHANNEL) == 0u ||
+    if (((!out_is_i32) && (gp->flags & LP_DEC_GEMM_FLAG_PER_CHANNEL) == 0u) ||
         (gp->flags & LP_DEC_GEMM_FLAG_CANONICAL_ROW_MAJOR) == 0u) {
         return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
             params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, flags),
-            (uint64_t)(LP_DEC_GEMM_FLAG_PER_CHANNEL |
+            (uint64_t)((out_is_i32 ? 0u : LP_DEC_GEMM_FLAG_PER_CHANNEL) |
                        LP_DEC_GEMM_FLAG_CANONICAL_ROW_MAJOR), gp->flags);
     }
     if (gp->reserved_u16 != 0u || gp->reserved_u8_0 != 0u ||
@@ -151,19 +160,21 @@ static int lp_pv_validate_gemm_record(
             0u, (uint64_t)gp->reserved_u16);
     }
     if (lp_pv_act_dtype_valid(gp->in_dtype) == 0 ||
-        lp_pv_act_dtype_valid(gp->out_dtype) == 0 ||
+        lp_pv_gemm_out_dtype_valid(gp->out_dtype) == 0 ||
         lp_pv_w_dtype_valid(gp->w_dtype) == 0 ||
         gp->act_type > (uint8_t)LITENPU_ACT_CLAMP) {
         return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
             params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, in_dtype),
             1u, gp->in_dtype);
     }
-    if (gp->epilogue_record_bytes != LP_DEC_EPILOGUE_RECORD_BYTES) {
+    if ((!out_is_i32 && gp->epilogue_record_bytes != LP_DEC_EPILOGUE_RECORD_BYTES) ||
+        (out_is_i32 && gp->epilogue_record_bytes != 0u &&
+         gp->epilogue_record_bytes != LP_DEC_EPILOGUE_RECORD_BYTES)) {
         return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
             params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, epilogue_record_bytes),
             (uint64_t)LP_DEC_EPILOGUE_RECORD_BYTES, gp->epilogue_record_bytes);
     }
-    if (gp->epilogue_count < gp->n) {
+    if (!out_is_i32 && gp->epilogue_count < gp->n) {
         return lp_pv_constants_fail(diag, LITENPU_ERR_BAD_PLAN,
             params_abs_off + (uint32_t)offsetof(lp_gemm_params_t, epilogue_count),
             gp->n, gp->epilogue_count);

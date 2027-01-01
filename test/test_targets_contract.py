@@ -109,7 +109,7 @@ _CANONICAL_PCIE_TARGETS = (
     "xc7k70t_litenpu_pcie",
 )
 _MIG_MEM_STATUS_SLOT = 23
-_MIG_SILICON_HW_CONFIG_ID = 0xA8404980
+_MIG_SILICON_HW_CONFIG_ID = 0xFF650475
 _MIG_RT1_CLI_DEFAULTS = {
     "--dma-fifo-depth":             (64, None),
     "--scratchpad-fifo-depth":      (32, None),
@@ -973,7 +973,7 @@ class TestTargetsContract(unittest.TestCase):
         self.assertEqual(cli_args["--no-dma-coalesce-rows"].get("dest"), "dma_coalesce_rows")
 
         # 2. Pure generic `add_litenpu()` / `LiteNPUCore` wiring: backward-compatible defaults,
-        #    Build-B defaults, Build-A rollback, quad-slot, and silicon `hw_config_id=0xa8404980` invariance.
+        #    Build-B defaults, Build-A rollback, quad-slot, and silicon `hw_config_id=0xff650475` invariance.
         def _build_silicon_core(**rt2_kwargs):
             soc = SoCMini(
                 GenericPlatform("sim", [], []),
@@ -1136,7 +1136,7 @@ class TestTargetsContract(unittest.TestCase):
             )
 
         # 4. Elaborated `rk_xcku5p_litenpu_mig_pcie` Build-B symbols, Build-A rollback CLI, and
-        #    end-to-end silicon `hw_config_id=0xa8404980` invariance.
+        #    end-to-end silicon `hw_config_id=0xff650475` invariance.
         mig_stem = "rk_xcku5p_litenpu_mig_pcie"
         if mig_stem in self.skipped:
             self.skipTest(f"{mig_stem} skipped: {self.skipped[mig_stem]}")

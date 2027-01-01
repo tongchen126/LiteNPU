@@ -64,6 +64,14 @@ static uint32_t mte_load_le32(const uint8_t *p)
            ((uint32_t)p[3] << 24);
 }
 
+static void mte_store_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
 static litenpu_channel_epilogue_t mte_read_epi_buf(const uint8_t *buf, uint32_t index)
 {
     litenpu_channel_epilogue_t rec;
@@ -491,9 +499,16 @@ int litenpu_mock_exec_tile_desc(
 
     /* 1. GEMM / Conv Tile Reduction (Direct or On-the-Fly spatial_im2col, W8A8 & W4A8) */
     if (op_mode == (uint8_t)LP_HWD_OP_MODE_GEMM) {
-        int      double_k  = mte_w4_is_double_k(tk, simd_k, lanes, dma_bytes);
-        int      grp_quant = (modifier_flag != 0u) ? 1 : 0;
-        uint32_t grp_kt_sh = lp_hwd_get_window_cfg_grp_kt_sh(hwd->window_cfg);
+        int      double_k   = mte_w4_is_double_k(tk, simd_k, lanes, dma_bytes);
+        int      grp_quant  = (modifier_flag != 0u) ? 1 : 0;
+        int      out_is_i32 = (out_dt_eff == (uint8_t)LP_HWD_DTYPE_INT32) ? 1 : 0;
+        uint32_t grp_kt_sh  = lp_hwd_get_window_cfg_grp_kt_sh(hwd->window_cfg);
+
+        if (out_is_i32 &&
+            (fused_lut != 0u || per_channel != 0u || spatial_im2col != 0u ||
+             reuse_epi != 0u || (asym_w_zp != 0u && !grp_quant))) {
+            return mte_fail_cfg(hw_err_mask_out);
+        }
 
         uint32_t window_cfg = hwd->window_cfg;
         uint32_t spatial_cfg = hwd->spatial_cfg;
@@ -573,23 +588,29 @@ int litenpu_mock_exec_tile_desc(
 
         uint8_t *p_out = NULL;
         if (accum_out != 0u) {
+            uint64_t row_bytes = out_is_i32 ? ((uint64_t)tn * 4ULL) : (uint64_t)tn;
+            if (out_is_i32 && eff_m > 1u && (uint64_t)hwd->out_row_stride < row_bytes) {
+                return mte_fail_cfg(hw_err_mask_out);
+            }
             uint64_t out_bytes = (eff_m > 1u)
-                ? (((uint64_t)(eff_m - 1u) * (uint64_t)hwd->out_row_stride) + (uint64_t)tn)
-                : (uint64_t)tn;
+                ? (((uint64_t)(eff_m - 1u) * (uint64_t)hwd->out_row_stride) + row_bytes)
+                : row_bytes;
             p_out = (uint8_t *)mte_resolve_ptr(
                 resolve_fn, resolve_ctx, core_id, out_sp, hwd->out_base, out_bytes, true, hw_err_mask_out
             );
             if (p_out == NULL) {
                 return LITENPU_ERR_HAL_DMA;
             }
-            if (mte_load_epi_if_needed(st, resolve_fn, resolve_ctx, core_id, epi_sp, hwd->epi_base,
-                                       op_mode, per_channel, reuse_epi, tn, hw_err_mask_out) != LITENPU_OK) {
-                return LITENPU_ERR_HAL_DMA;
-            }
-            if (fused_lut != 0u) {
-                if (mte_load_lut_if_needed(st, resolve_fn, resolve_ctx, core_id, lut_sp, hwd->in2_stride,
-                                           reuse_lut, hw_err_mask_out) != LITENPU_OK) {
+            if (!out_is_i32) {
+                if (mte_load_epi_if_needed(st, resolve_fn, resolve_ctx, core_id, epi_sp, hwd->epi_base,
+                                           op_mode, per_channel, reuse_epi, tn, hw_err_mask_out) != LITENPU_OK) {
                     return LITENPU_ERR_HAL_DMA;
+                }
+                if (fused_lut != 0u) {
+                    if (mte_load_lut_if_needed(st, resolve_fn, resolve_ctx, core_id, lut_sp, hwd->in2_stride,
+                                               reuse_lut, hw_err_mask_out) != LITENPU_OK) {
+                        return LITENPU_ERR_HAL_DMA;
+                    }
                 }
             }
         }
@@ -683,16 +704,16 @@ int litenpu_mock_exec_tile_desc(
                     st->row_sum_x[m] = (int32_t)((uint32_t)st->row_sum_x[m] + (uint32_t)tile_rsum);
 
                     for (uint32_t nl = 0u; nl < tn; ++nl) {
-                        int32_t wzp_g = grp_quant ? cur_gwzp[nl] : 0;
-                        int32_t dot   = 0;
+                        int32_t  wzp_g = grp_quant ? cur_gwzp[nl] : 0;
+                        uint32_t dot_u = 0u;
                         for (uint32_t kl = 0u; kl < tk; ++kl) {
                             int32_t w_s4 = mte_read_packed_w4_elem(
                                 ktile_w, tn, tk, simd_k, lanes, double_k, w_is_u4, nl, kl
                             );
-                            dot += (int32_t)act_s8[kl] * (w_s4 - wzp_g);
+                            dot_u += (uint32_t)((int32_t)act_s8[kl] * (w_s4 - wzp_g));
                         }
-                        int32_t contrib = grp_quant ? (dot * (int32_t)cur_gmult[nl]) : dot;
-                        st->acc[m][nl] = (int32_t)((uint32_t)st->acc[m][nl] + (uint32_t)contrib);
+                        uint32_t contrib_u = grp_quant ? (dot_u * cur_gmult[nl]) : dot_u;
+                        st->acc[m][nl] = (int32_t)((uint32_t)st->acc[m][nl] + contrib_u);
                     }
                 }
             }
@@ -754,40 +775,49 @@ int litenpu_mock_exec_tile_desc(
 
                     for (uint32_t nl = 0u; nl < tn; ++nl) {
                         const uint8_t *w_ptr = p_w + ((((size_t)ks * tn) + (size_t)nl) * simd_k);
-                        int32_t dot = 0;
+                        uint32_t dot_u = 0u;
                         for (uint32_t s = 0u; s < simd_k; ++s) {
                             uint8_t wb = w_is_u8 ? (uint8_t)(w_ptr[s] ^ 0x80u) : w_ptr[s];
-                            dot += (int32_t)act_s8[s] * (int32_t)(int8_t)wb;
+                            dot_u += (uint32_t)((int32_t)act_s8[s] * (int32_t)(int8_t)wb);
                         }
-                        st->acc[m][nl] = (int32_t)((uint32_t)st->acc[m][nl] + (uint32_t)dot);
+                        st->acc[m][nl] = (int32_t)((uint32_t)st->acc[m][nl] + dot_u);
                     }
                 }
             }
         }
 
         if (accum_out != 0u) {
-            litenpu_channel_epilogue_t broadcast_epi = mte_read_epi_buf(st->epi_buf, 0u);
-            int8_t  zp_s8  = (int8_t)(out_is_u8 ? ((uint8_t)out_zp    ^ 0x80u) : (uint8_t)out_zp);
-            int16_t cmin_s = (int16_t)(int8_t)(out_is_u8 ? ((uint8_t)clamp_min ^ 0x80u) : (uint8_t)clamp_min);
-            int16_t cmax_s = (int16_t)(int8_t)(out_is_u8 ? ((uint8_t)clamp_max ^ 0x80u) : (uint8_t)clamp_max);
-
-            for (uint32_t nl = 0u; nl < tn; ++nl) {
-                litenpu_channel_epilogue_t epi = (per_channel != 0u)
-                    ? mte_read_epi_buf(st->epi_buf, nl)
-                    : broadcast_epi;
+            if (out_is_i32) {
                 for (uint32_t m = 0u; m < eff_m; ++m) {
-                    int32_t acc_val = st->acc[m][nl];
-                    if (asym_w_zp != 0u && !grp_quant) {
-                        int32_t corr = (int32_t)epi.w_zp * st->row_sum_x[m];
-                        acc_val = (int32_t)((uint32_t)acc_val - (uint32_t)corr);
-                    }
-                    int8_t q_s8 = mte_requantize_scalar(
-                        acc_val, epi.effective_bias, epi.mult, epi.rshift, zp_s8, cmin_s, cmax_s
-                    );
-                    uint8_t pre_b = out_is_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
-                    uint8_t out_b = (fused_lut != 0u) ? st->lut_buf[pre_b] : pre_b;
                     uint8_t *out_row = p_out + ((size_t)m * hwd->out_row_stride);
-                    out_row[nl] = out_b;
+                    for (uint32_t nl = 0u; nl < tn; ++nl) {
+                        mte_store_le32(out_row + ((size_t)nl * 4u), (uint32_t)st->acc[m][nl]);
+                    }
+                }
+            } else {
+                litenpu_channel_epilogue_t broadcast_epi = mte_read_epi_buf(st->epi_buf, 0u);
+                int8_t  zp_s8  = (int8_t)(out_is_u8 ? ((uint8_t)out_zp    ^ 0x80u) : (uint8_t)out_zp);
+                int16_t cmin_s = (int16_t)(int8_t)(out_is_u8 ? ((uint8_t)clamp_min ^ 0x80u) : (uint8_t)clamp_min);
+                int16_t cmax_s = (int16_t)(int8_t)(out_is_u8 ? ((uint8_t)clamp_max ^ 0x80u) : (uint8_t)clamp_max);
+
+                for (uint32_t nl = 0u; nl < tn; ++nl) {
+                    litenpu_channel_epilogue_t epi = (per_channel != 0u)
+                        ? mte_read_epi_buf(st->epi_buf, nl)
+                        : broadcast_epi;
+                    for (uint32_t m = 0u; m < eff_m; ++m) {
+                        int32_t acc_val = st->acc[m][nl];
+                        if (asym_w_zp != 0u && !grp_quant) {
+                            int32_t corr = (int32_t)epi.w_zp * st->row_sum_x[m];
+                            acc_val = (int32_t)((uint32_t)acc_val - (uint32_t)corr);
+                        }
+                        int8_t q_s8 = mte_requantize_scalar(
+                            acc_val, epi.effective_bias, epi.mult, epi.rshift, zp_s8, cmin_s, cmax_s
+                        );
+                        uint8_t pre_b = out_is_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
+                        uint8_t out_b = (fused_lut != 0u) ? st->lut_buf[pre_b] : pre_b;
+                        uint8_t *out_row = p_out + ((size_t)m * hwd->out_row_stride);
+                        out_row[nl] = out_b;
+                    }
                 }
             }
         }

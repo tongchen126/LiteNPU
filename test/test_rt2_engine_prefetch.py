@@ -1461,10 +1461,10 @@ class TestRW22aNonGemmFallbackAndErrorTrapping(unittest.TestCase):
             features=HWFeature.FULL,
             small_ram_style="block",
         )
-        # Preserve Build-A / Build-0 hw_config_id fingerprint (`0xa8404980`) and CSR order.
+        # Preserve Build-A / Build-0 hw_config_id fingerprint (`0xff650475`) and CSR order.
         self.assertEqual(
             compute_hw_config_id(cfg, sys_clk_hz=100_000_000, npu_clk_hz=200_000_000, async_cdc=True),
-            0xA8404980,
+            0xFF650475,
         )
 
         eng_base = TileEngine(cfg)

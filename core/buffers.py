@@ -1298,25 +1298,48 @@ WeightMultiSlotBuffer     = WeightPingPongBuffer
 # 5. Shared Output DMA Word Packer -----------------------------------------------------------------
 
 class OutputWordPacker(LiteXModule):
-    """Packs `drain_lanes`-byte chunks into `dma_bus_width` DMA beats with backpressure hold.
+    """Packs `drain_lanes` elements (`8-bit` or optional `32-bit` direct-out) into `dma_bus_width` beats.
 
     Shared across `DRAIN_OUT` (`GEMM`/`BMM_DYN`/`SPATIAL2D`), `PW_DRAIN` (`ELEMWISE_ADD/MUL`), and
-    `LUT_STREAM_RUN` (`LUT_ACT`), avoiding duplicated `128`-bit output holding registers.
+    `LUT_STREAM_RUN` (`LUT_ACT`), avoiding duplicated output holding registers.
+
+    When `enable_i32=True` and `mode_i32=1`, packs `drain_lanes` x 32-bit little-endian words
+    (`4 * drain_lanes` bytes per push) across any power-of-two `(dma_bytes, drain_lanes)` geometry:
+      - `4 * drain_lanes == dma_bytes` (e.g. `256-bit` bus, `drain_lanes=8`): 1 beat per push.
+      - `4 * drain_lanes > dma_bytes` (e.g. `128-bit` bus, `drain_lanes=8` -> 2 beats/push): emits
+        beat 0 immediately and shifts remaining beats out of registered holding slots while
+        deasserting `push_ready` (0 BRAM, 0 DSP, zero combinational `ready <- valid` loops).
+      - `4 * drain_lanes < dma_bytes` (e.g. `256-bit` bus, `drain_lanes=4` -> 2 pushes/beat):
+        accumulates `dma_bytes // (4 * drain_lanes)` pushes before emitting 1 beat.
     """
-    def __init__(self, dma_bus_width: int, drain_lanes: int):
+    def __init__(self, dma_bus_width: int, drain_lanes: int, enable_i32: bool = False):
         dma_bytes      = dma_bus_width // 8
         chunks_per_dma = dma_bytes // drain_lanes
+        i32_bytes      = 4 * drain_lanes
+
+        if enable_i32 and not ((i32_bytes % dma_bytes) == 0 or (dma_bytes % i32_bytes) == 0):
+            raise ValueError(
+                f"OutputWordPacker i32 mode requires 4*drain_lanes ({i32_bytes}) and "
+                f"dma_bytes ({dma_bytes}) to be integer multiples."
+            )
+
+        i32_multi_beat     = enable_i32 and (i32_bytes > dma_bytes)
+        beats_per_push     = (i32_bytes // dma_bytes) if i32_multi_beat else 1
+        i32_chunks_per_dma = (dma_bytes // i32_bytes) if (enable_i32 and not i32_multi_beat) else 1
 
         self.clear      = Signal()
         self.wr_ready   = Signal()
         self.push_en    = Signal()
         self.push_last  = Signal()
-        self.in_bytes   = [Signal(8, name=f"pack_in_b{d}") for d in range(drain_lanes)]
+        self.in_bytes   = [Signal(8,  name=f"pack_in_b{d}") for d in range(drain_lanes)]
+        self.mode_i32   = Signal()
+        self.in_words   = [Signal(32, name=f"pack_in_w{d}") for d in range(drain_lanes)]
 
         self.wr_valid   = Signal()
         self.wr_last    = Signal()
         self.wr_data    = Signal(dma_bus_width)
         self.chunk_last = Signal()
+        self.push_ready = Signal()
         self.last_done  = Signal()
 
         # # #
@@ -1332,30 +1355,130 @@ class OutputWordPacker(LiteXModule):
             for c in range(chunks_per_dma)
         }
 
+        if i32_multi_beat:
+            i32_rem_beats = Signal(max(1, bits_for(beats_per_push - 1)))
+            i32_pend_last = Signal()
+            i32_pend      = [
+                Signal(dma_bus_width, name=f"i32_pend_b{k}", reset_less=True)
+                for k in range(beats_per_push - 1)
+            ]
+            self.comb += self.push_ready.eq((i32_rem_beats == 0) & (~self.wr_valid | self.wr_ready))
+        else:
+            self.comb += self.push_ready.eq(~self.wr_valid | self.wr_ready)
+
+        i32_chunk_last = Signal()
+        if enable_i32 and not i32_multi_beat and i32_chunks_per_dma > 1:
+            self.comb += i32_chunk_last.eq(pack_idx == (i32_chunks_per_dma - 1))
+        else:
+            self.comb += i32_chunk_last.eq(1)
+
         self.comb += [
             self.wr_data.eq(Cat(*wr_word_bytes)),
-            self.chunk_last.eq(pack_idx == (chunks_per_dma - 1)),
+            self.chunk_last.eq(
+                Mux(self.mode_i32, i32_chunk_last, pack_idx == (chunks_per_dma - 1))
+                if enable_i32 else
+                (pack_idx == (chunks_per_dma - 1))
+            ),
             self.last_done.eq(self.wr_valid & self.wr_ready & self.wr_last),
         ]
 
-        self.sync += [
-            If(self.clear,
-                self.wr_valid.eq(0),
-                self.wr_last.eq(0),
+        push_8b_stmts = [
+            Case(pack_idx, pack_chunk_cases),
+            If(pack_idx == (chunks_per_dma - 1),
                 pack_idx.eq(0),
+                self.wr_valid.eq(1),
+                self.wr_last.eq(self.push_last),
             ).Else(
-                If(self.wr_valid & self.wr_ready,
-                    self.wr_valid.eq(0),
-                ),
-                If(self.push_en,
-                    Case(pack_idx, pack_chunk_cases),
-                    If(self.chunk_last,
+                pack_idx.eq(pack_idx + 1),
+            ),
+        ]
+
+        if enable_i32:
+            in_i32_flat = Cat(*self.in_words)
+            if i32_multi_beat:
+                push_i32_stmts = [
+                    *[
+                        wr_word_bytes[b].eq(in_i32_flat[8 * b : 8 * (b + 1)])
+                        for b in range(dma_bytes)
+                    ],
+                    *[
+                        i32_pend[k].eq(in_i32_flat[(k + 1) * dma_bus_width : (k + 2) * dma_bus_width])
+                        for k in range(beats_per_push - 1)
+                    ],
+                    pack_idx.eq(0),
+                    self.wr_valid.eq(1),
+                    self.wr_last.eq(0),
+                    i32_rem_beats.eq(beats_per_push - 1),
+                    i32_pend_last.eq(self.push_last),
+                ]
+            elif i32_chunks_per_dma == 1:
+                push_i32_stmts = [
+                    *[
+                        wr_word_bytes[b].eq(in_i32_flat[8 * b : 8 * (b + 1)])
+                        for b in range(dma_bytes)
+                    ],
+                    pack_idx.eq(0),
+                    self.wr_valid.eq(1),
+                    self.wr_last.eq(self.push_last),
+                ]
+            else:
+                pack_i32_cases = {
+                    c: [
+                        wr_word_bytes[c * i32_bytes + b].eq(in_i32_flat[8 * b : 8 * (b + 1)])
+                        for b in range(i32_bytes)
+                    ]
+                    for c in range(i32_chunks_per_dma)
+                }
+                push_i32_stmts = [
+                    Case(pack_idx, pack_i32_cases),
+                    If(i32_chunk_last,
                         pack_idx.eq(0),
                         self.wr_valid.eq(1),
                         self.wr_last.eq(self.push_last),
                     ).Else(
                         pack_idx.eq(pack_idx + 1),
                     ),
+                ]
+            push_body = [
+                If(self.mode_i32,
+                    *push_i32_stmts,
+                ).Else(
+                    *push_8b_stmts,
+                )
+            ]
+        else:
+            push_body = push_8b_stmts
+
+        self.sync += [
+            If(self.clear,
+                self.wr_valid.eq(0),
+                self.wr_last.eq(0),
+                pack_idx.eq(0),
+                *([i32_rem_beats.eq(0), i32_pend_last.eq(0)] if i32_multi_beat else []),
+            ).Else(
+                If(self.wr_valid & self.wr_ready,
+                    self.wr_valid.eq(0),
+                    *(
+                        [
+                            If(i32_rem_beats != 0,
+                                *[
+                                    wr_word_bytes[b].eq(i32_pend[0][8 * b : 8 * (b + 1)])
+                                    for b in range(dma_bytes)
+                                ],
+                                *[
+                                    i32_pend[k].eq(i32_pend[k + 1])
+                                    for k in range(beats_per_push - 2)
+                                ],
+                                self.wr_valid.eq(1),
+                                self.wr_last.eq(Mux(i32_rem_beats == 1, i32_pend_last, 0)),
+                                i32_rem_beats.eq(i32_rem_beats - 1),
+                            )
+                        ]
+                        if i32_multi_beat else []
+                    ),
+                ),
+                If(self.push_en,
+                    *push_body,
                 ),
             ),
         ]

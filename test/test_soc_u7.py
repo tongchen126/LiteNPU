@@ -806,7 +806,7 @@ class TestSoCU7(unittest.TestCase):
             compute_hw_config_id(
                 core_mig.cfg, sys_clk_hz=100_000_000, npu_clk_hz=200_000_000, async_cdc=True,
             ),
-            0xA8404980,
+            0xFF650475,
         )
 
         # Clock/config validation: sync mismatch, async missing/non-positive/out-of-range, conflict.

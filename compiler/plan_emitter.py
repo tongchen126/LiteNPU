@@ -928,6 +928,40 @@ class _StepEmitter:
             raise PlanEmitterError(f"Layer '{self.step.name}' invalid conv groups={groups}.", code="INVALID_GROUP")
         sp_im2col = (self._flags & int(LayerFlags.SPATIAL_IM2COL)) != 0
         out_tb = (self._flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
+        out_is_i32 = (self._out_dt == int(DType.INT32))
+        if out_is_i32:
+            if op != int(OpType.GEMM) or groups != 1:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' INT32 direct-out is only supported on single-group GEMM.",
+                    code="UNSUPPORTED_MODE",
+                )
+            if out_tb:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' GEMM INT32 direct-out forbids TILE_BLOCKED_OUT.",
+                    code="UNSUPPORTED_LAYOUT",
+                )
+            if sp_im2col:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' GEMM INT32 direct-out forbids SPATIAL_IM2COL.",
+                    code="UNSUPPORTED_MODE",
+                )
+            if self._fused_lut:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' GEMM INT32 direct-out forbids FUSED_LUT.",
+                    code="UNSUPPORTED_FUSION",
+                )
+            if self._per_ch:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' GEMM INT32 direct-out forbids PER_CHANNEL_REQ.",
+                    code="UNSUPPORTED_MODE",
+                )
+            if self._asym_wzp and _group_size_from_desc(desc) == 0:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' GEMM INT32 direct-out forbids non-group-quant ASYM_WEIGHT_ZP (EPI bypassed).",
+                    code="UNSUPPORTED_MODE",
+                )
+            self._emit_gemm_base_path()
+            return
         if groups == 1 and not out_tb:
             if sp_im2col:
                 self._emit_conv_spatial(groups=1)
@@ -1108,28 +1142,35 @@ class _StepEmitter:
         im2col_nd = (flags & int(LayerFlags.IM2COL_NEEDED)) != 0
         in_tb = (not im2col_nd) and in_tb_flag
         eff_in_str = self._effective_in_stride_gemm(in_tb, im2col_nd, k_padded)
+        out_is_i32 = (self._out_dt == int(DType.INT32))
+        out_elem_bytes = 4 if out_is_i32 else 1
         hw_out_str = dl.out_stride(desc, self.cfg)
-        eff_out_str = hw_out_str
+        eff_out_str = hw_out_str * out_elem_bytes
         act_mt_step = tm * k_padded if in_tb else tm * eff_in_str
         out_mt_step = tm * eff_out_str
-        out_nt_step = tn
+        out_nt_step = tn * out_elem_bytes
         k_in_mult = tm if in_tb else 1
-        epi_nt_step = (tn * CHANNEL_EPILOGUE_BYTES) if per_ch else 0
+        epi_nt_step = 0 if out_is_i32 else ((tn * CHANNEL_EPILOGUE_BYTES) if per_ch else 0)
 
         base_flags, group_size, pre_dt, grp_quant, fused = self._gemm_base_flags(sp_im2col=False)
         grp_win_b, k_step_max, _k_unit = self._k_chunk_plan(group_size)
         nt_w_bytes = _gemm_ntile_weight_bytes(int(desc.w_dtype), group_size, k_padded, self.cfg)
         k_w_step = _gemm_ntile_weight_bytes(int(desc.w_dtype), group_size, k_step_max, self.cfg)
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp),
-            clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
+            out_zp=0 if out_is_i32 else int(desc.out_zp),
+            clamp_min=0 if out_is_i32 else int(desc.clamp_min),
+            clamp_max=0 if out_is_i32 else int(desc.clamp_max),
             out_dtype=pre_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=in_tb, reuse_lut=False,
         )
 
         in_slot, in_base = self._input_ref()
         w_slot, w_base = self._weight_ref()
-        epi_slot, epi_base = self._epilogue_ref()
+        if out_is_i32:
+            epi_slot, epi_base, epi_space = 0, 0, int(AddrSpaceID.RAW)
+        else:
+            epi_slot, epi_base = self._epilogue_ref()
+            epi_space = self._space_of_slot(epi_slot, "epilogue")
         out_slot, out_base = self._output_ref()
         in_space = self._operand_space(
             in_slot,
@@ -1137,7 +1178,6 @@ class _StepEmitter:
             what="input",
         )
         w_space = self._space_of_slot(w_slot, "weight")
-        epi_space = self._space_of_slot(epi_slot, "epilogue")
         out_space = self._operand_space(
             out_slot,
             onchip_bit=int(LAYER_SPACE_OUT_ONCHIP),
@@ -1153,7 +1193,7 @@ class _StepEmitter:
         self._invalidate_caches()
         for nt in range(n_tiles):
             w_nt = w_base + nt * nt_w_bytes
-            epi_nt = epi_base + nt * epi_nt_step
+            epi_nt = 0 if out_is_i32 else (epi_base + nt * epi_nt_step)
             for mt in range(m_tiles):
                 rem_m = m_logical - mt * tm
                 m_val = tm if rem_m > tm else rem_m
@@ -1171,7 +1211,7 @@ class _StepEmitter:
                     is_init = k_off == 0
                     is_out = (k_off + k_chunk) >= k_padded
                     q_flags = quant_w
-                    if is_out:
+                    if is_out and not out_is_i32:
                         if self._check_reuse_epi(epi_slot, epi_nt, 1):
                             q_flags |= _QUANT_REUSE_EPI
                         self._update_epi_cache(epi_slot, epi_nt, 1)
@@ -1191,10 +1231,11 @@ class _StepEmitter:
                         (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), in_slot, in_off),
                         (int(pp.HW_TILE_DESC_OFFSET_WEIGHT_BASE), w_slot, w_off),
                     ]
-                    epi_off = epi_nt if is_out else 0
+                    epi_off = epi_nt if (is_out and not out_is_i32) else 0
                     out_off = out_mn if is_out else 0
                     if is_out:
-                        relocs.append((int(pp.HW_TILE_DESC_OFFSET_EPI_BASE), epi_slot, epi_off))
+                        if not out_is_i32:
+                            relocs.append((int(pp.HW_TILE_DESC_OFFSET_EPI_BASE), epi_slot, epi_off))
                         relocs.append((int(pp.HW_TILE_DESC_OFFSET_OUT_BASE), out_slot, out_off))
                     if is_out and fused:
                         relocs.append((int(pp.HW_TILE_DESC_OFFSET_IN2_STRIDE), lut_slot, lut_off))
@@ -1213,7 +1254,7 @@ class _StepEmitter:
                         "addr_space_cfg": hwd.pack_addr_space_cfg(
                             in_space=in_space,
                             weight_space=w_space,
-                            epi_space=epi_space if is_out else 0,
+                            epi_space=epi_space if (is_out and not out_is_i32) else 0,
                             out_space=out_space if is_out else 0,
                             in2_space=0,
                             lut_space=lut_space if (is_out and fused) else 0,

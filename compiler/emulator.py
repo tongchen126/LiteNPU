@@ -2993,6 +2993,15 @@ def emulate_single_tile(
     if not accum_out:
         return acc, None
 
+    if int(out_dtype) == int(DType.INT32):
+        if fused_lut:
+            raise ValueError("GEMM INT32 direct-out forbids fused_lut.")
+        if per_channel:
+            raise ValueError("GEMM INT32 direct-out forbids per_channel.")
+        if asym_w_zp and group_size == 0:
+            raise ValueError("GEMM INT32 direct-out forbids non-group-quant asym_w_zp (EPI bypassed).")
+        return acc, acc.astype(np.int32).copy()
+
     eff_bias = np.zeros((tile_n,), dtype=np.int32)
     mult = np.zeros((tile_n,), dtype=np.int32)
     rshift = np.zeros((tile_n,), dtype=np.uint8)
@@ -3321,6 +3330,30 @@ class GoldenTileEmulator:
                         raise ValueError(
                             f"Layer {idx_l} ({lop.name}) requires HWFeature.POINTWISE, "
                             f"missing in target {hw_config.features_expr!r}."
+                        )
+                if lop == OpType.GEMM and ly.out_dtype_code == int(DType.INT32):
+                    if DType.INT32 not in hw_config.supported_dtypes:
+                        _v6_fail(
+                            LITENPU_ERR_HW_CAPS_MISMATCH,
+                            f"Layer {idx_l} (GEMM) requires DType.INT32 direct-out capability "
+                            f"(dtype_mask bit 0x{1 << int(DType.INT32):02x}), missing in target "
+                            f"dtype_mask=0x{hw_config.dtype_mask:02x}.",
+                            layer=idx_l,
+                            expected_dtype_bit=1 << int(DType.INT32),
+                            actual_dtype_mask=int(hw_config.dtype_mask),
+                        )
+                    if (
+                        (ly.flags & int(LayerFlags.FUSED_LUT))
+                        or (ly.flags & int(LayerFlags.PER_CHANNEL_REQ))
+                        or (ly.flags & int(LayerFlags.TILE_BLOCKED_OUT))
+                        or (ly.flags & int(LayerFlags.SPATIAL_IM2COL))
+                        or ((ly.flags & int(LayerFlags.ASYM_WEIGHT_ZP)) and not grp_q)
+                    ):
+                        _v6_fail(
+                            LITENPU_ERR_BAD_PLAN,
+                            f"Layer {idx_l} (GEMM INT32 direct-out) has forbidden flags=0x{ly.flags:x}.",
+                            layer=idx_l,
+                            flags=int(ly.flags),
                         )
 
         self._init_state_inout_contract()
@@ -4454,6 +4487,17 @@ class GoldenTileEmulator:
                 if (fused_lut and (layer.reserved5 & SUBFLAG_PRE_LUT_UINT8))
                 else (int(DType.INT8) if fused_lut else layer.out_dtype_code)
             )
+            out_is_i32 = (pre_dt == int(DType.INT32))
+            if out_is_i32 and (
+                op != OpType.GEMM or groups != 1 or fused_lut or per_ch
+                or (LayerFlags.TILE_BLOCKED_OUT in flags)
+                or (LayerFlags.SPATIAL_IM2COL in flags)
+                or (asym_wzp and not grp_quant)
+            ):
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"GEMM INT32 direct-out layer violates mode/flag invariants (op={op.name}, flags=0x{int(flags):x}).",
+                )
 
             lut_slice = None
             if fused_lut:
@@ -4461,7 +4505,10 @@ class GoldenTileEmulator:
                 lut_off = layer.epilogue_pkg_off + align_up(epi_rec_bytes, LITENPU_ALIGN_BYTES)
                 lut_slice = self.epilogue_mv[lut_off:lut_off + 256]
 
-            out_mat = np.zeros((layer.m_padded, layer.n_padded), dtype=np.int8)
+            out_mat = np.zeros(
+                (layer.m_padded, layer.n_padded),
+                dtype=(np.int32 if out_is_i32 else np.int8),
+            )
             in_tile_blocked  = (LayerFlags.TILE_BLOCKED_IN in flags) and (LayerFlags.IM2COL_NEEDED not in flags) and (LayerFlags.SPATIAL_IM2COL not in flags)
             out_tile_blocked = (LayerFlags.TILE_BLOCKED_OUT in flags)
             out_pad64        = (LayerFlags.PAD64_OUT in flags)
@@ -4524,9 +4571,12 @@ class GoldenTileEmulator:
                 epi_g_base = layer.epilogue_pkg_off + (g * n_pad_g * _V6_EPILOGUE_RECORD_BYTES if per_ch else 0)
 
                 for nt in range(n_tiles_g):
-                    epi_off = epi_g_base + (nt * tn * _V6_EPILOGUE_RECORD_BYTES if per_ch else 0)
-                    epi_len = (tn * _V6_EPILOGUE_RECORD_BYTES) if per_ch else _V6_EPILOGUE_RECORD_BYTES
-                    epi_slice = self.epilogue_mv[epi_off:epi_off + epi_len]
+                    if out_is_i32:
+                        epi_slice = b""
+                    else:
+                        epi_off = epi_g_base + (nt * tn * _V6_EPILOGUE_RECORD_BYTES if per_ch else 0)
+                        epi_len = (tn * _V6_EPILOGUE_RECORD_BYTES) if per_ch else _V6_EPILOGUE_RECORD_BYTES
+                        epi_slice = self.epilogue_mv[epi_off:epi_off + epi_len]
                     c0_nt, c1_nt = nt * tn, (nt + 1) * tn
 
                     for mt in range(m_tiles):
@@ -4636,12 +4686,15 @@ class GoldenTileEmulator:
                 _write_rows_2d(out_mem, layer.out_arena_off, out_mat[:m_logical, :layer.n_padded], dst_str)
             elif (LayerFlags.STRIDED_OUT not in flags) and layer.n_padded > layer.out_c and m_logical > 1:
                 compacted = np.ascontiguousarray(out_mat[:m_logical, :layer.out_c])
-                _write_blob(out_mem, layer.out_arena_off, compacted.tobytes(), is_onchip=layer.out_onchip)
+                raw_out = compacted.astype("<i4").tobytes() if out_is_i32 else compacted.tobytes()
+                _write_blob(out_mem, layer.out_arena_off, raw_out, is_onchip=layer.out_onchip)
             else:
+                mat_out = np.ascontiguousarray(out_mat[:m_logical])
+                raw_out = mat_out.astype("<i4").tobytes() if out_is_i32 else mat_out.tobytes()
                 _write_blob(
                     out_mem,
                     layer.out_arena_off,
-                    np.ascontiguousarray(out_mat[:m_logical]).tobytes(),
+                    raw_out,
                     is_onchip=layer.out_onchip,
                 )
 
@@ -4729,23 +4782,25 @@ class GoldenTileEmulator:
                     x_mat = x_in_2d
 
                 w_g_off = layer.weight_pkg_off + g * w_grp_bytes
+                out_is_i32_cpu = (pre_dt == int(DType.INT32))
                 eff_b_g = np.zeros((c_out_g,), dtype=np.int32)
                 mult_g = np.zeros((c_out_g,), dtype=np.int32)
                 rsh_g = np.zeros((c_out_g,), dtype=np.uint8)
                 wzp_g = np.zeros((c_out_g,), dtype=np.int8)
-                for oc_g in range(c_out_g):
-                    epi_idx = (
-                        (g * n_pad_g + oc_g)
-                        if (groups > 1 and layer.n_padded >= groups * n_pad_g)
-                        else (g * c_out_g + oc_g)
-                    ) if per_ch else 0
-                    rec = ChannelEpilogue.unpack(
-                        self.epilogue_mv[layer.epilogue_pkg_off + epi_idx * _V6_EPILOGUE_RECORD_BYTES:layer.epilogue_pkg_off + (epi_idx + 1) * _V6_EPILOGUE_RECORD_BYTES]
-                    )
-                    eff_b_g[oc_g] = rec.effective_bias
-                    mult_g[oc_g] = rec.mult
-                    rsh_g[oc_g] = rec.rshift
-                    wzp_g[oc_g] = rec.w_zp if asym_wzp else 0
+                if not out_is_i32_cpu:
+                    for oc_g in range(c_out_g):
+                        epi_idx = (
+                            (g * n_pad_g + oc_g)
+                            if (groups > 1 and layer.n_padded >= groups * n_pad_g)
+                            else (g * c_out_g + oc_g)
+                        ) if per_ch else 0
+                        rec = ChannelEpilogue.unpack(
+                            self.epilogue_mv[layer.epilogue_pkg_off + epi_idx * _V6_EPILOGUE_RECORD_BYTES:layer.epilogue_pkg_off + (epi_idx + 1) * _V6_EPILOGUE_RECORD_BYTES]
+                        )
+                        eff_b_g[oc_g] = rec.effective_bias
+                        mult_g[oc_g] = rec.mult
+                        rsh_g[oc_g] = rec.rshift
+                        wzp_g[oc_g] = rec.w_zp if asym_wzp else 0
 
                 if w_is_4b:
                     w4_pad, gm_pad, gz_pad = unpack_weights_w4_from_tiles(
@@ -4756,7 +4811,7 @@ class GoldenTileEmulator:
                         is_uint4   = w_is_u4,
                         group_size = group_size,
                     )
-                    yg_u8 = eval_w4_gemm_from_params(
+                    yg_res = eval_w4_gemm_from_params(
                         x_mk         = x_mat,
                         w_nk         = w4_pad[:c_out_g, :k_total],
                         eff_bias_i32 = eff_b_g,
@@ -4773,7 +4828,8 @@ class GoldenTileEmulator:
                         g_mult_u16   = gm_pad[:c_out_g] if gm_pad is not None else None,
                         g_wzp_s8     = gz_pad[:c_out_g] if gz_pad is not None else None,
                         lut_bytes    = lut_slice,
-                    ).view(np.uint8)
+                    )
+                    yg_out = yg_res if out_is_i32_cpu else yg_res.view(np.uint8)
                 else:
                     w8_pack = np.frombuffer(
                         self.weights_mv, dtype=np.int8, count=n_pad_g * k_padded, offset=w_g_off
@@ -4782,19 +4838,24 @@ class GoldenTileEmulator:
                     x_s8 = ((x_mat.view(np.uint8) ^ 0x80).view(np.int8) if layer.in_dtype == int(DType.UINT8) else x_mat.view(np.int8)).astype(np.int32)
                     w_s8 = ((w8_pad.view(np.uint8) ^ 0x80).view(np.int8) if layer.w_dtype == int(DType.UINT8) else w8_pad).astype(np.int32)
                     acc_g = (x_s8 @ (w_s8 - wzp_g.astype(np.int32)[:, None]).T).astype(np.int32)
-                    pre_is_u8 = (pre_dt == int(DType.UINT8))
-                    zp_s8 = _s8_from_byte((layer.out_zp & 0xFF) ^ 0x80) if pre_is_u8 else _s8_from_byte(layer.out_zp)
-                    cmin_s = _s8_from_byte(max(0, min(255, int(layer.clamp_min))) ^ 0x80) if pre_is_u8 else max(-128, min(127, int(layer.clamp_min)))
-                    cmax_s = _s8_from_byte(max(0, min(255, int(layer.clamp_max))) ^ 0x80) if pre_is_u8 else max(-128, min(127, int(layer.clamp_max)))
-                    q_s8 = requantize_int32(acc_g, eff_b_g[None, :], mult_g[None, :], rsh_g[None, :], zp_out=zp_s8, clamp_min=cmin_s, clamp_max=cmax_s, out_dtype=np.int8)
-                    yg_u8 = (q_s8.view(np.uint8) ^ 0x80) if pre_is_u8 else q_s8.view(np.uint8)
-                    if lut_slice is not None:
-                        lut_arr = np.frombuffer(lut_slice, dtype=np.uint8, count=256)
-                        yg_u8 = lut_arr[yg_u8]
-                y_groups.append(yg_u8)
+                    if out_is_i32_cpu:
+                        yg_out = acc_g
+                    else:
+                        pre_is_u8 = (pre_dt == int(DType.UINT8))
+                        zp_s8 = _s8_from_byte((layer.out_zp & 0xFF) ^ 0x80) if pre_is_u8 else _s8_from_byte(layer.out_zp)
+                        cmin_s = _s8_from_byte(max(0, min(255, int(layer.clamp_min))) ^ 0x80) if pre_is_u8 else max(-128, min(127, int(layer.clamp_min)))
+                        cmax_s = _s8_from_byte(max(0, min(255, int(layer.clamp_max))) ^ 0x80) if pre_is_u8 else max(-128, min(127, int(layer.clamp_max)))
+                        q_s8 = requantize_int32(acc_g, eff_b_g[None, :], mult_g[None, :], rsh_g[None, :], zp_out=zp_s8, clamp_min=cmin_s, clamp_max=cmax_s, out_dtype=np.int8)
+                        yg_out = (q_s8.view(np.uint8) ^ 0x80) if pre_is_u8 else q_s8.view(np.uint8)
+                        if lut_slice is not None:
+                            lut_arr = np.frombuffer(lut_slice, dtype=np.uint8, count=256)
+                            yg_out = lut_arr[yg_out]
+                y_groups.append(yg_out)
 
-            out_u8_2d = np.concatenate(y_groups, axis=1) if groups > 1 else y_groups[0]
-            if LayerFlags.TILE_BLOCKED_OUT in flags:
+            out_2d = np.concatenate(y_groups, axis=1) if groups > 1 else y_groups[0]
+            if pre_dt == int(DType.INT32):
+                _write_rows_2d(out_mem, layer.out_arena_off, out_2d.astype(np.int32), dst_str)
+            elif LayerFlags.TILE_BLOCKED_OUT in flags:
                 tm_c       = self.tile_m
                 n_pad_tot  = groups * n_pad_g
                 n_tiles_c  = n_pad_tot // tn
@@ -4802,7 +4863,7 @@ class GoldenTileEmulator:
                 lut_arr_t  = np.frombuffer(lut_slice, dtype=np.uint8, count=256) if lut_slice is not None else None
                 tail_b     = int(lut_arr_t[layer.out_zp & 0xFF]) if lut_arr_t is not None else (layer.out_zp & 0xFF)
                 pad_mat    = np.full((m_tiles_c * tm_c, n_pad_tot), tail_b, dtype=np.uint8)
-                pad_mat[:m_rows, :layer.out_c] = out_u8_2d
+                pad_mat[:m_rows, :layer.out_c] = out_2d
                 for mt_c in range(m_tiles_c):
                     eff_m_c = min(tm_c, m_rows - mt_c * tm_c)
                     for nt_c in range(n_tiles_c):
@@ -4813,10 +4874,10 @@ class GoldenTileEmulator:
                 lut_arr_t = np.frombuffer(lut_slice, dtype=np.uint8, count=256) if lut_slice is not None else None
                 tail_b = int(lut_arr_t[layer.out_zp & 0xFF]) if lut_arr_t is not None else (layer.out_zp & 0xFF)
                 padded_out = np.full((m_rows, dst_str), tail_b, dtype=np.uint8)
-                padded_out[:, :layer.out_c] = out_u8_2d
+                padded_out[:, :layer.out_c] = out_2d
                 _write_blob(out_mem, layer.out_arena_off, padded_out.tobytes())
             else:
-                _write_rows_2d(out_mem, layer.out_arena_off, out_u8_2d.view(out_np_dt), dst_str)
+                _write_rows_2d(out_mem, layer.out_arena_off, out_2d.view(out_np_dt), dst_str)
 
         elif op == OpType.DEPTHWISE_CONV2D:
             kh, kw, sh, sw = layer.unpack_kernel()

@@ -65,11 +65,11 @@ class TestMnistOnnxDemo(unittest.TestCase):
         self.assertIs(pack_flags_word, common_pack_flags_word)
         self.assertIs(pack_quant_word, common_pack_quant_word)
 
-        self.assertEqual(derive_dtypes_for_features(HWFeature.CORE_BASE), (DType.INT8,))
-        self.assertEqual(derive_dtypes_for_features(HWFeature.CNN), (DType.INT8, DType.UINT8))
+        self.assertEqual(derive_dtypes_for_features(HWFeature.CORE_BASE), (DType.INT8, DType.INT32))
+        self.assertEqual(derive_dtypes_for_features(HWFeature.CNN), (DType.INT8, DType.UINT8, DType.INT32))
         self.assertEqual(
             derive_dtypes_for_features(HWFeature.FULL),
-            (DType.INT8, DType.UINT8, DType.INT4, DType.UINT4),
+            (DType.INT8, DType.UINT8, DType.INT32, DType.INT4, DType.UINT4),
         )
 
     def setUp(self):

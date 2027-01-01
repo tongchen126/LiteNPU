@@ -333,6 +333,7 @@ int lp_ld_eval_desc_full_ctx(
     lp_hwd_eval_inputs_t    in;
     lp_hwd_eval_result_t    local_res;
     lp_hwd_eval_result_t   *res = (res_out != NULL) ? res_out : &local_res;
+    uint32_t                missing_dtype_cap = 0u;
     int                     rc;
 
     lp_hwd_desc_unpack(desc, words);
@@ -349,6 +350,26 @@ int lp_ld_eval_desc_full_ctx(
     if (eval_rc_out != NULL) {
         *eval_rc_out = rc;
     }
+    if (rc == LP_HWD_RULE_ERR_EINVAL &&
+        (res->required_features & ~ctx->available_features) == 0u &&
+        ctx->dtype_mask != 0u &&
+        (ctx->dtype_mask & (1u << LP_HWD_DTYPE_INT32)) == 0u &&
+        lp_hwd_get_addr_space_cfg_opcode(words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD]) ==
+            (uint32_t)LP_HWD_DESC_OPCODE_TILE) {
+        uint32_t fl = words[LP_HWD_FIELD_FLAGS_WORD];
+        if (lp_hwd_get_flags_op_mode(fl) == (uint32_t)LP_HWD_OP_MODE_GEMM &&
+            lp_hwd_get_flags_out_dtype(fl) == (uint32_t)LP_HWD_DTYPE_INT32) {
+            lp_hwd_eval_inputs_t probe_in = in;
+            lp_hwd_eval_result_t probe_res;
+            probe_in.dtype_mask |= (1u << LP_HWD_DTYPE_INT32);
+            if (lp_hwd_eval_desc_ex(words, &probe_in, &probe_res,
+                                    LP_HWD_EVAL_FLAG_CHECK_CONFIG) !=
+                LP_HWD_RULE_ERR_EINVAL) {
+                missing_dtype_cap = (1u << LP_HWD_DTYPE_INT32);
+            }
+        }
+    }
     return lp_ld_map_hwd_eval_failure(rc, res->required_features,
-                                      ctx->available_features);
+                                      ctx->available_features,
+                                      missing_dtype_cap);
 }

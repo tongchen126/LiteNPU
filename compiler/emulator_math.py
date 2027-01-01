@@ -810,13 +810,25 @@ def eval_w4_gemm_from_params(
             k0 = g * int(group_size)
             k1 = min(k_cols, (g + 1) * int(group_size))
             w_diff_g = w_s4[:, k0:k1] - gz[:, g : g + 1]
-            dot_g = x_s8[:, k0:k1] @ w_diff_g.T
-            acc = (acc + (dot_g * gm[:, g][None, :])).astype(np.int32)
+            dot_g = (x_s8[:, k0:k1] @ w_diff_g.T).astype(np.int64)
+            contrib = (dot_g * gm[:, g].astype(np.int64)[None, :]) & 0xFFFFFFFF
+            acc = ((acc.astype(np.uint32) + contrib.astype(np.uint32)) & 0xFFFFFFFF).astype(np.uint32).view(np.int32)
     else:
-        wz = np.broadcast_to(np.asarray(wzp_s8, dtype=np.int32).reshape(-1), (n_cols,))
-        row_sum = x_s8.sum(axis=1, dtype=np.int32)
-        raw_dot = (x_s8 @ w_s4.T).astype(np.int32)
-        acc = (raw_dot - (row_sum[:, None] * wz[None, :])).astype(np.int32)
+        wz = (
+            np.zeros((n_cols,), dtype=np.int32)
+            if wzp_s8 is None
+            else np.broadcast_to(np.asarray(wzp_s8, dtype=np.int32).reshape(-1), (n_cols,))
+        )
+        row_sum = x_s8.sum(axis=1, dtype=np.int64)
+        raw_dot = (x_s8 @ w_s4.T).astype(np.int64)
+        acc = ((raw_dot - (row_sum[:, None] * wz.astype(np.int64)[None, :])) & 0xFFFFFFFF).astype(
+            np.uint32
+        ).view(np.int32)
+
+    if out_dt == DType.INT32:
+        if lut_bytes is not None:
+            raise ValueError("lut_bytes is not supported when out_dtype == DType.INT32.")
+        return acc.astype(np.int32)
 
     out_is_u8 = (out_dt == DType.UINT8)
     zp_s8  = _to_s8((int(out_zp) & 0xFF) ^ 0x80) if out_is_u8 else _to_s8(int(out_zp))

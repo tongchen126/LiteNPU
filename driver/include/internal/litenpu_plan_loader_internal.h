@@ -806,7 +806,8 @@ static inline int lp_ldi_check_tensor_quant(
 static inline int lp_ld_map_hwd_eval_failure(
     int      eval_rc,
     uint32_t required_features,
-    uint32_t available_features)
+    uint32_t available_features,
+    uint32_t missing_dtype_cap)
 {
     if (eval_rc == LP_HWD_RULE_OK) {
         return LITENPU_OK;
@@ -814,7 +815,8 @@ static inline int lp_ld_map_hwd_eval_failure(
     if (eval_rc == LP_HWD_RULE_ERR_EACCES) {
         return LITENPU_ERR_ARENA_TOO_SMALL;
     }
-    if ((required_features & ~available_features) != 0u) {
+    if ((required_features & ~available_features) != 0u ||
+        missing_dtype_cap != 0u) {
         return LITENPU_ERR_HW_CAPS_MISMATCH;
     }
     return LITENPU_ERR_BAD_PACKAGE;

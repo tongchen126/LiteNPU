@@ -2650,9 +2650,9 @@ class TestCapabilityMatrix(unittest.TestCase):
         # pre-P8.S2 values (P8.S2 only adds plan-contract op/wire constants).
         expected_hashes = {
             "compiler/_hw_desc_contract_gen.py":
-                "62abd93423f0bb36d99e6a932771fac603b20e02287231ddde2d6d439f328958",
+                "af0e719b20e85b8b86763871500fd8cdeb397f77a9c5666d28703eac1bd71bfc",
             "driver/include/internal/litenpu_hw_desc_contract_gen.h":
-                "c8581f620497744e8a761ddb9724fc322fcd2c239ed0f47e31fc4be023c79e65",
+                "c1b546d52b819f0a722b14586c23ef64f4353bdf461c8f95b4425ecfa9e8aa8a",
             "compiler/_contract_gen.py":
                 "bb34d0724f725abf394da96bcaf19d6af8f4cd0e1cd100578bdd06823086c14e",
             "driver/include/internal/litenpu_capability_gen.h":
@@ -2701,7 +2701,7 @@ class TestCapabilityMatrix(unittest.TestCase):
         serialized = common.serialize_hw_config_manifest(HardwareConfig(features="FULL"))
         self.assertEqual(list(serialized), field_names)
         self.assertEqual(serialized["features"], "FULL")
-        self.assertEqual(serialized["supported_dtypes"], ["INT8", "UINT8", "INT4", "UINT4"])
+        self.assertEqual(serialized["supported_dtypes"], ["INT8", "UINT8", "INT32", "INT4", "UINT4"])
         for legacy_key in (
             "feature_mask", "dtype_mask", "onchip_arena_kb",
             "vram_bytes_lo", "vram_bytes_hi", "dma_phys_offset_lo", "dma_phys_offset_hi",

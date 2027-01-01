@@ -612,6 +612,11 @@
         1,
         "flags.out_dtype"
       ],
+      "out_is_i32": [
+        "eq",
+        "out_dtype_eff",
+        4
+      ],
       "has_u8": [
         "or",
         [
@@ -892,6 +897,23 @@
           "out_row_stride"
         ],
         "tn"
+      ],
+      "eff_m_out_span_i32": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "eff_m",
+            1
+          ],
+          "out_row_stride"
+        ],
+        [
+          "mul",
+          "tn",
+          4
+        ]
       ],
       "eff_n": [
         "select",
@@ -1448,10 +1470,142 @@
             "error": "EINVAL"
           },
           {
-            "id": "gemm_out_dtype_8bit_or_zero",
+            "id": "gemm_out_dtype_8bit_i32_or_zero",
             "expr": [
-              "dtype_is_out8_or_zero",
-              "flags.out_dtype"
+              "or",
+              [
+                "dtype_is_out8_or_zero",
+                "flags.out_dtype"
+              ],
+              [
+                "eq",
+                "flags.out_dtype",
+                4
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_i32_no_fused_lut",
+            "expr": [
+              "or",
+              [
+                "not",
+                "out_is_i32"
+              ],
+              [
+                "eq",
+                "flags.fused_lut",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_i32_no_per_channel",
+            "expr": [
+              "or",
+              [
+                "not",
+                "out_is_i32"
+              ],
+              [
+                "eq",
+                "flags.per_channel",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_i32_no_spatial_im2col",
+            "expr": [
+              "or",
+              [
+                "not",
+                "out_is_i32"
+              ],
+              [
+                "eq",
+                "flags.spatial_im2col",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_i32_no_reuse_epi",
+            "expr": [
+              "or",
+              [
+                "not",
+                "out_is_i32"
+              ],
+              [
+                "eq",
+                "quant_cfg.reuse_epi",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_i32_no_epi_asym_w_zp",
+            "expr": [
+              "or",
+              [
+                "not",
+                "out_is_i32"
+              ],
+              [
+                "or",
+                [
+                  "ne",
+                  "flags.modifier",
+                  0
+                ],
+                [
+                  "eq",
+                  "flags.asym_w_zp",
+                  0
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_i32_out_row_stride_ge_row_bytes",
+            "expr": [
+              "or",
+              [
+                "not",
+                "out_is_i32"
+              ],
+              [
+                "or",
+                [
+                  "eq",
+                  "flags.accum_out",
+                  0
+                ],
+                [
+                  "or",
+                  [
+                    "le",
+                    "eff_m",
+                    1
+                  ],
+                  [
+                    "ge",
+                    "out_row_stride",
+                    [
+                      "mul",
+                      "tn",
+                      4
+                    ]
+                  ]
+                ]
+              ]
             ],
             "error": "EINVAL"
           },
@@ -1793,7 +1947,14 @@
               [
                 "or",
                 "flags.fused_lut",
-                "flags.asym_w_zp"
+                [
+                  "and",
+                  "flags.asym_w_zp",
+                  [
+                    "not",
+                    "is_w4"
+                  ]
+                ]
               ],
               "has_u8"
             ]
@@ -1845,12 +2006,24 @@
             "offset": "epi_base",
             "span": "gemm_epi_span",
             "align": "dma_b",
-            "when": "flags.accum_out"
+            "when": [
+              "and",
+              "flags.accum_out",
+              [
+                "not",
+                "out_is_i32"
+              ]
+            ]
           },
           "out": {
             "space": "addr_space_cfg.out_space",
             "offset": "out_base",
-            "span": "eff_m_out_span",
+            "span": [
+              "select",
+              "out_is_i32",
+              "eff_m_out_span_i32",
+              "eff_m_out_span"
+            ],
             "align": 1,
             "when": "flags.accum_out"
           },
@@ -2139,12 +2312,24 @@
             "offset": "epi_base",
             "span": "gemm_epi_span",
             "align": "dma_b",
-            "when": "flags.accum_out"
+            "when": [
+              "and",
+              "flags.accum_out",
+              [
+                "not",
+                "out_is_i32"
+              ]
+            ]
           },
           "out": {
             "space": "addr_space_cfg.out_space",
             "offset": "out_base",
-            "span": "eff_m_out_span",
+            "span": [
+              "select",
+              "out_is_i32",
+              "eff_m_out_span_i32",
+              "eff_m_out_span"
+            ],
             "align": 1,
             "when": "flags.accum_out"
           },
@@ -2661,12 +2846,24 @@
             "offset": "epi_base",
             "span": "gemm_epi_span",
             "align": "dma_b",
-            "when": "flags.accum_out"
+            "when": [
+              "and",
+              "flags.accum_out",
+              [
+                "not",
+                "out_is_i32"
+              ]
+            ]
           },
           "out": {
             "space": "addr_space_cfg.out_space",
             "offset": "out_base",
-            "span": "eff_m_out_span",
+            "span": [
+              "select",
+              "out_is_i32",
+              "eff_m_out_span_i32",
+              "eff_m_out_span"
+            ],
             "align": 1,
             "when": "flags.accum_out"
           },

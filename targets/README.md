@@ -31,6 +31,21 @@ python3 targets/rk_xcku5p_litenpu_pcie.py --build --no-compile-gateware --driver
 python3 targets/rk_xcku5p_litenpu_mig_pcie.py --build --no-compile-gateware --driver --output-dir build/rk_pcie_mig
 ```
 
+For LLM/MoE acceleration (RTL Top 1/2: `GEMM` `DType.INT32` direct-out + `CORE_BASE+LOWBIT` feature subset + large URAM288 on-chip scratchpad, omitting `POINTWISE`/`SPATIAL2D`/`TRANSFORMER` units to free CLB area while mapping `onchip_scratchpad_mem` onto UltraScale+ `URAM288` via the default `--scratchpad-ram-style ultra`), build with `deploy/build_hw.py` into `$LITENPU_BUILD_DIR`:
+
+```sh
+source env.sh && litenpu_source_vivado
+python3 deploy/build_hw.py \
+  --target targets/rk_xcku5p_litenpu_mig_pcie.py \
+  --output-dir "${LITENPU_BUILD_DIR}/rk_xcku5p_llm_top12" \
+  --features CORE_BASE+LOWBIT \
+  --onchip-arena-kb 512 \
+  --npu-clk-freq 220e6 \
+  -- --num-cores 2 --simd-k 16 --lanes-n 16
+```
+
+With 2 cores and 256-bit DMA, `--onchip-arena-kb 512` uses `32/64` `URAM288` (`1024 KiB` total on-chip scratchpad) and `--onchip-arena-kb 1024` uses `64/64` `URAM288` (`2048 KiB` total). Both export `LITENPU_FEATURE_MASK = 0x08` (`CORE_BASE | LOWBIT`) and `LITENPU_DTYPE_MASK = 0x72` (`INT8`, `INT32`, `INT4`, `UINT4`) in `csr.csv` and `hw_manifest.json`. If 220 MHz does not close timing on a given Vivado seed/configuration, retry with `--npu-clk-freq 200e6`.
+
 The board runs `sys` at 100 MHz by default. The fixed 32-bit DDR4 interface gives each engine 256-bit native ports. Use multiples of 32 for `--tile-n` and `--tile-k` (default M/N/K: 32/32/32; SIMD_K/LANES_N: 16/16; 128 KiB on-chip arena). Phase 1 CDC XDC constraints are enabled by default when an asynchronous NPU clock is used; pass `--no-cdc-xdc` to disable them. Compile packages against the corresponding `csr.csv`.
 
 The three LiteDRAM targets share `_add_ddr4()` in `rk_xcku5p_litenpu_baremetal.py`: 32-bit DDR4 (`MT40A512M16`, 2 GiB, `l2_size=0`) with the tuned LiteDRAM `ControllerSettings(cmd_buffer_depth=16, cmd_buffer_buffered=False, read_time=128, write_time=64, refresh_postponing=4, with_auto_precharge=True)` matching XC7K70T, plus dedicated 256-bit native LiteDRAM ports for LiteNPU DMA. CPU main memory stays on the 32-bit Wishbone bus for the bare-metal (`vexriscv`/`standard`) and PCIe (cacheless `vexriscv`/`minimal` boot core) targets, matching their XC7K70T counterparts; only the Linux VexRiscvSMP target uses native CPU memory ports.

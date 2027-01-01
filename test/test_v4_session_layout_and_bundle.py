@@ -1428,7 +1428,7 @@ int main(int argc, char **argv)
         ):
             self.assertNotIn(legacy_key, manifest["hw_config"])
         self.assertEqual(
-            manifest["hw_config"]["supported_dtypes"], ["INT8", "UINT8", "INT4", "UINT4"]
+            manifest["hw_config"]["supported_dtypes"], ["INT8", "UINT8", "INT32", "INT4", "UINT4"]
         )
         self.assertEqual(load_hw_config_from_dir(bundle_dir), cfg)
         m_entry = manifest["models"]["mlp_v6"]

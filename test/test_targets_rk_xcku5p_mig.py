@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import csv
 import importlib.util
+import json
 import re
 import shutil
 import subprocess
@@ -22,7 +23,15 @@ import sys
 import unittest
 from pathlib import Path
 
-from litenpu.common import get_build_dir, get_tool_env
+from litenpu.common import (
+    DType,
+    HWFeature,
+    get_build_dir,
+    get_tool_env,
+    load_hw_config_from_dir,
+    serialize_hw_config_manifest,
+)
+from litenpu.deploy.build_hw import build_board_hardware
 
 _REPO_ROOT   = Path(__file__).resolve().parent.parent
 _TARGETS_DIR = _REPO_ROOT / "targets"
@@ -301,6 +310,104 @@ class TestRKXCKU5PMIGPCIETarget(unittest.TestCase):
         self.assertEqual(bases.get("litenpu1"), 0xF0008000)
         self.assertEqual(bases.get("mem_status"), _MEM_STATUS_BANK_BASE)
         self.assertEqual(regions["main_ram"], (0x40000000, 0x40000000))
+
+    def test_03b_llm_top12_lowbit_uram_512_and_1024(self) -> None:
+        expected_feat_mask = int(HWFeature.parse("CORE_BASE+LOWBIT"))
+        expected_dtype_mask = (
+            (1 << int(DType.INT8))
+            | (1 << int(DType.INT32))
+            | (1 << int(DType.INT4))
+            | (1 << int(DType.UINT4))
+        )
+        self.assertEqual(expected_feat_mask, 0x08)
+        self.assertEqual(expected_dtype_mask, 0x72)
+
+        for arena_kb in (512, 1024):
+            with self.subTest(onchip_arena_kb=arena_kb):
+                arena_bytes = arena_kb * 1024
+                expected_words = arena_bytes // 32  # 256-bit (32B) DMA word width
+                out = self._elaborate(
+                    f"llm_top12_lowbit_{arena_kb}k",
+                    "--features", "CORE_BASE+LOWBIT",
+                    "--onchip-arena-kb", str(arena_kb),
+                    "--num-cores", "2",
+                    "--simd-k", "16",
+                    "--lanes-n", "16",
+                    "--npu-clk-freq", "220e6",
+                )
+                consts, bases, _, regions = _parse_csr(out / "csr.csv")
+                self.assertEqual(consts["litenpu_num_cores"], "2")
+                self.assertEqual(bases.get("litenpu1"), 0xF0008000)
+                self.assertEqual(bases.get("mem_status"), _MEM_STATUS_BANK_BASE)
+                self.assertEqual(regions["main_ram"], (0x40000000, 0x40000000))
+
+                for prefix in ("litenpu", "litenpu1"):
+                    self.assertEqual(int(consts[f"{prefix}_feature_mask"], 0), expected_feat_mask)
+                    self.assertEqual(consts[f"{prefix}_features_expr"], "LOWBIT")
+                    self.assertEqual(int(consts[f"{prefix}_dtype_mask"], 0), expected_dtype_mask)
+                    self.assertNotEqual(
+                        int(consts[f"{prefix}_dtype_mask"], 0) & (1 << int(DType.INT32)), 0,
+                        f"{prefix}_dtype_mask must include DType.INT32 bit 4 (0x10)",
+                    )
+                    self.assertEqual(int(consts[f"{prefix}_onchip_arena_kb"], 0), arena_kb)
+                    self.assertEqual(int(consts[f"{prefix}_onchip_arena_bytes"], 0), arena_bytes)
+                    self.assertEqual(consts[f"{prefix}_npu_clk_freq"], "220000000")
+                    self.assertEqual(consts[f"{prefix}_clock_domain"], "npu")
+
+                soc_h = _parse_soc_h(out / "software" / "include" / "generated" / "soc.h")
+                self.assertEqual(int(soc_h["LITENPU_FEATURE_MASK"], 0), expected_feat_mask)
+                self.assertEqual(int(soc_h["LITENPU_DTYPE_MASK"], 0), expected_dtype_mask)
+                self.assertEqual(int(soc_h["LITENPU_ONCHIP_ARENA_KB"], 0), arena_kb)
+                self.assertEqual(int(soc_h["LITENPU_ONCHIP_ARENA_BYTES"], 0), arena_bytes)
+
+                hw_cfg = load_hw_config_from_dir(out)
+                self.assertEqual(hw_cfg.feature_mask, expected_feat_mask)
+                self.assertEqual(hw_cfg.features_expr, "LOWBIT")
+                self.assertEqual(hw_cfg.dtype_mask, expected_dtype_mask)
+                self.assertIn(DType.INT32, hw_cfg.supported_dtypes)
+                self.assertEqual(hw_cfg.onchip_arena_bytes, arena_bytes)
+                self.assertEqual(hw_cfg.onchip_arena_kb, arena_kb)
+                self.assertEqual((hw_cfg.topology_info_word >> 21) & 0x7FF, arena_kb)
+
+                manifest_cfg = serialize_hw_config_manifest(hw_cfg)
+                self.assertEqual(manifest_cfg["features"], "LOWBIT")
+                self.assertEqual(
+                    manifest_cfg["supported_dtypes"], ["INT8", "INT32", "INT4", "UINT4"],
+                )
+                self.assertEqual(manifest_cfg["onchip_arena_bytes"], arena_bytes)
+
+                hw_dir = get_build_dir("test_targets_rk_xcku5p_mig", f"llm_top12_hw_{arena_kb}k")
+                if hw_dir.exists():
+                    shutil.rmtree(hw_dir)
+                build_board_hardware(soc_dir=out, output_dir=hw_dir, print_hints=False)
+                hw_manifest = json.loads((hw_dir / "hw_manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(hw_manifest["hw_config"]["features"], "LOWBIT")
+                self.assertEqual(
+                    hw_manifest["hw_config"]["supported_dtypes"],
+                    ["INT8", "INT32", "INT4", "UINT4"],
+                )
+                self.assertEqual(hw_manifest["hw_config"]["onchip_arena_bytes"], arena_bytes)
+                self.assertEqual(hw_manifest["npu_clk_freq"], 220000000)
+
+                gw = (out / "gateware" / "aliexpress_rk_xcku5p.v").read_text(encoding="utf-8")
+                for mem_name in ("onchip_scratchpad_mem", "onchip_scratchpad_mem_1"):
+                    self.assertIn(
+                        f"// Memory {mem_name}: {expected_words}-words x 256-bit",
+                        gw,
+                    )
+                    self.assertRegex(
+                        gw,
+                        rf'\(\*\s*ram_style\s*=\s*"ultra"\s*\*\)\s*reg\s*\[255:0\]\s*{mem_name}\[0:{expected_words - 1}\];',
+                    )
+
+                xdc = (out / "gateware" / "aliexpress_rk_xcku5p.xdc").read_text(encoding="utf-8")
+                for token in (
+                    "create_clock -name clk200_p -period 5.0 [get_ports clk200_p]",
+                    "set_max_delay",
+                    "set_bus_skew",
+                    "set_clock_groups -quiet -group [get_clocks -quiet -of [get_nets -quiet pcie_clk]]",
+                ):
+                    self.assertIn(token, xdc)
 
     def test_04_no_absolute_paths_in_new_files(self) -> None:
         path_like = re.compile(r"(?<![\w:])/(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+")

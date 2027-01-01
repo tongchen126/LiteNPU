@@ -172,10 +172,10 @@ class TestHWFeaturesAndGating(unittest.TestCase):
             with self.assertRaises(ValueError):
                 HWFeature.parse(bad)
 
-        self.assertEqual(HardwareConfig(features="CORE_BASE").supported_dtypes, (DType.INT8,))
-        self.assertEqual(HardwareConfig(features="CNN").supported_dtypes, (DType.INT8, DType.UINT8))
+        self.assertEqual(HardwareConfig(features="CORE_BASE").supported_dtypes, (DType.INT8, DType.INT32))
+        self.assertEqual(HardwareConfig(features="CNN").supported_dtypes, (DType.INT8, DType.UINT8, DType.INT32))
         cfg_full = HardwareConfig(features="FULL")
-        self.assertEqual(cfg_full.supported_dtypes, (DType.INT8, DType.UINT8, DType.INT4, DType.UINT4))
+        self.assertEqual(cfg_full.supported_dtypes, (DType.INT8, DType.UINT8, DType.INT32, DType.INT4, DType.UINT4))
         self.assertTrue(is_w4_double_k(cfg_full))
 
         # Verify `csr.csv`, `hw_manifest.json`, and `bundle_manifest.json` round-trip loading.
@@ -471,7 +471,7 @@ class TestHWFeaturesAndGating(unittest.TestCase):
         }))
         self.assertEqual(partial.tile_m, 8)
         self.assertEqual(partial.features, HWFeature.CORE_BASE)
-        self.assertEqual(partial.supported_dtypes, (DType.INT8,))
+        self.assertEqual(partial.supported_dtypes, (DType.INT8, DType.INT32))
         self.assertEqual(partial.tile_n, HardwareConfig().tile_n)
 
         # Legacy manifest aliases preserve their prior precedence and defaults.
@@ -486,7 +486,7 @@ class TestHWFeaturesAndGating(unittest.TestCase):
             "unknown_legacy_key": "ignored",
         }))
         self.assertEqual(legacy.features, HWFeature.CNN)
-        self.assertEqual(legacy.supported_dtypes, (DType.INT8, DType.UINT8))
+        self.assertEqual(legacy.supported_dtypes, (DType.INT8, DType.UINT8, DType.INT32))
         self.assertEqual(legacy.onchip_arena_bytes, 32 * 1024)
         self.assertEqual(legacy.vram_bytes, 0x240000000)
         self.assertEqual(legacy.dma_phys_offset, 0x390000000)
@@ -498,7 +498,7 @@ class TestHWFeaturesAndGating(unittest.TestCase):
             "features": "FULL", "feature_mask": int(HWFeature.CORE_BASE),
         }))
         self.assertEqual(legacy_prec.features, HWFeature.CORE_BASE)
-        self.assertEqual(legacy_prec.supported_dtypes, (DType.INT8,))
+        self.assertEqual(legacy_prec.supported_dtypes, (DType.INT8, DType.INT32))
         dm_cnn = load_hw_config_from_dir(write_manifest("manifest_dtype_only_cnn", {
             "dtype_mask": int(HardwareConfig(features="CNN").dtype_mask),
         }))

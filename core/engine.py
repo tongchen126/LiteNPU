@@ -909,6 +909,7 @@ class TileEngine(LiteXModule):
         has_spatial2d        = HWFeature.SPATIAL2D in cfg.features
         has_transformer      = HWFeature.TRANSFORMER in cfg.features
         has_lowbit           = HWFeature.LOWBIT in cfg.features
+        has_out_i32          = (int(cfg.dtype_mask) & (1 << int(DType.INT32))) != 0
         double_k_4b          = has_lowbit and is_w4_double_k(cfg)
         lowbit_geom_ok       = double_k_4b or ((w_step_bits // 2) >= cfg.dma_bus_width and (cfg.tile_k % 2) == 0)
         has_wzp              = has_pointwise or has_lowbit
@@ -916,6 +917,7 @@ class TileEngine(LiteXModule):
         self.has_spatial2d   = has_spatial2d
         self.has_transformer = has_transformer
         self.has_lowbit      = has_lowbit
+        self.has_out_i32     = has_out_i32
         self.double_k_4b     = double_k_4b
 
         addr_bits  = cfg.phys_addr_width
@@ -976,7 +978,11 @@ class TileEngine(LiteXModule):
         self.drain_lanes = drain_lanes
         self.pe          = ResetInserter()(SIMDPEArray(simd_k=sk, lanes_n=ln, tag_width=tag_bits))
         self.accum       = TileAccumulator(tile_m=tm, tile_n=tn, lanes_n=ln)
-        self.packer      = OutputWordPacker(dma_bus_width=dw, drain_lanes=drain_lanes)
+        self.packer      = OutputWordPacker(
+            dma_bus_width = dw,
+            drain_lanes   = drain_lanes,
+            enable_i32    = has_out_i32,
+        )
 
         self.epilogues = []
         for d in range(drain_lanes):
@@ -1118,6 +1124,7 @@ class TileEngine(LiteXModule):
         run_in_u8          = Signal(reset_less=True)
         run_w_u8           = Signal(reset_less=True)
         run_out_u8         = Signal(reset_less=True)
+        run_out_is_i32     = Signal(reset_less=True)
         run_w_4b           = Signal(reset_less=True)
         run_w_u4           = Signal(reset_less=True)
         run_grp_quant      = Signal(reset_less=True)
@@ -1378,6 +1385,7 @@ class TileEngine(LiteXModule):
         in_is_u8       = Signal()
         w_is_u8        = Signal()
         out_is_u8      = Signal()
+        out_is_i32     = Signal()
         w_is_i4        = Signal()
         w_is_u4        = Signal()
         w_is_4b        = Signal()
@@ -1556,10 +1564,11 @@ class TileEngine(LiteXModule):
             op_mode.eq(eff_op_mode),
             is_gemm.eq(op_mode == int(HWOpMode.GEMM)),
             is_mat_op.eq(is_gemm | is_bmm_op),
+            out_is_i32.eq((eff_out_dtype == int(DType.INT32)) if has_out_i32 else 0),
             in_ptr_used.eq(~(is_dma_op & (eff_window_cfg[0:8] == int(DMAOpSubMode.FILL_CONST)))),
             w_ptr_used.eq(is_gemm | is_dw_op | (is_bmm_op & eff_fused_lut)),
             epi_ptr_used.eq(
-                ((is_mat_op | is_sp_reduce) & eff_accum_out & ~pool_byp_pre) |
+                ((is_mat_op | is_sp_reduce) & eff_accum_out & ~pool_byp_pre & ~(is_gemm & out_is_i32)) |
                 is_add_op | is_mul_op | is_norm_op
             ),
             out_ptr_used.eq(((is_mat_op | is_sp_reduce) & eff_accum_out) | is_pw_op | is_dma_op | is_trans_op | is_norm_op),
@@ -2341,6 +2350,20 @@ class TileEngine(LiteXModule):
         else:
             self.comb += gemm_mod_ok.eq(~eff_modifier_flag)
 
+        gemm_i32_ok = Signal()
+        if has_out_i32:
+            self.comb += gemm_i32_ok.eq(
+                (eff_out_dtype == int(DType.INT32)) &
+                ~eff_fused_lut &
+                ~eff_per_channel &
+                ~eff_spatial_im2col &
+                ~eff_reuse_epi &
+                ~(eff_asym_w_zp & ~eff_modifier_flag) &
+                (~eff_accum_out | (start_effm <= 1) | (eff_out_row_stride >= (tn * 4)))
+            )
+        else:
+            self.comb += gemm_i32_ok.eq(0)
+
         if has_pointwise:
             out_dt_val   = Signal(4)
             out_dt_eff   = Signal(4)
@@ -2383,7 +2406,7 @@ class TileEngine(LiteXModule):
                     ((in_dt_mask  & cfg.dtype_mask) != 0) &
                     ((w_dt_mask   & cfg.dtype_mask) != 0) &
                     ((out_dt_mask & cfg.dtype_mask) != 0) &
-                    in_dt_8b & w_dt_gemm_ok & out_dt_8b
+                    in_dt_8b & w_dt_gemm_ok & (out_dt_8b | gemm_i32_ok)
                 ),
                 norm_dtype_ok.eq(
                     ((in_dt_mask  & cfg.dtype_mask) != 0) &
@@ -2395,11 +2418,11 @@ class TileEngine(LiteXModule):
                 If(is_gemm,
                     raw_cfg_ok.eq(gemm_cfg_ok),
                 ).Elif(is_sp_reduce,
-                    raw_cfg_ok.eq(sp_reduce_ok),
+                    raw_cfg_ok.eq(sp_reduce_ok & ~out_is_i32),
                 ).Elif(is_pw_op,
-                    raw_cfg_ok.eq(self.pointwise.cfg_ok),
+                    raw_cfg_ok.eq(self.pointwise.cfg_ok & ~out_is_i32),
                 ).Elif(is_dma_op,
-                    raw_cfg_ok.eq(self.dma_ops.cfg_ok & ~eff_spatial_im2col),
+                    raw_cfg_ok.eq(self.dma_ops.cfg_ok & ~eff_spatial_im2col & ~out_is_i32),
                 ).Elif(is_trans_op,
                     raw_cfg_ok.eq(trans_op_ok),
                 ).Elif(is_bmm_op,
@@ -2437,7 +2460,7 @@ class TileEngine(LiteXModule):
                     ((w_dt_mask  & cfg.dtype_mask) != 0) &
                     (eff_in_dtype == int(DType.INT8)) &
                     w_gemm_no_pw &
-                    ((eff_out_dtype == 0) | (eff_out_dtype == int(DType.INT8))) &
+                    ((eff_out_dtype == 0) | (eff_out_dtype == int(DType.INT8)) | gemm_i32_ok) &
                     ~eff_fused_lut &
                     asym_no_pw_ok &
                     gemm_mod_ok
@@ -2451,7 +2474,7 @@ class TileEngine(LiteXModule):
                 If(is_gemm,
                     raw_cfg_ok.eq(k_ok & m_ok & gemm_dt_no_pw & gemm_im2col_ok),
                 ).Elif(is_sp_reduce,
-                    raw_cfg_ok.eq(sp_reduce_ok),
+                    raw_cfg_ok.eq(sp_reduce_ok & ~out_is_i32),
                 ).Elif(is_trans_op,
                     raw_cfg_ok.eq(trans_op_ok),
                 ).Elif(is_bmm_op,
@@ -2868,7 +2891,7 @@ class TileEngine(LiteXModule):
 
         if has_pointwise:
             mat_idle_start = [
-                If(run_accum_out & ~run_can_reuse_epi,
+                If(run_accum_out & ~run_can_reuse_epi & (~run_out_is_i32 if has_out_i32 else 1),
                     NextState("ISSUE_EPI_CMD"),
                 ).Elif(run_accum_out & run_fused_lut & ~run_can_reuse_lut,
                     NextState("ISSUE_LUT_CMD"),
@@ -2878,7 +2901,7 @@ class TileEngine(LiteXModule):
             ]
         else:
             mat_idle_start = [
-                If(run_accum_out & ~run_can_reuse_epi,
+                If(run_accum_out & ~run_can_reuse_epi & (~run_out_is_i32 if has_out_i32 else 1),
                     NextState("ISSUE_EPI_CMD"),
                 ).Else(
                     *direct_first_act,
@@ -3550,7 +3573,11 @@ class TileEngine(LiteXModule):
             *act_issue_dma_cmd(
                 gemm_wr_cmd,
                 base       = run_out_base,
-                row_bytes  = tn,
+                row_bytes  = (
+                    Mux(run_out_is_i32, Constant(tn * 4, 32), Constant(tn, 32))
+                    if has_out_i32 else
+                    tn
+                ),
                 num_rows   = eff_m,
                 row_stride = run_out_row_stride,
                 onchip     = run_out_onchip,
@@ -3568,12 +3595,14 @@ class TileEngine(LiteXModule):
 
         epi_out_valid = Signal()
         epi_out_last  = Signal()
+        epi_8b_valid  = Mux(run_fused_lut, s5_valid, epi_source_valid) if has_pointwise else epi_source_valid
+        epi_8b_last   = Mux(run_fused_lut, s5_last,  epi_source_last)  if has_pointwise else epi_source_last
         self.comb += [
             in_gemm_drain.eq(in_gemm_drain_r),
             in_pw_drain.eq(self.pointwise.in_pw_drain_o if has_pointwise else 0),
             in_any_epi_drain.eq(in_gemm_drain | in_pw_drain),
-            gemm_out_ready.eq(in_gemm_drain & (~self.packer.wr_valid | cp_wr_data.ready)),
-            pack_sink_rdy.eq(in_any_epi_drain & (~self.packer.wr_valid | cp_wr_data.ready)),
+            gemm_out_ready.eq(in_gemm_drain & self.packer.push_ready),
+            pack_sink_rdy.eq(in_any_epi_drain & self.packer.push_ready),
             s5_ce.eq(~s5_valid | pack_sink_rdy),
             epi_source_ready.eq(
                 Mux(run_fused_lut, in_any_epi_drain & s5_ce, pack_sink_rdy)
@@ -3583,9 +3612,13 @@ class TileEngine(LiteXModule):
             epi_sink_ready.eq(self.epilogues[0].sink.ready),
             epi_source_valid.eq(self.epilogues[0].source.valid),
             epi_source_last.eq(self.epilogues[0].source.last),
-            epi_out_valid.eq(Mux(run_fused_lut, s5_valid, epi_source_valid) if has_pointwise else epi_source_valid),
-            epi_out_last.eq(Mux(run_fused_lut, s5_last, epi_source_last)    if has_pointwise else epi_source_last),
-            dr0_ce.eq(~dr0_valid | epi_sink_ready),
+            epi_out_valid.eq(Mux(run_out_is_i32, dr_rd_valid, epi_8b_valid) if has_out_i32 else epi_8b_valid),
+            epi_out_last.eq(Mux(run_out_is_i32, dr_rd_last, epi_8b_last)    if has_out_i32 else epi_8b_last),
+            dr0_ce.eq(
+                Mux(run_out_is_i32, ~dr_rd_valid | gemm_out_ready, ~dr0_valid | epi_sink_ready)
+                if has_out_i32 else
+                (~dr0_valid | epi_sink_ready)
+            ),
             dr0_src_last.eq((out_m == (eff_m - 1)) & (out_n_vec == (n_vecs - 1))),
             dr0_feed_avail.eq(
                 Mux(in_pw_drain, self.pointwise.epi_feed_avail_o, dr_s1_valid)
@@ -3599,6 +3632,11 @@ class TileEngine(LiteXModule):
             ),
             epi_sink_last.eq(dr0_last),
             self.packer.wr_ready.eq(cp_wr_data.ready),
+            self.packer.mode_i32.eq((in_gemm_drain & run_out_is_i32) if has_out_i32 else 0),
+            *[
+                self.packer.in_words[d].eq(dr_rd_acc[d] if has_out_i32 else 0)
+                for d in range(drain_lanes)
+            ],
             cp_wr_data.data.eq(self.packer.wr_data),
             cp_wr_data.last.eq(self.packer.wr_last),
         ]
@@ -3691,7 +3729,9 @@ class TileEngine(LiteXModule):
 
         for d in range(drain_lanes):
             self.comb += [
-                self.epilogues[d].sink.valid.eq(in_any_epi_drain & dr0_valid),
+                self.epilogues[d].sink.valid.eq(
+                    in_any_epi_drain & dr0_valid & (~run_out_is_i32 if has_out_i32 else 1)
+                ),
                 self.epilogues[d].sink.last.eq(epi_sink_last),
                 self.epilogues[d].source.ready.eq(epi_source_ready),
             ]
@@ -3876,6 +3916,7 @@ class TileEngine(LiteXModule):
                     run_in_u8.eq(in_is_u8),
                     run_w_u8.eq(w_is_u8),
                     run_out_u8.eq(out_is_u8),
+                    run_out_is_i32.eq(out_is_i32 if has_out_i32 else 0),
                     run_w_4b.eq(w_is_4b),
                     run_w_u4.eq(w_is_u4),
                     run_grp_quant.eq(is_grp_quant),
