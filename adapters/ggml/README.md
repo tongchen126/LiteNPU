@@ -18,8 +18,8 @@
 - **Supported `GGML_OP_MUL_MAT` Path**:
   - Claims 2D contiguous `GGML_OP_MUL_MAT` on `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, and `Q8_0` weights (`src[1]` = `F32`, `dst` = `F32`). Rare/unquantized types (`F16`, `BF16`, `F32`, `IQ2_XXS`, etc.) and 3D/4D batched attention matmuls cleanly return `false` to `ggml-cpu`.
   - Repacks GGUF weights at load time (`set_tensor`) via `adapters/common/litenpu_w4_repack.{h,c}` with per-device N-sharding across `num_cores`.
-  - Uses per-device `M-tier` (`M in {1, 8, 16, 32}`) plan caching via `litenpu_gemm_build_pkg()` and `litenpu_model_load_buffer_shared()` (1x VRAM weight BO shared across all tiers, 0 extra VRAM), preferring `INT32` direct output with automatic `INT8` fallback on legacy bitstreams.
-  - Submits multi-core shards concurrently in one call via `litenpu_run_parallel_group()`.
+  - Uses a per-device shape-keyed external-weight (`has_external_weights=1`) template cache across `M in {1, 4, 8, 16, 32, 64, 128, 256, 512}` via `litenpu_gemm_build_pkg()` and `litenpu_model_load_buffer_shared()` (1x VRAM weight BO shared across all tiers with automatic tier step-down on tight VRAM/plan bounds, zero-VRAM host-backed activations, and a shared `x_i8` input BO across shards), preferring `INT32` direct output with automatic `INT8` fallback on legacy bitstreams.
+  - Submits multi-core shards concurrently via `litenpu_context_run_batch_ext()` over a persistent per-device worker pool.
 
 ## Stage 2 MoE Heterogeneous Engine (WP6B + WP6C)
 
@@ -60,6 +60,7 @@ cmake --build "${LITENPU_BUILD_DIR}/ggml_litenpu_cmake" -j
 
 | Variable | Description |
 |---|---|
+| `GGML_BACKEND_PATH` | **Required by upstream `llama.cpp` dynamic loader**: path to `libggml-litenpu.so` (e.g. `${LITENPU_BUILD_DIR}/ggml_litenpu_prod/libggml-litenpu.so`) |
 | `LITENPU_HW_URI` | Comma-separated device URIs (e.g. `npu://0`, `npu://0,npu://1`, or `mock://2,mock://2`) |
 | `LITENPU_DEVICE_URI` | Fallback comma-separated device URIs when `LITENPU_HW_URI` is unset |
 | `LITENPU_GGML_OFFLOAD_LM_HEAD` | Set to `1` to allow offloading `output.weight` / `lm_head` to `LiteNPU<i>` (default `0`, Host-pinned) |
@@ -77,18 +78,20 @@ cmake --build "${LITENPU_BUILD_DIR}/ggml_litenpu_cmake" -j
 
 ```bash
 LD_LIBRARY_PATH="${LITENPU_BUILD_DIR}/driver_prod:${LITENPU_BUILD_DIR}/ggml_litenpu_prod:${LLAMA_CPP_DIR}/build/bin" \
+GGML_BACKEND_PATH="${LITENPU_BUILD_DIR}/ggml_litenpu_prod/libggml-litenpu.so" \
 LITENPU_HW_URI="npu://0" \
-"${LLAMA_CPP_DIR}/build/bin/llama-cli" -m model.gguf -ngl 99 --cpu-moe -p "Hello"
+"${LLAMA_CPP_DIR}/build/bin/llama-cli" -m model.gguf -ngl 99 --fit off -nkvo --cpu-moe -p "Hello"
 ```
 
 ### Stage 2 / Stage 6 Single-Card Dynamic Slab MoE (`-ot "exps=LiteNPU0_MoE"`)
 
 ```bash
 LD_LIBRARY_PATH="${LITENPU_BUILD_DIR}/driver_prod:${LITENPU_BUILD_DIR}/ggml_litenpu_prod:${LLAMA_CPP_DIR}/build/bin" \
+GGML_BACKEND_PATH="${LITENPU_BUILD_DIR}/ggml_litenpu_prod/libggml-litenpu.so" \
 LITENPU_HW_URI="npu://0" \
 LITENPU_MOE_SCHED_MODE="additive" \
 LITENPU_MOE_STATS="1" \
-"${LLAMA_CPP_DIR}/build/bin/llama-cli" -m moe_model.gguf -ngl 99 \
+"${LLAMA_CPP_DIR}/build/bin/llama-cli" -m moe_model.gguf -ngl 99 --fit off -nkvo \
     -ot "exps=LiteNPU0_MoE" -p "Explain Mixture-of-Experts."
 ```
 
@@ -96,11 +99,12 @@ LITENPU_MOE_STATS="1" \
 
 ```bash
 LD_LIBRARY_PATH="${LITENPU_BUILD_DIR}/driver_prod:${LITENPU_BUILD_DIR}/ggml_litenpu_prod:${LLAMA_CPP_DIR}/build/bin" \
+GGML_BACKEND_PATH="${LITENPU_BUILD_DIR}/ggml_litenpu_prod/libggml-litenpu.so" \
 LITENPU_HW_URI="npu://0,npu://1" \
 LITENPU_MOE_SCHED_MODE="auto" \
-"${LLAMA_CPP_DIR}/build/bin/llama-cli" -m moe_model.gguf -ngl 99 -sm layer -ts 1,1 \
-    -ot "blk\.([0-9]|1[0-5])\.ffn_.*_exps=LiteNPU0_MoE" \
-    -ot "blk\.(1[6-9]|2[0-9]|3[0-1])\.ffn_.*_exps=LiteNPU1_MoE" \
+"${LLAMA_CPP_DIR}/build/bin/llama-cli" -m moe_model.gguf -ngl 99 --fit off -nkvo -sm layer -ts 1,1 \
+    -ot "blk\.([0-9]|1[0-6])\.ffn_.*_exps=LiteNPU0_MoE" \
+    -ot "blk\.(1[7-9]|2[0-9]|3[0-1])\.ffn_.*_exps=LiteNPU1_MoE" \
     -p "Hello"
 ```
 

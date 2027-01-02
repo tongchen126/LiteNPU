@@ -643,3 +643,221 @@ array were doubled, the tested 16×2 LiteDRAM memory path is only 4.0 GB/s
 unless the MIG DDR4-2666 path (10.66 GB/s) or further memory optimization is
 used. A build attempt of this configuration should first target `<100%` LUT
 and DSP utilization before benchmark qualification.
+
+## 10. `llama.cpp` (`libggml-litenpu.so` + `software/llamacpp/`) Performance & ONNX Comparison
+
+End-to-end GGUF inference measurements for the LiteNPU `llama.cpp` GGML backend
+(`libggml-litenpu.so`), pure-stdlib launchers (`software/llamacpp/{chat,serve}.py`),
+and benchmark harness (`bench/llamacpp_llm/cli.py`) on the live RK-XCKU5P card,
+compared directly against the §1–§8 ONNX/ORT stack.
+
+- **Measurement date:** 2027-01-02
+- **Hardware build:** `build/rk_xcku5p_llm_top12/fpga.bit`
+- **Plugin:** `build/ggml_litenpu_prod/libggml-litenpu.so` (upstream `llama.cpp`, `ggml 1.4.0`, commit `2836c22`, default `-ub 512`)
+- **Benchmark tool:** `bench/llamacpp_llm/cli.py` + `llama-bench` + `software/llamacpp/serve.py`
+- **Raw results:** `build/llamacpp_verify/final_post_r2_summary.md`, `build/llamacpp_verify/final_post_r2_results.json`, `build/llamacpp_verify/cpu_bench_dense.json`, `build/llamacpp_verify/cpu_bench_olmoe.json`
+- **Hygiene & verification:** `57/57` unit tests passed; every live benchmark and
+  server run completed with **`failed_jobs=0`**, **`watchdog_resets=0`**, and
+  clean post-shutdown VRAM reclamation (`0.125 MiB <= 0.5 MiB`).
+
+### 10.1 Environment & Hardware Build
+
+| Item | Value |
+|---|---|
+| Board / FPGA | AliExpress RK-XCKU5P (`XCKU5P-FFVB676-2-I`), PCIe Gen3 x4 (`07:00.0`) |
+| Bitstream | `build/rk_xcku5p_llm_top12/fpga.bit` (`litenpu_npu.ko`, `npu://0`) |
+| Clocks | **220 MHz** NPU (`npu_clk_hz=220000000`), 100 MHz system clock |
+| Feature mask / dtypes | `feature_mask=0x08` (`CORE_BASE+LOWBIT`), `dtype_mask=0x72` (`INT8`, `INT32` direct-out, `INT4`, `UINT4`) |
+| Geometry & on-chip SRAM | 2 cores, tile 32×32×32, SIMD-K=16, LANES-N=16, DMA 256-bit, **512 KiB/core URAM288** (1,024 KiB total arena) |
+| Device memory | 2 GiB device-local VRAM (MIG DDR4-2666, 32-bit, `vram_bytes=2147483648`) |
+| Host CPU | AMD Ryzen 9 3900X (12 cores / 24 threads) |
+| Runtime & tooling | Upstream `llama.cpp` (`ggml 1.4.0`, commit `2836c22`), `libggml-litenpu.so`, `software/llamacpp/{chat,serve}.py`, `bench/llamacpp_llm/cli.py` |
+
+**Architectural differences vs the §1–§8 ONNX build (`build/demo_pcie_mig_xcku5p_16_2_FULL_220M`):**
+
+- The ONNX bitstream uses `feature_mask=0x0F` (`FULL`, 128 KiB/core arena),
+  whereas `rk_xcku5p_llm_top12` uses `feature_mask=0x08` (`CORE_BASE+LOWBIT`,
+  512 KiB/core URAM288). Because `POINTWISE` and `COPY2D` are omitted from
+  `CORE_BASE+LOWBIT`, activations stream directly from DDR4 rather than staging
+  through on-chip copy/pointwise paths.
+- In exchange, the `llama.cpp` backend activates `INT32` direct-out accumulation,
+  dynamic `M`-tier scheduling up to `M=512` (zero `-ub` workarounds; default
+  `-ub 512`), shape-keyed dispatch templates, zero-VRAM host activations and KV
+  cache (`-nkvo 1`), and the host-backed `LiteNPU<i>_MoE` VRAM LRU expert slab
+  cache for sparse MoE models exceeding 2 GiB VRAM.
+
+### 10.2 Full `<10B` GGUF Benchmark Matrix (`llama-bench`, default `-ub 512`, `failed_jobs=0`)
+
+All LiteNPU runs used `llama-bench -nkvo 1 -p 512 -n 64 -r 2` with default
+`-ub 512`. Every run finished with `failed_jobs=0`, `watchdog_resets=0`, and
+`0.125 MiB` residual VRAM after exit.
+
+| Model (`Q4_K_M`) | Params / File Size | Config Flags | `pp512` (tok/s) | `tg64` (tok/s) | Peak VRAM (MiB) | H2C / C2H (MB) | NPU Busy Avg (s) | Stall `[c0, c1]` | Completed Jobs | Failed Jobs |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `qwen2.5-0.5b-instruct`\* | 0.63B / 463 MiB | `-ngl 99 -t 12` | 306.90 ± 8.82 | 30.19 ± 0.18 | 100.98 | 406.8 / 148.0 | 4.23 | 44.2% / 44.2% | 9,504 | 0 |
+| `Qwen3-0.6B` | 0.60B / 373 MiB | `-ngl 99 -t 4` | **94.14 ± 0.08** | **9.42 ± 0.04** | 305.59 | 1,200.1 / 2,247.5 | 15.53 | 48.4% / 48.2% | 51,744 | 0 |
+| `Qwen3-0.6B` | 0.60B / 373 MiB | `-ngl 99 -t 12` | **98.23 ± 0.21** | 8.65 ± 0.15 | 305.59 | 1,201.0 / 2,247.5 | 15.53 | 48.4% / 48.2% | 51,744 | 0 |
+| `Llama-3.2-1B-Instruct` | 1.24B / 763 MiB | `-ngl 99 -t 12` | **54.47 ± 0.04** | **6.02 ± 0.01** | 657.66 | 1,985.3 / 2,396.7 | 36.78 | 52.4% / 52.4% | 29,748 | 0 |
+| `DeepSeek-R1-Distill-Qwen-1.5B` | 1.78B / 1.04 GiB | `-ngl 99 -t 12` | **38.20 ± 0.04** | **4.18 ± 0.05** | 846.18 | 2,790.8 / 4,177.2 | 50.10 | 52.0% / 52.0% | 52,716 | 0 |
+| `qwen2.5-3b-instruct` | 3.40B / 1.95 GiB | `-ngl 99 -t 12` | **18.48 ± 0.04** | **2.22 ± 0.00** | 1,743.40 | 5,343.7 / 6,726.8 | 109.07 | 53.2% / 53.2% | 67,788 | 0 |
+| `Qwen3-4B` (manual split) | 4.02B / 2.32 GiB | `-ngl 28 -t 12` | **18.89 ± 0.03** | **2.23 ± 0.01** | 1,719.86 | 5,001.1 / 5,389.1 | 104.52 | 52.9% / 52.9% | 50,832 | 0 |
+| `Qwen3-4B` (auto-fit) | 4.02B / 2.32 GiB | `-ngl 99 -fitt 128 -t 12` | 16.59 ± 0.02 | 1.99 ± 0.00 | 2,001.99 | 9,714.9 / 6,396.2 | 122.06 | 52.9% / 52.9% | 58,446 | 0 |
+| `OLMoE-1B-7B` (`--cpu-moe`) | 6.92B (A1.7B) / 3.92 GiB | `-ngl 99 -ncmoe 16 -t 12` | 126.00 ± 0.29 | 13.81 ± 0.13 | 178.28 | 622.0 / 872.9 | 9.75 | 49.7% / 49.7% | 16,896 | 0 |
+| `OLMoE-1B-7B` (`LiteNPU0_MoE additive`) | 6.92B (A1.7B) / 3.92 GiB | `-ngl 99 -ot exps=LiteNPU0_MoE` | **86.84 ± 0.86** | **9.37 ± 0.05** | 1,804.96 | 4,907.5 / 1,900.7 | 18.01 | 49.5% / 49.6% | 31,200 | 0 |
+| `OLMoE-1B-7B` (`LiteNPU0_MoE npu_first`) | 6.92B (A1.7B) / 3.92 GiB | `-ngl 99 -ot exps=LiteNPU0_MoE` | 26.73 ± 0.24 | 6.86 ± 0.12 | 1,903.80 | 18,189.6 / 4,385.1 | 38.02 | 50.5% / 50.5% | 46,950 | 0 |
+
+\* **`qwen2.5-0.5b-instruct-q4_k_m.gguf` caveat:** `hidden_size = 896` is not
+divisible by `QK_K = 256`, so `llama-quantize` stored 132/168 (78.6%) decoder
+weight tensors as `Q5_0`, which fall back to host CPU; only 21.4% of decoder
+weights (`100.98 MiB` VRAM) execute on LiteNPU.
+
+**`OLMoE-1B-7B` `LITENPU_MOE_STATS=1` telemetry (`llama-bench`):**
+
+- `additive`: `slots=787 (per_layer=16, pp=2)`, `decode_hits=22,717/49,608 (45.8%)`,
+  `npu_exp=11,476`, `cpu_exp=38,132`, `decode_pcie_bytes=0`, `prefill_hits=258/444`,
+  `pp_loads=0`, `vram_peak=1,804.96 / 2,048.00 MiB`, `failed_jobs=0`.
+- `npu_first`: `slots=787 (per_layer=16, pp=2)`, `decode_hits=32,058/49,608 (64.6%)`,
+  `npu_exp=32,058`, `cpu_exp=17,550`, `decode_pcie_bytes=0`, `prefill_hits=1,440/7,452`,
+  `pp_loads=0`, `vram_peak=1,903.80 / 2,048.00 MiB`, `failed_jobs=0`.
+
+**Pure host CPU reference (`llama-bench -ngl 0`, AMD Ryzen 9 3900X):**
+
+| Model (`Q4_K_M`) | Threads | CPU `pp512` (tok/s) | CPU `tg64` (tok/s) | Source |
+|---|---:|---:|---:|---|
+| `Qwen3-0.6B` | `-t 4` | 380.04 ± 2.18 | 70.19 ± 0.07 | `build/llamacpp_verify/cpu_bench_dense.json` |
+| `Qwen3-0.6B` | `-t 12` | 883.94 ± 1.75 | 68.82 ± 0.09 | `build/llamacpp_verify/cpu_bench_dense.json` |
+| `Llama-3.2-1B-Instruct` | `-t 4` | 207.18 ± 0.08 | 38.23 ± 0.10 | `build/llamacpp_verify/cpu_bench_dense.json` |
+| `Llama-3.2-1B-Instruct` | `-t 12` | 521.87 ± 2.24 | 38.46 ± 0.11 | `build/llamacpp_verify/cpu_bench_dense.json` |
+| `OLMoE-1B-7B-0125-Instruct` | `-t 4` | 137.86 ± 0.64 | 30.74 ± 0.04 | `build/llamacpp_verify/cpu_bench_olmoe.json` |
+| `OLMoE-1B-7B-0125-Instruct` | `-t 12` | 325.33 ± 0.31 | 30.15 ± 0.01 | `build/llamacpp_verify/cpu_bench_olmoe.json` |
+
+### 10.3 Head-to-Head Comparison: `llama.cpp` vs ONNX/ORT (§1)
+
+Both stacks ran on the same RK-XCKU5P card at 220 MHz MIG DDR4-2666 (2 cores,
+2 GiB VRAM). ONNX (§1) used `software/llm/serve_llm.py` over ORT (serialized
+requests), while `llama.cpp` used `libggml-litenpu.so` + `software/llamacpp/serve.py`
+with continuous batching (`-np N`).
+
+| Model | Stack | Prefill@512 (tok/s) | Single Decode (tok/s) | 512p+64 HTTP Ref (Prefill / TTFT / Dec) | `C=4` Aggregate (tok/s) | VRAM Loaded / Peak (MiB) | Notes |
+|---|---|---:|---:|---|---:|---:|---|
+| `Qwen3-0.6B` | ONNX (`§1`) | 108.0 | 9.77 (fit) | 108.4 / 0.56s (short) / 8.55 | 9.55 | 242.5 | Serialized (`C=4 ≈ 1.0× C=1`) |
+| `Qwen3-0.6B` | `llama.cpp` (`-t 4`) | 94.1 (98.2 @ `-t 12`) | 9.42 (`tg64`) | 87.5 / 6.18s (525p) / **9.08** | **21.35 (2.24× ONNX)** | 266.4 / 305.6 | Scales to **33.19 tok/s @ C=16** (`3.99×`) |
+| `Llama-3.2-1B` | ONNX (`§1`) | 54.3 | 5.63 (fit) | 55.1 / 1.26s (short) / 5.87 | 5.14 | 528.3 | Serialized (`C=4 ≈ 1.04× C=1`) |
+| `Llama-3.2-1B` | `llama.cpp` | **54.5** | **6.02** (`tg64`) | 51.0 / 10.73s (552p) / 5.67 | **11.09 (2.16× ONNX)** | 601.2 / 657.7 | Scales to **14.68 tok/s @ C=8** (`3.05×`) |
+| `DeepSeek-R1-1.5B` | ONNX (`§1`) | 40.3 | 4.83 (fit) | 40.3 / 2.04s (short) / 5.09 | 4.56 | 714.6 | Serialized (`C=4 ≈ 1.04× C=1`) |
+| `DeepSeek-R1-1.5B` | `llama.cpp` | 38.2 | 4.18 (`tg64`) | 36.0 / 14.82s (521p) / 4.21 | **8.80 (1.93× ONNX)** | 801.2 / 846.2 | Scales to **11.97 tok/s @ C=8** (`3.18×`) |
+| `Qwen2.5-0.5B`\* | ONNX (`§1`) | 119.2 | 10.55 (fit) | 124.4 / 0.55s (short) / 9.64 | 9.80 | 198.6 | 100% NPU decoder linear ops |
+| `Qwen2.5-0.5B`\* | `llama.cpp` | 306.9\* | 30.19\* (`tg64`) | — (`llama-bench` only) | — | 101.0\* | \*78.6% `Q5_0` on CPU (`H=896 % 256 != 0`) |
+| `Qwen2.5-3B` | ONNX / `llama.cpp` | N/A / **18.5** | N/A / **2.22** | — | — | N/A / 1,743.4 | Outside ONNX scope; fits 100% VRAM (`-ngl 99`) |
+| `Qwen3-4B` | ONNX / `llama.cpp` | N/A / **18.9** | N/A / **2.23** | — | — | N/A / 1,719.9 | Outside ONNX scope; `-ngl 28` or `-fitt 128` (`2,002 MiB`) |
+| `OLMoE-1B-7B` (MoE) | ONNX / `llama.cpp` | N/A / **86.8** (`add`) | N/A / **9.37** (`add`) | N/A / **71.0 / 6.46s (546p) / 8.92** | N/A / **15.89** | N/A / 1,755.7 / 1,835.0 | MoE unsupported in ONNX; **21.33 tok/s @ C=8** (`2.88×`) |
+
+**Key takeaways:**
+
+1. **Single-stream parity without export/compilation:** On full-NPU dense models,
+   `llama.cpp` delivers **~87–107% of ONNX** single-stream throughput
+   (`Llama-3.2-1B`: `54.5 vs 54.3` pp512, `6.02 vs 5.63` decode; `Qwen3-0.6B`:
+   `98.2 vs 108.0` pp512, `9.08 vs 8.55` 512p+64 HTTP decode; `DeepSeek-R1-1.5B`:
+   `38.2 vs 40.3` pp512, `4.18 vs 4.83` decode) while running raw GGUF files
+   directly with no ONNX export or model compilation step.
+2. **`1.93×–2.24×` higher multi-user throughput at `C=4` (up to `3.99×` at `C=16`):**
+   ONNX `serve_llm.py` serializes requests (`C=4 ≈ C=1`), whereas `llama.cpp`
+   continuous batching drives true `M > 1` batched decode (`21.35 vs 9.55` on
+   `Qwen3-0.6B`, `11.09 vs 5.14` on `Llama-3.2-1B`, `8.80 vs 4.56` on
+   `DeepSeek-R1-1.5B`).
+3. **Expanded model scope on 2 GiB VRAM:** `llama.cpp` unlocks `3B` full-VRAM
+   dense (`Qwen2.5-3B`), `4B` hybrid-split dense (`Qwen3-4B`), and `7B` sparse
+   MoE (`OLMoE-1B-7B` via `LiteNPU0_MoE` slab cache), all previously out of
+   scope for the `<= 2B` ONNX pipeline.
+
+### 10.4 `M > 1` Multi-User Continuous-Batching Decode Scaling (`software/llamacpp/serve.py -np N`)
+
+All HTTP/SSE server benchmarks ran `software/llamacpp/serve.py --host 127.0.0.1 --port 18081 --extra-arg --no-cache-prompt`
+with default `-ub 512`, `max_tokens=64`, `temperature=0`, and unique ~40-token
+prompts per concurrent request.
+
+**`512p+64` HTTP reference (`serve.py`):**
+
+| Model | Server Flags | Startup (s) | Loaded VRAM (MiB) | Prompt Toks | Prefill HTTP (tok/s) | Stream TTFT (s) | Stream Decode (tok/s) | Failed Jobs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `Qwen3-0.6B` | `-t 4 -np 16 -c 16384` | 3.51 | 266.36 | 525 | 87.47 | 6.176 | 9.08 | 0 |
+| `Llama-3.2-1B` | `-np 8 -c 8192` | 5.01 | 601.21 | 552 | 50.99 | 10.727 | 5.67 | 0 |
+| `DeepSeek-R1-1.5B` | `-np 8 -c 8192` | 6.01 | 801.25 | 521 | 35.99 | 14.820 | 4.21 | 0 |
+| `OLMoE-1B-7B` | `--moe-mode auto --moe-sched-mode additive --moe-stats -np 8 -c 8192` | 10.51 | 1,755.74 | 546 | 70.98 | 6.455 | 8.92 | 0 |
+
+**Concurrent decode scaling (`C = 1..16`, `max_tokens=64` per request):**
+
+| Model | `C` | Wall (s) | Comp Toks | Aggregate (tok/s) | Scaling vs `C=1` | Per-Req (tok/s) | NPU Duty Cycle | Stall `[c0, c1]` | H2C / C2H (MB) | Completed Jobs | Failed Jobs |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Qwen3-0.6B` (`-t 4`) | 1 | 7.694 | 64 | 8.32 | 1.00× | 8.32 | 46.1% | 54.5% / 54.1% | 87.1 / 173.0 | 25,088 | 0 |
+| `Qwen3-0.6B` (`-t 4`) | 2 | 9.890 | 128 | 12.94 | 1.56× | 6.47 | 48.1% | 49.7% / 50.1% | 167.0 / 524.8 | 25,480 | 0 |
+| `Qwen3-0.6B` (`-t 4`) | 4 | 11.989 | 256 | 21.35 | 2.57× | 5.34 | 47.0% | 49.1% / 49.4% | 217.4 / 708.1 | 25,872 | 0 |
+| `Qwen3-0.6B` (`-t 4`) | 8 | 18.698 | 512 | 27.38 | 3.29× | 3.42 | 46.2% | 47.2% / 47.6% | 390.2 / 1,417.6 | 27,440 | 0 |
+| `Qwen3-0.6B` (`-t 4`) | 16 | 30.855 | 1,024 | **33.19** | **3.99×** | 2.07 | 47.3% | 45.1% / 45.6% | 683.8 / 2,887.6 | 29,786 | 0 |
+| `Llama-3.2-1B` | 1 | 13.288 | 64 | 4.82 | 1.00× | 4.82 | 70.0% | 56.8% / 56.8% | 126.8 / 278.5 | 14,336 | 0 |
+| `Llama-3.2-1B` | 2 | 18.819 | 128 | 6.80 | 1.41× | 3.40 | 72.2% | 53.8% / 54.0% | 239.2 / 752.7 | 14,560 | 0 |
+| `Llama-3.2-1B` | 4 | 23.094 | 256 | 11.09 | 2.30× | 2.77 | 71.2% | 52.8% / 52.9% | 338.5 / 1,005.7 | 14,844 | 0 |
+| `Llama-3.2-1B` | 8 | 34.882 | 512 | **14.68** | **3.05×** | 1.83 | 71.4% | 52.0% / 52.1% | 497.5 / 1,896.0 | 15,734 | 0 |
+| `DeepSeek-R1-1.5B` | 1 | 16.996 | 64 | 3.77 | 1.00× | 3.77 | 67.1% | 57.6% / 57.6% | 156.5 / 322.8 | 25,088 | 0 |
+| `DeepSeek-R1-1.5B` | 2 | 24.728 | 128 | 5.18 | 1.37× | 2.59 | 71.3% | 58.0% / 58.2% | 292.7 / 980.8 | 25,480 | 0 |
+| `DeepSeek-R1-1.5B` | 4 | 29.079 | 256 | 8.80 | 2.33× | 2.20 | 70.3% | 56.9% / 57.0% | 375.4 / 1,321.5 | 25,980 | 0 |
+| `DeepSeek-R1-1.5B` | 8 | 42.767 | 512 | **11.97** | **3.18×** | 1.50 | 69.7% | 54.3% / 54.4% | 665.9 / 2,531.4 | 27,764 | 0 |
+| `OLMoE-1B-7B` (`additive`) | 1 | 8.631 | 64 | 7.41 | 1.00× | 7.42 | 47.5% | 54.6% / 54.4% | 1,066.6 / 188.4 | 14,028 | 0 |
+| `OLMoE-1B-7B` (`additive`) | 2 | 12.116 | 128 | 10.56 | 1.43× | 5.28 | 51.3% | 51.2% / 51.1% | 992.9 / 461.3 | 16,416 | 0 |
+| `OLMoE-1B-7B` (`additive`) | 4 | 16.109 | 256 | 15.89 | 2.14× | 3.97 | 53.4% | 49.7% / 49.7% | 923.1 / 785.4 | 16,416 | 0 |
+| `OLMoE-1B-7B` (`additive`) | 8 | 24.003 | 512 | **21.33** | **2.88×** | 2.67 | 52.1% | 48.4% / 48.1% | 1,379.4 / 1,377.9 | 20,412 | 0 |
+
+**Why `M > 1` batched decode scales strongly on LiteNPU:**
+
+- LiteNPU's output-stationary tile engine executes `tile_m = 32` rows per tile
+  pass. During single-user decode (`M = 1`), 31 of 32 `M`-rows are padded and
+  every DDR4 weight read and per-layer job dispatch produces only one token;
+  serialized ONNX serving (`software/llm/serve_llm.py`) stays pinned to `M = 1`
+  even under concurrent load.
+- Under `llama-server -np N` continuous batching, `C` concurrent decode tokens
+  coalesce into a single `M = C` GEMM (`C <= 32`) inside the same hardware
+  tile pass. Notice that total `Completed Jobs` grows only slightly from `C=1`
+  to `C=8`/`C=16` (e.g., `25,088 -> 29,786` for `16×` more tokens on
+  `Qwen3-0.6B`) while per-core DMA stall ratio drops steadily (`54.5% -> 45.1%`),
+  amortizing both DDR4 weight bandwidth and host dispatch latency across users.
+- For `OLMoE-1B-7B` (`additive` Batched Decode Cache), full-session
+  `LITENPU_MOE_STATS=1` across warmup + `512p+64` + `C=1..8` reported
+  `slots=794 (per_layer=16, pp=2)`, `decode_hits=97,178/264,348 (36.8%)`,
+  `decode_pcie_bytes=0`, `pp_loads=0`, `vram_peak=1,835.02 / 2,048.00 MiB`, and
+  `failed_jobs=0` — confirming zero PCIe cache thrashing during batched MoE
+  decode (a `9.1×` H2C reduction at `C=4` compared to pre-batched-cache runs).
+
+### 10.5 Reproducibility
+
+All paths below are relative to the repository root; point `GGUF_DIR` at your
+local directory of GGUF models:
+
+```bash
+# 1. Interactive or single-turn chat (auto-detects Dense vs MoE from GGUF header)
+python3 software/llamacpp/chat.py \
+    -m "$GGUF_DIR/Qwen3-0.6B-Q4_K_M.gguf" \
+    -p "Explain FPGA tile engines briefly." -n 128
+
+# 2. OpenAI-compatible continuous-batching server (Dense, C up to 8)
+python3 software/llamacpp/serve.py \
+    -m "$GGUF_DIR/Llama-3.2-1B-Instruct-Q4_K_M.gguf" \
+    --host 127.0.0.1 --port 8000 -np 8 -c 8192
+
+# 3. OpenAI-compatible server for sparse MoE (OLMoE-1B-7B with VRAM LRU slab cache)
+python3 software/llamacpp/serve.py \
+    -m "$GGUF_DIR/OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf" \
+    --host 127.0.0.1 --port 8000 -np 8 -c 8192 \
+    --moe-mode auto --moe-sched-mode additive --moe-stats
+
+# 4. Full benchmark suite (llama-bench + 512p+64 HTTP reference + C=1..16 scaling + CPU baseline)
+python3 bench/llamacpp_llm/cli.py \
+    -m "$GGUF_DIR/Qwen3-0.6B-Q4_K_M.gguf" \
+    --suites all --concurrency 1,2,4,8,16 -t 4 \
+    --include-cpu-baseline --out-dir build/llamacpp_benchmark
+
+# 5. Sparse MoE 3-mode ablation (--cpu-moe vs additive vs npu_first) + concurrency
+python3 bench/llamacpp_llm/cli.py \
+    -m "$GGUF_DIR/OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf" \
+    --moe-mode ablation --suites all --concurrency 1,2,4,8 \
+    --out-dir build/llamacpp_benchmark_moe
+```

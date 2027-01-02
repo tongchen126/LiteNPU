@@ -367,17 +367,42 @@ private:
 struct moe_async_task {
     void                  (*fn)(void *) = nullptr;
     void                   *ctx = nullptr;
+    /* 0 = running, 1 = waiter sleeping on cv, 2 = done (worker finished touching task). */
+    std::atomic<uint32_t>   state{ 2u };
     std::mutex              done_mu;
     std::condition_variable done_cv;
-    bool                    done = false;
+    bool                    notified = false;
     bool                    submitted = false;
+
+    void signal_done() {
+        const uint32_t prev = state.exchange(2u, std::memory_order_acq_rel);
+        if (prev == 1u) {
+            std::lock_guard<std::mutex> dlk(done_mu);
+            notified = true;
+            done_cv.notify_one();
+        }
+    }
 
     void wait() {
         if (!submitted) {
             return;
         }
+        for (uint32_t spin = 0u; spin < 4096u; ++spin) {
+            if (state.load(std::memory_order_acquire) == 2u) {
+                submitted = false;
+                return;
+            }
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
         std::unique_lock<std::mutex> lk(done_mu);
-        done_cv.wait(lk, [&]() { return done; });
+        uint32_t expected = 0u;
+        if (state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
+            done_cv.wait(lk, [&]() { return notified; });
+        }
         submitted = false;
     }
 
@@ -388,7 +413,8 @@ struct moe_async_task {
 
 /* Dedicated async task pool for NPU shard dispatch, NPU||CPU overlap, and Ping-Pong staging.
  * Sized to `>= num_shards + 1` workers so outer overlap + inner shard dispatch + Ping-Pong
- * staging can never exhaust workers or deadlock. */
+ * staging can never exhaust workers or deadlock. Uses brief spin-then-sleep to avoid
+ * ~45 us kernel futex wakeup latency between consecutive decode projections. */
 class moe_async_pool {
 public:
     moe_async_pool() = default;
@@ -398,6 +424,9 @@ public:
     moe_async_pool & operator=(const moe_async_pool &) = delete;
 
     void ensure_workers(uint32_t min_workers) {
+        if (worker_count_.load(std::memory_order_acquire) >= min_workers) {
+            return;
+        }
         std::lock_guard<std::mutex> lk(mu_);
         if (stop_ || workers_.size() >= min_workers) {
             return;
@@ -405,24 +434,37 @@ public:
         while (workers_.size() < min_workers) {
             workers_.emplace_back([this]() { worker_loop(); });
         }
+        worker_count_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
     }
 
     template <typename Fn>
     void submit(moe_async_task & task, Fn & fn) {
         task.fn = [](void *p) { (*static_cast<Fn *>(p))(); };
         task.ctx = &fn;
-        task.done = false;
+        task.notified = false;
+        task.state.store(0u, std::memory_order_relaxed);
         task.submitted = true;
+        bool run_inline = false;
+        bool need_notify = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            if (stop_) {
-                task.submitted = false;
-                task.done = true;
-                return;
+            if (stop_ || workers_.empty()) {
+                run_inline = true;
+            } else {
+                queue_.push_back(&task);
+                pending_count_.fetch_add(1u, std::memory_order_release);
+                need_notify = (sleeping_workers_ > 0u);
             }
-            queue_.push_back(&task);
         }
-        cv_.notify_one();
+        if (run_inline) {
+            fn();
+            task.submitted = false;
+            task.state.store(2u, std::memory_order_release);
+            return;
+        }
+        if (need_notify) {
+            cv_.notify_one();
+        }
     }
 
     void shutdown() {
@@ -432,6 +474,7 @@ public:
                 return;
             }
             stop_ = true;
+            stop_flag_.store(true, std::memory_order_release);
         }
         cv_.notify_all();
         for (auto & th : workers_) {
@@ -441,28 +484,43 @@ public:
         }
         workers_.clear();
         queue_.clear();
+        worker_count_.store(0u, std::memory_order_release);
     }
 
 private:
     void worker_loop() {
         while (true) {
             moe_async_task *task = nullptr;
+            for (uint32_t spin = 0u; spin < 32768u; ++spin) {
+                if (pending_count_.load(std::memory_order_acquire) > 0u ||
+                    stop_flag_.load(std::memory_order_acquire)) {
+                    break;
+                }
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+            }
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+                if (!stop_ && queue_.empty()) {
+                    ++sleeping_workers_;
+                    cv_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+                    --sleeping_workers_;
+                }
                 if (stop_ && queue_.empty()) {
                     return;
                 }
                 task = queue_.front();
                 queue_.pop_front();
+                pending_count_.fetch_sub(1u, std::memory_order_relaxed);
             }
             if (task != nullptr) {
                 if (task->fn != nullptr) {
                     task->fn(task->ctx);
                 }
-                std::lock_guard<std::mutex> dlk(task->done_mu);
-                task->done = true;
-                task->done_cv.notify_one();
+                task->signal_done();
             }
         }
     }
@@ -471,6 +529,10 @@ private:
     std::condition_variable      cv_;
     std::deque<moe_async_task *> queue_;
     std::vector<std::thread>     workers_;
+    std::atomic<uint32_t>        worker_count_{ 0u };
+    std::atomic<uint32_t>        pending_count_{ 0u };
+    std::atomic<bool>            stop_flag_{ false };
+    uint32_t                     sleeping_workers_ = 0u;
     bool                         stop_ = false;
 };
 
@@ -648,6 +710,9 @@ struct ggml_litenpu_moe_ctx {
     /* WP6A MoE Slab Cache (lazily created once expert tensors are registered). */
     litenpu_moe_cache_t                                    *cache = nullptr;
     litenpu_moe_cache_info_t                                cache_info{};
+    bool                                                    has_saved_cache_snapshot = false;
+    litenpu_moe_cache_info_t                                saved_cache_info{};
+    litenpu_moe_cache_stats_t                               saved_cache_stats{};
 
     /* External-weight (`has_external_weights=1`) M-tier GEMM templates.
      * Slot-1 dummy weight BO is shared across M-tiers & equal-sized shards via
@@ -811,6 +876,29 @@ struct ggml_litenpu_moe_ctx {
 
     void destroy_cache() {
         if (cache != nullptr) {
+            litenpu_moe_cache_info_t ci{};
+            litenpu_moe_cache_stats_t cs{};
+            const bool got_ci = (litenpu_moe_cache_get_info(cache, &ci) == LITENPU_OK);
+            const bool got_cs = (litenpu_moe_cache_get_stats(cache, &cs) == LITENPU_OK);
+            if (got_ci || got_cs) {
+                std::lock_guard<std::mutex> lk(stats_mutex);
+                if (got_ci) {
+                    saved_cache_info = ci;
+                }
+                if (got_cs) {
+                    saved_cache_stats.decode_lookups          += cs.decode_lookups;
+                    saved_cache_stats.decode_hits             += cs.decode_hits;
+                    saved_cache_stats.decode_misses           += cs.decode_misses;
+                    saved_cache_stats.prefill_lookups         += cs.prefill_lookups;
+                    saved_cache_stats.prefill_hits            += cs.prefill_hits;
+                    saved_cache_stats.prefill_loads           += cs.prefill_loads;
+                    saved_cache_stats.ping_pong_loads         += cs.ping_pong_loads;
+                    saved_cache_stats.bg_promotions_enqueued  += cs.bg_promotions_enqueued;
+                    saved_cache_stats.bg_promotions_completed += cs.bg_promotions_completed;
+                    saved_cache_stats.evictions               += cs.evictions;
+                }
+                has_saved_cache_snapshot = true;
+            }
             litenpu_moe_cache_destroy(cache);
             cache = nullptr;
         }
@@ -867,6 +955,9 @@ struct ggml_litenpu_moe_ctx {
             }
         }
 
+        bool snap_valid = false;
+        litenpu_moe_cache_info_t snap_info{};
+        litenpu_moe_cache_stats_t snap_stats{};
         {
             std::lock_guard<std::mutex> lk(stats_mutex);
             if (vram_peak_bytes > out->vram_peak_bytes) {
@@ -876,6 +967,9 @@ struct ggml_litenpu_moe_ctx {
             out->decode_cpu_experts       = decode_cpu_experts;
             out->decode_pcie_weight_bytes = decode_pcie_weight_bytes;
             out->last_k_npu_cap           = last_k_npu_cap;
+            snap_valid                    = has_saved_cache_snapshot;
+            snap_info                     = saved_cache_info;
+            snap_stats                    = saved_cache_stats;
         }
 
         if (cache != nullptr) {
@@ -893,17 +987,37 @@ struct ggml_litenpu_moe_ctx {
                 }
             }
             if (litenpu_moe_cache_get_stats(cache, &cs) == LITENPU_OK) {
-                out->decode_lookups          = cs.decode_lookups;
-                out->decode_hits             = cs.decode_hits;
-                out->decode_misses           = cs.decode_misses;
-                out->prefill_lookups         = cs.prefill_lookups;
-                out->prefill_hits            = cs.prefill_hits;
-                out->prefill_loads           = cs.prefill_loads;
-                out->ping_pong_loads         = cs.ping_pong_loads;
-                out->bg_promotions_enqueued  = cs.bg_promotions_enqueued;
-                out->bg_promotions_completed = cs.bg_promotions_completed;
-                out->evictions               = cs.evictions;
+                out->decode_lookups          = snap_stats.decode_lookups + cs.decode_lookups;
+                out->decode_hits             = snap_stats.decode_hits + cs.decode_hits;
+                out->decode_misses           = snap_stats.decode_misses + cs.decode_misses;
+                out->prefill_lookups         = snap_stats.prefill_lookups + cs.prefill_lookups;
+                out->prefill_hits            = snap_stats.prefill_hits + cs.prefill_hits;
+                out->prefill_loads           = snap_stats.prefill_loads + cs.prefill_loads;
+                out->ping_pong_loads         = snap_stats.ping_pong_loads + cs.ping_pong_loads;
+                out->bg_promotions_enqueued  = snap_stats.bg_promotions_enqueued + cs.bg_promotions_enqueued;
+                out->bg_promotions_completed = snap_stats.bg_promotions_completed + cs.bg_promotions_completed;
+                out->evictions               = snap_stats.evictions + cs.evictions;
             }
+        } else if (snap_valid) {
+            out->sched_mode              = static_cast<uint32_t>(snap_info.sched_mode);
+            out->total_slots             = snap_info.total_slots;
+            out->decode_slots_per_layer  = snap_info.decode_slots_per_layer;
+            out->ping_pong_slots         = snap_info.ping_pong_slots;
+            out->allocated_slab_bytes    = snap_info.allocated_slab_bytes;
+            out->ping_pong_bytes         = snap_info.ping_pong_bytes;
+            if (snap_info.vram_total_bytes > 0ULL) {
+                out->vram_total_bytes = snap_info.vram_total_bytes;
+            }
+            out->decode_lookups          = snap_stats.decode_lookups;
+            out->decode_hits             = snap_stats.decode_hits;
+            out->decode_misses           = snap_stats.decode_misses;
+            out->prefill_lookups         = snap_stats.prefill_lookups;
+            out->prefill_hits            = snap_stats.prefill_hits;
+            out->prefill_loads           = snap_stats.prefill_loads;
+            out->ping_pong_loads         = snap_stats.ping_pong_loads;
+            out->bg_promotions_enqueued  = snap_stats.bg_promotions_enqueued;
+            out->bg_promotions_completed = snap_stats.bg_promotions_completed;
+            out->evictions               = snap_stats.evictions;
         }
     }
 
@@ -1162,8 +1276,18 @@ struct ggml_litenpu_moe_ctx {
                     const uint64_t n_pad  = align_up_u64(n_sh, tile_n);
                     const uint64_t out_elem = (t.out_dtype == LITENPU_DTYPE_INT32) ? 4ULL : 1ULL;
 
+                    const uint64_t total_vram_est =
+                        (dev_ctx->hw_info.mem_total_bytes != 0ULL)
+                            ? dev_ctx->hw_info.mem_total_bytes
+                            : dev_ctx->hw_info.vram_bytes;
+                    const uint32_t moe_max_tier_m =
+                        (total_vram_est >= 512ULL * 1024ULL * 1024ULL) ? 64u : 32u;
+
                     for (uint32_t ti = 0u; ti < GGML_LITENPU_NUM_M_TIERS; ++ti) {
                         const uint32_t tier_m = GGML_LITENPU_M_TIERS[ti];
+                        if (tier_m > moe_max_tier_m) {
+                            break;
+                        }
                         moe_template_key tkey{};
                         tkey.k              = t.k;
                         tkey.n_shard        = n_sh;
@@ -2064,9 +2188,8 @@ static bool moe_dev_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor
 }
 
 static bool moe_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    GGML_UNUSED(dev);
-    GGML_UNUSED(buft);
-    return false;
+    auto *dev_ctx = static_cast<ggml_litenpu_device_ctx *>(dev->context);
+    return dev_ctx != nullptr && buft == &dev_ctx->moe_buft;
 }
 
 static const struct ggml_backend_device_i g_litenpu_moe_device_i = {
@@ -2293,6 +2416,405 @@ static bool compute_mul_mat_id_decode(
     return npu_ok && cpu_ok;
 }
 
+static constexpr uint32_t GGML_LITENPU_MOE_BATCHED_DECODE_MAX_TOKENS = 16u;
+
+/* Batched Decode Cache fast path (`1 < n_tokens <= 16`, e.g. `llama-server -np 2..16`):
+ * Stays strictly in persistent Decode Cache mode (ZERO foreground cold-expert PCIe loads,
+ * NO `begin_prefill()` slab eviction thrashing), runs pinned cache-hit buckets on NPU grouped
+ * by M-tier concurrently with cold/overflow buckets on Host CPU, and triggers at most one
+ * throttled background promotion per projection (for the hottest cold bucket). */
+static bool compute_mul_mat_id_batched_decode(
+    ggml_litenpu_moe_ctx  *moe,
+    const moe_tensor_desc &desc,
+    const uint8_t         *src1_bytes,
+    size_t                 src1_nb1,
+    size_t                 src1_nb2,
+    int64_t                src1_ne1,
+    const uint8_t         *ids_bytes,
+    size_t                 ids_nb0,
+    size_t                 ids_nb1,
+    uint8_t               *dst_bytes,
+    size_t                 dst_nb1,
+    size_t                 dst_nb2,
+    uint32_t               top_k,
+    uint32_t               n_tokens)
+{
+    const uint32_t k = desc.k;
+    const uint32_t n = desc.n;
+    const bool has_sub = (desc.needs_subblock_bias && desc.num_groups > 0u);
+
+    /* Pre-validate all router IDs before mutating dst rows or pinning any cache slots. */
+    for (uint32_t tok = 0u; tok < n_tokens; ++tok) {
+        for (uint32_t ki = 0u; ki < top_k; ++ki) {
+            const int32_t eid = *reinterpret_cast<const int32_t *>(
+                ids_bytes + static_cast<size_t>(tok) * ids_nb1 + static_cast<size_t>(ki) * ids_nb0);
+            if (eid != -1 && (eid < 0 || static_cast<uint32_t>(eid) >= desc.n_experts)) {
+                return false;
+            }
+        }
+    }
+
+    struct bucket_item {
+        uint32_t tok_idx;
+        uint32_t k_idx;
+    };
+    struct expert_bucket {
+        uint32_t                 expert_id = 0u;
+        std::vector<bucket_item> items;
+    };
+
+    std::vector<expert_bucket> all_buckets(desc.n_experts);
+    for (uint32_t e = 0u; e < desc.n_experts; ++e) {
+        all_buckets[e].expert_id = e;
+    }
+
+    for (uint32_t tok = 0u; tok < n_tokens; ++tok) {
+        for (uint32_t ki = 0u; ki < top_k; ++ki) {
+            const int32_t eid = *reinterpret_cast<const int32_t *>(
+                ids_bytes + static_cast<size_t>(tok) * ids_nb1 + static_cast<size_t>(ki) * ids_nb0);
+            if (eid == -1) {
+                float *dst_row = reinterpret_cast<float *>(
+                    dst_bytes + static_cast<size_t>(tok) * dst_nb2 + static_cast<size_t>(ki) * dst_nb1);
+                std::memset(dst_row, 0, static_cast<size_t>(n) * sizeof(float));
+                continue;
+            }
+            all_buckets[static_cast<uint32_t>(eid)].items.push_back(bucket_item{ tok, ki });
+        }
+    }
+
+    std::vector<const expert_bucket *> active_buckets;
+    active_buckets.reserve(desc.n_experts);
+    size_t total_rows = 0u;
+    for (const auto & b : all_buckets) {
+        if (!b.items.empty()) {
+            active_buckets.push_back(&b);
+            total_rows += b.items.size();
+        }
+    }
+    if (active_buckets.empty()) {
+        return true;
+    }
+
+    /* Sort by bucket size descending so the hottest experts get lookup/promotion/NPU priority. */
+    std::sort(active_buckets.begin(), active_buckets.end(),
+              [](const expert_bucket *a, const expert_bucket *b) {
+                  if (a->items.size() != b->items.size()) {
+                      return a->items.size() > b->items.size();
+                  }
+                  return a->expert_id < b->expert_id;
+              });
+
+    auto bucket_to_cpu_job = [&](const expert_bucket *b) -> cpu_expert_job {
+        cpu_expert_job job{};
+        job.expert_id = b->expert_id;
+        job.x_ptrs.reserve(b->items.size());
+        job.y_ptrs.reserve(b->items.size());
+        for (const auto & it : b->items) {
+            const uint32_t b_row = (src1_ne1 == 1) ? 0u : it.k_idx;
+            job.x_ptrs.push_back(reinterpret_cast<const float *>(
+                src1_bytes + static_cast<size_t>(it.tok_idx) * src1_nb2 +
+                static_cast<size_t>(b_row) * src1_nb1));
+            job.y_ptrs.push_back(reinterpret_cast<float *>(
+                dst_bytes + static_cast<size_t>(it.tok_idx) * dst_nb2 +
+                static_cast<size_t>(it.k_idx) * dst_nb1));
+        }
+        return job;
+    };
+
+    litenpu_moe_cache_t *cache = moe->cache;
+    if (cache == nullptr) {
+        std::vector<cpu_expert_job> cpu_jobs;
+        cpu_jobs.reserve(active_buckets.size());
+        for (const auto *b : active_buckets) {
+            cpu_jobs.push_back(bucket_to_cpu_job(b));
+        }
+        {
+            std::lock_guard<std::mutex> lk(moe->stats_mutex);
+            moe->last_k_npu_cap = 0u;
+            moe->decode_cpu_experts += total_rows;
+        }
+        return run_cpu_expert_jobs(moe, desc, cpu_jobs);
+    }
+
+    (void)litenpu_moe_cache_step_token(cache);
+
+    struct bucket_lookup {
+        const expert_bucket   *bucket = nullptr;
+        bool                   hit    = false;
+        litenpu_moe_slot_pin_t pin{};
+    };
+
+    std::vector<bucket_lookup> lookups;
+    lookups.reserve(active_buckets.size());
+
+    /* RAII guard guarantees every pinned slot is unpinned on ALL exit paths. */
+    struct batched_pin_guard {
+        litenpu_moe_cache_t        *cache_ptr = nullptr;
+        std::vector<bucket_lookup> *lookups_ptr = nullptr;
+        ~batched_pin_guard() {
+            if (cache_ptr == nullptr || lookups_ptr == nullptr) {
+                return;
+            }
+            for (auto & lk : *lookups_ptr) {
+                if (lk.hit) {
+                    (void)litenpu_moe_cache_unpin(cache_ptr, &lk.pin);
+                    lk.hit = false;
+                }
+            }
+        }
+    } pin_guard{ cache, &lookups };
+
+    for (const auto *b : active_buckets) {
+        bucket_lookup lk{};
+        lk.bucket = b;
+        bool is_hit = false;
+        litenpu_moe_slot_pin_t pin{};
+        const int rc = litenpu_moe_cache_lookup_pin(
+            cache, desc.layer_id, b->expert_id, &is_hit, &pin);
+        if (rc == LITENPU_OK && is_hit) {
+            lk.hit = true;
+            lk.pin = pin;
+        }
+        lookups.push_back(lk);
+    }
+
+    litenpu_moe_cache_info_t cinfo{};
+    (void)litenpu_moe_cache_get_info(cache, &cinfo);
+
+    litenpu_moe_sched_mode_t eff_mode = cinfo.sched_mode;
+    if (eff_mode == LITENPU_MOE_SCHED_AUTO) {
+        eff_mode = (moe->bw_npu_gbps > 2.0 * moe->bw_cpu_gbps)
+                       ? LITENPU_MOE_SCHED_NPU_FIRST
+                       : LITENPU_MOE_SCHED_ADDITIVE;
+    }
+
+    std::vector<size_t>         npu_lookup_indices;
+    std::vector<cpu_expert_job> cpu_jobs;
+    npu_lookup_indices.reserve(lookups.size());
+    cpu_jobs.reserve(lookups.size());
+
+    size_t npu_rows = 0u;
+    size_t cpu_rows = 0u;
+
+    if (cinfo.has_npu_cap_override && cinfo.npu_cap_override == 0u) {
+        for (auto & lk : lookups) {
+            if (lk.hit) {
+                (void)litenpu_moe_cache_unpin(cache, &lk.pin);
+                lk.hit = false;
+            }
+            cpu_rows += lk.bucket->items.size();
+            cpu_jobs.push_back(bucket_to_cpu_job(lk.bucket));
+        }
+    } else if (!cinfo.has_npu_cap_override && eff_mode == LITENPU_MOE_SCHED_NPU_FIRST) {
+        for (size_t idx = 0u; idx < lookups.size(); ++idx) {
+            const auto & lk = lookups[idx];
+            if (lk.hit) {
+                npu_lookup_indices.push_back(idx);
+                npu_rows += lk.bucket->items.size();
+            } else {
+                cpu_rows += lk.bucket->items.size();
+                cpu_jobs.push_back(bucket_to_cpu_job(lk.bucket));
+            }
+        }
+    } else {
+        size_t target_npu_rows = 0u;
+        if (cinfo.has_npu_cap_override) {
+            target_npu_rows = static_cast<size_t>(cinfo.npu_cap_override) *
+                              static_cast<size_t>(n_tokens);
+        } else {
+            const double share = moe->bw_npu_gbps / std::max(1e-6, moe->bw_npu_gbps + moe->bw_cpu_gbps);
+            target_npu_rows = std::max<size_t>(
+                1u, static_cast<size_t>(std::llround(share * static_cast<double>(total_rows))));
+        }
+
+        for (size_t idx = 0u; idx < lookups.size(); ++idx) {
+            auto & lk = lookups[idx];
+            const size_t b_rows = lk.bucket->items.size();
+            const bool take_on_npu =
+                lk.hit &&
+                (cinfo.has_npu_cap_override
+                     ? (npu_rows + b_rows <= target_npu_rows ||
+                        (npu_lookup_indices.empty() && target_npu_rows > 0u))
+                     : (npu_lookup_indices.empty() || npu_rows < target_npu_rows));
+            if (take_on_npu) {
+                npu_lookup_indices.push_back(idx);
+                npu_rows += b_rows;
+            } else {
+                if (lk.hit) {
+                    (void)litenpu_moe_cache_unpin(cache, &lk.pin);
+                    lk.hit = false;
+                }
+                cpu_rows += b_rows;
+                cpu_jobs.push_back(bucket_to_cpu_job(lk.bucket));
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(moe->stats_mutex);
+        moe->last_k_npu_cap     = static_cast<uint32_t>(npu_lookup_indices.size());
+        moe->decode_npu_experts += npu_rows;
+        moe->decode_cpu_experts += cpu_rows;
+        /* Strictly 0 bytes of foreground PCIe weight upload on Batched Decode hot path. */
+    }
+
+    if (npu_lookup_indices.empty()) {
+        return run_cpu_expert_jobs(moe, desc, cpu_jobs);
+    }
+
+    /* When `src1_ne1 == 1` (gate/up projections), pre-quantize each token row ONCE instead of
+     * repeating quantization for every expert sharing that token. */
+    std::vector<int8_t>  shared_tok_i8;
+    std::vector<float>   shared_tok_alpha;
+    std::vector<int32_t> shared_tok_sub;
+    if (src1_ne1 == 1) {
+        shared_tok_i8.assign(static_cast<size_t>(n_tokens) * k, 0);
+        shared_tok_alpha.assign(n_tokens, 0.0f);
+        if (has_sub) {
+            shared_tok_sub.assign(static_cast<size_t>(n_tokens) * desc.num_groups, 0);
+        }
+        for (uint32_t tok = 0u; tok < n_tokens; ++tok) {
+            const float *x_ptr = reinterpret_cast<const float *>(
+                src1_bytes + static_cast<size_t>(tok) * src1_nb2);
+            litenpu_ggml_quant_f32_to_i8_row(
+                x_ptr, k, k,
+                shared_tok_i8.data() + static_cast<size_t>(tok) * k,
+                shared_tok_alpha.data() + tok,
+                nullptr,
+                has_sub ? desc.group_size : 0u,
+                has_sub ? (shared_tok_sub.data() + static_cast<size_t>(tok) * desc.num_groups) : nullptr);
+        }
+    }
+
+    struct quantized_bucket {
+        std::vector<int8_t>  x_i8;
+        std::vector<float>   alpha_x;
+        std::vector<int32_t> x_sub_sum;
+        struct piece {
+            uint32_t             tier_idx;
+            uint32_t             tier_m;
+            uint32_t             chunk_m;
+            size_t               x_i8_off;
+            size_t               alpha_off;
+            size_t               sub_off;
+            std::vector<float *> dst_rows;
+        };
+        std::vector<piece> pieces;
+    };
+
+    std::vector<quantized_bucket> qbuckets;
+    qbuckets.reserve(npu_lookup_indices.size());
+    for (size_t li : npu_lookup_indices) {
+        const expert_bucket *b = lookups[li].bucket;
+        quantized_bucket qb{};
+        const uint32_t total_m = static_cast<uint32_t>(b->items.size());
+        uint32_t m_pos = 0u;
+        while (m_pos < total_m) {
+            uint32_t tier_m = 1u;
+            uint32_t chunk_m = 1u;
+            const uint32_t tier_idx = ggml_litenpu_plan_cache::select_m_tier_capped(
+                total_m - m_pos, GGML_LITENPU_MOE_BATCHED_DECODE_MAX_TOKENS, &tier_m, &chunk_m);
+
+            quantized_bucket::piece pc{};
+            pc.tier_idx  = tier_idx;
+            pc.tier_m    = tier_m;
+            pc.chunk_m   = chunk_m;
+            pc.x_i8_off  = qb.x_i8.size();
+            pc.alpha_off = qb.alpha_x.size();
+            pc.sub_off   = qb.x_sub_sum.size();
+
+            qb.x_i8.resize(pc.x_i8_off + static_cast<size_t>(tier_m) * k, 0);
+            qb.alpha_x.resize(pc.alpha_off + chunk_m, 0.0f);
+            if (has_sub) {
+                qb.x_sub_sum.resize(pc.sub_off + static_cast<size_t>(chunk_m) * desc.num_groups, 0);
+            }
+            pc.dst_rows.reserve(chunk_m);
+
+            for (uint32_t r = 0u; r < chunk_m; ++r) {
+                const auto & it = b->items[m_pos + r];
+                if (src1_ne1 == 1) {
+                    std::memcpy(
+                        qb.x_i8.data() + pc.x_i8_off + static_cast<size_t>(r) * k,
+                        shared_tok_i8.data() + static_cast<size_t>(it.tok_idx) * k,
+                        k);
+                    qb.alpha_x[pc.alpha_off + r] = shared_tok_alpha[it.tok_idx];
+                    if (has_sub) {
+                        std::memcpy(
+                            qb.x_sub_sum.data() + pc.sub_off + static_cast<size_t>(r) * desc.num_groups,
+                            shared_tok_sub.data() + static_cast<size_t>(it.tok_idx) * desc.num_groups,
+                            static_cast<size_t>(desc.num_groups) * sizeof(int32_t));
+                    }
+                } else {
+                    const float *x_ptr = reinterpret_cast<const float *>(
+                        src1_bytes + static_cast<size_t>(it.tok_idx) * src1_nb2 +
+                        static_cast<size_t>(it.k_idx) * src1_nb1);
+                    litenpu_ggml_quant_f32_to_i8_row(
+                        x_ptr, k, k,
+                        qb.x_i8.data() + pc.x_i8_off + static_cast<size_t>(r) * k,
+                        qb.alpha_x.data() + pc.alpha_off + r,
+                        nullptr,
+                        has_sub ? desc.group_size : 0u,
+                        has_sub ? (qb.x_sub_sum.data() + pc.sub_off + static_cast<size_t>(r) * desc.num_groups)
+                                : nullptr);
+                }
+                pc.dst_rows.push_back(reinterpret_cast<float *>(
+                    dst_bytes + static_cast<size_t>(it.tok_idx) * dst_nb2 +
+                    static_cast<size_t>(it.k_idx) * dst_nb1));
+            }
+            qb.pieces.push_back(std::move(pc));
+            m_pos += chunk_m;
+        }
+        qbuckets.push_back(std::move(qb));
+    }
+
+    std::vector<npu_batch_chunk> tier_batches[GGML_LITENPU_NUM_M_TIERS];
+    for (size_t bi = 0u; bi < qbuckets.size(); ++bi) {
+        const auto & qb = qbuckets[bi];
+        const auto & pin = lookups[npu_lookup_indices[bi]].pin;
+        for (const auto & pc : qb.pieces) {
+            npu_batch_chunk ch{};
+            ch.pin       = pin;
+            ch.chunk_m   = pc.chunk_m;
+            ch.tier_m    = pc.tier_m;
+            ch.x_i8      = qb.x_i8.data() + pc.x_i8_off;
+            ch.alpha_x   = qb.alpha_x.data() + pc.alpha_off;
+            ch.x_sub_sum = has_sub ? (qb.x_sub_sum.data() + pc.sub_off) : nullptr;
+            ch.dst_rows  = pc.dst_rows;
+            tier_batches[pc.tier_idx].push_back(std::move(ch));
+        }
+    }
+
+    auto run_all_npu_tiers = [&]() -> bool {
+        for (uint32_t t = 0u; t < GGML_LITENPU_NUM_M_TIERS; ++t) {
+            if (!tier_batches[t].empty()) {
+                if (!execute_npu_tier_batch(
+                        moe, desc, GGML_LITENPU_M_TIERS[t], tier_batches[t])) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    /* Overlap NPU tier batches concurrently with Host CPU cold/overflow buckets. */
+    bool npu_ok = true;
+    bool cpu_ok = true;
+    if (!cpu_jobs.empty()) {
+        moe->async_pool.ensure_workers(std::max<uint32_t>(2u, desc.num_shards + 1u));
+        auto npu_fn = [&]() {
+            npu_ok = run_all_npu_tiers();
+        };
+        moe_async_task npu_task{};
+        moe->async_pool.submit(npu_task, npu_fn);
+        cpu_ok = run_cpu_expert_jobs(moe, desc, cpu_jobs);
+        npu_task.wait();
+    } else {
+        npu_ok = run_all_npu_tiers();
+    }
+
+    return npu_ok && cpu_ok;
+}
+
 static bool compute_mul_mat_id_prefill(
     ggml_litenpu_moe_ctx *moe,
     const moe_tensor_desc &desc,
@@ -2464,6 +2986,13 @@ static bool compute_mul_mat_id_prefill(
         std::vector<piece> pieces;
     };
 
+    const uint64_t dev_vram_total =
+        (moe->dev_ctx->hw_info.mem_total_bytes != 0ULL)
+            ? moe->dev_ctx->hw_info.mem_total_bytes
+            : moe->dev_ctx->hw_info.vram_bytes;
+    const uint32_t moe_max_tier_m =
+        (dev_vram_total >= 512ULL * 1024ULL * 1024ULL) ? 64u : 32u;
+
     auto quantize_bucket = [&](const expert_bucket *b) -> quantized_bucket {
         quantized_bucket qb{};
         const uint32_t total_m = static_cast<uint32_t>(b->items.size());
@@ -2471,8 +3000,8 @@ static bool compute_mul_mat_id_prefill(
         while (m_pos < total_m) {
             uint32_t tier_m = 1u;
             uint32_t chunk_m = 1u;
-            const uint32_t tier_idx =
-                ggml_litenpu_plan_cache::select_m_tier(total_m - m_pos, &tier_m, &chunk_m);
+            const uint32_t tier_idx = ggml_litenpu_plan_cache::select_m_tier_capped(
+                total_m - m_pos, moe_max_tier_m, &tier_m, &chunk_m);
 
             quantized_bucket::piece pc{};
             pc.tier_idx  = tier_idx;
@@ -2792,13 +3321,28 @@ bool ggml_litenpu_moe_supports_op(
     if (src1->nb[0] != sizeof(float) || ids->nb[0] != sizeof(int32_t) || op->nb[0] != sizeof(float)) {
         return false;
     }
-    /* Non-host (device-resident) activations, router IDs, and outputs must be contiguous because
-     * raw device BO transfers copy tightly packed tensor extents. */
-    auto is_non_host_non_contig = [](const struct ggml_tensor *t) -> bool {
+    /* Allow strided `ids` (e.g. `ggml_argsort_top_k` view where `nb[1] >= top_k * sizeof(int32_t)`),
+     * strided `src1`, and strided `dst` on both Host CPU buffers and Host-RAM-backed `LiteNPU<i>`
+     * raw buffers, while rejecting malformed/overlapping strides or foreign non-host buffers. */
+    if (ids->ne[1] > 1 && ids->nb[1] < static_cast<size_t>(ids->ne[0]) * sizeof(int32_t)) {
+        return false;
+    }
+    if ((src1->ne[1] > 1 && src1->nb[1] < static_cast<size_t>(src1->ne[0]) * sizeof(float)) ||
+        (src1->ne[2] > 1 && src1->nb[2] < static_cast<size_t>(src1->ne[1]) * src1->nb[1])) {
+        return false;
+    }
+    if ((op->ne[1] > 1 && op->nb[1] < static_cast<size_t>(op->ne[0]) * sizeof(float)) ||
+        (op->ne[2] > 1 && op->nb[2] < static_cast<size_t>(op->ne[1]) * op->nb[1])) {
+        return false;
+    }
+    auto is_foreign_non_host_buf = [](const struct ggml_tensor *t) -> bool {
         ggml_backend_buffer_t buf = resolve_tensor_buffer(t);
-        return (buf != nullptr && !ggml_backend_buffer_is_host(buf) && !ggml_is_contiguous(t));
+        if (buf == nullptr || ggml_backend_buffer_is_host(buf)) {
+            return false;
+        }
+        return !ggml_litenpu_buft_is_litenpu(buf->buft);
     };
-    if (is_non_host_non_contig(src1) || is_non_host_non_contig(ids) || is_non_host_non_contig(op)) {
+    if (is_foreign_non_host_buf(src1) || is_foreign_non_host_buf(ids) || is_foreign_non_host_buf(op)) {
         return false;
     }
     if (!ggml_litenpu_is_supported_moe_weight_tensor(dev_ctx, src0, nullptr)) {
@@ -2813,6 +3357,19 @@ bool ggml_litenpu_moe_supports_op(
         return false;
     }
     return true;
+}
+
+static inline size_t tensor_nd_span_bytes(const struct ggml_tensor *t) noexcept {
+    if (t == nullptr || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] <= 0) {
+        return 0u;
+    }
+    const size_t elem_b = ggml_type_size(t->type);
+    const size_t last_off =
+        static_cast<size_t>(t->ne[0] - 1) * t->nb[0] +
+        static_cast<size_t>(t->ne[1] - 1) * t->nb[1] +
+        static_cast<size_t>(t->ne[2] - 1) * t->nb[2] +
+        static_cast<size_t>(t->ne[3] - 1) * t->nb[3];
+    return last_off + elem_b;
 }
 
 bool ggml_litenpu_compute_mul_mat_id(
@@ -2845,31 +3402,20 @@ bool ggml_litenpu_compute_mul_mat_id(
         return false;
     }
 
-    const uint32_t k        = static_cast<uint32_t>(src0->ne[0]);
-    const uint32_t n        = static_cast<uint32_t>(src0->ne[1]);
     const uint32_t top_k    = static_cast<uint32_t>(ids->ne[0]);
     const uint32_t n_tokens = static_cast<uint32_t>(ids->ne[1]);
     const int64_t  src1_ne1 = src1->ne[1];
 
-    /* Resolve `src1` (activations F32). */
+    /* Resolve `src1` (activations F32) directly in Host RAM, preserving exact `nb[1]` / `nb[2]`. */
     const uint8_t *src1_bytes = nullptr;
-    size_t src1_nb1 = src1->nb[1];
-    size_t src1_nb2 = src1->nb[2];
+    const size_t src1_nb1 = src1->nb[1];
+    const size_t src1_nb2 = src1->nb[2];
     ggml_backend_buffer_t src1_buf = resolve_tensor_buffer(src1);
     if (src1_buf == nullptr || ggml_backend_buffer_is_host(src1_buf)) {
         src1_bytes = static_cast<const uint8_t *>(src1->data);
     } else if (ggml_litenpu_buft_is_litenpu(src1_buf->buft)) {
-        if (!ggml_is_contiguous(src1)) {
-            return false;
-        }
-        const size_t x_nbytes = ggml_nbytes(src1);
-        bctx->x_f32_scratch.resize((x_nbytes + sizeof(float) - 1u) / sizeof(float));
-        if (!ggml_litenpu_buffer_read_raw_tensor(src1, bctx->x_f32_scratch.data(), x_nbytes)) {
-            return false;
-        }
-        src1_bytes = reinterpret_cast<const uint8_t *>(bctx->x_f32_scratch.data());
-        src1_nb1   = static_cast<size_t>(k) * sizeof(float);
-        src1_nb2   = static_cast<size_t>(src1_ne1) * src1_nb1;
+        src1_bytes = static_cast<const uint8_t *>(
+            ggml_litenpu_buffer_get_raw_host_ptr(src1, tensor_nd_span_bytes(src1), true));
     } else {
         return false;
     }
@@ -2877,26 +3423,16 @@ bool ggml_litenpu_compute_mul_mat_id(
         return false;
     }
 
-    /* Resolve `ids` (router indices I32). */
-    std::vector<int32_t> ids_scratch;
+    /* Resolve `ids` (router indices I32) directly in Host RAM, preserving exact `nb[0]` / `nb[1]`. */
     const uint8_t *ids_bytes = nullptr;
-    size_t ids_nb0 = ids->nb[0];
-    size_t ids_nb1 = ids->nb[1];
+    const size_t ids_nb0 = ids->nb[0];
+    const size_t ids_nb1 = ids->nb[1];
     ggml_backend_buffer_t ids_buf = resolve_tensor_buffer(ids);
     if (ids_buf == nullptr || ggml_backend_buffer_is_host(ids_buf)) {
         ids_bytes = static_cast<const uint8_t *>(ids->data);
     } else if (ggml_litenpu_buft_is_litenpu(ids_buf->buft)) {
-        if (!ggml_is_contiguous(ids)) {
-            return false;
-        }
-        const size_t id_nbytes = ggml_nbytes(ids);
-        ids_scratch.resize((id_nbytes + sizeof(int32_t) - 1u) / sizeof(int32_t));
-        if (!ggml_litenpu_buffer_read_raw_tensor(ids, ids_scratch.data(), id_nbytes)) {
-            return false;
-        }
-        ids_bytes = reinterpret_cast<const uint8_t *>(ids_scratch.data());
-        ids_nb0   = sizeof(int32_t);
-        ids_nb1   = static_cast<size_t>(top_k) * sizeof(int32_t);
+        ids_bytes = static_cast<const uint8_t *>(
+            ggml_litenpu_buffer_get_raw_host_ptr(ids, tensor_nd_span_bytes(ids), true));
     } else {
         return false;
     }
@@ -2904,24 +3440,16 @@ bool ggml_litenpu_compute_mul_mat_id(
         return false;
     }
 
-    /* Resolve `dst` (output F32). */
+    /* Resolve `dst` (output F32) directly in Host RAM, preserving exact `nb[1]` / `nb[2]`. */
     uint8_t *dst_bytes = nullptr;
-    size_t dst_nb1 = dst->nb[1];
-    size_t dst_nb2 = dst->nb[2];
-    bool dst_is_device_raw = false;
-    const size_t dst_nbytes = static_cast<size_t>(n) * top_k * n_tokens * sizeof(float);
+    const size_t dst_nb1 = dst->nb[1];
+    const size_t dst_nb2 = dst->nb[2];
     ggml_backend_buffer_t dst_buf = resolve_tensor_buffer(dst);
     if (dst_buf == nullptr || ggml_backend_buffer_is_host(dst_buf)) {
         dst_bytes = static_cast<uint8_t *>(dst->data);
     } else if (ggml_litenpu_buft_is_litenpu(dst_buf->buft)) {
-        if (!ggml_is_contiguous(dst)) {
-            return false;
-        }
-        bctx->y_f32_scratch.resize(static_cast<size_t>(n) * top_k * n_tokens);
-        dst_bytes         = reinterpret_cast<uint8_t *>(bctx->y_f32_scratch.data());
-        dst_nb1           = static_cast<size_t>(n) * sizeof(float);
-        dst_nb2           = static_cast<size_t>(top_k) * dst_nb1;
-        dst_is_device_raw = true;
+        dst_bytes = static_cast<uint8_t *>(
+            ggml_litenpu_buffer_get_raw_host_ptr(dst, tensor_nd_span_bytes(dst), true));
     } else {
         return false;
     }
@@ -2943,6 +3471,13 @@ bool ggml_litenpu_compute_mul_mat_id(
             reinterpret_cast<const int32_t *>(ids_bytes), ids_nb0,
             dst_bytes, dst_nb1,
             top_k);
+    } else if (n_tokens <= GGML_LITENPU_MOE_BATCHED_DECODE_MAX_TOKENS) {
+        ok = compute_mul_mat_id_batched_decode(
+            moe, desc,
+            src1_bytes, src1_nb1, src1_nb2, src1_ne1,
+            ids_bytes, ids_nb0, ids_nb1,
+            dst_bytes, dst_nb1, dst_nb2,
+            top_k, n_tokens);
     } else {
         ok = compute_mul_mat_id_prefill(
             moe, desc,
@@ -2953,12 +3488,6 @@ bool ggml_litenpu_compute_mul_mat_id(
     }
 
     moe->sample_vram_peak();
-
-    if (ok && dst_is_device_raw) {
-        if (!ggml_litenpu_buffer_write_raw_tensor(dst, dst_bytes, dst_nbytes)) {
-            return false;
-        }
-    }
     return ok;
 }
 

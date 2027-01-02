@@ -19,6 +19,11 @@ bench/
 │   ├── bench.py                # Managed server, prefill/decode/opentpu/stream/concurrency suites, JSON/MD reports
 │   ├── cli.py                  # Standalone CLI (`python3 bench/onnx_llm/cli.py`)
 │   └── README.md               # Usage & metric definitions
+├── llamacpp_llm/               # Pure-stdlib `llama.cpp` benchmark suite aligned with `software/llamacpp/`
+│   ├── bench.py                # `llama-bench`, 512p+64 HTTP/SSE reference, M>1 concurrency & live NPU telemetry
+│   ├── cli.py                  # Standalone CLI (`python3 bench/llamacpp_llm/cli.py`, supports `--dry-run`)
+│   └── README.md               # Usage, suites & output schema
+├── bench_llamacpp_moe.py       # Synthetic `GGML_OP_MUL_MAT_ID` & GGUF MoE ablation driver (Stage 6 WP6C)
 ├── fixtures/
 │   └── mnist/                  # [U0] Shared MNIST fixture/CLI package (`dataset.py`, `train_export.py`)
 ├── profiler/                   # Generic cycle-share decomposition, analytical Roofline & XADC helpers
@@ -95,6 +100,27 @@ python3 bench/onnx_llm/cli.py \
 ```
 
 Runs prefill, decode, openTPU-style 512p/64t reference, stream TTFT, and concurrency suites against the production OpenAI-compatible LLM server (managed ephemeral server per `--bundle-dir`, or attach to an existing `--endpoint`).
+
+### `llama.cpp` GGUF Benchmark Suite (`bench/llamacpp_llm` & `bench/bench_llamacpp_moe.py`)
+
+```sh
+# Dry-run plan preview (pure stdlib; auto-detects Dense vs MoE GGUF metadata without touching FPGA hardware)
+python3 bench/llamacpp_llm/cli.py \
+  --model build/models/qwen3-0.6b-q4_k_m.gguf \
+  --uri npu://0 \
+  --dry-run
+
+# Full sweep (llama_bench + 512p+64 reference + M>1 concurrency) with MoE ablation
+python3 bench/llamacpp_llm/cli.py \
+  --models-dir build/models \
+  --uri npu://0 \
+  --suites all \
+  --moe-mode ablation \
+  --include-cpu-baseline \
+  --out-dir build/llamacpp_benchmark
+```
+
+`bench/llamacpp_llm/` is a pure-stdlib suite aligned with `software/llamacpp/` covering native `llama-bench -nkvo 1 -o json` (with live NPU monitor telemetry and `LITENPU_MOE_STATS=1`), managed `serve.py` 512p+64 HTTP/SSE reference, and multi-user concurrency (`1,2,4,8`). For standalone C++ `GGML_OP_MUL_MAT_ID` microbenchmarking, see `bench/bench_llamacpp_moe.py`.
 
 ### Model Suite & Offline Roofline Analysis
 

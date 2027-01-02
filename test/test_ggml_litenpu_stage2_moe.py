@@ -419,9 +419,10 @@ static void mode_accuracy_moe(ggml_backend_reg_t npu_reg, ggml_backend_t cpu_bac
         const auto w_q = quantize_experts(qtype, w_f32, K, N, E);
         PersistentMoeWeight pw(moe_buft, qtype, K, N, E, "blk.0.ffn_up_exps.weight", w_q);
 
-        /* Prefill M=16 (warms slab cache + exercises whole-layer pooling), both b_ne1=1 and b_ne1=top_k. */
+        /* Prefill M=20 (> 16 batched-decode threshold; warms slab cache + whole-layer pooling),
+         * both b_ne1=1 and b_ne1=top_k. */
         for (int64_t b_ne1 : { int64_t(1), top_k }) {
-            const int64_t n_tok = 16;
+            const int64_t n_tok = 20;
             const auto x_f = make_f32(static_cast<size_t>(K * b_ne1 * n_tok),
                                       1000u + static_cast<uint32_t>(qtype) * 17u + static_cast<uint32_t>(b_ne1), 1.0f);
             std::vector<int32_t> ids(static_cast<size_t>(top_k * n_tok));
@@ -576,8 +577,8 @@ static void mode_ablation_case(
         check(after.decode_pcie_weight_bytes == 0u, "decode_pcie_weight_bytes must be 0");
         check(after.failed_jobs == 0u, "failed_jobs must be 0");
     } else if (subcase == "full_npu_first") {
-        /* Warm all 16 experts via Prefill chunk, then run Decode with 100% hit rate. */
-        const int64_t n_tok = 16;
+        /* Warm all 16 experts via Prefill chunk (n_tok > 16), then run Decode with 100% hit rate. */
+        const int64_t n_tok = 20;
         const auto x_pf = make_f32(static_cast<size_t>(K * n_tok), 4321u, 1.0f);
         std::vector<int32_t> ids_pf(static_cast<size_t>(top_k * n_tok));
         for (int64_t t = 0; t < n_tok; ++t) {
@@ -609,7 +610,7 @@ static void mode_ablation_case(
         check(after.decode_pcie_weight_bytes == 0u, "decode_pcie_weight_bytes must be 0");
         check(after.failed_jobs == 0u, "failed_jobs must be 0");
     } else if (subcase == "overflow_ping_pong") {
-        const int64_t n_tok = 16;
+        const int64_t n_tok = 20;
         const auto x_pf = make_f32(static_cast<size_t>(K * n_tok), 8888u, 1.0f);
         std::vector<int32_t> ids_pf(static_cast<size_t>(top_k * n_tok));
         for (int64_t t = 0; t < n_tok; ++t) {
@@ -657,8 +658,8 @@ static void mode_live_npu_moe(ggml_backend_reg_t npu_reg, ggml_backend_t cpu_bac
         const auto w_q = quantize_experts(qtype, w_f32, K, N, E);
         PersistentMoeWeight pw(moe_buft, qtype, K, N, E, "blk.0.ffn_gate_exps.weight", w_q);
 
-        /* M=16 Prefill (warms all 16 experts on live FPGA). */
-        const int64_t n_tok = 16;
+        /* M=20 Prefill (> 16 batched-decode threshold; warms all 16 experts on live FPGA). */
+        const int64_t n_tok = 20;
         const auto x_pf = make_f32(static_cast<size_t>(K * n_tok), 5000u + static_cast<uint32_t>(qtype), 1.0f);
         std::vector<int32_t> ids_pf(static_cast<size_t>(top_k * n_tok));
         for (int64_t t = 0; t < n_tok; ++t) {
@@ -731,8 +732,8 @@ static void mode_bug_regressions(
         const auto w_q = quantize_experts(GGML_TYPE_Q4_K, w_f32, K, N, E);
         PersistentMoeWeight pw(moe_buft, GGML_TYPE_Q4_K, K, N, E, "blk.0.ffn_gate_exps.weight", w_q);
 
-        /* Step 1: Warm experts in slab cache via Prefill so expert 2 is guaranteed a Decode hit. */
-        const int64_t n_warm = 8;
+        /* Step 1: Warm experts in slab cache via Prefill (n_warm > 16) so expert 2 is guaranteed a Decode hit. */
+        const int64_t n_warm = 20;
         const auto x_warm = make_f32(static_cast<size_t>(K * n_warm), 1102u, 1.0f);
         std::vector<int32_t> ids_warm(static_cast<size_t>(top_k * n_warm));
         for (int64_t t = 0; t < n_warm; ++t) {
@@ -796,8 +797,9 @@ static void mode_bug_regressions(
         check(met.cosine > 0.999, "BUG-5: >1024 chunk Prefill cosine too low");
         check(tel.failed_jobs == 0u, "BUG-5: failed_jobs must be 0");
     } else if (subcase == "bug6_non_contig_dev") {
-        /* BUG-6 regression: non-contiguous device-resident src1/ids/dst must be rejected by
-         * supports_op(), while contiguous device tensors and non-contiguous host tensors pass. */
+        /* Strided `ids` (matching `ggml_argsort_top_k` OLMoE layout where `nb[1] = n_experts * 4`),
+         * strided `src1`, and strided `dst` are supported on BOTH Host CPU and Host-RAM-backed
+         * `LiteNPU0` raw buffers, while malformed/overlapping strides are rejected. */
         ggml_backend_buffer_t d_moe = ggml_backend_buft_alloc_buffer(moe_buft, 0);
         ggml_backend_buffer_t d_dev = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(dev), 0);
         ggml_backend_buffer_t d_cpu = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), 0);
@@ -806,104 +808,142 @@ static void mode_bug_regressions(
         struct ggml_init_params p = { ggml_tensor_overhead() * 48 + 4096, nullptr, true };
         struct ggml_context * c = ggml_init(p);
 
-        struct ggml_tensor * as = ggml_new_tensor_3d(c, GGML_TYPE_Q4_K, 256, 128, 8);
+        struct ggml_tensor * as = ggml_new_tensor_3d(c, GGML_TYPE_Q4_K, 256, 128, 64);
         as->buffer = d_moe;
 
-        /* Positive control: contiguous device src1, ids, dst accepted. */
-        {
-            struct ggml_tensor * b   = ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 2, 4);
-            struct ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 4);
-            b->buffer   = d_dev;
-            ids->buffer = d_dev;
-            struct ggml_tensor * op = ggml_mul_mat_id(c, as, b, ids);
-            op->buffer = d_dev;
+        /* Positive 1: strided `ids` view (64 experts -> top_k=8, nb[1]=256 B) on CPU & LiteNPU0. */
+        for (ggml_backend_buffer_t tbuf : { d_cpu, d_dev }) {
+            struct ggml_tensor * b = ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 1, 16);
+            b->buffer = tbuf;
+            struct ggml_tensor * ids_base = ggml_new_tensor_2d(c, GGML_TYPE_I32, 64, 16);
+            ids_base->buffer = tbuf;
+            struct ggml_tensor * ids_view = ggml_view_2d(c, ids_base, 8, 16, ids_base->nb[1], 0);
+            ids_view->buffer = tbuf;
+            struct ggml_tensor * op = ggml_mul_mat_id(c, as, b, ids_view);
+            op->buffer = tbuf;
             check(ggml_backend_dev_supports_op(dev, op),
-                  "BUG-6: contiguous device src1/ids/dst should be supported");
+                  "BUG-6: strided argsort_top_k ids view must be supported on CPU and LiteNPU0");
         }
 
-        /* Negative 1: non-contiguous device src1 (direct buffer) rejected. */
-        {
-            struct ggml_tensor * b_base = ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 4, 4);
-            b_base->buffer = d_dev;
-            struct ggml_tensor * b_view = ggml_view_3d(c, b_base, 256, 2, 4,
-                                                       b_base->nb[1], b_base->nb[2], 0);
-            b_view->buffer = d_dev;
-            struct ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 4);
-            ids->buffer = d_cpu;
-            struct ggml_tensor * op = ggml_mul_mat_id(c, as, b_view, ids);
-            check(!ggml_backend_dev_supports_op(dev, op),
-                  "BUG-6: non-contiguous device src1 must be rejected");
-        }
-
-        /* Negative 2: non-contiguous device src1 view with view->buffer==nullptr rejected. */
-        {
-            struct ggml_tensor * b_base = ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 4, 4);
-            b_base->buffer = d_dev;
-            struct ggml_tensor * b_view = ggml_view_3d(c, b_base, 256, 2, 4,
-                                                       b_base->nb[1], b_base->nb[2], 0);
-            b_view->buffer = nullptr;
-            struct ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 4);
-            ids->buffer = d_cpu;
-            struct ggml_tensor * op = ggml_mul_mat_id(c, as, b_view, ids);
-            check(!ggml_backend_dev_supports_op(dev, op),
-                  "BUG-6: non-contiguous device src1 view (buffer==nullptr) must be rejected");
-        }
-
-        /* Negative 3: non-contiguous device ids rejected. */
+        /* Negative 1: malformed overlapping `ids->nb[1] < top_k * sizeof(int32_t)` rejected. */
         {
             struct ggml_tensor * b = ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 1, 4);
             b->buffer = d_cpu;
-            struct ggml_tensor * ids_base = ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, 4);
-            ids_base->buffer = d_dev;
-            struct ggml_tensor * ids_view = ggml_view_2d(c, ids_base, 2, 4, ids_base->nb[1], 0);
-            ids_view->buffer = d_dev;
-            struct ggml_tensor * op = ggml_mul_mat_id(c, as, b, ids_view);
+            struct ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 8, 4);
+            ids->buffer = d_cpu;
+            ids->nb[1] = 4 * sizeof(int32_t); /* overlapping (< 8 * 4) */
+            struct ggml_tensor * op = ggml_mul_mat_id(c, as, b, ids);
             check(!ggml_backend_dev_supports_op(dev, op),
-                  "BUG-6: non-contiguous device ids must be rejected");
+                  "BUG-6: overlapping ids->nb[1] must be rejected");
         }
 
-        /* Negative 4: non-contiguous device dst rejected. */
+        /* Negative 2: malformed `src1->nb[1] < K * sizeof(float)` rejected. */
         {
-            struct ggml_tensor * b   = ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 1, 4);
+            struct ggml_tensor * b = ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 2, 4);
+            b->buffer = d_dev;
+            b->nb[1] = 128 * sizeof(float); /* overlapping (< 256 * 4) */
             struct ggml_tensor * ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, 2, 4);
-            b->buffer   = d_cpu;
             ids->buffer = d_cpu;
             struct ggml_tensor * op = ggml_mul_mat_id(c, as, b, ids);
-            op->buffer = d_dev;
-            op->nb[1] += 64;
-            op->nb[2]  = op->nb[1] * op->ne[1];
             check(!ggml_backend_dev_supports_op(dev, op),
-                  "BUG-6: non-contiguous device dst must be rejected");
-        }
-
-        /* Positive control: non-contiguous HOST src1/ids/dst remain supported. */
-        {
-            struct ggml_tensor * b_base = ggml_new_tensor_3d(c, GGML_TYPE_F32, 256, 4, 4);
-            b_base->buffer = d_cpu;
-            struct ggml_tensor * b_view = ggml_view_3d(c, b_base, 256, 2, 4,
-                                                       b_base->nb[1], b_base->nb[2], 0);
-            b_view->buffer = d_cpu;
-            struct ggml_tensor * ids_base = ggml_new_tensor_2d(c, GGML_TYPE_I32, 4, 4);
-            ids_base->buffer = d_cpu;
-            struct ggml_tensor * ids_view = ggml_view_2d(c, ids_base, 2, 4, ids_base->nb[1], 0);
-            ids_view->buffer = d_cpu;
-            struct ggml_tensor * op = ggml_mul_mat_id(c, as, b_view, ids_view);
-            op->buffer = d_cpu;
-            op->nb[1] += 64;
-            op->nb[2]  = op->nb[1] * op->ne[1];
-            check(ggml_backend_dev_supports_op(dev, op),
-                  "BUG-6: non-contiguous host src1/ids/dst should remain supported");
+                  "BUG-6: overlapping src1->nb[1] must be rejected");
         }
 
         ggml_free(c);
         ggml_backend_buffer_free(d_cpu);
         ggml_backend_buffer_free(d_dev);
         ggml_backend_buffer_free(d_moe);
-        std::printf("BUG6_OK\n");
+
+        /* End-to-end execution check with real OLMoE-style strided `ids` (`ne=[8,20], nb[1]=64*4`)
+         * on BOTH Host CPU and LiteNPU0 raw buffers! */
+        const int64_t K = 256, N = 128, E = 64, top_k = 8, n_tok = 20;
+        const auto w_f32 = make_f32(static_cast<size_t>(K * N * E), 6601u, 0.25f);
+        const auto w_q = quantize_experts(GGML_TYPE_Q4_K, w_f32, K, N, E);
+        PersistentMoeWeight pw(moe_buft, GGML_TYPE_Q4_K, K, N, E, "blk.0.ffn_gate_exps.weight", w_q);
+
+        const auto x_f = make_f32(static_cast<size_t>(K * n_tok), 6602u, 1.0f);
+        std::vector<int32_t> full_sorted_ids(static_cast<size_t>(E * n_tok), 0);
+        std::vector<int32_t> tight_ids(static_cast<size_t>(top_k * n_tok), 0);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t e = 0; e < E; ++e) {
+                const int32_t eid = static_cast<int32_t>((t * 11 + e * 7) % E);
+                full_sorted_ids[static_cast<size_t>(t * E + e)] = eid;
+                if (e < top_k) {
+                    tight_ids[static_cast<size_t>(t * top_k + e)] = eid;
+                }
+            }
+        }
+        const auto ref = run_cpu_mmid(cpu_backend, GGML_TYPE_Q4_K, K, N, E, top_k, 1, n_tok, w_q, x_f, tight_ids);
+
+        for (bool on_dev : { false, true }) {
+            struct ggml_init_params gp = {
+                ggml_tensor_overhead() * 24 + ggml_graph_overhead() + 4096, nullptr, true
+            };
+            struct ggml_context * gc = ggml_init(gp);
+            struct ggml_tensor * b = ggml_new_tensor_3d(gc, GGML_TYPE_F32, K, 1, n_tok);
+            struct ggml_tensor * ids_full = ggml_new_tensor_2d(gc, GGML_TYPE_I32, E, n_tok);
+            struct ggml_tensor * ids_view = ggml_view_2d(gc, ids_full, top_k, n_tok, ids_full->nb[1], 0);
+            struct ggml_tensor * dst = ggml_mul_mat_id(gc, pw.as, b, ids_view);
+            ggml_backend_buffer_t io_buf = on_dev
+                ? ggml_backend_alloc_ctx_tensors_from_buft(gc, ggml_backend_dev_buffer_type(dev))
+                : ggml_backend_alloc_ctx_tensors(gc, cpu_backend);
+            check(io_buf != nullptr, "BUG-6: strided io_buf alloc failed");
+            check(ggml_backend_dev_supports_op(dev, dst), "BUG-6: strided dst op must be supported");
+            ggml_backend_tensor_set(b, x_f.data(), 0, x_f.size() * sizeof(float));
+            ggml_backend_tensor_set(ids_full, full_sorted_ids.data(), 0, full_sorted_ids.size() * sizeof(int32_t));
+
+            struct ggml_cgraph * gf = ggml_new_graph(gc);
+            ggml_build_forward_expand(gf, dst);
+            check(ggml_backend_graph_compute(npu_backend, gf) == GGML_STATUS_SUCCESS,
+                  "BUG-6: strided ids Prefill compute failed");
+            std::vector<float> got(static_cast<size_t>(N * top_k * n_tok), 0.0f);
+            ggml_backend_tensor_get(dst, got.data(), 0, got.size() * sizeof(float));
+            const auto met = compare_f32(got, ref);
+            check(met.cosine > 0.9995, "BUG-6: strided ids Prefill cosine too low");
+            ggml_backend_buffer_free(io_buf);
+            ggml_free(gc);
+        }
+        std::printf("BUG6_OK strided_ids_prefill=OK\n");
+    } else if (subcase == "teardown_telemetry") {
+        /* Verify MoE cache info & stats survive unregister_buffer()/destroy_cache() teardown. */
+        const int64_t K = 256, N = 128, E = 8, top_k = 4, n_tok = 20;
+        const auto w_f32 = make_f32(static_cast<size_t>(K * N * E), 8801u, 0.35f);
+        const auto w_q = quantize_experts(GGML_TYPE_Q4_K, w_f32, K, N, E);
+        {
+            PersistentMoeWeight pw(moe_buft, GGML_TYPE_Q4_K, K, N, E, "blk.0.ffn_gate_exps.weight", w_q);
+            const auto x_pf = make_f32(static_cast<size_t>(K * n_tok), 8802u, 1.0f);
+            std::vector<int32_t> ids_pf(static_cast<size_t>(top_k * n_tok));
+            for (int64_t t = 0; t < n_tok; ++t) {
+                for (int64_t ki = 0; ki < top_k; ++ki) {
+                    ids_pf[static_cast<size_t>(t * top_k + ki)] = static_cast<int32_t>((t + ki * 2) % E);
+                }
+            }
+            (void)run_npu_mmid(dev, npu_backend, cpu_backend, pw.as, top_k, 1, n_tok, x_pf, ids_pf, false);
+
+            const auto x_d = make_f32(static_cast<size_t>(K), 8803u, 1.0f);
+            const std::vector<int32_t> ids_d = { 5, 1, 7, 2 };
+            (void)run_npu_mmid(dev, npu_backend, cpu_backend, pw.as, top_k, 1, 1, x_d, ids_d, false);
+        }
+        /* PersistentMoeWeight is now destroyed (unregister_buffer -> destroy_cache already ran). */
+        moe_telemetry_t tel{};
+        check(get_tel(dev, &tel, sizeof(tel)), "teardown_telemetry: get_tel failed");
+        std::printf("TEARDOWN_TEL_OK slots=%u per_layer=%u pp=%u dec_hits=%llu/%llu pf_lookups=%llu vram_peak=%llu\n",
+                    tel.total_slots, tel.decode_slots_per_layer, tel.ping_pong_slots,
+                    static_cast<unsigned long long>(tel.decode_hits),
+                    static_cast<unsigned long long>(tel.decode_lookups),
+                    static_cast<unsigned long long>(tel.prefill_lookups),
+                    static_cast<unsigned long long>(tel.vram_peak_bytes));
+        check(tel.total_slots > 0u, "teardown_telemetry: total_slots must survive destroy_cache");
+        check(tel.decode_slots_per_layer > 0u, "teardown_telemetry: decode_slots_per_layer must survive");
+        check(tel.ping_pong_slots > 0u, "teardown_telemetry: ping_pong_slots must survive");
+        check(tel.prefill_lookups > 0u, "teardown_telemetry: prefill_lookups must survive");
+        check(tel.decode_lookups == 4u && tel.decode_hits == 4u,
+              "teardown_telemetry: decode_hits/lookups must survive destroy_cache");
+        check(tel.vram_peak_bytes > 0u, "teardown_telemetry: vram_peak_bytes must be > 0");
     } else if (subcase == "bug9_legacy_int8") {
         /* BUG-9 regression: legacy INT8-output bitstream (no INT32 dtype bit) executes MoE
          * Prefill + Decode with negative signed outputs and zero C++17 left-shift UB. */
-        const int64_t K = 256, N = 128, E = 8, top_k = 4, n_tok = 16;
+        const int64_t K = 256, N = 128, E = 8, top_k = 4, n_tok = 20;
         const auto w_f32 = make_f32(static_cast<size_t>(K * N * E), 9901u, 0.35f);
         const auto w_q = quantize_experts(GGML_TYPE_Q4_K, w_f32, K, N, E);
         PersistentMoeWeight pw(moe_buft, GGML_TYPE_Q4_K, K, N, E, "blk.0.ffn_up_exps.weight", w_q);
@@ -964,12 +1004,16 @@ static void mode_bug_regressions(
             check(met.cosine > 0.999, "BUG-11: cosine too low for M=" + std::to_string(n_tok));
         };
 
-        /* Trigger M=1 template donor first via 2-token Prefill with 1 token per expert
-         * (creates slab cache + loads M=1 donor template for pw1, warming experts 0..3). */
+        /* Trigger M=1 template donor first via 20-token Prefill with 1 token per expert
+         * (creates slab cache + loads M=1 donor template for pw1, warming experts 0..11). */
         {
-            const int64_t n_tok = 2;
+            const int64_t n_tok = 20;
             const auto x = make_f32(static_cast<size_t>(K1 * n_tok), 11200u, 1.0f);
-            const std::vector<int32_t> ids = { 0, 1, 2, 3 };
+            std::vector<int32_t> ids(static_cast<size_t>(top_k * n_tok));
+            for (int64_t t = 0; t < n_tok; ++t) {
+                ids[static_cast<size_t>(t * top_k + 0)] = static_cast<int32_t>(t % E);
+                ids[static_cast<size_t>(t * top_k + 1)] = static_cast<int32_t>((t + 1) % E);
+            }
             const auto ref = run_cpu_mmid(cpu_backend, GGML_TYPE_Q4_K, K1, N1, E, top_k, 1, n_tok, w1_q, x, ids);
             const auto got = run_npu_mmid(dev, npu_backend, cpu_backend, pw1.as, top_k, 1, n_tok, x, ids, false);
             check(compare_f32(got, ref).cosine > 0.999, "BUG-11: M=1 donor warmup cosine too low");
@@ -1013,6 +1057,291 @@ static void mode_bug_regressions(
         check(tel.vram_total_bytes > 0u, "BUG-11: vram_total_bytes must be > 0");
         check(vram_pct < 92.0, "BUG-11: small-VRAM peak exceeded 92% budget");
         check(tel.failed_jobs == 0u, "BUG-11: failed_jobs must be 0");
+    } else if (subcase == "accel_sched_init") {
+        /* P0 regression: mirror upstream `llama_context` backend enumeration:
+         * [GPU devices (LiteNPU0..N-1), ACCEL devices (LiteNPU0_MoE..), CPU]
+         * passed into `ggml_backend_sched_new()` with explicit default bufts. */
+        const size_t n_gpu = ggml_backend_reg_dev_count(npu_reg);
+        check(n_gpu >= 1u, "accel_sched_init: expected >= 1 GPU device");
+
+        std::vector<ggml_backend_t> backends;
+        std::vector<ggml_backend_t> owned_backends;
+        std::vector<ggml_backend_buffer_type_t> bufts;
+
+        for (size_t i = 0; i < n_gpu; ++i) {
+            ggml_backend_dev_t gdev = ggml_backend_reg_dev_get(npu_reg, i);
+            ggml_backend_t gb = ggml_backend_dev_init(gdev, nullptr);
+            check(gb != nullptr, "accel_sched_init: failed to init GPU backend");
+            owned_backends.push_back(gb);
+            backends.push_back(gb);
+            bufts.push_back(ggml_backend_get_default_buffer_type(gb));
+        }
+
+        std::vector<ggml_backend_dev_t> accel_devs;
+        std::vector<ggml_backend_t> accel_backends;
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            ggml_backend_dev_t d = ggml_backend_dev_get(i);
+            if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+                ggml_backend_buffer_type_t abuft = ggml_backend_dev_buffer_type(d);
+                check(abuft != nullptr, "accel_sched_init: ACCEL default buft is null");
+                check(ggml_backend_dev_supports_buft(d, abuft),
+                      "accel_sched_init: ACCEL dev must support its own default buft");
+                check(!ggml_backend_dev_supports_buft(d, ggml_backend_cpu_buffer_type()),
+                      "accel_sched_init: ACCEL dev must not claim CPU buft");
+                check(!ggml_backend_dev_supports_buft(d, ggml_backend_dev_buffer_type(dev)),
+                      "accel_sched_init: ACCEL dev must not claim GPU VRAM buft");
+
+                ggml_backend_t ab = ggml_backend_dev_init(d, nullptr);
+                check(ab != nullptr, "accel_sched_init: failed to init ACCEL backend");
+                check(ggml_backend_name(ab) != nullptr, "accel_sched_init: ACCEL backend name is null");
+                owned_backends.push_back(ab);
+                accel_devs.push_back(d);
+                accel_backends.push_back(ab);
+                backends.push_back(ab);
+                bufts.push_back(ggml_backend_get_default_buffer_type(ab));
+            }
+        }
+        check(accel_devs.size() >= n_gpu, "accel_sched_init: expected >= n_gpu ACCEL MoE carriers");
+        if (accel_devs.size() >= 2u) {
+            check(!ggml_backend_dev_supports_buft(
+                      accel_devs[0], ggml_backend_dev_buffer_type(accel_devs[1])),
+                  "accel_sched_init: ACCEL dev0 must reject ACCEL dev1 buft");
+        }
+
+        backends.push_back(cpu_backend);
+        bufts.push_back(ggml_backend_get_default_buffer_type(cpu_backend));
+
+        /* Upstream `llama_context` calls ggml_backend_sched_new(backends, bufts, n, ...),
+         * which GGML_ASSERTs `ggml_backend_supports_buft(backends[b], bufts[b])`. */
+        ggml_backend_sched_t sched = ggml_backend_sched_new(
+            backends.data(), bufts.data(), static_cast<int>(backends.size()),
+            GGML_DEFAULT_GRAPH_SIZE, false, true);
+        check(sched != nullptr, "accel_sched_init: ggml_backend_sched_new failed");
+
+        /* 1. Dense MUL_MAT (weight on LiteNPU0 VRAM) -> SCALE (CPU) with ACCEL backends present. */
+        {
+            const int64_t K = 256, N = 128, M = 4;
+            const auto w_f = make_f32(static_cast<size_t>(K * N), 7101u, 0.35f);
+            const auto w_q = quantize_experts(GGML_TYPE_Q4_K, w_f, K, N, 1);
+            const auto x_f = make_f32(static_cast<size_t>(K * M), 7102u, 1.0f);
+
+            struct ggml_init_params wp = { ggml_tensor_overhead() * 8 + 1024, nullptr, true };
+            struct ggml_context * w_ctx = ggml_init(wp);
+            struct ggml_tensor * w = ggml_new_tensor_2d(w_ctx, GGML_TYPE_Q4_K, K, N);
+            ggml_set_name(w, "blk.0.attn_q.weight");
+            ggml_backend_buffer_t w_buf = ggml_backend_alloc_ctx_tensors_from_buft(
+                w_ctx, ggml_backend_dev_buffer_type(dev));
+            check(w_buf != nullptr, "accel_sched_init: dense w_buf alloc failed");
+            ggml_backend_buffer_set_usage(w_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ggml_backend_tensor_set(w, w_q.data(), 0, w_q.size());
+
+            struct ggml_init_params gp = {
+                ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true
+            };
+            struct ggml_context * gc = ggml_init(gp);
+            struct ggml_tensor * x = ggml_new_tensor_2d(gc, GGML_TYPE_F32, K, M);
+            struct ggml_tensor * mm = ggml_mul_mat(gc, w, x);
+            struct ggml_tensor * out = ggml_scale(gc, mm, 0.5f);
+            struct ggml_cgraph * gf = ggml_new_graph(gc);
+            ggml_build_forward_expand(gf, out);
+
+            ggml_backend_sched_reset(sched);
+            check(ggml_backend_sched_alloc_graph(sched, gf), "accel_sched_init: dense alloc_graph failed");
+            check(ggml_backend_sched_get_tensor_backend(sched, mm) == backends[0],
+                  "accel_sched_init: dense MUL_MAT must run on LiteNPU0");
+            check(ggml_backend_sched_get_tensor_backend(sched, out) == cpu_backend,
+                  "accel_sched_init: SCALE must run on CPU");
+            ggml_backend_tensor_set(x, x_f.data(), 0, x_f.size() * sizeof(float));
+            check(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS,
+                  "accel_sched_init: dense sched compute failed");
+
+            std::vector<float> got(static_cast<size_t>(N * M), 0.0f);
+            ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+
+            /* CPU reference */
+            struct ggml_context * rc = ggml_init(gp);
+            struct ggml_tensor * rw = ggml_new_tensor_2d(rc, GGML_TYPE_Q4_K, K, N);
+            struct ggml_tensor * rx = ggml_new_tensor_2d(rc, GGML_TYPE_F32, K, M);
+            struct ggml_tensor * ro = ggml_scale(rc, ggml_mul_mat(rc, rw, rx), 0.5f);
+            ggml_backend_buffer_t rbuf = ggml_backend_alloc_ctx_tensors(rc, cpu_backend);
+            ggml_backend_tensor_set(rw, w_q.data(), 0, w_q.size());
+            ggml_backend_tensor_set(rx, x_f.data(), 0, x_f.size() * sizeof(float));
+            struct ggml_cgraph * rgf = ggml_new_graph(rc);
+            ggml_build_forward_expand(rgf, ro);
+            check(ggml_backend_graph_compute(cpu_backend, rgf) == GGML_STATUS_SUCCESS,
+                  "accel_sched_init: dense cpu ref failed");
+            std::vector<float> ref(static_cast<size_t>(N * M), 0.0f);
+            ggml_backend_tensor_get(ro, ref.data(), 0, ref.size() * sizeof(float));
+
+            const auto met = compare_f32(got, ref);
+            check(met.cosine > 0.9995, "accel_sched_init: dense cos too low");
+
+            ggml_backend_buffer_free(rbuf);
+            ggml_free(rc);
+            ggml_free(gc);
+            ggml_backend_buffer_free(w_buf);
+            ggml_free(w_ctx);
+        }
+
+        /* 2. MoE MUL_MAT_ID (weight on LiteNPU0_MoE) -> SCALE (CPU) with ACCEL backends present. */
+        {
+            const int64_t K = 256, N = 128, E = 8, top_k = 2, n_tok = 4;
+            const auto w_f = make_f32(static_cast<size_t>(K * N * E), 7201u, 0.35f);
+            const auto w_q = quantize_experts(GGML_TYPE_Q4_K, w_f, K, N, E);
+            PersistentMoeWeight pw(moe_buft, GGML_TYPE_Q4_K, K, N, E, "blk.0.ffn_gate_exps.weight", w_q);
+
+            struct ggml_init_params gp = {
+                ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true
+            };
+            struct ggml_context * gc = ggml_init(gp);
+            struct ggml_tensor * b   = ggml_new_tensor_3d(gc, GGML_TYPE_F32, K, 1, n_tok);
+            struct ggml_tensor * ids = ggml_new_tensor_2d(gc, GGML_TYPE_I32, top_k, n_tok);
+            struct ggml_tensor * mm  = ggml_mul_mat_id(gc, pw.as, b, ids);
+            struct ggml_tensor * out = ggml_scale(gc, mm, 0.25f);
+            struct ggml_cgraph * gf = ggml_new_graph(gc);
+            ggml_build_forward_expand(gf, out);
+
+            ggml_backend_sched_reset(sched);
+            check(ggml_backend_sched_alloc_graph(sched, gf), "accel_sched_init: moe alloc_graph failed");
+            ggml_backend_t mm_backend = ggml_backend_sched_get_tensor_backend(sched, mm);
+            check(mm_backend == backends[0],
+                  "accel_sched_init: MUL_MAT_ID must run on LiteNPU0 GPU, not ACCEL carrier");
+            for (ggml_backend_t ab : accel_backends) {
+                check(mm_backend != ab, "accel_sched_init: ACCEL carrier must never steal ops");
+                check(ggml_backend_sched_get_buffer_size(sched, ab) == 0u,
+                      "accel_sched_init: ACCEL carrier compute buffer must stay 0 bytes");
+            }
+            check(ggml_backend_sched_get_tensor_backend(sched, out) == cpu_backend,
+                  "accel_sched_init: MoE SCALE must run on CPU");
+
+            const auto x_f = make_f32(static_cast<size_t>(K * n_tok), 7202u, 1.0f);
+            std::vector<int32_t> ids_v = { 5, 1,  3, 6,  0, 7,  2, 4 };
+            ggml_backend_tensor_set(b, x_f.data(), 0, x_f.size() * sizeof(float));
+            ggml_backend_tensor_set(ids, ids_v.data(), 0, ids_v.size() * sizeof(int32_t));
+            check(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS,
+                  "accel_sched_init: moe sched compute failed");
+
+            std::vector<float> got(static_cast<size_t>(N * top_k * n_tok), 0.0f);
+            ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+            auto ref = run_cpu_mmid(cpu_backend, GGML_TYPE_Q4_K, K, N, E, top_k, 1, n_tok, w_q, x_f, ids_v);
+            for (float & v : ref) v *= 0.25f;
+            const auto met = compare_f32(got, ref);
+            std::printf("ACCEL_SCHED_OK n_gpu=%zu n_accel=%zu moe_cos=%.6f\n",
+                        n_gpu, accel_devs.size(), met.cosine);
+            check(met.cosine > 0.9995, "accel_sched_init: moe cos too low");
+
+            ggml_free(gc);
+        }
+
+        ggml_backend_sched_free(sched);
+        for (ggml_backend_t ob : owned_backends) {
+            ggml_backend_free(ob);
+        }
+    } else if (subcase == "batched_decode_cache") {
+        /* P1 regression: concurrent small-batch decode (`n_tokens = 4`, e.g. `llama-server -np 4`)
+         * must stay strictly in persistent Decode Cache mode: ZERO `prefill_lookups`/`prefill_hits`/
+         * `prefill_loads`/`evictions`/`decode_pcie_weight_bytes`, bit-exact cosine > 0.9995 for both
+         * `b_ne1 = 1` and `b_ne1 = top_k`, `-1` masking, and RAII pin safety on invalid `eid`. */
+        const int64_t K = 256, N = 128, E = 12, top_k = 4;
+        const auto w_f32 = make_f32(static_cast<size_t>(K * N * E), 4401u, 0.35f);
+        const auto w_q = quantize_experts(GGML_TYPE_Q4_K, w_f32, K, N, E);
+        PersistentMoeWeight pw(moe_buft, GGML_TYPE_Q4_K, K, N, E, "blk.0.ffn_gate_exps.weight", w_q);
+
+        /* Warm experts 0..7 via Prefill (n_tok = 20), leaving 8..11 cold. */
+        {
+            const int64_t n_warm = 20;
+            const auto x_w = make_f32(static_cast<size_t>(K * n_warm), 4402u, 1.0f);
+            std::vector<int32_t> ids_w(static_cast<size_t>(top_k * n_warm));
+            for (int64_t t = 0; t < n_warm; ++t) {
+                for (int64_t ki = 0; ki < top_k; ++ki) {
+                    ids_w[static_cast<size_t>(t * top_k + ki)] = static_cast<int32_t>((t + ki * 2) % 8);
+                }
+            }
+            (void)run_npu_mmid(dev, npu_backend, cpu_backend, pw.as, top_k, 1, n_warm, x_w, ids_w, false);
+        }
+
+        moe_telemetry_t before{};
+        check(get_tel(dev, &before, sizeof(before)), "batched_decode: get_tel before failed");
+
+        /* Run concurrent batched decode n_tokens = 4 with mix of hot (0..7), cold (8..11), and -1 mask. */
+        const int64_t n_bd = 4;
+        const std::vector<int32_t> ids_bd = {
+            2, 5, 8, -1,
+            2, 1, 9,  4,
+            5, 2, 0, 10,
+            7, 5, 2, 11,
+        };
+        for (int64_t b_ne1 : { int64_t(1), top_k }) {
+            const auto x_bd = make_f32(static_cast<size_t>(K * b_ne1 * n_bd),
+                                       4410u + static_cast<uint32_t>(b_ne1), 1.0f);
+            const auto ref = run_cpu_mmid(cpu_backend, GGML_TYPE_Q4_K, K, N, E, top_k, b_ne1, n_bd, w_q, x_bd, ids_bd);
+            const auto got = run_npu_mmid(dev, npu_backend, cpu_backend, pw.as, top_k, b_ne1, n_bd, x_bd, ids_bd, false);
+            const auto met = compare_f32(got, ref);
+            std::printf("BATCHED_DECODE b_ne1=%lld M=%lld cos=%.6f rel_rmse=%.5f\n",
+                        static_cast<long long>(b_ne1), static_cast<long long>(n_bd),
+                        met.cosine, met.rel_rmse);
+            check(met.cosine > 0.9995, "batched_decode cosine <= 0.9995");
+        }
+
+        moe_telemetry_t after{};
+        check(get_tel(dev, &after, sizeof(after)), "batched_decode: get_tel after failed");
+        const uint64_t d_pf_lookups = after.prefill_lookups - before.prefill_lookups;
+        const uint64_t d_pf_hits    = after.prefill_hits - before.prefill_hits;
+        const uint64_t d_pf_loads   = after.prefill_loads - before.prefill_loads;
+        const uint64_t d_evictions  = after.evictions - before.evictions;
+        const uint64_t d_dec_hits   = after.decode_hits - before.decode_hits;
+        const uint64_t d_dec_npu    = after.decode_npu_experts - before.decode_npu_experts;
+        const uint64_t d_dec_cpu    = after.decode_cpu_experts - before.decode_cpu_experts;
+        std::printf("BATCHED_DECODE_TEL pf_lookups=%llu pf_hits=%llu pf_loads=%llu evict=%llu dec_hits=%llu dec_npu=%llu dec_cpu=%llu pcie_b=%llu failed=%llu\n",
+                    static_cast<unsigned long long>(d_pf_lookups),
+                    static_cast<unsigned long long>(d_pf_hits),
+                    static_cast<unsigned long long>(d_pf_loads),
+                    static_cast<unsigned long long>(d_evictions),
+                    static_cast<unsigned long long>(d_dec_hits),
+                    static_cast<unsigned long long>(d_dec_npu),
+                    static_cast<unsigned long long>(d_dec_cpu),
+                    static_cast<unsigned long long>(after.decode_pcie_weight_bytes),
+                    static_cast<unsigned long long>(after.failed_jobs));
+        check(d_pf_lookups == 0u, "batched_decode must NOT enter Prefill (prefill_lookups != 0)");
+        check(d_pf_hits == 0u,    "batched_decode must have 0 prefill_hits");
+        check(d_pf_loads == 0u,   "batched_decode must have 0 prefill_loads");
+        check(d_evictions == 0u,  "batched_decode must have 0 evictions");
+        check(after.decode_pcie_weight_bytes == 0u, "batched_decode must transfer 0 foreground PCIe weight bytes");
+        check(d_dec_hits > 0u && d_dec_npu > 0u && d_dec_cpu > 0u,
+              "batched_decode must run hot hits on NPU and cold misses on CPU");
+        check(after.failed_jobs == 0u, "batched_decode failed_jobs must be 0");
+
+        /* Verify invalid eid in batched decode fails cleanly without leaking decode pins. */
+        {
+            struct ggml_init_params gp = {
+                ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true
+            };
+            struct ggml_context * gc = ggml_init(gp);
+            struct ggml_tensor * b   = ggml_new_tensor_3d(gc, GGML_TYPE_F32, K, 1, n_bd);
+            struct ggml_tensor * ids = ggml_new_tensor_2d(gc, GGML_TYPE_I32, top_k, n_bd);
+            struct ggml_tensor * dst = ggml_mul_mat_id(gc, pw.as, b, ids);
+            ggml_backend_buffer_t ib = ggml_backend_alloc_ctx_tensors(gc, cpu_backend);
+            const auto x_bd = make_f32(static_cast<size_t>(K * n_bd), 4420u, 1.0f);
+            std::vector<int32_t> bad_ids = ids_bd;
+            bad_ids[7] = 999;
+            ggml_backend_tensor_set(b, x_bd.data(), 0, x_bd.size() * sizeof(float));
+            ggml_backend_tensor_set(ids, bad_ids.data(), 0, bad_ids.size() * sizeof(int32_t));
+            struct ggml_cgraph * gf = ggml_new_graph(gc);
+            ggml_build_forward_expand(gf, dst);
+            check(ggml_backend_graph_compute(npu_backend, gf) == GGML_STATUS_FAILED,
+                  "batched_decode invalid eid must fail cleanly");
+            ggml_backend_buffer_free(ib);
+            ggml_free(gc);
+        }
+        /* Subsequent Prefill must succeed (proves zero leaked decode pins). */
+        {
+            const int64_t n_pf = 20;
+            const auto x_pf = make_f32(static_cast<size_t>(K * n_pf), 4430u, 1.0f);
+            std::vector<int32_t> ids_pf(static_cast<size_t>(top_k * n_pf), 0);
+            const auto ref = run_cpu_mmid(cpu_backend, GGML_TYPE_Q4_K, K, N, E, top_k, 1, n_pf, w_q, x_pf, ids_pf);
+            const auto got = run_npu_mmid(dev, npu_backend, cpu_backend, pw.as, top_k, 1, n_pf, x_pf, ids_pf, false);
+            check(compare_f32(got, ref).cosine > 0.9995, "post-batched-decode Prefill failed");
+        }
     } else {
         die("unknown bug_regressions subcase: " + subcase);
     }
@@ -1323,12 +1652,19 @@ class TestGgmlLiteNPUStage2MoE(unittest.TestCase):
         )
         self.assertIn("BUG5_OK chunks=1100", p5.stdout)
 
-        # BUG-6: non-contiguous device src1/ids/dst rejected cleanly by supports_op()
+        # Strided ids (OLMoE ggml_argsort_top_k layout) Prefill + malformed stride rejection
         p6 = _run_harness(
             self.harness_exe, "bug_regressions", DRIVER_MOCK_DIR, self.mock_so,
             base_env, subcase="bug6_non_contig_dev",
         )
-        self.assertIn("BUG6_OK", p6.stdout)
+        self.assertIn("BUG6_OK strided_ids_prefill=OK", p6.stdout)
+
+        # Preserved MoE telemetry across unregister_buffer() / destroy_cache() teardown
+        p_tel = _run_harness(
+            self.harness_exe, "bug_regressions", DRIVER_MOCK_DIR, self.mock_so,
+            base_env, subcase="teardown_telemetry",
+        )
+        self.assertIn("TEARDOWN_TEL_OK", p_tel.stdout)
 
         # BUG-9: legacy INT8-output bitstream fallback (no INT32 dtype bit) executes UB-free
         p9 = _run_harness(
@@ -1345,6 +1681,25 @@ class TestGgmlLiteNPUStage2MoE(unittest.TestCase):
             subcase="bug11_small_vram_sharing",
         )
         self.assertIn("BUG11_OK", p11.stdout)
+
+        # P0 regression: upstream llama_context enumerates [LiteNPU<i>, LiteNPU<i>_MoE (ACCEL), CPU]
+        # and passes explicit default bufts into ggml_backend_sched_new()
+        for uri, expected_n in (("mock://2", 1), ("mock://2,mock://2", 2)):
+            with self.subTest(accel_sched_uri=uri):
+                p_accel = _run_harness(
+                    self.harness_exe, "bug_regressions", DRIVER_MOCK_DIR, self.mock_so,
+                    {**base_env, "LITENPU_HW_URI": uri},
+                    subcase="accel_sched_init",
+                )
+                self.assertIn(f"ACCEL_SCHED_OK n_gpu={expected_n} n_accel={expected_n}", p_accel.stdout)
+
+        # P1 regression: concurrent small-batch decode (n_tokens=4) stays in persistent Decode Cache
+        p_bd = _run_harness(
+            self.harness_exe, "bug_regressions", DRIVER_MOCK_DIR, self.mock_so,
+            {**base_env, "LITENPU_MOE_BG_PROMOTE": "0"},
+            subcase="batched_decode_cache",
+        )
+        self.assertIn("BATCHED_DECODE_TEL pf_lookups=0 pf_hits=0 pf_loads=0 evict=0", p_bd.stdout)
 
     def test_live_rk_xcku5p_npu_moe(self) -> None:
         if not _live_npu_available():

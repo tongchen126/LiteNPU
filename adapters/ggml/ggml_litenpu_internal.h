@@ -21,12 +21,15 @@
 #define LITENPU_ADAPTERS_GGML_GGML_LITENPU_INTERNAL_H
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -41,12 +44,317 @@
 
 /* Constants ------------------------------------------------------------------------------------ */
 
-static constexpr uint32_t GGML_LITENPU_MAX_DEVICES         = LITENPU_MONITOR_MAX_DEVICES;
-static constexpr uint32_t GGML_LITENPU_MAX_SHARDS          = LITENPU_MAX_CORES;
-static constexpr uint32_t GGML_LITENPU_NUM_M_TIERS         = 5u;
-static constexpr uint32_t GGML_LITENPU_M_TIERS[GGML_LITENPU_NUM_M_TIERS] = { 1u, 4u, 8u, 16u, 32u };
-static constexpr uint64_t GGML_LITENPU_BO_IO_CHUNK_BYTES   = 256ULL * 1024ULL * 1024ULL; /* <= 256 MiB */
-static constexpr size_t   GGML_LITENPU_DEFAULT_LRU_TIERS   = 512u;
+static constexpr uint32_t GGML_LITENPU_MAX_DEVICES           = LITENPU_MONITOR_MAX_DEVICES;
+static constexpr uint32_t GGML_LITENPU_MAX_SHARDS            = LITENPU_MAX_CORES;
+static constexpr uint32_t GGML_LITENPU_NUM_M_TIERS           = 9u;
+static constexpr uint32_t GGML_LITENPU_M_TIERS[GGML_LITENPU_NUM_M_TIERS] = {
+    1u, 4u, 8u, 16u, 32u, 64u, 128u, 256u, 512u
+};
+static constexpr uint64_t GGML_LITENPU_BO_IO_CHUNK_BYTES     = 256ULL * 1024ULL * 1024ULL; /* <= 256 MiB */
+static constexpr size_t   GGML_LITENPU_DEFAULT_LRU_TEMPLATES = 48u;
+
+/* Persistent Per-Device Lightweight Thread Pools (Zero Global Mutable State) ------------------- */
+
+/* Leaf parallel-for pool (caller participates alongside persistent workers; never nests). */
+class ggml_litenpu_parallel_pool {
+public:
+    ggml_litenpu_parallel_pool() = default;
+    ~ggml_litenpu_parallel_pool() { shutdown(); }
+
+    ggml_litenpu_parallel_pool(const ggml_litenpu_parallel_pool &) = delete;
+    ggml_litenpu_parallel_pool & operator=(const ggml_litenpu_parallel_pool &) = delete;
+
+    template <typename Fn>
+    void parallel_for(size_t count, uint32_t max_threads, Fn && fn) {
+        if (count == 0u) {
+            return;
+        }
+        const uint32_t target_threads = static_cast<uint32_t>(
+            std::min<size_t>(std::max<uint32_t>(1u, max_threads), count));
+        if (target_threads <= 1u) {
+            for (size_t i = 0u; i < count; ++i) {
+                fn(i);
+            }
+            return;
+        }
+
+        const uint32_t want_workers = target_threads - 1u;
+        ensure_workers(want_workers);
+
+        auto dispatch = [&](size_t idx) { fn(idx); };
+        using FnType = decltype(dispatch);
+        auto thunk = [](void *ctx, size_t idx) {
+            (*static_cast<FnType *>(ctx))(idx);
+        };
+
+        const uint32_t use_workers = static_cast<uint32_t>(
+            std::min<size_t>(want_workers, workers_.size()));
+        if (use_workers == 0u) {
+            for (size_t i = 0u; i < count; ++i) {
+                dispatch(i);
+            }
+            return;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_fn_      = thunk;
+            task_ctx_     = &dispatch;
+            task_count_   = count;
+            next_idx_.store(0u, std::memory_order_relaxed);
+            active_limit_ = use_workers;
+            remaining_    = use_workers;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+
+        while (true) {
+            const size_t idx = next_idx_.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= count) {
+                break;
+            }
+            dispatch(idx);
+        }
+
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return remaining_ == 0u; });
+        task_fn_  = nullptr;
+        task_ctx_ = nullptr;
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_ && workers_.empty()) {
+                return;
+            }
+            stop_ = true;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        for (auto & th : workers_) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+        workers_.clear();
+    }
+
+private:
+    void ensure_workers(uint32_t want_workers) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_ || workers_.size() >= want_workers) {
+            return;
+        }
+        const uint64_t start_gen = gen_;
+        while (workers_.size() < want_workers) {
+            const uint32_t wid = static_cast<uint32_t>(workers_.size());
+            workers_.emplace_back([this, wid, start_gen]() { worker_loop(wid, start_gen); });
+        }
+    }
+
+    void worker_loop(uint32_t wid, uint64_t my_gen) {
+        while (true) {
+            void (*fn)(void *, size_t) = nullptr;
+            void *ctx = nullptr;
+            size_t count = 0u;
+            bool participated = false;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
+                if (stop_) {
+                    return;
+                }
+                my_gen = gen_;
+                if (wid < active_limit_) {
+                    fn = task_fn_;
+                    ctx = task_ctx_;
+                    count = task_count_;
+                    participated = true;
+                }
+            }
+            if (participated && fn != nullptr) {
+                while (true) {
+                    const size_t idx = next_idx_.fetch_add(1u, std::memory_order_relaxed);
+                    if (idx >= count) {
+                        break;
+                    }
+                    fn(ctx, idx);
+                }
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--remaining_ == 0u) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::mutex               mu_;
+    std::condition_variable  cv_work_;
+    std::condition_variable  cv_done_;
+    std::vector<std::thread> workers_;
+    bool                     stop_         = false;
+    uint64_t                 gen_          = 0ULL;
+    void                   (*task_fn_)(void *, size_t) = nullptr;
+    void                    *task_ctx_     = nullptr;
+    size_t                   task_count_   = 0u;
+    std::atomic<size_t>      next_idx_{ 0u };
+    uint32_t                 active_limit_ = 0u;
+    uint32_t                 remaining_    = 0u;
+};
+
+struct ggml_litenpu_async_task {
+    void (*fn)(void *) = nullptr;
+    void  *ctx         = nullptr;
+    /* State machine for lock-free fast-path completion without UAF:
+     *   0 = running, 1 = waiter asleep on cv, 2 = done (worker finished touching task). */
+    std::atomic<uint32_t>   state{ 2u };
+    std::mutex              mu;
+    std::condition_variable cv;
+    bool                    notified = false;
+
+    void signal_done() {
+        const uint32_t prev = state.exchange(2u, std::memory_order_acq_rel);
+        if (prev == 1u) {
+            std::lock_guard<std::mutex> lk(mu);
+            notified = true;
+            cv.notify_one();
+        }
+    }
+
+    void wait() {
+        for (uint32_t spin = 0u; spin < 4096u; ++spin) {
+            if (state.load(std::memory_order_acquire) == 2u) {
+                return;
+            }
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+            __asm__ volatile("yield" ::: "memory");
+#endif
+        }
+        std::unique_lock<std::mutex> lk(mu);
+        uint32_t expected = 0u;
+        if (state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
+            cv.wait(lk, [&]() { return notified; });
+        }
+    }
+};
+
+class ggml_litenpu_async_pool {
+public:
+    ggml_litenpu_async_pool() = default;
+    ~ggml_litenpu_async_pool() { shutdown(); }
+
+    ggml_litenpu_async_pool(const ggml_litenpu_async_pool &) = delete;
+    ggml_litenpu_async_pool & operator=(const ggml_litenpu_async_pool &) = delete;
+
+    void ensure_workers(uint32_t want_workers) {
+        if (worker_count_.load(std::memory_order_acquire) >= want_workers) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_ || workers_.size() >= want_workers) {
+            return;
+        }
+        while (workers_.size() < want_workers) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+        worker_count_.store(static_cast<uint32_t>(workers_.size()), std::memory_order_release);
+    }
+
+    template <typename Fn>
+    void submit(ggml_litenpu_async_task & task, Fn & fn) {
+        task.fn = [](void *p) { (*static_cast<Fn *>(p))(); };
+        task.ctx = &fn;
+        task.notified = false;
+        task.state.store(0u, std::memory_order_relaxed);
+        bool need_notify = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_ || workers_.empty()) {
+                /* Fallback inline execution if stopped or no workers exist. */
+                fn();
+                task.state.store(2u, std::memory_order_release);
+                return;
+            }
+            queue_.push_back(&task);
+            pending_count_.fetch_add(1u, std::memory_order_release);
+            need_notify = (sleeping_workers_ > 0u);
+        }
+        if (need_notify) {
+            cv_.notify_one();
+        }
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_ && workers_.empty()) {
+                return;
+            }
+            stop_ = true;
+            stop_flag_.store(true, std::memory_order_release);
+        }
+        cv_.notify_all();
+        for (auto & th : workers_) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+        workers_.clear();
+        worker_count_.store(0u, std::memory_order_release);
+    }
+
+private:
+    void worker_loop() {
+        while (true) {
+            ggml_litenpu_async_task *task = nullptr;
+            /* Brief spin between closely-spaced decode ops to avoid ~45 us futex wakeup. */
+            for (uint32_t spin = 0u; spin < 32768u; ++spin) {
+                if (pending_count_.load(std::memory_order_acquire) > 0u ||
+                    stop_flag_.load(std::memory_order_acquire)) {
+                    break;
+                }
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+                __asm__ volatile("yield" ::: "memory");
+#endif
+            }
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                if (!stop_ && queue_.empty()) {
+                    ++sleeping_workers_;
+                    cv_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+                    --sleeping_workers_;
+                }
+                if (stop_ && queue_.empty()) {
+                    return;
+                }
+                task = queue_.front();
+                queue_.pop_front();
+                pending_count_.fetch_sub(1u, std::memory_order_relaxed);
+            }
+            if (task != nullptr) {
+                if (task->fn != nullptr) {
+                    task->fn(task->ctx);
+                }
+                task->signal_done();
+            }
+        }
+    }
+
+    std::mutex                             mu_;
+    std::condition_variable                cv_;
+    std::deque<ggml_litenpu_async_task *>  queue_;
+    std::vector<std::thread>               workers_;
+    std::atomic<uint32_t>                  worker_count_{ 0u };
+    std::atomic<uint32_t>                  pending_count_{ 0u };
+    std::atomic<bool>                      stop_flag_{ false };
+    uint32_t                               sleeping_workers_ = 0u;
+    bool                                   stop_ = false;
+};
 
 /* Forward Declarations ------------------------------------------------------------------------- */
 
@@ -120,11 +428,42 @@ struct ggml_litenpu_plan_key_hash {
     }
 };
 
-struct ggml_litenpu_plan_geom_entry {
-    ggml_litenpu_plan_key key;
-    size_t                tier_pkg_bytes[GGML_LITENPU_NUM_M_TIERS]{};
-    uint8_t               int8_fallback_rshift = 0u;
-    uint64_t              hit_count = 0u;
+struct ggml_litenpu_template_key {
+    uint32_t k;
+    uint32_t n_shard;
+    uint8_t  w_dtype;
+    uint16_t group_size;
+    uint8_t  out_dtype;
+    uint32_t tier_m;
+    uint32_t preferred_core;
+
+    bool operator==(const ggml_litenpu_template_key & o) const noexcept {
+        return k == o.k &&
+               n_shard == o.n_shard &&
+               w_dtype == o.w_dtype &&
+               group_size == o.group_size &&
+               out_dtype == o.out_dtype &&
+               tier_m == o.tier_m &&
+               preferred_core == o.preferred_core;
+    }
+};
+
+struct ggml_litenpu_template_key_hash {
+    size_t operator()(const ggml_litenpu_template_key & k) const noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&h](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix(k.k);
+        mix(k.n_shard);
+        mix(k.w_dtype);
+        mix(k.group_size);
+        mix(k.out_dtype);
+        mix(k.tier_m);
+        mix(k.preferred_core);
+        return static_cast<size_t>(h);
+    }
 };
 
 /* Per-Shard & Per-Weight-Tensor State ---------------------------------------------------------- */
@@ -137,17 +476,11 @@ struct ggml_litenpu_weight_shard {
     uint32_t                     preferred_core = LITENPU_CORE_ANY;
     uint8_t                      int8_fallback_rshift = 0u;
 
-    /* Host copy of tile-packed shard weights retained to synthesize sibling
-     * M in {4, 8, 16, 32} shared-weight models on demand (0 extra VRAM). */
-    std::vector<uint8_t>         packed_weights_host;
-
-    /* Tier 0 (M=1) is the VRAM weight BO donor; Tiers 1..4 (M=4,8,16,32) borrow
-     * Tier 0's weight BO via `litenpu_model_load_buffer_shared()` (0 extra VRAM). */
-    litenpu_model_t             *tier_models[GGML_LITENPU_NUM_M_TIERS]{};
-    litenpu_context_t           *tier_ctxs[GGML_LITENPU_NUM_M_TIERS]{};
-    litenpu_io_info_t            tier_in_info[GGML_LITENPU_NUM_M_TIERS]{};
-    litenpu_io_info_t            tier_out_info[GGML_LITENPU_NUM_M_TIERS]{};
-    bool                         tier_ready[GGML_LITENPU_NUM_M_TIERS]{};
+    /* Exact 1x packed weight BO in device VRAM (DEVICE_ONLY when supported, else HOST_VISIBLE).
+     * Executed across ALL M-tiers {1..512} via shape-keyed external-weight templates with zero
+     * weight duplication and zero persistent host weight copy. */
+    litenpu_bo_t                *weight_bo = nullptr;
+    uint64_t                     weight_bo_bytes = 0ULL;
 };
 
 struct ggml_litenpu_weight_tensor {
@@ -165,69 +498,121 @@ struct ggml_litenpu_weight_tensor {
     std::vector<std::unique_ptr<ggml_litenpu_weight_shard>> shards;
 };
 
-/* Per-Device Plan Cache ------------------------------------------------------------------------ */
+/* Per-Device Shape-Keyed External-Weight Template Cache ---------------------------------------- */
 
 class ggml_litenpu_plan_cache {
 public:
-    explicit ggml_litenpu_plan_cache(ggml_litenpu_device_ctx *dev_ctx,
-                                     size_t max_sibling_tiers = GGML_LITENPU_DEFAULT_LRU_TIERS);
+    explicit ggml_litenpu_plan_cache(
+        ggml_litenpu_device_ctx *dev_ctx,
+        size_t                   max_templates = GGML_LITENPU_DEFAULT_LRU_TEMPLATES);
     ~ggml_litenpu_plan_cache();
 
     ggml_litenpu_plan_cache(const ggml_litenpu_plan_cache &) = delete;
     ggml_litenpu_plan_cache & operator=(const ggml_litenpu_plan_cache &) = delete;
 
-    /* Select tier index in [0..4] for remaining row count `rem_m`, outputting
-     * `tier_m` (1/4/8/16/32) and `chunk_m = min(rem_m, tier_m)`. */
+    /* Select tier index in [0..GGML_LITENPU_NUM_M_TIERS-1] for remaining row count `rem_m`,
+     * outputting `tier_m` (1..512) and `chunk_m = min(rem_m, tier_m)`. */
     static uint32_t select_m_tier(uint32_t rem_m, uint32_t *tier_m_out, uint32_t *chunk_m_out);
 
-    /* Build and load the M=1 donor model for a repacked weight shard (1x VRAM). */
-    int register_shard_donor(ggml_litenpu_weight_shard *shard);
+    /* Same as `select_m_tier`, capped at `max_tier_m` (used for MoE and tight-VRAM step-down). */
+    static uint32_t select_m_tier_capped(
+        uint32_t  rem_m,
+        uint32_t  max_tier_m,
+        uint32_t *tier_m_out,
+        uint32_t *chunk_m_out);
 
-    /* Ensure tier `tier_idx` model & context are materialized for `shard`
-     * (borrowing donor's VRAM weight BO with 0 extra VRAM for tier_idx > 0).
-     * Caller must hold device execution serialization or not race eviction. */
-    int acquire_tier_context(
-        ggml_litenpu_weight_shard *shard,
-        uint32_t                   tier_idx,
-        litenpu_context_t        **ctx_out,
-        litenpu_io_info_t         *in_info_out,
-        litenpu_io_info_t         *out_info_out);
+    static uint8_t compute_int8_fallback_rshift(const ggml_litenpu_plan_key & key);
 
-    /* Destroy all cached models/contexts belonging to `shard` and purge LRU refs. */
-    void release_shard(ggml_litenpu_weight_shard *shard);
+    /* Acquire a shape-keyed external-weight (`has_external_weights=1`) GEMM template context.
+     * Each unique `(K, N_shard, w_dtype, group_size, out_dtype)` owns ONE pinned M=1 donor
+     * dummy weight BO shared across all cores and M-tiers; all non-donor templates are LRU-capped. */
+    int acquire_template(
+        const ggml_litenpu_plan_key     & key,
+        uint32_t                          tier_m,
+        uint32_t                          preferred_core,
+        size_t                            packed_weights_bytes,
+        const ggml_litenpu_template_key * protect_keys,
+        size_t                            num_protect,
+        litenpu_context_t              ** ctx_out,
+        litenpu_io_info_t               * in_info_out,
+        litenpu_io_info_t               * out_info_out,
+        uint8_t                         * int8_rshift_out);
+
+    /* Evict all non-donor (borrower) templates not in `protect_keys` to reclaim VRAM on OOM. */
+    void evict_non_donor_templates(
+        const ggml_litenpu_template_key * protect_keys,
+        size_t                            num_protect);
+
+    /* Per-shape learned maximum feasible `tier_m` (avoids retrying failing large tiers). */
+    uint32_t get_shape_max_tier_m(const ggml_litenpu_plan_key & key) const;
+    void     set_shape_max_tier_m(const ggml_litenpu_plan_key & key, uint32_t max_tier_m);
 
     /* Diagnostics for tests/inspection. */
-    size_t geom_entry_count() const;
-    size_t active_sibling_tier_count() const;
+    size_t template_count() const;
+    size_t donor_count() const;
 
 private:
-    struct sibling_lru_item {
-        ggml_litenpu_weight_shard *shard;
-        uint32_t                   tier_idx;
+    struct template_entry {
+        litenpu_model_t   *model = nullptr;
+        litenpu_context_t *ctx = nullptr;
+        litenpu_io_info_t  in_info{};
+        litenpu_io_info_t  out_info{};
+        uint8_t            int8_fallback_rshift = 0u;
+        bool               is_donor = false;
+
+        ~template_entry() {
+            if (ctx != nullptr) {
+                litenpu_context_destroy(ctx);
+                ctx = nullptr;
+            }
+            if (model != nullptr) {
+                litenpu_model_destroy(model);
+                model = nullptr;
+            }
+        }
     };
 
-    int build_gemm_pkg_locked(
+    int build_ext_gemm_pkg_locked(
         const ggml_litenpu_plan_key & key,
         uint32_t                      tier_m,
-        const uint8_t                *packed_weights,
         size_t                        packed_weights_bytes,
         uint8_t                       int8_rshift,
         std::vector<uint8_t>         &pkg_out);
 
-    void touch_lru_locked(ggml_litenpu_weight_shard *shard, uint32_t tier_idx);
-    void evict_if_needed_locked(const ggml_litenpu_weight_shard *protect_shard);
-    void destroy_tier_locked(ggml_litenpu_weight_shard *shard, uint32_t tier_idx);
-    static uint8_t compute_int8_fallback_rshift(const ggml_litenpu_plan_key & key);
+    int create_template_locked(
+        const ggml_litenpu_template_key & tkey,
+        const ggml_litenpu_plan_key     & dkey,
+        size_t                            packed_weights_bytes,
+        litenpu_model_t                 * donor_model,
+        bool                              is_donor,
+        template_entry                 ** out_entry);
+
+    void touch_lru_locked(const ggml_litenpu_template_key & tkey);
+    void evict_if_needed_locked(
+        const ggml_litenpu_template_key * protect_keys,
+        size_t                            num_protect);
+    size_t evict_unprotected_non_donors_locked(
+        const ggml_litenpu_template_key * protect_keys,
+        size_t                            num_protect);
+    static bool is_protected_key(
+        const ggml_litenpu_template_key & key,
+        const ggml_litenpu_template_key * protect_keys,
+        size_t                            num_protect);
 
     ggml_litenpu_device_ctx *dev_ctx_ = nullptr;
-    size_t                   max_sibling_tiers_ = GGML_LITENPU_DEFAULT_LRU_TIERS;
+    size_t                   max_templates_ = GGML_LITENPU_DEFAULT_LRU_TEMPLATES;
     mutable std::mutex       mutex_;
 
+    std::unordered_map<ggml_litenpu_template_key,
+                       std::unique_ptr<template_entry>,
+                       ggml_litenpu_template_key_hash> templates_;
     std::unordered_map<ggml_litenpu_plan_key,
-                       ggml_litenpu_plan_geom_entry,
-                       ggml_litenpu_plan_key_hash> geom_cache_;
-
-    std::list<sibling_lru_item> lru_list_;
+                       litenpu_model_t *,
+                       ggml_litenpu_plan_key_hash>     donor_models_;
+    std::unordered_map<ggml_litenpu_plan_key,
+                       uint32_t,
+                       ggml_litenpu_plan_key_hash>     shape_max_tier_m_;
+    std::list<ggml_litenpu_template_key>               lru_list_;
 };
 
 /* Per-Device Context (100% Instance-Isolated, Zero Global Mutable State) ----------------------- */
@@ -246,7 +631,9 @@ struct ggml_litenpu_device_ctx {
 
     bool                    supports_int32_out = false;
     bool                    supports_lowbit = false;
+    bool                    can_direct_in_bo = false;
     bool                    offload_lm_head = false;
+    uint32_t                cpu_threads = 4u;
 
     ggml_backend_buffer_type buft{};
     ggml_backend_device      ggml_dev{};
@@ -254,6 +641,21 @@ struct ggml_litenpu_device_ctx {
     std::unique_ptr<ggml_litenpu_plan_cache> plan_cache;
     std::atomic<uint64_t>   next_virt_addr{ 0x10000000ULL };
     std::mutex              exec_mutex; /* Serializes per-device execution / LRU safety */
+
+    /* Persistent per-device thread pools for dense `MUL_MAT` multi-core shard dispatch
+     * and parallel Prefill FP32<->INT8/INT32 quant/dequant (zero global mutable state). */
+    ggml_litenpu_parallel_pool dense_cpu_pool;
+    ggml_litenpu_async_pool    dense_async_pool;
+
+    /* Reusable per-device shared direct-IO BOs for dense `MUL_MAT` (protected by `exec_mutex`):
+     *   - `shared_in_bo`: single `DEVICE_ONLY` BO uploaded ONCE and shared across all shards
+     *     (halves PCIe H2C `x_i8` traffic on 2-core devices and avoids per-template in_stage_bo).
+     *   - `shared_out_bo[s]`: reusable `HOST_VISIBLE` per-shard output BOs avoiding per-template
+     *     `batch_out_stage_bo` VRAM and host output `memcpy`. */
+    litenpu_bo_t           *shared_in_bo = nullptr;
+    uint64_t                shared_in_bo_bytes = 0ULL;
+    litenpu_bo_t           *shared_out_bo[GGML_LITENPU_MAX_SHARDS]{};
+    uint64_t                shared_out_bo_bytes[GGML_LITENPU_MAX_SHARDS]{};
 
     /* Stage 6 WP6B: Host-backed `LiteNPU<i>_MoE` buffer type, companion ACCEL
      * carrier for upstream `llama.cpp -ot` discovery, and per-device MoE cache. */
@@ -359,8 +761,18 @@ int ggml_litenpu_bo_read_chunked(
 ggml_litenpu_weight_tensor *ggml_litenpu_buffer_find_weight(
     const struct ggml_tensor *tensor);
 
-/* Read/write raw tensor bytes from/to a `LiteNPU<i>` buffer (handles both raw
- * `DEVICE_ONLY` BOs and host fallback cleanly via chunked I/O). */
+/* True when a previous `set_tensor()` weight repack/VRAM upload failed on `tensor`'s buffer. */
+bool ggml_litenpu_buffer_has_weight_load_failed(
+    const struct ggml_tensor *tensor);
+
+/* Direct pointer into the lazy Host RAM backing of a non-weight `LiteNPU<i>` buffer (zero PCIe).
+ * Preserves exact tensor strides (`nb[0..2]`). Returns nullptr if out-of-bounds or unavailable. */
+void *ggml_litenpu_buffer_get_raw_host_ptr(
+    const struct ggml_tensor *tensor,
+    size_t                    span_bytes,
+    bool                      create_if_missing);
+
+/* Read/write raw tensor bytes from/to a `LiteNPU<i>` buffer (Host RAM backed, zero PCIe). */
 bool ggml_litenpu_buffer_read_raw_tensor(
     const struct ggml_tensor *tensor,
     void                     *dst_host,

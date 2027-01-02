@@ -247,11 +247,14 @@ static void mode_multi_device(ggml_backend_reg_t npu_reg, ggml_backend_t cpu_bac
     check(std::strcmp(ggml_backend_buft_name(buft1), "LiteNPU1") == 0, "buft1 name mismatch");
     check(buft0 != buft1, "buft0 and buft1 must be distinct");
 
-    /* Cross-device buffer ownership isolation. */
+    /* Cross-device buffer ownership isolation + Host CPU buffer support (zero FP32 PCIe copies). */
     check(ggml_backend_dev_supports_buft(dev0, buft0), "dev0 must support buft0");
     check(!ggml_backend_dev_supports_buft(dev0, buft1), "dev0 must NOT support buft1");
     check(ggml_backend_dev_supports_buft(dev1, buft1), "dev1 must support buft1");
     check(!ggml_backend_dev_supports_buft(dev1, buft0), "dev1 must NOT support buft0");
+    check(ggml_backend_dev_supports_buft(dev0, ggml_backend_cpu_buffer_type()),
+          "dev0 must support Host CPU buft for zero-copy FP32 activations");
+    check(!ggml_backend_buft_is_host(buft0), "LiteNPU0 buft must keep is_host()==false for -ngl");
 
     /* Dynamic memory query. */
     size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
@@ -260,22 +263,32 @@ static void mode_multi_device(ggml_backend_reg_t npu_reg, ggml_backend_t cpu_bac
     check(total0 > 0 && free0 > 0 && free0 <= total0, "invalid dev0 memory");
     check(total1 > 0 && free1 > 0 && free1 <= total1, "invalid dev1 memory");
 
-    /* Raw DEVICE_ONLY BO set_tensor / get_tensor / cpy_tensor round-trip on LiteNPU0. */
+    /* Raw Host-RAM-backed buffer set_tensor / get_tensor / cpy_tensor round-trip on LiteNPU0
+     * must consume ZERO bytes of device VRAM! */
     {
+        size_t vram_free_before = 0, vram_total_before = 0;
+        ggml_backend_dev_memory(dev0, &vram_free_before, &vram_total_before);
+
         struct ggml_init_params p = { ggml_tensor_overhead() * 8 + 1024, nullptr, true };
         struct ggml_context * c = ggml_init(p);
-        struct ggml_tensor * a = ggml_new_tensor_1d(c, GGML_TYPE_F32, 1024);
-        struct ggml_tensor * b = ggml_new_tensor_1d(c, GGML_TYPE_F32, 1024);
+        struct ggml_tensor * a = ggml_new_tensor_1d(c, GGML_TYPE_F32, 262144); /* 1 MiB */
+        struct ggml_tensor * b = ggml_new_tensor_1d(c, GGML_TYPE_F32, 262144); /* 1 MiB */
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(c, buft0);
         check(buf != nullptr, "raw buffer alloc failed");
-        const auto src_vals = make_deterministic_f32(1024, 99u, 2.0f);
+        const auto src_vals = make_deterministic_f32(262144, 99u, 2.0f);
         ggml_backend_tensor_set(a, src_vals.data(), 0, src_vals.size() * sizeof(float));
         ggml_backend_tensor_copy(a, b);
-        std::vector<float> dst_vals(1024, 0.0f);
+        std::vector<float> dst_vals(262144, 0.0f);
         ggml_backend_tensor_get(b, dst_vals.data(), 0, dst_vals.size() * sizeof(float));
         for (size_t i = 0; i < src_vals.size(); ++i) {
             check(src_vals[i] == dst_vals[i], "raw buffer cpy/get mismatch");
         }
+
+        size_t vram_free_after = 0, vram_total_after = 0;
+        ggml_backend_dev_memory(dev0, &vram_free_after, &vram_total_after);
+        check(vram_free_after == vram_free_before,
+              "raw FP32 buffer on LiteNPU0 must consume 0 bytes of device VRAM");
+
         ggml_backend_buffer_free(buf);
         ggml_free(c);
     }
@@ -398,7 +411,7 @@ static void mode_accuracy(ggml_backend_reg_t npu_reg, ggml_backend_t cpu_backend
         GGML_TYPE_Q6_K,
         GGML_TYPE_Q8_0,
     };
-    const int64_t ms[] = { 1, 4, 8, 17, 32 };
+    const int64_t ms[] = { 1, 4, 8, 17, 32, 128, 256 };
 
     const auto w_f32 = make_deterministic_f32(static_cast<size_t>(K * N), 1337u, 0.4f);
 
@@ -433,22 +446,29 @@ static void mode_accuracy(ggml_backend_reg_t npu_reg, ggml_backend_t cpu_backend
         check(sched != nullptr, "ggml_backend_sched_new failed");
 
         const int64_t M = 4;
-        struct ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true };
+        struct ggml_init_params gp = { ggml_tensor_overhead() * 24 + ggml_graph_overhead() + 4096, nullptr, true };
         struct ggml_context * gc = ggml_init(gp);
-        struct ggml_tensor * x = ggml_new_tensor_2d(gc, GGML_TYPE_F32, K, M);
-        struct ggml_tensor * mm = ggml_mul_mat(gc, w, x);
+        struct ggml_tensor * x_in = ggml_new_tensor_2d(gc, GGML_TYPE_F32, K, M);
+        /* Mirror Transformer flow: CPU activation op -> NPU MUL_MAT -> CPU op.
+         * Because dev_supports_buft(CPU) == true, x_act stays on Host CPU with zero copy! */
+        struct ggml_tensor * x_act = ggml_scale(gc, x_in, 1.0f);
+        struct ggml_tensor * mm = ggml_mul_mat(gc, w, x_act);
         struct ggml_tensor * out = ggml_scale(gc, mm, 0.5f);
 
         struct ggml_cgraph * gf = ggml_new_graph(gc);
         ggml_build_forward_expand(gf, out);
         check(ggml_backend_sched_alloc_graph(sched, gf), "sched_alloc_graph failed");
+        check(ggml_backend_sched_get_tensor_backend(sched, x_act) == cpu_backend,
+              "sched should assign upstream SCALE to CPU");
         check(ggml_backend_sched_get_tensor_backend(sched, mm) == npu_backend,
               "sched should assign MUL_MAT to LiteNPU0");
         check(ggml_backend_sched_get_tensor_backend(sched, out) == cpu_backend,
-              "sched should assign SCALE to CPU");
+              "sched should assign downstream SCALE to CPU");
+        check(x_act->buffer != nullptr && ggml_backend_buffer_is_host(x_act->buffer),
+              "sched should keep CPU-produced activation x_act directly in Host CPU buffer");
 
         const auto x_f32 = make_deterministic_f32(static_cast<size_t>(K * M), 9001u, 1.0f);
-        ggml_backend_tensor_set(x, x_f32.data(), 0, x_f32.size() * sizeof(float));
+        ggml_backend_tensor_set(x_in, x_f32.data(), 0, x_f32.size() * sizeof(float));
         check(ggml_backend_sched_graph_compute(sched, gf) == GGML_STATUS_SUCCESS,
               "sched_graph_compute failed");
 
@@ -622,6 +642,156 @@ static void mode_live_smoke(ggml_backend_reg_t npu_reg, ggml_backend_t cpu_backe
     ggml_backend_free(npu_backend);
 }
 
+static void mode_oom_safety(ggml_backend_reg_t npu_reg, ggml_backend_t cpu_backend) {
+    check(ggml_backend_reg_dev_count(npu_reg) >= 1u, "oom_safety expected >= 1 LiteNPU device");
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(npu_reg, 0);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ggml_backend_t npu_backend = ggml_backend_dev_init(dev, nullptr);
+    check(npu_backend != nullptr, "oom_safety failed to init backend");
+
+    size_t free_b = 0, total_b = 0;
+    ggml_backend_dev_memory(dev, &free_b, &total_b);
+    check(total_b > 0 && free_b <= total_b, "oom_safety invalid memory info");
+
+    /* 1. Oversized buffer (> total VRAM) must be cleanly rejected with nullptr. */
+    ggml_backend_buffer_t huge_buf = ggml_backend_buft_alloc_buffer(buft, total_b + 4096u);
+    check(huge_buf == nullptr, "oom_safety: alloc_buffer(> total VRAM) must return nullptr");
+
+    /* 2. Small-VRAM overflow during set_tensor() must latch weight_load_failed and cause
+     * graph_compute() to return GGML_STATUS_ALLOC_FAILED cleanly. */
+    const int64_t K = 2048, N = 2048; /* ~2.25 MiB Q4_K each -> 2 tensors > 4 MiB VRAM */
+    const auto w_f32 = make_deterministic_f32(static_cast<size_t>(K * N), 707u, 0.25f);
+    const auto w_q = quantize_weights(GGML_TYPE_Q4_K, w_f32, N, K);
+
+    struct ggml_init_params wp = { ggml_tensor_overhead() * 16 + 2048, nullptr, true };
+    struct ggml_context * wc = ggml_init(wp);
+    struct ggml_tensor * w0 = ggml_new_tensor_2d(wc, GGML_TYPE_Q4_K, K, N);
+    struct ggml_tensor * w1 = ggml_new_tensor_2d(wc, GGML_TYPE_Q4_K, K, N);
+    ggml_set_name(w0, "blk.0.ffn_gate.weight");
+    ggml_set_name(w1, "blk.1.ffn_gate.weight");
+    /* Put each weight in its own buffer so alloc_buffer succeeds for w0, and w1 tests OOM. */
+    ggml_backend_buffer_t wb0 = ggml_backend_buft_alloc_buffer(buft, ggml_nbytes(w0) + 4096u);
+    check(wb0 != nullptr, "oom_safety: first 2 MiB weight buffer should allocate");
+    w0->buffer = wb0;
+    w0->data   = ggml_backend_buffer_get_base(wb0);
+    ggml_backend_buffer_set_usage(wb0, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(w0, w_q.data(), 0, w_q.size());
+
+    /* Second weight buffer either fails at alloc_buffer (free < size) OR at set_tensor -> ALLOC_FAILED. */
+    ggml_backend_buffer_t wb1 = ggml_backend_buft_alloc_buffer(buft, ggml_nbytes(w1) + 4096u);
+    if (wb1 != nullptr) {
+        w1->buffer = wb1;
+        w1->data   = ggml_backend_buffer_get_base(wb1);
+        ggml_backend_buffer_set_usage(wb1, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(w1, w_q.data(), 0, w_q.size());
+
+        struct ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true };
+        struct ggml_context * gc = ggml_init(gp);
+        struct ggml_tensor * x = ggml_new_tensor_2d(gc, GGML_TYPE_F32, K, 1);
+        struct ggml_tensor * y = ggml_mul_mat(gc, w1, x);
+        ggml_backend_buffer_t ib = ggml_backend_alloc_ctx_tensors(gc, cpu_backend);
+        struct ggml_cgraph * gf = ggml_new_graph(gc);
+        ggml_build_forward_expand(gf, y);
+        const enum ggml_status st = ggml_backend_graph_compute(npu_backend, gf);
+        check(st == GGML_STATUS_ALLOC_FAILED,
+              "oom_safety: graph_compute must return GGML_STATUS_ALLOC_FAILED after weight OOM");
+        ggml_backend_buffer_free(ib);
+        ggml_free(gc);
+        ggml_backend_buffer_free(wb1);
+    }
+
+    ggml_backend_buffer_free(wb0);
+    ggml_free(wc);
+    ggml_backend_free(npu_backend);
+    std::printf("OOM_SAFETY OK\n");
+}
+
+static void mode_donor_oom_evict(ggml_backend_reg_t npu_reg, ggml_backend_t cpu_backend) {
+    /* Tight-VRAM donor creation OOM eviction retry regression:
+     * Populate LRU with high-M borrower templates for shape A so remaining free VRAM is
+     * strictly smaller than shape B's M=1 donor dummy weight BO, then run shape B at M=1
+     * (decode). acquire_template() must evict shape A's non-donor templates and retry once. */
+    check(ggml_backend_reg_dev_count(npu_reg) >= 1u, "donor_oom_evict expected >= 1 LiteNPU device");
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(npu_reg, 0);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ggml_backend_t npu_backend = ggml_backend_dev_init(dev, nullptr);
+    check(npu_backend != nullptr, "donor_oom_evict failed to init backend");
+
+    const int64_t KA = 256,  NA = 1024;
+    const int64_t KB = 1024, NB = 2048;
+    const auto wa_f32 = make_deterministic_f32(static_cast<size_t>(KA * NA), 6101u, 0.3f);
+    const auto wb_f32 = make_deterministic_f32(static_cast<size_t>(KB * NB), 6102u, 0.3f);
+    const auto wa_q = quantize_weights(GGML_TYPE_Q4_K, wa_f32, NA, KA);
+    const auto wb_q = quantize_weights(GGML_TYPE_Q4_K, wb_f32, NB, KB);
+
+    struct ggml_init_params wp = { ggml_tensor_overhead() * 16 + 2048, nullptr, true };
+    struct ggml_context * wc = ggml_init(wp);
+    struct ggml_tensor * wa = ggml_new_tensor_2d(wc, GGML_TYPE_Q4_K, KA, NA);
+    struct ggml_tensor * wb = ggml_new_tensor_2d(wc, GGML_TYPE_Q4_K, KB, NB);
+    ggml_set_name(wa, "blk.0.attn_q.weight");
+    ggml_set_name(wb, "blk.0.ffn_gate.weight");
+    ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wc, buft);
+    check(wbuf != nullptr, "donor_oom_evict weight alloc failed");
+    ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_backend_tensor_set(wa, wa_q.data(), 0, wa_q.size());
+    ggml_backend_tensor_set(wb, wb_q.data(), 0, wb_q.size());
+
+    /* Populate shape A's non-donor borrower templates across high M-tiers until free VRAM
+     * drops below shape B's packed weight size (~576 KiB). */
+    const int64_t prefill_ms[] = { 64, 128, 256 };
+    for (int64_t m_cur : prefill_ms) {
+        struct ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true };
+        struct ggml_context * gc = ggml_init(gp);
+        struct ggml_tensor * x = ggml_new_tensor_2d(gc, GGML_TYPE_F32, KA, m_cur);
+        struct ggml_tensor * y = ggml_mul_mat(gc, wa, x);
+        ggml_backend_buffer_t ib = ggml_backend_alloc_ctx_tensors(gc, cpu_backend);
+        const auto xm = make_deterministic_f32(static_cast<size_t>(KA * m_cur), 6200u + static_cast<uint32_t>(m_cur), 1.0f);
+        ggml_backend_tensor_set(x, xm.data(), 0, xm.size() * sizeof(float));
+        struct ggml_cgraph * gf = ggml_new_graph(gc);
+        ggml_build_forward_expand(gf, y);
+        check(ggml_backend_graph_compute(npu_backend, gf) == GGML_STATUS_SUCCESS,
+              "donor_oom_evict shape A prefill compute failed");
+        ggml_backend_buffer_free(ib);
+        ggml_free(gc);
+    }
+
+    size_t free_before = 0, total_before = 0;
+    ggml_backend_dev_memory(dev, &free_before, &total_before);
+    const size_t wb_min_packed = static_cast<size_t>(KB * NB / 2);
+    std::printf("DONOR_OOM_EVICT before_wb free=%zu total=%zu wb_min_packed=%zu\n",
+                free_before, total_before, wb_min_packed);
+    check(free_before < wb_min_packed,
+          "donor_oom_evict setup must leave free VRAM < shape B donor weight size");
+
+    /* Now run brand-new shape B at M=1 (decode): must evict shape A borrowers & succeed. */
+    {
+        struct ggml_init_params gp = { ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true };
+        struct ggml_context * gc = ggml_init(gp);
+        struct ggml_tensor * x = ggml_new_tensor_2d(gc, GGML_TYPE_F32, KB, 1);
+        struct ggml_tensor * y = ggml_mul_mat(gc, wb, x);
+        ggml_backend_buffer_t ib = ggml_backend_alloc_ctx_tensors(gc, cpu_backend);
+        const auto xb = make_deterministic_f32(static_cast<size_t>(KB), 6301u, 1.0f);
+        ggml_backend_tensor_set(x, xb.data(), 0, xb.size() * sizeof(float));
+        struct ggml_cgraph * gf = ggml_new_graph(gc);
+        ggml_build_forward_expand(gf, y);
+        check(ggml_backend_graph_compute(npu_backend, gf) == GGML_STATUS_SUCCESS,
+              "donor_oom_evict shape B M=1 decode must succeed after evicting stale borrowers");
+        std::vector<float> got(static_cast<size_t>(NB), 0.0f);
+        ggml_backend_tensor_get(y, got.data(), 0, got.size() * sizeof(float));
+        const auto ref = run_cpu_mul_mat(cpu_backend, GGML_TYPE_Q4_K, KB, NB, 1, wb_q, xb);
+        const auto met = compare_f32(got, ref);
+        std::printf("DONOR_OOM_EVICT wb M=1 cos=%.6f rel_rmse=%.5f\n", met.cosine, met.rel_rmse);
+        check(met.cosine > 0.999, "donor_oom_evict shape B cosine < 0.999");
+        ggml_backend_buffer_free(ib);
+        ggml_free(gc);
+    }
+
+    ggml_backend_buffer_free(wbuf);
+    ggml_free(wc);
+    ggml_backend_free(npu_backend);
+    std::printf("DONOR_OOM_EVICT OK\n");
+}
+
 int main(int argc, char ** argv) {
     if (argc < 4) {
         std::fprintf(stderr, "Usage: %s <mode> <cpu_so> <litenpu_so>\n", argv[0]);
@@ -648,6 +818,10 @@ int main(int argc, char ** argv) {
         mode_boundary(npu_reg);
     } else if (mode == "live_smoke") {
         mode_live_smoke(npu_reg, cpu_backend);
+    } else if (mode == "oom_safety") {
+        mode_oom_safety(npu_reg, cpu_backend);
+    } else if (mode == "donor_oom_evict") {
+        mode_donor_oom_evict(npu_reg, cpu_backend);
     } else if (mode == "legacy_int8") {
         check(ggml_backend_reg_dev_count(npu_reg) >= 1u, "legacy_int8 expected >= 1 LiteNPU device");
         ggml_backend_dev_t dev = ggml_backend_reg_dev_get(npu_reg, 0);
@@ -671,6 +845,70 @@ int main(int argc, char ** argv) {
             check(has_neg && has_pos, "BUG-9: legacy INT8 fallback must produce finite signed outputs");
             check(met.cosine > 0.95, "BUG-9: legacy INT8 fallback cosine too low");
         }
+        ggml_backend_free(npu_backend);
+    } else if (mode == "tier_stepdown") {
+        /* P0 regression: large M=512 x N=8192 shape exceeds LP_MAX_TEMPLATE_BYTES (1024 descs)
+         * at M=512 on 2 cores (N_shard=4096) and must cleanly step down tier_m and cache the
+         * per-shape cap without failing with LITENPU_ERR_BOUNDS. */
+        check(ggml_backend_reg_dev_count(npu_reg) >= 1u, "tier_stepdown expected >= 1 LiteNPU device");
+        ggml_backend_dev_t dev = ggml_backend_reg_dev_get(npu_reg, 0);
+        ggml_backend_t npu_backend = ggml_backend_dev_init(dev, nullptr);
+        check(npu_backend != nullptr, "failed to init LiteNPU0 for tier_stepdown");
+
+        const int64_t K = 256, N = 8192, M = 512;
+        const auto w_f32 = make_deterministic_f32(static_cast<size_t>(K * N), 51201u, 0.25f);
+        const auto w_q = quantize_weights(GGML_TYPE_Q4_K, w_f32, N, K);
+
+        struct ggml_init_params wp = { ggml_tensor_overhead() * 8 + 1024, nullptr, true };
+        struct ggml_context * wc = ggml_init(wp);
+        struct ggml_tensor * w = ggml_new_tensor_2d(wc, GGML_TYPE_Q4_K, K, N);
+        ggml_set_name(w, "blk.0.ffn_gate.weight");
+        ggml_backend_buffer_t wb = ggml_backend_alloc_ctx_tensors_from_buft(wc, ggml_backend_dev_buffer_type(dev));
+        check(wb != nullptr, "tier_stepdown weight buffer alloc failed");
+        ggml_backend_buffer_set_usage(wb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(w, w_q.data(), 0, w_q.size());
+
+        /* Run twice on the same weight: first call learns per-shape max_tier_m cap,
+         * second call reuses the cached cap directly. */
+        for (int iter = 0; iter < 2; ++iter) {
+            const auto x_f32 = make_deterministic_f32(
+                static_cast<size_t>(K * M), 51210u + static_cast<uint32_t>(iter), 1.0f);
+            struct ggml_init_params gp = {
+                ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true
+            };
+            struct ggml_context * gc = ggml_init(gp);
+            struct ggml_tensor * x = ggml_new_tensor_2d(gc, GGML_TYPE_F32, K, M);
+            struct ggml_tensor * y = ggml_mul_mat(gc, w, x);
+            ggml_backend_buffer_t ib = ggml_backend_alloc_ctx_tensors(gc, cpu_backend);
+            check(ib != nullptr, "tier_stepdown io buffer alloc failed");
+            ggml_backend_tensor_set(x, x_f32.data(), 0, x_f32.size() * sizeof(float));
+
+            struct ggml_cgraph * gf = ggml_new_graph(gc);
+            ggml_build_forward_expand(gf, y);
+            check(ggml_backend_graph_compute(npu_backend, gf) == GGML_STATUS_SUCCESS,
+                  "tier_stepdown graph_compute failed");
+
+            std::vector<float> got(static_cast<size_t>(M * N), 0.0f);
+            ggml_backend_tensor_get(y, got.data(), 0, got.size() * sizeof(float));
+
+            if (iter == 0) {
+                const auto ref = run_cpu_mul_mat(cpu_backend, GGML_TYPE_Q4_K, K, N, M, w_q, x_f32);
+                const auto met = compare_f32(got, ref);
+                std::printf("TIER_STEPDOWN iter=%d M=%lld K=%lld N=%lld cos=%.6f rel_rmse=%.5f\n",
+                            iter, static_cast<long long>(M), static_cast<long long>(K),
+                            static_cast<long long>(N), met.cosine, met.rel_rmse);
+                check(met.cosine > 0.999, "tier_stepdown cosine < 0.999");
+                check(met.rel_rmse < 0.05, "tier_stepdown rel_rmse >= 0.05");
+            } else {
+                std::printf("TIER_STEPDOWN iter=%d OK\n", iter);
+            }
+
+            ggml_backend_buffer_free(ib);
+            ggml_free(gc);
+        }
+
+        ggml_backend_buffer_free(wb);
+        ggml_free(wc);
         ggml_backend_free(npu_backend);
     } else {
         die("unknown mode: " + mode);
@@ -860,8 +1098,36 @@ class TestGgmlLiteNPUStage1(unittest.TestCase):
                     },
                 )
                 self.assertIn("ACC type=q4_K M=32", proc.stdout)
-                self.assertIn("ACC type=q8_0 M=32", proc.stdout)
+                self.assertIn("ACC type=q4_K M=128", proc.stdout)
+                self.assertIn("ACC type=q4_K M=256", proc.stdout)
+                self.assertIn("ACC type=q8_0 M=256", proc.stdout)
                 self.assertIn("SCHED hybrid MUL_MAT(NPU)+SCALE(CPU)", proc.stdout)
+
+    def test_oom_safety_and_error_propagation_mock(self) -> None:
+        proc = _run_harness(
+            self.harness_exe,
+            "oom_safety",
+            DRIVER_MOCK_DIR,
+            self.mock_so,
+            {
+                "LITENPU_HW_URI": "mock://2?vram=4194304",
+                "LITENPU_DEVICE_URI": None,
+            },
+        )
+        self.assertIn("OOM_SAFETY OK", proc.stdout)
+
+    def test_donor_oom_eviction_retry_mock(self) -> None:
+        proc = _run_harness(
+            self.harness_exe,
+            "donor_oom_evict",
+            DRIVER_MOCK_DIR,
+            self.mock_so,
+            {
+                "LITENPU_HW_URI": "mock://1?vram=5505024",
+                "LITENPU_DEVICE_URI": None,
+            },
+        )
+        self.assertIn("DONOR_OOM_EVICT OK", proc.stdout)
 
     def test_boundary_and_negative_ops_mock(self) -> None:
         proc_default = _run_harness(
@@ -905,6 +1171,22 @@ class TestGgmlLiteNPUStage1(unittest.TestCase):
         )
         self.assertIn("LEGACY_INT8 type=q4_K", proc.stdout)
         self.assertIn("LEGACY_INT8 type=q8_0", proc.stdout)
+
+    def test_tier_m_bounds_stepdown_and_shape_cap_mock(self) -> None:
+        # P0 regression: M=512, N=8192 exceeds LP_MAX_TEMPLATE_BYTES at M=512 and must
+        # step down tier_m cleanly and cache the learned per-shape cap.
+        proc = _run_harness(
+            self.harness_exe,
+            "tier_stepdown",
+            DRIVER_MOCK_DIR,
+            self.mock_so,
+            {
+                "LITENPU_HW_URI": "mock://2",
+                "LITENPU_DEVICE_URI": None,
+            },
+        )
+        self.assertIn("TIER_STEPDOWN iter=0 M=512 K=256 N=8192", proc.stdout)
+        self.assertIn("TIER_STEPDOWN iter=1 OK", proc.stdout)
 
     def test_live_npu_smoke(self) -> None:
         diag_bin = DRIVER_PROD_DIR / "litenpu_diag"

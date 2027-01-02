@@ -4,21 +4,25 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Per-device `LiteNPU<i>` ggml buffer type & buffer implementation (WP4C):
- *   - Dynamic VRAM sizing via `litenpu_bo_alloc_caps()` + `litenpu_get_hw_info()`.
- *   - `DEVICE_ONLY` VRAM BO backing for raw/compute buffers with chunked
- *     `<= 256 MiB` `litenpu_bo_write()` / `litenpu_bo_read()` I/O (safe under
- *     Linux kernel `NPU_USER_PIN_MAX_PAGES = 1 GiB` on 8 GiB - 64 GiB+ boards).
- *   - `set_tensor()` repacking of GGUF quantized weights (`Q4_0`, `Q4_1`,
- *     `Q4_K`, `Q6_K`, `Q8_0`) via WP4B `litenpu_w4_repack` with N-sharding
- *     across per-device `num_cores` and zero-duplication donor registration.
- *   - `get_tensor()` / `cpy_tensor()` / `clear()` / `memset_tensor()`.
+ * Per-device `LiteNPU<i>` ggml buffer type & buffer implementation:
+ *   - Dynamic VRAM sizing via `litenpu_get_device_info()` + `litenpu_bo_alloc_caps()`.
+ *   - Weight tensors (`Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`) are repacked in
+ *     `set_tensor()` via `litenpu_w4_repack` with N-sharding across per-device
+ *     `num_cores`, uploaded 1x directly into `DEVICE_ONLY` VRAM `weight_bo`s
+ *     (chunked `<= 256 MiB` I/O safe on 256 MiB - 64 GiB+ boards), and the
+ *     temporary host repack buffer is immediately freed (zero host duplication).
+ *   - Non-weight / compute / activation tensors are backed lazily by 64B-aligned
+ *     Host RAM (`raw_host_buf`), performing ZERO FP32 PCIe DMA and consuming
+ *     ZERO device VRAM.
+ *   - OOM-safe allocation and `weight_load_failed` error propagation so
+ *     `llama.cpp` `--fit` / `-ngl` never silently continues with missing weights.
  */
 
 #include "ggml_litenpu_internal.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 /* Helper Utilities ----------------------------------------------------------------------------- */
@@ -195,9 +199,15 @@ struct ggml_litenpu_buffer_ctx {
     size_t                   size = 0u;
     void                    *base_addr = nullptr;
 
-    /* Lazily allocated `DEVICE_ONLY` VRAM BO for non-weight / compute / raw tensors. */
-    litenpu_bo_t            *raw_bo = nullptr;
-    uint64_t                 raw_bo_size = 0ULL;
+    /* Lazily allocated 64B-aligned Host RAM backing for non-weight / compute / raw tensors.
+     * Allocated once for `size` and never resized until `free_buffer()`, so pointers into
+     * `raw_host_buf + rel` remain stable with ZERO VRAM usage and ZERO FP32 PCIe DMA. */
+    uint8_t                 *raw_host_buf = nullptr;
+    size_t                   raw_host_bytes = 0u;
+
+    /* Latched if any weight repack/VRAM upload failed in `set_tensor()` so inference
+     * cleanly returns `GGML_STATUS_ALLOC_FAILED` instead of proceeding with missing weights. */
+    std::atomic<bool>        weight_load_failed{ false };
 
     std::mutex               mutex;
     /* Keyed by byte offset relative to `base_addr` inside this buffer. */
@@ -205,37 +215,42 @@ struct ggml_litenpu_buffer_ctx {
     std::unordered_map<size_t, ggml_litenpu_weight_staging>                 stagings;
 };
 
-static bool ensure_raw_bo_locked(ggml_litenpu_buffer_ctx *bctx) {
-    if (bctx->raw_bo != nullptr) {
+static bool ensure_raw_host_buf_locked(ggml_litenpu_buffer_ctx *bctx) {
+    if (bctx->raw_host_buf != nullptr) {
         return true;
     }
-    if (bctx->size == 0u || bctx->dev_ctx == nullptr || bctx->dev_ctx->dev == nullptr) {
+    if (bctx->size == 0u) {
         return false;
     }
-    const uint64_t align = std::max<uint64_t>(64ULL, bctx->dev_ctx->bo_caps.min_align_bytes);
-    const uint64_t alloc_sz = align_up_u64(static_cast<uint64_t>(bctx->size), align);
-    uint32_t flags = 0u;
-    if ((bctx->dev_ctx->bo_caps.supported_alloc_flags & LITENPU_BO_FLAG_DEVICE_ONLY) != 0u) {
-        flags = LITENPU_BO_FLAG_DEVICE_ONLY;
-    }
-    litenpu_bo_t *bo = nullptr;
-    int rc = litenpu_bo_alloc_ex(
-        bctx->dev_ctx->dev, LITENPU_BO_RAW, alloc_sz, align, flags, &bo);
-    if (rc != LITENPU_OK && flags != 0u) {
-        rc = litenpu_bo_alloc_ex(
-            bctx->dev_ctx->dev, LITENPU_BO_RAW, alloc_sz, align, 0u, &bo);
-    }
-    if (rc != LITENPU_OK || bo == nullptr) {
+    const size_t alloc_sz = static_cast<size_t>(align_up_u64(static_cast<uint64_t>(bctx->size), 64ULL));
+    void *ptr = nullptr;
+    if (posix_memalign(&ptr, 64u, alloc_sz) != 0 || ptr == nullptr) {
         std::fprintf(stderr,
-                     "[ggml-litenpu] %s: failed to allocate raw BO (%llu B): %s\n",
-                     bctx->dev_ctx->name.c_str(),
-                     static_cast<unsigned long long>(alloc_sz),
-                     litenpu_strerror(rc));
+                     "[ggml-litenpu] %s: failed to allocate %zu B host raw buffer\n",
+                     (bctx->dev_ctx != nullptr) ? bctx->dev_ctx->name.c_str() : "LiteNPU",
+                     alloc_sz);
         return false;
     }
-    bctx->raw_bo = bo;
-    bctx->raw_bo_size = alloc_sz;
+    std::memset(ptr, 0, alloc_sz);
+    bctx->raw_host_buf   = static_cast<uint8_t *>(ptr);
+    bctx->raw_host_bytes = alloc_sz;
     return true;
+}
+
+static void release_weight_tensor_bos(
+    ggml_litenpu_device_ctx    *dev_ctx,
+    ggml_litenpu_weight_tensor *wt)
+{
+    if (dev_ctx == nullptr || dev_ctx->dev == nullptr || wt == nullptr) {
+        return;
+    }
+    for (auto & sh : wt->shards) {
+        if (sh != nullptr && sh->weight_bo != nullptr) {
+            (void)litenpu_bo_free(dev_ctx->dev, sh->weight_bo);
+            sh->weight_bo = nullptr;
+            sh->weight_bo_bytes = 0ULL;
+        }
+    }
 }
 
 static bool get_tensor_rel_offset(
@@ -267,6 +282,9 @@ static bool repack_and_register_weight_locked(
     const void               *raw_gguf)
 {
     ggml_litenpu_device_ctx *dev_ctx = bctx->dev_ctx;
+    if (dev_ctx == nullptr || dev_ctx->dev == nullptr) {
+        return false;
+    }
     const uint32_t k = static_cast<uint32_t>(tensor->ne[0]);
     const uint32_t n = static_cast<uint32_t>(tensor->ne[1]);
 
@@ -306,6 +324,7 @@ static bool repack_and_register_weight_locked(
         wt->subblock_bias.assign(static_cast<size_t>(n) * wt->num_groups, 0.0f);
     }
 
+    std::vector<uint8_t> packed_tmp[GGML_LITENPU_MAX_SHARDS];
     void  *dst_ptrs[GGML_LITENPU_MAX_SHARDS]{};
     size_t dst_sizes[GGML_LITENPU_MAX_SHARDS]{};
     wt->shards.reserve(num_shards);
@@ -322,9 +341,14 @@ static bool repack_and_register_weight_locked(
         sh->plan_key.w_dtype    = wt->w_dtype;
         sh->plan_key.group_size = static_cast<uint16_t>(wt->group_size);
         sh->plan_key.out_dtype  = wt->out_dtype;
-        sh->packed_weights_host.resize(shard_infos[s].packed_bytes, 0u);
-        dst_ptrs[s]  = sh->packed_weights_host.data();
-        dst_sizes[s] = sh->packed_weights_host.size();
+        sh->int8_fallback_rshift =
+            (wt->out_dtype != LITENPU_DTYPE_INT32)
+                ? ggml_litenpu_plan_cache::compute_int8_fallback_rshift(sh->plan_key)
+                : 0u;
+
+        packed_tmp[s].resize(shard_infos[s].packed_bytes, 0u);
+        dst_ptrs[s]  = packed_tmp[s].data();
+        dst_sizes[s] = packed_tmp[s].size();
         wt->shards.push_back(std::move(sh));
     }
 
@@ -350,25 +374,58 @@ static bool repack_and_register_weight_locked(
     /* Release any previous weight registered at the same offset first. */
     auto prev_it = bctx->weights.find(rel_off);
     if (prev_it != bctx->weights.end()) {
-        for (auto & old_sh : prev_it->second->shards) {
-            dev_ctx->plan_cache->release_shard(old_sh.get());
-        }
+        release_weight_tensor_bos(dev_ctx, prev_it->second.get());
         bctx->weights.erase(prev_it);
     }
 
-    /* Register M=1 donor model per shard (uploads 1x packed weights into VRAM). */
+    /* Upload exact 1x packed shard weights directly into VRAM BOs (zero host copy retained). */
+    const uint64_t align = std::max<uint64_t>(64ULL, dev_ctx->bo_caps.min_align_bytes);
+    uint32_t pref_flags = 0u;
+    if ((dev_ctx->bo_caps.supported_alloc_flags & LITENPU_BO_FLAG_DEVICE_ONLY) != 0u) {
+        pref_flags = LITENPU_BO_FLAG_DEVICE_ONLY;
+    }
+
     for (uint32_t s = 0u; s < num_shards; ++s) {
-        rc = dev_ctx->plan_cache->register_shard_donor(wt->shards[s].get());
-        if (rc != LITENPU_OK) {
+        const uint64_t alloc_sz = align_up_u64(static_cast<uint64_t>(packed_tmp[s].size()), align);
+        litenpu_bo_t *wbo = nullptr;
+        rc = litenpu_bo_alloc_ex(
+            dev_ctx->dev, LITENPU_BO_WEIGHTS, alloc_sz, align, pref_flags, &wbo);
+        if (rc != LITENPU_OK && pref_flags != 0u) {
+            rc = litenpu_bo_alloc_ex(
+                dev_ctx->dev, LITENPU_BO_WEIGHTS, alloc_sz, align, 0u, &wbo);
+        }
+        if (rc != LITENPU_OK || wbo == nullptr) {
+            litenpu_device_info_t dinfo{};
+            (void)litenpu_get_device_info(dev_ctx->dev, &dinfo);
             std::fprintf(stderr,
-                         "[ggml-litenpu] %s: failed to load M=1 donor for %s shard %u/%u (K=%u, N=%u): %s\n",
+                         "[ggml-litenpu] %s: VRAM weight BO alloc failed for '%s' shard %u/%u "
+                         "(%llu B, free=%llu/%llu B): %s\n",
                          dev_ctx->name.c_str(), tensor->name, s, num_shards,
-                         k, wt->shards[s]->info.n_count, litenpu_strerror(rc));
-            for (uint32_t j = 0u; j <= s; ++j) {
-                dev_ctx->plan_cache->release_shard(wt->shards[j].get());
-            }
+                         static_cast<unsigned long long>(alloc_sz),
+                         static_cast<unsigned long long>(dinfo.mem_free_bytes),
+                         static_cast<unsigned long long>(dinfo.mem_total_bytes),
+                         litenpu_strerror(rc));
+            release_weight_tensor_bos(dev_ctx, wt.get());
             return false;
         }
+
+        rc = ggml_litenpu_bo_write_chunked(
+            dev_ctx->dev, wbo, 0ULL, packed_tmp[s].data(), static_cast<uint64_t>(packed_tmp[s].size()));
+        if (rc != LITENPU_OK) {
+            std::fprintf(stderr,
+                         "[ggml-litenpu] %s: VRAM weight BO upload failed for '%s' shard %u/%u (%zu B): %s\n",
+                         dev_ctx->name.c_str(), tensor->name, s, num_shards,
+                         packed_tmp[s].size(), litenpu_strerror(rc));
+            (void)litenpu_bo_free(dev_ctx->dev, wbo);
+            release_weight_tensor_bos(dev_ctx, wt.get());
+            return false;
+        }
+
+        wt->shards[s]->weight_bo       = wbo;
+        wt->shards[s]->weight_bo_bytes = alloc_sz;
+        /* Immediately release temporary host repack storage for this shard. */
+        packed_tmp[s].clear();
+        packed_tmp[s].shrink_to_fit();
     }
 
     bctx->weights[rel_off] = std::move(wt);
@@ -382,20 +439,17 @@ static void ggml_litenpu_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     if (bctx == nullptr) {
         return;
     }
-    if (bctx->dev_ctx != nullptr && bctx->dev_ctx->plan_cache != nullptr) {
+    if (bctx->dev_ctx != nullptr) {
         for (auto & kv : bctx->weights) {
-            if (kv.second != nullptr) {
-                for (auto & sh : kv.second->shards) {
-                    bctx->dev_ctx->plan_cache->release_shard(sh.get());
-                }
-            }
+            release_weight_tensor_bos(bctx->dev_ctx, kv.second.get());
         }
     }
     bctx->weights.clear();
     bctx->stagings.clear();
-    if (bctx->raw_bo != nullptr && bctx->dev_ctx != nullptr && bctx->dev_ctx->dev != nullptr) {
-        (void)litenpu_bo_free(bctx->dev_ctx->dev, bctx->raw_bo);
-        bctx->raw_bo = nullptr;
+    if (bctx->raw_host_buf != nullptr) {
+        std::free(bctx->raw_host_buf);
+        bctx->raw_host_buf = nullptr;
+        bctx->raw_host_bytes = 0u;
     }
     delete bctx;
     buffer->context = nullptr;
@@ -434,22 +488,13 @@ static void ggml_litenpu_buffer_memset_tensor(
     if (rel + offset + size > bctx->size) {
         return;
     }
-    if (!ensure_raw_bo_locked(bctx)) {
+    if (value == 0u && bctx->raw_host_buf == nullptr) {
         return;
     }
-    constexpr size_t kFillBufBytes = 4u * 1024u * 1024u;
-    std::vector<uint8_t> fill_buf(std::min(size, kFillBufBytes), value);
-    size_t done = 0u;
-    while (done < size) {
-        const size_t chunk = std::min(size - done, fill_buf.size());
-        const int rc = ggml_litenpu_bo_write_chunked(
-            bctx->dev_ctx->dev, bctx->raw_bo,
-            static_cast<uint64_t>(rel + offset + done), fill_buf.data(), chunk);
-        if (rc != LITENPU_OK) {
-            break;
-        }
-        done += chunk;
+    if (!ensure_raw_host_buf_locked(bctx)) {
+        return;
     }
+    std::memset(bctx->raw_host_buf + rel + offset, value, size);
 }
 
 static void ggml_litenpu_buffer_set_tensor(
@@ -475,7 +520,9 @@ static void ggml_litenpu_buffer_set_tensor(
         const size_t total_nbytes = ggml_nbytes(tensor);
         if (offset == 0u && size == total_nbytes) {
             bctx->stagings.erase(rel);
-            (void)repack_and_register_weight_locked(bctx, rel, tensor, qtype, data);
+            if (!repack_and_register_weight_locked(bctx, rel, tensor, qtype, data)) {
+                bctx->weight_load_failed.store(true, std::memory_order_release);
+            }
             return;
         }
         if (offset + size <= total_nbytes) {
@@ -487,8 +534,10 @@ static void ggml_litenpu_buffer_set_tensor(
             std::memcpy(st.raw_gguf.data() + offset, data, size);
             st.bytes_written += size;
             if (st.bytes_written >= total_nbytes) {
-                (void)repack_and_register_weight_locked(
-                    bctx, rel, tensor, qtype, st.raw_gguf.data());
+                if (!repack_and_register_weight_locked(
+                        bctx, rel, tensor, qtype, st.raw_gguf.data())) {
+                    bctx->weight_load_failed.store(true, std::memory_order_release);
+                }
                 bctx->stagings.erase(rel);
             }
             return;
@@ -498,16 +547,10 @@ static void ggml_litenpu_buffer_set_tensor(
     if (rel + offset + size > bctx->size) {
         return;
     }
-    if (!ensure_raw_bo_locked(bctx)) {
+    if (!ensure_raw_host_buf_locked(bctx)) {
         return;
     }
-    const int rc = ggml_litenpu_bo_write_chunked(
-        bctx->dev_ctx->dev, bctx->raw_bo,
-        static_cast<uint64_t>(rel + offset), data, static_cast<uint64_t>(size));
-    if (rc != LITENPU_OK) {
-        std::fprintf(stderr, "[ggml-litenpu] %s: bo_write_chunked failed (%zu B): %s\n",
-                     bctx->dev_ctx->name.c_str(), size, litenpu_strerror(rc));
-    }
+    std::memcpy(bctx->raw_host_buf + rel + offset, data, size);
 }
 
 static void ggml_litenpu_buffer_get_tensor(
@@ -526,20 +569,14 @@ static void ggml_litenpu_buffer_get_tensor(
         return;
     }
     std::lock_guard<std::mutex> lock(bctx->mutex);
-    if (bctx->raw_bo == nullptr) {
+    if (rel + offset + size > bctx->size) {
+        return;
+    }
+    if (bctx->raw_host_buf == nullptr) {
         std::memset(data, 0, size);
         return;
     }
-    if (rel + offset + size > bctx->raw_bo_size) {
-        return;
-    }
-    const int rc = ggml_litenpu_bo_read_chunked(
-        bctx->dev_ctx->dev, bctx->raw_bo,
-        static_cast<uint64_t>(rel + offset), data, static_cast<uint64_t>(size));
-    if (rc != LITENPU_OK) {
-        std::fprintf(stderr, "[ggml-litenpu] %s: bo_read_chunked failed (%zu B): %s\n",
-                     bctx->dev_ctx->name.c_str(), size, litenpu_strerror(rc));
-    }
+    std::memcpy(data, bctx->raw_host_buf + rel + offset, size);
 }
 
 static bool ggml_litenpu_buffer_cpy_tensor(
@@ -563,11 +600,12 @@ static bool ggml_litenpu_buffer_cpy_tensor(
         return true;
     }
     if (ggml_litenpu_buft_is_litenpu(src->buffer->buft)) {
-        std::vector<uint8_t> tmp(nbytes);
-        if (!ggml_litenpu_buffer_read_raw_tensor(src, tmp.data(), nbytes)) {
-            return false;
+        const void *src_ptr = ggml_litenpu_buffer_get_raw_host_ptr(src, nbytes, false);
+        if (src_ptr == nullptr) {
+            ggml_litenpu_buffer_memset_tensor(buffer, dst, 0u, 0u, nbytes);
+            return true;
         }
-        ggml_litenpu_buffer_set_tensor(buffer, dst, tmp.data(), 0u, nbytes);
+        ggml_litenpu_buffer_set_tensor(buffer, dst, src_ptr, 0u, nbytes);
         return true;
     }
     return false;
@@ -579,28 +617,16 @@ static void ggml_litenpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t valu
         return;
     }
     std::lock_guard<std::mutex> lock(bctx->mutex);
-    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && bctx->raw_bo == nullptr) {
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && bctx->raw_host_buf == nullptr) {
         return;
     }
-    if (value == 0u && bctx->raw_bo == nullptr) {
+    if (value == 0u && bctx->raw_host_buf == nullptr) {
         return;
     }
-    if (!ensure_raw_bo_locked(bctx)) {
+    if (!ensure_raw_host_buf_locked(bctx)) {
         return;
     }
-    constexpr size_t kFillBufBytes = 4u * 1024u * 1024u;
-    std::vector<uint8_t> fill_buf(std::min(bctx->size, kFillBufBytes), value);
-    size_t done = 0u;
-    while (done < bctx->size) {
-        const size_t chunk = std::min(bctx->size - done, fill_buf.size());
-        const int rc = ggml_litenpu_bo_write_chunked(
-            bctx->dev_ctx->dev, bctx->raw_bo,
-            static_cast<uint64_t>(done), fill_buf.data(), chunk);
-        if (rc != LITENPU_OK) {
-            break;
-        }
-        done += chunk;
-    }
+    std::memset(bctx->raw_host_buf, value, bctx->size);
 }
 
 static void ggml_litenpu_buffer_reset(ggml_backend_buffer_t buffer) {
@@ -609,17 +635,14 @@ static void ggml_litenpu_buffer_reset(ggml_backend_buffer_t buffer) {
         return;
     }
     std::lock_guard<std::mutex> lock(bctx->mutex);
-    if (bctx->dev_ctx != nullptr && bctx->dev_ctx->plan_cache != nullptr) {
+    if (bctx->dev_ctx != nullptr) {
         for (auto & kv : bctx->weights) {
-            if (kv.second != nullptr) {
-                for (auto & sh : kv.second->shards) {
-                    bctx->dev_ctx->plan_cache->release_shard(sh.get());
-                }
-            }
+            release_weight_tensor_bos(bctx->dev_ctx, kv.second.get());
         }
     }
     bctx->weights.clear();
     bctx->stagings.clear();
+    bctx->weight_load_failed.store(false, std::memory_order_release);
 }
 
 static const struct ggml_backend_buffer_i g_litenpu_buffer_i = {
@@ -646,6 +669,23 @@ static const char *ggml_litenpu_buft_get_name(ggml_backend_buffer_type_t buft) {
     return (dev_ctx != nullptr) ? dev_ctx->name.c_str() : "LiteNPU";
 }
 
+static size_t ggml_litenpu_buft_get_max_size(ggml_backend_buffer_type_t buft) {
+    auto *dev_ctx = static_cast<ggml_litenpu_device_ctx *>(buft->context);
+    if (dev_ctx == nullptr) {
+        return SIZE_MAX;
+    }
+    const uint64_t total_vram = (dev_ctx->hw_info.mem_total_bytes != 0ULL)
+                                    ? dev_ctx->hw_info.mem_total_bytes
+                                    : dev_ctx->hw_info.vram_bytes;
+    uint64_t cap = dev_ctx->bo_caps.max_alloc_bytes;
+    if (cap == 0ULL) {
+        cap = total_vram;
+    } else if (total_vram > 0ULL && cap > total_vram) {
+        cap = total_vram;
+    }
+    return (cap > 0ULL) ? static_cast<size_t>(cap) : SIZE_MAX;
+}
+
 static ggml_backend_buffer_t ggml_litenpu_buft_alloc_buffer(
     ggml_backend_buffer_type_t buft,
     size_t                     size)
@@ -654,6 +694,43 @@ static ggml_backend_buffer_t ggml_litenpu_buft_alloc_buffer(
     if (dev_ctx == nullptr) {
         return nullptr;
     }
+
+    if (size > 0u) {
+        const size_t max_sz = ggml_litenpu_buft_get_max_size(buft);
+        if (max_sz > 0u && size > max_sz) {
+            std::fprintf(stderr,
+                         "[ggml-litenpu] %s: buffer alloc rejected (%zu B > max %zu B)\n",
+                         dev_ctx->name.c_str(), size, max_sz);
+            return nullptr;
+        }
+
+        /* Query live VRAM so llama.cpp `--fit` / `-ngl` sees real OOM for oversized weight
+         * buffers while still permitting host-RAM-backed compute buffers when VRAM is full. */
+        if (dev_ctx->dev != nullptr) {
+            litenpu_device_info_t dinfo{};
+            if (litenpu_get_device_info(dev_ctx->dev, &dinfo) == LITENPU_OK) {
+                const uint64_t total_vram = (dinfo.mem_total_bytes != 0ULL)
+                                                ? dinfo.mem_total_bytes
+                                                : ((dev_ctx->hw_info.mem_total_bytes != 0ULL)
+                                                       ? dev_ctx->hw_info.mem_total_bytes
+                                                       : dev_ctx->hw_info.vram_bytes);
+                const uint64_t free_vram = dinfo.mem_free_bytes;
+                const uint64_t compute_grace =
+                    std::min<uint64_t>(total_vram / 8ULL, 128ULL * 1024ULL * 1024ULL);
+                if (total_vram > 0ULL &&
+                    static_cast<uint64_t>(size) > free_vram &&
+                    static_cast<uint64_t>(size) > compute_grace) {
+                    std::fprintf(stderr,
+                                 "[ggml-litenpu] %s: buffer alloc rejected (%zu B > live free VRAM %llu/%llu B)\n",
+                                 dev_ctx->name.c_str(), size,
+                                 static_cast<unsigned long long>(free_vram),
+                                 static_cast<unsigned long long>(total_vram));
+                    return nullptr;
+                }
+            }
+        }
+    }
+
     auto *bctx = new (std::nothrow) ggml_litenpu_buffer_ctx();
     if (bctx == nullptr) {
         return nullptr;
@@ -672,23 +749,6 @@ static size_t ggml_litenpu_buft_get_alignment(ggml_backend_buffer_type_t buft) {
         return 64u;
     }
     return std::max<size_t>(64u, static_cast<size_t>(dev_ctx->bo_caps.min_align_bytes));
-}
-
-static size_t ggml_litenpu_buft_get_max_size(ggml_backend_buffer_type_t buft) {
-    auto *dev_ctx = static_cast<ggml_litenpu_device_ctx *>(buft->context);
-    if (dev_ctx == nullptr) {
-        return SIZE_MAX;
-    }
-    const uint64_t total_vram = (dev_ctx->hw_info.mem_total_bytes != 0ULL)
-                                    ? dev_ctx->hw_info.mem_total_bytes
-                                    : dev_ctx->hw_info.vram_bytes;
-    uint64_t cap = dev_ctx->bo_caps.max_alloc_bytes;
-    if (cap == 0ULL) {
-        cap = total_vram;
-    } else if (total_vram > 0ULL && cap > total_vram) {
-        cap = total_vram;
-    }
-    return (cap > 0ULL) ? static_cast<size_t>(cap) : SIZE_MAX;
 }
 
 static bool ggml_litenpu_buft_is_host(ggml_backend_buffer_type_t buft) {
@@ -725,11 +785,15 @@ ggml_litenpu_weight_tensor *ggml_litenpu_buffer_find_weight(
     if (tensor == nullptr) {
         return nullptr;
     }
-    const struct ggml_tensor *base_t = (tensor->view_src != nullptr) ? tensor->view_src : tensor;
-    if (base_t->buffer == nullptr || !ggml_litenpu_buft_is_litenpu(base_t->buffer->buft)) {
+    const struct ggml_tensor *base_t = tensor;
+    while (base_t->view_src != nullptr) {
+        base_t = base_t->view_src;
+    }
+    ggml_backend_buffer_t buf = (tensor->buffer != nullptr) ? tensor->buffer : base_t->buffer;
+    if (buf == nullptr || !ggml_litenpu_buft_is_litenpu(buf->buft)) {
         return nullptr;
     }
-    auto *bctx = static_cast<ggml_litenpu_buffer_ctx *>(base_t->buffer->context);
+    auto *bctx = static_cast<ggml_litenpu_buffer_ctx *>(buf->context);
     size_t rel = 0u;
     if (!get_tensor_rel_offset(bctx, tensor, &rel)) {
         return nullptr;
@@ -737,6 +801,60 @@ ggml_litenpu_weight_tensor *ggml_litenpu_buffer_find_weight(
     std::lock_guard<std::mutex> lock(bctx->mutex);
     auto it = bctx->weights.find(rel);
     return (it != bctx->weights.end()) ? it->second.get() : nullptr;
+}
+
+bool ggml_litenpu_buffer_has_weight_load_failed(
+    const struct ggml_tensor *tensor)
+{
+    if (tensor == nullptr) {
+        return false;
+    }
+    const struct ggml_tensor *base_t = tensor;
+    while (base_t->view_src != nullptr) {
+        base_t = base_t->view_src;
+    }
+    ggml_backend_buffer_t buf = (tensor->buffer != nullptr) ? tensor->buffer : base_t->buffer;
+    if (buf == nullptr || !ggml_litenpu_buft_is_litenpu(buf->buft)) {
+        return false;
+    }
+    auto *bctx = static_cast<ggml_litenpu_buffer_ctx *>(buf->context);
+    return (bctx != nullptr) && bctx->weight_load_failed.load(std::memory_order_acquire);
+}
+
+void *ggml_litenpu_buffer_get_raw_host_ptr(
+    const struct ggml_tensor *tensor,
+    size_t                    span_bytes,
+    bool                      create_if_missing)
+{
+    if (tensor == nullptr || span_bytes == 0u) {
+        return nullptr;
+    }
+    const struct ggml_tensor *base_t = tensor;
+    while (base_t->view_src != nullptr) {
+        base_t = base_t->view_src;
+    }
+    ggml_backend_buffer_t buf = (tensor->buffer != nullptr) ? tensor->buffer : base_t->buffer;
+    if (buf == nullptr || !ggml_litenpu_buft_is_litenpu(buf->buft)) {
+        return nullptr;
+    }
+    auto *bctx = static_cast<ggml_litenpu_buffer_ctx *>(buf->context);
+    size_t rel = 0u;
+    if (!get_tensor_rel_offset(bctx, tensor, &rel)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(bctx->mutex);
+    if (rel + span_bytes > bctx->size) {
+        return nullptr;
+    }
+    if (bctx->raw_host_buf == nullptr) {
+        if (!create_if_missing) {
+            return nullptr;
+        }
+        if (!ensure_raw_host_buf_locked(bctx)) {
+            return nullptr;
+        }
+    }
+    return bctx->raw_host_buf + rel;
 }
 
 bool ggml_litenpu_buffer_read_raw_tensor(
@@ -747,26 +865,29 @@ bool ggml_litenpu_buffer_read_raw_tensor(
     if (tensor == nullptr || dst_host == nullptr || nbytes == 0u) {
         return false;
     }
-    const struct ggml_tensor *base_t = (tensor->view_src != nullptr) ? tensor->view_src : tensor;
-    if (base_t->buffer == nullptr || !ggml_litenpu_buft_is_litenpu(base_t->buffer->buft)) {
+    const struct ggml_tensor *base_t = tensor;
+    while (base_t->view_src != nullptr) {
+        base_t = base_t->view_src;
+    }
+    ggml_backend_buffer_t buf = (tensor->buffer != nullptr) ? tensor->buffer : base_t->buffer;
+    if (buf == nullptr || !ggml_litenpu_buft_is_litenpu(buf->buft)) {
         return false;
     }
-    auto *bctx = static_cast<ggml_litenpu_buffer_ctx *>(base_t->buffer->context);
+    auto *bctx = static_cast<ggml_litenpu_buffer_ctx *>(buf->context);
     size_t rel = 0u;
     if (!get_tensor_rel_offset(bctx, tensor, &rel)) {
         return false;
     }
     std::lock_guard<std::mutex> lock(bctx->mutex);
-    if (bctx->raw_bo == nullptr) {
+    if (rel + nbytes > bctx->size) {
+        return false;
+    }
+    if (bctx->raw_host_buf == nullptr) {
         std::memset(dst_host, 0, nbytes);
         return true;
     }
-    if (rel + nbytes > bctx->raw_bo_size) {
-        return false;
-    }
-    return ggml_litenpu_bo_read_chunked(
-               bctx->dev_ctx->dev, bctx->raw_bo,
-               static_cast<uint64_t>(rel), dst_host, static_cast<uint64_t>(nbytes)) == LITENPU_OK;
+    std::memcpy(dst_host, bctx->raw_host_buf + rel, nbytes);
+    return true;
 }
 
 bool ggml_litenpu_buffer_write_raw_tensor(
@@ -777,11 +898,15 @@ bool ggml_litenpu_buffer_write_raw_tensor(
     if (tensor == nullptr || src_host == nullptr || nbytes == 0u) {
         return false;
     }
-    const struct ggml_tensor *base_t = (tensor->view_src != nullptr) ? tensor->view_src : tensor;
-    if (base_t->buffer == nullptr || !ggml_litenpu_buft_is_litenpu(base_t->buffer->buft)) {
+    const struct ggml_tensor *base_t = tensor;
+    while (base_t->view_src != nullptr) {
+        base_t = base_t->view_src;
+    }
+    ggml_backend_buffer_t buf = (tensor->buffer != nullptr) ? tensor->buffer : base_t->buffer;
+    if (buf == nullptr || !ggml_litenpu_buft_is_litenpu(buf->buft)) {
         return false;
     }
-    auto *bctx = static_cast<ggml_litenpu_buffer_ctx *>(base_t->buffer->context);
+    auto *bctx = static_cast<ggml_litenpu_buffer_ctx *>(buf->context);
     size_t rel = 0u;
     if (!get_tensor_rel_offset(bctx, tensor, &rel)) {
         return false;
@@ -790,10 +915,9 @@ bool ggml_litenpu_buffer_write_raw_tensor(
     if (rel + nbytes > bctx->size) {
         return false;
     }
-    if (!ensure_raw_bo_locked(bctx)) {
+    if (!ensure_raw_host_buf_locked(bctx)) {
         return false;
     }
-    return ggml_litenpu_bo_write_chunked(
-               bctx->dev_ctx->dev, bctx->raw_bo,
-               static_cast<uint64_t>(rel), src_host, static_cast<uint64_t>(nbytes)) == LITENPU_OK;
+    std::memcpy(bctx->raw_host_buf + rel, src_host, nbytes);
+    return true;
 }
