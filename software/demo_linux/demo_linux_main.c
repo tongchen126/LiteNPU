@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +22,8 @@
 #include <time.h>
 
 #include "litenpu.h"
+
+#define DEMO_MAX_THREADS 16u
 
 /* `"LNSM"` Sample Bundle Format (`samples.bin`, version 1) ------------------------------------- */
 
@@ -70,6 +73,7 @@ static void print_usage(const char *prog)
         "  --samples <PATH>  Golden samples.bin path (default: /usr/share/litenpu/samples.bin)\n"
         "  --limit <N>       Maximum number of samples from samples.bin (default: all)\n"
         "  --batch <N>       Batch size per iteration (default: 1)\n"
+        "  --threads <T>     Concurrent worker sessions on shared device/model (default: 1, max: 16)\n"
         "  --iters <N>       Timed iterations reusing samples round-robin (default: 0 = sweep once)\n"
         "  --warmup <M>      Warmup iterations before timing (default: 0, or 1 if --iters > 0)\n"
         "  --async           Use `litenpu_session_run_async` + `litenpu_session_wait` pipelining\n"
@@ -665,6 +669,430 @@ drain_async:
     return litenpu_session_run(sess, in_views, num_in, out_views, num_out, stats_out);
 }
 
+/* Multi-Thread Worker Support (`--threads <T>`) ------------------------------------------------ */
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    uint32_t        count;
+    uint32_t        waiting;
+    uint32_t        generation;
+} demo_barrier_t;
+
+static int demo_barrier_init(demo_barrier_t *bar, uint32_t count)
+{
+    if (pthread_mutex_init(&bar->mu, NULL) != 0) {
+        return -1;
+    }
+    if (pthread_cond_init(&bar->cv, NULL) != 0) {
+        pthread_mutex_destroy(&bar->mu);
+        return -1;
+    }
+    bar->count      = count;
+    bar->waiting    = 0u;
+    bar->generation = 0u;
+    return 0;
+}
+
+static void demo_barrier_destroy(demo_barrier_t *bar)
+{
+    pthread_cond_destroy(&bar->cv);
+    pthread_mutex_destroy(&bar->mu);
+}
+
+static void demo_barrier_wait(demo_barrier_t *bar)
+{
+    uint32_t gen;
+    pthread_mutex_lock(&bar->mu);
+    gen = bar->generation;
+    bar->waiting += 1u;
+    if (bar->waiting >= bar->count) {
+        bar->waiting = 0u;
+        bar->generation += 1u;
+        pthread_cond_broadcast(&bar->cv);
+    } else {
+        while (bar->generation == gen) {
+            pthread_cond_wait(&bar->cv, &bar->mu);
+        }
+    }
+    pthread_mutex_unlock(&bar->mu);
+}
+
+typedef struct {
+    litenpu_device_t        *dev;
+    litenpu_model_t         *model;
+    const lnsm_bundle_t     *bundle;
+    const litenpu_io_info_t *in_infos;
+    const litenpu_io_info_t *out_infos;
+    uint32_t                 num_in;
+    uint32_t                 num_out;
+    uint32_t                 eff_samples;
+    uint32_t                 batch;
+    uint32_t                 iters;
+    uint32_t                 warmup;
+    uint32_t                 num_timed_iters;
+    bool                     use_async;
+    bool                     group_wait;
+    bool                     perf_only;
+    bool                     zero_copy;
+    demo_barrier_t          *bar_warmup_done;
+    demo_barrier_t          *bar_start_timed;
+    demo_barrier_t          *bar_timed_done;
+} demo_mt_shared_t;
+
+typedef struct {
+    uint32_t                 tid;
+    const demo_mt_shared_t  *sh;
+    litenpu_session_t       *sess;
+    litenpu_bo_t           **in_bos;
+    litenpu_bo_t           **out_bos;
+    void                   **in_ptrs;
+    void                   **out_ptrs;
+    litenpu_tensor_view_t   *in_views;
+    litenpu_tensor_view_t   *out_views;
+    litenpu_batch_item_t    *batch_items;
+    litenpu_async_handle_t  *async_handles;
+    uint64_t                *iter_lats_us;
+    uint32_t                 completed_iters;
+    uint32_t                 max_ulp;
+    uint64_t                 checked_bytes;
+    uint64_t                 logical_ops;
+    uint64_t                 padded_ops;
+    uint64_t                 hw_cycles;
+    uint64_t                 stall_cycles;
+    uint64_t                 jobs_timed;
+    bool                     ok;
+} demo_worker_t;
+
+static void demo_worker_destroy(demo_worker_t *w)
+{
+    uint32_t b, j;
+    const demo_mt_shared_t *sh;
+    if (w == NULL || w->sh == NULL) {
+        return;
+    }
+    sh = w->sh;
+    if (w->in_ptrs != NULL || w->in_bos != NULL) {
+        for (b = 0u; b < sh->batch; ++b) {
+            for (j = 0u; j < sh->num_in; ++j) {
+                size_t idx = (size_t)b * sh->num_in + j;
+                if (sh->zero_copy) {
+                    if (w->in_bos != NULL && w->in_bos[idx] != NULL && sh->dev != NULL) {
+                        (void)litenpu_bo_free(sh->dev, w->in_bos[idx]);
+                    }
+                } else if (w->in_ptrs != NULL) {
+                    free(w->in_ptrs[idx]);
+                }
+            }
+        }
+    }
+    if (w->out_ptrs != NULL || w->out_bos != NULL) {
+        for (b = 0u; b < sh->batch; ++b) {
+            for (j = 0u; j < sh->num_out; ++j) {
+                size_t idx = (size_t)b * sh->num_out + j;
+                if (sh->zero_copy) {
+                    if (w->out_bos != NULL && w->out_bos[idx] != NULL && sh->dev != NULL) {
+                        (void)litenpu_bo_free(sh->dev, w->out_bos[idx]);
+                    }
+                } else if (w->out_ptrs != NULL) {
+                    free(w->out_ptrs[idx]);
+                }
+            }
+        }
+    }
+    free(w->iter_lats_us);
+    free(w->async_handles);
+    free(w->batch_items);
+    free(w->in_bos);
+    free(w->out_bos);
+    free(w->in_ptrs);
+    free(w->out_ptrs);
+    free(w->in_views);
+    free(w->out_views);
+    if (w->sess != NULL) {
+        litenpu_session_destroy(w->sess);
+    }
+    memset(w, 0, sizeof(*w));
+}
+
+static int demo_worker_init(
+    demo_worker_t          *w,
+    uint32_t                tid,
+    const demo_mt_shared_t *sh)
+{
+    litenpu_session_cfg_t scfg;
+    uint32_t b, j;
+    int rc;
+
+    memset(w, 0, sizeof(*w));
+    w->tid = tid;
+    w->sh  = sh;
+    w->ok  = true;
+
+    litenpu_session_cfg_init_default(&scfg);
+    scfg.thread_safe = true;
+    rc = litenpu_session_create(sh->model, &scfg, &w->sess);
+    if (rc != LITENPU_OK || w->sess == NULL) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: thread %u litenpu_session_create() failed: %s\n",
+                tid, litenpu_strerror(rc));
+        return -1;
+    }
+
+    w->in_bos        = (litenpu_bo_t **)calloc((size_t)sh->batch * sh->num_in, sizeof(*w->in_bos));
+    w->out_bos       = (litenpu_bo_t **)calloc((size_t)sh->batch * sh->num_out, sizeof(*w->out_bos));
+    w->in_ptrs       = (void **)calloc((size_t)sh->batch * sh->num_in, sizeof(*w->in_ptrs));
+    w->out_ptrs      = (void **)calloc((size_t)sh->batch * sh->num_out, sizeof(*w->out_ptrs));
+    w->in_views      = (litenpu_tensor_view_t *)calloc((size_t)sh->batch * sh->num_in, sizeof(*w->in_views));
+    w->out_views     = (litenpu_tensor_view_t *)calloc((size_t)sh->batch * sh->num_out, sizeof(*w->out_views));
+    w->batch_items   = (litenpu_batch_item_t *)calloc(sh->batch, sizeof(*w->batch_items));
+    w->async_handles = (litenpu_async_handle_t *)calloc(sh->batch, sizeof(*w->async_handles));
+    w->iter_lats_us  = (uint64_t *)calloc(sh->num_timed_iters, sizeof(*w->iter_lats_us));
+    if (w->in_bos == NULL || w->out_bos == NULL || w->in_ptrs == NULL || w->out_ptrs == NULL ||
+        w->in_views == NULL || w->out_views == NULL || w->batch_items == NULL ||
+        w->async_handles == NULL || w->iter_lats_us == NULL) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: thread %u host allocation failed\n", tid);
+        demo_worker_destroy(w);
+        return -1;
+    }
+
+    for (b = 0u; b < sh->batch; ++b) {
+        for (j = 0u; j < sh->num_in; ++j) {
+            size_t idx = (size_t)b * sh->num_in + j;
+            size_t alloc_sz = 0u;
+            if (!safe_align_up_64((uint64_t)sh->in_infos[j].byte_size, &alloc_sz)) {
+                demo_worker_destroy(w);
+                return -1;
+            }
+            if (alloc_sz == 0u) alloc_sz = 64u;
+            if (sh->zero_copy) {
+                rc = litenpu_bo_alloc(sh->dev, LITENPU_BO_INPUT, (uint64_t)alloc_sz, &w->in_bos[idx]);
+                if (rc != LITENPU_OK || w->in_bos[idx] == NULL) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: thread %u bo_alloc(in[%u][%u]) failed: %s\n",
+                            tid, b, j, litenpu_strerror(rc));
+                    demo_worker_destroy(w);
+                    return -1;
+                }
+                w->in_ptrs[idx] = litenpu_bo_host_ptr(w->in_bos[idx]);
+                if (w->in_ptrs[idx] == NULL) {
+                    demo_worker_destroy(w);
+                    return -1;
+                }
+            } else {
+                w->in_ptrs[idx] = calloc(1u, alloc_sz);
+                if (w->in_ptrs[idx] == NULL) {
+                    demo_worker_destroy(w);
+                    return -1;
+                }
+            }
+            litenpu_tensor_view_init(&w->in_views[idx]);
+            w->in_views[idx].bo        = sh->zero_copy ? w->in_bos[idx] : NULL;
+            w->in_views[idx].bo_offset = 0ULL;
+            w->in_views[idx].data      = w->in_ptrs[idx];
+            populate_tensor_view_shape(&w->in_views[idx], &sh->in_infos[j]);
+        }
+
+        for (j = 0u; j < sh->num_out; ++j) {
+            size_t idx = (size_t)b * sh->num_out + j;
+            size_t alloc_sz = 0u;
+            if (!safe_align_up_64((uint64_t)sh->out_infos[j].byte_size, &alloc_sz)) {
+                demo_worker_destroy(w);
+                return -1;
+            }
+            if (alloc_sz == 0u) alloc_sz = 64u;
+            if (sh->zero_copy) {
+                rc = litenpu_bo_alloc(sh->dev, LITENPU_BO_OUTPUT, (uint64_t)alloc_sz, &w->out_bos[idx]);
+                if (rc != LITENPU_OK || w->out_bos[idx] == NULL) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: thread %u bo_alloc(out[%u][%u]) failed: %s\n",
+                            tid, b, j, litenpu_strerror(rc));
+                    demo_worker_destroy(w);
+                    return -1;
+                }
+                w->out_ptrs[idx] = litenpu_bo_host_ptr(w->out_bos[idx]);
+                if (w->out_ptrs[idx] == NULL) {
+                    demo_worker_destroy(w);
+                    return -1;
+                }
+            } else {
+                w->out_ptrs[idx] = calloc(1u, alloc_sz);
+                if (w->out_ptrs[idx] == NULL) {
+                    demo_worker_destroy(w);
+                    return -1;
+                }
+            }
+            litenpu_tensor_view_init(&w->out_views[idx]);
+            w->out_views[idx].bo        = sh->zero_copy ? w->out_bos[idx] : NULL;
+            w->out_views[idx].bo_offset = 0ULL;
+            w->out_views[idx].data      = w->out_ptrs[idx];
+            populate_tensor_view_shape(&w->out_views[idx], &sh->out_infos[j]);
+        }
+
+        w->batch_items[b].inputs  = &w->in_views[(size_t)b * sh->num_in];
+        w->batch_items[b].num_in  = sh->num_in;
+        w->batch_items[b].outputs = &w->out_views[(size_t)b * sh->num_out];
+        w->batch_items[b].num_out = sh->num_out;
+
+        fill_slot_inputs(
+            sh->bundle,
+            (tid * sh->batch + b) % sh->eff_samples,
+            sh->in_infos,
+            sh->num_in,
+            &w->in_ptrs[(size_t)b * sh->num_in]);
+        zero_slot_outputs(
+            sh->out_infos,
+            sh->num_out,
+            &w->out_ptrs[(size_t)b * sh->num_out]);
+    }
+    return 0;
+}
+
+static void *demo_worker_thread(void *arg)
+{
+    demo_worker_t *w = (demo_worker_t *)arg;
+    const demo_mt_shared_t *sh = w->sh;
+    uint32_t b, it;
+    int rc;
+
+    for (b = 0u; b < sh->warmup; ++b) {
+        litenpu_run_stats_t wstats;
+        rc = run_one_batch_exec(
+            w->sess, sh->use_async, sh->group_wait, sh->batch, sh->num_in, sh->num_out,
+            w->in_views, w->out_views, w->batch_items, w->async_handles, &wstats);
+        if (rc != LITENPU_OK) {
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: thread %u warmup iter %u failed: %s (%s)\n",
+                    w->tid, b, litenpu_strerror(rc), litenpu_session_last_error(w->sess));
+            w->ok = false;
+            break;
+        }
+    }
+
+    demo_barrier_wait(sh->bar_warmup_done);
+    demo_barrier_wait(sh->bar_start_timed);
+
+    if (w->ok) {
+        if (sh->iters > 0u && sh->perf_only) {
+            for (it = 0u; it < sh->iters; ++it) {
+                litenpu_run_stats_t rstats;
+                uint64_t t_a = monotonic_now_ns();
+                rc = run_one_batch_exec(
+                    w->sess, sh->use_async, sh->group_wait, sh->batch, sh->num_in, sh->num_out,
+                    w->in_views, w->out_views, w->batch_items, w->async_handles, &rstats);
+                uint64_t t_b = monotonic_now_ns();
+                if (rc != LITENPU_OK) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: thread %u iter %u failed: %s (%s)\n",
+                            w->tid, it, litenpu_strerror(rc), litenpu_session_last_error(w->sess));
+                    w->ok = false;
+                    break;
+                }
+                if (w->completed_iters < sh->num_timed_iters) {
+                    w->iter_lats_us[w->completed_iters++] = (t_b >= t_a) ? ((t_b - t_a) / 1000ULL) : 0ULL;
+                } else {
+                    w->completed_iters += 1u;
+                }
+                w->logical_ops  += rstats.logical_ops;
+                w->padded_ops   += rstats.padded_ops;
+                w->hw_cycles    += rstats.hw_cycles;
+                w->stall_cycles += rstats.stall_cycles;
+                w->jobs_timed   += (uint64_t)sh->batch;
+            }
+        } else if (sh->iters > 0u) {
+            for (it = 0u; it < sh->iters; ++it) {
+                litenpu_run_stats_t rstats;
+                uint64_t t_a, t_b;
+                for (b = 0u; b < sh->batch; ++b) {
+                    uint32_t s_idx = ((w->tid * sh->iters + it) * sh->batch + b) % sh->eff_samples;
+                    fill_slot_inputs(sh->bundle, s_idx, sh->in_infos, sh->num_in,
+                                     &w->in_ptrs[(size_t)b * sh->num_in]);
+                    zero_slot_outputs(sh->out_infos, sh->num_out,
+                                      &w->out_ptrs[(size_t)b * sh->num_out]);
+                }
+                t_a = monotonic_now_ns();
+                rc = run_one_batch_exec(
+                    w->sess, sh->use_async, sh->group_wait, sh->batch, sh->num_in, sh->num_out,
+                    w->in_views, w->out_views, w->batch_items, w->async_handles, &rstats);
+                t_b = monotonic_now_ns();
+                if (rc != LITENPU_OK) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: thread %u iter %u failed: %s (%s)\n",
+                            w->tid, it, litenpu_strerror(rc), litenpu_session_last_error(w->sess));
+                    w->ok = false;
+                    break;
+                }
+                if (w->completed_iters < sh->num_timed_iters) {
+                    w->iter_lats_us[w->completed_iters++] = (t_b >= t_a) ? ((t_b - t_a) / 1000ULL) : 0ULL;
+                } else {
+                    w->completed_iters += 1u;
+                }
+                w->logical_ops  += rstats.logical_ops;
+                w->padded_ops   += rstats.padded_ops;
+                w->hw_cycles    += rstats.hw_cycles;
+                w->stall_cycles += rstats.stall_cycles;
+                w->jobs_timed   += (uint64_t)sh->batch;
+
+                for (b = 0u; b < sh->batch; ++b) {
+                    uint32_t s_idx = ((w->tid * sh->iters + it) * sh->batch + b) % sh->eff_samples;
+                    uint32_t u = check_slot_outputs_ulp(
+                        sh->bundle, s_idx, sh->in_infos, sh->num_in, sh->out_infos, sh->num_out,
+                        &w->out_ptrs[(size_t)b * sh->num_out], &w->checked_bytes);
+                    if (u > w->max_ulp) {
+                        w->max_ulp = u;
+                    }
+                }
+            }
+        } else {
+            uint32_t s_base = 0u;
+            while (s_base < sh->eff_samples) {
+                uint32_t chunk_n = sh->eff_samples - s_base;
+                litenpu_run_stats_t rstats;
+                uint64_t t_a, t_b;
+                if (chunk_n > sh->batch) {
+                    chunk_n = sh->batch;
+                }
+                for (b = 0u; b < chunk_n; ++b) {
+                    fill_slot_inputs(sh->bundle, s_base + b, sh->in_infos, sh->num_in,
+                                     &w->in_ptrs[(size_t)b * sh->num_in]);
+                    zero_slot_outputs(sh->out_infos, sh->num_out,
+                                      &w->out_ptrs[(size_t)b * sh->num_out]);
+                }
+                t_a = monotonic_now_ns();
+                rc = run_one_batch_exec(
+                    w->sess, sh->use_async, sh->group_wait, chunk_n, sh->num_in, sh->num_out,
+                    w->in_views, w->out_views, w->batch_items, w->async_handles, &rstats);
+                t_b = monotonic_now_ns();
+                if (rc != LITENPU_OK) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: thread %u sample %u failed: %s (%s)\n",
+                            w->tid, s_base, litenpu_strerror(rc), litenpu_session_last_error(w->sess));
+                    w->ok = false;
+                    break;
+                }
+                if (w->completed_iters < sh->num_timed_iters) {
+                    w->iter_lats_us[w->completed_iters++] = (t_b >= t_a) ? ((t_b - t_a) / 1000ULL) : 0ULL;
+                } else {
+                    w->completed_iters += 1u;
+                }
+                w->logical_ops  += rstats.logical_ops;
+                w->padded_ops   += rstats.padded_ops;
+                w->hw_cycles    += rstats.hw_cycles;
+                w->stall_cycles += rstats.stall_cycles;
+                w->jobs_timed   += (uint64_t)chunk_n;
+
+                if (!sh->perf_only) {
+                    for (b = 0u; b < chunk_n; ++b) {
+                        uint32_t u = check_slot_outputs_ulp(
+                            sh->bundle, s_base + b, sh->in_infos, sh->num_in, sh->out_infos, sh->num_out,
+                            &w->out_ptrs[(size_t)b * sh->num_out], &w->checked_bytes);
+                        if (u > w->max_ulp) {
+                            w->max_ulp = u;
+                        }
+                    }
+                }
+                s_base += chunk_n;
+            }
+        }
+    }
+
+    demo_barrier_wait(sh->bar_timed_done);
+    return NULL;
+}
+
 /* Main ----------------------------------------------------------------------------------------- */
 
 int main(int argc, char **argv)
@@ -676,6 +1104,7 @@ int main(int argc, char **argv)
     const char *samples_path = "/usr/share/litenpu/samples.bin";
     uint32_t    limit        = 0u;
     uint32_t    batch        = 1u;
+    uint32_t    threads      = 1u;
     uint32_t    iters        = 0u;
     uint32_t    warmup       = 0u;
     bool        warmup_set   = false;
@@ -719,10 +1148,12 @@ int main(int argc, char **argv)
 
     uint32_t eff_samples         = 0u;
     uint32_t num_timed_iters     = 0u;
+    uint32_t total_lat_cap       = 0u;
     uint32_t completed_iters     = 0u;
     uint32_t global_max_ulp      = 0u;
     uint64_t total_checked_bytes = 0ULL;
     uint64_t total_timed_ns      = 0ULL;
+    uint64_t sum_iter_lat_us     = 0ULL;
     uint64_t total_logical_ops   = 0ULL;
     uint64_t total_padded_ops    = 0ULL;
     uint64_t total_hw_cycles     = 0ULL;
@@ -732,6 +1163,9 @@ int main(int argc, char **argv)
     int      exit_code           = 1;
     int      rc;
     uint32_t b, j;
+
+    demo_worker_t *mt_workers = NULL;
+    uint32_t       mt_inited  = 0u;
 
     memset(&bundle, 0, sizeof(bundle));
     memset(&dinfo, 0, sizeof(dinfo));
@@ -788,6 +1222,21 @@ int main(int argc, char **argv)
         } else if (strncmp(argv[i], "--batch=", 8) == 0) {
             if (!parse_u32_arg(argv[i] + 8, &batch) || batch == 0u) {
                 fprintf(stderr, "Error: --batch requires an integer >= 1.\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--threads") == 0) {
+            if (i + 1 >= argc || !parse_u32_arg(argv[i + 1], &threads) ||
+                threads == 0u || threads > DEMO_MAX_THREADS) {
+                fprintf(stderr, "Error: --threads requires an integer in 1..%u.\n",
+                        DEMO_MAX_THREADS);
+                return 1;
+            }
+            ++i;
+        } else if (strncmp(argv[i], "--threads=", 10) == 0) {
+            if (!parse_u32_arg(argv[i] + 10, &threads) ||
+                threads == 0u || threads > DEMO_MAX_THREADS) {
+                fprintf(stderr, "Error: --threads requires an integer in 1..%u.\n",
+                        DEMO_MAX_THREADS);
                 return 1;
             }
         } else if (strcmp(argv[i], "--iters") == 0) {
@@ -879,12 +1328,13 @@ int main(int argc, char **argv)
         }
     }
 
-    printf("[RISCV-LINUX-DEMO] Opened uri=%s irq=%s buffer_mode=%s strict_hw=%s cpu_only=%s batch=%u iters=%u warmup=%u\n",
+    printf("[RISCV-LINUX-DEMO] Opened uri=%s irq=%s buffer_mode=%s strict_hw=%s cpu_only=%s threads=%u batch=%u iters=%u warmup=%u\n",
            opened_uri,
            dcfg.enable_irqs ? "on" : "off",
            zero_copy ? "zero-copy" : "user-buf",
            strict_hw ? "on" : "off",
            cpu_only ? "on" : "off",
+           threads,
            batch,
            iters,
            warmup);
@@ -991,16 +1441,7 @@ int main(int argc, char **argv)
                out_infos[j].shape[0], out_infos[j].shape[1], out_infos[j].shape[2], out_infos[j].shape[3]);
     }
 
-    /* 5. Create execution session. */
-    litenpu_session_cfg_init_default(&scfg);
-    rc = litenpu_session_create(model, &scfg, &sess);
-    if (rc != LITENPU_OK || sess == NULL) {
-        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_session_create() failed: %s\n",
-                litenpu_strerror(rc));
-        goto cleanup;
-    }
-
-    /* 6. Load golden samples (`samples.bin`), allocate all `batch` IO buffers ONCE outside timing. */
+    /* 5. Load golden samples (`samples.bin`) and validate against model IO metadata. */
     if (load_samples_bundle(samples_path, &bundle) != 0) {
         goto cleanup;
     }
@@ -1027,6 +1468,158 @@ int main(int argc, char **argv)
                     j, bundle.out_descs[j].byte_size, out_infos[j].byte_size);
             goto cleanup;
         }
+    }
+
+    eff_samples = bundle.hdr.num_samples;
+    if (limit > 0u && limit < eff_samples) {
+        eff_samples = limit;
+    }
+    if (eff_samples == 0u) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: no samples selected\n");
+        goto cleanup;
+    }
+
+    num_timed_iters = (iters > 0u)
+        ? iters
+        : ((eff_samples + batch - 1u) / batch);
+    total_lat_cap = num_timed_iters * threads;
+    iter_lats_us = (uint64_t *)calloc(total_lat_cap, sizeof(*iter_lats_us));
+    if (iter_lats_us == NULL) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: host allocation failed for iter_lats\n");
+        goto cleanup;
+    }
+
+    /* 6a. Multi-thread concurrent execution path (`--threads > 1`): one session + BO set per thread. */
+    if (threads > 1u) {
+        demo_barrier_t   bar_warmup_done;
+        demo_barrier_t   bar_start_timed;
+        demo_barrier_t   bar_timed_done;
+        bool             bars_ok[3] = { false, false, false };
+        demo_mt_shared_t sh;
+        pthread_t        tids[DEMO_MAX_THREADS];
+        uint32_t         spawned = 0u;
+        uint32_t         t;
+
+        mt_workers = (demo_worker_t *)calloc(threads, sizeof(*mt_workers));
+        if (mt_workers == NULL) {
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: host allocation failed for %u workers\n",
+                    threads);
+            goto cleanup;
+        }
+        if (demo_barrier_init(&bar_warmup_done, threads + 1u) == 0) bars_ok[0] = true;
+        if (demo_barrier_init(&bar_start_timed, threads + 1u) == 0) bars_ok[1] = true;
+        if (demo_barrier_init(&bar_timed_done,  threads + 1u) == 0) bars_ok[2] = true;
+        if (!bars_ok[0] || !bars_ok[1] || !bars_ok[2]) {
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: failed to initialize thread barriers\n");
+            if (bars_ok[0]) demo_barrier_destroy(&bar_warmup_done);
+            if (bars_ok[1]) demo_barrier_destroy(&bar_start_timed);
+            if (bars_ok[2]) demo_barrier_destroy(&bar_timed_done);
+            goto cleanup;
+        }
+
+        memset(&sh, 0, sizeof(sh));
+        sh.dev             = dev;
+        sh.model           = model;
+        sh.bundle          = &bundle;
+        sh.in_infos        = in_infos;
+        sh.out_infos       = out_infos;
+        sh.num_in          = num_in;
+        sh.num_out         = num_out;
+        sh.eff_samples     = eff_samples;
+        sh.batch           = batch;
+        sh.iters           = iters;
+        sh.warmup          = warmup;
+        sh.num_timed_iters = num_timed_iters;
+        sh.use_async       = use_async;
+        sh.group_wait      = group_wait;
+        sh.perf_only       = perf_only;
+        sh.zero_copy       = zero_copy;
+        sh.bar_warmup_done = &bar_warmup_done;
+        sh.bar_start_timed = &bar_start_timed;
+        sh.bar_timed_done  = &bar_timed_done;
+
+        for (t = 0u; t < threads; ++t) {
+            if (demo_worker_init(&mt_workers[t], t, &sh) != 0) {
+                demo_barrier_destroy(&bar_warmup_done);
+                demo_barrier_destroy(&bar_start_timed);
+                demo_barrier_destroy(&bar_timed_done);
+                goto cleanup;
+            }
+            mt_inited = t + 1u;
+        }
+
+        for (t = 0u; t < threads; ++t) {
+            if (pthread_create(&tids[t], NULL, demo_worker_thread, &mt_workers[t]) != 0) {
+                fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: pthread_create(%u) failed\n", t);
+                all_ok = false;
+                break;
+            }
+            spawned = t + 1u;
+        }
+
+        if (spawned == threads) {
+            uint64_t t_wall0, t_wall1;
+            demo_barrier_wait(&bar_warmup_done);
+            (void)litenpu_get_device_stats(dev, &st_before);
+            t_wall0 = monotonic_now_ns();
+            demo_barrier_wait(&bar_start_timed);
+
+            demo_barrier_wait(&bar_timed_done);
+            t_wall1 = monotonic_now_ns();
+            total_timed_ns = (t_wall1 >= t_wall0) ? (t_wall1 - t_wall0) : 0ULL;
+
+            for (t = 0u; t < threads; ++t) {
+                (void)pthread_join(tids[t], NULL);
+            }
+
+            for (t = 0u; t < threads; ++t) {
+                uint32_t k;
+                if (!mt_workers[t].ok) {
+                    all_ok = false;
+                }
+                if (mt_workers[t].max_ulp > global_max_ulp) {
+                    global_max_ulp = mt_workers[t].max_ulp;
+                }
+                total_checked_bytes += mt_workers[t].checked_bytes;
+                total_logical_ops   += mt_workers[t].logical_ops;
+                total_padded_ops    += mt_workers[t].padded_ops;
+                total_hw_cycles     += mt_workers[t].hw_cycles;
+                total_stall_cycles  += mt_workers[t].stall_cycles;
+                total_jobs_timed    += mt_workers[t].jobs_timed;
+                for (k = 0u; k < mt_workers[t].completed_iters && k < num_timed_iters; ++k) {
+                    uint64_t lat = mt_workers[t].iter_lats_us[k];
+                    sum_iter_lat_us += lat;
+                    if (completed_iters < total_lat_cap) {
+                        iter_lats_us[completed_iters++] = lat;
+                    } else {
+                        completed_iters += 1u;
+                    }
+                }
+            }
+        } else {
+            /* If thread creation failed partway, unblock any already-spawned threads?
+             * Since barrier count is threads + 1, exit cleanly after destroying workers below. */
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: spawned only %u/%u worker threads\n",
+                    spawned, threads);
+            demo_barrier_destroy(&bar_warmup_done);
+            demo_barrier_destroy(&bar_start_timed);
+            demo_barrier_destroy(&bar_timed_done);
+            goto cleanup;
+        }
+
+        demo_barrier_destroy(&bar_warmup_done);
+        demo_barrier_destroy(&bar_start_timed);
+        demo_barrier_destroy(&bar_timed_done);
+        goto report;
+    }
+
+    /* 6b. Single-thread execution path (`--threads == 1`): create session and allocate BOs ONCE. */
+    litenpu_session_cfg_init_default(&scfg);
+    rc = litenpu_session_create(model, &scfg, &sess);
+    if (rc != LITENPU_OK || sess == NULL) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_session_create() failed: %s\n",
+                litenpu_strerror(rc));
+        goto cleanup;
     }
 
     for (b = 0u; b < batch; ++b) {
@@ -1104,24 +1697,6 @@ int main(int argc, char **argv)
         batch_items[b].num_in  = num_in;
         batch_items[b].outputs = &out_views[(size_t)b * num_out];
         batch_items[b].num_out = num_out;
-    }
-
-    eff_samples = bundle.hdr.num_samples;
-    if (limit > 0u && limit < eff_samples) {
-        eff_samples = limit;
-    }
-    if (eff_samples == 0u) {
-        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: no samples selected\n");
-        goto cleanup;
-    }
-
-    num_timed_iters = (iters > 0u)
-        ? iters
-        : ((eff_samples + batch - 1u) / batch);
-    iter_lats_us = (uint64_t *)calloc(num_timed_iters, sizeof(*iter_lats_us));
-    if (iter_lats_us == NULL) {
-        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: host allocation failed for iter_lats\n");
-        goto cleanup;
     }
 
     /* Pre-fill inputs once outside warmup & timed loops. */
@@ -1319,12 +1894,23 @@ report:
     (void)litenpu_get_device_stats(dev, &st_after);
 
     {
-        uint32_t lat_count = (completed_iters <= num_timed_iters) ? completed_iters : num_timed_iters;
+        uint32_t lat_count = (completed_iters <= total_lat_cap) ? completed_iters : total_lat_cap;
         demo_npu_clk_t npu_clk = resolve_npu_clk(dev);
         double f_mhz = npu_clk.mhz;
         uint64_t elapsed_us = total_timed_ns / 1000ULL;
         double elapsed_us_f = (total_timed_ns > 0ULL) ? ((double)total_timed_ns / 1000.0) : 0.0;
-        uint64_t avg_lat_us = (completed_iters > 0u) ? (elapsed_us / (uint64_t)completed_iters) : 0ULL;
+        uint64_t avg_lat_us = (completed_iters > 0u)
+            ? ((threads > 1u && sum_iter_lat_us > 0ULL)
+                ? (sum_iter_lat_us / (uint64_t)completed_iters)
+                : (elapsed_us / (uint64_t)completed_iters))
+            : 0ULL;
+        double img_per_s = (elapsed_us_f > 0.0)
+            ? ((double)total_jobs_timed * 1.0e6 / elapsed_us_f)
+            : 0.0;
+        uint64_t delta_failed = (st_after.failed_jobs >= st_before.failed_jobs)
+            ? (st_after.failed_jobs - st_before.failed_jobs) : 0ULL;
+        uint32_t delta_wd = (st_after.watchdog_resets >= st_before.watchdog_resets)
+            ? (st_after.watchdog_resets - st_before.watchdog_resets) : 0u;
         uint64_t p50_lat_us = 0ULL;
         uint64_t min_lat_us = 0ULL;
         uint64_t max_lat_us = 0ULL;
@@ -1452,8 +2038,8 @@ report:
 
         printf("[NPU-PERF] dev=%s cores=%u tile=%ux%ux%u pe=%ux%u f=%.1fMHz clk_src=%s"
                " feature=0x%08X model_layers=%u req_feat=0x%04X"
-               " mode=%s batch=%u iters=%u warmup=%u jobs=%" PRIu64
-               " elapsed_us=%" PRIu64 " lat_us(p50=%" PRIu64 ",min=%" PRIu64 ",max=%" PRIu64 ")\n",
+               " mode=%s threads=%u batch=%u iters=%u warmup=%u jobs=%" PRIu64
+               " elapsed_us=%" PRIu64 " img_s=%.2f lat_us(p50=%" PRIu64 ",min=%" PRIu64 ",max=%" PRIu64 ")\n",
                dinfo.name[0] != '\0' ? dinfo.name : "npu",
                num_cores,
                dinfo.tile_m, dinfo.tile_n, dinfo.tile_k,
@@ -1464,11 +2050,13 @@ report:
                minfo.num_layers,
                minfo.required_features,
                mode_str,
+               threads,
                batch,
                iters,
                warmup,
                jobs_for_metrics,
                elapsed_us,
+               img_per_s,
                p50_lat_us,
                min_lat_us,
                max_lat_us);
@@ -1486,6 +2074,7 @@ report:
         printf("[NPU-PERF] GOPS_wall=%.2f GOPS_busy=%.2f GOPS_padded=%.2f"
                " mac_util=%.1f%% duty_avg=%.1f%% parallel=%.2fx stall_pct=%.1f%%"
                " overhead_us_per_job=%.1f qdepth=%u balance=%.1f%%"
+               " failed=%" PRIu64 " wd=%u"
                " RESULT=%s VERDICT=%s\n",
                gops_wall,
                gops_busy,
@@ -1497,6 +2086,8 @@ report:
                overhead_us_per_job,
                qdepth,
                balance,
+               delta_failed,
+               delta_wd,
                result_str,
                verdict_str);
 
@@ -1504,6 +2095,13 @@ report:
     }
 
 cleanup:
+    if (mt_workers != NULL) {
+        uint32_t t;
+        for (t = 0u; t < mt_inited; ++t) {
+            demo_worker_destroy(&mt_workers[t]);
+        }
+        free(mt_workers);
+    }
     if (bundle_loaded) {
         free(bundle.blob);
     }

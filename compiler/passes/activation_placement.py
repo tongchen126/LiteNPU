@@ -2507,8 +2507,14 @@ def plan_activation_placement(
                 k_pad            = align_up(layer.in_c, tk)
                 n_pad            = align_up(layer.out_c, tn)
                 b_tail           = k_pad if layer.transpose_b else n_pad
+                b_rows_per       = layer.out_c if layer.transpose_b else layer.in_c
+                b_rows_pad       = n_pad if layer.transpose_b else k_pad
+                b_hw_rows        = (
+                    max(b_tot_rows, b_tot_rows - b_rows_per + b_rows_pad)
+                    if b_tot_rows > 0 else 0
+                )
                 in1_span         = ((tot_m - 1) * s1_s + k_pad) if tot_m > 0 else 0
-                in2_span         = ((b_tot_rows - 1) * s2_s + b_tail) if b_tot_rows > 0 else 0
+                in2_span         = ((b_hw_rows - 1) * s2_s + b_tail) if b_hw_rows > 0 else 0
                 if out_is_p64:
                     out_span = span_bytes(tot_m, dst_stride, n_pad)
                 else:
