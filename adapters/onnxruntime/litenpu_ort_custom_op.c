@@ -5929,38 +5929,6 @@ static bool ort_shard_wf_output_direct_eligible(
     return found_any;
 }
 
-static bool ort_shard_shared_input_eligible(
-    const litenpu_ort_kernel_t *k,
-    int32_t                     tier_idx,
-    uint8_t *const             *node_in_ptrs,
-    const uint8_t              *node_in_dtypes,
-    const litenpu_io_info_t   **ref_in_out)
-{
-    const litenpu_io_info_t *ref_in = NULL;
-
-    if (k == NULL || node_in_ptrs == NULL || node_in_dtypes == NULL || ref_in_out == NULL) {
-        return false;
-    }
-    *ref_in_out = NULL;
-    if (k->num_shards < 2u || k->dev == NULL || !k->supports_device_only_bo ||
-        k->fallback_policy == LITENPU_FALLBACK_FORCE_CPU ||
-        ort_shard_shared_in_is_disabled(k, tier_idx)) {
-        return false;
-    }
-    if (node_in_ptrs[0] == NULL) {
-        return false;
-    }
-    if (!ort_shard_all_inputs_same_q8(k, tier_idx, &ref_in)) {
-        return false;
-    }
-    if (node_in_dtypes[0] != (uint8_t)LITENPU_DTYPE_FP32 &&
-        node_in_dtypes[0] != ref_in->dtype) {
-        return false;
-    }
-    *ref_in_out = ref_in;
-    return true;
-}
-
 static int ort_run_sharded_group_once(
     litenpu_ort_kernel_t        *k,
     litenpu_ort_ctx_slot_t      *slot,
@@ -6160,70 +6128,82 @@ static int ort_run_sharded_group_once(
                 }
             }
         }
-    } else if (ort_shard_shared_input_eligible(
-                   k, tier_idx, node_in_ptrs, node_in_dtypes, &shared_ref_in)) {
+    } else if (node_in_ptrs != NULL && node_in_ptrs[0] != NULL &&
+               ort_shard_all_inputs_same_q8(k, tier_idx, &shared_ref_in) &&
+               (node_in_dtypes[0] == (uint8_t)LITENPU_DTYPE_FP32 ||
+                node_in_dtypes[0] == shared_ref_in->dtype)) {
         const size_t in_bytes = (size_t)shared_ref_in->byte_size;
         const uint64_t alloc_bytes = ((uint64_t)shared_ref_in->byte_size + 63ULL) & ~63ULL;
+        const void *q_src = node_in_ptrs[0];
 
-        if (slot->shard_shared_in_bo == NULL ||
-            slot->shard_shared_in_bo_dev != k->dev ||
-            slot->shard_shared_in_bo_cap < alloc_bytes) {
-            litenpu_bo_t *new_bo = NULL;
-            if (slot->shard_shared_in_bo != NULL) {
-                if (slot->shard_shared_in_bo_dev != NULL) {
-                    (void)litenpu_bo_free(slot->shard_shared_in_bo_dev, slot->shard_shared_in_bo);
+        /* Quantize FP32 once across all shards into 64B-aligned slot scratch so even
+         * non-DEVICE_ONLY or fallback paths avoid N-way redundant FP32->Q8 conversion
+         * and 4x host-to-driver transfer inflation. */
+        if (node_in_dtypes[0] == (uint8_t)LITENPU_DTYPE_FP32) {
+            const int32_t eff_zp = ort_io_effective_zp(shared_ref_in);
+            if (!ort_ensure_aligned64_buf(
+                    &slot->shard_shared_q_buf, &slot->shard_shared_q_cap, in_bytes)) {
+                if (err_out != NULL && err_out_cap > 0u) {
+                    snprintf(err_out, err_out_cap, "Out of memory allocating shared shard quant buffer");
                 }
-                slot->shard_shared_in_bo     = NULL;
-                slot->shard_shared_in_bo_cap = 0ULL;
-                slot->shard_shared_in_bo_dev = NULL;
+                return LITENPU_ERR_NO_MEM;
             }
-            rc = litenpu_bo_alloc_ex(
-                k->dev, LITENPU_BO_INPUT, alloc_bytes, 64ULL,
-                (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY, &new_bo);
-            if (rc == LITENPU_OK && new_bo != NULL) {
-                slot->shard_shared_in_bo     = new_bo;
-                slot->shard_shared_in_bo_cap = alloc_bytes;
-                slot->shard_shared_in_bo_dev = k->dev;
-            } else if (rc == LITENPU_ERR_UNSUPPORTED_OP) {
-                ort_shard_shared_in_mark_disabled(k, tier_idx);
-            }
+            ort_quantize_f32_to_q8_ties_even(
+                node_in_ptrs[0],
+                slot->shard_shared_q_buf,
+                in_bytes,
+                shared_ref_in->scale,
+                eff_zp,
+                shared_ref_in->dtype);
+            q_src = slot->shard_shared_q_buf;
+            shared_q_src = q_src;
+            use_shared_q_host = true;
         }
 
-        if (slot->shard_shared_in_bo != NULL &&
-            slot->shard_shared_in_bo_dev == k->dev &&
-            slot->shard_shared_in_bo_cap >= alloc_bytes) {
-            const void *q_src = node_in_ptrs[0];
-            if (node_in_dtypes[0] == (uint8_t)LITENPU_DTYPE_FP32) {
-                const int32_t eff_zp = ort_io_effective_zp(shared_ref_in);
-                if (!ort_ensure_aligned64_buf(
-                        &slot->shard_shared_q_buf, &slot->shard_shared_q_cap, in_bytes)) {
-                    if (err_out != NULL && err_out_cap > 0u) {
-                        snprintf(err_out, err_out_cap, "Out of memory allocating shared shard quant buffer");
+        if (k->dev != NULL && k->supports_device_only_bo &&
+            k->fallback_policy != LITENPU_FALLBACK_FORCE_CPU &&
+            !ort_shard_shared_in_is_disabled(k, tier_idx)) {
+            if (slot->shard_shared_in_bo == NULL ||
+                slot->shard_shared_in_bo_dev != k->dev ||
+                slot->shard_shared_in_bo_cap < alloc_bytes) {
+                litenpu_bo_t *new_bo = NULL;
+                if (slot->shard_shared_in_bo != NULL) {
+                    if (slot->shard_shared_in_bo_dev != NULL) {
+                        (void)litenpu_bo_free(slot->shard_shared_in_bo_dev, slot->shard_shared_in_bo);
                     }
-                    return LITENPU_ERR_NO_MEM;
+                    slot->shard_shared_in_bo     = NULL;
+                    slot->shard_shared_in_bo_cap = 0ULL;
+                    slot->shard_shared_in_bo_dev = NULL;
                 }
-                ort_quantize_f32_to_q8_ties_even(
-                    node_in_ptrs[0],
-                    slot->shard_shared_q_buf,
-                    in_bytes,
-                    shared_ref_in->scale,
-                    eff_zp,
-                    shared_ref_in->dtype);
-                q_src = slot->shard_shared_q_buf;
+                rc = litenpu_bo_alloc_ex(
+                    k->dev, LITENPU_BO_INPUT, alloc_bytes, 64ULL,
+                    (uint32_t)LITENPU_BO_FLAG_DEVICE_ONLY, &new_bo);
+                if (rc == LITENPU_OK && new_bo != NULL) {
+                    slot->shard_shared_in_bo     = new_bo;
+                    slot->shard_shared_in_bo_cap = alloc_bytes;
+                    slot->shard_shared_in_bo_dev = k->dev;
+                } else if (rc == LITENPU_ERR_UNSUPPORTED_OP) {
+                    ort_shard_shared_in_mark_disabled(k, tier_idx);
+                }
             }
-            rc = litenpu_bo_write(
-                k->dev, slot->shard_shared_in_bo, 0ULL, q_src, (uint64_t)shared_ref_in->byte_size);
-            if (rc == LITENPU_OK) {
-                use_shared_in_bo = true;
-                shared_q_src = q_src;
-            } else if (rc == LITENPU_ERR_UNSUPPORTED_OP) {
-                ort_shard_shared_in_mark_disabled(k, tier_idx);
-            } else {
-                if (err_out != NULL && err_out_cap > 0u) {
-                    snprintf(err_out, err_out_cap, "shared shard input BO write failed: %s",
-                             ort_rc_text(rc));
+
+            if (slot->shard_shared_in_bo != NULL &&
+                slot->shard_shared_in_bo_dev == k->dev &&
+                slot->shard_shared_in_bo_cap >= alloc_bytes) {
+                rc = litenpu_bo_write(
+                    k->dev, slot->shard_shared_in_bo, 0ULL, q_src, (uint64_t)shared_ref_in->byte_size);
+                if (rc == LITENPU_OK) {
+                    use_shared_in_bo = true;
+                    shared_q_src = q_src;
+                } else if (rc == LITENPU_ERR_UNSUPPORTED_OP) {
+                    ort_shard_shared_in_mark_disabled(k, tier_idx);
+                } else {
+                    if (err_out != NULL && err_out_cap > 0u) {
+                        snprintf(err_out, err_out_cap, "shared shard input BO write failed: %s",
+                                 ort_rc_text(rc));
+                    }
+                    return rc;
                 }
-                return rc;
             }
         }
     }
@@ -6429,7 +6409,7 @@ static int ort_run_sharded_group_once(
                     const ort_shard_desc_t *sd = &k->shards[s];
                     const litenpu_io_info_t *in_infos =
                         use_tier ? sd->tiers[tier_idx].in_infos : sd->in_infos;
-                    if (wf_direct_in && shared_q_src != NULL) {
+                    if ((wf_direct_in || use_shared_q_host) && shared_q_src != NULL) {
                         ort_configure_strip_view(
                             &s_in[s][0], &in_infos[0], shared_ref_in->dtype,
                             (void *)(uintptr_t)shared_q_src);

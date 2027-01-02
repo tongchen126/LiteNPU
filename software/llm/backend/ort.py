@@ -781,6 +781,9 @@ class LitenpuOrtRunner(BaseLlmRunner):
         self.use_host_iobinding: bool = bool(use_host_iobinding)
         self._host_iobinding: Any = None
         self._host_iobinding_inputs: dict[str, np.ndarray] = {}
+        self._host_iobinding_owned: set[str] = set()
+        self._attn_mask_buf: np.ndarray | None = None
+        self._scalar_feed_cache: dict[tuple[str, Any], np.ndarray] = {}
         self._resolved_ort_profile_dir: Path | None = None
         self._ort_profile_active: bool = False
         self.ort_profile_path: Path | None = None
@@ -1005,8 +1008,16 @@ class LitenpuOrtRunner(BaseLlmRunner):
         iob_inputs = getattr(self, "_host_iobinding_inputs", None)
         if isinstance(iob_inputs, dict):
             iob_inputs.clear()
+        iob_owned = getattr(self, "_host_iobinding_owned", None)
+        if isinstance(iob_owned, set):
+            iob_owned.clear()
         if hasattr(self, "_host_iobinding"):
             self._host_iobinding = None
+        if hasattr(self, "_attn_mask_buf"):
+            self._attn_mask_buf = None
+        sc_cache = getattr(self, "_scalar_feed_cache", None)
+        if isinstance(sc_cache, dict):
+            sc_cache.clear()
         self.sess = None
         self.embed_sess = None
         if self.vision_encoder is not None:
@@ -1295,10 +1306,16 @@ class LitenpuOrtRunner(BaseLlmRunner):
         if "attention_mask" in self.in_meta:
             m_dt = _ort_type_to_np(self.in_meta["attention_mask"].type, np.int64)
             if attention_mask is not None:
-                am = np.asarray(attention_mask, dtype=m_dt)
+                am = np.ascontiguousarray(np.asarray(attention_mask, dtype=m_dt))
             else:
-                am = np.ones((1, total_len), dtype=m_dt)
-            feeds["attention_mask"] = np.ascontiguousarray(am)
+                # Reuse a growing C-contiguous 1xN ones buffer across decode steps (zero-copy view).
+                buf = getattr(self, "_attn_mask_buf", None)
+                if buf is None or buf.dtype != m_dt or buf.shape[1] < total_len:
+                    cap = max(total_len, 256 if buf is None else max(total_len, buf.shape[1] * 2))
+                    buf = np.ones((1, cap), dtype=m_dt)
+                    self._attn_mask_buf = buf
+                am = buf[:, :total_len]
+            feeds["attention_mask"] = am
         if "position_ids" in self.in_meta:
             p_meta = self.in_meta["position_ids"]
             p_dt = _ort_type_to_np(p_meta.type, np.int64)
@@ -1320,16 +1337,35 @@ class LitenpuOrtRunner(BaseLlmRunner):
             feeds["cache_position"] = np.ascontiguousarray(cpos)
         if "use_cache_branch" in self.in_meta:
             u_dt = _ort_type_to_np(self.in_meta["use_cache_branch"].type, np.bool_)
-            feeds["use_cache_branch"] = np.asarray([past_len > 0], dtype=u_dt)
+            u_flag = bool(past_len > 0)
+            sc_cache = getattr(self, "_scalar_feed_cache", None)
+            if sc_cache is None:
+                sc_cache = {}
+                self._scalar_feed_cache = sc_cache
+            u_key = ("use_cache_branch", u_flag)
+            u_arr = sc_cache.get(u_key)
+            if u_arr is None or u_arr.dtype != u_dt:
+                u_arr = np.asarray([u_flag], dtype=u_dt)
+                sc_cache[u_key] = u_arr
+            feeds["use_cache_branch"] = u_arr
         if "num_logits_to_keep" in self.in_meta:
             n_val = (
                 int(self.num_logits_to_keep_value)
                 if num_logits_to_keep is None
                 else int(num_logits_to_keep)
             )
-            feeds["num_logits_to_keep"] = self._make_scalar_input_feed(
-                self.in_meta["num_logits_to_keep"], n_val
-            )
+            sc_cache = getattr(self, "_scalar_feed_cache", None)
+            if sc_cache is None:
+                sc_cache = {}
+                self._scalar_feed_cache = sc_cache
+            n_key = ("num_logits_to_keep", n_val)
+            n_arr = sc_cache.get(n_key)
+            if n_arr is None:
+                n_arr = self._make_scalar_input_feed(
+                    self.in_meta["num_logits_to_keep"], n_val
+                )
+                sc_cache[n_key] = n_arr
+            feeds["num_logits_to_keep"] = n_arr
         return feeds
 
     def _run_session_step(self, feeds: dict[str, np.ndarray]) -> list[np.ndarray]:
@@ -1340,26 +1376,45 @@ class LitenpuOrtRunner(BaseLlmRunner):
 
         iob = getattr(self, "_host_iobinding", None)
         inputs_cache = getattr(self, "_host_iobinding_inputs", None)
+        owned_inputs = getattr(self, "_host_iobinding_owned", None)
         if inputs_cache is None:
             inputs_cache = {}
             self._host_iobinding_inputs = inputs_cache
+        if owned_inputs is None:
+            owned_inputs = set()
+            self._host_iobinding_owned = owned_inputs
         if iob is None:
             iob = self.sess.io_binding()
             self._host_iobinding = iob
             inputs_cache.clear()
+            owned_inputs.clear()
         elif inputs_cache and set(inputs_cache.keys()) != set(feeds.keys()):
             if hasattr(iob, "clear_binding_inputs"):
                 iob.clear_binding_inputs()
             inputs_cache.clear()
+            owned_inputs.clear()
+        sliceable_names = {
+            spec.input_name
+            for spec in (getattr(self, "state_specs", None) or ())
+            if spec.is_sliceable
+        }
         for name, raw_val in feeds.items():
             arr = (
-                np.ascontiguousarray(raw_val)
-                if isinstance(raw_val, np.ndarray)
+                raw_val
+                if (isinstance(raw_val, np.ndarray) and raw_val.flags["C_CONTIGUOUS"])
                 else np.ascontiguousarray(np.asarray(raw_val))
             )
+            if name in sliceable_names:
+                # Growing KV-cache tensors change shape on every decode token; bind the
+                # contiguous array directly without an extra full-cache allocation + copy.
+                inputs_cache[name] = arr
+                owned_inputs.discard(name)
+                iob.bind_cpu_input(name, arr)
+                continue
             buf = inputs_cache.get(name)
             if (
                 buf is not None
+                and name in owned_inputs
                 and buf.shape == arr.shape
                 and buf.dtype == arr.dtype
                 and buf.flags["C_CONTIGUOUS"]
@@ -1369,6 +1424,7 @@ class LitenpuOrtRunner(BaseLlmRunner):
                 buf = np.empty(arr.shape, dtype=arr.dtype, order="C")
                 np.copyto(buf, arr)
                 inputs_cache[name] = buf
+                owned_inputs.add(name)
                 iob.bind_cpu_input(name, buf)
         if hasattr(iob, "clear_binding_outputs"):
             iob.clear_binding_outputs()

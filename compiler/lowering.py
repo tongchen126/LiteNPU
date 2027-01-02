@@ -70,6 +70,7 @@ from litenpu.compiler.lowering_context import (
     PassDiagnostics,
     SOURCE_OP_PROVENANCE_POLICY,
 )
+from litenpu.compiler.passes.activation_placement import tile_blocked_alloc_bytes
 from litenpu.compiler.lowering_passes import (
     ArenaAllocation,
     _bmm_can_hw,
@@ -1066,6 +1067,7 @@ def emit_lowered_program(ir: LoweringIR, ctx: LoweringContext) -> LoweredProgram
             r_in2       = _resolve_alias_root(alias_parent, layer.inputs[1])
             in2_strided = (r_in2 in strided_roots)
             in2_pad64   = (r_in2 in pad64_roots)
+            in2_tb      = (r_in2 in tile_blocked_roots)
             s2_stride   = _tensor_root_stride(layer.in_c, tn, in2_strided, in2_pad64)
             in2_alloc   = arena_plan[layer.inputs[1]]
             in2_off     = in2_alloc.offset
@@ -1083,25 +1085,42 @@ def emit_lowered_program(ir: LoweringIR, ctx: LoweringContext) -> LoweredProgram
             if layer.fused_lut:
                 flags |= LayerFlags.FUSED_LUT
 
-            can_flat = (
-                not layer.broadcast_in2 and
-                not in1_strided and not in2_strided and not out_strided and
-                not in1_pad64 and not in2_pad64 and not out_pad64
-            )
-            row_bytes_aligned = align_up(layer.out_c, dma_bytes)
-            can_row_hw        = (
-                (s1_stride % dma_bytes == 0) and
-                (layer.broadcast_in2 or (s2_stride % dma_bytes == 0)) and
-                (dst_stride % dma_bytes == 0) and
-                row_bytes_aligned <= s1_stride and
-                (layer.broadcast_in2 or row_bytes_aligned <= s2_stride) and
-                row_bytes_aligned <= dst_stride
-            )
-            if has_pointwise and (can_row_hw or can_flat):
-                flags        |= LayerFlags.HW_ACCELERATED
-                req_features |= HWFeature.POINTWISE
-                if not can_row_hw and can_flat:
-                    sub_flags |= SUBFLAG_FLAT_STREAM
+            any_tb = in1_tb or in2_tb or out_tb
+            if any_tb:
+                tb_bytes = tile_blocked_alloc_bytes(layer.out_h * layer.out_w, layer.out_c, tm, tk)
+                can_tb_hw = (
+                    has_pointwise and
+                    in1_tb and in2_tb and out_tb and
+                    (not layer.broadcast_in2) and
+                    (tn == tk) and
+                    (layer.out_c > 0) and
+                    (layer.out_c % tn == 0) and
+                    (tb_bytes > 0) and
+                    (tb_bytes % dma_bytes == 0)
+                )
+                if can_tb_hw:
+                    flags        |= LayerFlags.HW_ACCELERATED
+                    req_features |= HWFeature.POINTWISE
+            else:
+                can_flat = (
+                    not layer.broadcast_in2 and
+                    not in1_strided and not in2_strided and not out_strided and
+                    not in1_pad64 and not in2_pad64 and not out_pad64
+                )
+                row_bytes_aligned = align_up(layer.out_c, dma_bytes)
+                can_row_hw        = (
+                    (s1_stride % dma_bytes == 0) and
+                    (layer.broadcast_in2 or (s2_stride % dma_bytes == 0)) and
+                    (dst_stride % dma_bytes == 0) and
+                    row_bytes_aligned <= s1_stride and
+                    (layer.broadcast_in2 or row_bytes_aligned <= s2_stride) and
+                    row_bytes_aligned <= dst_stride
+                )
+                if has_pointwise and (can_row_hw or can_flat):
+                    flags        |= LayerFlags.HW_ACCELERATED
+                    req_features |= HWFeature.POINTWISE
+                    if not can_row_hw and can_flat:
+                        sub_flags |= SUBFLAG_FLAT_STREAM
 
             if layer.op_type == OpType.ELEMWISE_ADD:
                 z1_s    = (int(layer.in_zp) - 128)  if layer.in_dtype == DType.UINT8  else int(layer.in_zp)
@@ -1135,18 +1154,33 @@ def emit_lowered_program(ir: LoweringIR, ctx: LoweringContext) -> LoweredProgram
             assert layer.lut_bytes is not None and len(layer.lut_bytes) == 256
             epi_pkg_off = blobs.append_epilogue(layer.lut_bytes)
             flags       = base_flags
-            can_flat    = (not in1_strided) and (not out_strided) and (not in1_pad64) and (not out_pad64)
-            can_row_hw  = (
-                (s1_stride % dma_bytes == 0) and
-                (dst_stride % dma_bytes == 0) and
-                align_up(layer.out_c, dma_bytes) <= s1_stride and
-                align_up(layer.out_c, dma_bytes) <= dst_stride
-            )
-            if has_pointwise and (can_row_hw or can_flat):
-                flags        |= LayerFlags.HW_ACCELERATED
-                req_features |= HWFeature.POINTWISE
-                if not can_row_hw and can_flat:
-                    sub_flags |= SUBFLAG_FLAT_STREAM
+            if in1_tb or out_tb:
+                tb_bytes = tile_blocked_alloc_bytes(layer.out_h * layer.out_w, layer.out_c, tm, tk)
+                can_tb_hw = (
+                    has_pointwise and
+                    in1_tb and out_tb and
+                    (tn == tk) and
+                    (layer.out_c > 0) and
+                    (layer.out_c % tn == 0) and
+                    (tb_bytes > 0) and
+                    (tb_bytes % dma_bytes == 0)
+                )
+                if can_tb_hw:
+                    flags        |= LayerFlags.HW_ACCELERATED
+                    req_features |= HWFeature.POINTWISE
+            else:
+                can_flat    = (not in1_strided) and (not out_strided) and (not in1_pad64) and (not out_pad64)
+                can_row_hw  = (
+                    (s1_stride % dma_bytes == 0) and
+                    (dst_stride % dma_bytes == 0) and
+                    align_up(layer.out_c, dma_bytes) <= s1_stride and
+                    align_up(layer.out_c, dma_bytes) <= dst_stride
+                )
+                if has_pointwise and (can_row_hw or can_flat):
+                    flags        |= LayerFlags.HW_ACCELERATED
+                    req_features |= HWFeature.POINTWISE
+                    if not can_row_hw and can_flat:
+                        sub_flags |= SUBFLAG_FLAT_STREAM
 
             desc = _build_layer_desc(
                 layer,

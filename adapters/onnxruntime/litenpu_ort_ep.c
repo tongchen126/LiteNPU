@@ -1039,23 +1039,44 @@ static bool ep_can_try_direct_device_bo(
         return false;
     }
 
-    if (in_meta[0].is_dev == 0u ||
-        (in_views[0].bo_offset & 63ULL) != 0ULL ||
-        in_views[0].dtype != info->in_infos[0].dtype ||
-        info->in_infos[0].layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
-        info->in_infos[0].prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
-        !ep_io_has_unpadded_rows(&info->in_infos[0]) ||
-        !ep_view_matches_static_or_tier_shape_at(
+    if (in_meta[0].is_dev == 0u && out_meta[0].is_dev == 0u) {
+        return false;
+    }
+
+    if (!ep_view_matches_static_or_tier_shape_at(
             info, 0u, &in_views[0], NULL, NULL)) {
         return false;
     }
 
-    if (out_meta[0].is_dev == 0u ||
-        (out_views[0].bo_offset & 63ULL) != 0ULL ||
-        out_views[0].dtype != info->out_infos[0].dtype ||
-        info->out_infos[0].layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
-        !ep_io_has_unpadded_rows(&info->out_infos[0])) {
-        return false;
+    if (in_meta[0].is_dev != 0u) {
+        if ((in_views[0].bo_offset & 63ULL) != 0ULL ||
+            in_views[0].dtype != info->in_infos[0].dtype ||
+            info->in_infos[0].layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+            info->in_infos[0].prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
+            !ep_io_has_unpadded_rows(&info->in_infos[0])) {
+            return false;
+        }
+    } else {
+        if ((in_views[0].data == NULL && in_meta[0].bytes > 0u) ||
+            (in_views[0].dtype != info->in_infos[0].dtype &&
+             in_views[0].dtype != (uint8_t)LITENPU_DTYPE_FP32)) {
+            return false;
+        }
+    }
+
+    if (out_meta[0].is_dev != 0u) {
+        if ((out_views[0].bo_offset & 63ULL) != 0ULL ||
+            out_views[0].dtype != info->out_infos[0].dtype ||
+            info->out_infos[0].layout != (uint8_t)LITENPU_IO_LAYOUT_RAW ||
+            !ep_io_has_unpadded_rows(&info->out_infos[0])) {
+            return false;
+        }
+    } else {
+        if ((out_views[0].data == NULL && out_meta[0].bytes > 0u) ||
+            (out_views[0].dtype != info->out_infos[0].dtype &&
+             out_views[0].dtype != (uint8_t)LITENPU_DTYPE_FP32)) {
+            return false;
+        }
     }
 
     return true;

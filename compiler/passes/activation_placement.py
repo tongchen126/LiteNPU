@@ -298,8 +298,20 @@ def classify_layer_hw_io(
         in2_str = r_in2 in strided_roots
         in2_p64 = r_in2 in pad64_roots
         in2_tb  = r_in2 in tile_blocked_roots
-        if in1_tb or in2_tb or out_tb or not has_pointwise:
+        if not has_pointwise:
             return False, False, 1.0
+        if in1_tb or in2_tb or out_tb:
+            tb_bytes = tile_blocked_alloc_bytes(m_rows, layer.out_c, tm, tk)
+            can_tb = (
+                in1_tb and in2_tb and out_tb and
+                (not layer.broadcast_in2) and
+                (tn == tk) and
+                (layer.out_c > 0) and
+                (layer.out_c % tn == 0) and
+                (tb_bytes > 0) and
+                (tb_bytes % dma_bytes == 0)
+            )
+            return can_tb, can_tb, (1.5 if can_tb else 1.0)
         s2_s     = tensor_root_stride(layer.in_c, tn, in2_str, in2_p64)
         can_flat = (
             not layer.broadcast_in2 and
@@ -319,8 +331,19 @@ def classify_layer_hw_io(
         return can_hw, can_hw, 1.5
 
     if layer.op_type == OpType.LUT_ACT:
-        if in1_tb or out_tb or not has_pointwise:
+        if not has_pointwise:
             return False, False, 1.0
+        if in1_tb or out_tb:
+            tb_bytes = tile_blocked_alloc_bytes(m_rows, layer.out_c, tm, tk)
+            can_tb = (
+                in1_tb and out_tb and
+                (tn == tk) and
+                (layer.out_c > 0) and
+                (layer.out_c % tn == 0) and
+                (tb_bytes > 0) and
+                (tb_bytes % dma_bytes == 0)
+            )
+            return can_tb, can_tb, 1.0
         can_flat = (not in1_str) and (not out_str) and (not in1_p64) and (not out_p64)
         row_b    = align_up(layer.out_c, dma_bytes)
         can_row  = (s1_s % dma_bytes == 0) and (dst_s % dma_bytes == 0) and row_b <= s1_s and row_b <= dst_s
@@ -1565,6 +1588,118 @@ def validate_placement_plan(plan: ActivationPlacementPlan) -> None:
 
 # RW-3.1 Internal Tile-Blocked Eligibility Planner -------------------------------------------------
 
+def _is_tb_passthrough_layer(layer: LayerIR) -> bool:
+    """Return True for pure-HW pointwise ops eligible to pass through TILE_BLOCKED layout."""
+    if layer.op_type == OpType.LUT_ACT:
+        return len(layer.inputs) == 1
+    if layer.op_type in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL):
+        return len(layer.inputs) == 2 and (not bool(layer.broadcast_in2))
+    return False
+
+
+def _estimate_layer_offchip_io_bytes(
+    layer: LayerIR,
+    alias_dict: Mapping[str, str],
+    tensors: Mapping[str, TensorIR],
+    tb_roots: set[str],
+    hw_config: HardwareConfig,
+    *,
+    out_ok: bool,
+) -> tuple[int, list[tuple[str, int]]]:
+    """Return ``(producer_write_bytes, [(input_root, consumer_read_bytes), ...])`` for ONCHIP value."""
+    if _is_metadata_passthrough_op(layer.op_type):
+        return 0, []
+
+    tm, tn, tk = int(hw_config.tile_m), int(hw_config.tile_n), int(hw_config.tile_k)
+    dma_bytes = max(1, int(hw_config.dma_bus_width) // 8)
+
+    r_out = resolve_alias_root(alias_dict, layer.output)
+    out_t = tensors.get(layer.output)
+    eb_out = max(1, int(dtype_element_bytes(int(out_t.dtype)))) if out_t is not None else 1
+    m_rows = max(1, int(layer.out_h) * int(layer.out_w))
+    in_rows = max(1, int(layer.in_h) * int(layer.in_w))
+
+    # 1. Producer write bytes saved if `r_out` resides in ONCHIP.
+    if r_out in tb_roots:
+        write_bytes = tile_blocked_alloc_bytes(m_rows, align_up(int(layer.out_c), tn), tm, tn)
+    elif _is_linear_hw_op(layer.op_type):
+        groups = max(1, int(layer.group)) if layer.op_type == OpType.CONV2D else 1
+        c_out_g = max(1, int(layer.out_c) // groups)
+        n_pad_tot = groups * align_up(c_out_g, tn)
+        write_bytes = m_rows * n_pad_tot * eb_out
+    elif layer.op_type == OpType.BATCHED_MATMUL:
+        _batch, _m_per, tot_m, _b_cols, _, _b_tot_rows = bmm_dims(layer)
+        write_bytes = max(1, tot_m) * align_up(int(layer.out_c), tn) * eb_out
+    elif layer.op_type == OpType.TRANSPOSE_2D:
+        batch = max(1, int(layer.batch_count))
+        if layer.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
+            write_bytes = batch * max(1, int(layer.in_c)) * align_up(int(layer.out_c), tm) * eb_out
+        else:
+            write_bytes = batch * max(1, int(layer.out_w) * int(layer.in_w)) * align_up(int(layer.in_c), dma_bytes) * eb_out
+    elif out_ok:
+        write_bytes = m_rows * align_up(int(layer.out_c) * eb_out, dma_bytes)
+    else:
+        write_bytes = int(out_t.nbytes) if out_t is not None else (m_rows * int(layer.out_c) * eb_out)
+
+    # 2. Consumer read bytes saved per input port if `r_in` resides in ONCHIP.
+    read_entries: list[tuple[str, int]] = []
+    for port_idx, inp in enumerate(layer.inputs):
+        r_in = resolve_alias_root(alias_dict, inp)
+        in_t = tensors.get(inp)
+        eb_in = max(1, int(dtype_element_bytes(int(in_t.dtype)))) if in_t is not None else 1
+        if _is_linear_hw_op(layer.op_type) and port_idx == 0:
+            groups = max(1, int(layer.group)) if layer.op_type == OpType.CONV2D else 1
+            c_out_g = max(1, int(layer.out_c) // groups)
+            n_tiles = max(1, align_up(c_out_g, tn) // tn)
+            if r_in in tb_roots:
+                one_pass = tile_blocked_alloc_bytes(in_rows, align_up(int(layer.in_c), tk), tm, tk)
+            else:
+                in_row_b = align_up(int(layer.in_c), tk) * eb_in
+                one_pass = in_rows * in_row_b
+            read_bytes = n_tiles * one_pass
+        elif layer.op_type == OpType.BATCHED_MATMUL:
+            _batch, m_per, tot_m, b_cols, _, b_tot_rows = bmm_dims(layer)
+            if port_idx == 0:
+                n_tiles = max(1, align_up(int(layer.out_c), tn) // tn)
+                read_bytes = n_tiles * max(1, tot_m) * align_up(int(layer.in_c), tk) * eb_in
+            else:
+                m_tiles_per = max(1, (max(1, m_per) + tm - 1) // tm)
+                b_row_b = align_up(max(1, b_cols), tk if layer.transpose_b else tn) * eb_in
+                read_bytes = m_tiles_per * max(1, b_tot_rows) * b_row_b
+        elif layer.op_type in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL):
+            if port_idx == 1 and layer.broadcast_in2:
+                read_bytes = align_up(int(layer.in_c) * eb_in, dma_bytes)
+            elif r_in in tb_roots:
+                read_bytes = tile_blocked_alloc_bytes(in_rows, align_up(int(layer.in_c), tk), tm, tk)
+            else:
+                read_bytes = in_rows * align_up(int(layer.in_c) * eb_in, dma_bytes)
+        elif layer.op_type == OpType.LUT_ACT:
+            if r_in in tb_roots:
+                read_bytes = tile_blocked_alloc_bytes(in_rows, align_up(int(layer.in_c), tk), tm, tk)
+            else:
+                read_bytes = in_rows * align_up(int(layer.in_c) * eb_in, dma_bytes)
+        elif layer.op_type in (
+            OpType.DEPTHWISE_CONV2D,
+            OpType.MAXPOOL2D,
+            OpType.AVGPOOL2D,
+            OpType.GLOBAL_AVGPOOL2D,
+            OpType.GLOBAL_MAXPOOL2D,
+            OpType.LAYERNORM,
+            OpType.RMSNORM,
+            OpType.SOFTMAX,
+            OpType.CONCAT,
+            OpType.SLICE,
+            OpType.PAD,
+            OpType.RESIZE_NEAREST,
+        ):
+            read_bytes = in_rows * align_up(int(layer.in_c) * eb_in, dma_bytes)
+        else:
+            read_bytes = int(in_t.nbytes) if in_t is not None else (in_rows * int(layer.in_c) * eb_in)
+        read_entries.append((r_in, max(0, int(read_bytes))))
+
+    return max(0, int(write_bytes)), read_entries
+
+
 def evaluate_internal_tile_blocked_roots(
     layers: Sequence[LayerIR],
     tensors: Mapping[str, TensorIR],
@@ -1579,7 +1714,12 @@ def evaluate_internal_tile_blocked_roots(
     require_aligned_m: bool = False,
     require_aligned_k: bool = False,
 ) -> dict[str, TileBlockedRootDecision]:
-    """Evaluate ``RW-3.1`` tile-blocked eligibility for every produced root (ADR-0026 §3)."""
+    """Evaluate ``RW-3.1`` tile-blocked eligibility for every produced root (ADR-0026 §3).
+
+    Propagates ``TILE_BLOCKED`` across connected equivalence classes of internal roots linked
+    by pure-HW passthrough ops (non-broadcast ``ELEMWISE_ADD`` / ``ELEMWISE_MUL``, ``LUT_ACT``)
+    with all-or-nothing closure and strict ``cols % tile_n == 0`` zero-K-padding invariant.
+    """
     alias_dict = dict(alias_parent)
     in_roots = {resolve_alias_root(alias_dict, n) for n in as_name_tuple(input_name)}
     out_roots = {resolve_alias_root(alias_dict, n) for n in as_name_tuple(output_name)}
@@ -1588,130 +1728,336 @@ def evaluate_internal_tile_blocked_roots(
     has_lowbit = HWFeature.LOWBIT in hw_config.features
     has_pw = HWFeature.POINTWISE in hw_config.features
     tm, tn, tk = int(hw_config.tile_m), int(hw_config.tile_n), int(hw_config.tile_k)
+    dma_bytes = max(1, int(hw_config.dma_bus_width) // 8)
 
     producers_by_root: dict[str, list[LayerIR]] = {}
     consumers_by_root: dict[str, list[tuple[LayerIR, int]]] = {}
+    passthrough_layers: list[LayerIR] = []
     for ly in layers:
         if ly.op_type == OpType.FLATTEN_RESHAPE:
             continue
         producers_by_root.setdefault(resolve_alias_root(alias_dict, ly.output), []).append(ly)
         for port_idx, inp in enumerate(ly.inputs):
             consumers_by_root.setdefault(resolve_alias_root(alias_dict, inp), []).append((ly, port_idx))
+        if _is_tb_passthrough_layer(ly):
+            passthrough_layers.append(ly)
 
     all_roots = sorted(set(producers_by_root) | io_roots)
-    decisions: dict[str, TileBlockedRootDecision] = {}
+    all_roots_set = set(all_roots)
+    uf_universe = sorted(all_roots_set | set(consumers_by_root))
 
-    for rname in all_roots:
+    # Build connected equivalence classes across passthrough ops using Union-Find.
+    uf_parent: dict[str, str] = {r: r for r in uf_universe}
+
+    def _uf_find(x: str) -> str:
+        while uf_parent[x] != x:
+            uf_parent[x] = uf_parent[uf_parent[x]]
+            x = uf_parent[x]
+        return x
+
+    def _uf_union(a: str, b: str) -> None:
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            if ra < rb:
+                uf_parent[rb] = ra
+            else:
+                uf_parent[ra] = rb
+
+    for ly in passthrough_layers:
+        touched = [resolve_alias_root(alias_dict, inp) for inp in ly.inputs]
+        touched.append(resolve_alias_root(alias_dict, ly.output))
+        first_r = touched[0]
+        for other_r in touched[1:]:
+            _uf_union(first_r, other_r)
+
+    comp_roots_map: dict[str, list[str]] = {}
+    for r in uf_universe:
+        comp_roots_map.setdefault(_uf_find(r), []).append(r)
+
+    comp_pt_layers_map: dict[str, list[LayerIR]] = {}
+    for ly in passthrough_layers:
+        comp_id = _uf_find(resolve_alias_root(alias_dict, ly.output))
+        comp_pt_layers_map.setdefault(comp_id, []).append(ly)
+
+    def _root_role(rname: str) -> ActivationRole:
         if rname in state_roots:
-            role = ActivationRole.STATE_INOUT
-        elif rname in in_roots:
-            role = ActivationRole.GRAPH_INPUT
-        elif rname in out_roots:
-            role = ActivationRole.GRAPH_OUTPUT
-        else:
-            role = ActivationRole.INTERNAL
+            return ActivationRole.STATE_INOUT
+        if rname in in_roots:
+            return ActivationRole.GRAPH_INPUT
+        if rname in out_roots:
+            return ActivationRole.GRAPH_OUTPUT
+        return ActivationRole.INTERNAL
 
+    def _root_meta(rname: str) -> tuple[ActivationRole, list[LayerIR], list[tuple[LayerIR, int]], str | None, tuple[str, ...], TensorIR | None, int, int]:
+        role = _root_role(rname)
         prods = producers_by_root.get(rname, [])
         cons_list = consumers_by_root.get(rname, [])
         prod_name = prods[0].name if len(prods) == 1 else None
         cons_names = tuple(c.name for c, _ in cons_list)
-
         sample_t = tensors.get(prods[0].output) if prods else tensors.get(rname)
         if sample_t is not None:
             h, w, c = sample_t.shape_nhwc
             m_rows, cols = int(h) * int(w), int(c)
         else:
             m_rows, cols = 0, 0
+        return role, prods, cons_list, prod_name, cons_names, sample_t, m_rows, cols
 
-        def _ineligible(reason: str) -> TileBlockedRootDecision:
-            return TileBlockedRootDecision(
-                root_name=rname,
-                role=role,
-                eligible=False,
-                reason=reason,
-                m_rows=m_rows,
-                cols=cols,
-                producer_layer=prod_name,
-                consumer_layers=cons_names,
-                producer_layer_flag=0,
-                consumer_layer_flag=0,
-                descriptor_layout_kind=int(ps.LayoutKind.RAW),
-                extra_copy_descriptors=0,
-                span_bytes=0,
-            )
-
-        if role != ActivationRole.INTERNAL:
-            decisions[rname] = _ineligible("external_io_root_forbidden")
-            continue
-        if not enabled:
-            decisions[rname] = _ineligible("tile_blocked_disabled")
-            continue
-        if tn != tk:
-            decisions[rname] = _ineligible("tile_n_ne_tile_k")
-            continue
-        if rname in reshaped_roots:
-            decisions[rname] = _ineligible("reshaped_root")
-            continue
-        if len(prods) != 1:
-            decisions[rname] = _ineligible("non_single_producer")
-            continue
-        prod = prods[0]
-        if not _is_linear_hw_op(prod.op_type):
-            decisions[rname] = _ineligible("non_linear_producer")
-            continue
-        if prod.w_dtype in (DType.INT4, DType.UINT4) and not has_lowbit:
-            decisions[rname] = _ineligible("missing_lowbit_feature")
-            continue
-        if linear_needs_pointwise(prod) and not has_pw:
-            decisions[rname] = _ineligible("missing_pointwise_feature")
-            continue
-        if max(1, int(prod.group)) != 1:
-            decisions[rname] = _ineligible("grouped_conv_unsupported")
-            continue
-        if sample_t is None or sample_t.dtype not in (DType.INT8, DType.UINT8):
-            decisions[rname] = _ineligible("unsupported_dtype")
-            continue
-        if cols <= 0:
-            decisions[rname] = _ineligible("empty_tensor")
-            continue
-        if m_rows <= 1:
-            decisions[rname] = _ineligible("m_eq_1_stays_row_major")
-            continue
-        if require_aligned_m and (m_rows % tm) != 0:
-            decisions[rname] = _ineligible("unaligned_m_tile")
-            continue
-        if require_aligned_k and (cols % tn) != 0:
-            decisions[rname] = _ineligible("unaligned_k_tile")
-            continue
-        if not cons_list:
-            decisions[rname] = _ineligible("no_consumers")
-            continue
-        if not all(port_idx == 0 and is_direct_hw_gemm_consumer(cons, hw_config) for cons, port_idx in cons_list):
-            decisions[rname] = _ineligible("non_direct_hw_gemm_consumer")
-            continue
-
-        n_pad = align_up(cols, tn)
-        tb_span = tile_blocked_alloc_bytes(m_rows, n_pad, tm, tk)
-        decisions[rname] = TileBlockedRootDecision(
+    def _make_ineligible(
+        rname: str,
+        role: ActivationRole,
+        m_rows: int,
+        cols: int,
+        prod_name: str | None,
+        cons_names: tuple[str, ...],
+        reason: str,
+    ) -> TileBlockedRootDecision:
+        return TileBlockedRootDecision(
             root_name=rname,
-            role=ActivationRole.INTERNAL,
-            eligible=True,
-            reason="eligible_internal_pure_hw_producer_consumer",
+            role=role,
+            eligible=False,
+            reason=reason,
             m_rows=m_rows,
             cols=cols,
-            producer_layer=prod.name,
+            producer_layer=prod_name,
             consumer_layers=cons_names,
-            producer_layer_flag=int(LayerFlags.TILE_BLOCKED_OUT),
-            consumer_layer_flag=int(LayerFlags.TILE_BLOCKED_IN),
+            producer_layer_flag=0,
+            consumer_layer_flag=0,
             descriptor_layout_kind=int(ps.LayoutKind.RAW),
             extra_copy_descriptors=0,
-            span_bytes=tb_span,
-            tile_m=tm,
-            tile_n=tn,
-            tile_k=tk,
-            row_bytes=tn,
-            row_stride_bytes=tn,
+            span_bytes=0,
         )
+
+    def _linear_producer_rejection(prod: LayerIR) -> str | None:
+        if not _is_linear_hw_op(prod.op_type):
+            return "non_linear_producer"
+        if prod.w_dtype in (DType.INT4, DType.UINT4) and not has_lowbit:
+            return "missing_lowbit_feature"
+        if linear_needs_pointwise(prod) and not has_pw:
+            return "missing_pointwise_feature"
+        if max(1, int(prod.group)) != 1:
+            return "grouped_conv_unsupported"
+        return None
+
+    decisions: dict[str, TileBlockedRootDecision] = {}
+
+    for comp_id in sorted(comp_roots_map):
+        comp_roots = sorted(comp_roots_map[comp_id])
+        comp_pt_layers = comp_pt_layers_map.get(comp_id, [])
+
+        # Fast path: single-root component with no passthrough ops touching it preserves
+        # exact legacy single-root checks & rejection reasons.
+        if not comp_pt_layers:
+            for rname in comp_roots:
+                if rname not in all_roots_set:
+                    continue
+                role, prods, cons_list, prod_name, cons_names, sample_t, m_rows, cols = _root_meta(rname)
+                if role != ActivationRole.INTERNAL:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "external_io_root_forbidden")
+                    continue
+                if not enabled:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "tile_blocked_disabled")
+                    continue
+                if tn != tk:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "tile_n_ne_tile_k")
+                    continue
+                if rname in reshaped_roots:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "reshaped_root")
+                    continue
+                if len(prods) != 1:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "non_single_producer")
+                    continue
+                prod = prods[0]
+                lin_rej = _linear_producer_rejection(prod)
+                if lin_rej is not None:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, lin_rej)
+                    continue
+                if sample_t is None or sample_t.dtype not in (DType.INT8, DType.UINT8):
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "unsupported_dtype")
+                    continue
+                if cols <= 0:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "empty_tensor")
+                    continue
+                if m_rows <= 1:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "m_eq_1_stays_row_major")
+                    continue
+                if require_aligned_m and (m_rows % tm) != 0:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "unaligned_m_tile")
+                    continue
+                if require_aligned_k and (cols % tn) != 0:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "unaligned_k_tile")
+                    continue
+                if not cons_list:
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "no_consumers")
+                    continue
+                if not all(port_idx == 0 and is_direct_hw_gemm_consumer(cons, hw_config) for cons, port_idx in cons_list):
+                    decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, "non_direct_hw_gemm_consumer")
+                    continue
+
+                n_pad = align_up(cols, tn)
+                tb_span = tile_blocked_alloc_bytes(m_rows, n_pad, tm, tk)
+                decisions[rname] = TileBlockedRootDecision(
+                    root_name=rname,
+                    role=ActivationRole.INTERNAL,
+                    eligible=True,
+                    reason="eligible_internal_pure_hw_producer_consumer",
+                    m_rows=m_rows,
+                    cols=cols,
+                    producer_layer=prod.name,
+                    consumer_layers=cons_names,
+                    producer_layer_flag=int(LayerFlags.TILE_BLOCKED_OUT),
+                    consumer_layer_flag=int(LayerFlags.TILE_BLOCKED_IN),
+                    descriptor_layout_kind=int(ps.LayoutKind.RAW),
+                    extra_copy_descriptors=0,
+                    span_bytes=tb_span,
+                    tile_m=tm,
+                    tile_n=tn,
+                    tile_k=tk,
+                    row_bytes=tn,
+                    row_stride_bytes=tn,
+                )
+            continue
+
+        # Multi-root (or self-passthrough) equivalence class linked by pure-HW passthrough ops.
+        pt_layer_ids = {id(ly) for ly in comp_pt_layers}
+        meta_by_root = {rname: _root_meta(rname) for rname in comp_roots}
+        root_own_reason: dict[str, str] = {}
+        class_failure: str | None = None
+
+        if not enabled:
+            class_failure = "tile_blocked_disabled"
+        elif tn != tk:
+            class_failure = "tile_n_ne_tile_k"
+        elif not has_pw:
+            class_failure = "missing_pointwise_feature"
+
+        class_shape: tuple[int, int] | None = None
+        has_linear_producer = False
+        has_direct_gemm_consumer = False
+
+        for rname in comp_roots:
+            role, prods, cons_list, _prod_name, _cons_names, sample_t, m_rows, cols = meta_by_root[rname]
+            rej: str | None = None
+            if role != ActivationRole.INTERNAL:
+                rej = "external_io_root_forbidden"
+            elif rname in reshaped_roots:
+                rej = "reshaped_root"
+            elif len(prods) != 1:
+                rej = "non_single_producer"
+            elif sample_t is None or sample_t.dtype not in (DType.INT8, DType.UINT8):
+                rej = "unsupported_dtype"
+            elif cols <= 0:
+                rej = "empty_tensor"
+            elif m_rows <= 1:
+                rej = "m_eq_1_stays_row_major"
+            elif (cols % tn) != 0:
+                rej = "passthrough_unaligned_cols"
+            elif (m_rows % tm) != 0:
+                rej = "passthrough_unaligned_m"
+            else:
+                tb_span = tile_blocked_alloc_bytes(m_rows, cols, tm, tk)
+                if tb_span <= 0 or (tb_span % dma_bytes) != 0:
+                    rej = "passthrough_unaligned_dma_span"
+                else:
+                    if class_shape is None:
+                        class_shape = (m_rows, cols)
+                    elif class_shape != (m_rows, cols):
+                        rej = "passthrough_shape_mismatch"
+
+            if rej is None:
+                prod = prods[0]
+                if id(prod) in pt_layer_ids:
+                    pass
+                else:
+                    lin_rej = _linear_producer_rejection(prod)
+                    if lin_rej is not None:
+                        rej = lin_rej
+                    else:
+                        has_linear_producer = True
+
+            if rej is None:
+                if not cons_list:
+                    rej = "no_consumers"
+                else:
+                    for cons, port_idx in cons_list:
+                        if id(cons) in pt_layer_ids:
+                            continue
+                        if port_idx == 0 and is_direct_hw_gemm_consumer(cons, hw_config):
+                            has_direct_gemm_consumer = True
+                            continue
+                        rej = "non_direct_hw_gemm_consumer"
+                        break
+
+            if rej is not None:
+                root_own_reason[rname] = rej
+                if class_failure is None:
+                    class_failure = rej
+
+        if class_failure is None and class_shape is not None:
+            exp_m, exp_c = class_shape
+            for ly in comp_pt_layers:
+                if (
+                    int(ly.in_h) * int(ly.in_w) != exp_m
+                    or int(ly.out_h) * int(ly.out_w) != exp_m
+                    or int(ly.in_c) != exp_c
+                    or int(ly.out_c) != exp_c
+                ):
+                    class_failure = "passthrough_shape_mismatch"
+                    break
+                if ly.in_dtype not in (DType.INT8, DType.UINT8) or ly.out_dtype not in (DType.INT8, DType.UINT8):
+                    class_failure = "unsupported_dtype"
+                    break
+                if ly.op_type in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL):
+                    if ly.in2_dtype not in (DType.INT8, DType.UINT8):
+                        class_failure = "unsupported_dtype"
+                        break
+                    if bool(ly.broadcast_in2):
+                        class_failure = "passthrough_broadcast_in2"
+                        break
+                if ly.fused_lut and ly.pre_lut_dtype is not None and ly.pre_lut_dtype not in (DType.INT8, DType.UINT8):
+                    class_failure = "unsupported_dtype"
+                    break
+
+        if class_failure is None and not (has_linear_producer or has_direct_gemm_consumer):
+            class_failure = "passthrough_no_linear_or_gemm_anchor"
+
+        if class_failure is not None:
+            for rname in comp_roots:
+                if rname not in all_roots_set:
+                    continue
+                role, _prods, _cons_list, prod_name, cons_names, _sample_t, m_rows, cols = meta_by_root[rname]
+                if role != ActivationRole.INTERNAL:
+                    reason = "external_io_root_forbidden"
+                else:
+                    reason = root_own_reason.get(rname, class_failure)
+                decisions[rname] = _make_ineligible(rname, role, m_rows, cols, prod_name, cons_names, reason)
+            continue
+
+        assert class_shape is not None
+        tb_span = tile_blocked_alloc_bytes(class_shape[0], class_shape[1], tm, tk)
+        for rname in comp_roots:
+            if rname not in all_roots_set:
+                continue
+            _role, prods, _cons_list, _prod_name, cons_names, _sample_t, m_rows, cols = meta_by_root[rname]
+            decisions[rname] = TileBlockedRootDecision(
+                root_name=rname,
+                role=ActivationRole.INTERNAL,
+                eligible=True,
+                reason="eligible_internal_pure_hw_passthrough_chain",
+                m_rows=m_rows,
+                cols=cols,
+                producer_layer=prods[0].name,
+                consumer_layers=cons_names,
+                producer_layer_flag=int(LayerFlags.TILE_BLOCKED_OUT),
+                consumer_layer_flag=int(LayerFlags.TILE_BLOCKED_IN),
+                descriptor_layout_kind=int(ps.LayoutKind.RAW),
+                extra_copy_descriptors=0,
+                span_bytes=tb_span,
+                tile_m=tm,
+                tile_n=tn,
+                tile_k=tk,
+                row_bytes=tn,
+                row_stride_bytes=tn,
+            )
 
     return decisions
 
@@ -2302,6 +2648,24 @@ def plan_activation_placement(
                 else:
                     out_span = span_bytes(m_rows, dst_stride, layer.out_c)
                 req_out = align_up(max(logical_out_bytes, out_span), LITENPU_ALIGN_BYTES)
+        elif layer.op_type in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL, OpType.LUT_ACT):
+            r_in1 = resolve_alias_root(alias_dict, layer.inputs[0])
+            in1_tb_l = r_in1 in tb_roots
+            if out_is_tb:
+                out_span = tile_blocked_alloc_bytes(m_rows, align_up(layer.out_c, tn), tm, tn)
+            elif (out_is_strided or out_is_p64) and dst_stride > layer.out_c:
+                out_span = m_rows * dst_stride
+            else:
+                out_span = span_bytes(m_rows, dst_stride, layer.out_c)
+            req_out = align_up(max(logical_out_bytes, out_span), LITENPU_ALIGN_BYTES)
+            if in1_tb_l:
+                in1_span = tile_blocked_alloc_bytes(in_rows, align_up(layer.in_c, tk), tm, tk)
+                root_size[r_in1] = max(root_size.get(r_in1, 0), align_up(in1_span, LITENPU_ALIGN_BYTES))
+            if layer.op_type in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL) and len(layer.inputs) >= 2:
+                r_in2 = resolve_alias_root(alias_dict, layer.inputs[1])
+                if r_in2 in tb_roots:
+                    in2_span = tile_blocked_alloc_bytes(in_rows, align_up(layer.in_c, tk), tm, tk)
+                    root_size[r_in2] = max(root_size.get(r_in2, 0), align_up(in2_span, LITENPU_ALIGN_BYTES))
         else:
             if (out_is_strided or out_is_p64) and dst_stride > layer.out_c:
                 out_span = m_rows * dst_stride
@@ -2320,11 +2684,11 @@ def plan_activation_placement(
             root_size[out_r] = align_up(tensors[out_n].nbytes, LITENPU_ALIGN_BYTES)
         death[out_r] = num_layers + 1
 
-    # Classify per-layer pure-HW IO eligibility and safe in-place residual reuse.
+    # Classify per-layer pure-HW IO eligibility, accurate off-chip byte savings, and safe in-place reuse.
     root_pure_hw: dict[str, bool] = {r: (r not in io_roots) for r in birth}
     root_all_consumers_pure_hw: dict[str, bool] = {r: True for r in birth}
     root_all_producers_pure_hw: dict[str, bool] = {r: True for r in birth}
-    root_traffic: dict[str, float] = {r: 0.0 for r in birth}
+    root_saved_bytes: dict[str, float] = {r: 0.0 for r in birth}
     inplace_cand: dict[str, str] = {}
     prod_count: dict[str, int] = {}
 
@@ -2336,21 +2700,26 @@ def plan_activation_placement(
 
     for idx, ly in enumerate(layer_list):
         step = idx + 1
-        in_ok, out_ok, weight = classify_layer_hw_io(
+        in_ok, out_ok, _weight = classify_layer_hw_io(
             ly, alias_dict, s_roots, p64_roots, tb_roots, hw_config
         )
         r_o = resolve_alias_root(alias_dict, ly.output)
         if not out_ok:
             root_pure_hw[r_o] = False
             root_all_producers_pure_hw[r_o] = False
-        root_traffic[r_o] = root_traffic.get(r_o, 0.0) + float(root_size.get(r_o, 64)) * weight
+
+        prod_write_b, cons_read_entries = _estimate_layer_offchip_io_bytes(
+            ly, alias_dict, tensors, tb_roots, hw_config, out_ok=out_ok
+        )
+        root_saved_bytes[r_o] = root_saved_bytes.get(r_o, 0.0) + float(prod_write_b)
 
         for inp in ly.inputs:
             r_i = resolve_alias_root(alias_dict, inp)
             if not in_ok:
                 root_pure_hw[r_i] = False
                 root_all_consumers_pure_hw[r_i] = False
-            root_traffic[r_i] = root_traffic.get(r_i, 0.0) + float(root_size.get(r_i, 64)) * weight
+        for r_i, read_b in cons_read_entries:
+            root_saved_bytes[r_i] = root_saved_bytes.get(r_i, 0.0) + float(read_b)
 
         if (
             ly.op_type == OpType.ELEMWISE_ADD and
@@ -2464,7 +2833,9 @@ def plan_activation_placement(
             "last_step": last_step,
             "producer_layer_name": prod_name,
             "consumer_layer_names": tuple(ly.name for _, ly in cons_entries),
-            "traffic": float(max(cost.estimated_ddr_reads_saved_bytes, cost.aligned_bytes)),
+            "saved_offchip_bytes": float(
+                max(0, int(cost.estimated_ddr_reads_saved_bytes) - int(cost.estimated_copy_ddr_bytes))
+            ),
         }
 
     for rname in sorted(in_roots):
@@ -2482,7 +2853,7 @@ def plan_activation_placement(
         pool_birth = dict(birth)
         pool_death = dict(death)
         pool_size = dict(root_size)
-        pool_traffic = dict(root_traffic)
+        pool_saved_bytes = dict(root_saved_bytes)
 
         internal_eligible = [
             r for r in birth
@@ -2498,14 +2869,15 @@ def plan_activation_placement(
             pool_birth[sname] = int(meta["first_step"])
             pool_death[sname] = int(meta["last_step"])
             pool_size[sname] = int(meta["aligned_bytes"])
-            pool_traffic[sname] = float(meta["traffic"])
+            pool_saved_bytes[sname] = float(meta["saved_offchip_bytes"])
             staged_keys.append(sname)
 
         combined_eligible = list(internal_eligible) + staged_keys
         eligible_sorted = sorted(
             combined_eligible,
             key=lambda r: (
-                -pool_traffic.get(r, 0.0) / float(max(64, pool_size[r])),
+                -pool_saved_bytes.get(r, 0.0) / float(max(64, pool_size[r])),
+                -pool_saved_bytes.get(r, 0.0),
                 pool_birth[r],
                 r,
             ),

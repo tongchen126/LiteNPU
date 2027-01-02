@@ -59,6 +59,90 @@ def _is_const_dq_node(node: onnx.NodeProto, init_map: dict[str, onnx.TensorProto
     )
 
 
+def _compute_static_foldable_nodes(
+    graph: onnx.GraphProto,
+    init_map: dict[str, onnx.TensorProto],
+    vi_map: dict[str, onnx.ValueInfoProto],
+    graph_outputs: set[str],
+) -> set[int]:
+    """Return indices of nodes foldable at compile time by the compiler frontend.
+
+    Covers `Constant`, constant `DequantizeLinear`, static-shape `Shape`, and pure
+    shape/constant-expression chains (`Gather`/`Unsqueeze`/`Squeeze`/`Concat`/`Slice`/
+    `Cast`/`ConstantOfShape`/`Add`/`Sub`/`Mul`/`Div`/`Identity`/`Reshape`/`Transpose`)
+    whose non-empty inputs are all initializers or earlier foldable outputs.
+    """
+    foldable_tensors: set[str] = set(init_map.keys())
+    foldable_nodes: set[int] = set()
+    for idx, node in enumerate(graph.node):
+        outs = [o for o in node.output if o]
+        if not outs or any(o in graph_outputs for o in outs):
+            continue
+        op = str(node.op_type)
+        is_foldable = False
+        if op == "Constant":
+            is_foldable = True
+        elif op == "DequantizeLinear":
+            is_foldable = bool(node.input) and all(
+                (not inp) or (inp in foldable_tensors) for inp in node.input
+            )
+        elif op == "Shape":
+            is_foldable = (
+                bool(node.input)
+                and bool(node.input[0])
+                and (_onnx_value_shape(node.input[0], vi_map, init_map) is not None)
+            )
+        elif op in (
+            "Gather",
+            "Unsqueeze",
+            "Squeeze",
+            "Concat",
+            "Slice",
+            "Cast",
+            "ConstantOfShape",
+            "Add",
+            "Sub",
+            "Mul",
+            "Div",
+            "Identity",
+            "Reshape",
+            "Transpose",
+        ):
+            is_foldable = bool(node.input) and all(
+                (not inp) or (inp in foldable_tensors) for inp in node.input
+            )
+        if is_foldable:
+            foldable_nodes.add(idx)
+            foldable_tensors.update(outs)
+    return foldable_nodes
+
+
+def _materialize_static_shape_node(
+    node: onnx.NodeProto,
+    vi_map: dict[str, onnx.ValueInfoProto],
+    init_map: dict[str, onnx.TensorProto],
+) -> onnx.NodeProto:
+    """Convert a static-shape `Shape` node into a self-contained `Constant` node."""
+    dims = _onnx_value_shape(node.input[0], vi_map, init_map)
+    assert dims is not None
+    start = 0
+    end: int | None = None
+    for a in node.attribute:
+        if a.name == "start":
+            start = int(a.i)
+        elif a.name == "end":
+            end = int(a.i)
+    sliced = dims[start:] if end is None else dims[start:end]
+    val_tensor = numpy_helper.from_array(np.asarray(sliced, dtype=np.int64))
+    return helper.make_node(
+        "Constant",
+        inputs=[],
+        outputs=list(node.output),
+        name=node.name or f"{node.output[0]}_const_shape",
+        value=val_tensor,
+    )
+
+
 def _graph_free_names(graph: onnx.GraphProto) -> list[str]:
     """Return names used inside `graph` (recursively) that it neither defines nor receives as inputs."""
     defined: set[str] = {vi.name for vi in graph.input if vi.name}
@@ -157,23 +241,59 @@ def _build_subgraph_model(
     consumers_of: dict[str, list[int]],
     graph_outputs: set[str],
     subgraph_name: str,
+    static_foldable_nodes: set[int] | None = None,
 ) -> tuple[onnx.ModelProto, list[str], list[str]] | None:
     """Extract a standalone `onnx.ModelProto` for `node_indices` with resolved IO & initializers."""
     nodes = [deepcopy(base_model.graph.node[i]) for i in node_indices]
     idx_set = set(node_indices)
+    foldable_set = static_foldable_nodes or set()
 
-    # Pull in constant-only DequantizeLinear nodes feeding this cluster if needed.
-    extra_const_nodes: list[onnx.NodeProto] = []
-    extra_seen: set[int] = set()
-    for n in nodes:
-        for inp in _node_all_inputs(n):
+    # Pull in constant-only DequantizeLinear and static-foldable Constant/Shape chains
+    # feeding this cluster (transitively in topological order).
+    extra_by_idx: dict[int, onnx.NodeProto] = {}
+    worklist: list[onnx.NodeProto] = list(nodes)
+    while worklist:
+        cur_node = worklist.pop()
+        for inp in _node_all_inputs(cur_node):
             p_idx = producer_of.get(inp)
-            if p_idx is None or p_idx in idx_set or p_idx in extra_seen:
+            if p_idx is None or p_idx in idx_set or p_idx in extra_by_idx:
                 continue
             p_node = base_model.graph.node[p_idx]
             if _is_const_dq_node(p_node, init_map):
-                extra_seen.add(p_idx)
-                extra_const_nodes.append(deepcopy(p_node))
+                cp = deepcopy(p_node)
+                extra_by_idx[p_idx] = cp
+                worklist.append(cp)
+            elif p_idx in foldable_set:
+                if str(p_node.op_type) == "Shape":
+                    # Replace static Shape(x) with a self-contained Constant so `x` is not
+                    # pulled in as an extra runtime dependency or cycle edge.
+                    extra_by_idx[p_idx] = _materialize_static_shape_node(p_node, vi_map, init_map)
+                else:
+                    cp = deepcopy(p_node)
+                    extra_by_idx[p_idx] = cp
+                    worklist.append(cp)
+
+    extra_const_nodes = [extra_by_idx[k] for k in sorted(extra_by_idx)]
+    # Identify pulled foldable nodes whose outputs are consumed solely within this cluster
+    # (directly or via other cluster-private foldable nodes), so a `Shape(y)` consumed only
+    # by an internal `Reshape` does not force `y` to be exported as an extra subgraph output.
+    private_foldable: set[int] = set(extra_by_idx.keys()) & foldable_set
+    if private_foldable:
+        pruned_changed = True
+        while pruned_changed:
+            pruned_changed = False
+            for f_idx in list(private_foldable):
+                f_node = base_model.graph.node[f_idx]
+                for out in f_node.output:
+                    if not out:
+                        continue
+                    if out in graph_outputs or any(
+                        c not in idx_set and c not in private_foldable
+                        for c in consumers_of.get(out, ())
+                    ):
+                        private_foldable.discard(f_idx)
+                        pruned_changed = True
+                        break
 
     all_nodes = extra_const_nodes + nodes
     produced_inside: set[str] = set()
@@ -205,7 +325,10 @@ def _build_subgraph_model(
         for out in n.output:
             if not out or out in sub_output_seen:
                 continue
-            is_ext_consumed = any(c not in idx_set for c in consumers_of.get(out, ()))
+            is_ext_consumed = any(
+                c not in idx_set and c not in private_foldable
+                for c in consumers_of.get(out, ())
+            )
             if out in graph_outputs or is_ext_consumed:
                 sub_output_seen.add(out)
                 sub_output_names.append(out)
@@ -246,14 +369,15 @@ def _build_subgraph_model(
 def _find_convex_clusters(
     graph: onnx.GraphProto,
     eligible: list[bool],
+    static_foldable_nodes: set[int] | None = None,
 ) -> list[list[int]]:
     """Group contiguous topological eligible nodes into cycle-free convex clusters."""
-    num_nodes = len(graph.node)
     producer_of: dict[str, int] = {}
     for idx, node in enumerate(graph.node):
         for out in node.output:
             if out:
                 producer_of[out] = idx
+    foldable_set = static_foldable_nodes or set()
 
     clusters: list[list[int]] = []
     cur_cluster: list[int] = []
@@ -278,7 +402,7 @@ def _find_convex_clusters(
                 _flush()
             cur_cluster.append(idx)
             cur_set.add(idx)
-        else:
+        elif idx not in foldable_set:
             if preds_in_cur or preds_tainted:
                 tainted.add(idx)
 
@@ -819,8 +943,13 @@ def partition_onnx_for_litenpu(
         for idx, node in enumerate(graph.node)
     ]
     const_dq_flags = [_is_const_dq_node(node, init_map) for node in graph.node]
+    static_foldable_nodes = _compute_static_foldable_nodes(
+        graph, init_map, vi_map, graph_outputs
+    )
     eligible = [
-        (not const_dq_flags[idx]) and decisions[idx].eligible
+        (not const_dq_flags[idx])
+        and (idx not in static_foldable_nodes)
+        and decisions[idx].eligible
         for idx in range(num_nodes)
     ]
     node_diags: dict[int, dict[str, Any]] = {}
@@ -851,7 +980,9 @@ def partition_onnx_for_litenpu(
             "missing_features": int(dec.missing_features),
         }
 
-    clusters = _find_convex_clusters(graph, eligible)
+    clusters = _find_convex_clusters(
+        graph, eligible, static_foldable_nodes=static_foldable_nodes
+    )
     replacements: dict[int, onnx.NodeProto] = {}
     replaced_indices: set[int] = set()
     preserved_vi_names: set[str] = set()
@@ -881,6 +1012,7 @@ def partition_onnx_for_litenpu(
             consumers_of=consumers_of,
             graph_outputs=graph_outputs,
             subgraph_name=f"litenpu_subgraph_{sub_count}",
+            static_foldable_nodes=static_foldable_nodes,
         )
         if extracted is None:
             return None, "no_io_boundary", "", []
@@ -1072,6 +1204,7 @@ def partition_onnx_for_litenpu(
                 consumers_of=branch_consumers_of,
                 graph_outputs=graph_outputs,
                 subgraph_name=f"litenpu_subgraph_{sub_count}_branch_{b_i}",
+                static_foldable_nodes=static_foldable_nodes,
             )
             if ext_b is None:
                 return None
@@ -1271,7 +1404,9 @@ def partition_onnx_for_litenpu(
                 for i in cluster:
                     if i not in blocked:
                         sub_mask[i] = eligible[i]
-                for subcluster in _find_convex_clusters(graph, sub_mask):
+                for subcluster in _find_convex_clusters(
+                    graph, sub_mask, static_foldable_nodes=static_foldable_nodes
+                ):
                     _process_cluster(subcluster)
                 return
         if len(cluster) > 1 and reason not in ("glue_only", "below_min_nodes"):
@@ -1284,6 +1419,61 @@ def partition_onnx_for_litenpu(
 
     for cluster in clusters:
         _process_cluster(cluster)
+
+    if sub_count == 0:
+        diag_nodes = [node_diags[i] for i in range(num_nodes)]
+        summary = {
+            "policy": pol_norm,
+            "parallel_profile": par_profile.name,
+            "target_cores": int(eff_cores),
+            "custom_subgraphs": int(sub_count),
+            "subgraphs": subgraph_par_diags,
+            "delegated_nodes": int(sum(1 for d in diag_nodes if d["action"] == "delegated")),
+            "cpu_nodes": int(sum(1 for d in diag_nodes if d["action"] == "cpu")),
+            "metadata_nodes": int(sum(1 for d in diag_nodes if d["action"] == "metadata")),
+            "nodes": diag_nodes,
+        }
+        if diagnostics_out is not None:
+            diagnostics_out.extend(deepcopy(diag_nodes))
+        _attach_partition_diagnostics(model, summary)
+        return model
+
+    new_entries: list[tuple[int | None, onnx.NodeProto]] = []
+    for idx, node in enumerate(graph.node):
+        if idx in replaced_indices:
+            if idx in replacements:
+                new_entries.append((None, replacements[idx]))
+        else:
+            new_entries.append((idx, deepcopy(node)))
+
+    # Drop dead constant DequantizeLinear and static-foldable metadata nodes whose outputs
+    # were only consumed inside extracted clusters (fixed-point handles Shape -> Gather -> Concat chains).
+    pruned_meta_indices: set[int] = set()
+    prune_changed = True
+    while prune_changed:
+        prune_changed = False
+        live_consumers: set[str] = set(graph_outputs)
+        for orig_idx, node in new_entries:
+            live_consumers.update(_node_all_inputs(node))
+        kept_entries: list[tuple[int | None, onnx.NodeProto]] = []
+        for orig_idx, node in new_entries:
+            is_prunable = (
+                orig_idx is not None
+                and (const_dq_flags[orig_idx] or orig_idx in static_foldable_nodes)
+            )
+            if is_prunable and not any(out in live_consumers for out in node.output if out):
+                pruned_meta_indices.add(orig_idx)
+                prune_changed = True
+                continue
+            kept_entries.append((orig_idx, node))
+        new_entries = kept_entries
+
+    for orig_idx in pruned_meta_indices:
+        if not const_dq_flags[orig_idx]:
+            node_diags[orig_idx]["action"] = "metadata"
+            node_diags[orig_idx]["reason_code"] = "const_fold_metadata"
+            node_diags[orig_idx]["constraint"] = ""
+            node_diags[orig_idx]["detail"] = ""
 
     diag_nodes = [node_diags[i] for i in range(num_nodes)]
     summary = {
@@ -1300,30 +1490,7 @@ def partition_onnx_for_litenpu(
     if diagnostics_out is not None:
         diagnostics_out.extend(deepcopy(diag_nodes))
 
-    if sub_count == 0:
-        _attach_partition_diagnostics(model, summary)
-        return model
-
-    new_nodes: list[onnx.NodeProto] = []
-    for idx, node in enumerate(graph.node):
-        if idx in replaced_indices:
-            if idx in replacements:
-                new_nodes.append(replacements[idx])
-        else:
-            new_nodes.append(deepcopy(node))
-
-    # Drop dead constant DequantizeLinear nodes whose outputs were only used inside extracted clusters.
-    live_consumers: set[str] = set(graph_outputs)
-    for node in new_nodes:
-        if not _is_const_dq_node(node, init_map):
-            live_consumers.update(_node_all_inputs(node))
-    new_nodes = [
-        node
-        for node in new_nodes
-        if (not _is_const_dq_node(node, init_map))
-        or any(out in live_consumers for out in node.output if out)
-    ]
-    new_nodes = _toposort_onnx_nodes(new_nodes)
+    new_nodes = _toposort_onnx_nodes([nd for _idx, nd in new_entries])
 
     # Keep only initializers still referenced by remaining CPU/CustomOp nodes or graph outputs.
     used_names: set[str] = set(graph_outputs)

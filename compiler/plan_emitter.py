@@ -818,6 +818,21 @@ class _StepEmitter:
                 code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
                 details={"layer": self.step.name, "slot": int(in_span.buffer_slot)},
             )
+        in2_span = self.step.input_spans[1] if len(self.step.input_spans) >= 2 else None
+        if (
+            in2_span is not None
+            and self._op in (int(OpType.ELEMWISE_ADD), int(OpType.ELEMWISE_MUL))
+            and tb_in
+            and (flags & int(LayerFlags.BROADCAST_IN2)) == 0
+            and int(in2_span.buffer_slot) in (int(BUFFER_SLOT_INPUT), int(BUFFER_SLOT_OUTPUT))
+        ):
+            raise PlanEmitterError(
+                f"Layer '{self.step.name}' attempts to bind external graph-IO tensor "
+                f"(slot {int(in2_span.buffer_slot)}) on input2 with TILE_BLOCKED_IN (ADR-0026 bans external "
+                "host tile-blocked IO views).",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+                details={"layer": self.step.name, "slot": int(in2_span.buffer_slot)},
+            )
         if (
             self.step.output_span is not None
             and int(self.step.output_span.buffer_slot) in (int(BUFFER_SLOT_INPUT), int(BUFFER_SLOT_OUTPUT))
@@ -2148,6 +2163,8 @@ class _StepEmitter:
         s1_str = dl.src1_stride(desc, self.cfg)
         s2_str = dl.src2_stride(desc, self.cfg)
         dst_str = dl.dst_stride(desc, self.cfg)
+        in_tb = (flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+        out_tb = (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
         flat = ((int(desc.reserved5) & SUBFLAG_FLAT_STREAM) != 0) or (
             (not bcast)
             and (flags & (
@@ -2158,7 +2175,35 @@ class _StepEmitter:
             and (int(desc.reserved0) & R0_PAD64_IN2) == 0
             and (int(desc.out_c) % self.dma_bytes) != 0
         )
-        if flat:
+        if in_tb or out_tb:
+            if not (in_tb and out_tb):
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' elemwise requires both TILE_BLOCKED_IN and TILE_BLOCKED_OUT.",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
+                )
+            if bcast:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' elemwise broadcast_in2 forbids TILE_BLOCKED.",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
+                )
+            if int(desc.out_c) <= 0 or (int(desc.out_c) % self.tn) != 0:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' elemwise TILE_BLOCKED requires out_c ({int(desc.out_c)}) "
+                    f"divisible by tile_n ({self.tn}).",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
+                )
+            m_tiles = (m_rows + self.tm - 1) // self.tm
+            n_tiles = int(desc.out_c) // self.tn
+            tot = m_tiles * n_tiles * self.tm * self.tk
+            if tot <= 0 or (tot % self.dma_bytes) != 0:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' elemwise TILE_BLOCKED span {tot} is not DMA-aligned.",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
+                )
+            num_rows = 1
+            channels = tot
+            in1_stride = in2_stride = out_stride = tot
+        elif flat:
             tot = dl.align_up_bytes(m_rows * int(desc.out_c), self.dma_bytes)
             num_rows = 1
             channels = tot
@@ -2261,6 +2306,8 @@ class _StepEmitter:
         desc = self.desc
         flags = self._flags
         m_rows = int(desc.out_h) * int(desc.out_w)
+        in_tb = (flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+        out_tb = (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
         flat = ((int(desc.reserved5) & SUBFLAG_FLAT_STREAM) != 0) or (
             (flags & (
                 int(LayerFlags.STRIDED_IN) | int(LayerFlags.STRIDED_OUT)
@@ -2270,7 +2317,29 @@ class _StepEmitter:
         )
         s1_str = dl.src1_stride(desc, self.cfg)
         dst_str = dl.dst_stride(desc, self.cfg)
-        if flat:
+        if in_tb or out_tb:
+            if not (in_tb and out_tb):
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' LUT_ACT requires both TILE_BLOCKED_IN and TILE_BLOCKED_OUT.",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
+                )
+            if int(desc.out_c) <= 0 or (int(desc.out_c) % self.tn) != 0:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' LUT_ACT TILE_BLOCKED requires out_c ({int(desc.out_c)}) "
+                    f"divisible by tile_n ({self.tn}).",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
+                )
+            m_tiles = (m_rows + self.tm - 1) // self.tm
+            n_tiles = int(desc.out_c) // self.tn
+            tot = m_tiles * n_tiles * self.tm * self.tk
+            if tot <= 0 or (tot % self.dma_bytes) != 0:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' LUT_ACT TILE_BLOCKED span {tot} is not DMA-aligned.",
+                    code="INTERNAL_TILE_BLOCKED_INVALID",
+                )
+            num_rows, channels = 1, tot
+            in_stride = out_stride = tot
+        elif flat:
             tot = dl.align_up_bytes(m_rows * int(desc.out_c), self.dma_bytes)
             num_rows, channels = 1, tot
             in_stride = out_stride = tot
@@ -3235,6 +3304,18 @@ def validate_normalized_plan_for_emission(normalized_plan: NormalizedPlan) -> No
             raise PlanEmitterError(
                 f"Step {s_idx} ('{step.name}') binds external graph-IO slot "
                 f"{int(step.input_span.buffer_slot)} with TILE_BLOCKED_IN.",
+                code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+            )
+        if (
+            len(step.input_spans) >= 2
+            and int(step.op_type) in (int(OpType.ELEMWISE_ADD), int(OpType.ELEMWISE_MUL))
+            and int(step.input_spans[1].buffer_slot) in (int(BUFFER_SLOT_INPUT), int(BUFFER_SLOT_OUTPUT))
+            and (st_flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+            and (st_flags & int(LayerFlags.BROADCAST_IN2)) == 0
+        ):
+            raise PlanEmitterError(
+                f"Step {s_idx} ('{step.name}') binds external graph-IO slot "
+                f"{int(step.input_spans[1].buffer_slot)} on input2 with TILE_BLOCKED_IN.",
                 code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
             )
         if (

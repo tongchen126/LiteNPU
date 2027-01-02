@@ -653,6 +653,8 @@ class TensorDMANative(LiteXModule):
             stmts.append(engine.dma_draining.eq(self.draining))
         if hasattr(engine, "dma_abort"):
             stmts.append(self.abort.eq(engine.dma_abort))
+        if hasattr(engine, "dma_rd_idle"):
+            stmts.append(engine.dma_rd_idle.eq(self.rd_idle))
         return stmts
 
 
@@ -780,6 +782,8 @@ class TensorDMAWishbone(LiteXModule):
             stmts.append(engine.dma_draining.eq(self.draining))
         if hasattr(engine, "dma_abort"):
             stmts.append(self.abort.eq(engine.dma_abort))
+        if hasattr(engine, "dma_rd_idle"):
+            stmts.append(engine.dma_rd_idle.eq(self.rd_idle))
         return stmts
 
 
@@ -2338,6 +2342,8 @@ class TensorDMAAXI(LiteXModule):
             stmts.append(self.timeout_limit.eq(engine.dma_timeout_limit))
         if hasattr(engine, "dma_abort"):
             stmts.append(self.abort.eq(engine.dma_abort))
+        if hasattr(engine, "dma_rd_idle"):
+            stmts.append(engine.dma_rd_idle.eq(self.rd_idle))
         return stmts
 
 
@@ -2389,6 +2395,7 @@ class OnChipArenaScratchpad(LiteXModule):
         self.wr_cmd     = stream.Endpoint(cmd_layout)
         self.wr_data    = stream.Endpoint([("data", dw)])
         self.wr_done    = Signal()
+        self.rd_idle    = Signal()
         self.dma_err    = Signal()
         self.soft_reset = Signal()
 
@@ -2464,6 +2471,9 @@ class OnChipArenaScratchpad(LiteXModule):
             self.wr_ctrl.addr_src.ready.eq(1),
 
             self.wr_done.eq(self.wr_ctrl.idle & ~self.wr_fifo.source.valid & (self.wr_fifo.level == 0)),
+            self.rd_idle.eq(
+                self.rd_ctrl.idle & ~rd_pipe_valid & (self.rd_fifo.level == 0) & ~self.rd_data.valid
+            ),
             self.dma_err.eq(self.rd_ctrl.err | self.wr_ctrl.err),
         ]
 
@@ -2482,32 +2492,96 @@ class OnChipArenaScratchpad(LiteXModule):
 # Registered 2-Slot 48-Bit DMA Command Skid Buffer -------------------------------------------------
 
 class _CmdSkidBuffer(LiteXModule):
-    """2-register full skid buffer breaking both forward payload/valid and backward ready paths."""
-    def __init__(self, phys_addr_bits: int = PHYS_ADDR_BITS):
-        cmd_layout  = make_dma_cmd_layout(phys_addr_bits)
-        self.clear  = Signal()
-        self.sink   = sink   = stream.Endpoint(cmd_layout)
-        self.source = source = stream.Endpoint(cmd_layout)
+    """2-register full skid buffer breaking both forward payload/valid and backward ready paths.
+
+    Pre-computes a conservative byte span `(source_span, source_span_ovf)` on push so downstream
+    pending-write hazard comparison operates purely on registered FFs with no multiplier on the
+    hazard-compare critical path.
+    """
+    def __init__(
+        self,
+        phys_addr_bits: int  = PHYS_ADDR_BITS,
+        *,
+        beat_shift:     int  = 0,
+        with_beats:     bool = False,
+    ):
+        cmd_layout           = make_dma_cmd_layout(phys_addr_bits)
+        self.clear           = Signal()
+        self.sink            = sink   = stream.Endpoint(cmd_layout)
+        self.source          = source = stream.Endpoint(cmd_layout)
+        self.source_span     = Signal(37)
+        self.source_span_ovf = Signal()
+        self.b1_valid        = Signal()
+        self.b1_onchip       = Signal()
+        if with_beats:
+            self.source_beats = Signal(32)
 
         # # #
 
-        b0_valid  = Signal()
-        b0_first  = Signal(reset_less=True)
-        b0_last   = Signal(reset_less=True)
-        b0_base   = Signal(phys_addr_bits, reset_less=True)
-        b0_rbyte  = Signal(32, reset_less=True)
-        b0_nrows  = Signal(16, reset_less=True)
-        b0_rstr   = Signal(32, reset_less=True)
-        b0_onchip = Signal(reset_less=True)
+        b0_valid    = Signal()
+        b0_first    = Signal(reset_less=True)
+        b0_last     = Signal(reset_less=True)
+        b0_base     = Signal(phys_addr_bits, reset_less=True)
+        b0_rbyte    = Signal(32, reset_less=True)
+        b0_nrows    = Signal(16, reset_less=True)
+        b0_rstr     = Signal(32, reset_less=True)
+        b0_onchip   = Signal(reset_less=True)
+        b0_span     = Signal(37, reset_less=True)
+        b0_span_ovf = Signal(reset_less=True)
 
-        b1_valid  = Signal()
-        b1_first  = Signal(reset_less=True)
-        b1_last   = Signal(reset_less=True)
-        b1_base   = Signal(phys_addr_bits, reset_less=True)
-        b1_rbyte  = Signal(32, reset_less=True)
-        b1_nrows  = Signal(16, reset_less=True)
-        b1_rstr   = Signal(32, reset_less=True)
-        b1_onchip = Signal(reset_less=True)
+        b1_valid    = Signal()
+        b1_first    = Signal(reset_less=True)
+        b1_last     = Signal(reset_less=True)
+        b1_base     = Signal(phys_addr_bits, reset_less=True)
+        b1_rbyte    = Signal(32, reset_less=True)
+        b1_nrows    = Signal(16, reset_less=True)
+        b1_rstr     = Signal(32, reset_less=True)
+        b1_onchip   = Signal(reset_less=True)
+        b1_span     = Signal(37, reset_less=True)
+        b1_span_ovf = Signal(reset_less=True)
+
+        # Stage-0 conservative byte-span pre-computation (registered directly into b0/b1 FFs).
+        # Exact for 1D (`num_rows <= 1`) and 2D with `row_stride < 1 MiB`; larger 2D strides
+        # assert `span_ovf=1` so downstream hazard checking conservatively saturates/drains.
+        in_rows_m1      = Signal(16)
+        in_stride_lo    = Signal(20)
+        in_stride_hi_nz = Signal()
+        in_span_prod    = Signal(36)
+        in_span_2d      = Signal(37)
+        in_span         = Signal(37)
+        in_span_ovf     = Signal()
+        self.comb += [
+            in_rows_m1.eq((sink.num_rows - 1)[:16]),
+            in_stride_lo.eq(sink.row_stride[0:20]),
+            in_stride_hi_nz.eq(sink.row_stride[20:32] != 0),
+            in_span_prod.eq(in_rows_m1 * in_stride_lo),
+            in_span_2d.eq(in_span_prod + sink.row_bytes),
+            in_span.eq(Mux(sink.num_rows > 1, in_span_2d, sink.row_bytes)),
+            in_span_ovf.eq((sink.num_rows > 1) & in_stride_hi_nz),
+        ]
+
+        if with_beats:
+            b0_beats        = Signal(32, reset_less=True)
+            b1_beats        = Signal(32, reset_less=True)
+            rbeats_lo_bits  = max(1, 20 - int(beat_shift))
+            in_rbeats_hi_nz = Signal()
+            in_rbeats_prod  = Signal(16 + rbeats_lo_bits)
+            in_beats        = Signal(32)
+            prod_ovf        = (
+                (in_rbeats_prod[32:] != 0)
+                if (16 + rbeats_lo_bits) > 32
+                else Constant(0, 1)
+            )
+            self.comb += [
+                in_rbeats_hi_nz.eq(sink.row_bytes[20:32] != 0),
+                in_rbeats_prod.eq(sink.num_rows * sink.row_bytes[beat_shift:20]),
+                in_beats.eq(Mux(
+                    sink.num_rows <= 1,
+                    sink.row_bytes[beat_shift:],
+                    Mux(in_rbeats_hi_nz | prod_ovf, Constant(0, 32), in_rbeats_prod[:32]),
+                )),
+                self.source_beats.eq(b0_beats),
+            ]
 
         push = Signal()
         pop  = Signal()
@@ -2521,9 +2595,64 @@ class _CmdSkidBuffer(LiteXModule):
             source.num_rows.eq(b0_nrows),
             source.row_stride.eq(b0_rstr),
             source.onchip.eq(b0_onchip),
+            self.source_span.eq(b0_span),
+            self.source_span_ovf.eq(b0_span_ovf),
+            self.b1_valid.eq(b1_valid),
+            self.b1_onchip.eq(b1_onchip),
             push.eq(sink.valid & ~b1_valid),
             pop.eq(b0_valid & source.ready),
         ]
+
+        def _load_b0_from_sink():
+            stmts = [
+                b0_valid.eq(1),
+                b0_first.eq(sink.first),
+                b0_last.eq(sink.last),
+                b0_base.eq(sink.base),
+                b0_rbyte.eq(sink.row_bytes),
+                b0_nrows.eq(sink.num_rows),
+                b0_rstr.eq(sink.row_stride),
+                b0_onchip.eq(sink.onchip),
+                b0_span.eq(in_span),
+                b0_span_ovf.eq(in_span_ovf),
+            ]
+            if with_beats:
+                stmts.append(b0_beats.eq(in_beats))
+            return stmts
+
+        def _load_b1_from_sink():
+            stmts = [
+                b1_valid.eq(1),
+                b1_first.eq(sink.first),
+                b1_last.eq(sink.last),
+                b1_base.eq(sink.base),
+                b1_rbyte.eq(sink.row_bytes),
+                b1_nrows.eq(sink.num_rows),
+                b1_rstr.eq(sink.row_stride),
+                b1_onchip.eq(sink.onchip),
+                b1_span.eq(in_span),
+                b1_span_ovf.eq(in_span_ovf),
+            ]
+            if with_beats:
+                stmts.append(b1_beats.eq(in_beats))
+            return stmts
+
+        def _shift_b1_to_b0():
+            stmts = [
+                b0_first.eq(b1_first),
+                b0_last.eq(b1_last),
+                b0_base.eq(b1_base),
+                b0_rbyte.eq(b1_rbyte),
+                b0_nrows.eq(b1_nrows),
+                b0_rstr.eq(b1_rstr),
+                b0_onchip.eq(b1_onchip),
+                b0_span.eq(b1_span),
+                b0_span_ovf.eq(b1_span_ovf),
+                b1_valid.eq(0),
+            ]
+            if with_beats:
+                stmts.append(b0_beats.eq(b1_beats))
+            return stmts
 
         self.sync += [
             If(self.clear,
@@ -2531,47 +2660,19 @@ class _CmdSkidBuffer(LiteXModule):
                 b1_valid.eq(0),
             ).Elif(~b0_valid,
                 If(push,
-                    b0_valid.eq(1),
-                    b0_first.eq(sink.first),
-                    b0_last.eq(sink.last),
-                    b0_base.eq(sink.base),
-                    b0_rbyte.eq(sink.row_bytes),
-                    b0_nrows.eq(sink.num_rows),
-                    b0_rstr.eq(sink.row_stride),
-                    b0_onchip.eq(sink.onchip),
+                    *_load_b0_from_sink(),
                 ),
             ).Elif(~b1_valid,
                 If(push & pop,
-                    b0_valid.eq(1),
-                    b0_first.eq(sink.first),
-                    b0_last.eq(sink.last),
-                    b0_base.eq(sink.base),
-                    b0_rbyte.eq(sink.row_bytes),
-                    b0_nrows.eq(sink.num_rows),
-                    b0_rstr.eq(sink.row_stride),
-                    b0_onchip.eq(sink.onchip),
+                    *_load_b0_from_sink(),
                 ).Elif(push & ~pop,
-                    b1_valid.eq(1),
-                    b1_first.eq(sink.first),
-                    b1_last.eq(sink.last),
-                    b1_base.eq(sink.base),
-                    b1_rbyte.eq(sink.row_bytes),
-                    b1_nrows.eq(sink.num_rows),
-                    b1_rstr.eq(sink.row_stride),
-                    b1_onchip.eq(sink.onchip),
+                    *_load_b1_from_sink(),
                 ).Elif(~push & pop,
                     b0_valid.eq(0),
                 ),
             ).Else(
                 If(pop,
-                    b0_first.eq(b1_first),
-                    b0_last.eq(b1_last),
-                    b0_base.eq(b1_base),
-                    b0_rbyte.eq(b1_rbyte),
-                    b0_nrows.eq(b1_nrows),
-                    b0_rstr.eq(b1_rstr),
-                    b0_onchip.eq(b1_onchip),
-                    b1_valid.eq(0),
+                    *_shift_b1_to_b0(),
                 ),
             ),
         ]
@@ -2678,6 +2779,7 @@ class TensorDMA(LiteXModule):
         self.wr_data            = stream.Endpoint([("data", dw)])
         self.wr_done            = Signal()
         self.wr_drained         = Signal()
+        self.rd_idle            = Signal()
         self.busy               = Signal()
         self.ext_wr_drained     = Signal(reset=1)
         self.dma_err            = Signal()
@@ -2688,10 +2790,20 @@ class TensorDMA(LiteXModule):
         self.draining           = Signal()
         self.rd_inflight_beats  = Signal(16)
         self.b_pending          = Signal(16)
+        self.pw_cnt             = Signal(3)
+        self.pw_overflow        = Signal()
 
+        # Registered command skid buffers break VALID/READY paths and pre-compute conservative
+        # byte spans for the hardware pending-write hazard interlock across both ONCHIP and
+        # external-only configurations.
+        beat_shift       = log2_int(dw // 8)
+        self.rd_cmd_skid = rd_skid = _CmdSkidBuffer(phys_addr_bits=phys_addr_bits)
+        self.wr_cmd_skid = wr_skid = _CmdSkidBuffer(
+            phys_addr_bits = phys_addr_bits,
+            beat_shift     = beat_shift,
+            with_beats     = (self.onchip_arena_bytes <= 0),
+        )
         if self.onchip_arena_bytes > 0:
-            self.rd_cmd_skid = rd_skid = _CmdSkidBuffer(phys_addr_bits=phys_addr_bits)
-            self.wr_cmd_skid = wr_skid = _CmdSkidBuffer(phys_addr_bits=phys_addr_bits)
             self.scratchpad  = scratchpad = OnChipArenaScratchpad(
                 dw,
                 self.onchip_arena_bytes,
@@ -2720,51 +2832,209 @@ class TensorDMA(LiteXModule):
             self.busy.eq(dma_pending),
             self.dma_timeout_err.eq(timeout_err_reg),
             self.dma_err.eq(raw_dma_err | timeout_err_reg),
+
+            rd_skid.clear.eq(clr_req | self.dma_err),
+            wr_skid.clear.eq(clr_req | self.dma_err),
+            rd_skid.sink.valid.eq(self.rd_cmd.valid & ~backend.draining),
+            rd_skid.sink.first.eq(self.rd_cmd.first),
+            rd_skid.sink.last.eq(self.rd_cmd.last),
+            rd_skid.sink.base.eq(self.rd_cmd.base),
+            rd_skid.sink.row_bytes.eq(self.rd_cmd.row_bytes),
+            rd_skid.sink.num_rows.eq(self.rd_cmd.num_rows),
+            rd_skid.sink.row_stride.eq(self.rd_cmd.row_stride),
+            rd_skid.sink.onchip.eq(self.rd_cmd.onchip),
+            self.rd_cmd.ready.eq(rd_skid.sink.ready & ~backend.draining),
+
+            wr_skid.sink.valid.eq(self.wr_cmd.valid & ~backend.draining),
+            wr_skid.sink.first.eq(self.wr_cmd.first),
+            wr_skid.sink.last.eq(self.wr_cmd.last),
+            wr_skid.sink.base.eq(self.wr_cmd.base),
+            wr_skid.sink.row_bytes.eq(self.wr_cmd.row_bytes),
+            wr_skid.sink.num_rows.eq(self.wr_cmd.num_rows),
+            wr_skid.sink.row_stride.eq(self.wr_cmd.row_stride),
+            wr_skid.sink.onchip.eq(self.wr_cmd.onchip),
+            self.wr_cmd.ready.eq(wr_skid.sink.ready & ~backend.draining),
         ]
         if hasattr(backend, "b_pending"):
             self.comb += self.b_pending.eq(backend.b_pending)
         if hasattr(backend, "timeout_limit"):
             self.comb += backend.timeout_limit.eq(0)
 
+        rd_cmd_in = rd_skid.source
+        wr_cmd_in = wr_skid.source
+
+        # Hardware Pending-Write Interval Tracker (4 Pure-FF Entries, Zero Memory/BRAM/LUTRAM) ----
+        # Enforces RAW and WAW consistency on external memory across decoupled writebacks while
+        # allowing up to 4 disjoint uncommitted write regions to pipeline with zero stall.
+        n_haz           = 4
+        end_bits        = phys_addr_bits + 1
+        span_sum_bits   = max(phys_addr_bits, 37) + 1
+        cap_end_val     = 1 << phys_addr_bits
+
+        def _make_end_excl(base, span, span_ovf, tag: str):
+            raw_end  = Signal(span_sum_bits, name=f"pw_{tag}_raw_end")
+            end_ovf  = Signal(name=f"pw_{tag}_end_ovf")
+            end_excl = Signal(end_bits, name=f"pw_{tag}_end_excl")
+            self.comb += [
+                raw_end.eq(base + span),
+                end_ovf.eq(span_ovf | (raw_end > Constant(cap_end_val, span_sum_bits))),
+                end_excl.eq(Mux(end_ovf, Constant(cap_end_val, end_bits), raw_end[:end_bits])),
+            ]
+            return end_excl, end_ovf
+
+        rd_end_excl, _          = _make_end_excl(rd_cmd_in.base, rd_skid.source_span, rd_skid.source_span_ovf, "rd")
+        wr_end_excl, wr_end_ovf = _make_end_excl(wr_cmd_in.base, wr_skid.source_span, wr_skid.source_span_ovf, "wr")
+
+        pw_valid    = Array(Signal(name=f"pw_valid_{i}") for i in range(n_haz))
+        pw_base     = Array(Signal(phys_addr_bits, name=f"pw_base_{i}", reset_less=True) for i in range(n_haz))
+        pw_end      = Array(Signal(end_bits, name=f"pw_end_{i}", reset_less=True) for i in range(n_haz))
+        pw_cnt      = Signal(3)
+        pw_full     = Signal()
+        pw_overflow = Signal()
+
+        wr_ext_active   = Signal()
+        ext_wr_idle_all = Signal()
+        ext_wr_cmd_fire = Signal()
+        rd_ovl          = [Signal(name=f"pw_rd_ovl_{i}") for i in range(n_haz)]
+        wr_ovl          = [Signal(name=f"pw_wr_ovl_{i}") for i in range(n_haz)]
+        rd_any_ovl      = Signal()
+        wr_any_ovl      = Signal()
+        rd_skid_wr_ovl  = Signal()
+        wr_skid_rd_haz  = Signal()
+        ext_rd_hazard   = Signal()
+        ext_wr_hazard   = Signal()
+
+        self.comb += [
+            self.pw_cnt.eq(pw_cnt),
+            self.pw_overflow.eq(pw_overflow),
+            pw_full.eq(pw_cnt == n_haz),
+            ext_wr_idle_all.eq(backend.wr_done & ~wr_ext_active),
+            *[
+                rd_ovl[i].eq(pw_valid[i] & (rd_cmd_in.base < pw_end[i]) & (pw_base[i] < rd_end_excl))
+                for i in range(n_haz)
+            ],
+            *[
+                wr_ovl[i].eq(pw_valid[i] & (wr_cmd_in.base < pw_end[i]) & (pw_base[i] < wr_end_excl))
+                for i in range(n_haz)
+            ],
+            rd_any_ovl.eq(rd_ovl[0] | rd_ovl[1] | rd_ovl[2] | rd_ovl[3]),
+            wr_any_ovl.eq(wr_ovl[0] | wr_ovl[1] | wr_ovl[2] | wr_ovl[3]),
+            # Prevent a younger external read from bypassing an older external write queued ahead
+            # of it in `wr_cmd_skid` (`b0` exact overlap/overflow, `b1` conservative hold).
+            rd_skid_wr_ovl.eq((rd_cmd_in.base < wr_end_excl) & (wr_cmd_in.base < rd_end_excl)),
+            wr_skid_rd_haz.eq(
+                (wr_cmd_in.valid & ~wr_cmd_in.onchip & (rd_skid_wr_ovl | wr_end_ovf)) |
+                (wr_skid.b1_valid & ~wr_skid.b1_onchip)
+            ),
+            ext_rd_hazard.eq((~ext_wr_idle_all & (rd_any_ovl | pw_overflow)) | wr_skid_rd_haz),
+            ext_wr_hazard.eq(~ext_wr_idle_all & (wr_any_ovl | pw_full | pw_overflow)),
+        ]
+
+        self.sync += [
+            If(clr_req | self.dma_err,
+                *[pw_valid[i].eq(0) for i in range(n_haz)],
+                pw_cnt.eq(0),
+                pw_overflow.eq(0),
+            ).Elif(ext_wr_idle_all,
+                If(ext_wr_cmd_fire,
+                    pw_valid[0].eq(1),
+                    pw_base[0].eq(wr_cmd_in.base),
+                    pw_end[0].eq(wr_end_excl),
+                    *[pw_valid[i].eq(0) for i in range(1, n_haz)],
+                    pw_cnt.eq(1),
+                    pw_overflow.eq(wr_end_ovf),
+                ).Else(
+                    *[pw_valid[i].eq(0) for i in range(n_haz)],
+                    pw_cnt.eq(0),
+                    pw_overflow.eq(0),
+                ),
+            ).Elif(ext_wr_cmd_fire,
+                If(~pw_full,
+                    pw_valid[pw_cnt[:2]].eq(1),
+                    pw_base[pw_cnt[:2]].eq(wr_cmd_in.base),
+                    pw_end[pw_cnt[:2]].eq(wr_end_excl),
+                    pw_cnt.eq(pw_cnt + 1),
+                    If(wr_end_ovf,
+                        pw_overflow.eq(1),
+                    ),
+                ).Else(
+                    pw_overflow.eq(1),
+                ),
+            ),
+        ]
+
         if self.onchip_arena_bytes <= 0:
             onchip_unavail_err = Signal()
             bad_rd_onchip      = Signal()
             bad_wr_onchip      = Signal()
+            wr_active          = Signal()
+            wr_beats_rem       = Signal(32)
+            wr_data_fire       = Signal()
+            wr_last_beat_done  = Signal()
+            rd_ext_allow       = Signal()
+            wr_ext_allow       = Signal()
 
             self.comb += [
-                bad_rd_onchip.eq(self.rd_cmd.valid & self.rd_cmd.onchip & ~backend.draining),
-                bad_wr_onchip.eq(self.wr_cmd.valid & self.wr_cmd.onchip & ~backend.draining),
+                wr_ext_active.eq(wr_active),
+                bad_rd_onchip.eq(rd_cmd_in.valid & rd_cmd_in.onchip & ~backend.draining),
+                bad_wr_onchip.eq(wr_cmd_in.valid & wr_cmd_in.onchip & ~backend.draining),
 
-                backend.rd_cmd.valid.eq(self.rd_cmd.valid & ~self.rd_cmd.onchip),
-                backend.rd_cmd.first.eq(self.rd_cmd.first),
-                backend.rd_cmd.last.eq(self.rd_cmd.last),
-                backend.rd_cmd.base.eq(self.rd_cmd.base),
-                backend.rd_cmd.row_bytes.eq(self.rd_cmd.row_bytes),
-                backend.rd_cmd.num_rows.eq(self.rd_cmd.num_rows),
-                backend.rd_cmd.row_stride.eq(self.rd_cmd.row_stride),
+                rd_ext_allow.eq(~backend.draining & ~clr_req & ~self.dma_err & ~ext_rd_hazard),
+                backend.rd_cmd.valid.eq(rd_cmd_in.valid & ~rd_cmd_in.onchip & rd_ext_allow),
+                backend.rd_cmd.first.eq(rd_cmd_in.first),
+                backend.rd_cmd.last.eq(rd_cmd_in.last),
+                backend.rd_cmd.base.eq(rd_cmd_in.base),
+                backend.rd_cmd.row_bytes.eq(rd_cmd_in.row_bytes),
+                backend.rd_cmd.num_rows.eq(rd_cmd_in.num_rows),
+                backend.rd_cmd.row_stride.eq(rd_cmd_in.row_stride),
                 backend.rd_cmd.onchip.eq(0),
-                self.rd_cmd.ready.eq(
-                    Mux(self.rd_cmd.onchip, ~backend.draining, backend.rd_cmd.ready)
+                rd_cmd_in.ready.eq(
+                    Mux(rd_cmd_in.onchip, ~backend.draining, backend.rd_cmd.ready & rd_ext_allow)
                 ),
                 backend.rd_data.connect(self.rd_data),
 
-                backend.wr_cmd.valid.eq(self.wr_cmd.valid & ~self.wr_cmd.onchip),
-                backend.wr_cmd.first.eq(self.wr_cmd.first),
-                backend.wr_cmd.last.eq(self.wr_cmd.last),
-                backend.wr_cmd.base.eq(self.wr_cmd.base),
-                backend.wr_cmd.row_bytes.eq(self.wr_cmd.row_bytes),
-                backend.wr_cmd.num_rows.eq(self.wr_cmd.num_rows),
-                backend.wr_cmd.row_stride.eq(self.wr_cmd.row_stride),
-                backend.wr_cmd.onchip.eq(0),
-                self.wr_cmd.ready.eq(
-                    Mux(self.wr_cmd.onchip, ~backend.draining, backend.wr_cmd.ready)
+                wr_ext_allow.eq(
+                    ~backend.draining & ~clr_req & ~self.dma_err & ~wr_active & ~ext_wr_hazard
                 ),
-                self.wr_data.connect(backend.wr_data),
+                backend.wr_cmd.valid.eq(wr_cmd_in.valid & ~wr_cmd_in.onchip & wr_ext_allow),
+                backend.wr_cmd.first.eq(wr_cmd_in.first),
+                backend.wr_cmd.last.eq(wr_cmd_in.last),
+                backend.wr_cmd.base.eq(wr_cmd_in.base),
+                backend.wr_cmd.row_bytes.eq(wr_cmd_in.row_bytes),
+                backend.wr_cmd.num_rows.eq(wr_cmd_in.num_rows),
+                backend.wr_cmd.row_stride.eq(wr_cmd_in.row_stride),
+                backend.wr_cmd.onchip.eq(0),
+                wr_cmd_in.ready.eq(
+                    Mux(wr_cmd_in.onchip, ~backend.draining, backend.wr_cmd.ready & wr_ext_allow)
+                ),
+                ext_wr_cmd_fire.eq(backend.wr_cmd.valid & backend.wr_cmd.ready),
 
-                self.wr_done.eq(backend.wr_done & self.ext_wr_drained),
+                # Gate `wr_data` on `wr_active` so a hazard-stalled younger write never pushes
+                # beats into `backend.wr_fifo` before its `wr_cmd` fires (preventing `wr_done` deadlock).
+                If(wr_active & ~backend.draining,
+                    backend.wr_data.valid.eq(self.wr_data.valid),
+                    backend.wr_data.first.eq(self.wr_data.first),
+                    backend.wr_data.last.eq(self.wr_data.last),
+                    backend.wr_data.data.eq(self.wr_data.data),
+                    self.wr_data.ready.eq(backend.wr_data.ready),
+                ).Else(
+                    backend.wr_data.valid.eq(0),
+                    self.wr_data.ready.eq(0),
+                ),
+                wr_data_fire.eq(self.wr_data.valid & self.wr_data.ready),
+                wr_last_beat_done.eq(
+                    wr_data_fire &
+                    ((wr_beats_rem == 1) | ((wr_beats_rem == 0) & self.wr_data.last))
+                ),
+
+                self.wr_done.eq(
+                    ~wr_skid.source.valid & ~wr_active & backend.wr_done & self.ext_wr_drained
+                ),
+                self.rd_idle.eq(~rd_skid.source.valid & backend.rd_idle),
                 raw_dma_err.eq(backend.dma_err | onchip_unavail_err),
                 dma_pending.eq(
                     self.rd_cmd.valid | self.wr_cmd.valid | self.wr_data.valid |
+                    rd_skid.source.valid | wr_skid.source.valid | wr_active |
                     ~backend.rd_idle | ~self.wr_done | backend.draining
                 ),
             ]
@@ -2774,38 +3044,27 @@ class TensorDMA(LiteXModule):
                 ).Elif(bad_rd_onchip | bad_wr_onchip,
                     onchip_unavail_err.eq(1),
                 ),
+                If(clr_req | self.dma_err,
+                    wr_active.eq(0),
+                    wr_beats_rem.eq(0),
+                ).Elif(ext_wr_cmd_fire,
+                    wr_active.eq(1),
+                    wr_beats_rem.eq(wr_skid.source_beats),
+                ).Elif(wr_last_beat_done,
+                    wr_active.eq(0),
+                    wr_beats_rem.eq(0),
+                ).Elif(wr_data_fire & (wr_beats_rem != 0),
+                    wr_beats_rem.eq(wr_beats_rem - 1),
+                ),
             ]
         else:
-            self.comb += [
-                rd_skid.clear.eq(clr_req | self.dma_err),
-                wr_skid.clear.eq(clr_req | self.dma_err),
-                scratchpad.soft_reset.eq(clr_req),
-                rd_skid.sink.valid.eq(self.rd_cmd.valid & ~backend.draining),
-                rd_skid.sink.first.eq(self.rd_cmd.first),
-                rd_skid.sink.last.eq(self.rd_cmd.last),
-                rd_skid.sink.base.eq(self.rd_cmd.base),
-                rd_skid.sink.row_bytes.eq(self.rd_cmd.row_bytes),
-                rd_skid.sink.num_rows.eq(self.rd_cmd.num_rows),
-                rd_skid.sink.row_stride.eq(self.rd_cmd.row_stride),
-                rd_skid.sink.onchip.eq(self.rd_cmd.onchip),
-                self.rd_cmd.ready.eq(rd_skid.sink.ready & ~backend.draining),
-
-                wr_skid.sink.valid.eq(self.wr_cmd.valid & ~backend.draining),
-                wr_skid.sink.first.eq(self.wr_cmd.first),
-                wr_skid.sink.last.eq(self.wr_cmd.last),
-                wr_skid.sink.base.eq(self.wr_cmd.base),
-                wr_skid.sink.row_bytes.eq(self.wr_cmd.row_bytes),
-                wr_skid.sink.num_rows.eq(self.wr_cmd.num_rows),
-                wr_skid.sink.row_stride.eq(self.wr_cmd.row_stride),
-                wr_skid.sink.onchip.eq(self.wr_cmd.onchip),
-                self.wr_cmd.ready.eq(wr_skid.sink.ready & ~backend.draining),
-            ]
-            rd_cmd_in = rd_skid.source
-            wr_cmd_in = wr_skid.source
+            self.comb += scratchpad.soft_reset.eq(clr_req)
 
             rd_flight_cnt      = Signal(4)
             self.rd_flight_cnt = rd_flight_cnt
             req_rd_onchip      = Signal()
+            onchip_rd_hazard   = Signal()
+            rd_hazard_hold     = Signal()
             rd_can_accept      = Signal()
             rd_cmd_fire        = Signal()
             rd_last_fire       = Signal()
@@ -2826,7 +3085,17 @@ class TensorDMA(LiteXModule):
 
             # Shared Read Command Routing (`cmd.onchip == 1` (`AddrSpaceID=7`) -> `scratchpad`, `0` -> `backend`).
             self.comb += [
+                wr_ext_active.eq(wr_active & ~wr_cur_onchip),
                 req_rd_onchip.eq(rd_cmd_in.onchip),
+                # ONCHIP Scratchpad RAW/WAW Interlock (ADR-0027 §2.3.A): hold ONCHIP reads until
+                # all queued/active ONCHIP writes have committed to synchronous BRAM/URAM.
+                onchip_rd_hazard.eq(~(
+                    scratchpad.wr_done &
+                    ~(wr_active & wr_cur_onchip) &
+                    ~(wr_cmd_in.valid & wr_cmd_in.onchip) &
+                    ~(wr_skid.b1_valid & wr_skid.b1_onchip)
+                )),
+                rd_hazard_hold.eq(Mux(req_rd_onchip, onchip_rd_hazard, ext_rd_hazard)),
 
                 scratchpad.rd_cmd.base.eq(rd_cmd_in.base),
                 scratchpad.rd_cmd.row_bytes.eq(rd_cmd_in.row_bytes),
@@ -2861,7 +3130,8 @@ class TensorDMA(LiteXModule):
 
                 self.comb += [
                     rd_can_accept.eq(
-                        ~backend.draining & ~clr_req & ~self.dma_err & (rd_flight_cnt != 8)
+                        ~backend.draining & ~clr_req & ~self.dma_err &
+                        (rd_flight_cnt != 8) & ~rd_hazard_hold
                     ),
                     rd_head_valid.eq(rd_flight_cnt != 0),
                     rd_head_onchip.eq(rd_tag_slots[rd_tag_rd_ptr]),
@@ -2910,7 +3180,10 @@ class TensorDMA(LiteXModule):
 
                 self.comb += [
                     rd_target_match.eq((rd_flight_cnt == 0) | (req_rd_onchip == rd_cur_onchip)),
-                    rd_can_accept.eq(~backend.draining & rd_target_match & (rd_flight_cnt != 8)),
+                    rd_can_accept.eq(
+                        ~backend.draining & ~clr_req & ~self.dma_err &
+                        rd_target_match & (rd_flight_cnt != 8) & ~rd_hazard_hold
+                    ),
 
                     If(rd_cur_onchip,
                         self.rd_data.valid.eq(scratchpad.rd_data.valid & ~backend.draining),
@@ -2942,11 +3215,13 @@ class TensorDMA(LiteXModule):
                 req_wr_onchip.eq(wr_cmd_in.onchip),
                 wr_can_accept.eq(
                     ~backend.draining &
+                    ~clr_req &
+                    ~self.dma_err &
                     ~wr_active &
                     Mux(
                         req_wr_onchip == wr_cur_onchip,
-                        Constant(1, 1),
-                        Mux(wr_cur_onchip, scratchpad.wr_done, backend.wr_done),
+                        Mux(req_wr_onchip, Constant(1, 1), ~ext_wr_hazard),
+                        Mux(wr_cur_onchip, scratchpad.wr_done & ~ext_wr_hazard, backend.wr_done),
                     )
                 ),
 
@@ -2968,6 +3243,7 @@ class TensorDMA(LiteXModule):
                     wr_can_accept & Mux(req_wr_onchip, scratchpad.wr_cmd.ready, backend.wr_cmd.ready)
                 ),
                 wr_cmd_fire.eq(wr_cmd_in.valid & wr_cmd_in.ready),
+                ext_wr_cmd_fire.eq(wr_cmd_fire & ~req_wr_onchip),
 
                 If(wr_active & wr_cur_onchip & ~backend.draining,
                     scratchpad.wr_data.valid.eq(self.wr_data.valid),
@@ -2994,11 +3270,16 @@ class TensorDMA(LiteXModule):
                     ~wr_skid.source.valid & ~wr_active &
                     backend.wr_done & scratchpad.wr_done & self.ext_wr_drained
                 ),
+                self.rd_idle.eq(
+                    ~rd_skid.source.valid & (rd_flight_cnt == 0) &
+                    backend.rd_idle & scratchpad.rd_idle &
+                    ~scratchpad_rd_fifo_pending & ~scratchpad.rd_data.valid
+                ),
                 raw_dma_err.eq(backend.dma_err | scratchpad.dma_err),
                 dma_pending.eq(
                     self.rd_cmd.valid | self.wr_cmd.valid | self.wr_data.valid |
                     rd_skid.source.valid | (rd_flight_cnt != 0) |
-                    ~backend.rd_idle | ~scratchpad.rd_ctrl.idle |
+                    ~backend.rd_idle | ~scratchpad.rd_idle |
                     scratchpad_rd_fifo_pending | scratchpad.rd_data.valid |
                     ~self.wr_done | backend.draining
                 ),
@@ -3072,4 +3353,6 @@ class TensorDMA(LiteXModule):
             stmts.append(self.timeout_limit.eq(engine.dma_timeout_limit))
         if hasattr(engine, "dma_abort"):
             stmts.append(self.abort.eq(engine.dma_abort))
+        if hasattr(engine, "dma_rd_idle"):
+            stmts.append(engine.dma_rd_idle.eq(self.rd_idle))
         return stmts

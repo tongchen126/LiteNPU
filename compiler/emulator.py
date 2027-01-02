@@ -3513,6 +3513,17 @@ class GoldenTileEmulator:
                         step=step_idx,
                         slot=ly.input2_slot,
                     )
+                if (
+                    ly.op_type in (int(OpType.ELEMWISE_ADD), int(OpType.ELEMWISE_MUL))
+                    and (ly.flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+                    and (ly.flags & int(LayerFlags.BROADCAST_IN2)) == 0
+                ):
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"Step {step_idx} binds external INPUT2 slot {ly.input2_slot} as tile-blocked view",
+                        step=step_idx,
+                        slot=ly.input2_slot,
+                    )
             if ly.output_slot in output_slots:
                 if ly.out_onchip:
                     _v6_fail(
@@ -5304,6 +5315,7 @@ class GoldenTileEmulator:
             m_rows = layer.out_h * layer.out_w
             bcast = (LayerFlags.BROADCAST_IN2 in flags)
             fused_lut = (LayerFlags.FUSED_LUT in flags)
+            tb_mode = (LayerFlags.TILE_BLOCKED_IN in flags) and (LayerFlags.TILE_BLOCKED_OUT in flags) and (not bcast)
             in1_u8 = (layer.in_dtype == int(DType.UINT8))
             in2_u8 = bool(layer.reserved5 & SUBFLAG_IN2_UINT8) or (layer.w_dtype == int(DType.UINT8))
             pre_u8 = (
@@ -5311,8 +5323,13 @@ class GoldenTileEmulator:
                 if fused_lut else (layer.out_dtype_code == int(DType.UINT8))
             )
 
-            x1_u8 = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, layer.out_c, s1_str, np.uint8)
-            x2_u8 = _read_rows_2d(in2_mem, layer.in2_arena_off, 1 if bcast else m_rows, layer.out_c, s2_str, np.uint8)
+            if tb_mode:
+                tb_bytes = align_up(m_rows, self.tile_m) * align_up(layer.out_c, self.tile_n)
+                x1_u8 = _read_rows_2d(in_mem, layer.in_arena_off, 1, tb_bytes, tb_bytes, np.uint8)
+                x2_u8 = _read_rows_2d(in2_mem, layer.in2_arena_off, 1, tb_bytes, tb_bytes, np.uint8)
+            else:
+                x1_u8 = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, layer.out_c, s1_str, np.uint8)
+                x2_u8 = _read_rows_2d(in2_mem, layer.in2_arena_off, 1 if bcast else m_rows, layer.out_c, s2_str, np.uint8)
             s1_s8 = ((x1_u8 ^ 0x80).view(np.int8) if in1_u8 else x1_u8.view(np.int8)).astype(np.int64)
             s2_s8 = ((x2_u8 ^ 0x80).view(np.int8) if in2_u8 else x2_u8.view(np.int8)).astype(np.int64)
 
@@ -5336,12 +5353,13 @@ class GoldenTileEmulator:
                 out_b = lut_arr[pre_b]
             else:
                 out_b = pre_b
-            _write_rows_2d(out_mem, layer.out_arena_off, out_b, dst_str)
+            _write_rows_2d(out_mem, layer.out_arena_off, out_b, tb_bytes if tb_mode else dst_str)
 
         elif op == OpType.ELEMWISE_MUL:
             m_rows = layer.out_h * layer.out_w
             bcast = (LayerFlags.BROADCAST_IN2 in flags)
             fused_lut = (LayerFlags.FUSED_LUT in flags)
+            tb_mode = (LayerFlags.TILE_BLOCKED_IN in flags) and (LayerFlags.TILE_BLOCKED_OUT in flags) and (not bcast)
             in1_dt = _np_dt(layer.in_dtype)
             in2_u8 = bool(layer.reserved5 & SUBFLAG_IN2_UINT8) or (layer.w_dtype == int(DType.UINT8))
             in2_dt = np.dtype(np.uint8 if in2_u8 else np.int8)
@@ -5350,8 +5368,13 @@ class GoldenTileEmulator:
                 if fused_lut else (layer.out_dtype_code == int(DType.UINT8))
             )
 
-            x1 = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, layer.out_c, s1_str, in1_dt).astype(np.int32)
-            x2 = _read_rows_2d(in2_mem, layer.in2_arena_off, 1 if bcast else m_rows, layer.out_c, s2_str, in2_dt).astype(np.int32)
+            if tb_mode:
+                tb_bytes = align_up(m_rows, self.tile_m) * align_up(layer.out_c, self.tile_n)
+                x1 = _read_rows_2d(in_mem, layer.in_arena_off, 1, tb_bytes, tb_bytes, in1_dt).astype(np.int32)
+                x2 = _read_rows_2d(in2_mem, layer.in2_arena_off, 1, tb_bytes, tb_bytes, in2_dt).astype(np.int32)
+            else:
+                x1 = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, layer.out_c, s1_str, in1_dt).astype(np.int32)
+                x2 = _read_rows_2d(in2_mem, layer.in2_arena_off, 1 if bcast else m_rows, layer.out_c, s2_str, in2_dt).astype(np.int32)
             zp1 = layer.in_zp_val
             zp2 = (layer.reserved2 & 0xFF) if in2_u8 else (
                 (layer.reserved2 & 0xFF) - 256 if (layer.reserved2 & 0xFF) >= 128 else (layer.reserved2 & 0xFF)
@@ -5374,13 +5397,19 @@ class GoldenTileEmulator:
                 out_b = lut_arr[pre_b]
             else:
                 out_b = pre_b
-            _write_rows_2d(out_mem, layer.out_arena_off, out_b, dst_str)
+            _write_rows_2d(out_mem, layer.out_arena_off, out_b, tb_bytes if tb_mode else dst_str)
 
         elif op == OpType.LUT_ACT:
             m_rows = layer.out_h * layer.out_w
-            x_u8 = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, layer.out_c, s1_str, np.uint8)
+            tb_mode = (LayerFlags.TILE_BLOCKED_IN in flags) and (LayerFlags.TILE_BLOCKED_OUT in flags)
             lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=layer.epilogue_pkg_off)
-            _write_rows_2d(out_mem, layer.out_arena_off, lut_arr[x_u8], dst_str)
+            if tb_mode:
+                tb_bytes = align_up(m_rows, self.tile_m) * align_up(layer.out_c, self.tile_n)
+                x_u8 = _read_rows_2d(in_mem, layer.in_arena_off, 1, tb_bytes, tb_bytes, np.uint8)
+                _write_rows_2d(out_mem, layer.out_arena_off, lut_arr[x_u8], tb_bytes)
+            else:
+                x_u8 = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, layer.out_c, s1_str, np.uint8)
+                _write_rows_2d(out_mem, layer.out_arena_off, lut_arr[x_u8], dst_str)
 
         elif op == OpType.CONCAT:
             in_rows = layer.in_h * layer.in_w

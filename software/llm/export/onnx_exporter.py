@@ -83,13 +83,17 @@ from litenpu.software.llm.common.quant_compile import (
 from litenpu.software.llm.common.tokenizer import load_hf_tokenizer
 from litenpu.software.llm.export.base import (
     BaseLlmExporter,
+    LmHeadOffloadDecision,
     LlmExportOptions,
     attach_optional_manifest_fields,
     build_hw_geometry_dict,
     copy_bundle_metadata_files,
+    decide_lm_head_offload,
     emit_llm_ep_context_model,
     emit_llm_ep_context_node,
     emit_portable_genai_config,
+    estimate_w4_lm_head_weight_bytes,
+    read_hw_bandwidth_metadata,
     write_llm_manifest,
 )
 from litenpu.software.llm.model.config import LlmConfig, resolve_text_config
@@ -2152,6 +2156,9 @@ def rewrite_onnx_llm_bundle(
     repo_id: str | None = None,
     parallel_profile: str | None = None,
     num_cores: int | None = None,
+    dma_num_ports: int | None = None,
+    npu_clk_hz: float | None = None,
+    measured_bw_gbps: float | None = None,
     hw_dir: Path | str | None = None,
     policy_path: Path | str | None = None,
     output_format: str = "custom_op",
@@ -2201,8 +2208,11 @@ def rewrite_onnx_llm_bundle(
     eff_cores = par_prof.num_cores
     shard_target = par_prof.tensor_shard_max_shards if par_prof.tensor_shard_enabled else 1
 
-    if lm_head_dtype not in ("keep", "w4"):
-        raise ValueError(f"Unsupported lm_head_dtype={lm_head_dtype!r}; expected 'keep' or 'w4'.")
+    lm_head_norm = str(lm_head_dtype).strip().lower()
+    if lm_head_norm not in ("keep", "w4", "auto"):
+        raise ValueError(
+            f"Unsupported lm_head_dtype={lm_head_dtype!r}; expected 'keep', 'w4', or 'auto'."
+        )
 
     candidates, lm_head_cands = _scan_linear_candidates(
         model_proto.graph,
@@ -2211,6 +2221,81 @@ def rewrite_onnx_llm_bundle(
         max_offload_out_features=max_offload_out_features,
         default_block_size=eff_target_bs,
     )
+    lm_head_offload_decision: LmHeadOffloadDecision | None = None
+    if lm_head_norm == "auto":
+        bw_meta = read_hw_bandwidth_metadata(hw_dir)
+        eff_ports = int(dma_num_ports) if dma_num_ports is not None else int(bw_meta["dma_num_ports"])
+        eff_clk = float(npu_clk_hz) if npu_clk_hz is not None else bw_meta["npu_clk_hz"]
+        eff_meas_bw = (
+            float(measured_bw_gbps)
+            if measured_bw_gbps is not None
+            else bw_meta["measured_bw_gbps"]
+        )
+        eligible_lm = (
+            lm_head_cands[0]
+            if (
+                len(lm_head_cands) == 1
+                and not (lm_head_cands[0].bias_name is not None and lm_head_cands[0].bias_f32 is None)
+            )
+            else None
+        )
+        est_decoder_vram = sum(
+            estimate_w4_lm_head_weight_bytes(c.n_dim, c.k_dim, eff_target_bs)
+            for c in candidates
+        )
+        if eligible_lm is None:
+            fallback_w = estimate_w4_lm_head_weight_bytes(
+                max(1, int(llm_cfg.vocab_size)),
+                max(1, int(llm_cfg.hidden_size)),
+                eff_target_bs,
+            )
+            base_dec = decide_lm_head_offload(
+                hw_cfg,
+                fallback_w,
+                host_dtype="keep",
+                num_cores=eff_cores,
+                dma_num_ports=eff_ports,
+                npu_clk_hz=eff_clk,
+                decoder_vram_bytes=est_decoder_vram,
+                measured_bw_gbps=eff_meas_bw,
+            )
+            lm_head_offload_decision = LmHeadOffloadDecision(
+                offload_to_npu=False,
+                resolved_dtype="keep",
+                est_port_bw_gbps=base_dec.est_port_bw_gbps,
+                est_eff_bw_gbps=base_dec.est_eff_bw_gbps,
+                est_npu_ms=base_dec.est_npu_ms,
+                est_host_ms=base_dec.est_host_ms,
+                reason="no_eligible_lm_head_candidate",
+                weight_bytes=base_dec.weight_bytes,
+                host_weight_bytes=base_dec.host_weight_bytes,
+                decoder_vram_bytes=base_dec.decoder_vram_bytes,
+                vram_bytes=base_dec.vram_bytes,
+                vram_cap_bytes=base_dec.vram_cap_bytes,
+                vram_fits=base_dec.vram_fits,
+                num_cores=base_dec.num_cores,
+                dma_num_ports=base_dec.dma_num_ports,
+                dma_bus_width=base_dec.dma_bus_width,
+                npu_clk_hz=base_dec.npu_clk_hz,
+                measured_bw_override=base_dec.measured_bw_override,
+            )
+        else:
+            lm_w4_bytes = estimate_w4_lm_head_weight_bytes(
+                eligible_lm.n_dim, eligible_lm.k_dim, eff_target_bs
+            )
+            lm_head_offload_decision = decide_lm_head_offload(
+                hw_cfg,
+                lm_w4_bytes,
+                host_dtype="keep",
+                num_cores=eff_cores,
+                dma_num_ports=eff_ports,
+                npu_clk_hz=eff_clk,
+                decoder_vram_bytes=est_decoder_vram,
+                measured_bw_gbps=eff_meas_bw,
+            )
+        lm_head_dtype = lm_head_offload_decision.resolved_dtype
+    else:
+        lm_head_dtype = lm_head_norm
     lm_head_cand: _LinearCandidate | None = None
     if lm_head_dtype == "w4":
         if len(lm_head_cands) > 1:
@@ -2734,6 +2819,7 @@ def rewrite_onnx_llm_bundle(
     attach_optional_manifest_fields(
         manifest,
         lm_head_slice_note=lm_head_slice_note,
+        lm_head_offload_decision=lm_head_offload_decision,
         resolved_tiers=resolved_tiers,
         enable_wrapper_fusion=enable_wrapper_fusion,
         wrapper_fusion_stats=wrapper_fusion_stats,
@@ -2842,6 +2928,9 @@ class OnnxRewriteExporter(BaseLlmExporter):
             repo_id=opts.repo_id,
             parallel_profile=opts.parallel_profile,
             num_cores=opts.num_cores,
+            dma_num_ports=opts.dma_num_ports,
+            npu_clk_hz=opts.npu_clk_hz,
+            measured_bw_gbps=opts.measured_bw_gbps,
             hw_dir=opts.hw_dir,
             policy_path=opts.policy_path,
             output_format=opts.output_format,

@@ -535,6 +535,9 @@ def _hw_output_physical_layout(
     if op in (int(OpType.ELEMWISE_ADD), int(OpType.ELEMWISE_MUL)):
         m_rows = int(desc.out_h) * int(desc.out_w)
         bcast = (flags & int(LayerFlags.BROADCAST_IN2)) != 0
+        if (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0:
+            span = _tile_blocked_bytes_for(m_rows, out_c, tm, tn)
+            return None, int(span)
         flat = ((int(desc.reserved5) & int(SUBFLAG_FLAT_STREAM)) != 0) or (
             (not bcast)
             and (flags & (
@@ -556,6 +559,9 @@ def _hw_output_physical_layout(
 
     if op == int(OpType.LUT_ACT):
         m_rows = int(desc.out_h) * int(desc.out_w)
+        if (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0:
+            span = _tile_blocked_bytes_for(m_rows, out_c, tm, tn)
+            return None, int(span)
         flat = ((int(desc.reserved5) & int(SUBFLAG_FLAT_STREAM)) != 0) or (
             (flags & (
                 int(LayerFlags.STRIDED_IN) | int(LayerFlags.STRIDED_OUT)
@@ -980,6 +986,12 @@ def _reconstruct_placement_for_lowered(
                 strided_roots.add(r1)
             if int(desc.reserved0) & int(R0_PAD64_IN2):
                 pad64_roots.add(r1)
+            if (
+                op_i in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL)
+                and (fl & int(LayerFlags.TILE_BLOCKED_IN)) != 0
+                and (fl & int(LayerFlags.BROADCAST_IN2)) == 0
+            ):
+                tile_blocked_roots.add(r1)
         ro = resolve_alias_root(alias_parent, out_nm)
         if fl & int(LayerFlags.STRIDED_OUT):
             strided_roots.add(ro)
@@ -1140,6 +1152,24 @@ def _validate_and_bind_activation_placement(
                     "in ActivationPlacementPlan.tile_blocked_roots.",
                     code="TILE_BLOCKED_POLICY_MISMATCH",
                 )
+            if (
+                len(in_nms) >= 2
+                and info["op"] in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL)
+                and (l_fl & int(LayerFlags.BROADCAST_IN2)) == 0
+            ):
+                r1 = resolve_alias_root(alias_parent, str(in_nms[1]))
+                if r1 in in_roots or r1 in out_roots or r1 in state_io_roots:
+                    raise LayoutNormalizeError(
+                        f"Layer '{info['layer'].name}' binds external graph-IO/STATE_INOUT root '{r1}' "
+                        "on input2 with TILE_BLOCKED_IN.",
+                        code="EXTERNAL_IO_TILE_BLOCKED_FORBIDDEN",
+                    )
+                if r1 not in placement.tile_blocked_roots:
+                    raise LayoutNormalizeError(
+                        f"Layer '{info['layer'].name}' sets TILE_BLOCKED_IN on input2 root '{r1}' "
+                        "not enabled in ActivationPlacementPlan.tile_blocked_roots.",
+                        code="TILE_BLOCKED_POLICY_MISMATCH",
+                    )
         if (l_fl & int(LayerFlags.TILE_BLOCKED_OUT)) != 0:
             ro = resolve_alias_root(alias_parent, str(info["output_name"]))
             if ro in in_roots or ro in out_roots or ro in state_io_roots:
@@ -1720,7 +1750,11 @@ def layout_normalize_full(
                 elif port == 1:
                     strided = bool(int(desc.reserved5) & int(SUBFLAG_STRIDED_IN2))
                     pad64 = bool(int(desc.reserved0) & int(R0_PAD64_IN2))
-                    tile_blocked = False
+                    tile_blocked = (
+                        op in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL)
+                        and bool(flags & int(LayerFlags.TILE_BLOCKED_IN))
+                        and not bool(flags & int(LayerFlags.BROADCAST_IN2))
+                    )
                     if op == OpType.BATCHED_MATMUL:
                         t2 = graph_ir.tensors.get(nm)
                         base_cols = int(t2.shape_nhwc[2]) if t2 is not None else max(1, int(desc.in_c))

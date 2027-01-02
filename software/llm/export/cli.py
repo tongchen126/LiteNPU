@@ -234,12 +234,13 @@ def build_export_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--lm-head-dtype",
-        choices=("fp16", "keep", "w4"),
+        choices=("fp16", "keep", "w4", "auto"),
         default=None,
         help=(
-            "LM head mode: fp16/w4 for --from-hf (default: fp16; w4 compiles a pure-HW W4A8 NPU "
-            "`lm_head` island with calibrated per-token unit output scaling), keep/w4 for --from-onnx "
-            "(default: keep; w4 offloads dense or existing MatMulNBits LM head to NPU)."
+            "LM head mode: fp16/w4/auto for --from-hf (default: fp16; w4 compiles a pure-HW W4A8 NPU "
+            "`lm_head` island with calibrated per-token unit output scaling), keep/w4/auto for --from-onnx "
+            "(default: keep; w4 offloads dense or existing MatMulNBits LM head to NPU; auto selects "
+            "NPU w4 vs host CPU quantitatively from DMA width, port count, clock, cores, and VRAM headroom)."
         ),
     )
     p.add_argument(

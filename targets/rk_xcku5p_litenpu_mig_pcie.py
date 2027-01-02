@@ -217,9 +217,14 @@ class LiteNPUPCIeSoC(SoCCore):
             raise ValueError(
                 f"Unsupported engine_num_slots={engine_num_slots}; expected integer in (2, 3, 4)."
             )
-        if isinstance(engine_prefetch_depth, bool) or int(engine_prefetch_depth) not in (1, 2):
+        if isinstance(engine_prefetch_depth, bool) or int(engine_prefetch_depth) not in (1, 2, 3, 4):
             raise ValueError(
-                f"Unsupported engine_prefetch_depth={engine_prefetch_depth}; expected integer in (1, 2)."
+                f"Unsupported engine_prefetch_depth={engine_prefetch_depth}; expected integer in (1, 2, 3, 4)."
+            )
+        if int(engine_prefetch_depth) > int(engine_num_slots):
+            raise ValueError(
+                f"Unsupported engine_prefetch_depth={engine_prefetch_depth} > engine_num_slots={engine_num_slots}; "
+                "expected 1 <= engine_prefetch_depth <= engine_num_slots."
             )
         if not isinstance(dma_pipelined_issue, bool):
             raise ValueError(
@@ -680,7 +685,7 @@ def main():
     parser.add_target_argument("--mig-max-outstanding-reads",  default=8, type=int,                                         help="MIGAXIAdapter max in-flight reads per tracked ID (1..16; default 8).")
     parser.add_target_argument("--mig-max-outstanding-writes", default=4, type=int,                                         help="MIGAXIAdapter max in-flight writes per tracked ID (1..16; default 4).")
     parser.add_target_argument("--engine-num-slots",           default=3, type=int, choices=[2, 3, 4],                      help="TileEngine K-tile buffer slots (2=legacy, 3=Build-B default, 4=quad; 0 extra RAMB36 on 32x32x32@256b).")
-    parser.add_target_argument("--engine-prefetch-depth",      default=2, type=int, choices=[1, 2],                         help="TileEngine dense-GEMM cross-K prefetch depth (1=legacy fallback, 2=Build-B default).")
+    parser.add_target_argument("--engine-prefetch-depth",      default=2, type=int, choices=[1, 2, 3, 4],                   help="TileEngine dense-GEMM cross-K prefetch depth (1=legacy fallback, 2=default, 3..4=multi-K; <= engine-num-slots).")
     parser.add_target_argument("--dma-pipelined-issue",        action="store_true",  dest="dma_pipelined_issue",            help="Enable TensorDMAAXI pipelined AR/AW/W command issue (Build-B default).")
     parser.add_target_argument("--no-dma-pipelined-issue",     action="store_false", dest="dma_pipelined_issue",            help="Disable TensorDMAAXI pipelined command issue (Build-A single-issue FSM rollback).")
     parser.add_target_argument("--dma-coalesce-rows",          action="store_true",  dest="dma_coalesce_rows",              help="Enable TensorDMAAXI contiguous cross-row burst coalescing (Build-B default).")

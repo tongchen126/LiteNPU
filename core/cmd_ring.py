@@ -93,12 +93,14 @@ class CommandRing(LiteXModule):
 
         # `TileEngine` Handshake Inputs.
         self.engine_busy    = Signal()
+        self.engine_rd_idle = Signal()
         self.engine_dma_err = Signal()
         self.engine_cfg_err = Signal()
         self.engine_stall   = Signal()
         self.dma_err_in     = Signal()
 
-        # Descriptor Burst-Fetch Read Stream (active strictly when `self.fetching == 1` and `~engine_busy`).
+        # Descriptor Burst-Fetch Read Stream (active strictly when `self.fetching == 1` and
+        # mutually exclusive with `TileEngine` reads via `engine_rd_idle` + `~fetch_busy` gate).
         self.fetching = Signal()
         self.rd_cmd   = stream.Endpoint(make_dma_cmd_layout(addr_bits), name="cmdq_rd_cmd")
         self.rd_data  = stream.Endpoint([("data", dma_bus_width)], name="cmdq_rd_data")
@@ -154,9 +156,10 @@ class CommandRing(LiteXModule):
         rd_desc_ptr    = Signal(ptr_bits)
         rd_beat_idx    = Signal(beat_bits)
         cap_beat_idx   = Signal(beat_bits)
-        stg_cap_en     = Signal()
-        desc_level     = Signal(lvl_bits)
-        inc_fifo_desc  = Signal()
+        stg_cap_en      = Signal()
+        desc_level      = Signal(lvl_bits)
+        self.desc_level = desc_level
+        inc_fifo_desc   = Signal()
         pop_fifo_desc  = Signal()
         reset_fifo     = Signal()
         consume_staged = Signal()
@@ -506,10 +509,56 @@ class CommandRing(LiteXModule):
         self.ring_fsm = ring_fsm = ResetInserter()(FSM(reset_state="IDLE"))
         self.comb += ring_fsm.reset.eq(clr_all)
 
+        self.fetch_fsm = fetch_fsm = ResetInserter()(FSM(reset_state="FETCH_IDLE"))
+        self.comb += fetch_fsm.reset.eq(clr_all)
+
+        fetch_busy      = Signal()
+        fetch_is_bg     = Signal()
+        fg_fetch_req    = Signal()
+        free_slots      = Signal(lvl_bits)
+        bg_fetch_window = Signal()
+        bg_fetch_cond   = Signal()
+
         halt_err_pulse     = Signal()
         halt_use_next_rptr = Signal()
         halt_dma_err       = Signal()
         halt_cfg_err       = Signal()
+
+        fetch_halt_err     = Signal()
+        fetch_halt_dma     = Signal()
+        fetch_halt_cfg     = Signal()
+
+        any_err_halt       = Signal()
+        any_err_dma        = Signal()
+        any_err_cfg        = Signal()
+
+        self.comb += [
+            # Purely registered fetch-busy predicate (zero combinational dependency on
+            # `engine_rd_idle`, `bg_fetch_cond`, `fg_fetch_req`, or error pulses).
+            fetch_busy.eq(~fetch_fsm.ongoing("FETCH_IDLE") | fetching_reg),
+            free_slots.eq(ring_depth - desc_level),
+            bg_fetch_window.eq(
+                (ring_fsm.ongoing("WAIT_TILE") & self.engine_busy) |
+                ring_fsm.ongoing("WAIT_FENCE_DRAIN") |
+                ring_fsm.ongoing("WAIT_SET_BASE_DRAIN")
+            ),
+            bg_fetch_cond.eq(
+                busy_reg &
+                ~err_reg &
+                ~fetching_reg &
+                ~clr_all &
+                ~self.dma_draining &
+                ~reset_fifo &
+                bg_fetch_window &
+                self.engine_rd_idle &
+                (desc_level <= (ring_depth // 2)) &
+                (free_slots != 0) &
+                (self.wptr != fptr_reg)
+            ),
+            any_err_halt.eq(halt_err_pulse | fetch_halt_err),
+            any_err_dma.eq(Mux(fetch_halt_err, fetch_halt_dma, halt_dma_err)),
+            any_err_cfg.eq(Mux(fetch_halt_err, fetch_halt_cfg, halt_cfg_err)),
+        ]
 
         def _halt_on_error(use_next_rptr: bool, is_dma_err, is_cfg_err):
             return [
@@ -518,9 +567,18 @@ class CommandRing(LiteXModule):
                 *([halt_use_next_rptr.eq(1)] if use_next_rptr else []),
                 halt_dma_err.eq(is_dma_err),
                 halt_cfg_err.eq(is_cfg_err),
-                NextValue(fetching_reg, 0),
-                NextValue(busy_reg,     0),
+                NextValue(busy_reg, 0),
                 NextState("IDLE"),
+            ]
+
+        def _fetch_halt_on_error(is_dma_err, is_cfg_err):
+            return [
+                fetch_halt_err.eq(1),
+                fetch_halt_dma.eq(is_dma_err),
+                fetch_halt_cfg.eq(is_cfg_err),
+                NextValue(fetching_reg, 0),
+                NextValue(burst_budget, 0),
+                NextState("FETCH_IDLE"),
             ]
 
         def _prep_capture_stmts(preserve_bad: bool = False):
@@ -532,8 +590,8 @@ class CommandRing(LiteXModule):
                 NextValue(prep_tw_low,    to_wrap[0:lvl_bits]),
                 NextValue(prep_tw_hi_nz,  to_wrap[lvl_bits:17] != 0),
                 # A recapture after a mid-prep geometry change must retain errors already
-                # observed at PREP_FETCH (the baseline latches prep_cfg_bad/prep_dma_bad from
-                # PREP_FETCH and ORs them with live PREP_CHUNK checks).
+                # observed at FETCH_PREP (the baseline latches prep_cfg_bad/prep_dma_bad from
+                # FETCH_PREP and ORs them with live FETCH_CHUNK checks).
                 NextValue(prep_cfg_bad,   (prep_cfg_bad | cfg_bad_c) if preserve_bad else cfg_bad_c),
                 NextValue(prep_dma_bad,   (prep_dma_bad | dma_bad_c) if preserve_bad else dma_bad_c),
                 NextValue(prep_sum_lo,    fetch_sum_lo_c),
@@ -546,6 +604,128 @@ class CommandRing(LiteXModule):
                 ]
             return stmts
 
+        # ------------------------------------------------------------------------------------------
+        # 2A. Decoupled Descriptor Fetch FSM (`fetch_fsm`): Foreground Empty & Low-Watermark Refill
+        # ------------------------------------------------------------------------------------------
+        is_last_beat_c = Signal()
+        self.comb += is_last_beat_c.eq(fetch_beat_cnt == cur_chunk_last_beat)
+
+        fetch_fsm.act("FETCH_IDLE",
+            NextValue(fetching_reg, 0),
+            If(~clr_all & ~err_reg,
+                If(fg_fetch_req,
+                    NextValue(fetch_is_bg,  0),
+                    NextValue(burst_budget, ring_depth),
+                    NextState("FETCH_PREP"),
+                ).Elif(bg_fetch_cond,
+                    NextValue(fetch_is_bg,  1),
+                    NextValue(burst_budget, free_slots),
+                    NextState("FETCH_PREP"),
+                ),
+            ),
+        )
+
+        fetch_fsm.act("FETCH_PREP",
+            If(err_reg | reset_fifo,
+                NextValue(fetching_reg, 0),
+                NextState("FETCH_IDLE"),
+            ).Elif(fetch_is_bg & (~self.engine_rd_idle | self.dma_draining),
+                NextValue(fetching_reg, 0),
+                NextState("FETCH_IDLE"),
+            ).Else(
+                *_prep_capture_stmts(),
+                NextState("FETCH_CHUNK"),
+            ),
+        )
+
+        fetch_fsm.act("FETCH_CHUNK",
+            # Evaluate freshness and latched errors before background cancel so `fetch_halt_err`
+            # never depends combinationally on `self.engine_rd_idle` or `halt_err_pulse`.
+            If(err_reg | reset_fifo,
+                NextValue(fetching_reg, 0),
+                NextState("FETCH_IDLE"),
+            ).Elif(~geo_fresh,
+                *_prep_capture_stmts(preserve_bad=True),
+                NextState("FETCH_CHUNK"),
+            ).Elif(prep_cfg_bad,
+                *_fetch_halt_on_error(0, 1),
+            ).Elif(prep_dma_bad,
+                *_fetch_halt_on_error(1, 0),
+            ).Elif(chunk_zero_c | (fetch_is_bg & (~self.engine_rd_idle | self.dma_draining)),
+                NextValue(fetching_reg, 0),
+                NextState("FETCH_IDLE"),
+            ).Else(
+                NextValue(fetch_addr,          fetch_addr_c),
+                NextValue(fetch_addr_ovf,      fetch_addr_ovf_c),
+                NextValue(cur_chunk_descs,     chunk_descs_c),
+                NextValue(cur_chunk_beats,     chunk_beats_c),
+                NextValue(cur_chunk_bytes,     chunk_bytes_c),
+                NextValue(cur_chunk_last_beat, chunk_last_beat_c),
+                NextValue(fptr_after_fetch_r,  (fptr_reg + chunk_descs_c)[:32]),
+                NextValue(wr_beat_idx,         0),
+                NextValue(fetch_beat_cnt,      0),
+                NextValue(fetching_reg,        1),
+                NextState("FETCH_ISSUE"),
+            ),
+        )
+
+        fetch_fsm.act("FETCH_ISSUE",
+            If(err_reg,
+                NextValue(fetching_reg, 0),
+                NextState("FETCH_IDLE"),
+            ).Else(
+                *drive_dma_cmd_1d(self.rd_cmd, fetch_addr, cur_chunk_bytes),
+                If(self.dma_err_in | fetch_addr_ovf,
+                    *_fetch_halt_on_error(1, 0),
+                ).Elif(self.rd_cmd.ready,
+                    NextState("FETCH_WAIT"),
+                ),
+            ),
+        )
+
+        fetch_fsm.act("FETCH_WAIT",
+            # Non-last beats handshake every cycle; the last beat waits for fresh geometry flags
+            # (normally fresh already -> +0 cycles) so error/wrap decisions use registered flags.
+            self.rd_data.ready.eq(~is_last_beat_c | geo_fresh),
+            If(err_reg,
+                NextValue(fetching_reg, 0),
+                NextState("FETCH_IDLE"),
+            ).Elif(self.dma_err_in,
+                *_fetch_halt_on_error(1, 0),
+            ).Elif(self.rd_data.valid & (~is_last_beat_c | geo_fresh),
+                wr_port.we.eq(1),
+                If(wr_beat_idx == (beats_per_desc - 1),
+                    inc_fifo_desc.eq(1),
+                    NextValue(wr_beat_idx, 0),
+                    NextValue(wr_desc_ptr, wr_desc_ptr + 1),
+                ).Else(
+                    NextValue(wr_beat_idx, wr_beat_idx + 1),
+                ),
+                If(is_last_beat_c,
+                    NextValue(fetching_reg, 0),
+                    NextValue(fptr_reg,     fptr_after_fetch_r),
+                    If((~geo_order_ok_r) | geo_pend_ovf_r | (~geo_fetch_ok_r),
+                        *_fetch_halt_on_error(0, 1),
+                    ).Elif(
+                        (self.wptr != fptr_after_fetch_r) &
+                        (burst_budget > cur_chunk_descs) &
+                        (~fetch_is_bg | (self.engine_rd_idle & ~ring_fsm.ongoing("DISPATCH") & ~self.dma_draining)),
+                        # Ring wrap-around continuation: immediately prefetch wrapped head from `ring_base + 0`!
+                        NextValue(burst_budget, burst_budget - cur_chunk_descs),
+                        NextState("FETCH_PREP"),
+                    ).Else(
+                        NextValue(burst_budget, 0),
+                        NextState("FETCH_IDLE"),
+                    ),
+                ).Else(
+                    NextValue(fetch_beat_cnt, fetch_beat_cnt + 1),
+                ),
+            ),
+        )
+
+        # ------------------------------------------------------------------------------------------
+        # 2B. Streaming Dispatch, Retirement & Write-Drain Barrier FSM (`ring_fsm`)
+        # ------------------------------------------------------------------------------------------
         def _retire_and_advance(allow_back_to_back_staged: bool):
             """Retire `rptr_reg -> rptr_plus1_reg`, emit fence if `act_irq_fence`, and pick next state."""
             post_check_branches = []
@@ -556,36 +736,40 @@ class CommandRing(LiteXModule):
                         latch_active.eq(1),
                         consume_staged.eq(1),
                         NextState("DISPATCH"),
-                    ).Elif(desc_level != 0,
+                    ).Elif((desc_level != 0) | fetch_busy,
                         NextState("WAIT_STAGED"),
                     ).Elif(self.wptr != fptr_reg,
                         If(geo_base_bad_r,
                             *_halt_on_error(True, 1, 0),
                         ).Else(
-                            NextValue(burst_budget, ring_depth),
-                            NextState("PREP_FETCH"),
+                            fg_fetch_req.eq(1),
+                            NextState("WAIT_STAGED"),
                         ),
-                    ).Else(
+                    ).Elif(self.wr_done,
                         finish_pulse.eq(1),
                         NextValue(busy_reg, 0),
                         NextState("IDLE"),
+                    ).Else(
+                        NextState("WAIT_STREAM_DRAIN"),
                     )
                 )
             else:
                 post_check_branches.append(
-                    If(staged_valid | (desc_level != 0),
+                    If(staged_valid | (desc_level != 0) | fetch_busy,
                         NextState("WAIT_STAGED"),
                     ).Elif(self.wptr != fptr_reg,
                         If(geo_base_bad_r,
                             *_halt_on_error(True, 1, 0),
                         ).Else(
-                            NextValue(burst_budget, ring_depth),
-                            NextState("PREP_FETCH"),
+                            fg_fetch_req.eq(1),
+                            NextState("WAIT_STAGED"),
                         ),
-                    ).Else(
+                    ).Elif(self.wr_done,
                         finish_pulse.eq(1),
                         NextValue(busy_reg, 0),
                         NextState("IDLE"),
+                    ).Else(
+                        NextState("WAIT_STREAM_DRAIN"),
                     )
                 )
 
@@ -604,9 +788,8 @@ class CommandRing(LiteXModule):
             ]
 
         ring_fsm.act("IDLE",
-            NextValue(fetching_reg,    0),
             NextValue(perf_active_reg, 0),
-            If(~err_reg & (self.wptr != rptr_reg) & ~clr_all & ~self.engine_busy & ~self.dma_draining,
+            If(~err_reg & (self.wptr != rptr_reg) & ~clr_all & ~self.engine_busy & ~self.dma_draining & ~fetch_busy,
                 reset_fifo.eq(1),
                 NextValue(wr_desc_ptr,     0),
                 NextValue(wr_beat_idx,     0),
@@ -623,136 +806,79 @@ class CommandRing(LiteXModule):
                     halt_dma_err.eq(1),
                     NextValue(busy_reg, 0),
                 ).Else(
-                    NextValue(busy_reg,     1),
-                    NextValue(burst_budget, ring_depth),
-                    NextState("PREP_FETCH"),
-                ),
-            ),
-        )
-
-        ring_fsm.act("PREP_FETCH",
-            *_prep_capture_stmts(),
-            NextState("PREP_CHUNK"),
-        )
-
-        ring_fsm.act("PREP_CHUNK",
-            # Evaluate freshness before any error decision: a mid-prep geometry change
-            # recaptures compact prep inputs/flags from the new geometry (+1 settle cycle),
-            # preserving baseline cfg-before-dma priority with live/recaptured flags.
-            If(~geo_fresh,
-                *_prep_capture_stmts(preserve_bad=True),
-                NextState("PREP_CHUNK"),
-            ).Elif(prep_cfg_bad,
-                *_halt_on_error(False, 0, 1),
-            ).Elif(prep_dma_bad,
-                *_halt_on_error(False, 1, 0),
-            ).Elif(chunk_zero_c,
-                NextState("WAIT_STAGED"),
-            ).Else(
-                NextValue(fetch_addr,          fetch_addr_c),
-                NextValue(fetch_addr_ovf,      fetch_addr_ovf_c),
-                NextValue(cur_chunk_descs,     chunk_descs_c),
-                NextValue(cur_chunk_beats,     chunk_beats_c),
-                NextValue(cur_chunk_bytes,     chunk_bytes_c),
-                NextValue(cur_chunk_last_beat, chunk_last_beat_c),
-                NextValue(fptr_after_fetch_r,  (fptr_reg + chunk_descs_c)[:32]),
-                NextValue(wr_beat_idx,         0),
-                NextValue(fetch_beat_cnt,      0),
-                NextValue(fetching_reg,        1),
-                NextState("ISSUE_FETCH"),
-            ),
-        )
-
-        ring_fsm.act("ISSUE_FETCH",
-            *drive_dma_cmd_1d(self.rd_cmd, fetch_addr, cur_chunk_bytes),
-            If(self.dma_err_in | fetch_addr_ovf,
-                *_halt_on_error(False, 1, 0),
-            ).Elif(self.rd_cmd.ready,
-                NextState("WAIT_FETCH"),
-            ),
-        )
-
-        is_last_beat_c = Signal()
-        self.comb += is_last_beat_c.eq(fetch_beat_cnt == cur_chunk_last_beat)
-
-        ring_fsm.act("WAIT_FETCH",
-            # Non-last beats handshake every cycle; the last beat waits for fresh geometry flags
-            # (normally fresh already -> +0 cycles) so error/wrap decisions use registered flags.
-            self.rd_data.ready.eq(~is_last_beat_c | geo_fresh),
-            If(self.dma_err_in,
-                *_halt_on_error(False, 1, 0),
-            ).Elif(self.rd_data.valid & (~is_last_beat_c | geo_fresh),
-                wr_port.we.eq(1),
-                If(wr_beat_idx == (beats_per_desc - 1),
-                    inc_fifo_desc.eq(1),
-                    NextValue(wr_beat_idx, 0),
-                    NextValue(wr_desc_ptr, wr_desc_ptr + 1),
-                ).Else(
-                    NextValue(wr_beat_idx, wr_beat_idx + 1),
-                ),
-                If(is_last_beat_c,
-                    NextValue(fetching_reg, 0),
-                    NextValue(fptr_reg,     fptr_after_fetch_r),
-                    If((~geo_order_ok_r) | geo_pend_ovf_r | (~geo_fetch_ok_r),
-                        *_halt_on_error(False, 0, 1),
-                    ).Elif((self.wptr != fptr_after_fetch_r) & (burst_budget > cur_chunk_descs),
-                        # Ring wrap-around continuation: immediately prefetch wrapped head from `ring_base + 0`!
-                        NextValue(burst_budget, burst_budget - cur_chunk_descs),
-                        NextState("PREP_FETCH"),
-                    ).Else(
-                        NextValue(burst_budget, 0),
-                        NextState("WAIT_STAGED"),
-                    ),
-                ).Else(
-                    NextValue(fetch_beat_cnt, fetch_beat_cnt + 1),
+                    NextValue(busy_reg, 1),
+                    fg_fetch_req.eq(1),
+                    NextState("WAIT_STAGED"),
                 ),
             ),
         )
 
         ring_fsm.act("WAIT_STAGED",
-            If(staged_valid & ~self.engine_busy,
+            If(err_reg,
+                finish_pulse.eq(1),
+                NextValue(busy_reg, 0),
+                NextState("IDLE"),
+            ).Elif(self.dma_err_in,
+                *_halt_on_error(False, 1, 0),
+            ).Elif(staged_valid & ~self.engine_busy & ~fetch_busy,
                 latch_active.eq(1),
                 consume_staged.eq(1),
                 NextState("DISPATCH"),
+            ).Elif(~staged_valid & (desc_level == 0) & ~fetch_busy & ~self.engine_busy & ~self.dma_draining,
+                If(self.wptr != fptr_reg,
+                    fg_fetch_req.eq(1),
+                ).Elif(self.wr_done,
+                    finish_pulse.eq(1),
+                    NextValue(busy_reg, 0),
+                    NextState("IDLE"),
+                ).Else(
+                    NextState("WAIT_STREAM_DRAIN"),
+                ),
             ),
         )
 
         ring_fsm.act("DISPATCH",
-            NextValue(perf_active_reg, 1),
-            If(act_opcode == int(DescOpcode.TILE),
-                self.tile_start.eq(1),
-                NextState("WAIT_TILE"),
-            ).Elif(act_opcode == int(DescOpcode.OP_SET_BASE),
-                If(act_op_space == int(AddrSpaceID.ONCHIP),
-                    *_halt_on_error(False, 0, 1),
-                ).Elif(~geo_fresh,
-                    # Wait for registered geometry flags before side effect/retire.
-                ).Else(
-                    self.op_set_base_we.eq(1),
-                    If(act_irq_fence & ~self.wr_done,
-                        NextState("WAIT_FENCE_DRAIN"),
-                    ).Else(
+            If(err_reg,
+                finish_pulse.eq(1),
+                NextValue(busy_reg, 0),
+                NextState("IDLE"),
+            ).Elif(self.dma_err_in,
+                *_halt_on_error(False, 1, 0),
+            ).Elif(~fetch_busy & ~fetching_reg,
+                NextValue(perf_active_reg, 1),
+                If(act_opcode == int(DescOpcode.TILE),
+                    self.tile_start.eq(1),
+                    NextState("WAIT_TILE"),
+                ).Elif(act_opcode == int(DescOpcode.OP_SET_BASE),
+                    If(act_op_space == int(AddrSpaceID.ONCHIP),
+                        *_halt_on_error(False, 0, 1),
+                    ).Elif(~self.wr_done,
+                        NextState("WAIT_SET_BASE_DRAIN"),
+                    ).Elif(geo_fresh,
+                        self.op_set_base_we.eq(1),
                         *_retire_and_advance(allow_back_to_back_staged=False),
                     ),
-                ),
-            ).Elif(act_opcode == int(DescOpcode.OP_NOP_FENCE),
-                If(~geo_fresh,
-                    # Wait for registered geometry flags before retire.
-                ).Elif(act_irq_fence & ~self.wr_done,
-                    NextState("WAIT_FENCE_DRAIN"),
+                ).Elif(act_opcode == int(DescOpcode.OP_NOP_FENCE),
+                    If(~self.wr_done,
+                        NextState("WAIT_FENCE_DRAIN"),
+                    ).Elif(geo_fresh,
+                        *_retire_and_advance(allow_back_to_back_staged=True),
+                    ),
                 ).Else(
-                    *_retire_and_advance(allow_back_to_back_staged=True),
+                    *_halt_on_error(False, 0, 1),
                 ),
-            ).Else(
-                *_halt_on_error(False, 0, 1),
             ),
         )
 
         ring_fsm.act("WAIT_TILE",
             NextValue(perf_active_reg, 1),
-            If(~self.engine_busy,
-                If(self.engine_dma_err | self.engine_cfg_err,
-                    *_halt_on_error(False, self.engine_dma_err, self.engine_cfg_err),
+            If(err_reg,
+                finish_pulse.eq(1),
+                NextValue(busy_reg, 0),
+                NextState("IDLE"),
+            ).Elif(~self.engine_busy,
+                If(self.engine_dma_err | self.engine_cfg_err | self.dma_err_in,
+                    *_halt_on_error(False, self.engine_dma_err | self.dma_err_in, self.engine_cfg_err),
                 ).Elif(act_irq_fence & ~self.wr_done,
                     NextState("WAIT_FENCE_DRAIN"),
                 ).Elif(geo_fresh,
@@ -763,32 +889,93 @@ class CommandRing(LiteXModule):
 
         ring_fsm.act("WAIT_FENCE_DRAIN",
             NextValue(perf_active_reg, 1),
-            If(self.dma_err_in | self.engine_dma_err,
+            If(err_reg,
+                finish_pulse.eq(1),
+                NextValue(busy_reg, 0),
+                NextState("IDLE"),
+            ).Elif(self.dma_err_in | self.engine_dma_err,
                 *_halt_on_error(False, 1, 0),
             ).Elif(self.wr_done & geo_fresh,
                 *_retire_and_advance(allow_back_to_back_staged=True),
             ),
         )
 
+        ring_fsm.act("WAIT_SET_BASE_DRAIN",
+            NextValue(perf_active_reg, 1),
+            If(err_reg,
+                finish_pulse.eq(1),
+                NextValue(busy_reg, 0),
+                NextState("IDLE"),
+            ).Elif(self.dma_err_in | self.engine_dma_err,
+                *_halt_on_error(False, 1, 0),
+            ).Elif(self.wr_done & geo_fresh,
+                self.op_set_base_we.eq(1),
+                *_retire_and_advance(allow_back_to_back_staged=False),
+            ),
+        )
+
+        ring_fsm.act("WAIT_STREAM_DRAIN",
+            NextValue(perf_active_reg, 1),
+            If(err_reg,
+                finish_pulse.eq(1),
+                NextValue(busy_reg, 0),
+                NextState("IDLE"),
+            ).Elif(self.dma_err_in | self.engine_dma_err,
+                *_halt_on_error(False, 1, 0),
+            ).Elif((self.wptr != fptr_reg) | fetch_busy | staged_valid | (desc_level != 0),
+                # Software pushed new descriptors while draining stream-end writes -> resume!
+                If(~geo_fresh,
+                    # Wait 1 cycle for registered geometry snapshot to settle.
+                ).Elif((~geo_order_ok_r) | geo_pend_ovf_r | (~geo_unf_ok_r),
+                    *_halt_on_error(False, 0, 1),
+                ).Elif(geo_base_bad_r,
+                    *_halt_on_error(False, 1, 0),
+                ).Else(
+                    NextState("WAIT_STAGED"),
+                ),
+            ).Elif(self.wr_done & ~fetch_busy,
+                finish_pulse.eq(1),
+                NextValue(busy_reg, 0),
+                NextState("IDLE"),
+            ),
+        )
+
         # Cumulative Active Stream Cycle & Stall Telemetry.
-        fetch_stall = Signal()
-        any_stall   = Signal()
+        fetch_stall        = Signal()
+        ring_waiting_fetch = Signal()
+        ring_waiting_wr    = Signal()
+        any_stall          = Signal()
         self.comb += [
             fetch_stall.eq(
-                (ring_fsm.ongoing("ISSUE_FETCH") & ~self.rd_cmd.ready) |
-                (ring_fsm.ongoing("WAIT_FETCH") & ~self.rd_data.valid)
+                (fetch_fsm.ongoing("FETCH_ISSUE") & ~self.rd_cmd.ready) |
+                (fetch_fsm.ongoing("FETCH_WAIT") & ~self.rd_data.valid)
+            ),
+            # Background refill overlapped with tile compute (`WAIT_TILE`) must not falsely
+            # inflate fetch/engine stall counts; only attribute fetch stall when `ring_fsm`
+            # is actually waiting on descriptors (`WAIT_STAGED` or `DISPATCH`).
+            ring_waiting_fetch.eq(
+                fetching_reg & (
+                    ring_fsm.ongoing("WAIT_STAGED") |
+                    ring_fsm.ongoing("DISPATCH")
+                )
+            ),
+            ring_waiting_wr.eq(
+                (
+                    ring_fsm.ongoing("WAIT_FENCE_DRAIN") |
+                    ring_fsm.ongoing("WAIT_SET_BASE_DRAIN") |
+                    ring_fsm.ongoing("WAIT_STREAM_DRAIN")
+                ) & ~self.wr_done
             ),
             any_stall.eq(
                 Mux(
-                    fetching_reg,
+                    ring_waiting_fetch,
                     fetch_stall,
-                    (self.engine_busy & self.engine_stall) |
-                    (ring_fsm.ongoing("WAIT_FENCE_DRAIN") & ~self.wr_done),
+                    (self.engine_busy & self.engine_stall) | ring_waiting_wr,
                 )
             ),
             # Exact combinational increment pulses matching `batch_cyc_reg`/`batch_stall_reg`
             # (exposed to the TileEngine monotonic lifetime telemetry counters).
-            self.perf_cycle_inc.eq(~clr_all & busy_reg & perf_active_reg & ~finish_pulse),
+            self.perf_cycle_inc.eq(~clr_all & ~err_reg & busy_reg & perf_active_reg & ~finish_pulse),
             self.perf_stall_inc.eq(self.perf_cycle_inc & any_stall),
         ]
 
@@ -808,13 +995,17 @@ class CommandRing(LiteXModule):
                 batch_cyc_reg.eq(0),
                 batch_stall_reg.eq(0),
             ).Else(
-                If(halt_err_pulse,
+                If(any_err_halt & ~err_reg,
                     err_reg.eq(1),
-                    err_dma_reg.eq(halt_dma_err),
-                    err_cfg_reg.eq(halt_cfg_err),
-                    err_idx_reg.eq(Mux(halt_use_next_rptr, rptr_plus1_reg, rptr_reg)),
+                    err_dma_reg.eq(any_err_dma),
+                    err_cfg_reg.eq(any_err_cfg),
+                    busy_reg.eq(0),
+                    fetching_reg.eq(0),
+                    err_idx_reg.eq(
+                        Mux(halt_use_next_rptr & ~fetch_halt_err, rptr_plus1_reg, rptr_reg)
+                    ),
                 ),
-                If(busy_reg & perf_active_reg & ~finish_pulse,
+                If(~err_reg & busy_reg & perf_active_reg & ~finish_pulse,
                     batch_cyc_reg.eq(batch_cyc_reg + 1),
                     If(any_stall,
                         batch_stall_reg.eq(batch_stall_reg + 1),

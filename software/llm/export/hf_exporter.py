@@ -79,13 +79,17 @@ from litenpu.software.llm.common.quant_compile import (
 from litenpu.software.llm.common.tokenizer import load_hf_tokenizer
 from litenpu.software.llm.export.base import (
     BaseLlmExporter,
+    LmHeadOffloadDecision,
     LlmExportOptions,
     attach_optional_manifest_fields,
     build_hw_geometry_dict,
     copy_bundle_metadata_files,
+    decide_lm_head_offload,
     emit_llm_ep_context_model,
     emit_llm_ep_context_node,
     emit_portable_genai_config,
+    estimate_w4_lm_head_weight_bytes,
+    read_hw_bandwidth_metadata,
     write_llm_manifest,
 )
 from litenpu.software.llm.model.config import LlmConfig
@@ -1622,6 +1626,9 @@ def export_llm_bundle(
     repo_id: str | None = None,
     parallel_profile: str | None = None,
     num_cores: int | None = None,
+    dma_num_ports: int | None = None,
+    npu_clk_hz: float | None = None,
+    measured_bw_gbps: float | None = None,
     hw_dir: Path | str | None = None,
     policy_path: Path | str | None = None,
     output_format: str = "custom_op",
@@ -1682,6 +1689,45 @@ def export_llm_bundle(
     )
     eff_cores = par_prof.num_cores
     shard_target = par_prof.tensor_shard_max_shards if par_prof.tensor_shard_enabled else 1
+
+    lm_head_norm = str(lm_head_dtype).strip().lower()
+    if lm_head_norm not in ("fp16", "w4", "auto"):
+        raise ValueError(
+            f"Unsupported lm_head_dtype={lm_head_dtype!r}; expected 'fp16', 'w4', or 'auto'."
+        )
+    lm_head_offload_decision: LmHeadOffloadDecision | None = None
+    if lm_head_norm == "auto":
+        bw_meta = read_hw_bandwidth_metadata(hw_dir)
+        eff_ports = int(dma_num_ports) if dma_num_ports is not None else int(bw_meta["dma_num_ports"])
+        eff_clk = float(npu_clk_hz) if npu_clk_hz is not None else bw_meta["npu_clk_hz"]
+        eff_meas_bw = (
+            float(measured_bw_gbps)
+            if measured_bw_gbps is not None
+            else bw_meta["measured_bw_gbps"]
+        )
+        lm_w4_bytes = estimate_w4_lm_head_weight_bytes(cfg.vocab_size, cfg.hidden_size, eff_bs)
+        # Approximate 1x W4 decoder weight footprint across layers for VRAM headroom check.
+        kv_dim_cfg = int(cfg.num_key_value_heads) * int(cfg.head_dim)
+        per_layer_w4 = (
+            estimate_w4_lm_head_weight_bytes(q_dim_cfg + 2 * kv_dim_cfg, cfg.hidden_size, eff_bs)
+            + estimate_w4_lm_head_weight_bytes(cfg.hidden_size, q_dim_cfg, eff_bs)
+            + estimate_w4_lm_head_weight_bytes(2 * cfg.intermediate_size, cfg.hidden_size, eff_bs)
+            + estimate_w4_lm_head_weight_bytes(cfg.hidden_size, cfg.intermediate_size, eff_bs)
+        )
+        est_decoder_vram = int(cfg.num_hidden_layers) * per_layer_w4
+        lm_head_offload_decision = decide_lm_head_offload(
+            hw_cfg,
+            lm_w4_bytes,
+            host_dtype="fp16",
+            num_cores=eff_cores,
+            dma_num_ports=eff_ports,
+            npu_clk_hz=eff_clk,
+            decoder_vram_bytes=est_decoder_vram,
+            measured_bw_gbps=eff_meas_bw,
+        )
+        lm_head_dtype = lm_head_offload_decision.resolved_dtype
+    else:
+        lm_head_dtype = lm_head_norm
 
     tiers_desc = f" prefill_m_tiers={list(resolved_tiers)}" if resolved_tiers is not None else ""
     wf_desc = " wrapper_fusion=on" if enable_wrapper_fusion else " wrapper_fusion=off"
@@ -2056,6 +2102,7 @@ def export_llm_bundle(
     attach_optional_manifest_fields(
         manifest,
         lm_head_slice_note=lm_head_slice_note,
+        lm_head_offload_decision=lm_head_offload_decision,
         resolved_tiers=resolved_tiers,
         enable_wrapper_fusion=enable_wrapper_fusion,
         wrapper_fusion_stats=wrapper_fusion_stats,
@@ -2121,6 +2168,9 @@ class HfSafetensorsExporter(BaseLlmExporter):
             repo_id=opts.repo_id,
             parallel_profile=opts.parallel_profile,
             num_cores=opts.num_cores,
+            dma_num_ports=opts.dma_num_ports,
+            npu_clk_hz=opts.npu_clk_hz,
+            measured_bw_gbps=opts.measured_bw_gbps,
             hw_dir=opts.hw_dir,
             policy_path=opts.policy_path,
             output_format=opts.output_format,

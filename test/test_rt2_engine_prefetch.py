@@ -782,6 +782,7 @@ class TestRW22aCrossKTilePrefetch(unittest.TestCase):
         rd_latency: int = 12,
         stall_prob: float = 0.0,
         tile_blocked_in: bool = False,
+        coalesce_multi_k: bool = True,
         seed: int = 202601,
     ) -> tuple[dict, dict]:
         cfg = HardwareConfig(
@@ -830,7 +831,12 @@ class TestRW22aCrossKTilePrefetch(unittest.TestCase):
         sentinel = np.full((tm + 1, out_stride), 0x5A, dtype=np.int8)
         mem[0x4000 : 0x4000 + sentinel.nbytes] = sentinel.tobytes()
 
-        dut = TileEngine(cfg, num_slots=num_slots, prefetch_depth=prefetch_depth)
+        dut = TileEngine(
+            cfg,
+            num_slots=num_slots,
+            prefetch_depth=prefetch_depth,
+            coalesce_multi_k=coalesce_multi_k,
+        )
         trace: dict = {}
         resp = make_pipelined_stream_dma_responder(
             dut,
@@ -893,19 +899,46 @@ class TestRW22aCrossKTilePrefetch(unittest.TestCase):
                     num_slots=2, prefetch_depth=1, m_valid=m_val, k_tiles=4, rd_latency=12
                 )
                 s_p2_s2, t_p2_s2 = self._run_dense_gemm_int8(
-                    num_slots=2, prefetch_depth=2, m_valid=m_val, k_tiles=4, rd_latency=12
+                    num_slots=2,
+                    prefetch_depth=2,
+                    m_valid=m_val,
+                    k_tiles=4,
+                    rd_latency=12,
+                    coalesce_multi_k=False,
                 )
                 s_p2_s3, t_p2_s3 = self._run_dense_gemm_int8(
-                    num_slots=3, prefetch_depth=2, m_valid=m_val, k_tiles=4, rd_latency=12
+                    num_slots=3,
+                    prefetch_depth=2,
+                    m_valid=m_val,
+                    k_tiles=4,
+                    rd_latency=12,
+                    coalesce_multi_k=False,
                 )
                 s_p2_s4, _ = self._run_dense_gemm_int8(
-                    num_slots=4, prefetch_depth=2, m_valid=m_val, k_tiles=4, rd_latency=12
+                    num_slots=4,
+                    prefetch_depth=2,
+                    m_valid=m_val,
+                    k_tiles=4,
+                    rd_latency=12,
+                    coalesce_multi_k=False,
+                )
+                # Also verify default Phase 2 multi-K coalescing reduces rd_cmd count with 0-ULP parity.
+                s_p2_s3_coal, t_p2_s3_coal = self._run_dense_gemm_int8(
+                    num_slots=3,
+                    prefetch_depth=2,
+                    m_valid=m_val,
+                    k_tiles=4,
+                    rd_latency=12,
+                    coalesce_multi_k=True,
                 )
 
-                # Confirm 1 EPI cmd + 4 * 2 (ACT + W) = 9 read commands total.
+                # Confirm legacy uncoalesced RW-2.2a issues 1 EPI cmd + 4 * 2 (ACT + W) = 9 read commands,
+                # while Phase 2 coalescing strictly reduces command count (< 9).
                 self.assertEqual(len(t_p1["rd_cmds"]), 9)
                 self.assertEqual(len(t_p2_s2["rd_cmds"]), 9)
                 self.assertEqual(len(t_p2_s3["rd_cmds"]), 9)
+                self.assertLess(len(t_p2_s3_coal["rd_cmds"]), 9)
+                self.assertLess(s_p2_s3_coal["perf_cycles"], s_p1["perf_cycles"])
 
                 # Prove cross-K-tile overlap: ACT(k+1) command is issued BEFORE W(k) finishes receiving beats!
                 # Command indices: 0=EPI, 1=ACT(0), 2=W(0), 3=ACT(1), 4=W(1), 5=ACT(2), 6=W(2), 7=ACT(3), 8=W(3).
